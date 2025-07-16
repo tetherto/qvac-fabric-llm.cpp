@@ -552,13 +552,16 @@ struct moe_cache_reader {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
+            if (m.path.empty()) {
+                continue; // memory-backed model, nothing to read from disk
+            }
 #if defined(__APPLE__)
             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
-            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
+            auto f = std::make_unique<llama_file_disk>(m.path.c_str(), "rb", false);
             const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
             const bool   direct = fcntl(f->file_id(), F_NOCACHE, 1) != -1;
 #else
-            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
+            auto f = std::make_unique<llama_file_disk>(m.path.c_str(), "rb", true);
             const size_t align  = f->read_alignment();
             const bool   direct = f->has_direct_io();
 #endif
