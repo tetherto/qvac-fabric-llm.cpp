@@ -5072,7 +5072,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 pipeline_robustness = true;
             } else if (strcmp("VK_EXT_subgroup_size_control", properties.extensionName) == 0) {
                 device->subgroup_size_control = true;
-#if defined(VK_KHR_cooperative_matrix)
+#if defined(VK_KHR_cooperative_matrix) && !defined(GGML_VULKAN_DISABLE_COOPMAT)
             } else if (strcmp("VK_KHR_cooperative_matrix", properties.extensionName) == 0 &&
                        !getenv("GGML_VK_DISABLE_COOPMAT")) {
                 device->coopmat_support = true;
@@ -5080,9 +5080,11 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->coopmat_n = 0;
                 device->coopmat_k = 0;
 #endif
+#if !defined(GGML_VULKAN_DISABLE_COOPMAT2)
             } else if (strcmp("VK_NV_cooperative_matrix2", properties.extensionName) == 0 &&
                        !getenv("GGML_VK_DISABLE_COOPMAT2")) {
                 coopmat2_support = true;
+#endif
             } else if (strcmp("VK_EXT_cooperative_matrix_maintenance1", properties.extensionName) == 0 &&
                        !getenv("GGML_VK_DISABLE_COOPMAT_MAINTENANCE1")) {
                 device->coopmat_maintenance1 = true;
@@ -6089,14 +6091,16 @@ static void ggml_vk_print_gpu_info(size_t idx) {
             fp16_storage = true;
         } else if (strcmp("VK_KHR_shader_float16_int8", properties.extensionName) == 0) {
             fp16_compute = true;
-#if defined(VK_KHR_cooperative_matrix)
+#if defined(VK_KHR_cooperative_matrix) && !defined(GGML_VULKAN_DISABLE_COOPMAT)
        } else if (strcmp("VK_KHR_cooperative_matrix", properties.extensionName) == 0 &&
                    !getenv("GGML_VK_DISABLE_COOPMAT")) {
             coopmat_support = true;
 #endif
+#if !defined(GGML_VULKAN_DISABLE_COOPMAT2)
         } else if (strcmp("VK_NV_cooperative_matrix2", properties.extensionName) == 0 &&
                    !getenv("GGML_VK_DISABLE_COOPMAT2")) {
             coopmat2_support = true;
+#endif
         } else if (strcmp("VK_EXT_cooperative_matrix_maintenance1", properties.extensionName) == 0 &&
                    !getenv("GGML_VK_DISABLE_COOPMAT_MAINTENANCE1")) {
             coopmat_maintenance1_support = true;

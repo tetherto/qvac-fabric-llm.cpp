@@ -23,6 +23,10 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     add_definitions(/MP)
 endif()
 
+# Add options to disable cooperative matrix support
+option(GGML_VULKAN_DISABLE_COOPMAT "Disable VK_KHR_cooperative_matrix support" OFF)
+option(GGML_VULKAN_DISABLE_COOPMAT2 "Disable VK_NV_cooperative_matrix2 support" OFF)
+
 function(detect_host_compiler)
     if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
         find_program(HOST_C_COMPILER NAMES cl gcc clang NO_CMAKE_FIND_ROOT_PATH)
@@ -59,6 +63,16 @@ if (GGML_VULKAN_CHECK_RESULTS)
     # the result-checking path computes a CPU reference graph via
     # ggml_graph_compute_with_ctx(), which is defined in ggml-cpu
     target_link_libraries(ggml-vulkan PRIVATE ggml-cpu)
+endif()
+
+if (GGML_VULKAN_DISABLE_COOPMAT)
+    message(STATUS "VK_KHR_cooperative_matrix support disabled by GGML_VULKAN_DISABLE_COOPMAT")
+    add_compile_definitions(GGML_VULKAN_DISABLE_COOPMAT)
+endif()
+
+if (GGML_VULKAN_DISABLE_COOPMAT2)
+    message(STATUS "VK_NV_cooperative_matrix2 support disabled by GGML_VULKAN_DISABLE_COOPMAT2")
+    add_compile_definitions(GGML_VULKAN_DISABLE_COOPMAT2)
 endif()
 
 if (GGML_VULKAN_DEBUG)
