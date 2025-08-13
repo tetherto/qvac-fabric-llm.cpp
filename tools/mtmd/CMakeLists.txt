@@ -130,7 +130,12 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::wuffs vendor::sheredom)
-target_include_directories(mtmd PUBLIC  .)
+target_include_directories(
+  mtmd
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
 target_compile_features   (mtmd PRIVATE cxx_std_17)
 
 # for M_PI, set here because a unity batch can include <cmath> before the source that needs it
@@ -160,9 +165,7 @@ set_target_properties(mtmd
 
 set_target_properties(mtmd
     PROPERTIES
-    PRIVATE_HEADER debug/mtmd-debug.h)
-
-install(TARGETS mtmd LIBRARY PUBLIC_HEADER)
+    PRIVATE_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/debug/mtmd-debug.h)
 
 if (NOT MSVC)
     # for miniaudio.h
