@@ -1079,7 +1079,7 @@ struct llama_model {
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 
     // graph size budget: max graph nodes per model tensor
-    virtual uint32_t graph_nodes_per_tensor() const { return 8; }
+    virtual uint32_t graph_nodes_per_tensor() const { return 32; }
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }

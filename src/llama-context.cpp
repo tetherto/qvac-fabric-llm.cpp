@@ -2905,7 +2905,9 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes() const {
-    uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    // Note: inference mode would only need (1024u, 8u*n_tensors), but these values
+    // are bumped to support LoRA finetuning which requires more graph nodes.
+    uint32_t res = std::max<uint32_t>(2048u, model.graph_nodes_per_tensor()*model.n_tensors());
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
