@@ -58,6 +58,10 @@ set_target_properties(ggml-vulkan PROPERTIES
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+if (FORCE_GGML_VK_PERF_LOGGER)
+  add_compile_definitions(FORCE_GGML_VK_PERF_LOGGER)
+endif()
+
 if (GGML_VULKAN_CHECK_RESULTS)
     add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)
     # the result-checking path computes a CPU reference graph via
