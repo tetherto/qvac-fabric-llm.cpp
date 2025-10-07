@@ -1166,6 +1166,20 @@ static std::vector<ggml_backend_dev_t> parse_device_list(const std::string & val
     return devices;
 }
 
+// --mmproj-backend: a device name or a backend name (CUDA, Metal, Vulkan, CPU, ...), the latter resolved
+// to the first device of that backend
+static ggml_backend_dev_t parse_mmproj_backend(const std::string & value) {
+    ggml_backend_load_all();
+    if (ggml_backend_dev_t dev = ggml_backend_dev_by_name(value.c_str())) {
+        return dev;
+    }
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name(value.c_str());
+    if (reg != nullptr && ggml_backend_reg_dev_count(reg) > 0) {
+        return ggml_backend_reg_dev_get(reg, 0);
+    }
+    throw std::invalid_argument(string_format("invalid mmproj backend: %s (see --list-devices)", value.c_str()));
+}
+
 void common_print_available_devices() {
     constexpr size_t MiB = 1024 * 1024;
     std::vector<ggml_backend_dev_t> devices;
@@ -2612,6 +2626,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_device  = devices.front();
         }
     ).set_examples(mmproj_examples).set_env("MTMD_BACKEND_DEVICE")); // no LLAMA_ARG_ prefix for backward compatibility reason
+    add_opt(common_arg(
+        {"--mmproj-backend"}, "NAME",
+        "backend for multimodal projector (e.g. CUDA, Metal, Vulkan, CPU), runs on its first device\n"
+        "if not specified, will use MTMD_BACKEND_DEVICE env var or default GPU backend",
+        [](common_params & params, const std::string & value) {
+            // same fields as -mmdev, which mtmd-cli and the server read
+            ggml_backend_dev_t dev = parse_mmproj_backend(value);
+            params.mmproj_backend = value;
+            params.mmproj_use_gpu = ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+            params.mmproj_device  = params.mmproj_use_gpu ? dev : nullptr;
+        }
+    ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--image", "--audio", "--video"}, "FILE",
         "path to an image, audio, or video file. use with multimodal models, use comma-separated values for multiple files\n",
