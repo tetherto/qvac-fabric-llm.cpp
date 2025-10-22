@@ -54,6 +54,7 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
+    bool training_ctx;       // from llama_context_params: the context is built for training
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
