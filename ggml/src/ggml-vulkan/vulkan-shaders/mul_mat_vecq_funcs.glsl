@@ -194,7 +194,7 @@ struct a_tile {
 
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     a_tile t;
-#if QUANT_R == 2
+#if QUANT_R == 2 || QUANT_R == 4
     const i32vec2 data_a_qs = repack(ib_a, iqs);
     t.qs0 = data_a_qs.x;
     t.qs1 = data_a_qs.y;
