@@ -56,7 +56,12 @@ set_target_properties(ggml-vulkan PROPERTIES
                       VISIBILITY_INLINES_HIDDEN ON)
 
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
-target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(ggml-vulkan
+    PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ../../../vendor
+
+)
 
 if (FORCE_GGML_VK_PERF_LOGGER)
   add_compile_definitions(FORCE_GGML_VK_PERF_LOGGER)
