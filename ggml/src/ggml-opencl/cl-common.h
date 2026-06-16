@@ -720,6 +720,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_concat_kernels concat = {};
     ggml_opencl_conv_2d_kernels conv_2d = {};
     ggml_opencl_conv_2d_dw_kernels conv_2d_dw = {};
+    ggml_opencl_pool_2d_kernels pool_2d = {};
     ggml_opencl_ssm_conv_kernels ssm_conv = {};
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
     ggml_opencl_ssm_scan_kernels ssm_scan = {};
@@ -782,7 +783,27 @@ struct ggml_backend_opencl_context {
             return;
         }
 
-        // Dump a csv
+        // QVAC: aggregate per-kernel device time to logcat (directs OpenCL
+        // op-level optimization on Adreno). Only active with GGML_OPENCL_PROFILING.
+        {
+            std::map<std::string, std::pair<double, int>> agg;
+            double total_ms = 0.0;
+            for (const ProfilingInfo & info : profiling_results) {
+                const double ms = info.cmd_duration_ns / 1.e6;
+                agg[info.kernel_name].first += ms;
+                agg[info.kernel_name].second += 1;
+                total_ms += ms;
+            }
+            for (const auto & kv : agg) {
+                GGML_LOG_WARN("CLPROF kernel=%s total_ms=%.2f calls=%d\n",
+                    kv.first.c_str(), kv.second.first, kv.second.second);
+            }
+            GGML_LOG_WARN("CLPROF TOTAL device_ms=%.2f nodes=%zu\n",
+                total_ms, profiling_results.size());
+        }
+
+        // Dump a csv (best-effort; cwd often not writable on Android — the
+        // logcat CLPROF lines above are the authoritative output there).
         FILE * fperf = fopen("cl_profiling.csv", "w");
         if (!fperf) {
             GGML_LOG_ERROR("Failed to open cl_profiling.csv\n");

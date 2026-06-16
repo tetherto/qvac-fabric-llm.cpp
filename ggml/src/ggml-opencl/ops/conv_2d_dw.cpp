@@ -45,11 +45,14 @@ void ggml_cl_conv2_dw(ggml_backend_t backend, const ggml_tensor * src0, const gg
     const cl_int d0 = dst->op_params[4];
     const cl_int d1 = dst->op_params[5];
 
+    const cl_long cl_nb00 = nb00/ggml_type_size(src0->type);
     const cl_long cl_nb01 = nb01/ggml_type_size(src0->type);
     const cl_long cl_nb03 = nb03/ggml_type_size(src0->type);
+    const cl_long cl_nb10 = nb10/ggml_type_size(src1->type);
     const cl_long cl_nb11 = nb11/ggml_type_size(src1->type);
     const cl_long cl_nb12 = nb12/ggml_type_size(src1->type);
     const cl_long cl_nb13 = nb13/ggml_type_size(src1->type);
+    const cl_long cl_nb0  = nb0/ggml_type_size(dst->type);
     const cl_long cl_nb1  = nb1/ggml_type_size(dst->type);
     const cl_long cl_nb2  = nb2/ggml_type_size(dst->type);
     const cl_long cl_nb3  = nb3/ggml_type_size(dst->type);
@@ -84,11 +87,14 @@ void ggml_cl_conv2_dw(ggml_backend_t backend, const ggml_tensor * src0, const gg
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_int),   &p1));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_int),   &d0));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_int),   &d1));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb00));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb01));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb03));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb10));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb11));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb12));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb13));
+    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb0));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb1));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb2));
     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_long),  &cl_nb3));

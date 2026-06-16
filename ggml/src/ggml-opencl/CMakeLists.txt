@@ -52,6 +52,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/mul_mat_adreno.cpp
                          ops/conv_2d.cpp
                          ops/conv_2d_dw.cpp
+                         ops/pool_2d.cpp
                          ops/mul_mat_id.cpp
                          ops/scale.cpp
                          ops/cpy.cpp
@@ -445,6 +446,7 @@ set(GGML_OPENCL_KERNELS
     mul
     neg
     norm
+    pool_2d
     relu
     l2_norm
     rms_norm
