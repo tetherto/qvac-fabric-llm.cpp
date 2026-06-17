@@ -1072,7 +1072,7 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
-   GGML_API struct ggml_tensor * ggml_geglu_back(
+    GGML_API struct ggml_tensor * ggml_geglu_back(
            struct ggml_context * ctx,
            struct ggml_tensor  * grad,
            struct ggml_tensor  * g);
