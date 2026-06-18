@@ -355,6 +355,7 @@ extern "C" {
         GGML_OP_REPEAT_BACK,
         GGML_OP_CONCAT,
         GGML_OP_SILU_BACK,
+        GGML_OP_GELU_BACK,
         GGML_OP_GEGLU_BACK,
         GGML_OP_NORM, // normalize
         GGML_OP_RMS_NORM,
@@ -364,6 +365,8 @@ extern "C" {
 
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
+        GGML_OP_MUL_MAT_ID_BACK_A,
+        GGML_OP_MUL_MAT_ID_BACK_B,
         GGML_OP_OUT_PROD,
 
         GGML_OP_SCALE,
@@ -1067,6 +1070,13 @@ extern "C" {
 
     // a - dy
     // b - x
+    GGML_API struct ggml_tensor * ggml_gelu_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
+    // a - dy
+    // b - x
     GGML_API struct ggml_tensor * ggml_sigmoid_back(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -1383,6 +1393,21 @@ extern "C" {
             struct ggml_tensor  * ids,
             struct ggml_tensor  * scale_weight,
             struct ggml_tensor  * scale_activations);
+    // Backward of ggml_mul_mat_id w.r.t. `as` (expert weight stack).
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_back_a(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * grad_out,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * as_like);
+
+    // Backward of ggml_mul_mat_id w.r.t. `b` (per-token activations).
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_back_b(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * grad_out,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * b_like);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
