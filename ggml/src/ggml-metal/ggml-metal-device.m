@@ -2198,12 +2198,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_metal_op_mul_mat_use_fwht(op, dev->props.max_theadgroup_memory_size)) {
                 return has_simdgroup_reduction;
             }
-            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
+            return op->src[0]->type != GGML_TYPE_TQ1_0 && !ggml_is_tbq_or_pq(op->src[0]->type) &&
                 ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
         case GGML_OP_MUL_MAT_ID:
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
+            if (ggml_is_tbq_or_pq(op->src[0]->type)) {
                 return false;
             }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {

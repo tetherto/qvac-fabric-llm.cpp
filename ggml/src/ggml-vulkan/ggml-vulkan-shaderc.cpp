@@ -22,11 +22,32 @@ class shader_includer : public shaderc::CompileOptions::IncluderInterface {
         std::string name;
     };
 
-    shaderc_include_result * GetInclude(const char * name, shaderc_include_type, const char *, size_t) override {
+    static std::string resolve(const std::string & name, const std::string & requesting_source) {
+        std::vector<std::string> parts;
+        const size_t slash = requesting_source.rfind('/');
+        std::istringstream path(slash == std::string::npos ? name : requesting_source.substr(0, slash + 1) + name);
+        for (std::string part; std::getline(path, part, '/');) {
+            if (part == "..") {
+                if (!parts.empty()) {
+                    parts.pop_back();
+                }
+            } else if (!part.empty() && part != ".") {
+                parts.push_back(part);
+            }
+        }
+        std::string resolved;
+        for (const std::string & part : parts) {
+            resolved += (resolved.empty() ? "" : "/") + part;
+        }
+        return resolved;
+    }
+
+    shaderc_include_result * GetInclude(const char * name, shaderc_include_type, const char * requesting_source, size_t) override {
         auto * result = new include_result{};
-        result->content = ggml_vk_embedded_shader_source(name, &result->content_length);
+        const std::string path = resolve(name, requesting_source);
+        result->content = ggml_vk_embedded_shader_source(path.c_str(), &result->content_length);
         if (result->content) {
-            result->name = name;
+            result->name = path;
         } else {
             result->content = "shader source not embedded";
             result->content_length = strlen(result->content);

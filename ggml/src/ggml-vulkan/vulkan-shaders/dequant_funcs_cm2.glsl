@@ -1426,6 +1426,8 @@ float16_t dequantFuncF8_E4M3(const in decodeBufF8_E4M3 bl, const in uint blockCo
 }
 #endif
 
+#include "turbo-quant/dequant_funcs_cm2.glsl"
+
 #if defined(DATA_A_Q1_0)
 #define dequantFuncA dequantFuncQ1_0
 #define dequantFuncA_v dequantFuncQ1_0_v
@@ -1504,6 +1506,14 @@ float16_t dequantFuncF8_E4M3(const in decodeBufF8_E4M3 bl, const in uint blockCo
 #elif defined(DATA_A_NVFP4)
 #define dequantFuncA dequantFuncNVFP4
 #define dequantFuncA_v dequantFuncNVFP4_v
+#elif defined(DATA_A_TBQ3_0) || defined(DATA_A_TBQ3_0_64)
+#define dequantFuncA dequantFuncTBQ3_0
+#elif defined(DATA_A_TBQ4_0) || defined(DATA_A_TBQ4_0_64)
+#define dequantFuncA dequantFuncTBQ4_0
+#elif defined(DATA_A_PQ3_0) || defined(DATA_A_PQ3_0_64)
+#define dequantFuncA dequantFuncPQ3_0
+#elif defined(DATA_A_PQ4_0) || defined(DATA_A_PQ4_0_64)
+#define dequantFuncA dequantFuncPQ4_0
 #elif defined(DATA_A_F32)
 #define dequantFuncA dequantFuncF32
 #elif defined(DATA_A_F8_E4M3)
