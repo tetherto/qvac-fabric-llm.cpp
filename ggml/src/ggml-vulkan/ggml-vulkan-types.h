@@ -1087,6 +1087,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
+    // [size_idx][kda] where size_idx: 0=d32, 1=d64, 2=d128 (no d16 backward; falls back to CPU)
+    vk_pipeline pipeline_gated_delta_net_back[3][2];
     vk_pipeline pipeline_ssm_scan_f32_d96;
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
