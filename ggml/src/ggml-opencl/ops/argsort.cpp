@@ -1,7 +1,18 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <mutex>
+
 void ggml_cl_load_kernels_argsort(ggml_backend_opencl_context *backend_ctx) {
+    if (backend_ctx->kernels_loaded_argsort) {
+        return;
+    }
+    // Serialize concurrent first-use kernel compilation (see load_cl_kernels).
+    static std::mutex s_argsort_mutex;
+    std::lock_guard<std::mutex> argsort_lock(s_argsort_mutex);
+    if (backend_ctx->kernels_loaded_argsort) {
+        return;
+    }
     // compiler options for general kernels
     auto opencl_c_std =
         std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);

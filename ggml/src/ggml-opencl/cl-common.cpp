@@ -3,6 +3,7 @@
 
 #include <fstream>
 #include <chrono>
+#include <mutex>
 
 #ifdef GGML_OPENCL_KERNEL_CACHE
 #include <cstdlib>
@@ -959,6 +960,13 @@ std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * ba
 }
 
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->kernels_loaded) {
+        return;
+    }
+
+    // Serialize first-time kernel compilation across threads.
+    static std::mutex s_load_kernels_mutex;
+    std::lock_guard<std::mutex> load_kernels_lock(s_load_kernels_mutex);
     if (backend_ctx->kernels_loaded) {
         return;
     }
