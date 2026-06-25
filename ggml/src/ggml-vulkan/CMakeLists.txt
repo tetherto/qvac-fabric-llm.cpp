@@ -62,6 +62,29 @@ target_include_directories(ggml-vulkan
         ../../../vendor
 
 )
+if (ANDROID)
+    # The Android NDK ships only the C Vulkan headers (vulkan/vulkan.h). The
+    # ggml Vulkan backend additionally needs the C++ bindings
+    # (vulkan/vulkan.hpp), which the NDK does not provide. Fetch a pinned,
+    # header-only copy so the Android Vulkan build works out of the box.
+    include(FetchContent)
+    # SOURCE_SUBDIR points at a directory without a CMakeLists.txt so that
+    # FetchContent only downloads the headers and does NOT add_subdirectory()
+    # their project (Vulkan-Headers would otherwise re-declare the
+    # Vulkan::Headers target already created by find_package(Vulkan)).
+    FetchContent_Declare(
+        vulkan_headers
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG        vulkan-sdk-1.4.350.1
+        GIT_SHALLOW    TRUE
+        SOURCE_SUBDIR  headers-only-no-build
+    )
+    FetchContent_MakeAvailable(vulkan_headers)
+    # The NDK has no spirv/unified1/spirv.hpp either. Use the copy of the pinned Shaderc build, also with GGML_VULKAN_SHADERC_SHARED.
+    target_include_directories(ggml-vulkan PRIVATE
+        "${vulkan_headers_SOURCE_DIR}/include"
+        $<TARGET_PROPERTY:ggml-vulkan::shaderc,INTERFACE_INCLUDE_DIRECTORIES>)
+endif()
 
 if (FORCE_GGML_VK_PERF_LOGGER)
   add_compile_definitions(FORCE_GGML_VK_PERF_LOGGER)
