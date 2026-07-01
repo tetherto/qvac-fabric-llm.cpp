@@ -229,8 +229,12 @@ if (GGML_VULKAN_SHADERC_SHARED)
     target_link_libraries(ggml-vulkan-shaderc PRIVATE ggml-vulkan::shaderc)
     target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan-shaderc)
     install(TARGETS ggml-vulkan-shaderc EXPORT ggml-vulkan-shaderc-targets)
-    install(EXPORT ggml-vulkan-shaderc-targets NAMESPACE ggml:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ggml)
+    # ggml-config.cmake includes this file from its own directory
+    install(EXPORT ggml-vulkan-shaderc-targets NAMESPACE ggml:: DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/ggml)
 else()
     target_sources(ggml-vulkan PRIVATE ggml-vulkan-shaderc.cpp ${sources})
-    target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan::shaderc)
+    # For a static lib, a plain PRIVATE link leaks the build-only Shaderc target into the installed ggml-targets export and breaks find_package(ggml). The export links the installed archive instead.
+    target_link_libraries(ggml-vulkan PRIVATE
+        $<BUILD_INTERFACE:ggml-vulkan::shaderc>
+        $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/${CMAKE_STATIC_LIBRARY_PREFIX}ggml-vulkan-shaderc-combined${CMAKE_STATIC_LIBRARY_SUFFIX}>)
 endif()
