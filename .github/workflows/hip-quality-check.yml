@@ -59,6 +59,11 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Setup Node.js (build the embedded web UI from source)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       # The first parent of the tested merge commit is the exact baseline.
       - name: Get baseline SHA
         if: ${{ github.event_name == 'pull_request' }}
