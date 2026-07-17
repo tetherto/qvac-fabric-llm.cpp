@@ -18,42 +18,58 @@ if(DEFINED LLAMA_WEBUI_HF_BUCKET)
     message(DEPRECATION "LLAMA_WEBUI_HF_BUCKET is deprecated, use LLAMA_UI_HF_BUCKET instead")
 endif()
 
-# Resolve HF asset version: explicit env var > derived from build number > unset
+# Resolve HF asset version: explicit env var > upstream base tag > derived from build number > unset
 if(DEFINED ENV{HF_WEBUI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_WEBUI_VERSION}")
     message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
 elseif(DEFINED ENV{HF_UI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
-elseif(DEFINED LLAMA_BUILD_NUMBER)
-    set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
-    # a shallow clone has no history, so the build number from git is wrong:
-    # use the release tag on HEAD if it was fetched, else 'latest'
-    if(Git_FOUND AND "${LLAMA_BUILD_NUMBER}" STREQUAL "${BUILD_NUMBER}")
-        execute_process(
-            COMMAND ${GIT_EXECUTABLE} rev-parse --is-shallow-repository
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-            OUTPUT_VARIABLE UI_GIT_SHALLOW
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-        )
-        if(UI_GIT_SHALLOW STREQUAL "true")
-            set(HF_UI_VERSION "latest")
+else()
+    # In this fork LLAMA_BUILD_NUMBER counts the downstream commits too, so
+    # "b${LLAMA_BUILD_NUMBER}" names a bucket tag upstream never published; the download
+    # then 404s and falls back to 'latest', whose newer-era dist is missing assets this
+    # tree's llama-ui-embed requires (loading.html) and the build fails. Pin to the
+    # nearest reachable upstream release tag instead; the build-number derivation stays
+    # as the fallback for tarball/tagless checkouts.
+    execute_process(
+        COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" describe --tags --abbrev=0 --match "b[0-9]*"
+        OUTPUT_VARIABLE UPSTREAM_BASE_TAG
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(NOT "${UPSTREAM_BASE_TAG}" STREQUAL "")
+        set(HF_UI_VERSION "${UPSTREAM_BASE_TAG}")
+    elseif(DEFINED LLAMA_BUILD_NUMBER)
+        set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
+        # a shallow clone has no history, so the build number from git is wrong:
+        # use the release tag on HEAD if it was fetched, else 'latest'
+        if(Git_FOUND AND "${LLAMA_BUILD_NUMBER}" STREQUAL "${BUILD_NUMBER}")
             execute_process(
-                COMMAND ${GIT_EXECUTABLE} describe --tags --exact-match --match "b[0-9]*" HEAD
+                COMMAND ${GIT_EXECUTABLE} rev-parse --is-shallow-repository
                 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-                OUTPUT_VARIABLE UI_GIT_TAG
+                OUTPUT_VARIABLE UI_GIT_SHALLOW
                 OUTPUT_STRIP_TRAILING_WHITESPACE
-                RESULT_VARIABLE UI_GIT_TAG_RES
                 ERROR_QUIET
             )
-            if(UI_GIT_TAG_RES EQUAL 0 AND UI_GIT_TAG MATCHES "^b[0-9]+$")
-                set(HF_UI_VERSION "${UI_GIT_TAG}")
+            if(UI_GIT_SHALLOW STREQUAL "true")
+                set(HF_UI_VERSION "latest")
+                execute_process(
+                    COMMAND ${GIT_EXECUTABLE} describe --tags --exact-match --match "b[0-9]*" HEAD
+                    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                    OUTPUT_VARIABLE UI_GIT_TAG
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE UI_GIT_TAG_RES
+                    ERROR_QUIET
+                )
+                if(UI_GIT_TAG_RES EQUAL 0 AND UI_GIT_TAG MATCHES "^b[0-9]+$")
+                    set(HF_UI_VERSION "${UI_GIT_TAG}")
+                endif()
+                message(STATUS "UI: shallow clone, prebuilt UI version: ${HF_UI_VERSION}")
             endif()
-            message(STATUS "UI: shallow clone, prebuilt UI version: ${HF_UI_VERSION}")
         endif()
+    else()
+        set(HF_UI_VERSION "")
     endif()
-else()
-    set(HF_UI_VERSION "")
 endif()
 
 if(NOT "${HF_UI_VERSION}" STREQUAL "" AND NOT HF_UI_VERSION MATCHES "^[A-Za-z0-9._-]+$")
