@@ -42,6 +42,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include <cmath>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -317,6 +318,9 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_repack_v_for_wmm    = nullptr;
     cl_kernel kernel_repack_mask_for_wmm = nullptr;
 #endif
+
+    // Guards the maps and argument state of their shared kernels.
+    std::mutex mutex;
 
     // f16 Q / f16 KV
     std::map<std::pair<int, int>, cl_kernel> f16;
@@ -2499,6 +2503,7 @@ cl_program build_program_from_binary(
 bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx);
 
 std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx);
+extern std::recursive_mutex s_kernel_compile_mutex;
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);

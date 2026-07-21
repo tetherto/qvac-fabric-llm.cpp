@@ -8,8 +8,7 @@ void ggml_cl_load_kernels_argsort(ggml_backend_opencl_context *backend_ctx) {
         return;
     }
     // Serialize concurrent first-use kernel compilation (see load_cl_kernels).
-    static std::mutex s_argsort_mutex;
-    std::lock_guard<std::mutex> argsort_lock(s_argsort_mutex);
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     if (backend_ctx->kernels_loaded_argsort) {
         return;
     }

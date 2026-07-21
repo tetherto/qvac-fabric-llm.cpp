@@ -2134,11 +2134,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                                         (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && (gqa == 2 || gqa == 16));
                     if ((decode_env && decode_env[0] == '0') ||
                         backend_ctx->gpu_family != ADRENO || k->ne[2] <= 0 ||
-                        !gqa_ok || q->ne[2] % k->ne[2] != 0 ||
-                        !ggml_opencl_ensure_fa_f32_f16_vec_512(backend_ctx)) {
+                        !gqa_ok || q->ne[2] % k->ne[2] != 0) {
+                        return false;
+                    }
+                    // decode, vec + merge in their own FA_DECODE_ONLY program
+                    std::lock_guard<std::mutex> fa_lock(backend_ctx->fa.mutex);
+                    if (!ggml_opencl_ensure_fa_f32_f16_vec_512(backend_ctx)) {
                         return false;
                     }
                 } else {
+                    std::lock_guard<std::mutex> fa_lock(backend_ctx->fa.mutex);
                     return ggml_opencl_supports_fa_prefill_512(backend_ctx, op);
                 }
             }

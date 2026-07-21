@@ -16,6 +16,7 @@ struct ggml_cl_flash_attn_temp_buffer {
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backend_ctx) {
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     if (backend_ctx->fa.p8_kernels_attempted) {
         return;
     }
@@ -487,6 +488,7 @@ static void ggml_opencl_log_fa_kernel_spill(
 }
 
 static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * backend_ctx, int dk, int dv) {
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     const std::pair<int, int> dk_dv = {dk, dv};
 
     const ggml_opencl_fa_dim * cfg = nullptr;
@@ -561,6 +563,7 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
 }
 
 bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend_ctx) {
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     const std::pair<int, int> key = {512, 512};
     auto & fa = backend_ctx->fa;
     if (fa.f32_f16_q1_vec.count(key) > 0) {
@@ -620,6 +623,7 @@ bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend
 }
 
 static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context * backend_ctx, int dk, int dv, int gqa) {
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     const std::tuple<int, int, int> key = {dk, dv, gqa};
     auto & fa = backend_ctx->fa;
     if (fa.f32_f16_mq_decode.count(key) > 0 || fa.f32_f16_mq_decode_attempted.count(key) > 0 ||
@@ -684,6 +688,7 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
 
 // DK=512 prefill BM-tile
 static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, bool split) {
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     const int dk = 512;
     const int dv = 512;
     const std::pair<int, int> dk_dv = {dk, dv};
@@ -767,6 +772,7 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
 
 // Compile one (variant, dk, dv); memoised. false = compiler rejected.
 static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_ctx, int dk, int dv, ggml_opencl_fa_variant variant) {
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     const std::pair<int, int> dk_dv = {dk, dv};
 
     const ggml_opencl_fa_dim * cfg = nullptr;
@@ -1351,6 +1357,7 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
         ggml_backend_opencl_context * backend_ctx,
         int dk, int dv, int quant_bm, int quant_n_split, bool is_q8_0
 ) {
+    std::lock_guard<std::recursive_mutex> compile_lock(s_kernel_compile_mutex);
     const std::pair<int, int> dk_dv = {dk, dv};
     if (is_q8_0 && backend_ctx->fa.f32_q8_0_split.count(dk_dv)) {
         return true;
@@ -3708,6 +3715,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     }
 
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    std::lock_guard<std::mutex> fa_lock(backend_ctx->fa.mutex);
 
     const int n_q = q->ne[1];
     const int n_kv = k->ne[1];
