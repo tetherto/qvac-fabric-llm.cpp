@@ -63,7 +63,7 @@ jobs:
   ui-checks:
     name: Checks
     needs: ui-build
-    runs-on: [self-hosted, PLAYWRIGHT]
+    runs-on: qvac-ubuntu2404-x64
     continue-on-error: true
     timeout-minutes: 30
     steps:
@@ -77,6 +77,11 @@ jobs:
         id: setup
         run: npm ci
         working-directory: ui/apps/chat
+
+      - name: Install Playwright browser
+        if: ${{ always() && steps.setup.conclusion == 'success' }}
+        run: npx playwright install chromium
+        working-directory: tools/ui
 
       - name: Download built UI artifacts
         uses: actions/download-artifact@v6
@@ -107,7 +112,7 @@ jobs:
   e2e-tests:
     name: E2E Tests
     needs: ui-build
-    runs-on: [self-hosted, PLAYWRIGHT]
+    runs-on: qvac-ubuntu2404-x64
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -120,6 +125,11 @@ jobs:
         id: setup
         run: npm ci
         working-directory: ui/apps/chat
+
+      - name: Install Playwright browser
+        if: ${{ always() && steps.setup.conclusion == 'success' }}
+        run: npx playwright install chromium
+        working-directory: tools/ui
 
       - name: Download built UI artifacts
         uses: actions/download-artifact@v6
