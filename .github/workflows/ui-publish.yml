@@ -23,7 +23,7 @@ permissions:
 jobs:
   publish:
     name: Publish UI Static Output
-    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
+    runs-on: ubuntu-slim
 
     env:
       HF_BUCKET_NAME: ${{ vars.HF_BUCKET_UI_STATIC_OUTPUT }}

@@ -69,7 +69,7 @@ jobs:
   ui-checks:
     name: Checks
     needs: ui-build
-    runs-on: [self-hosted, PLAYWRIGHT]
+    runs-on: qvac-ubuntu2404-x64
     continue-on-error: true
     timeout-minutes: 30
     steps:
@@ -79,9 +79,28 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha || github.head_ref || github.ref_name }}
 
+      # The runner's npm is 10.9 and rejects this lockfile. It needs npm 11.
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
       - name: Install dependencies
         id: setup
         run: npm ci
+        working-directory: ui/apps/chat
+
+      # The chat demo helpers import ui/lib/demo, which resolves its types from its own node_modules.
+      - name: Install demo harness dependencies
+        id: setup-demo
+        if: ${{ steps.setup.conclusion == 'success' }}
+        run: npm ci
+        working-directory: ui/lib/demo
+
+      - name: Install Playwright browser
+        if: ${{ always() && steps.setup.conclusion == 'success' }}
+        run: npx playwright install chromium
         working-directory: ui/apps/chat
 
       - name: Download built UI artifacts
@@ -91,7 +110,7 @@ jobs:
           path: ui/apps/chat/dist/
 
       - name: Run type checking
-        if: ${{ always() && steps.setup.conclusion == 'success' }}
+        if: ${{ always() && steps.setup.conclusion == 'success' && steps.setup-demo.conclusion == 'success' }}
         run: npm run check
         working-directory: ui/apps/chat
 
@@ -113,7 +132,7 @@ jobs:
   e2e-tests:
     name: E2E Tests
     needs: ui-build
-    runs-on: [self-hosted, PLAYWRIGHT]
+    runs-on: qvac-ubuntu2404-x64
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -122,9 +141,21 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha || github.head_ref || github.ref_name }}
 
+      # The runner's npm is 10.9 and rejects this lockfile. It needs npm 11.
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
       - name: Install dependencies
         id: setup
         run: npm ci
+        working-directory: ui/apps/chat
+
+      - name: Install Playwright browser
+        if: ${{ always() && steps.setup.conclusion == 'success' }}
+        run: npx playwright install chromium
         working-directory: ui/apps/chat
 
       - name: Download built UI artifacts
