@@ -25,7 +25,9 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
 }
 
-void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
+// bounds_check is a literal at every call site: the caller only passes true for
+// the ragged last tile in M, so interior tiles fold the checks away entirely.
+void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const bool bounds_check, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
     if (ALIGNED != 0) {
@@ -34,7 +36,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         // ALIGNED only guarantees that K is a whole number of tiles; it says
         // nothing about M. Nothing pads A out to a whole BM tile, so the last
         // tile must still be bounded or this vector load runs past the tensor.
-        if (idx_m < p.M) {
+        if (!bounds_check || idx_m < p.M) {
             const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
             FLOAT_TYPEV8 aa = valid ? FLOAT_TYPEV8(data_a[idx]) : FLOAT_TYPEV8(0.0);
             store_a(col, k_pair,     aa[0].xy);
@@ -56,7 +58,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         // ALIGNED only guarantees that K is a whole number of tiles; it says
         // nothing about M. Nothing pads A out to a whole BM tile, so the last
         // tile must still be bounded or this vector load runs past the tensor.
-        if (idx_m < p.M) {
+        if (!bounds_check || idx_m < p.M) {
             const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_A < end_k;
             FLOAT_TYPEV4 aa = valid ? FLOAT_TYPEV4(data_a[idx]) : FLOAT_TYPEV4(0.0);
             store_a(col, k_pair,     aa.xy);
@@ -85,7 +87,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         // ALIGNED only guarantees that K is a whole number of tiles; it says
         // nothing about M. Nothing pads A out to a whole BM tile, so the last
         // tile must still be bounded or this vector load runs past the tensor.
-        if (idx_m < p.M) {
+        if (!bounds_check || idx_m < p.M) {
             FLOAT_TYPEV4 aa = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_a[idx]));
             store_a(col, k_pair,     aa.xy);
             store_a(col, k_pair + 1, aa.zw);
@@ -437,7 +439,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
                 const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
                 const uint k_pair = row * LOAD_VEC_A / 2;
                 // same M bound as the F32/F16 path
-                if (idx_m < p.M) {
+                if (!bounds_check || idx_m < p.M) {
                     FLOAT_TYPEV4 aa = FLOAT_TYPEV4(e4m3_to_fp32(data_a[idx]));
                     store_a(col, k_pair,     aa.xy);
                     store_a(col, k_pair + 1, aa.zw);
@@ -826,7 +828,9 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 }
 
 #if !defined(MUL_MAT_ID)
-void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const uint block, const uint end_k) {
+// bounds_check is a literal at every call site: the caller only passes true for
+// the ragged last tile in N, so interior tiles fold the checks away entirely.
+void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const bool bounds_check, const uint block, const uint end_k) {
 #if LOAD_VEC_B == 8
     if (ALIGNED != 0) {
         // Not supported for b_type bf16 because bf16mat2x4 does not exist
@@ -836,7 +840,7 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         // nothing about N. B is padded out to a whole BN tile only when it is
         // staged through prealloc_y, so when src1 is read in place the last
         // tile must still be bounded or this vector load runs past the tensor.
-        if (idx_n < p.N) {
+        if (!bounds_check || idx_n < p.N) {
             const bool valid = ALIGNED != ALIGNED_K_TAIL || block + row * LOAD_VEC_B < end_k;
             FLOAT_TYPEV8 bb = valid ? FLOAT_TYPEV8(data_b[idx]) : FLOAT_TYPEV8(0.0);
             buf_b[buf_idx + 0] = bb[0].xy;
@@ -859,7 +863,7 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         // nothing about N. B is padded out to a whole BN tile only when it is
         // staged through prealloc_y, so when src1 is read in place the last
         // tile must still be bounded or this vector load runs past the tensor.
-        if (idx_n < p.N) {
+        if (!bounds_check || idx_n < p.N) {
 #if defined(DATA_B_BF16)
             FLOAT_TYPEV4 bb = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_b[idx]));
 #else
@@ -887,7 +891,9 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
     }
 }
 #else
-void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint ic, const uint _ne1, const uint block, const uint end_k) {
+// bounds_check is a literal at every call site: the caller only passes true for
+// the tile straddling _ne1, so interior tiles fold the checks away entirely.
+void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint ic, const uint _ne1, const bool bounds_check, const uint block, const uint end_k) {
 #if LOAD_VEC_B == 8
     if (ALIGNED != 0) {
         // Not supported for b_type bf16 because bf16mat2x4 does not exist
@@ -895,7 +901,7 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         // ALIGNED only guarantees that K is a whole number of tiles; it says
         // nothing about the expert row count. Past _ne1 the row_ids entry is
         // unset, so this must be bounded or it becomes a wild offset into B.
-        if (ic * BN + col < _ne1) {
+        if (!bounds_check || ic * BN + col < _ne1) {
             const u16vec2 row_idx = row_ids[col];
             const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
             FLOAT_TYPEV8 bb = FLOAT_TYPEV8(data_b[idx]);
@@ -917,7 +923,7 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         // ALIGNED only guarantees that K is a whole number of tiles; it says
         // nothing about the expert row count. Past _ne1 the row_ids entry is
         // unset, so this must be bounded or it becomes a wild offset into B.
-        if (ic * BN + col < _ne1) {
+        if (!bounds_check || ic * BN + col < _ne1) {
             const u16vec2 row_idx = row_ids[col];
             const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
 #if defined(DATA_B_BF16)
