@@ -3228,6 +3228,7 @@ static void ggml_backend_rpc_device_get_props(ggml_backend_dev_t dev, struct ggm
         /* .events                = */ true,
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
+        /* .copy_stream           = */ false,
     };
 }
 

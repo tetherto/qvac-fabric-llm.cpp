@@ -163,6 +163,8 @@ extern "C" {
         bool mmap_support;
         // set_tensor_async from host memory can be ordered with the graph computation and can therefore be faster than a blocking write
         bool fast_async_host_input;
+        // dedicated copy stream for compute/transfer overlap
+        bool copy_stream;
     };
 
     // all the device properties
@@ -398,6 +400,9 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+
+    // Enable async weight prefetching to overlap CPU->GPU transfers with compute
+    GGML_API void                 ggml_backend_sched_set_prefetch_weights(ggml_backend_sched_t sched, bool enabled);
 
     //
     // Meta backend

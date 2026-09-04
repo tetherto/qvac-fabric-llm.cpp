@@ -1421,6 +1421,7 @@ static void ggml_backend_openvino_device_get_props(ggml_backend_dev_t dev, ggml_
         /* .events                = */ false,
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
+        /* .copy_stream           = */ false,
     };
 }
 
