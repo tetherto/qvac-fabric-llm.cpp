@@ -242,6 +242,9 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Preprocess a graph before scheduling, e.g. to prefetch supports_op results for all nodes so that later calls are cheap
     typedef void                         (*ggml_backend_dev_graph_preprocess_t)(ggml_backend_dev_t device, const struct ggml_cgraph * graph);
+    // Get buffer types preferred over the default for model weight placement.
+    // The result is ordered, NULL-terminated, and must be copied before the next call.
+    typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_preferred_bufts_t)(ggml_backend_dev_t device);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
