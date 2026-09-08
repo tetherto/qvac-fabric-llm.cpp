@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "repack-cutlass-blockscaled.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -148,10 +149,22 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+bool ggml_cuda_should_fuse_mul_mat_vec_q(
+        const ggml_tensor * tensor,
+        const ggml_tensor * gate,
+        const ggml_tensor * glu) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    const bool src0_repacked = src0->buffer != nullptr &&
+        ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(src0->buffer));
+    const bool gate_repacked = gate != nullptr && gate->buffer != nullptr &&
+        ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(gate->buffer));
+    if (src0_repacked || gate_repacked) {
+        return false;
+    }
+    GGML_UNUSED(glu);
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -213,6 +226,14 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
             ggml_get_src_scale(up, 0) || ggml_get_src_scale(shared_up, 0) ||
             !up->src[0]->buffer ||
             !ggml_is_quantized(up->src[0]->type)) {
+        return false;
+    }
+    // the fused MMVQ kernel reads canonical blocks: repacked weights take the unfused path
+    const auto is_repacked = [](const ggml_tensor * w) {
+        return w->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(w->buffer));
+    };
+    if (is_repacked(up->src[0]) || is_repacked(gate->src[0]) ||
+            is_repacked(shared_up->src[0]) || is_repacked(shared_gate->src[0])) {
         return false;
     }
     const ggml_tensor * input = up->src[1];
@@ -279,6 +300,13 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
         return ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
             ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
     };
+    // Repacked weights are only read through the canonical fallback, never by the fused MMQ loader.
+    const auto is_repacked = [](const ggml_tensor * x) {
+        return x->buffer && ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(x->buffer));
+    };
+    if (is_repacked(up->src[0]) || is_repacked(gate->src[0])) {
+        return false;
+    }
     const int device = ggml_cuda_get_device();
     if (!ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) || bad_padding_clear(up->src[0]) || bad_padding_clear(gate->src[0])) {
         return false;
@@ -2257,7 +2285,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0], glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
                 fusion_data.x_bias     = up_bias_tensor;
@@ -2302,7 +2330,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, gate->src[0], glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
