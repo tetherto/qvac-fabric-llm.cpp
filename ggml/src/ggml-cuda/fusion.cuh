@@ -22,7 +22,10 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const ggml_tensor * may_alias = nullptr);
 
 // whether a mat-vec node can use the fused MMVQ path
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
+bool ggml_cuda_should_fuse_mul_mat_vec_q(
+        const ggml_tensor * tensor,
+        const ggml_tensor * gate = nullptr,
+        const ggml_tensor * glu = nullptr);
 
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
