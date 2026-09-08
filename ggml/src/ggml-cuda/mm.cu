@@ -432,6 +432,21 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+bool ggml_cuda_repacked_mmvq_supported(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!ggml_cuda_cutlass_weight_supported(src0) || src1 == nullptr || dst == nullptr ||
+        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 ||
+        src1->ne[0] != src0->ne[0] || src1->ne[1] <= 0 || src1->ne[1] > MMVQ_MAX_BATCH_SIZE ||
+        src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        dst->ne[0] != src0->ne[1] || dst->ne[1] != src1->ne[1] || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    return true;
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat_canonical(
@@ -518,9 +533,12 @@ static bool ggml_cuda_mul_mat_canonical(
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
-static bool ggml_cuda_mul_mat(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        bool & scale_folded) {
+static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
+                              const ggml_tensor *                  src0,
+                              const ggml_tensor *                  src1,
+                              ggml_tensor *                        dst,
+                              bool &                               scale_folded,
+                              const ggml_cuda_cutlass_activation * activation = nullptr) {
     scale_folded = false;
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
@@ -532,7 +550,16 @@ static bool ggml_cuda_mul_mat(
         return true;
     }
 
-    const ggml_cuda_cutlass_result cutlass_result = ggml_cuda_cutlass_mul_mat(ctx, src0, src1, dst);
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (ggml_cuda_repacked_mmvq_supported(src0, src1, dst) &&
+        ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1])) {
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+        return true;
+    }
+
+    const ggml_cuda_cutlass_result cutlass_result =
+        activation != nullptr ? ggml_cuda_cutlass_mul_mat_prequantized(ctx, src0, src1, dst, *activation) :
+                                ggml_cuda_cutlass_mul_mat(ctx, src0, src1, dst);
     if (cutlass_result == ggml_cuda_cutlass_result::success) {
         return true;
     }
@@ -895,11 +922,12 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     }
 }
 
-bool ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+bool ggml_cuda_op_mul_mat(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_cutlass_activation * activation) {
     bool scale_folded = false;
     if (dst->op == GGML_OP_MUL_MAT_ID) {
         scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
-    } else if (!ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, scale_folded)) {
+    } else if (!ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, scale_folded, activation)) {
         return false;
     }
     if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {

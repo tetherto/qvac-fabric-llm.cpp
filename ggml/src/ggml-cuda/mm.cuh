@@ -2,6 +2,9 @@
 
 #include "common-context.cuh"
 
+// defined in mmq-cutlass.cuh
+struct ggml_cuda_cutlass_activation;
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
@@ -19,6 +22,7 @@ struct ggml_cuda_mm_fusion_args_host {
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
+    const void * gate_scales_linear = nullptr;
     const void * gate_bias = nullptr;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
@@ -31,7 +35,12 @@ struct ggml_cuda_mm_fusion_args_device {
 };
 
 // returns false if a matmul with a repacked weight failed
-bool ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_op_mul_mat(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_cutlass_activation * activation = nullptr);
+
+// whether MMVQ can read the repacked weight src0 directly
+bool ggml_cuda_repacked_mmvq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
