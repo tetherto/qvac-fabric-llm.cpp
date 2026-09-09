@@ -17471,6 +17471,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  256, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  513, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  512, 2, 2));
+    for (int tokens : { 64, 65, 127, 128, 129, 512, 2048 }) {
+        test_cases.emplace_back(new test_gated_delta_net(
+            GGML_TYPE_F32, 16, 128, tokens, 1, 3, false, false));
+    }
+    test_cases.emplace_back(new test_gated_delta_net(
+        GGML_TYPE_F32, 16, 128, 65, 2, 3, false, false));
+
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 32, 4, 1, 1, false, false, false, false, false, false, -20.0f, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 32, 4, 1, 1, false, true,  false, false, false, false, -20.0f, true));
 
@@ -18378,6 +18385,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 8192, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 20, 128, 1536, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 20, 128, 2048, 1));
+    // GQA (Qwen3.8-like: 16 kv heads, 48 v heads) and partial-chunk / multi-seq prefill
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 200, 2, 3));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 96, 1, 3, true));
 
     // GATED_DELTA_NET_BACK: mirrors the forward configurations above.
     // Backward only runs during training, so the sequence lengths that matter are the PP-sized ones.
