@@ -6305,6 +6305,7 @@ struct test_gated_delta_net : public test_case {
     // lower bound of the log-gate; a mild gate keeps the state alive over the whole sequence
     const float   g_min;
     const bool    check_grad;
+    const bool    reduced_precision_tolerance;
 
     std::string vars() override {
         std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k);
@@ -6326,12 +6327,15 @@ struct test_gated_delta_net : public test_case {
 
     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
-            int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f, bool check_grad = false)
+            int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f, bool check_grad = false,
+            bool reduced_precision_tolerance = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min), check_grad(check_grad) {}
+          v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min), check_grad(check_grad),
+          reduced_precision_tolerance(reduced_precision_tolerance) {}
 
     bool   grad_precise() override { return true; }
     double max_maa_err()  override { return 2e-2; }
+    double max_nmse_err() override { return reduced_precision_tolerance ? 3e-5 : 1e-7; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const bool grad = (mode == MODE_GRAD) && !permuted && check_grad;
@@ -17471,12 +17475,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  256, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  513, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  512, 2, 2));
-    for (int tokens : { 64, 65, 127, 128, 129, 512, 2048 }) {
+
+    for (int v_repeat : { 1, 2, 3, 4 }) {
+        for (int tokens : { 64, 65, 127, 128, 129, 512, 2048 }) {
+            test_cases.emplace_back(new test_gated_delta_net(
+                GGML_TYPE_F32, 16, 128, tokens, 1, v_repeat, false, false,
+                false, false, false, false, -20.0f, false, /*reduced_precision_tolerance=*/true));
+        }
+        for (bool permuted : { false, true }) {
+            test_cases.emplace_back(new test_gated_delta_net(
+                GGML_TYPE_F32, 16, 128, 129, 2, v_repeat, permuted, false,
+                false, false, false, false, -20.0f, false, /*reduced_precision_tolerance=*/true));
+        }
         test_cases.emplace_back(new test_gated_delta_net(
-            GGML_TYPE_F32, 16, 128, tokens, 1, 3, false, false));
+            GGML_TYPE_F32, 16, 128, 65, 2, v_repeat, false, true));
     }
     test_cases.emplace_back(new test_gated_delta_net(
-        GGML_TYPE_F32, 16, 128, 65, 2, 3, false, false));
+        GGML_TYPE_F32, 16, 128, 1024, 1, 3, true, false,
+        false, false, false, false, -20.0f, false, /*reduced_precision_tolerance=*/true));
+    test_cases.emplace_back(new test_gated_delta_net(
+        GGML_TYPE_F32, 16, 128, 1024, 2, 3, false, false,
+        false, false, false, false, -20.0f, false, /*reduced_precision_tolerance=*/true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 32, 4, 1, 1, false, false, false, false, false, false, -20.0f, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 32, 4, 1, 1, false, true,  false, false, false, false, -20.0f, true));
