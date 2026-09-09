@@ -17,7 +17,8 @@ extern "C" {
 // the RPC commands or the message structs. The HELLO fields are uint8_t on
 // the wire, so the value must stay <= 255.
 // 151 adds RPC_CMD_SYNCHRONIZE and the op ids of the all-reduce.
-#define RPC_PROTO_MAJOR_VERSION    151
+// 152 adds butterfly communicator rounds and round-tagged peer frames.
+#define RPC_PROTO_MAJOR_VERSION    152
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
