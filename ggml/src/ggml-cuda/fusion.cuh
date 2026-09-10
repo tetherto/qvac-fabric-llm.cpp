@@ -38,3 +38,19 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// BF16 NVFP4 MLP prefill: {gate, up} MUL_MAT -> SWIGLU -> down MUL_MAT
+struct ggml_cuda_mlp_bf16_match {
+    ggml_tensor *       first_mm   = nullptr;
+    ggml_tensor *       second_mm  = nullptr;
+    ggml_tensor *       gate_mm    = nullptr;
+    ggml_tensor *       up_mm      = nullptr;
+    ggml_tensor *       glu        = nullptr;
+    ggml_tensor *       down_mm    = nullptr;
+    const ggml_tensor * input      = nullptr;
+    const ggml_tensor * gate_scale = nullptr;
+    const ggml_tensor * up_scale   = nullptr;
+};
+
+// match the MLP starting at node i; the GLU is node i + 2 and the down projection node i + 3
+bool ggml_cuda_match_mlp_bf16(const ggml_cgraph * cgraph, int i, ggml_cuda_mlp_bf16_match & match);

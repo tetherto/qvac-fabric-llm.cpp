@@ -7,6 +7,8 @@
 #include "quantize.cuh"
 #include "convert.cuh"
 #include "repack-cutlass-blockscaled.cuh"
+#include "unary.cuh"
+
 #include <cstdint>
 
 // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
@@ -1349,6 +1351,89 @@ void quantize_mmq_fp4_cuda(
 }
 
 #ifdef GGML_CUDA_CUTLASS
+static __global__ void quantize_cutlass_nvfp4_swiglu_bf16(const nv_bfloat16 * __restrict__ gate,
+                                                          const nv_bfloat16 * __restrict__ up,
+                                                          const float * __restrict__ gate_scale,
+                                                          const float * __restrict__ up_scale,
+                                                          float * __restrict__ glu,
+                                                          void * __restrict__ vy,
+                                                          uint8_t * __restrict__ block_scales,
+                                                          float * __restrict__ row_scales,
+                                                          int64_t n_cols,
+                                                          int64_t n_cols_padded,
+                                                          bool use_smem) {
+#    if defined(BLACKWELL_MMA_AVAILABLE)
+    // row_buf stages the swiglu result in shared memory, avoiding the glu global round-trip
+    extern __shared__ float row_buf[];
+
+    const int64_t row        = blockIdx.x;
+    const int64_t row_offset = row * n_cols;
+    const float   gs         = *gate_scale;
+    const float   us         = *up_scale;
+
+    float amax = 0.0f;
+    for (int64_t col = threadIdx.x; col < n_cols; col += blockDim.x) {
+        const float gate_value = (float) gate[row_offset + col] * gs;
+        const float up_value   = (float) up[row_offset + col] * us;
+        const float value      = (float) (nv_bfloat16) (ggml_cuda_op_silu_single(gate_value) * up_value);
+        if (use_smem) {
+            row_buf[col] = value;
+        }
+        if (glu != nullptr) {
+            glu[row_offset + col] = value;
+        }
+        amax = fmaxf(amax, fabsf(value));
+    }
+
+    amax = warp_reduce_max<WARP_SIZE>(amax);
+
+    __shared__ float warp_amax[CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE];
+    const int        lane = threadIdx.x % WARP_SIZE;
+    const int        warp = threadIdx.x / WARP_SIZE;
+    if (lane == 0) {
+        warp_amax[warp] = amax;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        amax = threadIdx.x < int(CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE) ? warp_amax[lane] : 0.0f;
+        amax = warp_reduce_max<WARP_SIZE>(amax);
+        if (lane == 0) {
+            warp_amax[0]    = amax / (6.0f * 448.0f);
+            row_scales[row] = warp_amax[0];
+        }
+    }
+    __syncthreads();
+
+    const float   row_scale   = warp_amax[0];
+    const int64_t n_subblocks = n_cols_padded / QK_NVFP4_SUB;
+    for (int64_t subblock = threadIdx.x; subblock < n_subblocks; subblock += blockDim.x) {
+        const int64_t col_base = subblock * QK_NVFP4_SUB;
+        float         vals[QK_NVFP4_SUB];
+#        pragma unroll
+        for (int k = 0; k < QK_NVFP4_SUB; ++k) {
+            const int64_t col = col_base + k;
+            vals[k]           = col < n_cols ? (use_smem ? row_buf[col] : glu[row_offset + col]) : 0.0f;
+        }
+
+        uint32_t      q0;
+        uint32_t      q1;
+        const uint8_t fp8_code = quantize_nvfp4_subblock<true>(vals, row_scale, q0, q1);
+
+        uint32_t * output = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(vy) + row * (n_cols_padded / 2) +
+                                                         subblock * (QK_NVFP4_SUB / 2));
+        output[0]         = q0;
+        output[1]         = q1;
+        block_scales[ggml_cuda_cutlass_blockscaled_scale_offset(row, subblock, n_cols_padded / QK_NVFP4_SUB)] =
+            fp8_code;
+    }
+#    else
+    GGML_UNUSED_VARS(gate, up, gate_scale, up_scale, glu, vy, block_scales, row_scales, n_cols, n_cols_padded,
+                     use_smem);
+    NO_DEVICE_CODE;
+#    endif  // defined(BLACKWELL_MMA_AVAILABLE)
+}
+
 void quantize_cutlass_nvfp4_cuda(
         const float * x, void * vy, uint8_t * block_scales, float * row_scales, bool use_aligned_float8,
         int64_t n_cols, int64_t n_cols_padded, int64_t stride_row, int64_t n_rows, cudaStream_t stream) {
@@ -1362,5 +1447,40 @@ void quantize_cutlass_nvfp4_cuda(
         quantize_mmq_nvfp4<float, false, false, true><<<num_blocks, block_size, 0, stream>>>(
             x, nullptr, vy, row_scales, n_cols, stride_row, 0, 0, n_cols_padded, n_rows, 1, 0, block_scales);
     }
+}
+
+void quantize_cutlass_nvfp4_swiglu_bf16_cuda(const nv_bfloat16 * gate,
+                                             const nv_bfloat16 * up,
+                                             const float *       gate_scale,
+                                             const float *       up_scale,
+                                             float *             glu,
+                                             void *              vy,
+                                             uint8_t *           block_scales,
+                                             float *             row_scales,
+                                             int64_t             n_cols,
+                                             int64_t             n_cols_padded,
+                                             int64_t             n_rows,
+                                             cudaStream_t        stream) {
+    GGML_ASSERT(n_cols % QK_NVFP4 == 0 && n_cols_padded >= n_cols && n_cols_padded % 128 == 0);
+    GGML_ASSERT(n_cols > 0 && (uint64_t) n_cols <= SIZE_MAX / sizeof(float));
+    const size_t row_bytes = (size_t) n_cols * sizeof(float);
+    const size_t smpbo     = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+    // 1KB margin: max dynamic smem is smpbo minus the kernel's static shared usage
+    const bool   use_smem  = row_bytes + 1024 <= smpbo;
+    GGML_ASSERT(glu != nullptr || use_smem);
+    if (use_smem) {
+        static size_t smem_configured[GGML_CUDA_MAX_DEVICES] = {};
+        const int     id = ggml_cuda_get_device();
+        if (smem_configured[id] < row_bytes) {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                quantize_cutlass_nvfp4_swiglu_bf16, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) row_bytes));
+            smem_configured[id] = row_bytes;
+        }
+    }
+    CUDA_CHECK(
+        cudaMemsetAsync(block_scales, 0, (size_t) GGML_PAD(n_rows, 128) * (n_cols_padded / QK_NVFP4_SUB), stream));
+    quantize_cutlass_nvfp4_swiglu_bf16<<<(unsigned) n_rows, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, use_smem ? row_bytes : 0,
+                                         stream>>>(
+        gate, up, gate_scale, up_scale, glu, vy, block_scales, row_scales, n_cols, n_cols_padded, use_smem);
 }
 #endif
