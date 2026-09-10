@@ -929,6 +929,72 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     return is_ok;
 }
 
+bool ggml_cuda_match_mlp_bf16(const ggml_cgraph * cgraph, int i, ggml_cuda_mlp_bf16_match & match) {
+    match = {};
+    static const bool disable =
+        getenv("GGML_CUDA_DISABLE_MLP_BF16_FP4") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_MLP_BF16_FP4")) != 0;
+    if (disable || i + 3 >= cgraph->n_nodes) {
+        return false;
+    }
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || cgraph->nodes[i]->src[1] == nullptr ||
+        ggml_nrows(cgraph->nodes[i]->src[1]) <= MMVQ_MAX_BATCH_SIZE) {
+        return false;
+    }
+
+    const ggml_op ops[] = {
+        GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT,
+    };
+    const int out_nodes[] = { i + 3 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, out_nodes, 1)) {
+        return false;
+    }
+
+    ggml_tensor * mm0  = cgraph->nodes[i];
+    ggml_tensor * mm1  = cgraph->nodes[i + 1];
+    ggml_tensor * glu  = cgraph->nodes[i + 2];
+    ggml_tensor * down = cgraph->nodes[i + 3];
+
+    // the weight scales ride on the mul_mat_ext nodes (src[2]); the SWIGLU packing applies one scalar per
+    // projection, the down scale stays on the generic epilogue. the activation scale (src[3]) is a quantization
+    // hint that the CUDA mul_mat paths do not read (they quantize with per-row scales), so it is ignored here too.
+    const auto projection_scale = [](const ggml_tensor * mm) -> const ggml_tensor * {
+        if (mm->src[0] == nullptr || mm->src[0]->type != GGML_TYPE_NVFP4 || !ggml_cuda_mm_weight_scale_fusable(mm)) {
+            return nullptr;
+        }
+        return ggml_get_src_scale(mm, 0);
+    };
+    const ggml_tensor * scale0 = projection_scale(mm0);
+    const ggml_tensor * scale1 = projection_scale(mm1);
+    if (scale0 == nullptr || scale1 == nullptr || mm0->src[1] != mm1->src[1] ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || down->src[1] != glu || down->src[0] == nullptr ||
+        down->src[0]->type != GGML_TYPE_NVFP4) {
+        return false;
+    }
+
+    if (glu->src[0] == mm0 && glu->src[1] == mm1) {
+        match.gate_mm    = mm0;
+        match.gate_scale = scale0;
+        match.up_mm      = mm1;
+        match.up_scale   = scale1;
+    } else if (glu->src[0] == mm1 && glu->src[1] == mm0) {
+        match.gate_mm    = mm1;
+        match.gate_scale = scale1;
+        match.up_mm      = mm0;
+        match.up_scale   = scale0;
+    } else {
+        return false;
+    }
+
+    match.first_mm  = mm0;
+    match.second_mm = mm1;
+    match.glu       = glu;
+    match.down_mm   = down;
+    match.input     = mm0->src[1];
+
+    const int materialized_nodes[] = { i + 2 };
+    return ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, materialized_nodes, 1);
+}
+
 // The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
 // 31 nodes, so k <= 15; larger values use the per-operation path.
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
