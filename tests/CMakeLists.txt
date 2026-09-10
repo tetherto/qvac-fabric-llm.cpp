@@ -267,6 +267,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # the downstream MTP and Hadamard saver tests reach llama internals that carry no LLAMA_API
+    # (llama_model_saver, llama_model::get_tensor, llama_context::get_sched), which llama.dll does not export
+    target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_INTERNALS)
+    llama_test(test-llama-archs NAME test-mtp-shared-cpu ARGS --mtp-shared-cpu)
+    if (GGML_CUDA)
+        llama_test(test-llama-archs NAME test-mtp-shared ARGS --mtp-shared)
+    endif()
+endif()
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
