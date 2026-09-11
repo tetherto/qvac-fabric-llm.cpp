@@ -18,9 +18,10 @@ extern "C" {
 // the wire, so the value must stay <= 255.
 // 151 adds RPC_CMD_SYNCHRONIZE and the op ids of the all-reduce.
 // 152 adds butterfly communicator rounds and round-tagged peer frames.
+// 152.1 adds the 2d set_tensor hash command.
 #define RPC_PROTO_MAJOR_VERSION    152
-#define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    0
+#define RPC_PROTO_MINOR_VERSION    1
+#define RPC_PROTO_PATCH_VERSION    2
 
 #ifdef  __cplusplus
 static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
