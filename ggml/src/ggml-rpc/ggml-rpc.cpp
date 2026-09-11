@@ -90,6 +90,7 @@ enum rpc_cmd {
     RPC_CMD_COMM_ALLREDUCE,
     RPC_CMD_COMM_FREE,
     RPC_CMD_SYNCHRONIZE,
+    RPC_CMD_SET_TENSOR_2D_HASH,
     RPC_CMD_COUNT,
 };
 
@@ -121,11 +122,12 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
         case RPC_CMD_SYNCHRONIZE:       return "SYNCHRONIZE";
+        case RPC_CMD_SET_TENSOR_2D_HASH: return "SET_TENSOR_2D_HASH";
         default:                        return "UNKNOWN";
     }
 }
 
-// Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
+// Try a hash lookup first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 
 // Maximum number of graphs cached per device; client and server must use the same value
@@ -280,6 +282,15 @@ struct rpc_msg_tensor_2d_req {
     uint64_t stride;
 };
 
+struct rpc_msg_set_tensor_2d_hash_req {
+    rpc_tensor tensor;
+    uint64_t offset;
+    uint64_t size;
+    uint64_t n_copies;
+    uint64_t stride;
+    uint64_t hash;
+};
+
 struct rpc_msg_comm_init_req {
     uint32_t device;
     uint32_t rank;
@@ -351,6 +362,7 @@ RPC_MSG_TYPES(RPC_CMD_BUFFER_CLEAR,      rpc_msg_buffer_clear_req,      void);
 RPC_MSG_TYPES(RPC_CMD_INIT_TENSOR,       rpc_msg_init_tensor_req,       void);
 RPC_MSG_TYPES(RPC_CMD_MEMSET_TENSOR,     rpc_msg_memset_tensor_req,     void);
 RPC_MSG_TYPES(RPC_CMD_SET_TENSOR_HASH,   rpc_msg_set_tensor_hash_req,   rpc_msg_set_tensor_hash_rsp);
+RPC_MSG_TYPES(RPC_CMD_SET_TENSOR_2D_HASH, rpc_msg_set_tensor_2d_hash_req, rpc_msg_set_tensor_hash_rsp);
 RPC_MSG_TYPES(RPC_CMD_GET_TENSOR,        rpc_msg_get_tensor_req,        std::vector<uint8_t>);
 RPC_MSG_TYPES(RPC_CMD_GET_TENSOR_2D,     rpc_msg_tensor_2d_req,         std::vector<uint8_t>);
 RPC_MSG_TYPES(RPC_CMD_COPY_TENSOR,       rpc_msg_copy_tensor_req,       rpc_msg_copy_tensor_rsp);
@@ -1336,6 +1348,22 @@ static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, 
     for (size_t i = 0; i < n_copies; i++) {
         memcpy(dest + i*size, (const char *)data + i*stride_data, size);
     }
+    if (data_size > HASH_THRESHOLD) {
+        rpc_msg_set_tensor_2d_hash_req request;
+        request.tensor   = rpc_tensor;
+        request.offset   = offset;
+        request.size     = size;
+        request.n_copies = n_copies;
+        request.stride   = stride_tensor;
+        request.hash     = fnv_hash(dest, data_size);
+        rpc_msg_set_tensor_hash_rsp response;
+        bool status = ctx->cmd_queue->submit_rpc_sync(RPC_CMD_SET_TENSOR_2D_HASH, &request, sizeof(request), &response,
+                                                      sizeof(response));
+        RPC_STATUS_ASSERT(status);
+        if (response.result) {
+            return;
+        }
+    }
     bool status = ctx->cmd_queue->submit_rpc(RPC_CMD_SET_TENSOR_2D, input.data(), input.size());
     RPC_STATUS_ASSERT(status);
 }
@@ -2030,6 +2058,7 @@ public:
     bool set_tensor(socket_ptr sock, uint64_t input_size);
     bool set_tensor_2d(const std::vector<uint8_t> & input);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
+    bool set_tensor_2d_hash(const rpc_msg_set_tensor_2d_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
@@ -2389,6 +2418,16 @@ bool rpc_server::set_tensor_2d(const std::vector<uint8_t> & input) {
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, request.offset,
             rpc_log_format_size(request.size).c_str(), request.n_copies, request.stride);
 
+    const uint64_t data_size = request.size*request.n_copies;
+    if (cache_dir && data_size > HASH_THRESHOLD) {
+        uint64_t hash = fnv_hash((const uint8_t *) data, data_size);
+        char hash_str[17];
+        snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
+        fs::path cache_file = fs::path(cache_dir) / hash_str;
+        std::ofstream ofs(cache_file, std::ios::binary);
+        ofs.write((const char *) data, data_size);
+        GGML_LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
+    }
     ggml_backend_tensor_set_2d(tensor, data, request.offset, request.size, request.n_copies, request.stride, request.size);
     return true;
 }
@@ -2437,6 +2476,41 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         return false;
     }
     ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
+    response.result = 1;
+    return true;
+}
+
+bool rpc_server::set_tensor_2d_hash(
+        const rpc_msg_set_tensor_2d_hash_req & request, rpc_msg_set_tensor_hash_rsp & response) {
+    sync_all_backends();
+    size_t data_size;
+    if (request.n_copies == 0 || request.size == 0 ||
+        request.size > SIZE_MAX || request.n_copies > SIZE_MAX ||
+        !checked_mul_size((size_t) request.size, (size_t) request.n_copies, data_size)) {
+        return false;
+    }
+
+    std::vector<uint8_t> cached_file;
+    if (!get_cached_file(request.hash, cached_file) || cached_file.size() != data_size) {
+        response.result = 0;
+        return true;
+    }
+
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (tensor == nullptr || tensor->buffer == nullptr) {
+        GGML_LOG_ERROR("[%s] error deserializing tensor\n", __func__);
+        return false;
+    }
+    LOG_DBG("[%s] buffer: %p, data: %p, offset: %" PRIu64 ", size: %" PRIu64 ", n_copies: %" PRIu64 ", stride: %" PRIu64 ", hash: %" PRIx64 "\n",
+            __func__, (void *) tensor->buffer, tensor->data, request.offset, request.size, request.n_copies,
+            request.stride, request.hash);
+
+    if (!rpc_check_region(__func__, tensor, request.offset, request.size, request.n_copies, request.stride)) {
+        return false;
+    }
+
+    ggml_backend_tensor_set_2d(tensor, cached_file.data(), request.offset, request.size, request.n_copies,
+                               request.stride, request.size);
     response.result = 1;
     return true;
 }
@@ -3143,6 +3217,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_INIT_TENSOR:       ok = rpc_serve<RPC_CMD_INIT_TENSOR>      (sock, server, &rpc_server::init_tensor) && send_msg(sock, nullptr, 0); break;
                 case RPC_CMD_MEMSET_TENSOR:     ok = rpc_serve<RPC_CMD_MEMSET_TENSOR>    (sock, server, &rpc_server::memset_tensor) && send_msg(sock, nullptr, 0); break;
                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
+                case RPC_CMD_SET_TENSOR_2D_HASH: ok = rpc_serve<RPC_CMD_SET_TENSOR_2D_HASH>(sock, server, &rpc_server::set_tensor_2d_hash); break;
                 case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
                 case RPC_CMD_GET_TENSOR_2D:     ok = rpc_serve<RPC_CMD_GET_TENSOR_2D>    (sock, server, &rpc_server::get_tensor_2d);     break;
                 case RPC_CMD_COPY_TENSOR:       ok = rpc_serve<RPC_CMD_COPY_TENSOR>      (sock, server, &rpc_server::copy_tensor);       break;
