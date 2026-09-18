@@ -506,7 +506,7 @@ struct ggml_backend_opencl_context {
     size_t alignment;
     size_t global_mem_size;
     size_t max_alloc_size;
-    cl_ulong local_mem_size;
+    cl_ulong local_mem_size = 0;                 // CL_DEVICE_LOCAL_MEM_SIZE (0 = unknown)
     size_t max_workgroup_size;
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
@@ -517,7 +517,9 @@ struct ggml_backend_opencl_context {
     bool disable_fusion;
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
-    bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
+    bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head); cleared when the 64x16 launch exceeds a kernel's cap
+    cl_ulong f16_mrow_static_local = 0;          // CL_KERNEL_LOCAL_MEM_SIZE of the mrow kernels, on top of the per-launch activation buffer
+    bool wide_gemv_wg_ok = true;                 // every tiled/o4 lm_head GEMV kernel accepts the {64,4,1} launch on this device (checked at creation)
     int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
 
     // ragged moe, use int to directly pass to kernel
@@ -2546,6 +2548,12 @@ bool use_adreno_moe_kernels(const ggml_backend_opencl_context * backend_ctx, con
 bool enable_adreno_trans_weight(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q6k_tiled(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q4k_tiled(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
+bool q6k_gemv_o4_enabled(const ggml_backend_opencl_context * backend_ctx);
+bool q4k_gemv_o4_enabled(const ggml_backend_opencl_context * backend_ctx);
+bool adreno_e031_47_compiler(const ggml_backend_opencl_context * backend_ctx);
+bool kernel_fits_workgroup(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, const char * name, size_t needed);
+void check_wide_gemv_workgroup(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, const char * name);
+void check_f16_mrow_kernel(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, const char * name);
 bool enable_adreno_trans_weight_q5_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_flat_gemv_for_large_m_q4_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_flat_gemv_for_large_m_q6_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);

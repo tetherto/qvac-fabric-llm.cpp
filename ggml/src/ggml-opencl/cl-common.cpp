@@ -720,14 +720,55 @@ bool enable_adreno_trans_weight(const ggml_backend_opencl_context *backend_ctx, 
     return ((elem_num < 128 * 1024 * 1024) && adreno_kernel && shape_ok);  // max element num: 2**27
 }
 
+// Whether the tiled/o4 lm_head GEMV variants can be launched at all on this
+// device (see check_wide_gemv_workgroup). Not overridable: a variant that does
+// not fit aborts in clEnqueueNDRangeKernel.
+static inline bool wide_gemv_usable(const ggml_backend_opencl_context *backend_ctx) {
+    return backend_ctx && backend_ctx->wide_gemv_wg_ok;
+}
+
+// Default for the o4 lm_head/embed GEMV variants: off on the E031.47 compiler
+// (see adreno_e031_47_compiler), where the Galaxy S25 Ultra aborted in
+// clEnqueueNDRangeKernel on the q6_K variant during decode. Those devices keep
+// the 2-output kernels the 10549 line shipped, unless the tiled layout below
+// takes the weight. The GGML_OPENCL_{Q4K,Q6K}_GEMV_O4 knobs still force o4 on.
+static inline bool wide_gemv_default_on(const ggml_backend_opencl_context *backend_ctx) {
+    return wide_gemv_usable(backend_ctx) && !adreno_e031_47_compiler(backend_ctx);
+}
+
+// Unlike o4, the tiled layout stays on with the E031.47 compiler, as upstream
+// has it: upstream b12859 runs it on a Galaxy S25 (Adreno 830, E031.47.18.36)
+// at every decode step. With the 2-output fallback, which reads the long-vocab
+// lm_head through the texture cache, that phone decoded about 20% slower than
+// upstream on every model with a q6_K lm_head (llama 1B Q4_0 tg128: 47 against
+// 59 tok/s) and at the same speed on Q8_0 models.
 static inline bool tiled_gemv_default_on(const ggml_backend_opencl_context *backend_ctx) {
-    return backend_ctx && (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
-                           backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
+    return wide_gemv_usable(backend_ctx) &&
+           (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+            backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
+}
+
+// o4 lm_head/embed GEMV (default on where wide_gemv_default_on; forced either
+// way by GGML_OPENCL_{Q6K,Q4K}_GEMV_O4: =0 off, else on).
+bool q6k_gemv_o4_enabled(const ggml_backend_opencl_context *backend_ctx) {
+    static const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_O4");
+    if (e && e[0] != '\0') {
+        return e[0] != '0' && wide_gemv_usable(backend_ctx);
+    }
+    return wide_gemv_default_on(backend_ctx);
+}
+
+bool q4k_gemv_o4_enabled(const ggml_backend_opencl_context *backend_ctx) {
+    static const char * e = std::getenv("GGML_OPENCL_Q4K_GEMV_O4");
+    if (e && e[0] != '\0') {
+        return e[0] != '0' && wide_gemv_usable(backend_ctx);
+    }
+    return wide_gemv_default_on(backend_ctx);
 }
 static inline bool q6k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ctx) {
     static const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_TILED");
     if (e && e[0] != '\0') {
-        return e[0] != '0';
+        return e[0] != '0' && wide_gemv_usable(backend_ctx);
     }
     return tiled_gemv_default_on(backend_ctx);
 }
@@ -742,7 +783,7 @@ static inline bool q4k_gemv_tiled_enabled(const ggml_backend_opencl_context *bac
     }
     static const char * e = std::getenv("GGML_OPENCL_Q4K_GEMV_TILED");
     if (e && e[0] != '\0') {
-        return e[0] != '0';
+        return e[0] != '0' && wide_gemv_usable(backend_ctx);
     }
     return tiled_gemv_default_on(backend_ctx);
 }
@@ -957,6 +998,53 @@ std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * ba
 }
 
 std::recursive_mutex s_kernel_compile_mutex;
+
+// The Qualcomm E031.47 compiler (Adreno 830 on the Galaxy S25 Ultra) rejects
+// the wide decode GEMV launches at clEnqueueNDRangeKernel that E031.50 (Adreno
+// 840) accepts, and needed the trans4_ns nibble-packing workaround (c4277689f).
+// The wide variants default off on it; the env knobs still force them on.
+bool adreno_e031_47_compiler(const ggml_backend_opencl_context *backend_ctx) {
+    return backend_ctx && backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+           backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+           backend_ctx->adreno_cl_compiler_version.major == 47;
+}
+
+// A compiler can give a kernel a smaller work-group cap than the launch it is
+// written for (register and private-memory pressure differ per driver);
+// enqueueing it then fails and CL_CHECK aborts the process in the middle of
+// decode. Checked once at creation so the dispatch can stay on a kernel that
+// fits. Returns false, after logging, when `needed` work-items do not fit.
+bool kernel_fits_workgroup(ggml_backend_opencl_context *backend_ctx, cl_kernel kernel, const char *name, size_t needed) {
+    size_t cap = 0;
+    cl_int err = clGetKernelWorkGroupInfo(kernel, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(cap), &cap, NULL);
+    if (err != CL_SUCCESS || cap < needed) {
+        GGML_LOG_WARN("ggml_opencl: %s: work-group cap %zu < %zu (err %d), not using it\n", name, cap, needed, err);
+        return false;
+    }
+    return true;
+}
+
+// The tiled and o4 lm_head/embed GEMV kernels launch 64x4 work-items per group,
+// like the 2-output kernel they replace; keep the dispatch on the 2-output kernels
+// when a variant would not fit.
+void check_wide_gemv_workgroup(ggml_backend_opencl_context *backend_ctx, cl_kernel kernel, const char *name) {
+    if (!kernel_fits_workgroup(backend_ctx, kernel, name, 64 * 4)) {
+        backend_ctx->wide_gemv_wg_ok = false;
+    }
+}
+
+// The multi-row f16 decode GEMV launches 64 x MROW(16) = 1024 work-items per
+// group and stages the activation column in __local; the dispatch falls back to
+// the 1-row kernel when a variant does not fit.
+void check_f16_mrow_kernel(ggml_backend_opencl_context *backend_ctx, cl_kernel kernel, const char *name) {
+    if (!kernel_fits_workgroup(backend_ctx, kernel, name, 64 * 16)) {
+        backend_ctx->f16_mrow = false;
+    }
+    cl_ulong local_bytes = 0;
+    if (clGetKernelWorkGroupInfo(kernel, backend_ctx->device, CL_KERNEL_LOCAL_MEM_SIZE, sizeof(local_bytes), &local_bytes, NULL) == CL_SUCCESS) {
+        backend_ctx->f16_mrow_static_local = std::max(backend_ctx->f16_mrow_static_local, local_bytes);
+    }
+}
 
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     if (backend_ctx->kernels_loaded) {

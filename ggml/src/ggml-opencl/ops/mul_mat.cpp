@@ -617,6 +617,11 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r4 = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow_r4", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8 = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow_h8", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8r2 = clCreateKernel(prog, "kernel_mul_mat_f16_f32_mrow_h8r2", &err), err));
+        check_f16_mrow_kernel(backend_ctx, backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow,      "kernel_mul_mat_f16_f32_mrow");
+        check_f16_mrow_kernel(backend_ctx, backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r2,   "kernel_mul_mat_f16_f32_mrow_r2");
+        check_f16_mrow_kernel(backend_ctx, backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_r4,   "kernel_mul_mat_f16_f32_mrow_r4");
+        check_f16_mrow_kernel(backend_ctx, backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8,   "kernel_mul_mat_f16_f32_mrow_h8");
+        check_f16_mrow_kernel(backend_ctx, backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow_h8r2, "kernel_mul_mat_f16_f32_mrow_h8r2");
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -3481,8 +3486,14 @@ static void ggml_cl_mv_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
         // staged once in __local. ne00<=8192 bounds the LDS. The mrow WG
         // is 64 x MROW = 1024 work-items (> Intel's 512 max) and reduces
         // within a 64-wide subgroup, so skip on Intel.
+        // The staged activation column is a per-launch __local buffer of
+        // ne00 floats (rounded up to float4) on top of the kernel's own
+        // static allocation; a launch that exceeds the device's local
+        // memory fails at enqueue, so size it against CL_DEVICE_LOCAL_MEM_SIZE.
+        const cl_ulong mrow_local_bytes = sizeof(float) * ((ne00 + 3) / 4 * 4) + backend_ctx->f16_mrow_static_local;
+        const bool mrow_local_fits = backend_ctx->local_mem_size == 0 || mrow_local_bytes <= backend_ctx->local_mem_size;
         if (backend_ctx->f16_mrow && backend_ctx->gpu_family != INTEL &&
-            backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow != nullptr &&
+            backend_ctx->mul_mat.kernel_mul_mat_f16_f32_mrow != nullptr && mrow_local_fits &&
             ne00 >= 128 && ne01 >= 8 && ne00 % 4 == 0 && ne00 <= 8192) {
             // The register-blocked / half8 variants cast the src0 row pointer to
             // half4 / half8 (8- and 16-byte loads) with no scalar fallback inside
