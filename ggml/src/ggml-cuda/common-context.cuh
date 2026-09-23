@@ -193,6 +193,7 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+    uint64_t mlp_fusion_count = 0;
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
