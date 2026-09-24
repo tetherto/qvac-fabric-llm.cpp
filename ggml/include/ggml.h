@@ -268,6 +268,7 @@ extern "C" {
         GGML_TYPE_PQ3_0_64  = 49, // PolarQuant 3-bit (Stage 1 only), block=64  (3.25 bpw)
         GGML_TYPE_PQ4_0     = 50, // PolarQuant 4-bit (Stage 1 only), block=128 (4.125 bpw)
         GGML_TYPE_PQ4_0_64  = 51, // PolarQuant 4-bit (Stage 1 only), block=64  (4.25 bpw)
+        GGML_TYPE_PQ2_0   = 142, // 2 bits, group 128
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -327,6 +328,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PQ2_0   = 141, // except 1d tensors
     };
 
     // available tensor operations:
