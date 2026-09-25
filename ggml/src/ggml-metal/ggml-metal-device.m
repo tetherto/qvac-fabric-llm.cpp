@@ -1668,8 +1668,8 @@ static bool ggml_metal_supports_mul_mat_op(
         bool src0_f16_has_mv,
         bool mm_path) {
     if (!has_simdgroup_reduction ||
-        op->src[0]->type == GGML_TYPE_TQ1_0 ||
-        op->src[0]->type == GGML_TYPE_PTQ1_0) {
+        ggml_is_tbq_or_pq(op->src[0]->type) ||
+        op->src[0]->type == GGML_TYPE_TQ1_0) {
         return false;
     }
 
@@ -1718,6 +1718,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q1_0:
                 case GGML_TYPE_Q2_0:
+                case GGML_TYPE_PQ2_0:
+                case GGML_TYPE_PTQ1_0:
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
@@ -1733,6 +1735,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
             switch (tdst) {
                 case GGML_TYPE_F32:
                 case GGML_TYPE_F16:
+                case GGML_TYPE_PTQ1_0:
                     return true;
                 default:
                     return false;
@@ -1747,6 +1750,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
             }
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -2288,8 +2293,22 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                 return false;
             }
-            if (op->src[0]->type == GGML_TYPE_PQ2_0 || op->src[0]->type == GGML_TYPE_PTQ1_0) {
-                return false;
+            if (ggml_metal_op_mul_mat_use_fwht(op, dev->props.max_theadgroup_memory_size)) {
+                if (!has_simdgroup_reduction) {
+                    return false;
+                }
+
+                const int64_t n = op->src[1]->ne[0];
+                int nth = n >= GGML_METAL_FWHT_TG_MIN_N ? GGML_METAL_FWHT_TG_NT : 0;
+
+                struct ggml_metal_pipeline_with_params pipeline =
+                    ggml_metal_library_get_pipeline_fwht(dev->library, n, op->src[1]->type, nth);
+                if (nth != 0 && (!pipeline.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nth)) {
+                    nth = GGML_METAL_FWHT_TG_NT_FALLBACK;
+                    pipeline = ggml_metal_library_get_pipeline_fwht(dev->library, n, op->src[1]->type, nth);
+                }
+
+                return pipeline.pipeline && (nth == 0 || ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= nth);
             }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
                 return false;
@@ -2309,9 +2328,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
         case GGML_OP_MUL_MAT_ID:
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
-                return false;
-            }
-            if (op->src[0]->type == GGML_TYPE_PQ2_0 || op->src[0]->type == GGML_TYPE_PTQ1_0) {
                 return false;
             }
             if (ggml_is_tbq_or_pq(op->src[0]->type)) {
@@ -2334,9 +2350,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
                    ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
         case GGML_OP_GET_ROWS:
-            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_PQ2_0 &&
-                   op->src[0]->type != GGML_TYPE_PTQ1_0;
+            return op->src[0]->type != GGML_TYPE_TQ1_0;
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {
