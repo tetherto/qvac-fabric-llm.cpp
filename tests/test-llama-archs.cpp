@@ -323,7 +323,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_HY_V4_FLASH
             || arch == LLM_ARCH_XING4_0) {
         n_embd = 128;
-        n_head = 1;
+        // The tensor-parallel Meta fixture uses two devices. Give GLM5 one
+        // attention head per device so its head-sharded MLA tensors remain
+        // split on the same batch axis after reshape and permute.
+        n_head = arch == LLM_ARCH_GLM5_NEXT ? 2 : 1;
         n_ff   = 192;
         if (arch == LLM_ARCH_MISTRAL_LARGE4) {
             n_layer = 4; // cover NoPE, shared indexer and KV sharing layers
