@@ -1072,6 +1072,7 @@ struct llama_model {
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;
     bool no_host()  const;
+    bool training() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
