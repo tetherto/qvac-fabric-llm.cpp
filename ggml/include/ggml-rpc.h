@@ -21,12 +21,13 @@ extern "C" {
 // 152.1 adds RPC_CMD_SET_TENSOR_2D_HASH.
 // 153 keeps the numbers of this line exactly 30 above the majors of the
 //     b12859 line, so a bump picked from there becomes +30.
+// 154 adds cache flags to SET_TENSOR and SET_TENSOR_2D.
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    153
-#define RPC_PROTO_MINOR_VERSION    1
-#define RPC_PROTO_PATCH_VERSION    2
+#define RPC_PROTO_MAJOR_VERSION    154
+#define RPC_PROTO_MINOR_VERSION    0
+#define RPC_PROTO_PATCH_VERSION    0
 
 #ifdef  __cplusplus
 static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
