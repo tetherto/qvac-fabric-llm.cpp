@@ -885,6 +885,9 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    // the context's Hadamard maps: the model's plus a target's whose tensors are borrowed through ctx_other
+    // nullptr: the model's own
+    const llama_hadamard * hdmd = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
