@@ -2157,6 +2157,32 @@ private:
     void sync_all_backends();
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
+    // Backend tensor extras (e.g. OpenCL's per-tensor device handles and re-laid-out weights)
+    // live in tensor->extra, but every command deserializes a fresh tensor. Keep them server-side.
+    struct extra_key {
+        ggml_backend_buffer_t buffer;
+        void *                data;
+        int32_t               type;
+        int64_t               ne[GGML_MAX_DIMS];
+        size_t                nb[GGML_MAX_DIMS];
+        bool operator==(const extra_key & o) const {
+            return buffer == o.buffer && data == o.data && type == o.type &&
+                   memcmp(ne, o.ne, sizeof(ne)) == 0 && memcmp(nb, o.nb, sizeof(nb)) == 0;
+        }
+    };
+    struct extra_key_hash {
+        size_t operator()(const extra_key & k) const {
+            size_t h = std::hash<const void *>()(k.buffer) ^ (std::hash<const void *>()(k.data) << 1) ^ ((size_t) k.type << 7);
+            for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                h = h * 1099511628211ull ^ (size_t) k.ne[i] ^ (k.nb[i] << 3);
+            }
+            return h;
+        }
+    };
+    static extra_key make_extra_key(const ggml_tensor * t);
+    void attach_extra(ggml_tensor * t);
+    void remember_extra(const ggml_tensor * t);
+    void forget_extras(ggml_backend_buffer_t buffer);
 
 
     // One direct peer connection per recursive-doubling round.
@@ -2181,6 +2207,8 @@ private:
     std::string bind_host;
     const char * cache_dir;
     std::unordered_set<ggml_backend_buffer_t> buffers;
+    std::unordered_map<extra_key, void *, extra_key_hash> tensor_extras;
+    std::unordered_map<ggml_backend_buffer_t, bool> buffer_uses_extras;
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
     std::vector<comm_state> comm_states;
@@ -2307,6 +2335,7 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
             entry.second.graph = nullptr;
         }
     }
+    forget_extras(buffer);
     ggml_backend_buffer_free(buffer);
     buffers.erase(buffer);
     return true;
@@ -2336,6 +2365,61 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
             rpc_log_format_size(request.size).c_str(), request.value);
     ggml_backend_tensor_memset(tensor, request.value, request.offset, request.size);
     return true;
+}
+
+rpc_server::extra_key rpc_server::make_extra_key(const ggml_tensor * t) {
+    extra_key k {};
+    k.buffer = t->buffer;
+    k.data   = t->data;
+    k.type   = t->type;
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        k.ne[i] = t->ne[i];
+        k.nb[i] = t->nb[i];
+    }
+    return k;
+}
+
+// Give a freshly deserialized tensor the extra its backend created for it earlier, or create it
+// once with the buffer's init_tensor. Backends whose init_tensor leaves extra unset are skipped.
+void rpc_server::attach_extra(ggml_tensor * t) {
+    if (t->buffer == nullptr || t->data == nullptr || t->buffer->iface.init_tensor == nullptr) {
+        return;
+    }
+    auto uses = buffer_uses_extras.find(t->buffer);
+    if (uses != buffer_uses_extras.end() && !uses->second) {
+        return;
+    }
+    const extra_key key = make_extra_key(t);
+    auto it = tensor_extras.find(key);
+    if (it != tensor_extras.end()) {
+        t->extra = it->second;
+        return;
+    }
+    // View relationships are resolved later (graph_compute); initialize as a standalone tensor.
+    ggml_tensor * view_src = t->view_src;
+    t->view_src = nullptr;
+    t->buffer->iface.init_tensor(t->buffer, t);
+    t->view_src = view_src;
+    if (uses == buffer_uses_extras.end()) {
+        buffer_uses_extras[t->buffer] = t->extra != nullptr;
+    }
+    if (t->extra != nullptr) {
+        tensor_extras[key] = t->extra;
+    }
+}
+
+// set_tensor may replace the extra (e.g. OpenCL re-lays out quantized weights); keep the new one.
+void rpc_server::remember_extra(const ggml_tensor * t) {
+    if (t->extra != nullptr && t->buffer != nullptr) {
+        tensor_extras[make_extra_key(t)] = t->extra;
+    }
+}
+
+void rpc_server::forget_extras(ggml_backend_buffer_t buffer) {
+    buffer_uses_extras.erase(buffer);
+    for (auto it = tensor_extras.begin(); it != tensor_extras.end();) {
+        it = it->first.buffer == buffer ? tensor_extras.erase(it) : std::next(it);
+    }
 }
 
 // rejects the values that ggml_new_tensor or the backends would assert on
@@ -2405,6 +2489,7 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
         result->data = ggml_backend_buffer_get_base(result->buffer);
     }
     ggml_set_name(result, tensor->name);
+    attach_extra(result);
     return result;
 }
 
@@ -2443,6 +2528,20 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
         ofs.write((const char *)data.data(), size);
         LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
         ggml_backend_tensor_set(tensor, data.data(), offset, size);
+        remember_extra(tensor);
+        return true;
+    }
+
+    // Backends with tensor extras (e.g. OpenCL) re-lay out a quantized tensor from the whole source on each
+    // set_tensor, so a chunk would be taken for the whole tensor. Write the data in one call, as before the
+    // chunked path (#29413).
+    if (tensor->extra != nullptr) {
+        std::vector<uint8_t> data(size);
+        if (!sock->recv_data(data.data(), size)) {
+            return false;
+        }
+        ggml_backend_tensor_set(tensor, data.data(), offset, size);
+        remember_extra(tensor);
         return true;
     }
 
@@ -2459,6 +2558,7 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
         ggml_backend_tensor_set(tensor, set_tensor_buf.data(), offset + done, n);
         done += n;
     }
+    remember_extra(tensor);
     return true;
 }
 
@@ -2495,6 +2595,7 @@ bool rpc_server::set_tensor_2d(const std::vector<uint8_t> & input) {
         GGML_LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
     }
     ggml_backend_tensor_set_2d(tensor, data, request.offset, request.size, request.n_copies, request.stride, request.size);
+    remember_extra(tensor);
     return true;
 }
 
@@ -2542,6 +2643,7 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
         return false;
     }
     ggml_backend_tensor_set(tensor, cached_file.data(), request.offset, size);
+    remember_extra(tensor);
     response.result = 1;
     return true;
 }
@@ -2577,6 +2679,7 @@ bool rpc_server::set_tensor_2d_hash(
 
     ggml_backend_tensor_set_2d(tensor, cached_file.data(), request.offset, request.size, request.n_copies,
                                request.stride, request.size);
+    remember_extra(tensor);
     response.result = 1;
     return true;
 }
@@ -2593,18 +2696,15 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
     // Call the backend's buffer_init_tensor function
     ggml_backend_buffer_t buffer = tensor->buffer;
     if (buffer && buffer->iface.init_tensor) {
-        buffer->iface.init_tensor(buffer, tensor);
+        // deserialize_tensor already attached a server-side extra for backends that use one.
+        if (tensor->extra == nullptr) {
+            buffer->iface.init_tensor(buffer, tensor);
+            remember_extra(tensor);
+        }
     } else {
         if (!buffer) {
             LOG_ERROR("Tensor with null buffer passed to init_tensor function\n");
         }
-    }
-
-    if (tensor->extra != nullptr) {
-        // This pointer can either be passed around client/server, or probably better stored server-side and kept track of.
-        // Currently unimplemented.
-        LOG_ERROR("tensor->extra populated by the backend, this is currently unsupported.\n");
-        return false;
     }
 
     return true;
@@ -2750,6 +2850,17 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
         if (!rpc_check_view(result)) {
             LOG_ERROR("[%s] view %u (id=%" PRIu64 ", view_offs=%" PRIu64 ") out of view_src bounds\n", __func__, i, wire.id, wire.view_offs);
             return false;
+        }
+        if (result->extra != nullptr && result->view_src != nullptr && result->view_src->extra != nullptr) {
+            // Backends address a view through the parent's extra plus view_offs, so it must
+            // land where the bounds-checked data is.
+            if (ggml_nbytes(result) != 0 &&
+                (result->buffer != result->view_src->buffer ||
+                 (char *) result->view_src->data + wire.view_offs != (char *) result->data)) {
+                LOG_ERROR("[%s] view %u (id=%" PRIu64 ", %s) does not match its view_src\n", __func__, i, wire.id, result->name);
+                return false;
+            }
+            result->extra = result->view_src->extra;
         }
     }
     for (uint32_t i = 0; i < n_nodes; i++) {
