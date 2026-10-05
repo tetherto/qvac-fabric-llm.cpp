@@ -68,6 +68,8 @@ void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, const ggm
 
     int order = (enum ggml_sort_order) dst->op_params[0];
 
+    // the kernel is built lazily; supports_op is not always called first (e.g. behind an RPC server)
+    ggml_cl_load_kernels_argsort(backend_ctx);
     cl_kernel kernel = backend_ctx->argsort.kernel_argsort_f32_i32;
 
     CL_CHECK(clSetKernelArg(kernel,   0, sizeof(cl_mem),            &extra0->data_device));
