@@ -6206,10 +6206,14 @@ struct test_ssm_scan : public test_case {
     const int64_t xbc_off;
     const int64_t pad;
     const bool    seq_major;
+    const bool    dst_in_gap;
+    const bool    ids_in_gap;
+    ggml_tensor * output_gap = nullptr;
+    ggml_tensor * output = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR15(type, d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, xbc_overlap, K, weak_decay,
-                             xbc_graph, off, xbc_off, pad, seq_major);
+        return VARS_TO_STR17(type, d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, xbc_overlap, K, weak_decay,
+                             xbc_graph, off, xbc_off, pad, seq_major, dst_in_gap, ids_in_gap);
     }
 
     test_ssm_scan(ggml_type type = GGML_TYPE_F32,
@@ -6226,9 +6230,12 @@ struct test_ssm_scan : public test_case {
             int64_t off = 0,
             int64_t xbc_off = 0,
             int64_t pad = 0,
-            bool seq_major = false)
+            bool seq_major = false,
+            bool dst_in_gap = false,
+            bool ids_in_gap = false)
         : type(type), d_state(d_state), head_dim(head_dim), n_head(n_head), n_group(n_group), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), xbc_overlap(xbc_overlap), K(K), weak_decay(weak_decay),
-          xbc_graph(xbc_graph), off(off), xbc_off(xbc_off), pad(pad), seq_major(seq_major) {}
+          xbc_graph(xbc_graph), off(off), xbc_off(xbc_off), pad(pad), seq_major(seq_major),
+          dst_in_gap(dst_in_gap), ids_in_gap(ids_in_gap) {}
 
     double max_nmse_err() override {
         // SSD path (head_dim > 1) uses FP16 intermediates (M matrix, X_dt); Mamba-1 is pure FP32.
@@ -6240,7 +6247,28 @@ struct test_ssm_scan : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        const size_t f = ggml_type_size(type);
+        const size_t  f     = ggml_type_size(type);
+        const int64_t A_ne0 = (head_dim > 1) ? 1 : d_state;
+
+        ggml_tensor * s_all   = nullptr;
+        ggml_tensor * dt_all  = nullptr;
+        ggml_tensor * A_all   = nullptr;
+        ggml_tensor * ids_all = nullptr;
+        const auto new_state = [&]() {
+            s_all  = ggml_new_tensor_1d(ctx, type, off + d_state * head_dim * n_head * n_slots());
+            dt_all = ggml_new_tensor_1d(ctx, type, off + n_head * n_seq_tokens * n_seqs);
+            A_all  = ggml_new_tensor_1d(ctx, type, off + A_ne0 * n_head);
+            ggml_set_name(A_all, "A");
+        };
+        if (dst_in_gap) {
+            // the gap for the output is between dt and x/B/C
+            GGML_ASSERT(xbc_overlap);
+            new_state();
+            output_gap = ggml_new_tensor_1d(ctx, type, head_dim * n_head * n_seqs * (n_seq_tokens + d_state * K));
+        }
+        if (ids_in_gap) {
+            ids_all = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, off + n_seqs);
+        }
         ggml_tensor * x;
         ggml_tensor * B;
         ggml_tensor * C;
@@ -6269,22 +6297,31 @@ struct test_ssm_scan : public test_case {
             C = ggml_new_tensor_4d(ctx, type, d_state,  n_group, n_seq_tokens, n_seqs);
         }
 
-        const int64_t A_ne0 = (head_dim > 1) ? 1 : d_state;
-        ggml_tensor * s_all   = ggml_new_tensor_1d(ctx, type, off + d_state * head_dim * n_head * n_slots());
-        ggml_tensor * dt_all  = ggml_new_tensor_1d(ctx, type, off + n_head * n_seq_tokens * n_seqs);
-        ggml_tensor * A_all   = ggml_new_tensor_1d(ctx, type, off + A_ne0 * n_head);
-        ggml_tensor * ids_all = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, off + n_seqs);
-        ggml_set_name(A_all, "A");
+        if (!dst_in_gap) {
+            new_state();
+        }
+        if (!ids_in_gap) {
+            ids_all = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, off + n_seqs);
+        }
         ggml_tensor * s   = ggml_view_4d(ctx, s_all, d_state, head_dim, n_head, n_slots(),
                                          d_state * f, d_state * head_dim * f, d_state * head_dim * n_head * f, off * f);
         ggml_tensor * dt  = ggml_view_3d(ctx, dt_all, n_head, n_seq_tokens, n_seqs, n_head * f, n_head * n_seq_tokens * f, off * f);
         ggml_tensor * A   = ggml_view_2d(ctx, A_all, A_ne0, n_head, A_ne0 * f, off * f);
         ggml_tensor * ids = ggml_view_1d(ctx, ids_all, n_seqs, off * sizeof(int32_t));
 
-        ggml_tensor * out = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, K);
-        return out;
+        output = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, K);
+        return output;
     }
 
+    void prepare_graph(ggml_cgraph * graph) override {
+        GGML_UNUSED(graph);
+        if (dst_in_gap) {
+            // Put the output between dt and x/B/C without overwriting an input.
+            GGML_ASSERT(ggml_nbytes(output_gap) == ggml_nbytes(output));
+            output->data = output_gap->data;
+            output->buffer = output_gap->buffer;
+        }
+    }
 
     void initialize_tensors(ggml_context * ctx) override {
         std::random_device rd;
@@ -16885,6 +16922,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 31, 2)); // Mamba-2
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 256, 64, 8, 2, 9, 2)); // Falcon-H1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 128, 4, 4, 16, 2, true)); // x/B/C overlap
+    for (bool ids_in_gap : {false, true}) {
+        test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 128, 4, 4, 16, 2, true, 3, false, false, 0, 0, 0, false, /*dst_in_gap=*/true, ids_in_gap));
+    }
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 128, 1, 256, 1)); // Nemotron-9B SSD path
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 128, 1, 512, 1)); // Nemotron-9B SSD multi-chunk (2 aligned chunks)
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 80, 8, 300, 2)); // Mamba-2 SSD multi-chunk (partial 2nd chunk, 2 seqs)
