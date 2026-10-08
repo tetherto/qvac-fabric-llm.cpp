@@ -500,11 +500,13 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         return;
     }
 
-    if (tensor->type == GGML_TYPE_Q1_0) {
-        ggml_tensor_extra_cl_q1_0 * extra = (ggml_tensor_extra_cl_q1_0 *)tensor->extra;
+    if (tensor->type == GGML_TYPE_Q1_0 || tensor->type == GGML_TYPE_PQ2_0) {
+        // a view reads the converted storage of its weight, which is packed with the weight's shape
+        const ggml_tensor * weight = tensor->view_src != nullptr ? tensor->view_src : tensor;
+        ggml_tensor_extra_cl_q1_0 * extra = (ggml_tensor_extra_cl_q1_0 *)weight->extra;
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-        if (enable_adreno_trans_weight(backend_ctx, tensor)) {
+        if (tensor->type == GGML_TYPE_Q1_0 && enable_adreno_trans_weight(backend_ctx, tensor)) {
             ggml_cl_buffer buf_trans_q;
             ggml_cl_buffer buf_trans_d;
             ggml_cl_buffer buf_unpacked;
@@ -538,22 +540,26 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
         }
 #endif
 
+        // restore the whole weight, then read the view's bytes from it
         cl_int err;
-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE, ggml_nbytes(tensor), NULL, &err);
+        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE, ggml_nbytes(weight), NULL, &err);
         CL_CHECK(err);
 
-        cl_kernel kernel = backend_ctx->repack.kernel_restore_block_q1_0;
+        cl_kernel kernel = tensor->type == GGML_TYPE_Q1_0 ? backend_ctx->repack.kernel_restore_block_q1_0 : backend_ctx->repack.kernel_restore_block_pq2_0;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &extra->q));
         CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &extra->d));
         CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem), &data_device));
+        if (tensor->type == GGML_TYPE_PQ2_0) {
+            ggml_cl_set_pq2_0_layout_args(kernel, weight);
+        }
 
-        size_t global_work_size[] = {(size_t)ggml_nelements(tensor)/ggml_blck_size(tensor->type), 1, 1};
+        size_t global_work_size[] = {(size_t)ggml_nelements(weight)/ggml_blck_size(weight->type), 1, 1};
         size_t local_work_size[] = {1, 1, 1};
 
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
-        CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset, size, data, 0, NULL, NULL));
+        CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, tensor->view_offs + offset, size, data, 0, NULL, NULL));
         CL_CHECK(clReleaseMemObject(data_device));
         return;
     }

@@ -982,6 +982,21 @@ bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor) {
     return key->extra != nullptr && ctx->q4_0_soa_tensors.count(key->extra) > 0;
 }
 
+// The PQ2_0 mat-vec indexes the word-major storage of the whole weight by row, so it takes a view only when the
+// view starts at the weight's first row and keeps its row width.
+bool ggml_cl_pq2_0_matches_weight_rows(const ggml_tensor * t) {
+    const ggml_tensor * weight = t->view_src != nullptr ? t->view_src : t;
+    return ggml_is_contiguous(t) && t->view_offs == 0 && t->ne[0] == weight->ne[0];
+}
+
+// PQ2_0 weights are stored word-major over all rows of the tensor; the convert and restore kernels take its shape.
+void ggml_cl_set_pq2_0_layout_args(cl_kernel kernel, const ggml_tensor * tensor) {
+    const cl_int n_rows = ggml_nrows(tensor);
+    const cl_int nb_row = tensor->ne[0]/ggml_blck_size(tensor->type);
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_int), &n_rows));
+    CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_int), &nb_row));
+}
+
 
 std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx) {
     const auto opencl_c_std =

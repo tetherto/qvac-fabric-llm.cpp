@@ -57,6 +57,9 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 
 #define UNUSED(x) (void)(x)
 
+// Largest src1 column count handled as a small (speculative verify) batch.
+static constexpr int64_t GGML_CL_SMALL_BATCH_MAX = 8;
+
 #define CL_CHECK(err)                                               \
     do {                                                            \
         cl_int err_ = (err);                                        \
@@ -507,6 +510,7 @@ struct ggml_backend_opencl_context {
     size_t global_mem_size;
     size_t max_alloc_size;
     cl_ulong local_mem_size = 0;                 // CL_DEVICE_LOCAL_MEM_SIZE (0 = unknown)
+    cl_uint  compute_units  = 0;                 // CL_DEVICE_MAX_COMPUTE_UNITS (0 = unknown)
     size_t max_workgroup_size;
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
@@ -582,6 +586,9 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_moe_qa_trans;    // int8 quants  [tok_slots * ne00]
     ggml_cl_buffer prealloc_moe_da_trans;    // per-block d  [tok_slots * ne00/32] (float)
     ggml_cl_buffer prealloc_moe_qda_on_chip;
+    // int8 src1 of the PQ2_0 mat-vec and its per-16-element (scale, scaled sum)
+    ggml_cl_buffer prealloc_pq2_0_act_q;
+    ggml_cl_buffer prealloc_pq2_0_act_ds;
     // scratch copy of the router weights to avoid dst aliasing
     ggml_cl_buffer prealloc_moe_combine_w;
     ggml_cl_buffer prealloc_splitk_partial;  // [ksplit * M] partials for split-K GEMV
@@ -2561,6 +2568,8 @@ bool use_flat_gemv_for_large_m_q4_K(const ggml_backend_opencl_context * backend_
 bool use_flat_gemv_for_large_m_q6_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor);
 bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor);
+bool ggml_cl_pq2_0_matches_weight_rows(const ggml_tensor * t);
+void ggml_cl_set_pq2_0_layout_args(cl_kernel kernel, const ggml_tensor * tensor);
 cl_mem ggml_cl_img_pool_get_or_create(
         ggml_backend_opencl_context * backend_ctx,
         std::map<ggml_backend_opencl_context::ImagePoolKey,
