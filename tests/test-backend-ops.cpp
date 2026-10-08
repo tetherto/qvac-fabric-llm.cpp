@@ -7436,9 +7436,13 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t n_seqs;
     const bool    kda;
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
+    const int64_t mem_size; // cache cells (>= n_seqs)
+    const int64_t kv_head;  // first cell of the batch in the cache
+    const bool    tail_reader; // the gdn output is a graph output and a second node reads its state tail
 
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
+    ggml_tensor * tail_node     = nullptr; // node that reads the state tail besides the cpy
 
     std::string vars() override {
         std::string s = VARS_TO_STR5(type, head_count, head_size, n_seq_tokens, n_seqs);
@@ -7447,6 +7451,13 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         }
         if (n_slots > 0) {
             s += "," + VAR_TO_STR(n_slots);
+        }
+        // the contiguous cache layout keeps its original case names
+        if (mem_size != n_seqs || kv_head != 0) {
+            s += "," + VAR_TO_STR(mem_size) + "," + VAR_TO_STR(kv_head);
+        }
+        if (tail_reader) {
+            s += "," + VAR_TO_STR(tail_reader);
         }
         return s;
     }
@@ -7460,9 +7471,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0)
+            bool kda = false, int64_t n_slots = 0, int64_t mem_size = 0, int64_t kv_head = 0, bool tail_reader = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots) {}
+          kda(kda), n_slots(n_slots), mem_size(mem_size > 0 ? mem_size : n_seqs), kv_head(kv_head), tail_reader(tail_reader) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -7518,12 +7529,14 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, D),
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
-        // recurrent cache view [D, n_seqs]
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
+        // recurrent cache view [D, n_seqs]: mem_size cells, the batch's n_seqs cells from kv_head
+        GGML_ASSERT(kv_head + n_seqs <= mem_size);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, mem_size);
         ggml_set_name(cache, "cache");
         ggml_tensor * dst = ggml_view_2d(ctx, cache,
                 D, n_seqs,
-                ggml_row_size(cache->type, D), 0);
+                ggml_row_size(cache->type, D),
+                ggml_row_size(cache->type, D * kv_head));
 
         ggml_tensor * cpy = ggml_cpy(ctx, src, dst);
         ggml_set_name(cpy, "gdn_cache_cpy");
@@ -7536,6 +7549,13 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
         // read both cpy and attn_out so that cpy immediately follows gdn_out and attn view is live
         ggml_tensor * out = ggml_add(ctx, ggml_sum(ctx, cpy), ggml_sum(ctx, attn_out));
+        if (tail_reader) {
+            ggml_set_output(gdn_out);
+            ggml_tensor * tail = ggml_cont(ctx, src);
+            ggml_set_name(tail, "tail");
+            tail_node = tail;
+            out = ggml_add(ctx, out, ggml_sum(ctx, tail));
+        }
         return out;
     }
 
@@ -7545,7 +7565,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node, attn_out_node }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (tail_node) {
+            return { cpy_node, attn_out_node, tail_node };
+        }
+        return { cpy_node, attn_out_node };
+    }
 
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -9651,6 +9676,48 @@ struct test_mul_mat_pq2_0_codes : public test_case {
                 init_codes(t);
             } else {
                 init_positive(t);
+            }
+        }
+    }
+};
+
+// mul_mat whose src0 is a contiguous reshape of a weight to another row width, e.g. [256, 256] seen as [512, 128]
+struct test_mul_mat_reshaped_a : public test_case {
+    const ggml_type type_a;
+    const int64_t   k_weight;
+    const int64_t   rows_weight;
+    const int64_t   k;
+    const int64_t   n;
+
+    test_mul_mat_reshaped_a(ggml_type type_a, int64_t k_weight, int64_t rows_weight, int64_t k, int64_t n)
+        : type_a(type_a), k_weight(k_weight), rows_weight(rows_weight), k(k), n(n) {}
+
+    std::string vars() override { return VARS_TO_STR5(type_a, k_weight, rows_weight, k, n); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT";
+    }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, k_weight, rows_weight);
+        ggml_set_name(w, "w");
+        ggml_tensor * a = ggml_reshape_2d(ctx, w, k, rows_weight*k_weight/k);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // only the weight is uploaded, as a model would; the reshape reads the weight's bytes
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
             }
         }
     }
@@ -17324,6 +17391,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // K-quant multi-column mat-vec: every column count up to 8 at an ffn_down shape, an m that leaves a
+    // partial 128-row tile, and an m too small to give every compute unit two work-groups.
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (int n = 2; n <= 8; ++n) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, n, 6144, { 1, 1 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2112, n, 2816, { 1, 1 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, n, 2048, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.
@@ -17345,8 +17422,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 1, 8, 196608,
         false, 1, 1, false, false, true, false, {1, 1}));
+    // PQ2_0 at prefill widths: the model loader places weights by asking for a 512-column mul_mat
+    for (int64_t n : {512, 513}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 256, n, 256, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat_pq2_0_codes(67, 1024));
     test_cases.emplace_back(new test_mul_mat_pq2_0_codes(67, 5120));
+    // a PQ2_0 weight reshaped to wider and to narrower rows
+    for (int64_t k : {512, 128}) {
+        test_cases.emplace_back(new test_mul_mat_reshaped_a(GGML_TYPE_PQ2_0, 256, 256, k, 2));
+    }
     // fused PQ2_0 gate/up/SWIGLU mat-vec at a Bonsai-2 width with a row tail
     for (bool use_id : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PQ2_0, GGML_GLU_OP_SWIGLU, 1, 67, 5120,
@@ -17760,6 +17845,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // as is a view whose experts are strided by more rows than it uses
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 8,  1, 64, 64));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 2, false, 8, 16, 64, 64));
+    // vocab-scale q6_K output head: one token and speculative verify batches
+    for (int64_t n : {1, 2, 3, 4, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32768, n, 2048, {1, 1}, {1, 1}));
+    }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 576, 512, 576, {1,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1, 2048, 8192, {1,  1}, {1, 1}));
@@ -19608,6 +19697,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : {64, 65, 257}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1, 1, false, false, true));
     }
+    // speculative-verify batch sizes on both sides of the OpenCL 8-token kernel switch
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2, 1, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 8, 1, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 9, 1, 1));
 
     // Odd V strides require element loads instead of aligned matrix loads.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, 65, 1, 1, false, false, false, true));
@@ -19642,6 +19735,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
     // K == 1 prefill with head_size 128 selects the Metal MLX C8 kernel
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128, 65, 1));
+    // cache view as in the recurrent memory: more cells than the batch, batch not at cell 0
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  4, 2, /*kda=*/false, /*n_slots=*/0, /*mem_size=*/3, /*kv_head=*/1));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128,  4, 1, /*kda=*/false, /*n_slots=*/0, /*mem_size=*/2, /*kv_head=*/1));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128,  1, 1, /*kda=*/false, /*n_slots=*/0, /*mem_size=*/2, /*kv_head=*/1));
+    // a fused gdn must still write its state tail when another node reads it
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  4, 2, /*kda=*/false, /*n_slots=*/0, 0, 0, /*tail_reader=*/true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128,  1, 1, /*kda=*/false, /*n_slots=*/0, 0, 0, /*tail_reader=*/true));
+
     // head sizes spanning the backend threadgroup-shape decisions (columns per thread,
     // threads per threadgroup); every power of two the backends accept.
     test_cases.emplace_back(new test_gated_delta_net_back(GGML_TYPE_F32, 4, 1,   4, 1));
@@ -19795,6 +19896,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int n : {2, 4, 8}) {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
         }
+    }
+    // Bonsai-2 27B output head, single token and speculative verify
+    for (int n : {1, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 248320, n, 5120, {1, 1}, {1, 1}));
     }
 
     test_cases.emplace_back(new test_timestep_embedding());
