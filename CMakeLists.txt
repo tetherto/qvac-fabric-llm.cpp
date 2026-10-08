@@ -375,6 +375,12 @@ if (LLAMA_MTMD AND TARGET mtmd)
       TARGETS vendor-hash miniaudio vendor-wuffs
       EXPORT llama-targets)
 
+  # Consumers that inspect images before mtmd decodes them need the same
+  # parser, so ship the header the exported vendor-wuffs target points at.
+  install(FILES
+      ${CMAKE_CURRENT_SOURCE_DIR}/vendor/wuffs/wuffs-image.h
+    DESTINATION ${LLAMA_INCLUDE_INSTALL_DIR}/wuffs)
+
   if (NOT LLAMA_BUILD_COMMON) # otherwise already exported above
     install(TARGETS sheredom EXPORT llama-targets)
   endif()
