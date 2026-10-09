@@ -511,6 +511,19 @@ struct vk_xe_fa_pipeline_state {
     }
 };
 
+struct vk_fa_back_pipeline_state {
+    uint32_t target;
+    ggml_type kv_type;
+    uint32_t HS, Br, Bc, D_split;
+    uint32_t workgroup_size, subgroup_size;
+    FaCodePath path;
+
+    bool operator<(const vk_fa_back_pipeline_state &b) const {
+        return std::tie(target, kv_type, HS, Br, Bc, D_split, workgroup_size, subgroup_size, path) <
+               std::tie(b.target, b.kv_type, b.HS, b.Br, b.Bc, b.D_split, b.workgroup_size, b.subgroup_size, b.path);
+    }
+};
+
 // See vk_conv_halo_params::key() for the order of the specialization values.
 typedef std::array<uint32_t, 12> vk_conv_halo_key;
 
@@ -1175,6 +1188,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32, pipeline_conv2d_dw_cwhn_bf16_f32;
 
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16;
+    std::map<vk_fa_back_pipeline_state, vk_pipeline> pipeline_flash_attn_back;
 
     std::map<std::pair<uint32_t, uint32_t>, vk_pipeline> pipeline_fa_mask_opt;
 
