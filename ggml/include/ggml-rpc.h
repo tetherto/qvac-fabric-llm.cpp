@@ -22,10 +22,11 @@ extern "C" {
 // 153 keeps the numbers of this line exactly 30 above the majors of the
 //     b12859 line, so a bump picked from there becomes +30.
 // 154 adds cache flags to SET_TENSOR and SET_TENSOR_2D.
+// 155 widens rpc_tensor::name with GGML_MAX_NAME 128.
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    154
+#define RPC_PROTO_MAJOR_VERSION    155
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
