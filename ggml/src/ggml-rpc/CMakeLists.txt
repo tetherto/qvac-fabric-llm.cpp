@@ -44,9 +44,20 @@ if (GGML_RPC_RDMA)
         target_compile_definitions(ggml-rpc PRIVATE GGML_RPC_RDMA_APPLE)
         target_sources(ggml-rpc PRIVATE transport-apple.cpp)
     else()
+        target_sources(ggml-rpc PRIVATE ibv-drv.cpp)
         # librdmacm brings up the QP on IB and iWARP, where the manual RoCE GID setup does not apply
         find_library(RDMACM_LIB rdmacm REQUIRED)
-        target_link_libraries(ggml-rpc PRIVATE ${RDMA_LIB} ${RDMACM_LIB})
+        get_target_property(RPC_LIB_TYPE ggml-rpc TYPE)
+        if (RPC_LIB_TYPE STREQUAL "STATIC_LIBRARY")
+            # hidden visibility cannot keep the ibv-drv.cpp shims away from the program
+            # that links a static archive, so link both libraries directly
+            target_link_libraries(ggml-rpc PRIVATE ${RDMA_LIB} ${RDMACM_LIB})
+        else()
+            # load both libraries at runtime so the backend also loads, TCP only, without them
+            target_compile_definitions(ggml-rpc PRIVATE GGML_RPC_RDMA_DLOPEN)
+            target_link_libraries(ggml-rpc PRIVATE ${CMAKE_DL_LIBS})
+            set(RDMA_DESC "${RDMA_DESC}, libibverbs and librdmacm loaded at runtime")
+        endif()
     endif()
     message(STATUS "  RDMA transport enabled (${RDMA_DESC})")
 else()
