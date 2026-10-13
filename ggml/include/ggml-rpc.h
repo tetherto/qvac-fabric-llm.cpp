@@ -23,15 +23,16 @@ extern "C" {
 //     b12859 line, so a bump picked from there becomes +30.
 // 154 adds cache flags to SET_TENSOR and SET_TENSOR_2D.
 // 155 widens rpc_tensor::name with GGML_MAX_NAME 128.
+// 156 adds the speech ops to the ggml_op enum.
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    155
+#define RPC_PROTO_MAJOR_VERSION    156
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 124, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16
