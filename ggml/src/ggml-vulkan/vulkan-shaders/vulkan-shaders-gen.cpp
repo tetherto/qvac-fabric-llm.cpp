@@ -1142,6 +1142,8 @@ void process_shaders() {
         string_to_spv("flash_attn_back_" + target.first + "_f16", "flash_attn_back_cm2.comp", merge_maps(base_dict, {{"FA_BACK_TARGET", target.second}}), true, false, true);
     }
 
+    string_to_spv("fa_back_absmax", "flash_attn_back_absmax.comp", {});
+
     string_to_spv("opt_step_adamw_f32", "opt_step_adamw.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
     string_to_spv("opt_step_sgd_f32", "opt_step_sgd.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 
