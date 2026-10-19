@@ -495,6 +495,11 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                // multi-row prefill flash attention (GGML_VK_FA_MR): f32 accumulation only
+                if (!f16acc) {
+                    string_to_spv("flash_attn_f32_f16_mr", "flash_attn_cm1_mr.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                }
             }
 
             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
@@ -706,6 +711,10 @@ void process_shaders() {
         if (tname == "q8_0" || tname == "q4_0" || tname == "q5_1" || tname == "q5_0" ||
             tname == "q4_1" || tname == "iq4_nl") {
             string_to_spv("dequant_" + tname + "_transpose", "dequant_transpose.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
+        }
+        // f16 V -> V^T per head for the coopmat1 flash attention
+        if (tname == "f16") {
+            string_to_spv("dequant_f16_transpose_vt", "dequant_f16_transpose_vt.comp", {});
         }
 
         // get_rows uses element-wise dequant which doesn't work for TQ3/TQ4 (need FHT)
