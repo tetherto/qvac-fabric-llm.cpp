@@ -744,6 +744,11 @@ struct ggml_backend_opencl_context {
     ggml_opencl_ssm_conv_kernels ssm_conv = {};
     ggml_opencl_gated_delta_net_kernels gated_delta_net = {};
     ggml_opencl_ssm_scan_kernels ssm_scan = {};
+    ggml_opencl_gru_kernels gru = {};
+    ggml_opencl_zero_upsample_kernels zero_upsample = {};
+    ggml_opencl_channel_shuffle_kernels channel_shuffle = {};
+    ggml_opencl_affine_prelu_kernels affine_prelu = {};
+    ggml_opencl_snake_kernels snake = {};
     ggml_opencl_timestep_embedding_kernels timestep_embedding = {};
 #ifdef GGML_OPENCL_PROFILING
     std::vector<ProfilingInfo> profiling_info;

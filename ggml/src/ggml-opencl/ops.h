@@ -436,6 +436,30 @@ struct ggml_opencl_ssm_scan_kernels {
     cl_kernel kernel_ssm_scan_f32_mamba2_d256;
 };
 
+// the GRU kernel keeps one hidden-state row in local memory, one work-item per hidden unit;
+// the same value sizes the kernel's local arrays and gates H in supports_op
+#define GGML_OPENCL_GRU_MAX_H 128
+
+struct ggml_opencl_gru_kernels {
+    cl_kernel kernel_gru_f32;
+};
+
+struct ggml_opencl_zero_upsample_kernels {
+    cl_kernel kernel_zero_upsample_f32;
+};
+
+struct ggml_opencl_channel_shuffle_kernels {
+    cl_kernel kernel_channel_shuffle_f32;
+};
+
+struct ggml_opencl_affine_prelu_kernels {
+    cl_kernel kernel_affine_prelu_f32;
+};
+
+struct ggml_opencl_snake_kernels {
+    cl_kernel kernel_snake_f32;
+};
+
 struct ggml_opencl_timestep_embedding_kernels {
     cl_kernel kernel_timestep_embedding;
 };
@@ -1029,6 +1053,11 @@ void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml
 void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
+void ggml_cl_gru(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_zero_upsample(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_channel_shuffle(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_affine_prelu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_snake(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_timestep_embedding(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * cache_view);
@@ -1112,6 +1141,11 @@ void ggml_cl_load_kernels_repeat(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_pad(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_upscale(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_concat(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_gru(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_zero_upsample(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_channel_shuffle(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_affine_prelu(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_snake(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_timestep_embedding(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx);

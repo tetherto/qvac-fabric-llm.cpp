@@ -46,6 +46,11 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/pad.cpp
                          ops/upscale.cpp
                          ops/concat.cpp
+                         ops/gru.cpp
+                         ops/zero_upsample.cpp
+                         ops/channel_shuffle.cpp
+                         ops/affine_prelu.cpp
+                         ops/snake.cpp
                          ops/timestep_embedding.cpp
                          ops/flash_attn.cpp
                          ops/mul_mat.cpp
@@ -470,6 +475,11 @@ set(GGML_OPENCL_KERNELS
     cumsum
     transpose
     concat
+    gru
+    zero_upsample
+    channel_shuffle
+    affine_prelu
+    snake
     tsembd
     upscale
     tanh

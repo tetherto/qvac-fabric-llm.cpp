@@ -1119,6 +1119,11 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_softplus(backend_ctx);
     ggml_cl_load_kernels_upscale(backend_ctx);
     ggml_cl_load_kernels_concat(backend_ctx);
+    ggml_cl_load_kernels_gru(backend_ctx);
+    ggml_cl_load_kernels_zero_upsample(backend_ctx);
+    ggml_cl_load_kernels_channel_shuffle(backend_ctx);
+    ggml_cl_load_kernels_affine_prelu(backend_ctx);
+    ggml_cl_load_kernels_snake(backend_ctx);
     ggml_cl_load_kernels_timestep_embedding(backend_ctx);
     ggml_cl_load_kernels_set_rows(backend_ctx);
     ggml_cl_load_kernels_conv_2d(backend_ctx);
