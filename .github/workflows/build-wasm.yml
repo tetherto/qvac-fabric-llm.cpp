@@ -95,4 +95,4 @@ jobs:
             -DLLAMA_OPENSSL=OFF \
             -DEMDAWNWEBGPU_DIR=emdawnwebgpu_pkg
 
-          cmake --build build-wasm --config Release --target test-backend-ops -j $(nproc)
+          cmake --build build-wasm --config Release --target test-backend-ops llama-bench -j $(nproc)
