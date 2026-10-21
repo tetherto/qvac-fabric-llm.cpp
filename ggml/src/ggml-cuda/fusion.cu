@@ -5,6 +5,7 @@
 #include "fp8.cuh"
 #include "fwht.cuh"
 #include "gated_delta_net.cuh"
+#include "gated_delta_net_deferred.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
@@ -560,6 +561,58 @@ static int ggml_cuda_try_gdn_cache_fusion(
         }
     }
 
+    return skip;
+}
+
+// match gated_delta_net_deferred + the cpy that stores its new base state into the cache, so the kernel writes it there
+// and the cpy is skipped
+static int ggml_cuda_try_gdn_deferred_cache_fusion(const ggml_cgraph * cgraph, int node_idx, float ** base_out) {
+    const ggml_tensor * gdn = cgraph->nodes[node_idx];
+    if (gdn->op != GGML_OP_GATED_DELTA_NET_DEFERRED || gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+
+    const ggml_tensor * src_v    = gdn->src[2];
+    const int64_t       S_v      = src_v->ne[0];
+    const int64_t       H        = src_v->ne[1];
+    const int64_t       n_tokens = src_v->ne[2];
+    const int64_t       n_seqs   = src_v->ne[3];
+    const int64_t       D        = S_v * S_v * H;
+
+    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+
+    const ggml_tensor * cpy  = nullptr;
+    int                 skip = 0;
+    for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return 0;
+        }
+        cpy  = n;
+        skip = j - node_idx;
+    }
+    if (cpy == nullptr) {
+        return 0;
+    }
+
+    const ggml_tensor * src = cpy->src[0]; // view of the new base
+    const ggml_tensor * dst = cpy->src[1]; // cache view
+
+    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off || !ggml_is_contiguous(src)) {
+        return 0;
+    }
+
+    const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, 1, 1 };
+    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
+        !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
+        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
+        return 0;
+    }
+
+    *base_out = (float *) dst->data;
     return skip;
 }
 
@@ -2101,6 +2154,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
             }
+        }
+    }
+
+    // gated_delta_net_deferred -> cpy: store the new base state into the cache
+    if (node->op == GGML_OP_GATED_DELTA_NET_DEFERRED) {
+        float * base_out = nullptr;
+        const int nodes_to_skip = ggml_cuda_try_gdn_deferred_cache_fusion(cgraph, i, &base_out);
+        if (nodes_to_skip > 0) {
+            ggml_cuda_op_gated_delta_net_deferred(*cuda_ctx, node, base_out);
+            return nodes_to_skip;
         }
     }
 
