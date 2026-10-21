@@ -52,6 +52,7 @@ add_library(${HTP_LIB} SHARED
     roll-ops.c
     pool-ops.c
     upscale-ops.c
+    snake-ops.c
     allreduce-ops.c
     dsv4-hc-ops.c
     lightning-indexer-ops.c
