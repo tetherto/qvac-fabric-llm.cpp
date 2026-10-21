@@ -74,6 +74,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/gated_delta_net_back.cuh"
+#include "ggml-cuda/gated_delta_net_deferred.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -3652,6 +3653,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context &          ctx,
         case GGML_OP_GATED_DELTA_NET_BACK:
             ggml_cuda_op_gated_delta_net_back(ctx, dst);
             break;
+        case GGML_OP_GATED_DELTA_NET_DEFERRED:
+            ggml_cuda_op_gated_delta_net_deferred(ctx, dst, nullptr);
+            break;
+        case GGML_OP_GDN_CONV_DEFERRED:
+            ggml_cuda_op_gdn_conv_deferred(ctx, dst);
+            break;
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;
@@ -4142,6 +4149,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 }
 #endif // USE_CUDA_GRAPH
+
 
 static bool ggml_cuda_prepare_concurrent_events(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
@@ -6108,6 +6116,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_GATED_DELTA_NET:
             return ggml_are_same_stride(op->src[0], op->src[1]);
+        case GGML_OP_GATED_DELTA_NET_DEFERRED: {
+                const int64_t S_v = op->src[2]->ne[0];
+                return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[0]->nb[0] == sizeof(float) &&
+                    op->src[1]->nb[0] == sizeof(float) && op->src[5]->nb[0] == sizeof(float) &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]);
+            }
+        case GGML_OP_GDN_CONV_DEFERRED: {
+                const int64_t head_dim = ggml_get_op_params_i32(op, 2);
+                return op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
+                    head_dim % WARP_SIZE == 0 && head_dim <= 1024 && op->src[0]->ne[0] % head_dim == 0 &&
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[2]);
+            }
         case GGML_OP_GATED_DELTA_NET_BACK: {
                 //TODO: shares the forward op's MUSA compiler issue, see GGML_OP_GATED_DELTA_NET above
 #ifdef GGML_USE_MUSA
