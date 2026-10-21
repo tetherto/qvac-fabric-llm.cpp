@@ -1103,6 +1103,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_DSV4_HC_COMB:
             return op_dsv4_hc_comb(octx);
 
+        case HTP_OP_SNAKE:
+            return op_snake(octx);
+
         case HTP_OP_CONCAT:
             return op_concat(octx);
 
