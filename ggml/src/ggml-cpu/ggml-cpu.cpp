@@ -630,6 +630,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
+        case GGML_OP_GATED_DELTA_NET_DEFERRED:
+            return ggml_backend_dev_supports_inplace_src(dev, op->src[6]);
+        case GGML_OP_GDN_CONV_DEFERRED:
+            return ggml_backend_dev_supports_inplace_src(dev, op->src[2]);
         default:
             return true;
     }
