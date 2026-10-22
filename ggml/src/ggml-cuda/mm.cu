@@ -554,6 +554,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
                 return true;
             }
         }
+        if (activation != nullptr && activation->type == GGML_TYPE_F8_E4M3 && src0->type == GGML_TYPE_BF16 &&
+                ggml_cuda_mul_mat_fp8_bf16(ctx, src0, src1, dst, activation->values, (const float *) activation->scales)) {
+            return true;
+        }
         scale_folded = ggml_cuda_mul_mat_canonical(ctx, src0, src1, dst);
         return true;
     }
@@ -571,7 +575,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
     if (cutlass_result == ggml_cuda_cutlass_result::success) {
         return true;
     }
-    if (!ggml_cuda_cutlass_result_can_fallback(cutlass_result)) {
+    if (!ggml_cuda_cutlass_result_can_fallback(cutlass_result) || (activation != nullptr && !activation->src1_written)) {
         return false;
     }
     const auto canonical_buft = ggml_backend_cuda_buffer_type(ctx.device);
