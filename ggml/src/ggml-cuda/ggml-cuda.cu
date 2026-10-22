@@ -3789,7 +3789,7 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         if (node->op != GGML_OP_MUL_MAT || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || node->src[0] == nullptr ||
-            node->src[1] == nullptr || node->src[0]->type != GGML_TYPE_NVFP4 ||
+            node->src[1] == nullptr || (node->src[0]->type != GGML_TYPE_NVFP4 && node->src[0]->type != GGML_TYPE_F8_E4M3) ||
             ggml_nrows(node->src[1]) <= MMVQ_MAX_BATCH_SIZE) {
             continue;
         }
@@ -3808,7 +3808,8 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
                 candidate_layout.offset_scales == layout.offset_scales &&
                 candidate_layout.size_scales == layout.size_scales &&
                 candidate_layout.offset_rows == layout.offset_rows && candidate_layout.size_rows == layout.size_rows &&
-                candidate_layout.size_allocation == layout.size_allocation) {
+                candidate_layout.size_allocation == layout.size_allocation &&
+                candidate_layout.fp8_input_scale == layout.fp8_input_scale) {
                 activation_group = &candidate;
                 break;
             }

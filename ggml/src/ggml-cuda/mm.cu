@@ -546,6 +546,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
     }
 
     if (!ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(src0->buffer))) {
+        if (activation != nullptr && activation->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
+            const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
+            const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
+            if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale, activation->values, (const float *) activation->scales)) {
+                scale_folded = weight_scale != nullptr;
+                return true;
+            }
+        }
         scale_folded = ggml_cuda_mul_mat_canonical(ctx, src0, src1, dst);
         return true;
     }
