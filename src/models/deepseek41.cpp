@@ -929,4 +929,6 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+
+    ggml_build_forward_expand(gf, cur);
 }
