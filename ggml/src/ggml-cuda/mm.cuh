@@ -39,7 +39,7 @@ bool ggml_cuda_op_mul_mat(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_cutlass_activation * activation = nullptr);
 
 // whether MMVQ can read the repacked weight src0 directly
-bool ggml_cuda_repacked_mmvq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+bool ggml_cuda_repacked_mmvq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 

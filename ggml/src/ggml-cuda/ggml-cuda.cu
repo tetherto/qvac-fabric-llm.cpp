@@ -3860,7 +3860,7 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
         }
         if (node->op != GGML_OP_MUL_MAT || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || node->src[0] == nullptr ||
             node->src[1] == nullptr || (node->src[0]->type != GGML_TYPE_NVFP4 && node->src[0]->type != GGML_TYPE_F8_E4M3) ||
-            ggml_nrows(node->src[1]) <= MMVQ_MAX_BATCH_SIZE) {
+            ggml_nrows(node->src[1]) <= ggml_cuda_repacked_mmvq_max_batch(node->src[0]->type, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
             continue;
         }
 
@@ -5039,7 +5039,7 @@ static bool ggml_backend_cuda_repacked_supports_op(
 
     const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
     return ggml_cuda_repacked_mul_mat_supported(op->src[0], op->src[1], op) ||
-        (ggml_cuda_repacked_mmvq_supported(op->src[0], op->src[1], op) &&
+        (ggml_cuda_repacked_mmvq_supported(op->src[0], op->src[1], op, cc) &&
          ggml_cuda_should_use_mmvq(op->src[0]->type, cc, op->src[1]->ne[1]));
 }
 
