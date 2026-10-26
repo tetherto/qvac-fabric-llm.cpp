@@ -322,8 +322,8 @@ public:
 
     // views of s_copy, computed once per graph
     // and shared across layers which use build_rs
-    ggml_tensor * s_copy_main; // I32 [n_seqs]
-    ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
+    ggml_tensor * s_copy_main;  // I32 [n_seqs]
+    ggml_tensor * s_copy_tail;  // I32 [n_rs - 1]
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
@@ -344,7 +344,8 @@ public:
     ggml_tensor * s_copy_base_main  = nullptr; // I32 [n_seqs]
     ggml_tensor * s_copy_base_extra = nullptr; // I32 [n_rs - n_seqs]
     ggml_tensor * rec_idx           = nullptr; // I32 [3, n_seqs] {pending, read_row, write_row}
-    bool          s_base_inplace    = false;   // the base states are read and written in place
+    bool          s_base_inplace    = false;   // the base states are read and written in place (s_copy_moved)
+    ggml_tensor * s_copy_moved      = nullptr; // I32 [n_rs - i0], view of s_copy_base from i0, see mv0
 
     const llama_memory_recurrent_context * mctx;
 
@@ -357,6 +358,11 @@ public:
 
     // rows to gather, shared by all layers; empty when rs_in_place
     ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
+
+    // rows [mv0, mv1) of the ubatch whose deferred gdn base state is not in its own cell yet. with s_base_inplace,
+    // build_rs_ssm gathers the base states from i0 = mv0 (n_seqs when the range is empty) through the extra states
+    uint32_t mv0 = 0;
+    uint32_t mv1 = 0;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
