@@ -347,6 +347,9 @@ public:
     bool          s_base_inplace    = false;   // the base states are read and written in place (s_copy_moved)
     ggml_tensor * s_copy_moved      = nullptr; // I32 [n_rs - i0], view of s_copy_base from i0, see mv0
 
+    // ragged ubatches (llama_ubatch::seq_off), else null
+    ggml_tensor * seq_off = nullptr; // I32 [n_seqs + 1]
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse
