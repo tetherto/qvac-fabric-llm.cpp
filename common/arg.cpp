@@ -9,6 +9,7 @@
 #include "json-schema-to-grammar.h"
 #include "json.h"
 #include "llama.h"
+#include "llama-coreml.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -33,6 +34,8 @@
 #include <vector>
 
 #define LLAMA_MAX_URL_LENGTH 2084 // Maximum URL Length in Chrome: 2083
+
+static_assert(LLAMA_COREML_DEFAULT_INFLIGHT == 1, "update common_params::coreml_max_inflight");
 
 using json = common_json;
 using namespace common_arg_utils;
@@ -3483,6 +3486,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.coreml_model = value;
         }
     ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_COREML_MODEL"));
+    add_opt(common_arg(
+        {"--coreml-max-inflight"}, "N",
+        string_format("Core ML predictions in flight, 1..%d (default: %d)", LLAMA_COREML_MAX_INFLIGHT, params.coreml_max_inflight),
+        [](common_params & params, int value) {
+            if (value < 1 || value > LLAMA_COREML_MAX_INFLIGHT) {
+                throw std::invalid_argument("Core ML max-inflight must be between 1 and 8");
+            }
+            params.coreml_max_inflight = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_COREML_MAX_INFLIGHT"));
     add_opt(common_arg(
         {"--embd-output-format"}, "FORMAT",
         "empty = default, \"array\" = [[],[]...], \"json\" = openai style, \"json+\" = same \"json\" + cosine similarity matrix, \"raw\" = plain whitespace-delimited output (one embedding per line)",
