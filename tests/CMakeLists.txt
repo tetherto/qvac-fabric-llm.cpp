@@ -623,6 +623,13 @@ llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 # mtmd, so it is intentionally outside the LLAMA_MTMD block below.
 llama_build_and_test(test-opencl-fa-chunking.cpp)
 
+# QVAC-26299: the PNG decode of vendor/wuffs stays bounded by the IHDR size
+# (decompression bomb) and still decodes valid and Adam7 PNGs. Pure CPU,
+# compiles its own Wuffs copy with tracking allocators, so it does not need
+# mtmd and sits outside the LLAMA_MTMD block below.
+llama_build_and_test(test-png-decode-bound.cpp)
+target_include_directories(test-png-decode-bound PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+
 # Readback of views of OpenCL Q1_0 / PQ2_0 weights, which the backend stores converted. Self-skipping like the above.
 llama_build_and_test(test-opencl-quant-views.cpp)
 
