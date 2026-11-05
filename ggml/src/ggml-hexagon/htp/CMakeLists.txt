@@ -26,6 +26,7 @@ add_library(${HTP_LIB} SHARED
     matmul-hmx-w8a8.c
     matmul-hmx-f16.c
     matmul-hvx.c
+    conv-taps-ops.c
     flash-attn-ops.c
     gated-delta-net-ops.c
     binary-ops.c
