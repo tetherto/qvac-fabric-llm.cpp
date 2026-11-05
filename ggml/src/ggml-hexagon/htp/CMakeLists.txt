@@ -23,6 +23,7 @@ add_library(${HTP_LIB} SHARED
     hmx-queue.c
     htp-tensor.c
     matmul-ops.c
+    conv-taps-ops.c
     flash-attn-ops.c
     gated-delta-net-ops.c
     binary-ops.c
