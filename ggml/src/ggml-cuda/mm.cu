@@ -558,6 +558,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
                 ggml_cuda_mul_mat_fp8_bf16(ctx, src0, src1, dst, activation->values, (const float *) activation->scales)) {
             return true;
         }
+        if (activation != nullptr && !activation->src1_written) {
+            return false;
+        }
         scale_folded = ggml_cuda_mul_mat_canonical(ctx, src0, src1, dst);
         return true;
     }
