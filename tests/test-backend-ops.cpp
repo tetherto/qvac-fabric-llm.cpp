@@ -9352,11 +9352,15 @@ struct test_mul_mat : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        return build_graph(ctx, ctx);
+        return build_mul_mat(ctx, ctx);
     }
 
+    // without weights, call the 1-argument build_graph, which subclasses extend
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
-        ggml_context * ctx_a = weights ? ctx_weights : ctx;
+        return weights ? build_mul_mat(ctx, ctx_weights) : build_graph(ctx);
+    }
+
+    ggml_tensor * build_mul_mat(ggml_context * ctx, ggml_context * ctx_a) {
         GGML_ASSERT(ctx_a);
 
         // C^T = A * B^T: (k, m) * (k, n) => (m, n)
@@ -21114,6 +21118,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 8, 2, false, 72, 16, 2304));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 4, 4, false, 72, 16, 2304, 80, false, false, 2));
+    // the first column counts of the per-type few-row ranges that the lists above skip
+    for (int64_t n : {4, 6, 7, 17}) {
+        for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                                 GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, n, 4608, {1, 1}, {1, 1}));
+        }
+    }
 
     // int8 MMQ with ragged M/N: M a multiple of 4 but not of the 16/32/64/128 tiles (packed rows end mid-tile),
     // odd M (per-element fallback), N not a multiple of the tile width
