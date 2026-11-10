@@ -4106,13 +4106,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     {GGML_TYPE_IQ4_XS, "mul_mat_vec_iq4_xs_q8_1_f32", arr_dmmv_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_iq4_xs_q8_1_f32_data[reduc], rm_stdq_int},
                 };
 
-                const bool use_four_rows = is_rdna3_or_4 && i >= 4;
-                const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
+                // every column count uses the type's default rows, also on RDNA3/4: in decode graphs the weights are
+                // streamed once, and 4 rows from 5 columns up were slower there (Radeon 8060S, RADV)
                 for (const auto & shader : shaders) {
-                    // Four rows can be slower for these quants on the AMD proprietary driver.
-                    const bool use_default_rows = rdna4_amd_prop &&
-                        (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    const uint32_t rows = shader.default_rows;
 
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
