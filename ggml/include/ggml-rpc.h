@@ -28,10 +28,11 @@ extern "C" {
 // 158 is not used: the b12859 line's 128 moved no id either.
 // 159 moves the TBQ/PQ types from 44-51 to 52-59.
 // 160 adds SSM_CONV_RAGGED and GATED_DELTA_NET_RAGGED to the ggml_op enum.
+// 161 adds MUL_MAT_CONVROT and CONVROT to the ggml_op enum.
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    160
+#define RPC_PROTO_MAJOR_VERSION    161
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
@@ -40,7 +41,7 @@ extern "C" {
 // below it; the TBQ/PQ family can move without changing the count, so check
 // its first id instead.
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 128, "GGML_OP_COUNT has changed - update RPC_PROTO_MAJOR_VERSION");
+static_assert(GGML_OP_COUNT == 130, "GGML_OP_COUNT has changed - update RPC_PROTO_MAJOR_VERSION");
 static_assert(GGML_TYPE_TBQ3_0 == 52, "GGML_TYPE_TBQ3_0 has moved - update RPC_PROTO_MAJOR_VERSION");
 #endif
 
