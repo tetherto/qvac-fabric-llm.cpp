@@ -1191,11 +1191,13 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
             default:               return make_int2(0,  0);
         }
     }
-    switch (type) { // tuned on the Radeon 8060S (gfx1151)
-        case GGML_TYPE_Q4_K:   return make_int2(3, 16);
-        case GGML_TYPE_Q5_K:   return make_int2(3,  8);
+    // tuned on the Radeon 8060S (gfx1151) in full decode graphs: at 3 columns Q4_K and Q5_K are faster with MMVQ,
+    // IQ4_NL above 8 columns with MMQ
+    switch (type) {
+        case GGML_TYPE_Q4_K:   return make_int2(4, 16);
+        case GGML_TYPE_Q5_K:   return make_int2(4,  8);
         case GGML_TYPE_Q6_K:   return make_int2(6, 16);
-        case GGML_TYPE_IQ4_NL: return make_int2(7, 16);
+        case GGML_TYPE_IQ4_NL: return make_int2(7,  8);
         default:               return make_int2(0,  0);
     }
 }
