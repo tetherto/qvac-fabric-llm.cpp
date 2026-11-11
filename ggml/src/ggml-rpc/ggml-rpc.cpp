@@ -3848,8 +3848,31 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (rpc_op_has_client_pointers(op)) {
         return false;
     }
-    if (op->op == GGML_OP_MUL_MAT_CONVROT || op->op == GGML_OP_CONVROT) {
-        return false;
+    // these ops are missing on some backends, so they always run on the client
+    switch (op->op) {
+        case GGML_OP_MUL_MAT_CONVROT:
+        case GGML_OP_CONVROT:
+        case GGML_OP_SSM_CONV_RAGGED:
+        case GGML_OP_GATED_DELTA_NET_RAGGED:
+        case GGML_OP_GATED_DELTA_NET_DEFERRED:
+        case GGML_OP_GDN_CONV_DEFERRED:
+        case GGML_OP_ROPE_FLUX:
+        // no CUDA, HIP or SYCL kernel
+        case GGML_OP_AFFINE_PRELU:
+        case GGML_OP_BIAS_GELU:
+        case GGML_OP_CHANNEL_SHUFFLE:
+        case GGML_OP_CONV_1D_DW_DIRECT:
+        case GGML_OP_GRU:
+        case GGML_OP_LSTM_CELL:
+        case GGML_OP_NORM_CHANNEL:
+        case GGML_OP_PAD_REPLICATE_1D:
+        case GGML_OP_SCALE_RESIDUAL:
+        case GGML_OP_SNAKE:
+        case GGML_OP_TDT_STEP:
+        case GGML_OP_ZERO_UPSAMPLE:
+            return false;
+        default:
+            break;
     }
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
     const uint64_t key = op_layout_key(op);

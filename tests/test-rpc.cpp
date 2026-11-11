@@ -128,10 +128,13 @@ static bool any_op_offered(ggml_backend_dev_t device, const std::vector<ggml_ten
     return false;
 }
 
-static bool check_convrot_ops_not_offered(ggml_backend_dev_t device) {
+static bool check_partial_backend_ops_not_offered(ggml_backend_dev_t device) {
     constexpr int64_t group_size = 256;
     constexpr int64_t rows       = 4;
     constexpr int64_t columns    = 2;
+    constexpr int64_t d_head     = 8;
+    constexpr int64_t n_head     = 2;
+    constexpr int64_t length     = 4;
 
     ggml_init_params params = {
         /* .mem_size   = */ 1024 * 1024,
@@ -145,9 +148,39 @@ static bool check_convrot_ops_not_offered(ggml_backend_dev_t device) {
     ggml_tensor * activations = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, group_size, columns);
     ggml_tensor * weights     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, group_size, rows);
     ggml_tensor * scales      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, rows, 1);
+    ggml_tensor * rope_input  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d_head, n_head, length, 1);
+    ggml_tensor * rope_pe     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 2, 2, d_head/2, length);
+
+    // ops with no CUDA, HIP or SYCL kernel; sequences are [L, C]
+    constexpr int64_t seq_len  = 8;
+    constexpr int64_t channels = 4;
+    constexpr int64_t hidden   = 4;
+    auto f32 = [&](int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1, int64_t ne3 = 1) {
+        return ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, ne0, ne1, ne2, ne3);
+    };
+    auto i32 = [&](int64_t ne0) {
+        return ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, ne0);
+    };
+    ggml_tensor * seq = f32(seq_len, channels);
+
     const std::vector<ggml_tensor *> ops = {
         ggml_mul_mat_convrot(ctx.get(), activations, weights, scales, group_size),
         ggml_convrot(ctx.get(), activations, group_size),
+        ggml_rope_flux(ctx.get(), rope_input, rope_pe),
+        ggml_affine_prelu(ctx.get(), f32(channels, seq_len, channels), f32(channels, channels),
+                          f32(channels, channels), f32(channels)),
+        ggml_bias_gelu(ctx.get(), seq, f32(channels)),
+        ggml_channel_shuffle(ctx.get(), f32(seq_len, 2, channels), 2),
+        ggml_conv_1d_dw_direct(ctx.get(), seq, f32(3, 1, channels), f32(channels), 1),
+        ggml_gru(ctx.get(), f32(hidden, 3*hidden), f32(3*hidden, 1, 2), f32(3*hidden), false),
+        ggml_lstm_cell(ctx.get(), f32(4*hidden, 1), f32(hidden, 1)),
+        ggml_norm_channel(ctx.get(), seq, f32(channels), f32(channels), 1e-5f),
+        ggml_pad_replicate_1d(ctx.get(), seq, 1, 1),
+        ggml_scale_residual(ctx.get(), seq, f32(channels), f32(channels), f32(seq_len, channels)),
+        ggml_snake(ctx.get(), seq, f32(1, channels), f32(1, channels)),
+        ggml_tdt_step(ctx.get(), i32(1), i32(1), i32(GGML_TDT_STEP_N_INS), i32(5), i32(GGML_TDT_STEP_N_OUTS),
+                      /*blank_id =*/ 0, /*max_symbols_per_step =*/ 1, /*rnnt =*/ 0),
+        ggml_zero_upsample(ctx.get(), f32(seq_len, channels), 2),
     };
     return !any_op_offered(device, ops);
 }
@@ -215,7 +248,7 @@ int main() {
         return 1;
     }
 
-    if (!check_convrot_ops_not_offered(device_a)) {
+    if (!check_partial_backend_ops_not_offered(device_a)) {
         return 1;
     }
 
