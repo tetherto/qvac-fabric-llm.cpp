@@ -600,7 +600,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return (op->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) ||
                    (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16));
         case GGML_OP_IM2COL_3D:
-            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float);
         case GGML_OP_SSM_SCAN:
             // every input except ids is read as F32
             for (int i = 0; i < 6; ++i) {
