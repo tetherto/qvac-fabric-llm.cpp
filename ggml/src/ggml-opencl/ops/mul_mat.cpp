@@ -6301,6 +6301,13 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         return;
     }
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (ggml_cl_can_use_adreno_xmem_gemm_swapped(backend_ctx, src0, src1, dst) &&
+        ggml_cl_mul_mat_f16_f16_adreno_xmem_swapped(backend, src0, src1, dst)) {
+        return;
+    }
+#endif
+
     // quant kv without FA
     // used for non-contiguous src0 (the usual head-major permuted K view when n_head_kv>1)
     // AND for the contiguous case that occurs when n_head_kv==1 (e.g. Gemma-4 E2B)

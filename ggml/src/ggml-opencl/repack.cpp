@@ -389,9 +389,9 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/16, m, true, true);
-            transpose_2d_as_32b(backend_ctx, extra->dm, extra->dm, size_dm, k/(int)blck, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/16, m, true);
+            transpose_2d_as_32b(backend_ctx, extra->dm, extra->dm, size_dm, k/(int)blck, m, true);
         }
 #endif
 
@@ -472,10 +472,10 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->hm, extra->hm, size_hm, k/8, m, true, true);
-            transpose_2d_as_32b(backend_ctx, extra->sc, extra->sc, size_sc, 3*k/(int)blck, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->hm, extra->hm, size_hm, k/8, m, true);
+            transpose_2d_as_32b(backend_ctx, extra->sc, extra->sc, size_sc, 3*k/(int)blck, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true);
         }
 #endif
 
@@ -559,11 +559,11 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->sg, extra->sg, size_sg, k/8, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->qh, extra->qh, size_qh, k/32, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/64, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/256, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->sg, extra->sg, size_sg, k/8, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->qh, extra->qh, size_qh, k/32, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/64, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/256, m, true);
         }
 #endif
 
@@ -636,9 +636,9 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true, true);
-            transpose_2d_as_32b(backend_ctx, extra->sas, extra->sas, size_sas, k/32, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/256, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true);
+            transpose_2d_as_32b(backend_ctx, extra->sas, extra->sas, size_sas, k/32, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/256, m, true);
         }
 #endif
 
@@ -709,9 +709,9 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->qh, extra->qh, size_qh, k/16, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->sc, extra->sc, size_sc, k/64, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->qh, extra->qh, size_qh, k/16, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->sc, extra->sc, size_sc, k/64, m, true);
         }
 #endif
 
@@ -782,9 +782,9 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->qh, extra->qh, size_qh, k/32, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->qh, extra->qh, size_qh, k/32, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true);
         }
 #endif
 
@@ -867,11 +867,11 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->sg, extra->sg, size_sg, k/8, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->qh, extra->qh, size_qh, k/32, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/32, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->sg, extra->sg, size_sg, k/8, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->qh, extra->qh, size_qh, k/32, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/32, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true);
         }
 #endif
 
@@ -944,9 +944,9 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_16b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true, true);
-            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/32, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true, true);
+            transpose_2d_as_16b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true);
+            transpose_2d_as_8b(backend_ctx, extra->sc, extra->sc, size_sc, k/32, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true);
         }
 #endif
 
@@ -1017,9 +1017,9 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true, true);
-            transpose_2d_as_32b(backend_ctx, extra->sas, extra->sas, size_sas, k/32, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/8, m, true);
+            transpose_2d_as_32b(backend_ctx, extra->sas, extra->sas, size_sas, k/32, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/(int)blck, m, true);
         }
 #endif
 
@@ -1165,8 +1165,8 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/64, m, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/64, m, true);
         }
 #endif
 
@@ -2152,10 +2152,10 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
         if (extra->noshuffle) {
             const int m = tensor->ne[1];
             const int k = tensor->ne[0];
-            transpose_2d_as_16b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true, true);
-            transpose_2d_as_32b(backend_ctx, extra->sl, extra->sl, size_sl, k/256, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->sh, extra->sh, size_sh, k/256, m, true, true);
-            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/256, m, true, true);
+            transpose_2d_as_16b(backend_ctx, extra->qs, extra->qs, size_qs, k/4, m, true);
+            transpose_2d_as_32b(backend_ctx, extra->sl, extra->sl, size_sl, k/256, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->sh, extra->sh, size_sh, k/256, m, true);
+            transpose_2d_as_16b(backend_ctx, extra->d, extra->d, size_d, k/256, m, true);
         }
 #endif
 
@@ -2372,7 +2372,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
             transpose_2d_as_16b(backend_ctx, extra->dm, extra->dm, size_dm, K/256, M);
 
             // Transpose s as uchar
-            transpose_2d_as_8b(backend_ctx, extra->s, extra->s, size_s, K/256*12, M, true, true);
+            transpose_2d_as_8b(backend_ctx, extra->s, extra->s, size_s, K/256*12, M, true);
         }
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
         return;
@@ -2574,7 +2574,7 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
                 CL_CHECK((extra->q_img = clCreateImage(context, CL_MEM_READ_ONLY, &wimg_fmt, &wimg_desc, NULL, &err), err));
 
                 // Transpose s as uchar
-                transpose_2d_as_8b(backend_ctx, extra->s, extra->s, size_s, K/256*12, M, true, true);
+                transpose_2d_as_8b(backend_ctx, extra->s, extra->s, size_s, K/256*12, M, true);
             } else {
                 // Transpose q as ushort
                 transpose_2d_as_16b(backend_ctx, extra->q, extra->q, size_q, K/4, M);

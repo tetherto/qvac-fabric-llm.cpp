@@ -276,13 +276,24 @@ bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx) {
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+#define GGML_OPENCL_TRANSPOSE_TILE 32
+#define GGML_OPENCL_TRANSPOSE_TILE_ROWS 8
+
+static void transpose_launch_dims(cl_int ldi, cl_int ldo, size_t global[3], size_t local[3]) {
+    local[0]  = GGML_OPENCL_TRANSPOSE_TILE;
+    local[1]  = GGML_OPENCL_TRANSPOSE_TILE_ROWS;
+    local[2]  = 1;
+    global[0] = (size_t) CEIL_DIV(ldi, GGML_OPENCL_TRANSPOSE_TILE) * GGML_OPENCL_TRANSPOSE_TILE;
+    global[1] = (size_t) CEIL_DIV(ldo, GGML_OPENCL_TRANSPOSE_TILE) * GGML_OPENCL_TRANSPOSE_TILE_ROWS;
+    global[2] = 1;
+}
+
 static void transpose_2d(
     ggml_backend_opencl_context * backend_ctx,
     cl_kernel kernel,
     cl_mem src, cl_mem dst, size_t size,
     cl_int stride, cl_int rows,
-    bool blocking,
-    bool auto_local // let driver pick local size for non-uniform workgroups
+    bool blocking
 ) {
     ggml_cl_buffer & trans = backend_ctx->prealloc_transpose;
     trans.allocate(backend_ctx->context, size);
@@ -294,10 +305,10 @@ static void transpose_2d(
     CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_int), &stride));
     CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_int), &rows));
 
-    size_t local_size[3] = {64, 1, 1};
-    size_t global_size[3] = {(size_t)stride, (size_t)rows, 1};;
+    size_t local_size[3], global_size[3];
+    transpose_launch_dims(stride, rows, global_size, local_size);
     CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
-        global_size, auto_local ? NULL : local_size, 0, NULL, NULL));
+        global_size, local_size, 0, NULL, NULL));
 
     if (blocking) {
         CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, trans.buffer, dst, 0, 0, size, 0, NULL, &evt));
@@ -312,33 +323,30 @@ void transpose_2d_as_8b(
     ggml_backend_opencl_context * backend_ctx,
     cl_mem src, cl_mem dst, size_t size,
     cl_int stride, cl_int rows,
-    bool blocking,
-    bool auto_local
+    bool blocking
 ) {
     transpose_2d(backend_ctx, backend_ctx->mul_mat.kernel_transpose_8_buf,
-        src, dst, size, stride, rows, blocking, auto_local);
+        src, dst, size, stride, rows, blocking);
 }
 
 void transpose_2d_as_16b(
     ggml_backend_opencl_context * backend_ctx,
     cl_mem src, cl_mem dst, size_t size,
     cl_int stride, cl_int rows,
-    bool blocking,
-    bool auto_local
+    bool blocking
 ) {
     transpose_2d(backend_ctx, backend_ctx->mul_mat.kernel_transpose_16_buf,
-        src, dst, size, stride, rows, blocking, auto_local);
+        src, dst, size, stride, rows, blocking);
 }
 
 void transpose_2d_as_32b(
     ggml_backend_opencl_context * backend_ctx,
     cl_mem src, cl_mem dst, size_t size,
     cl_int stride, cl_int rows,
-    bool blocking,
-    bool auto_local
+    bool blocking
 ) {
     transpose_2d(backend_ctx, backend_ctx->mul_mat.kernel_transpose_32_buf,
-        src, dst, size, stride, rows, blocking, auto_local);
+        src, dst, size, stride, rows, blocking);
 }
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
@@ -1124,6 +1132,8 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_channel_shuffle(backend_ctx);
     ggml_cl_load_kernels_affine_prelu(backend_ctx);
     ggml_cl_load_kernels_snake(backend_ctx);
+    ggml_cl_load_kernels_unary_f32(backend_ctx);
+    ggml_cl_load_kernels_col2im_1d(backend_ctx);
     ggml_cl_load_kernels_timestep_embedding(backend_ctx);
     ggml_cl_load_kernels_set_rows(backend_ctx);
     ggml_cl_load_kernels_conv_2d(backend_ctx);

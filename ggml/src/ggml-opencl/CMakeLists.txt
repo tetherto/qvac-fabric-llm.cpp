@@ -51,6 +51,8 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/channel_shuffle.cpp
                          ops/affine_prelu.cpp
                          ops/snake.cpp
+                         ops/unary_f32.cpp
+                         ops/col2im_1d.cpp
                          ops/timestep_embedding.cpp
                          ops/flash_attn.cpp
                          ops/mul_mat.cpp
@@ -480,6 +482,10 @@ set(GGML_OPENCL_KERNELS
     channel_shuffle
     affine_prelu
     snake
+    col2im_1d
+    leaky_relu
+    sin
+    cos
     tsembd
     upscale
     tanh

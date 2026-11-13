@@ -277,6 +277,7 @@ static inline void populateProfilingInfo(
 struct ggml_backend_opencl_context;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_xmem_swapped_release_scratch(ggml_backend_opencl_context * backend_ctx);
 #endif
 
 
@@ -485,6 +486,17 @@ struct ggml_cl_adreno_xmem_attn_state {
 };
 #endif
 
+struct ggml_cl_xmem_swapped_scratch {
+    cl_mem weights      = nullptr;
+    size_t weight_bytes = 0;
+    cl_mem src_img      = nullptr;
+    size_t src_w        = 0;
+    size_t src_h        = 0;
+    cl_mem dst_img      = nullptr;
+    size_t dst_w        = 0;
+    size_t dst_h        = 0;
+};
+
 // backend context
 struct ggml_backend_opencl_context {
     int ref_count;
@@ -665,6 +677,7 @@ struct ggml_backend_opencl_context {
     ggml_cl_image2d adreno_xmem_src_img;
     ggml_cl_image2d adreno_xmem_dst_img;
     bool adreno_xmem_gemm_enabled = false;
+    ggml_cl_xmem_swapped_scratch xmem_swapped;
 #endif
 
     // prealloc buffers for MoE router table preprocess
@@ -749,6 +762,8 @@ struct ggml_backend_opencl_context {
     ggml_opencl_channel_shuffle_kernels channel_shuffle = {};
     ggml_opencl_affine_prelu_kernels affine_prelu = {};
     ggml_opencl_snake_kernels snake = {};
+    ggml_opencl_unary_f32_kernels unary_f32 = {};
+    ggml_opencl_col2im_1d_kernels col2im_1d = {};
     ggml_opencl_timestep_embedding_kernels timestep_embedding = {};
 #ifdef GGML_OPENCL_PROFILING
     std::vector<ProfilingInfo> profiling_info;
@@ -1023,6 +1038,7 @@ struct ggml_backend_opencl_context {
             dequant_f16_pool.clear();
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             ggml_cl_adreno_xmem_attn_release_scratch(this);
+            ggml_cl_xmem_swapped_release_scratch(this);
 #endif
         }
     }
@@ -2533,13 +2549,13 @@ void sync_with_other_backends(ggml_backend_t backend);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void transpose_2d_as_8b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                         size_t size, cl_int stride, cl_int rows,
-                        bool blocking = true, bool auto_local = false);
+                        bool blocking = true);
 void transpose_2d_as_16b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                          size_t size, cl_int stride, cl_int rows,
-                         bool blocking = true, bool auto_local = false);
+                         bool blocking = true);
 void transpose_2d_as_32b(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_mem dst,
                          size_t size, cl_int stride, cl_int rows,
-                         bool blocking = true, bool auto_local = false);
+                         bool blocking = true);
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 bool use_q4_0_bin_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_q4_k_bin_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
