@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
 #include "convrot.cuh"
@@ -310,10 +311,75 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     return scale_alpha;
 }
 
+// The cuBLAS F16 path leaves its result in a half temporary and converts it to the F32 dst.
+// These kernels do that conversion and add bias[row] in the same pass, for a following ADD of
+// a per-row bias that is fused into the matmul. The sum is the F32 add the unfused ADD does,
+// so the result has the same bits.
+static __global__ void k_half_to_float_add_row_bias(
+        const half * __restrict__ x, const float * __restrict__ bias, float * __restrict__ dst,
+        const uint32_t n, const uint3 nrows) {
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= n) {
+        return;
+    }
+
+    dst[i] = ggml_cuda_cast<float>(x[i]) + bias[fastmodulo(i, nrows)];
+}
+
+template <typename T> struct alignas(sizeof(T)*4) row_bias_vec4 { T v[4]; };
+
+// four elements per thread, as convert_unary_cont_vec4
+static __global__ void k_half_to_float_add_row_bias_vec4(
+        const half * __restrict__ x, const float * __restrict__ bias, float * __restrict__ dst,
+        const uint32_t n4, const uint3 nrows4) {
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= n4) {
+        return;
+    }
+
+    const row_bias_vec4<half>  xv = ((const row_bias_vec4<half>  *) x)[i];
+    const row_bias_vec4<float> bv = ((const row_bias_vec4<float> *) bias)[fastmodulo(i, nrows4)];
+
+    row_bias_vec4<float> yv;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        yv.v[j] = ggml_cuda_cast<float>(xv.v[j]) + bv.v[j];
+    }
+
+    ((row_bias_vec4<float> *) dst)[i] = yv;
+}
+
+// x and dst hold n elements in columns of nrows, bias holds nrows.
+// The kernels index with uint32_t: the caller keeps n below INT32_MAX.
+static void ggml_cuda_half_to_float_add_row_bias(
+        const half * x, const float * bias, float * dst, const int64_t n, const int64_t nrows, cudaStream_t stream) {
+    GGML_ASSERT(n <= INT32_MAX);
+
+    if (nrows % 4 == 0 &&
+        (uintptr_t) x    % alignof(row_bias_vec4<half>)  == 0 &&
+        (uintptr_t) bias % alignof(row_bias_vec4<float>) == 0 &&
+        (uintptr_t) dst  % alignof(row_bias_vec4<float>) == 0) {
+        const int64_t n4 = n/4;
+        const int64_t num_blocks = (n4 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+        k_half_to_float_add_row_bias_vec4<<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(
+            x, bias, dst, (uint32_t) n4, init_fastdiv_values(nrows/4));
+        return;
+    }
+
+    const int64_t num_blocks = (n + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+    k_half_to_float_add_row_bias<<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(
+        x, bias, dst, (uint32_t) n, init_fastdiv_values(nrows));
+}
+
 // For a matmul route that writes another type than dst: run the route on a temporary tensor of that type, then convert the result into dst.
+// bias: optional F32 tensor of dst->ne[0] elements added to every dst column, only from an F16 result to an F32 dst.
 template <typename mul_mat_t>
-static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_type type, const mul_mat_t & mul_mat) {
+static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_type type, const mul_mat_t & mul_mat,
+                                       const ggml_tensor * bias = nullptr) {
     GGML_ASSERT(type != dst->type && ggml_is_contiguous(dst));
+    GGML_ASSERT(bias == nullptr || (type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32));
 
     ggml_cuda_pool_alloc<char> dst_alloc(ctx.pool(), ggml_row_size(type, ggml_nelements(dst)));
     ggml_tensor dst_tmp = *dst;
@@ -325,6 +391,11 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
     }
 
     mul_mat(&dst_tmp);
+    if (bias != nullptr) {
+        ggml_cuda_half_to_float_add_row_bias(
+            (const half *) dst_tmp.data, (const float *) bias->data, (float *) dst->data, ggml_nelements(dst), dst->ne[0], ctx.stream());
+        return;
+    }
     switch (dst->type) {
         case GGML_TYPE_F32:
             ggml_get_to_fp32_cuda(type)(dst_tmp.data, (float *) dst->data, ggml_nelements(dst), ctx.stream());
@@ -348,14 +419,14 @@ static bool ggml_cuda_mul_mat_cublas_full_f32(ggml_backend_cuda_context & ctx, c
     return scale_applied;
 }
 
-// returns true if the GEMM applied the weight scale of dst
-static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+// the type cuBLAS multiplies in, dst is the MUL_MAT node
+static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int device) {
+    const int cc = ggml_cuda_info().devices[device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+        if (ggml_cuda_info().devices[device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
@@ -391,6 +462,14 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
         }
     }
+
+    return compute_type;
+}
+
+// returns true if the GEMM applied the weight scale of dst
+static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_type compute_type = ggml_cuda_mul_mat_cublas_compute_type(src0, src1, dst, ctx.device);
 
     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
     // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
@@ -445,6 +524,55 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+// MUL_MAT with F16 weights on the cuBLAS F16 path, then an ADD of a bias with one value per dst row
+// (nn.Linear over many tokens). That path ends with a half to F32 conversion of the whole result,
+// which can add the bias for free. The checks mirror ggml_cuda_mul_mat so that the fused node runs
+// the same GEMM as the unfused one.
+bool ggml_cuda_should_fuse_mul_mat_cublas_bias(const ggml_tensor * mm, const ggml_tensor * add) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+
+    // the fused path does not apply a weight scale
+    if (add->src[0] != mm || ggml_get_src_scale(mm, 0) != nullptr) {
+        return false;
+    }
+    const ggml_tensor * bias = add->src[1];
+
+    if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (bias->ne[0] != mm->ne[0] || ggml_nelements(bias) != mm->ne[0] || !ggml_is_contiguous(bias)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(add) || ggml_nelements(add) > INT32_MAX) {
+        return false;
+    }
+
+    if (ggml_backend_buft_is_cuda_repacked(ggml_backend_buffer_get_type(src0->buffer)) ||
+            ggml_cuda_op_mul_mat_use_convrot_h256(mm) || ggml_cuda_op_mul_mat_use_fwht(mm)) {
+        return false;
+    }
+
+    // F16 weights have no quantized path: the custom kernels to rule out are MMVF and MMF
+    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, mm->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false, src1->ne[2]*src1->ne[3]) ||
+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id =*/ false)) {
+        return false;
+    }
+
+    return ggml_cuda_mul_mat_cublas_compute_type(src0, src1, mm, ggml_cuda_get_device()) == GGML_TYPE_F16 &&
+           ggml_cuda_cublas_preferred_type(GGML_TYPE_F16, mm->type, cc) == GGML_TYPE_F16;
+}
+
+void ggml_cuda_mul_mat_cublas_f16_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                       const ggml_tensor * bias) {
+    ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F16, [&](ggml_tensor * dst_f16) {
+        ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst_f16);
+    }, bias);
 }
 
 bool ggml_cuda_repacked_mmvq_supported(
