@@ -8,6 +8,7 @@
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
+#include "mm-small.cuh"
 #include "mmq-cutlass.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -591,6 +592,14 @@ bool ggml_cuda_repacked_mmvq_supported(
     return true;
 }
 
+static bool ggml_cuda_mm_small_disabled() {
+    static const bool disabled = [] {
+        const char * env = getenv("GGML_CUDA_DISABLE_MM_SMALL");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    return disabled;
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat_canonical(
@@ -604,6 +613,12 @@ static bool ggml_cuda_mul_mat_canonical(
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    }
+
+    // Many small F32 products (windowed attention): ahead of MMVF and cuBLAS, which are both slow on them.
+    if (!ggml_cuda_mm_small_disabled() && ggml_cuda_should_use_mm_small(src0, src1, dst)) {
+        ggml_cuda_mul_mat_small(ctx, src0, src1, dst);
+        return false;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
