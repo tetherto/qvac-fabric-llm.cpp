@@ -2,6 +2,15 @@
 #include "convert.cuh"
 #include <cstdint>
 
+// a*b + c as two rounded operations, never one FMA: the same bits as separate MUL and ADD nodes
+static __device__ __forceinline__ float norm_mul_add(const float a, const float b, const float c) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return a * b + c;
+#else
+    return __fadd_rn(__fmul_rn(a, b), c);
+#endif
+}
+
 template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void norm_f32(const float * x,
                                 float *       dst,
@@ -44,14 +53,16 @@ static __global__ void norm_f32(const float * x,
             const float inv_std = rsqrtf(var + eps);
 
             for (int col = tid; col < ncols; col += block_size) {
-                float v = (xc[col] - mean) * inv_std;
-                if constexpr (do_multiply) {
-                    v *= mul[col];
+                const float v = (xc[col] - mean) * inv_std;
+                if constexpr (do_multiply && do_add) {
+                    dstc[col] = norm_mul_add(v, mul[col], add[col]);
+                } else if constexpr (do_multiply) {
+                    dstc[col] = v * mul[col];
+                } else if constexpr (do_add) {
+                    dstc[col] = v + add[col];
+                } else {
+                    dstc[col] = v;
                 }
-                if constexpr (do_add) {
-                    v += add[col];
-                }
-                dstc[col] = v;
             }
 
             if constexpr (block_size > WARP_SIZE) {
