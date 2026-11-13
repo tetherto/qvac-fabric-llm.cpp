@@ -1323,7 +1323,24 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             const ggml_tensor * add  = cgraph->nodes[node_idx + 2];
             const ggml_tensor * bias = add->src[0] == mul ? add->src[1] : add->src[0];
             if (ops.begin()[2] != GGML_OP_ADD || add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
-                !ggml_is_vector(bias) || bias->ne[0] != norm->ne[0] || !ggml_is_contiguous(bias)) {
+                !ggml_is_vector(bias) || bias->ne[0] != norm->ne[0] || !ggml_is_contiguous(bias) ||
+                !ggml_is_contiguous(add)) {
+                return false;
+            }
+
+            const ggml_tensor * x = norm->src[0];
+
+            const auto overlaps_dst = [add](const ggml_tensor * t) {
+                const char * dst_begin = (const char *) add->data;
+                const char * dst_end   = dst_begin + ggml_nbytes(add);
+                const char * t_begin   = (const char *) t->data;
+                const char * t_end     = t_begin + ggml_nbytes(t);
+                return dst_begin < t_end && t_begin < dst_end;
+            };
+            // The kernel reads a row in full before it writes it, so dst may be the norm input
+            // itself (the in-place case), but not any other overlap of it.
+            const bool in_place = add->data == x->data && ggml_is_contiguous(x);
+            if ((!in_place && overlaps_dst(x)) || overlaps_dst(weight) || overlaps_dst(bias)) {
                 return false;
             }
         }
@@ -1510,6 +1527,36 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     }
 
     return false;
+}
+
+// Returns the index of the ADD that can be fused into the cuBLAS F16 MUL_MAT at mm_idx, or -1.
+// The ADD is the next node, or the one after it when the bias is a view or a reshape made for
+// the ADD: that node computes nothing and is skipped with the ADD.
+static int ggml_cuda_find_mul_mat_cublas_bias(const ggml_cgraph * cgraph, const int mm_idx) {
+    if (cgraph->nodes[mm_idx]->op != GGML_OP_MUL_MAT || mm_idx + 1 >= cgraph->n_nodes) {
+        return -1;
+    }
+
+    int add_idx = mm_idx + 1;
+    const ggml_tensor * next = cgraph->nodes[add_idx];
+    if ((next->op == GGML_OP_VIEW || next->op == GGML_OP_RESHAPE) && mm_idx + 2 < cgraph->n_nodes &&
+            cgraph->nodes[mm_idx + 2]->src[1] == next) {
+        add_idx = mm_idx + 2;
+    }
+
+    const int     idxs[] = { mm_idx, add_idx };
+    const ggml_op ops[]  = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+    if (!ggml_can_fuse_ext(cgraph, idxs, ops, 2) ||
+            !ggml_cuda_should_fuse_mul_mat_cublas_bias(cgraph->nodes[mm_idx], cgraph->nodes[add_idx])) {
+        return -1;
+    }
+
+    const int out_nodes[] = { add_idx };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, mm_idx, add_idx - mm_idx + 1, out_nodes, 1)) {
+        return -1;
+    }
+
+    return add_idx;
 }
 
 // fused op chains of the Inkling 2 graph (inkling2.cuh, ggml_cuda_op_l2_clip)
@@ -2608,6 +2655,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    // mul_mat (cuBLAS F16) + add of a per-row bias
+    if (const int add_idx = ggml_cuda_find_mul_mat_cublas_bias(cgraph, i); add_idx >= 0) {
+        ggml_tensor * add = cgraph->nodes[add_idx];
+        ggml_cuda_mul_mat_cublas_f16_bias(*cuda_ctx, node->src[0], node->src[1], add, add->src[1]);
+        return add_idx - i;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {

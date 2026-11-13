@@ -9,6 +9,11 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(
         const ggml_tensor * gate = nullptr,
         const ggml_tensor * glu = nullptr);
 
+bool ggml_cuda_should_fuse_mul_mat_cublas_bias(const ggml_tensor * mm, const ggml_tensor * add);
+
+void ggml_cuda_mul_mat_cublas_f16_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                       const ggml_tensor * bias);
+
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 
