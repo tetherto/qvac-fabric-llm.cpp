@@ -88,8 +88,9 @@ public:
     uint64_t get_kpool_n_rows() const { return (uint64_t) mem_idx->get_size()*mem_idx->get_n_stream() + n_kpool_spare; }
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
-    // It lives here because it outlives the batch: a ubatch only appends to it and an edit
-    // drops it (mem_idx_stale). It also holds the idx K row of each pooled key.
+    // It lives here because it outlives the batch: a ubatch only appends to it, and a sequence edit drops it from the
+    // stale position on, or all of it for an edit at or before the first position (mem_idx_stale). It also holds the
+    // idx K row of each pooled key.
     struct kpool_layout;
 
     const kpool_layout & kpool_layout_update();
