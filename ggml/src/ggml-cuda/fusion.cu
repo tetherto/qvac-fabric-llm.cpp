@@ -1540,7 +1540,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 // the node skipped here sits between the two that are fused. The same checks are made directly,
 // ggml_can_fuse_ext on the two node indices and ggml_cuda_check_fusion_memory_ranges on the span.
 static int ggml_cuda_find_mul_mat_cublas_bias(const ggml_cgraph * cgraph, const int mm_idx) {
-    if (cgraph->nodes[mm_idx]->op != GGML_OP_MUL_MAT || mm_idx + 1 >= cgraph->n_nodes) {
+    // only F16 weights take this fusion: reject the rest before the graph checks
+    if (cgraph->nodes[mm_idx]->op != GGML_OP_MUL_MAT || cgraph->nodes[mm_idx]->src[0]->type != GGML_TYPE_F16 ||
+        mm_idx + 1 >= cgraph->n_nodes) {
         return -1;
     }
 
