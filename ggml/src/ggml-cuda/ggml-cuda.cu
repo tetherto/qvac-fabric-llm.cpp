@@ -385,11 +385,6 @@ int ggml_cuda_get_device() {
     return id;
 }
 
-static bool ggml_cuda_env_flag(const char * name) {
-    const char * env = getenv(name);
-    return env != nullptr && std::atoi(env) != 0;
-}
-
 static int ggml_cuda_env_int(const char * name, int default_value) {
     const char * env = getenv(name);
     return env != nullptr ? std::atoi(env) : default_value;
