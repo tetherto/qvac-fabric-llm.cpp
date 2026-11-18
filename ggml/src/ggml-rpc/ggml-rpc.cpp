@@ -3848,6 +3848,9 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (rpc_op_has_client_pointers(op)) {
         return false;
     }
+    if (op->op == GGML_OP_LIGHTNING_INDEXER && op->src[4] != nullptr) {
+        return false; // the K row list of ggml_lightning_indexer_rows: CPU and CUDA only
+    }
     // these ops are missing on some backends, so they always run on the client
     switch (op->op) {
         case GGML_OP_MUL_MAT_CONVROT:
