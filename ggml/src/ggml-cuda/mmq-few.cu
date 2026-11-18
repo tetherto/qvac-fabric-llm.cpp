@@ -9,6 +9,7 @@
 #include "mma.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
+#include "repack-cutlass-blockscaled.cuh"
 #include "vecdotq.cuh"
 
 #include <type_traits>
@@ -580,6 +581,46 @@ static __device__ __forceinline__ void mmq_few_vec_dot_nvfp4(const char * const 
     }
 }
 
+// byte i of the result is nibble i of v
+static __device__ __forceinline__ int mmq_few_expand_nibbles(const uint32_t v) {
+    return (v & 0x000F) | ((v & 0x00F0) << 4) | ((v & 0x0F00) << 8) | ((v & 0xF000) << 12);
+}
+
+// NVFP4 (CUTLASS repacked) unit: 128 bytes of values, value 2i in the low nibble of byte i, then the 16 UE4M3 scales,
+// one per 16 values. src1 is in the natural value order. The result is not halved in the write-back.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_nvfp4_repacked(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int t = threadIdx.x % 4;
+
+    int sc[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sc[r][j] = get_int_b4(x[r] + QK_K/2, j);
+        }
+    }
+
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int   lo[2];
+        int   hi[2];
+        float d_lo[2];
+        float d_hi[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const uint32_t v_lo = *(const uint16_t *) (x[r] + 16*s + 2*t);
+            const uint32_t v_hi = *(const uint16_t *) (x[r] + 16*s + 8 + 2*t);
+            const int2 v = get_int_from_table_16(mmq_few_expand_nibbles(v_lo) | (mmq_few_expand_nibbles(v_hi) << 4), kvalues_mxfp4);
+            lo[r] = v.x;
+            hi[r] = v.y;
+            d_lo[r] = ggml_cuda_ue4m3_to_fp32((sc[r][s/2] >> (16*(s % 2)))     & 0xFF);
+            d_hi[r] = ggml_cuda_ue4m3_to_fp32((sc[r][s/2] >> (16*(s % 2) + 8)) & 0xFF);
+        }
+        mmq_few_mma_k16_add<GGML_TYPE_NVFP4>(lo, hi, d_lo, d_hi, yf, s, sum);
+    }
+}
+
 // NVFP4 with 4-bit src1: one block scaled FP4 m16n8k64 MMA per block of 64 values, the 32 bit words of src0 and src1 are the MMA fragments.
 // Lanes with t % 2 == 0 give the scales of row g, lanes with t % 2 == 1 those of row g + 8, see mma_block_scaled_fp4.
 template <int ncg>
@@ -719,14 +760,15 @@ static __device__ __forceinline__ void mmq_few_write_back(
 #endif // defined(CP_ASYNC_AVAILABLE)
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, int nus = mmq_few_nunits_stage(type, ncg, nmt, fp4)>
+// repacked: NVFP4 src0 in the CUTLASS repacked layout, x holds the values and x_scales the UE4M3 scales.
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, int nus = mmq_few_nunits_stage(type, ncg, nmt, fp4), bool repacked = false>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
-        const ggml_type type_dst) {
+        const ggml_type type_dst, const char * x_scales, const int64_t stride_row_scales) {
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -734,12 +776,14 @@ static __global__ void mul_mat_q_few(
     static_assert(!has_ids || (ncg == 1 && nmt == 1), "unsupported MUL_MAT_ID config");
     static_assert(!fp4 || (type == GGML_TYPE_NVFP4 && !has_ids), "4-bit src1 is only supported for NVFP4 MUL_MAT");
     static_assert(type != GGML_TYPE_F8_E4M3 || !has_ids, "F8_E4M3 is only supported for MUL_MAT");
+    static_assert(!repacked || (type == GGML_TYPE_NVFP4 && !has_ids && !fp4), "the repacked layout is only supported for NVFP4 MUL_MAT with 8-bit src1");
 
     constexpr bool f16_y = type == GGML_TYPE_F8_E4M3; // FP16 src1
     using y_frag_t = std::conditional_t<fp4, mmq_few_y_fp4, std::conditional_t<f16_y, mmq_few_y_f16, mmq_few_y_frag>>;
     constexpr int y_int4 = fp4 ? MMQ_FEW_FP4_INT4 : (f16_y ? MMQ_FEW_F16_INT4 : MMQ_FEW_Q8_1_INT4);
 
     constexpr int  unit_size    = mmq_few_unit_size(type);
+    constexpr int  x_unit_size  = repacked ? QK_K/2 : unit_size; // without the scales, which are in x_scales
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
     constexpr int  nunits_stage = nus;
     constexpr int  nstages      = mmq_few_nstages(type);
@@ -791,8 +835,15 @@ static __global__ void mul_mat_q_few(
             const int ic = c % nchunks;
             if (ncopies % warp_size == 0 || c < ncopies) {
                 const int row = min(row0 + i, nrows_x - 1);
-                const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
-                if constexpr (unaligned) {
+                const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*x_unit_size;
+                if constexpr (repacked) {
+                    // per unit 8 chunks of values, then 1 chunk of scales from their own array
+                    const int u  = ic / 9;
+                    const int cu = ic % 9;
+                    src = cu < 8 ? src + int64_t(u)*x_unit_size + 16*cu :
+                                   x_scales + int64_t(row)*stride_row_scales + int64_t(iu0 + u)*(QK_K/QK_NVFP4_SUB);
+                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src);
+                } else if constexpr (unaligned) {
                     const int off = (uintptr_t) src % 16;
                     if (16*ic < off + nunits_stage*unit_size) {
                         cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
@@ -824,7 +875,7 @@ static __global__ void mul_mat_q_few(
     {
         const int     tid       = threadIdx.y*warp_size + threadIdx.x;
         const int     nrows_blk = min(ksplit ? nrows : nwarps*nrows, nrows_x - row0_blk);
-        const int64_t row_bytes = int64_t(nunits)*unit_size;
+        const int64_t row_bytes = int64_t(nunits)*x_unit_size;
         const bool    contig    = stride_row_x == row_bytes;
         for (int ir = 0; ir < (contig ? 1 : nrows_blk); ++ir) {
             const uintptr_t p0 = (uintptr_t) (x + int64_t(row0_blk + ir)*stride_row_x);
@@ -892,6 +943,8 @@ static __global__ void mul_mat_q_few(
                     mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
                 } else if constexpr (f16_y) {
                     mmq_few_vec_dot_f8<ncg>(xr, yf[k], sum[m]);
+                } else if constexpr (repacked) {
+                    mmq_few_vec_dot_nvfp4_repacked<ncg>(xr, yf[k], sum[m]);
                 } else {
                     mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
                 }
@@ -935,7 +988,7 @@ static __global__ void mul_mat_q_few(
 
     [[maybe_unused]] float scale_x = 1.0f;
     if constexpr (type == GGML_TYPE_NVFP4) {
-        scale_x = (fp4 ? 1.0f : 0.5f)*(x_scale ? *x_scale : 1.0f); // 8-bit src1: halved here, as the decoder halves neither the UE4M3 scales nor the doubled E2M1 values
+        scale_x = (fp4 || repacked ? 1.0f : 0.5f)*(x_scale ? *x_scale : 1.0f); // 8-bit src1: halved here, as the decoder halves neither the UE4M3 scales nor the doubled E2M1 values
         if constexpr (fp4) {
             y_scale += (int64_t(sample_dst)*nchannels + channel_dst)*ncg*MMQ_FEW_NCOLS;
         }
@@ -959,7 +1012,7 @@ static __global__ void mul_mat_q_few(
 #else
     GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_dst,
-        sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs, type_dst);
+        sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs, type_dst, x_scales, stride_row_scales);
     NO_DEVICE_CODE;
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
@@ -1318,18 +1371,28 @@ static bool mmq_few_is_constant(const ggml_tensor * src0) {
         !(x_root->flags & GGML_TENSOR_FLAG_PARAM);
 }
 
+// src0 with its scales in a separate array (CUTLASS repacked NVFP4)
+struct mmq_few_split_x {
+    const char * values;
+    int64_t      stride_row;
+    const char * scales;
+    int64_t      stride_row_scales;
+};
+
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
-template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, int nus = mmq_few_nunits_stage(type, ncg, nmt, fp4)>
+template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, int nus = mmq_few_nunits_stage(type, ncg, nmt, fp4), bool repacked = false>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0) {
+        const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0,
+        const mmq_few_split_x * split = nullptr) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     const int nunits = ne00 / QK_K;
     GGML_ASSERT(nunits % nus == 0);
+    GGML_ASSERT(repacked == (split != nullptr));
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int nbytes_shared = mmq_few_nbytes_shared(type, nmt, nus);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, nus>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, nus, repacked>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0);
 
@@ -1338,11 +1401,12 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
     const size_t ts_dst = ggml_type_size(dst->type);
-    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, nus>, params,
-        (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
-        nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
+    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, nus, repacked>, params,
+        split ? split->values : (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
+        nunits, (int) ne01, (int) ne1, split ? split->stride_row : (int64_t) nb01, (int) (nb1/ts_dst),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
-        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type);
+        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type,
+        split ? split->scales : nullptr, split ? split->stride_row_scales : int64_t(0));
 }
 
 static int mmq_few_ncg(const int64_t ncols) {
@@ -1736,7 +1800,63 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+bool ggml_cuda_should_use_mmq_few_repacked(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    // tuned on DGX Spark only, the kernel needs its L2 prefetch there
+    if (src0->type != GGML_TYPE_NVFP4 || cc != GGML_CUDA_CC_GB10 || ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10) {
+        return false;
+    }
+    // up to its 16 columns the wide MMVQ is faster, above them the CUTLASS GEMM is slower
+    const int64_t ncols = src1->ne[1];
+    if (ncols <= MMVQ_MAX_BATCH_SIZE_WIDE || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const int nunits_stage = mmq_few_nunits_stage(GGML_TYPE_NVFP4, MMQ_FEW_MAX_NCG, /*nmt =*/ 1, /*fp4 =*/ false);
+    if (src0->ne[0] < 8*QK_K || src0->ne[0] % (nunits_stage*QK_K) != 0) {
+        return false;
+    }
+    ggml_cuda_cutlass_weight w;
+    if (!ggml_cuda_cutlass_weight_from_tensor(src0, w) || w.scales_linear == nullptr || w.k != src0->ne[0]) {
+        return false;
+    }
+    return ggml_cuda_is_aligned(src1, 16) && (uintptr_t) w.values % 16 == 0 && (uintptr_t) w.scales_linear % 16 == 0;
+}
+
+void ggml_cuda_mul_mat_q_few_repacked(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+
+    ggml_cuda_cutlass_weight w;
+    GGML_ASSERT(ggml_cuda_cutlass_weight_from_tensor(src0, w) && w.scales_linear != nullptr);
+    const mmq_few_split_x split = { w.values, w.k/2, (const char *) w.scales_linear, ne00/QK_NVFP4_SUB };
+
+    cudaStream_t stream = ctx.stream();
+
+    // the column counts of the gate all need the max. number of column groups
+    static_assert(MMVQ_MAX_BATCH_SIZE_WIDE >= (MMQ_FEW_MAX_NCG - 1)*MMQ_FEW_NCOLS, "the gate must leave one number of column groups");
+    constexpr int ncg = MMQ_FEW_MAX_NCG;
+    const int nunits  = ne00 / QK_K;
+
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
+    quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), MMQ_Q8_1_DS_LAYOUT_D4, /*nvfp4_order =*/ false,
+        ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float), ne11, ne12, ne13, stream);
+    launch_mul_mat_q_few<GGML_TYPE_NVFP4, ncg, 1, false, false, mmq_few_nunits_stage(GGML_TYPE_NVFP4, ncg, 1, false), true>(
+        src0, src1, dst, src1_q.get(), nullptr, nullptr, stream, nullptr, 0, &split);
+}
+
 #else // !defined(GGML_USE_MUSA)
+
+bool ggml_cuda_should_use_mmq_few_repacked(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    GGML_UNUSED_VARS(src0, src1, dst, cc);
+    return false;
+}
+
+void ggml_cuda_mul_mat_q_few_repacked(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, src0, src1, dst);
+    GGML_ABORT("fatal error");
+}
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {

@@ -46,6 +46,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
+#include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmq-cutlass.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -3867,6 +3868,12 @@ static ggml_cuda_cutlass_activation_plan ggml_cuda_build_cutlass_activation_plan
         if (node->op != GGML_OP_MUL_MAT || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || node->src[0] == nullptr ||
             node->src[1] == nullptr || (node->src[0]->type != GGML_TYPE_NVFP4 && node->src[0]->type != GGML_TYPE_F8_E4M3) ||
             ggml_nrows(node->src[1]) <= ggml_cuda_repacked_mmvq_max_batch(node->src[0]->type, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            continue;
+        }
+        // the few-row MMQ quantizes its own src1
+        if (node->src[0]->type == GGML_TYPE_F8_E4M3 ?
+                ggml_cuda_should_use_mmq_few(node->src[0], node->src[1], nullptr, node, ggml_cuda_info().devices[cuda_ctx->device].cc) :
+                ggml_cuda_should_use_mmq_few_repacked(node->src[0], node->src[1], node, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
             continue;
         }
 
