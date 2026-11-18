@@ -997,6 +997,11 @@ bool ggml_cuda_match_mlp_bf16(const ggml_cgraph * cgraph, int i, ggml_cuda_mlp_b
                                                                                   ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return false;
     }
+    // the few-row MMQ takes these column counts
+    if (ggml_cuda_should_use_mmq_few_repacked(cgraph->nodes[i]->src[0], cgraph->nodes[i]->src[1], cgraph->nodes[i],
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return false;
+    }
 
     const ggml_op ops[] = {
         GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT,
