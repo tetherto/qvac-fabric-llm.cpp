@@ -575,9 +575,17 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nwarps   = nthreads / WARP_SIZE;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
 #ifdef GGML_USE_HIP
-    // kv_rows uses this kernel only on AMD
+    // on AMD every vec variant reads K/V through kv_rows
     if (dst->src[5]) {
         fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
+    }
+#else
+    // on NVIDIA the kv_rows vec kernel serves one query per sequence without softcap (quantized K/V decode)
+    GGML_ASSERT(!dst->src[5] || (cols_per_block == 1 && !use_logit_softcap));
+    if constexpr (cols_per_block == 1 && !use_logit_softcap) {
+        if (dst->src[5]) {
+            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
+        }
     }
 #endif // GGML_USE_HIP
     if constexpr (cols_per_block == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
