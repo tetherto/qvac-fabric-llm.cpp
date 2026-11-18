@@ -13,6 +13,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "unary.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -312,10 +313,27 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     return scale_alpha;
 }
 
+// a + b as one rounded F32 add that the compiler cannot merge with the arithmetic around it: the value
+// an ADD node stores before a separate GELU_ERF kernel reads it. Same guard as norm_mul_add in norm.cu.
+static __device__ __forceinline__ float row_bias_add_exact(const float a, const float b) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#    pragma clang fp contract(off)
+    return a + b;
+#else
+    return __fadd_rn(a, b);
+#endif
+}
+
 // The cuBLAS F16 path leaves its result in a half temporary and converts it to the F32 dst.
 // These kernels do that conversion and add bias[row] in the same pass, for a following ADD of
 // a per-row bias that is fused into the matmul. The sum is the F32 add the unfused ADD does,
 // so the result has the same bits.
+// gelu_erf: a GELU_ERF node after the ADD is fused too and its result is what gets stored. For the same
+// bits as the GELU_ERF op, the sum goes through row_bias_add_exact and the GELU is the device function
+// of unary.cu. That call has no contraction pragma around it on purpose: unary.cu compiles the
+// expression with the compiler default, which lets nvcc and hipcc contract, and here it must be compiled
+// the same way. The clang pragma is lexical, so the one in row_bias_add_exact does not reach it.
+template <bool gelu_erf = false>
 static __global__ void k_half_to_float_add_row_bias(
         const half * __restrict__ x, const float * __restrict__ bias, float * __restrict__ dst,
         const uint32_t n, const uint3 nrows) {
@@ -325,12 +343,18 @@ static __global__ void k_half_to_float_add_row_bias(
         return;
     }
 
-    dst[i] = ggml_cuda_cast<float>(x[i]) + bias[fastmodulo(i, nrows)];
+    if constexpr (gelu_erf) {
+        dst[i] =
+            ggml_cuda_op_gelu_erf_single(row_bias_add_exact(ggml_cuda_cast<float>(x[i]), bias[fastmodulo(i, nrows)]));
+    } else {
+        dst[i] = ggml_cuda_cast<float>(x[i]) + bias[fastmodulo(i, nrows)];
+    }
 }
 
 template <typename T> struct alignas(sizeof(T)*4) row_bias_vec4 { T v[4]; };
 
 // four elements per thread, as convert_unary_cont_vec4
+template <bool gelu_erf = false>
 static __global__ void k_half_to_float_add_row_bias_vec4(
         const half * __restrict__ x, const float * __restrict__ bias, float * __restrict__ dst,
         const uint32_t n4, const uint3 nrows4) {
@@ -346,7 +370,11 @@ static __global__ void k_half_to_float_add_row_bias_vec4(
     row_bias_vec4<float> yv;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        yv.v[j] = ggml_cuda_cast<float>(xv.v[j]) + bv.v[j];
+        if constexpr (gelu_erf) {
+            yv.v[j] = ggml_cuda_op_gelu_erf_single(row_bias_add_exact(ggml_cuda_cast<float>(xv.v[j]), bv.v[j]));
+        } else {
+            yv.v[j] = ggml_cuda_cast<float>(xv.v[j]) + bv.v[j];
+        }
     }
 
     ((row_bias_vec4<float> *) dst)[i] = yv;
@@ -354,6 +382,7 @@ static __global__ void k_half_to_float_add_row_bias_vec4(
 
 // x and dst hold n elements in columns of nrows, bias holds nrows.
 // The kernels index with uint32_t: the caller keeps n below INT32_MAX.
+template <bool gelu_erf>
 static void ggml_cuda_half_to_float_add_row_bias(
         const half * x, const float * bias, float * dst, const int64_t n, const int64_t nrows, cudaStream_t stream) {
     GGML_ASSERT(n <= INT32_MAX);
@@ -364,23 +393,27 @@ static void ggml_cuda_half_to_float_add_row_bias(
         (uintptr_t) dst  % alignof(row_bias_vec4<float>) == 0) {
         const int64_t n4 = n/4;
         const int64_t num_blocks = (n4 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
-        k_half_to_float_add_row_bias_vec4<<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(
+        k_half_to_float_add_row_bias_vec4<gelu_erf><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(
             x, bias, dst, (uint32_t) n4, init_fastdiv_values(nrows/4));
         return;
     }
 
     const int64_t num_blocks = (n + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
-    k_half_to_float_add_row_bias<<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(
+    k_half_to_float_add_row_bias<gelu_erf><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(
         x, bias, dst, (uint32_t) n, init_fastdiv_values(nrows));
 }
 
 // For a matmul route that writes another type than dst: run the route on a temporary tensor of that type, then convert the result into dst.
 // bias: optional F32 tensor of dst->ne[0] elements added to every dst column, only from an F16 result to an F32 dst.
+// gelu_erf: optional, with a bias only. A contiguous F32 tensor of as many elements as dst that takes
+// GELU_ERF of the biased result. dst then only gives the shape and is not written,
+// see ggml_cuda_find_mul_mat_cublas_bias_gelu_erf.
 template <typename mul_mat_t>
 static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_type type, const mul_mat_t & mul_mat,
-                                       const ggml_tensor * bias = nullptr) {
+                                       const ggml_tensor * bias = nullptr, const ggml_tensor * gelu_erf = nullptr) {
     GGML_ASSERT(type != dst->type && ggml_is_contiguous(dst));
     GGML_ASSERT(bias == nullptr || (type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32));
+    GGML_ASSERT(gelu_erf == nullptr || bias != nullptr);
 
     ggml_cuda_pool_alloc<char> dst_alloc(ctx.pool(), ggml_row_size(type, ggml_nelements(dst)));
     ggml_tensor dst_tmp = *dst;
@@ -392,8 +425,15 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
     }
 
     mul_mat(&dst_tmp);
+    if (gelu_erf != nullptr) {
+        GGML_ASSERT(gelu_erf->type == GGML_TYPE_F32 && ggml_is_contiguous(gelu_erf) &&
+                    ggml_nelements(gelu_erf) == ggml_nelements(dst));
+        ggml_cuda_half_to_float_add_row_bias<true>(
+            (const half *) dst_tmp.data, (const float *) bias->data, (float *) gelu_erf->data, ggml_nelements(dst), dst->ne[0], ctx.stream());
+        return;
+    }
     if (bias != nullptr) {
-        ggml_cuda_half_to_float_add_row_bias(
+        ggml_cuda_half_to_float_add_row_bias<false>(
             (const half *) dst_tmp.data, (const float *) bias->data, (float *) dst->data, ggml_nelements(dst), dst->ne[0], ctx.stream());
         return;
     }
@@ -570,10 +610,10 @@ bool ggml_cuda_should_fuse_mul_mat_cublas_bias(const ggml_tensor * mm, const ggm
 }
 
 void ggml_cuda_mul_mat_cublas_f16_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-                                       const ggml_tensor * bias) {
+                                       const ggml_tensor * bias, const ggml_tensor * gelu_erf) {
     ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F16, [&](ggml_tensor * dst_f16) {
         ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst_f16);
-    }, bias);
+    }, bias, gelu_erf);
 }
 
 bool ggml_cuda_repacked_mmvq_supported(
