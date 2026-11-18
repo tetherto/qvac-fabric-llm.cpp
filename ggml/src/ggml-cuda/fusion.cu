@@ -1533,6 +1533,13 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// GGML_CUDA_DISABLE_MM_BIAS_GELU=1 keeps a GELU_ERF after the fused cuBLAS F16 MUL_MAT + ADD as its own
+// node, to A/B the GELU part alone. The MUL_MAT + ADD fusion stays on.
+static bool ggml_cuda_mm_bias_gelu_disabled() {
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MM_BIAS_GELU");
+    return disabled;
+}
+
 // Returns the index of the ADD that can be fused into the cuBLAS F16 MUL_MAT at mm_idx, or -1.
 // The ADD is the next node, or the one after it when the bias is a view or a reshape made for
 // the ADD: that node computes nothing and is skipped with the ADD.
@@ -1566,6 +1573,59 @@ static int ggml_cuda_find_mul_mat_cublas_bias(const ggml_cgraph * cgraph, const 
     }
 
     return add_idx;
+}
+
+// Returns the index of a GELU_ERF that can be fused after the MUL_MAT at mm_idx and its fused ADD at
+// add_idx (see ggml_cuda_find_mul_mat_cublas_bias), or -1 to fuse only those two.
+// The GELU is the node after the ADD, or the one after a RESHAPE of the ADD. The fused kernel stores
+// the GELU result only, so the ADD result must have no other reader: not a second node, not a graph
+// output, not another view of it.
+static int ggml_cuda_find_mul_mat_cublas_bias_gelu_erf(const ggml_cgraph * cgraph,
+                                                       const int           mm_idx,
+                                                       const int           add_idx) {
+    if (ggml_cuda_mm_bias_gelu_disabled() || add_idx + 1 >= cgraph->n_nodes) {
+        return -1;
+    }
+
+    const ggml_tensor * add = cgraph->nodes[add_idx];
+    if (!ggml_node_has_n_uses(cgraph, add_idx, 1)) {
+        return -1;
+    }
+
+    int                 gelu_idx = add_idx + 1;
+    const ggml_tensor * gelu_src = add;
+    const ggml_tensor * next     = cgraph->nodes[gelu_idx];
+    if (next->op == GGML_OP_RESHAPE && next->src[0] == add) {
+        // The reshape is the one reader of the ADD and computes nothing. It is a view, which
+        // ggml_node_has_n_uses rejects, so the same conditions are checked here one by one. Any other
+        // view of the ADD has the ADD or this reshape as a src and shows up in a use count.
+        if (next->view_src != add || (next->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            (next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_node_get_use_count(cgraph, gelu_idx) != 1 ||
+            add_idx + 2 >= cgraph->n_nodes) {
+            return -1;
+        }
+        gelu_src = next;
+        gelu_idx = add_idx + 2;
+    }
+
+    const ggml_tensor * gelu = cgraph->nodes[gelu_idx];
+    if (gelu->op != GGML_OP_UNARY || ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU_ERF || gelu->src[0] != gelu_src ||
+        (gelu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return -1;
+    }
+    // A reshape keeps the element order of the contiguous ADD result, so a contiguous GELU dst of
+    // the same size takes the elements in the order the kernel writes them, whatever its shape.
+    if (gelu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gelu) || ggml_nelements(gelu) != ggml_nelements(add)) {
+        return -1;
+    }
+
+    // the GELU dst may be the ADD's own memory (in place), but must not cover any input of the chain
+    const int out_nodes[] = { gelu_idx };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, mm_idx, gelu_idx - mm_idx + 1, out_nodes, 1)) {
+        return -1;
+    }
+
+    return gelu_idx;
 }
 
 // fused op chains of the Inkling 2 graph (inkling2.cuh, ggml_cuda_op_l2_clip)
@@ -2666,11 +2726,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
-    // mul_mat (cuBLAS F16) + add of a per-row bias
+    // mul_mat (cuBLAS F16) + add of a per-row bias, and a GELU_ERF of the sum when one follows
     if (const int add_idx = ggml_cuda_find_mul_mat_cublas_bias(cgraph, i); add_idx >= 0) {
-        ggml_tensor * add = cgraph->nodes[add_idx];
-        ggml_cuda_mul_mat_cublas_f16_bias(*cuda_ctx, node->src[0], node->src[1], add, add->src[1]);
-        return add_idx - i;
+        ggml_tensor *       add      = cgraph->nodes[add_idx];
+        const int           gelu_idx = ggml_cuda_find_mul_mat_cublas_bias_gelu_erf(cgraph, i, add_idx);
+        const ggml_tensor * gelu     = gelu_idx >= 0 ? cgraph->nodes[gelu_idx] : nullptr;
+        ggml_cuda_mul_mat_cublas_f16_bias(*cuda_ctx, node->src[0], node->src[1], add, add->src[1], gelu);
+        return (gelu_idx >= 0 ? gelu_idx : add_idx) - i;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
