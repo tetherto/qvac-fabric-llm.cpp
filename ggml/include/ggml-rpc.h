@@ -30,6 +30,7 @@ extern "C" {
 // 160 adds SSM_CONV_RAGGED and GATED_DELTA_NET_RAGGED to the ggml_op enum.
 // 161 adds MUL_MAT_CONVROT and CONVROT to the ggml_op enum.
 // 162 adds ROPE_FLUX to the ggml_op enum.
+// 163 is not used: TOP_K_ROWS is upstream's internal op here, no id moves.
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
