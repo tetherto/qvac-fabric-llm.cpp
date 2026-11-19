@@ -439,6 +439,11 @@ bool arch_reserves_single_seq(const llama_model * model) {
     return arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_MINIMAX_01;
 }
 
+bool has_metal_backend() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("MTL");
+    return reg != nullptr && ggml_backend_reg_dev_count(reg) > 0;
+}
+
 //
 // model_run
 //
