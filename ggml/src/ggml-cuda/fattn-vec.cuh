@@ -574,6 +574,12 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
+#ifdef GGML_USE_HIP
+    // kv_rows uses this kernel only on AMD
+    if (dst->src[5]) {
+        fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
+    }
+#endif // GGML_USE_HIP
     if constexpr (cols_per_block == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
             fattn_kernel = dst->src[5] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, true>
