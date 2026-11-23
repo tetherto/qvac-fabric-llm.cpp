@@ -3705,7 +3705,9 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
            op->op != GGML_OP_GRU && op->op != GGML_OP_LSTM_CELL &&
            op->op != GGML_OP_NORM_CHANNEL && op->op != GGML_OP_PAD_REPLICATE_1D &&
            op->op != GGML_OP_SCALE_RESIDUAL && op->op != GGML_OP_SNAKE &&
-           op->op != GGML_OP_TDT_STEP && op->op != GGML_OP_ZERO_UPSAMPLE;
+           op->op != GGML_OP_TDT_STEP && op->op != GGML_OP_ZERO_UPSAMPLE &&
+           // indexed bias of FLASH_ATTN_EXT: not on every backend
+           (op->op != GGML_OP_FLASH_ATTN_EXT || !ggml_flash_attn_ext_bias_is_indexed(op));
 }
 
 static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
