@@ -1886,7 +1886,7 @@ void case_twin_types() {
         log = read_bytes(log_path);
         return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
     };
-    const std::string supported = "f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k, q3_k, q4_k, q5_k, q6_k, iq4_nl, iq4_xs, bf16";
+    const std::string supported = "f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k, q3_k, q4_k, q5_k, q6_k, iq3_xxs, iq4_nl, iq3_s, iq2_s, iq4_xs, bf16";
     std::string log;
     for (size_t b = 0, e; b < supported.size(); b = e + 2) {
         e = std::min(supported.find(", ", b), supported.size());
@@ -1903,7 +1903,7 @@ void case_twin_types() {
         std::vector<float> v;
         CHECK_MSG(src->read_f32("w", v, nullptr).ok() && v.size() == 512, t);
     }
-    for (const std::string types : {"f64", "q8_k", "q8_1", "q8_0,f64"}) {
+    for (const std::string types : {"f64", "q8_k", "q8_1", "q8_0,f64", "iq2_xxs", "iq1_s"}) {
         const std::string out = td / "rejected.gguf";
         const int rc = twin(types, out, log);
         CHECK_MSG(rc == 2, types + ": exit " + std::to_string(rc) + ": " + log);
