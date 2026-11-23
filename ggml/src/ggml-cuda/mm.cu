@@ -643,7 +643,8 @@ static bool ggml_cuda_mm_small_disabled() {
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat_canonical(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_cuda_mmq_shared_src1 * shared_src1 = nullptr) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
@@ -723,7 +724,7 @@ static bool ggml_cuda_mul_mat_canonical(
         return scale_fold;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr, shared_src1);
         return scale_fold;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
@@ -741,7 +742,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
                               const ggml_tensor *                  src1,
                               ggml_tensor *                        dst,
                               bool &                               scale_folded,
-                              const ggml_cuda_cutlass_activation * activation = nullptr) {
+                              const ggml_cuda_cutlass_activation * activation  = nullptr,
+                              const ggml_cuda_mmq_shared_src1 *    shared_src1 = nullptr) {
     scale_folded = false;
 
     if (activation == nullptr && ggml_cuda_op_mul_mat_use_convrot_h256(dst) &&
@@ -768,7 +770,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context &          ctx,
         if (activation != nullptr && !activation->src1_written) {
             return false;
         }
-        scale_folded = ggml_cuda_mul_mat_canonical(ctx, src0, src1, dst);
+        scale_folded = ggml_cuda_mul_mat_canonical(ctx, src0, src1, dst, shared_src1);
         return true;
     }
 
@@ -1149,11 +1151,12 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
 }
 
 bool ggml_cuda_op_mul_mat(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_cutlass_activation * activation) {
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_cutlass_activation * activation,
+        const ggml_cuda_mmq_shared_src1 * shared_src1) {
     bool scale_folded = false;
     if (dst->op == GGML_OP_MUL_MAT_ID) {
         scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
-    } else if (!ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, scale_folded, activation)) {
+    } else if (!ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, scale_folded, activation, shared_src1)) {
         return false;
     }
     if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {
