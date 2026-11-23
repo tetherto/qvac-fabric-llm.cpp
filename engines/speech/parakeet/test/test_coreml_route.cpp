@@ -64,6 +64,15 @@
 //                         generated envelope and route are the same before
 //                         and after generation (fit-stable); a
 //                         memory-degraded instance has no generate route
+//   generated-encoder     the encoder's template: the matching one of the
+//                         probed encoder templates, else one the library has
+//                         (no_template), else none (prebuilt only); the
+//                         encoder request takes the template's default units
+//                         only with no bundle beside the GGUF; the fit charge
+//                         is the template's envelope split into its margined
+//                         resident part and the rest, zero for a prebuilt,
+//                         mismatching or unvalidated route, and the same
+//                         before and after generation (fit-stable)
 //   diarizer-capacities   fit and discovery choose the same generated
 //                         capacities; a capacity that is not generated keeps
 //                         a status-only slot that never serves a pass, is
@@ -100,6 +109,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1543,6 +1553,106 @@ void case_generated_sidecar() {
     ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
 }
 
+// The encoder's generate route: template choice, request and fit charge.
+void case_generated_encoder() {
+    const fs::path dir = make_temp_dir("generated-encoder");
+    const fs::path templates = dir / "templates";
+    fs::create_directories(templates);
+    fs::copy(fs::path(QVAC_COREML_TOY_TEMPLATES) / "toy-stateless", templates / "toy-stateless");
+    {
+        // Validated for its own default units (all) only.
+        std::ifstream in(templates / "toy-stateless" / "template.json");
+        std::string j((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string from = "\"validated_for\": []";
+        const size_t at = j.find(from);
+        CHECK(at != std::string::npos, "the toy template lists validated_for");
+        if (at == std::string::npos) return;
+        j.replace(at, from.size(), "\"validated_for\": [{\"units\": \"all\", \"os\": \"test\", \"chip\": \"test\"}]");
+        write_text(templates / "toy-stateless" / "template.json", j);
+    }
+    ::setenv("QVAC_COREML_TEMPLATE_DIR", templates.c_str(), 1);
+    const fs::path gguf = dir / "m.gguf";
+    write_toy_gguf(gguf, "stateless", 1.0f);
+    const fs::path other = dir / "other.gguf";
+    write_toy_gguf(other, "multi", 1.0f);
+    pcm::generation::set_compile_override(&fake_compile);
+
+    pcm::Config cfg = fast_config();
+    cfg.platform = pcm::Platform::macos;
+    cfg.os = pcm::OsVersion{15, 7, 0};
+    auto m = pcm::Manager::create(cfg);
+    CoremlOptions opts;
+    opts.cache_dir = (dir / "cache").string();
+    opts.wait = CoremlOptions::Wait::construct;
+
+    // The library's encoder template ids are distinct.
+    const std::vector<std::string> & ids = encoder_template_ids();
+    CHECK(!ids.empty() && std::set<std::string>(ids.begin(), ids.end()).size() == ids.size(),
+          "encoder template ids are distinct");
+
+    const std::string bundle = (dir / "m-encoder.mlmodelc").string();  // absent
+    auto request_for = [&](const pcm::generation::Candidate * c, const fs::path & model) {
+        pcm::SourceStat source;
+        pcm::generation::source_stat(model.string(), source);
+        return encoder_request("encoder", bundle, false, false, true, &generated_load, c, source);
+    };
+    auto charge_sum = [](const CoremlCharge & c) { return c.resident + c.transient; };
+
+    CoremlSidecars sidecars(opts, m);
+    const std::vector<pcm::generation::Candidate> probed =
+        pcm::generation::probe({"no-such-template", "toy-stateless"}, gguf.string(), sidecars.resolved());
+    const std::vector<pcm::generation::Candidate> mismatch =
+        pcm::generation::probe({"no-such-template", "toy-stateless"}, other.string(), sidecars.resolved());
+    CHECK(probed.size() == 2 && mismatch.size() == 2, "probed both templates");
+    if (probed.size() != 2 || mismatch.size() != 2) return;
+    CHECK(pick_encoder_template(probed) == &probed[1], "the matching template is chosen");
+    CHECK(pick_encoder_template(mismatch) == &mismatch[1] && !mismatch[1].matched,
+          "with no match, a template the library has (its route reports no_template)");
+    CHECK(pick_encoder_template({probed[0]}) == nullptr, "no template the library has: prebuilt only");
+    CHECK(pick_encoder_template({}) == nullptr, "no probe: prebuilt only");
+
+    const SidecarRequest req = request_for(&probed[1], gguf);
+    CHECK(req.stage == "encoder" && req.generated == &probed[1] && !req.present, "a generated request");
+    CHECK(req.stage_default == pcm::ComputeUnits::all, "the template's default units are the stage default");
+    CHECK(req.geometry == sidecar_geometry(SidecarLoader::encoder), "the encoder loader's geometry");
+    const SidecarRequest prebuilt = encoder_request("encoder", bundle, true, true, true, &generated_load,
+                                                    &probed[1], req.source);
+    CHECK(prebuilt.generated == nullptr && prebuilt.stage_default == pcm::ComputeUnits::cpu_and_ane,
+          "a bundle beside the GGUF wins and keeps its export's default units");
+    CHECK(encoder_request("bypass-encoder", bundle, true, false, false, nullptr, nullptr, {}).geometry ==
+              sidecar_geometry(SidecarLoader::bypass_encoder),
+          "the bypass encoder keeps its loader");
+
+    const pcm::generation::TemplateMemory & mem = probed[1].memory;
+    const uint64_t envelope = pcm::generation::envelope_bytes(mem, pcm::ComputeUnits::all);
+    const CoremlCharge charge = encoder_generated_charge(sidecars, req);
+    CHECK(charge_sum(charge) == envelope, "the generated encoder charge is the template's envelope");
+    CHECK(charge.resident ==
+              static_cast<uint64_t>(std::ceil(static_cast<double>(pcm::generation::resident_bytes(mem)) * 1.25)),
+          "its resident part is the margined resident bytes");
+    CHECK(charge_sum(encoder_generated_charge(sidecars, prebuilt)) == 0, "a prebuilt bundle is not charged here");
+    CHECK(charge_sum(encoder_generated_charge(sidecars, request_for(&mismatch[1], other))) == 0,
+          "a mismatching GGUF is not charged");
+    CoremlOptions gpu = opts;
+    gpu.compute_units = "cpu_and_gpu";
+    CoremlSidecars gpu_sidecars(gpu, m);
+    CHECK(charge_sum(encoder_generated_charge(gpu_sidecars, req)) == 0, "unvalidated units are not charged");
+
+    // The slot generates, then the charge is unchanged (plan() never reads the cache).
+    auto slot = sidecars.add(req);
+    CHECK(slot->spec().route == pcm::Route::generate, "route generate");
+    sidecars.start();
+    CHECK(slot->state() == pcm::SlotState::ready && slot->status().route == pcm::StatusRoute::generated,
+          "generated and loaded");
+    const std::vector<pcm::generation::Candidate> again =
+        pcm::generation::probe({"toy-stateless"}, gguf.string(), sidecars.resolved());
+    CHECK(!again.empty() && charge_sum(encoder_generated_charge(sidecars, request_for(&again[0], gguf))) == envelope,
+          "fit-stable: the same charge once the artifact exists");
+
+    pcm::generation::set_compile_override(nullptr);
+    ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
+}
+
 // The diarizer capacities of a model: fit and discovery choose the same ones
 // (diarizer_capacities + plan); a template capacity that is not generated
 // keeps a status-only slot, which the construction group lists (every one of
@@ -1974,6 +2084,7 @@ int main() {
     case_coreml_verdicts_validated();
 #if defined(QVAC_COREML_HAVE_GGML)
     case_generated_sidecar();
+    case_generated_encoder();
     case_diarizer_capacities();
     case_diarizer_loaded_source();
 #endif

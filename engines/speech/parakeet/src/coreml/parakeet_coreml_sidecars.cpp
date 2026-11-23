@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <optional>
 #include <filesystem>
@@ -285,6 +286,74 @@ std::vector<std::shared_ptr<pcm::Slot>> CoremlSidecars::slots() const {
     out.reserve(entries_.size());
     for (const Entry & e : entries_) out.push_back(e.slot);
     return out;
+}
+
+// ---- Encoder templates ---------------------------------------------------
+
+const std::vector<std::string> & encoder_template_ids() {
+    static const std::vector<std::string> ids = {
+        "parakeet-tdt-0.6b-f1501",   // TDT 0.6B v3, masked
+        "parakeet-tdt-1.1b-f1501",   // TDT 1.1B, masked
+        "parakeet-ctc-0.6b-f1501",   // CTC 0.6B and IndicConformer 600M
+        "parakeet-unified-0.6b-f1501",  // Unified RNN-T 0.6B, offline
+        "parakeet-eou-120m-f1301",   // EOU 120M, the steady-state streaming window
+        "parakeet-mosaic-f512",      // Mosaic and Mosaic Compact, masked
+    };
+    return ids;
+}
+
+std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSidecars & sidecars,
+                                                                const std::string & gguf_path) {
+    return probe_diarizer_templates(sidecars, gguf_path, encoder_template_ids());
+}
+
+const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed) {
+    for (const pcm::generation::Candidate & c : probed) {
+        if (c.available && c.matched) return &c;
+    }
+    for (const pcm::generation::Candidate & c : probed) {
+        if (c.available) return &c;
+    }
+    return nullptr;
+}
+
+SidecarRequest encoder_request(const std::string & stage, const std::string & path, bool present, bool prefers_ane,
+                               bool minimal, pcm::LoadFn load_fn, const pcm::generation::Candidate * generated,
+                               const pcm::SourceStat & source) {
+    SidecarRequest request;
+    request.stage = stage;
+    request.path = path;
+    request.present = present;
+    request.load_fn = load_fn;
+    request.geometry = sidecar_geometry(stage == "bypass-encoder" ? SidecarLoader::bypass_encoder
+                                                                  : SidecarLoader::encoder);
+    request.minimal = minimal;
+    if (present) {
+        request.stage_default = prefers_ane ? pcm::ComputeUnits::cpu_and_ane : pcm::ComputeUnits::all;
+    } else {
+        request.generated = generated;
+        request.source = source;
+        request.stage_default = generated != nullptr && generated->default_units ? *generated->default_units
+                                                                                  : pcm::ComputeUnits::all;
+    }
+    return request;
+}
+
+CoremlCharge encoder_generated_charge(const CoremlSidecars & sidecars, const SidecarRequest & request) {
+    if (request.generated == nullptr || sidecars.plan(request).route != pcm::Route::generate) return {};
+    const pcm::generation::TemplateMemory & memory = request.generated->memory;
+    const pcm::ComputeUnits units = sidecars.resolved().units_or(request.stage_default);
+    // The same split as a generated diarizer set: the envelope is
+    // (resident + transient) x margin, and its resident part is resident x margin.
+    const double margin = memory.margin > 0 ? memory.margin : 1.25;
+    const uint64_t envelope = pcm::generation::envelope_bytes(memory, units);
+    const uint64_t resident = std::min(
+        envelope, fitutil::sat_u64_from_double(
+                      std::ceil(static_cast<double>(pcm::generation::resident_bytes(memory)) * margin)));
+    CoremlCharge charge;
+    charge.resident = resident;
+    charge.transient = envelope - resident;
+    return charge;
 }
 
 // ---- Diarizer capacities -------------------------------------------------

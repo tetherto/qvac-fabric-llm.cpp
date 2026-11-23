@@ -2203,9 +2203,11 @@ static void init_eu_coreml_encoders(const std::string & path, ParakeetCtcModel &
     }
 }
 
-// Runs on the runtime's load lane with the resolved compute units.
+// Runs on the runtime's load lane with the resolved compute units. A
+// generated bundle (request.tmpl set) loads under its cache entry's lease.
 static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
     pcm::LoadResult result;
+    if (!pcm::generation::begin_load(request, result)) return result;
     parakeet_coreml_load_error error{};
     parakeet_coreml_context * ctx = parakeet_coreml_init_with_units_error(
         request.artifact_path.c_str(), pcm::to_string(request.units), &error);
@@ -2214,6 +2216,10 @@ static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML %s at '%s' (%s); falling back to ggml\n",
                           request.stage.c_str(), request.artifact_path.c_str(),
                           result.error.message.c_str());
+        // The framework refused a generated bundle: end_load quarantines it,
+        // unless the error is a resource one, and the slot prepares it again.
+        result.rejected = request.tmpl != nullptr;
+        pcm::generation::end_load(request, result);
         return result;
     }
     PARAKEET_LOG_INFO("parakeet: Core ML %s loaded from '%s'\n",
@@ -2221,25 +2227,27 @@ static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
     result.model = std::shared_ptr<void>(ctx, [](void * p) {
         parakeet_coreml_free(static_cast<parakeet_coreml_context *>(p));
     });
+    pcm::generation::end_load(request, result);
     return result;
 }
 
-static SidecarRequest encoder_sidecar_request(const char * stage, const std::string & path,
-                                              bool minimal) {
-    SidecarRequest request;
-    request.stage = stage;
-    request.path = path;
-    request.present = path_is_directory(path);
+// `generated`: the encoder template probed against the GGUF (may be null),
+// used only when no bundle sits at `path`.
+static SidecarRequest encoder_sidecar_request(const char * stage, const std::string & path, bool minimal,
+                                              const pcm::generation::Candidate * generated = nullptr,
+                                              const pcm::SourceStat & source = {}) {
+    const bool present = path_is_directory(path);
     // The fixed-window Neural Engine export is pinned to CPU and Neural
     // Engine; every other export keeps all processors (today's defaults).
-    request.stage_default = request.present && parakeet_coreml_encoder_prefers_ane(path.c_str())
-        ? pcm::ComputeUnits::cpu_and_ane
-        : pcm::ComputeUnits::all;
-    request.load_fn = &load_encoder_sidecar;
-    request.geometry = sidecar_geometry(std::string(stage) == "bypass-encoder" ? SidecarLoader::bypass_encoder
-                                                                               : SidecarLoader::encoder);
-    request.minimal = minimal;
-    return request;
+    return encoder_request(stage, path, present, present && parakeet_coreml_encoder_prefers_ane(path.c_str()),
+                           minimal, &load_encoder_sidecar, generated, source);
+}
+
+// The model types whose encoder has generation templates (offline CTC,
+// RNN-T and TDT at a fixed capacity, EOU at its streaming window).
+static bool encoder_template_family(const ParakeetCtcModel & model) {
+    return model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT ||
+           model.model_type == ParakeetModelType::TDT || model.model_type == ParakeetModelType::EOU;
 }
 
 // Registers the encoder sidecar slots. Presence-driven and additive, as
@@ -2299,8 +2307,17 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
         model.impl->coreml_diarizers ? model.impl->coreml_diarizers->capacities() : std::vector<int>());
 
     const std::string path = coreml_encoder_sidecar_path(gguf_path);
+    // With no bundle beside the GGUF, the encoder is generated from the
+    // embedded template that matches it (prepared only from the file the
+    // weights were read from: without its identity nothing is generated).
+    std::vector<pcm::generation::Candidate> probed;
+    if (encoder_template_family(model) && !path_is_directory(path)) {
+        probed = probe_encoder_templates(*model.impl->coreml, gguf_path);
+    }
+    pcm::SourceStat loaded = model.impl->source;
+    loaded.changed = loaded.changed || !model.impl->source_ok;
     model.impl->encoder_slot = model.impl->coreml->add(
-        encoder_sidecar_request("encoder", path, encoder_minimal));
+        encoder_sidecar_request("encoder", path, encoder_minimal, pick_encoder_template(probed), loaded));
     if (verbose) {
         PARAKEET_LOG_INFO("parakeet: Core ML encoder at '%s': %s\n", path.c_str(),
                           pcm::state_label(model.impl->encoder_slot->state(), "").c_str());

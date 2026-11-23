@@ -182,6 +182,40 @@ private:
     std::shared_ptr<pcm::Group> construction_;
 };
 
+// ---- Encoder templates ---------------------------------------------------
+
+// The encoder templates this library may embed, one per exported encoder
+// graph. A family whose graphs are byte-identical (the same exporter
+// arguments over the same geometry) shares one template; each template's
+// `match` accepts exactly the GGUFs it was made for.
+const std::vector<std::string> & encoder_template_ids();
+
+// encoder_template_ids() probed against `gguf_path` (nothing is read with
+// Core ML disabled), as probe_diarizer_templates does for diarizers.
+std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSidecars & sidecars,
+                                                                const std::string & gguf_path);
+
+// The encoder template of one GGUF from `probed` (encoder_template_ids()
+// probed against it): the first that matches, else the first the library
+// has, whose plan() then reports no_template, else null (no generator or no
+// template embedded: the stage is prebuilt-only, as before generation).
+const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed);
+
+// The sidecar request of an encoder stage (`encoder` or `bypass-encoder`)
+// for the bundle at `path`. Its stage default is cpu_and_ane for the
+// fixed-window Neural Engine export (`prefers_ane`, read from a present
+// bundle) and `all` for every other prebuilt export. With no bundle at
+// `path`, `generated` (may be null) is the template plan() routes to
+// generate from, and its default_compute_units are the stage default.
+SidecarRequest encoder_request(const std::string & stage, const std::string & path, bool present, bool prefers_ane,
+                               bool minimal, pcm::LoadFn load_fn, const pcm::generation::Candidate * generated,
+                               const pcm::SourceStat & source);
+
+// Fit: the Core ML charge of a generated encoder, both parts with its
+// template's margin, when plan() routes `request` to generate; zero
+// otherwise (a prebuilt bundle is charged from its own files).
+CoremlCharge encoder_generated_charge(const CoremlSidecars & sidecars, const SidecarRequest & request);
+
 // ---- Diarizer capacities -------------------------------------------------
 
 // One diarizer capacity of a model: an adjacent prebuilt bundle, or a
