@@ -3851,6 +3851,9 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (op->op == GGML_OP_LIGHTNING_INDEXER && op->src[4] != nullptr) {
         return false; // the K row list of ggml_lightning_indexer_rows: CPU and CUDA only
     }
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_bias_is_indexed(op)) {
+        return false; // indexed bias: not on every backend
+    }
     // these ops are missing on some backends, so they always run on the client
     switch (op->op) {
         case GGML_OP_MUL_MAT_CONVROT:
