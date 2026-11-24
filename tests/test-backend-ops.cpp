@@ -8553,6 +8553,22 @@ struct test_gdn_gates : public test_case {
     }
 };
 
+// where the gdn of test_gated_delta_net_cache_fusion reads its state
+enum gdn_cache_state_src {
+    GDN_STATE_SEPARATE, // a tensor of its own
+    GDN_STATE_IN_PLACE, // the batch rows of the cache, which the cpy rewrites (build_rs_ssm)
+    GDN_STATE_SHIFTED,  // the cache rows one past the batch, which the cpy overwrites in part
+};
+
+static std::string var_to_str(gdn_cache_state_src src) {
+    switch (src) {
+        case GDN_STATE_SEPARATE: return "separate";
+        case GDN_STATE_IN_PLACE: return "in_place";
+        case GDN_STATE_SHIFTED:  return "shifted";
+    }
+    return "unknown";
+}
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -8566,10 +8582,15 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t mem_size; // cache cells (>= n_seqs)
     const int64_t kv_head;  // first cell of the batch in the cache
     const bool    tail_reader; // the gdn output is a graph output and a second node reads its state tail
+    const gdn_cache_state_src state_src;
+    const int64_t n_pend; // >0: replay that many pending tokens (ggml_gated_delta_net_ext), as llama builds every gdn
+    const bool    keep;   // replay: the state output is the state after the replay
 
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
     ggml_tensor * tail_node     = nullptr; // node that reads the state tail besides the cpy
+
+    mutable bool has_fusion_counter = false;
 
     std::string vars() override {
         std::string s = VARS_TO_STR5(type, head_count, head_size, n_seq_tokens, n_seqs);
@@ -8586,6 +8607,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         if (tail_reader) {
             s += "," + VAR_TO_STR(tail_reader);
         }
+        if (state_src != GDN_STATE_SEPARATE) {
+            s += "," + VAR_TO_STR(state_src);
+        }
+        if (n_pend > 0) {
+            s += "," + VAR_TO_STR(n_pend) + "," + VAR_TO_STR(keep);
+        }
         return s;
     }
 
@@ -8598,9 +8625,36 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0, int64_t mem_size = 0, int64_t kv_head = 0, bool tail_reader = false)
+            bool kda = false, int64_t n_slots = 0, int64_t mem_size = 0, int64_t kv_head = 0, bool tail_reader = false,
+            gdn_cache_state_src state_src = GDN_STATE_SEPARATE, int64_t n_pend = 0, bool keep = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots), mem_size(mem_size > 0 ? mem_size : n_seqs), kv_head(kv_head), tail_reader(tail_reader) {}
+          kda(kda), n_slots(n_slots), mem_size(mem_size > 0 ? mem_size : n_seqs), kv_head(kv_head), tail_reader(tail_reader),
+          state_src(state_src), n_pend(n_pend), keep(keep) {
+        GGML_ASSERT(state_src == GDN_STATE_SEPARATE || n_slots == 0);
+    }
+
+    bool fusable() const { return !tail_reader && state_src != GDN_STATE_SHIFTED; }
+
+    // Vulkan runs these shapes on its coopmat gdn, which keeps the CPY, on devices other than RDNA3 (ggml_vk_gdn_uses_cm)
+    bool may_use_coopmat() const { return head_size == 128 && !kda && n_seq_tokens >= 64 && !(n_pend > 0 && keep); }
+
+    // only the Vulkan match rejects a state that the cache write overlaps in part
+    bool skip_backend(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return state_src == GDN_STATE_SHIFTED && strcmp(name, "Vulkan") != 0;
+    }
+
+    // Vulkan exports the counter only while GGML_VK_FUSE_GDN_CACHE leaves the fusion on
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using counter_fn = uint64_t (*)(ggml_backend_t);
+        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_gdn_cache_fusion_count");
+        has_fusion_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion()    override { return has_fusion_counter &&  fusable() && !may_use_coopmat(); }
+    bool expect_no_fusion() override { return has_fusion_counter && !fusable(); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -8621,8 +8675,19 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         ggml_set_name(g,     "g");
         ggml_set_name(beta,  "beta");
 
+        // recurrent cache [D, mem_size]: the batch's n_seqs cells from kv_head
+        GGML_ASSERT(kv_head + n_seqs <= mem_size);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, mem_size);
+        ggml_set_name(cache, "cache");
+
         ggml_tensor * state = nullptr;
-        if (n_slots > 0) {
+        if (state_src != GDN_STATE_SEPARATE) {
+            // the cache rows at kv_head (in place, as build_rs_ssm reads them) or one row later (shifted)
+            const int64_t first_row = kv_head + (state_src == GDN_STATE_SHIFTED ? 1 : 0);
+            GGML_ASSERT(first_row + n_seqs <= mem_size);
+            ggml_tensor * rows = ggml_view_2d(ctx, cache, D, n_seqs, cache->nb[1], first_row * cache->nb[1]);
+            state = ggml_reshape_4d(ctx, rows, head_size, head_size, H_v, n_seqs);
+        } else if (n_slots > 0) {
             ggml_tensor * state_cache = ggml_new_tensor_2d(ctx, type, D, n_slots);
             ggml_tensor * s_copy      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(state_cache, "state_cache");
@@ -8633,12 +8698,26 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         } else {
             state = ggml_new_tensor_4d(ctx, type, head_size, head_size, H_v, n_seqs);
         }
-        ggml_set_name(state, "state");
+        if (state_src == GDN_STATE_SEPARATE) {
+            ggml_set_name(state, "state");
+        }
 
         q = ggml_l2_norm(ctx, q, 1e-6f);
         k = ggml_l2_norm(ctx, k, 1e-6f);
 
-        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * pk = nullptr, * pv = nullptr, * pgb = nullptr, * n_rep = nullptr;
+        if (n_pend > 0) {
+            pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, H_k, n_pend,   n_seqs);
+            pv    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, H_v, n_pend,   n_seqs);
+            pgb   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g_ne0,     H_v, 2*n_pend, n_seqs);
+            n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(pk,    "pend_k");
+            ggml_set_name(pv,    "pend_v");
+            ggml_set_name(pgb,   "pend_gb");
+            ggml_set_name(n_rep, "n_rep");
+        }
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep);
         ggml_set_name(gdn_out, "gdn_out");
 
         // attn scores view (first part of the gdn output)
@@ -8656,10 +8735,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, D),
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
-        // recurrent cache view [D, n_seqs]: mem_size cells, the batch's n_seqs cells from kv_head
-        GGML_ASSERT(kv_head + n_seqs <= mem_size);
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, mem_size);
-        ggml_set_name(cache, "cache");
+        // recurrent cache view [D, n_seqs]
         ggml_tensor * dst = ggml_view_2d(ctx, cache,
                 D, n_seqs,
                 ggml_row_size(cache->type, D),
@@ -8709,6 +8785,8 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x6d4f);
+        const int64_t g0 = kda ? head_size : 1;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "s_copy") == 0) {
@@ -8723,8 +8801,44 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 init_tensor_uniform(t, 0.0f, 1.0f);
             } else if (strcmp(t->name, "v") == 0) {
                 init_tensor_uniform(t, -0.3f, 5.0f);
-            } else if (strcmp(t->name, "cache") == 0) {
+            } else if (strcmp(t->name, "cache") == 0 && state_src == GDN_STATE_SEPARATE) {
                 init_tensor_uniform(t, 0.0f, 0.0f);
+            } else if (strcmp(t->name, "n_rep") == 0) {
+                std::vector<int32_t> data(n_seqs);
+                for (int64_t i = 0; i < n_seqs; ++i) {
+                    data[i] = std::uniform_int_distribution<int32_t>(0, n_pend)(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "pend_k") == 0) {
+                // unit rows, as the l2 norm leaves them
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+                for (int64_t i = 0; i < ggml_nelements(t)/head_size; ++i) {
+                    float n2 = 0.0f;
+                    for (int64_t j = 0; j < head_size; ++j) { data[i*head_size + j] = u(rng); n2 += data[i*head_size + j]*data[i*head_size + j]; }
+                    for (int64_t j = 0; j < head_size; ++j) { data[i*head_size + j] /= sqrtf(n2); }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "pend_v") == 0) {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else if (strcmp(t->name, "pend_gb") == 0) {
+                // the gates < 0, then the betas in [0, 1] (element 0 of each gate group), as test_gated_delta_net_replay
+                const int64_t H = head_count;
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                std::uniform_real_distribution<float> u(0.0f, 1.0f);
+                for (int64_t s = 0; s < n_seqs; ++s) {
+                    for (int64_t r = 0; r < 2*n_pend; ++r) {
+                        float * row = data.data() + (s*2*n_pend + r)*g0*H;
+                        for (int64_t h = 0; h < H; ++h) {
+                            if (r < n_pend) {
+                                for (int64_t j = 0; j < g0; ++j) { row[h*g0 + j] = -20.0f*u(rng) - 1e-4f; }
+                            } else {
+                                row[h*g0] = u(rng);
+                            }
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
             } else {
                 init_tensor_uniform(t);
             }
@@ -22843,6 +22957,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // a fused gdn must still write its state tail when another node reads it
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  4, 2, /*kda=*/false, /*n_slots=*/0, 0, 0, /*tail_reader=*/true));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128,  1, 1, /*kda=*/false, /*n_slots=*/0, 0, 0, /*tail_reader=*/true));
+    // the Qwen3.8-27B decode shape: four sequences of one token
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 48, 128,  1, 4));
+    // the state read in place from the cache rows the cpy rewrites, as build_rs_ssm reads it
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 48, 128,  1, 4, false, 0, 5, 1, false, GDN_STATE_IN_PLACE));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  4, 2, false, 0, 3, 1, false, GDN_STATE_IN_PLACE));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 16, 128,  2, 2, false, 0, 2, 0, false, GDN_STATE_IN_PLACE));
+    // a state that the cpy overwrites in part keeps the cpy
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  1, 2, false, 0, 4, 1, false, GDN_STATE_SHIFTED));
+    // the replay gdn llama builds (llm_build_delta_net_base): pending tokens, the state after the replay (keep) or the final one
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 48, 128,  1, 4, false, 0, 5, 1, false, GDN_STATE_IN_PLACE, 4, true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 48, 128,  1, 4, false, 0, 5, 1, false, GDN_STATE_IN_PLACE, 4, false));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  3, 2, false, 0, 0, 0, false, GDN_STATE_SEPARATE, 2, true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  3, 2, true,  0, 3, 1, false, GDN_STATE_IN_PLACE, 2, false));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32,  8,  32,  1, 2, false, 0, 0, 0, /*tail_reader=*/true, GDN_STATE_SEPARATE, 2, true));
 
     // head sizes spanning the backend threadgroup-shape decisions (columns per thread,
     // threads per threadgroup); every power of two the backends accept.

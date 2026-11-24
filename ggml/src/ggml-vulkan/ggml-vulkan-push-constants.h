@@ -894,7 +894,7 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t H;
     uint32_t n_tokens;
     uint32_t n_seqs;
-    uint32_t s_off;
+    uint32_t state_off; // element offset of state snapshot slot 0 in the state output binding
     uint32_t sq1, sq2, sq3;
     uint32_t sk1, sk2, sk3;
     uint32_t sv1, sv2, sv3;
@@ -906,6 +906,7 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t state_slot_stride; // snapshot slot stride in floats in the state output binding
 };
 
 struct vk_op_gated_delta_net_deferred_push_constants {
