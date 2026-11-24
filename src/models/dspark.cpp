@@ -196,18 +196,16 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
     const int64_t n_embd   = g.n_embd;
     const int64_t n_tokens = g.n_tokens;
 
-    ggml_tensor * tok_embd = get_tok_embd(g, model);
-
     const int64_t n_blocks     = g.ubatch.n_seqs_unq;
     const int64_t block_drafts = n_blocks > 0 ? n_tokens / n_blocks : 0;
 
     if (block_drafts == 0 || n_tokens % n_blocks != 0 || block_drafts > (int64_t) g.hparams.dflash_block_size) {
         // not a draft block (e.g. graph reserve)
-        return ggml_get_rows(ctx0, tok_embd, inp_tokens);
+        return get_tok_rows(g, model, inp_tokens);
     }
 
     // look up the whole block and view the anchor rows
-    ggml_tensor * embd = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+    ggml_tensor * embd = get_tok_rows(g, model, inp_tokens);
     ggml_tensor * cur  = ggml_view_3d(ctx0, embd, n_embd, 1, n_blocks, embd->nb[1], (size_t) block_drafts * embd->nb[1], 0);
     if (model.tok_norm) {
         cur = g.build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
