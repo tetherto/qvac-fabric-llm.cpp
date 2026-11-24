@@ -18233,6 +18233,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
     }
+    test_cases.emplace_back(new test_situ({67, 3, 1}));
+    test_cases.emplace_back(new test_situ({1152, 8, 4}));
+    test_cases.emplace_back(new test_situ({1152, 8, 64}));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
