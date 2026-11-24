@@ -309,6 +309,21 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
     return model_other->tok_embd;
 }
 
+// a Hadamard-latent table (also the target's, borrowed) stores rotated rows; restore the primal basis
+ggml_tensor * llama_model_dflash::get_tok_rows(const llm_graph_context & g, const llama_model & model, ggml_tensor * ids) {
+    ggml_tensor * tok_embd = get_tok_embd(g, model);
+    ggml_tensor * cur = ggml_get_rows(g.ctx0, tok_embd, ids);
+    if (g.hdmd) {
+        if (const auto it = g.hdmd->inv.find(tok_embd); it != g.hdmd->inv.end()) {
+            cur = llama_mul_mat_hadamard(g.ctx0, cur, it->second.rot);
+            if (it->second.signs) {
+                cur = ggml_mul(g.ctx0, cur, it->second.signs);
+            }
+        }
+    }
+    return cur;
+}
+
 // lm_head from the target model (shared via ctx_other) when the draft has none
 ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const llama_model & model) {
     if (model.output) {
@@ -620,18 +635,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     if (model.dspark_mask_embd) {
         inpL = build_dspark_inp_block(*this, model, inp_tokens);
     } else {
-        ggml_tensor * tok_embd = get_tok_embd(*this, model);
-        inpL = ggml_get_rows(ctx0, tok_embd, inp_tokens);
-
-        // a Hadamard-latent table (also the target's, borrowed) stores rotated rows; restore the primal basis
-        if (hdmd) {
-            if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
-                inpL = llama_mul_mat_hadamard(ctx0, inpL, it->second.rot);
-                if (it->second.signs) {
-                    inpL = ggml_mul(ctx0, inpL, it->second.signs);
-                }
-            }
-        }
+        inpL = get_tok_rows(*this, model, inp_tokens);
     }
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
