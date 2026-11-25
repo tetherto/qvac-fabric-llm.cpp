@@ -86,6 +86,19 @@ bool htp_kparams_solve_allreduce(
     struct htp_allreduce_kernel_params * kparams
 );
 
+bool htp_kparams_solve_binary_impl(
+    const struct ggml_hexagon_session * sess,
+    uint32_t op,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src2,
+    const struct ggml_tensor * dst,
+    struct htp_binary_kernel_params * kparams,
+    bool mul_id_scalar = false
+);
+
+bool htp_opnode_is_plain_binary(const struct htp_opnode & node);
+
 struct htp_opnode htp_mm_make_scale_opnode(
     const struct ggml_tensor * op,
     const struct ggml_tensor * scale

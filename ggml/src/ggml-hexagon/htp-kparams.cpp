@@ -1631,7 +1631,7 @@ static bool htp_kparams_solve_mmidnx(
     return ok;
 }
 
-static bool htp_kparams_solve_binary_impl(
+bool htp_kparams_solve_binary_impl(
     const struct ggml_hexagon_session * sess,
     uint32_t op,
     const struct ggml_tensor * src0,
@@ -1639,7 +1639,7 @@ static bool htp_kparams_solve_binary_impl(
     const struct ggml_tensor * src2,
     const struct ggml_tensor * dst,
     struct htp_binary_kernel_params * kparams,
-    bool mul_id_scalar = false
+    bool mul_id_scalar
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
@@ -1862,6 +1862,17 @@ static bool htp_kparams_solve_binary(
     const uint32_t op = htp_op_remap(op_tensor);
     const struct ggml_tensor * src2 = (op == HTP_OP_ADD_ID) ? op_tensor->src[2] : nullptr;
     return htp_kparams_solve_binary_impl(sess, op, op_tensor->src[0], op_tensor->src[1], src2, op_tensor, kparams);
+}
+
+static const size_t HTP_BINARY_PLAIN_INPUTS = 2;
+
+static bool htp_binary_is_plain(uint32_t op) {
+    return op == HTP_OP_ADD || op == HTP_OP_SUB || op == HTP_OP_MUL || op == HTP_OP_DIV;
+}
+
+bool htp_opnode_is_plain_binary(const htp_opnode & node) {
+    return htp_binary_is_plain(node.opcode) && node.inputs.size() == HTP_BINARY_PLAIN_INPUTS &&
+           node.inputs[0] && node.inputs[1] && !node.outputs.empty() && node.outputs[0];
 }
 
 static bool htp_kparams_solve_binary_nx(
@@ -6850,6 +6861,9 @@ static bool htp_kparams_solve_binary_node(
         return htp_kparams_solve_binary_impl(
             sess, HTP_OP_MUL, tmp.inputs[0], tmp.inputs[1], nullptr, tmp.outputs[0],
             tmp.kparams<htp_binary_kernel_params>(), false);
+    }
+    if (htp_opnode_is_plain_binary(tmp)) {
+        return htp_kparams_solve_binary_impl(sess, tmp.opcode, tmp.inputs[0], tmp.inputs[1], nullptr, tmp.dst(), tmp.kparams<htp_binary_kernel_params>());
     }
 
     if (!tmp.fused.empty() &&
