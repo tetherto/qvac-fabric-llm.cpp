@@ -1969,8 +1969,8 @@ static bool htp_unary_reduces_whole_rows(uint32_t op) {
     return op == HTP_OP_NORM || op == HTP_OP_RMS_NORM || op == HTP_OP_L2_NORM;
 }
 
-static uint32_t htp_unary_fit_row_hvx(uint32_t op, uint32_t n_hvx, size_t vtcm_size, size_t src0_row_size, size_t dst_row_size) {
-    if (!htp_unary_reduces_whole_rows(op)) {
+static uint32_t htp_unary_fit_row_hvx(uint32_t op, ggml_type type, uint32_t n_hvx, size_t vtcm_size, size_t src0_row_size, size_t dst_row_size) {
+    if (!htp_unary_reduces_whole_rows(op) || type != GGML_TYPE_F32) {
         return n_hvx;
     }
     const size_t staged_row_size = 2 * (hex_round_up(src0_row_size, 128) + hex_round_up(dst_row_size, 128));
@@ -2072,7 +2072,7 @@ static bool htp_kparams_solve_unary_impl(
     const uint32_t src0_nrows     = (uint32_t) ggml_nrows(src0);
     const uint32_t nrows_per_mdev = (src0_nrows < mdev_count) ? src0_nrows : (src0_nrows + mdev_count - 1) / mdev_count;
     const size_t   vtcm_size      = htp_session_vtcm_size(sess);
-    const uint32_t n_hvx          = htp_unary_fit_row_hvx(op, (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev)),
+    const uint32_t n_hvx          = htp_unary_fit_row_hvx(op, src0->type, (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev)),
                                                           vtcm_size, src0->ne[0] * src0_elem_size, dst_data_row_size);
 
     kparams->n_hvx = n_hvx;
