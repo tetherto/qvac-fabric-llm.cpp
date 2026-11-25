@@ -147,6 +147,18 @@ bool htp_kparams_solve_repeat_get_rows(
     struct htp_get_rows_kernel_params * kparams
 );
 
+bool htp_kparams_solve_binary_impl(
+    const struct ggml_hexagon_session * sess,
+    uint32_t op,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src2,
+    const struct ggml_tensor * dst,
+    struct htp_binary_kernel_params * kparams
+);
+
+bool htp_opnode_is_plain_binary(const struct htp_opnode & node);
+
 bool htp_kparams_solve_unary_mul_glu(
     const struct ggml_hexagon_session * sess,
     uint32_t op,
