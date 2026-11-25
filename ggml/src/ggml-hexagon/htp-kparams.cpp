@@ -446,7 +446,7 @@ static bool htp_kparams_solve_flash_attn(
             kparams->Br                   = lp.Br;
             kparams->Bc                   = lp.Bc;
             kparams->n_kv_blocks          = (nek1 + lp.Bc - 1) / lp.Bc;
-            kparams->n_hvx                = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+            kparams->n_hvx                = hmx_fa_runs_threaded(kparams->n_kv_blocks, (size_t) G * neq1, n_hvx) ? n_hvx : 1;
             kparams->u.hmx.g_br           = hex_align_up(G * lp.Br, use_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
             kparams->u.hmx.mask_broadcast = mask_broadcast ? 1 : 0;
             // vtcm_mask_buf is single-buffered for non-broadcast masks, so disable block pipelining.
