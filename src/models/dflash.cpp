@@ -72,6 +72,16 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
 
+    // looped targets (Inkling2) visit a physical layer more than once: target_layers then names the physical layers,
+    // target_visits the layer visits the target extracts (the last one, n_visits, is its final norm output)
+    std::vector<int32_t> target_visits;
+    if (ml.get_arr(LLM_KV_TARGET_VISITS, target_visits, false)) {
+        if (target_visits.empty() || target_visits.size() != target_layer_ids.size()) {
+            throw std::runtime_error("DFlash 'target_visits' must have the same nonzero length as 'target_layers'");
+        }
+        target_layer_ids = std::move(target_visits);
+    }
+
     hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
 
     std::string layers;
@@ -322,6 +332,20 @@ ggml_tensor * llama_model_dflash::get_tok_rows(const llm_graph_context & g, cons
                 cur = ggml_mul(g.ctx0, cur, it->second.signs);
             }
         }
+    }
+    // norm of the input embedding: the draft's own, or the one Inkling2 applies to its token embeddings
+    ggml_tensor * tok_norm     = model.tok_norm;
+    float         tok_norm_eps = g.hparams.f_norm_rms_eps;
+    if (!tok_norm && !model.tok_embd) {
+        const auto * model_other = llama_get_model(g.cparams.ctx_other);
+        if (model_other->arch == LLM_ARCH_INKLING2 || model_other->arch == LLM_ARCH_INKLING2_LOOP) {
+            GGML_ASSERT(model_other->tok_norm != nullptr);
+            tok_norm     = model_other->tok_norm;
+            tok_norm_eps = model_other->hparams.f_norm_rms_eps;
+        }
+    }
+    if (tok_norm) {
+        cur = ggml_mul(g.ctx0, ggml_rms_norm(g.ctx0, cur, tok_norm_eps), tok_norm);
     }
     return cur;
 }
@@ -638,9 +662,6 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         inpL = build_dspark_inp_block(*this, model, inp_tokens);
     } else {
         inpL = get_tok_rows(*this, model, inp_tokens);
-    }
-    if (model.tok_norm && !model.dspark_mask_embd) {
-        inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
