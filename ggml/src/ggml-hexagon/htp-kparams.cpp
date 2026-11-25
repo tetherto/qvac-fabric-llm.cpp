@@ -1340,18 +1340,16 @@ bool htp_kparams_solve_mmidnx(
     return ok;
 }
 
-static bool htp_kparams_solve_binary(
+bool htp_kparams_solve_binary_impl(
     const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * op_tensor,
+    uint32_t op,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src2,
+    const struct ggml_tensor * dst,
     struct htp_binary_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
-
-    const uint32_t op = htp_op_remap(op_tensor);
-    const struct ggml_tensor * src0 = op_tensor->src[0];
-    const struct ggml_tensor * src1 = op_tensor->src[1];
-    const struct ggml_tensor * src2 = (op == HTP_OP_ADD_ID) ? op_tensor->src[2] : nullptr;
-    const struct ggml_tensor * dst  = op_tensor;
 
     if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) ||
         (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) ||
@@ -1550,6 +1548,27 @@ static bool htp_kparams_solve_binary(
     kparams->vtcm_size       = L.total_bytes;
 
     return true;
+}
+
+static bool htp_kparams_solve_binary(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op_tensor,
+    struct htp_binary_kernel_params * kparams
+) {
+    const uint32_t op = htp_op_remap(op_tensor);
+    const struct ggml_tensor * src2 = (op == HTP_OP_ADD_ID) ? op_tensor->src[2] : nullptr;
+    return htp_kparams_solve_binary_impl(sess, op, op_tensor->src[0], op_tensor->src[1], src2, op_tensor, kparams);
+}
+
+static const size_t HTP_BINARY_PLAIN_INPUTS = 2;
+
+static bool htp_binary_is_plain(uint32_t op) {
+    return op == HTP_OP_ADD || op == HTP_OP_SUB || op == HTP_OP_MUL || op == HTP_OP_DIV;
+}
+
+bool htp_opnode_is_plain_binary(const htp_opnode & node) {
+    return htp_binary_is_plain(node.opcode) && node.inputs.size() == HTP_BINARY_PLAIN_INPUTS &&
+           node.inputs[0] && node.inputs[1] && !node.outputs.empty() && node.outputs[0];
 }
 
 static bool htp_kparams_solve_binary_nx(
@@ -6136,6 +6155,9 @@ bool htp_kparams_solve(
         }
         const ggml_tensor * dst_cache = (tmp.outputs.size() == 2) ? tmp.outputs[1] : nullptr;
         return commit(htp_kparams_solve_gated_delta_net(sess, &op_view, dst_cache, tmp.kparams<htp_gdn_kernel_params>()));
+    }
+    if (htp_opnode_is_plain_binary(node)) {
+        return htp_kparams_solve_binary_impl(sess, node.opcode, src0, src1, nullptr, dst, node.kparams<htp_binary_kernel_params>());
     }
 
     if (!tmp.fused.empty() &&
