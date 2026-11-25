@@ -189,7 +189,7 @@ void llama_model_dflash::load_tensors_layers_mistral_large4() {
     }
 }
 
-// DSpark block [anchor, mask_1, ..., mask_k] per sequence: slot k > 0 uses mask row k - 1, the anchor uses its (normed) token embedding
+// DSpark block [anchor, mask_1, ..., mask_k] per sequence: slot k > 0 uses mask row k - 1, the anchor uses its token embedding
 ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens) {
     ggml_context * ctx0 = g.ctx0;
 
@@ -207,9 +207,6 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
     // look up the whole block and view the anchor rows
     ggml_tensor * embd = get_tok_rows(g, model, inp_tokens);
     ggml_tensor * cur  = ggml_view_3d(ctx0, embd, n_embd, 1, n_blocks, embd->nb[1], (size_t) block_drafts * embd->nb[1], 0);
-    if (model.tok_norm) {
-        cur = g.build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
-    }
 
     if (block_drafts > 1) {
         ggml_tensor * masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
