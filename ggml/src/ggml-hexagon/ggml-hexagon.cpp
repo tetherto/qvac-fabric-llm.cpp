@@ -2854,6 +2854,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             htp_opnode node(opcode, n);
             GGML_ASSERT(htp_kparams_solve(sess, node));
             if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
+                if (opt_opfusion && !nodes.empty()) {
+                    htp_fusion_try_link(sess, nodes.back(), node);
+                }
                 nodes.push_back(std::move(node));
             }
         }
