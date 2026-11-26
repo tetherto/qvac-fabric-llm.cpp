@@ -1575,7 +1575,7 @@ static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, s
 }
 
 static bool htp_unary_reduces_whole_rows(uint32_t op) {
-    return op == HTP_OP_NORM || op == HTP_OP_RMS_NORM || op == HTP_OP_L2_NORM;
+    return op == HTP_OP_NORM || op == HTP_OP_NORM_AFFINE || op == HTP_OP_RMS_NORM || op == HTP_OP_L2_NORM;
 }
 
 static uint32_t htp_unary_fit_row_hvx(uint32_t op, ggml_type type, uint32_t n_hvx, size_t vtcm_size, size_t src0_row_size, size_t dst_row_size) {
@@ -1585,6 +1585,13 @@ static uint32_t htp_unary_fit_row_hvx(uint32_t op, ggml_type type, uint32_t n_hv
     const size_t staged_row_size = 2 * (hex_round_up(src0_row_size, 128) + hex_round_up(dst_row_size, 128));
     const size_t fitting_hvx     = staged_row_size > 0 ? vtcm_size / staged_row_size : n_hvx;
     return (uint32_t) (std::max<size_t>(1, (std::min<size_t>)(n_hvx, fitting_hvx)));
+}
+
+static uint32_t htp_unary_weight_row_elems(uint32_t op, const struct ggml_tensor * src1) {
+    if (op == HTP_OP_NORM_AFFINE) {
+        return (uint32_t) (HTP_NORM_AFFINE_TERMS * htp_norm_affine_term_bytes(ggml_nelements(src1)) / sizeof(float));
+    }
+    return htp_unary_has_weight(op) ? (uint32_t) src1->ne[0] : 0;
 }
 
 static bool htp_kparams_solve_unary_impl(
@@ -1655,8 +1662,9 @@ static bool htp_kparams_solve_unary_impl(
 
     kparams->n_hvx = n_hvx;
 
-    const bool has_weight       = (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD);
-    const bool broadcast_weight = has_weight && (src1->ne[1] * src1->ne[2] * src1->ne[3] == 1);
+    const bool has_weight       = htp_unary_has_weight(op);
+    const bool broadcast_weight = (op == HTP_OP_NORM_AFFINE) ||
+                                  (has_weight && (src1->ne[1] * src1->ne[2] * src1->ne[3] == 1));
     if (op == HTP_OP_RMS_NORM_MUL_ADD && !broadcast_weight) {
         return false;
     }
@@ -1679,7 +1687,7 @@ static bool htp_kparams_solve_unary_impl(
     uint32_t vtcm_row_per_hvx    = 0;
 
     htp_unary_solve_layout(&L, op, src0->ne[0], dst->ne[0],
-                           has_weight ? src1->ne[0] : 0,
+                           htp_unary_weight_row_elems(op, src1),
                            max_block, broadcast_weight, n_hvx, vtcm_size, elem_size,
                            &col_tile, &vtcm_row_per_hvx);
 
@@ -1726,6 +1734,16 @@ bool htp_kparams_solve_rms_norm_mul_add(
     struct htp_unary_kernel_params * kparams
 ) {
     return htp_kparams_solve_unary_impl(sess, HTP_OP_RMS_NORM_MUL_ADD, src0, src1, dst, kparams);
+}
+
+bool htp_kparams_solve_norm_affine(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * weight,
+    const struct ggml_tensor * dst,
+    struct htp_unary_kernel_params * kparams
+) {
+    return htp_kparams_solve_unary_impl(sess, HTP_OP_NORM_AFFINE, src0, weight, dst, kparams);
 }
 
 bool htp_kparams_solve_repeat_get_rows(
