@@ -7,8 +7,11 @@ constant short FC_mul_mv_mma_r2   [[function_constant(FC_MUL_MV_MMA + 2)]];
 constant short FC_mul_mv_mma_r3   [[function_constant(FC_MUL_MV_MMA + 3)]];
 constant int   FC_mul_mv_mma_ne00 [[function_constant(FC_MUL_MV_MMA + 4)]];
 constant bool  FC_mul_mv_mma_add  [[function_constant(FC_MUL_MV_MMA + 5)]];
+constant bool  FC_mul_mv_mma_id   [[function_constant(FC_MUL_MV_MMA + 6)]];
 
 // a lane of a few-row MMA tile: A fragment row fm, B fragment columns fn and fn + 1
+// with FC_mul_mv_mma_id (MUL_MAT_ID) the src1 columns are the (token, slot) pairs of a group of one expert (see mmid_grp),
+// and i11, i1m are the token and slot of the pair of the threadgroup
 struct mul_mv_mma_tile {
     short    fm;
     short    fn;
@@ -17,6 +20,7 @@ struct mul_mv_mma_tile {
     int      i1m;
     uint64_t offset0;
     uint64_t offset1;
+    mmid_grp g;
 };
 
 // the A fragment row and the first B fragment column that lane l holds in an 8x8 simdgroup matrix
@@ -24,11 +28,23 @@ inline short mul_mv_mma_lane_fm(ushort l) { return ((l/4) & 4) + ((l/2) % 4); }
 inline short mul_mv_mma_lane_fn(ushort l) { return ((l/4) & 2)*2 + (l % 2)*2; }
 
 template<short NT, short RT>
-inline mul_mv_mma_tile mul_mv_mma_tile_init(constant ggml_metal_kargs_mul_mv_ext & args, uint3 tgpig, ushort tiisg) {
+inline mul_mv_mma_tile mul_mv_mma_tile_init(constant ggml_metal_kargs_mul_mv_ext & args, device const char * src2, uint3 tgpig, ushort tiisg) {
     mul_mv_mma_tile tile;
     tile.fm  = mul_mv_mma_lane_fm(tiisg);
     tile.fn  = mul_mv_mma_lane_fn(tiisg);
     tile.i01 = tgpig.x*(8*NT);
+
+    if (FC_mul_mv_mma_id) {
+        tile.g   = mmid_grp_init<8*RT>(src2, args.nbi1, args.nei0, args.nei1, tgpig.z, tiisg);
+        tile.i11 = tgpig.z/args.nei0;
+        tile.i1m = tgpig.z%args.nei0;
+
+        tile.offset0 = (uint64_t) max(tile.g.ex, 0)*args.nb02;
+        tile.offset1 = 0;
+
+        return tile;
+    }
+
     tile.i11 = tgpig.y*(8*RT);
     tile.i1m = tgpig.z;
 
@@ -41,6 +57,32 @@ inline mul_mv_mma_tile mul_mv_mma_tile_init(constant ggml_metal_kargs_mul_mv_ext
     return tile;
 }
 
+// MUL_MAT_ID: the token and slot of src1 column j, clamped to the last column of the group
+inline int2 mul_mv_mma_id_col(thread const mul_mv_mma_tile & tile, constant ggml_metal_kargs_mul_mv_ext & args, short j) {
+    const int p = mmid_grp_pair(tile.g, j);
+
+    return int2(p/args.nei0, p%args.nei0);
+}
+
+// MUL_MAT_ID: true when the threadgroup has nothing to compute. a pair with id -1 writes zeros to its rows of the tile
+template<short NT>
+inline bool mul_mv_mma_id_exit(
+        thread const mul_mv_mma_tile & tile, constant ggml_metal_kargs_mul_mv_ext & args, device const char * src2,
+        device char * dst, ushort tiisg, ushort sgitg) {
+    if (!FC_mul_mv_mma_id || tile.g.first) {
+        return false;
+    }
+
+    if (tile.g.ex < 0 && sgitg == 0) {
+        device float * dst_f32 = (device float *) dst + ((uint64_t) tile.i11*args.ne1 + tile.i1m)*args.ne0;
+        for (int r = tile.i01 + tiisg; r < min(tile.i01 + 8*NT, args.ne01); r += 32) {
+            dst_f32[r] = 0.0f;
+        }
+    }
+
+    return true;
+}
+
 // the src0 row of A fragment row fm in 8-row tile t, clamped to the last row
 inline device const char * mul_mv_mma_src0_row(
         thread const mul_mv_mma_tile & tile, constant ggml_metal_kargs_mul_mv_ext & args, device const char * src0, short t) {
@@ -51,6 +93,11 @@ inline device const char * mul_mv_mma_src0_row(
 // the src1 row of B fragment column fn + e in 8-row tile rt, clamped to the last row
 inline device const float * mul_mv_mma_src1_row(
         thread const mul_mv_mma_tile & tile, constant ggml_metal_kargs_mul_mv_ext & args, device const char * src1, short rt, short e) {
+    if (FC_mul_mv_mma_id) {
+        const int2 c = mul_mv_mma_id_col(tile, args, 8*rt + tile.fn + e);
+        return (device const float *) (src1 + (uint64_t) (c.y%args.ne11)*args.nb11 + (uint64_t) c.x*args.nb12);
+    }
+
     const int r = min(tile.i11 + 8*rt + tile.fn + e, args.ne11 - 1);
     return (device const float *) (src1 + tile.offset1 + (uint64_t) r*args.nb11);
 }
@@ -84,6 +131,30 @@ inline void mul_mv_mma_store(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (FC_mul_mv_mma_id) {
+        for (short idx = sgitg*32 + tiisg; idx < RT*NT*64; idx += NSG*32) {
+            float sum = 0.0f;
+            for (short sg = 0; sg < NSG; ++sg) {
+                sum += red[sg*(RT*NT*64) + idx];
+            }
+
+            const short rt = idx/(NT*64);
+            const short t  = (idx/64) % NT;
+            const short l  = (idx % 64)/2;
+            const short e  = idx % 2;
+
+            const int   r0 = tile.i01 + 8*t + mul_mv_mma_lane_fm(l);
+            const short j  = 8*rt + mul_mv_mma_lane_fn(l) + e;
+            const int2  c  = mul_mv_mma_id_col(tile, args, j);
+
+            if (r0 < args.ne01 && j < tile.g.nc) {
+                ((device float *) dst)[((uint64_t) c.x*args.ne1 + c.y)*args.ne0 + r0] = sum;
+            }
+        }
+
+        return;
+    }
 
     device       float * dst_f32 = (device       float *) dst  + (uint64_t) tile.i1m*args.ne0*args.ne1;
     device const float * res_f32 = (device const float *) src2 + (uint64_t) tile.i1m*args.ne0*args.ne1;
@@ -210,7 +281,10 @@ kernel void kernel_mul_mv_mma_blk(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const short NSG = FC_mul_mv_mma_nsg;
 
-    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, src2, tgpig, tiisg);
+    if (mul_mv_mma_id_exit<NT>(tile, args, src2, dst, tiisg, sgitg)) {
+        return;
+    }
 
     device const ushort * x[NT];
     FOR_UNROLL (short t = 0; t < NT; ++t) {
@@ -394,7 +468,10 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
     constexpr float hi_scale = 1.0f/16;
     constexpr short pairs    = QK_K/64;
 
-    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, src2, tgpig, tiisg);
+    if (mul_mv_mma_id_exit<NT>(tile, args, src2, dst, tiisg, sgitg)) {
+        return;
+    }
 
     device const B * x[NT];
     FOR_UNROLL (short t = 0; t < NT; ++t) {
@@ -588,7 +665,10 @@ kernel void kernel_mul_mv_mma_q6_K_f32(
 
     constexpr float hi_scale = 1.0f/16;
 
-    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, src2, tgpig, tiisg);
+    if (mul_mv_mma_id_exit<NT>(tile, args, src2, dst, tiisg, sgitg)) {
+        return;
+    }
 
     device const block_q6_K * x[NT];
     FOR_UNROLL (short t = 0; t < NT; ++t) {
@@ -704,6 +784,11 @@ kernel void kernel_mul_mv_mma_iq4_f32(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const short NSG = FC_mul_mv_mma_nsg;
 
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, src2, tgpig, tiisg);
+    if (mul_mv_mma_id_exit<NT>(tile, args, src2, dst, tiisg, sgitg)) {
+        return;
+    }
+
     constexpr short n_lut = 256;
 
     threadgroup half2 * lut = (threadgroup half2 *) shmem;
@@ -711,8 +796,6 @@ kernel void kernel_mul_mv_mma_iq4_f32(
         lut[i] = half2((half) kvalues_iq4nl_f[i & 0xF], (half) kvalues_iq4nl_f[i >> 4]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
 
     device const typename Q::block * x[NT];
     FOR_UNROLL (short t = 0; t < NT; ++t) {
@@ -866,7 +949,10 @@ kernel void kernel_mul_mv_mma_pq2_0_f32(
     // elsewhere the registers it holds cost more occupancy than it hides
     constexpr bool prefetch_b = RT == 1 && NT == 4;
 
-    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, src2, tgpig, tiisg);
+    if (mul_mv_mma_id_exit<NT>(tile, args, src2, dst, tiisg, sgitg)) {
+        return;
+    }
 
     device const ushort * x[NT];
     FOR_UNROLL (short t = 0; t < NT; ++t) {
@@ -980,7 +1066,10 @@ kernel void kernel_mul_mv_mma_gen(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const short NSG = FC_mul_mv_mma_nsg;
 
-    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, src2, tgpig, tiisg);
+    if (mul_mv_mma_id_exit<NT>(tile, args, src2, dst, tiisg, sgitg)) {
+        return;
+    }
 
     device const block_q * x[NT];
     FOR_UNROLL (short t = 0; t < NT; ++t) {

@@ -1130,6 +1130,8 @@ static constexpr int64_t GGML_METAL_MMA_MANY_ROWS     = 6144;
 static constexpr int     GGML_METAL_MMA_NSG_FEW_ROWS  = 32;
 static constexpr int     GGML_METAL_MMA_NSG_MID_ROWS  = 16;
 static constexpr int     GGML_METAL_MMA_NSG_MANY_ROWS = 8;
+// simdgroups per threadgroup of MUL_MAT_ID
+static constexpr int     GGML_METAL_MMA_ID_NSG        = 4;
 
 struct ggml_metal_mma_tiling {
     int nsg; // simdgroups per threadgroup, each over a slice of K
@@ -1216,15 +1218,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
     return pipeline;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
+static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_impl(
+        ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool id) {
     char base[256];
     char name[256];
 
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
-    const int       ne12  = op->src[1]->ne[2];
-    const int       r2    = ne12 / op->src[0]->ne[2];
-    const int       r3    = op->src[1]->ne[3] / op->src[0]->ne[3];
+    // MUL_MAT_ID picks the expert of a threadgroup from the ids, not from the batch index
+    const int       ne12  = id ? 1 : op->src[1]->ne[2];
+    const int       r2    = id ? 1 : ne12 / op->src[0]->ne[2];
+    const int       r3    = id ? 1 : op->src[1]->ne[3] / op->src[0]->ne[3];
 
     GGML_ASSERT(ne12 <= INT16_MAX && r2 <= INT16_MAX && r3 <= INT16_MAX);
 
@@ -1236,7 +1240,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     const int ne00 = kind != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
 
     snprintf(base, 256, "kernel_mul_mv_mma_%s%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), gen, ggml_type_name(tsrc1), nt, rt);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_id=%d", base, nsg, ne12, r2, r3, ne00, add, id);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1248,6 +1252,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
         ggml_metal_cv_set_int16(cv, (int16_t) r2,   FC_MUL_MV_MMA + 2);
         ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV_MMA + 3);
         ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_MMA + 5);
+        ggml_metal_cv_set_bool (cv, id,             FC_MUL_MV_MMA + 6);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1265,6 +1270,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     res.nr1 = GGML_METAL_MMA_TILE*rt;
 
     return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
+    return ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, nsg, nt, rt, add, false);
+}
+
+// MUL_MAT_ID: each threadgroup computes 8*nt rows of one selected expert for a group of up to 8*rt (token, slot) pairs
+// that selected it. there are many more threadgroups than in a mat-mul (one per row tile and group), so the K split is coarser
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_id(ggml_metal_library_t lib, const ggml_tensor * op) {
+    const int gpu_family = ggml_metal_library_gpu_family(lib);
+
+    const int rt = ggml_metal_mul_mv_mma_id_rt(op);
+
+    int nsg = GGML_METAL_MMA_ID_NSG;
+    int nt  = ggml_metal_mul_mv_mma_nt_max(gpu_family, ggml_metal_mul_mv_mma_kind_on(gpu_family, op, rt));
+
+    nsg = ggml_metal_halve_to_limit(nsg, op->src[0]->ne[0]/ggml_metal_mul_mv_mma_k_step(op->src[0]->type, rt));
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, nsg, nt, rt, false, true);
+    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nsg*32) {
+        nsg /= 2;
+        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, nsg, nt, rt, false, true);
+    }
+
+    return pipeline;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op, int nsplit) {
