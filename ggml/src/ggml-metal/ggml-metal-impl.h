@@ -777,6 +777,9 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    int32_t  nei0; // MUL_MAT_ID with the MMA kernels: the ids in src2
+    int32_t  nei1;
+    uint64_t nbi1;
 } ggml_metal_kargs_mul_mv_ext;
 
 typedef struct {
