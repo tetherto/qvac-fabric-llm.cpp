@@ -2507,6 +2507,9 @@ static bool ggml_vk_mmvq_wide_device(const vk_device & device) {
            ((device->vendor_id == VK_VENDOR_ID_NVIDIA && device->uma) || ggml_vk_is_radv_rdna3(device));
 }
 
+// On RADV RDNA3, two rows per workgroup share each q8_1 B load of the 9-16 column mat-vec.
+static constexpr uint32_t radv_rdna3_mmvq_wide_rows = 2;
+
 // RADV RDNA3 runs some dense q4_K / q5_K / q6_K / iq4_xs prefill GEMMs faster as f16-B KHR coopmat matmuls than as int8 MMQ
 // (ggml_vk_dense_f16coopmat_route).
 static bool ggml_vk_dense_f16coopmat_device(const vk_device & device) {
@@ -4579,6 +4582,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // Past mul_mat_vec_max_cols only the subgroup workgroup of the ggml_vk_mmvq_wide() types is dispatched.
             const bool all_types = i < mul_mat_vec_max_cols;
             const bool wide_types_only = !all_types && w == DMMV_WG_SIZE_SUBGROUP && ggml_vk_mmvq_wide_device(device);
+            const uint32_t rm_wide = !all_types && ggml_vk_is_radv_rdna3(device) ? radv_rdna3_mmvq_wide_rows : 1;
             if (device->integer_dot_product && (all_types || wide_types_only)) {
                 const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
                 const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
@@ -4615,7 +4619,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 };
 
                 // every column count uses the type's default rows, also on RDNA3/4: in decode graphs the weights are
-                // streamed once, and 4 rows from 5 columns up were slower there (Radeon 8060S, RADV)
+                // streamed once, and 4 rows from 5 columns up were slower there (Radeon 8060S, RADV). Past
+                // mul_mat_vec_max_cols RADV RDNA3 doubles them (rm_wide) for every type but Q8_0.
                 for (const auto & shader : shaders) {
                     // RADV RDNA3 also takes Q4_K and Q5_K past mul_mat_vec_max_cols (ggml_vk_mmvq_wide)
                     const bool wide_k_quant = (shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K) &&
@@ -4624,7 +4629,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         shader.type != GGML_TYPE_IQ4_XS && !wide_k_quant) {
                         continue;
                     }
-                    const uint32_t rows = shader.default_rows;
+                    const uint32_t rows = shader.default_rows * (shader.type != GGML_TYPE_Q8_0 ? rm_wide : 1);
 
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
