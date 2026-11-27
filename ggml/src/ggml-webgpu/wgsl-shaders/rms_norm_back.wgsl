@@ -8,6 +8,8 @@ struct Params {
     offset_dst: u32,
 
     eps: f32,
+
+    nrows: u32,
 };
 
 @group(0) @binding(0)
@@ -53,8 +55,13 @@ var<workgroup> scratch_xg: array<f32, WG_SIZE>;
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id)        wid: vec3<u32>,
+        @builtin(num_workgroups)      num_wg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
-    let row = wid.x;
+    // row is uniform across the workgroup, so returning before the barriers is safe
+    let row = wid.x + wid.y * num_wg.x;
+    if (row >= params.nrows) {
+        return;
+    }
 
     let i_grad_row = params.offset_grad + row * params.ne0;
     let i_x_row    = params.offset_x + row * params.ne0;

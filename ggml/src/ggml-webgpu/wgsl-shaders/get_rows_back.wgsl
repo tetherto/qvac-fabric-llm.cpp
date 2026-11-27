@@ -1,5 +1,8 @@
 // gradient of get_rows: each dst row gathers the grad rows that point to it,
 // this avoids the atomics that a scatter would need
+//
+// grad: [ne0, n_idx, ne2, ne3], row_idx: [n_idx, ne2, ne3], dst: [ne0, ne1, ne2, ne3] (contiguous)
+// dst[:, r, i2, i3] = sum of grad[:, i, i2, i3] over every i with row_idx[i, i2, i3] == r
 
 struct Params {
     ne: u32,
@@ -8,14 +11,20 @@ struct Params {
     offset_idx: u32,
     offset_dst: u32,
 
-    ne00: u32,  // row size
-    n_idx: u32, // number of indices, can be less than the rows of grad
+    n_idx: u32, // number of indices per batch, equal to the rows of grad
 
+    stride_grad_0: u32,
     stride_grad_1: u32,
+    stride_grad_2: u32,
+    stride_grad_3: u32,
+
     stride_idx_0: u32,
+    stride_idx_1: u32,
+    stride_idx_2: u32,
 
     ne0: u32,
     ne1: u32,
+    ne2: u32,
 };
 
 @group(0) @binding(0)
@@ -38,15 +47,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
         return;
     }
 
-    let col = idx % params.ne0;
-    let row = idx / params.ne0;
+    var i = idx;
+    let col = i % params.ne0;
+    i = i / params.ne0;
+    let row = i % params.ne1;
+    i = i / params.ne1;
+    let i2 = i % params.ne2;
+    let i3 = i / params.ne2;
+
+    let idx_base  = params.offset_idx + i2 * params.stride_idx_1 + i3 * params.stride_idx_2;
+    let grad_base = params.offset_grad + col * params.stride_grad_0 + i2 * params.stride_grad_2 +
+                    i3 * params.stride_grad_3;
 
     var sum = 0.0f;
-    for (var i: u32 = 0; i < params.n_idx; i++) {
-        if (u32(row_idx[params.offset_idx + i * params.stride_idx_0]) == row) {
-            sum += grad[params.offset_grad + i * params.stride_grad_1 + col];
+    for (var k: u32 = 0; k < params.n_idx; k++) {
+        if (u32(row_idx[idx_base + k * params.stride_idx_0]) == row) {
+            sum += grad[grad_base + k * params.stride_grad_1];
         }
     }
 
-    dst[params.offset_dst + row * params.ne0 + col] = sum;
+    dst[params.offset_dst + idx] = sum;
 }

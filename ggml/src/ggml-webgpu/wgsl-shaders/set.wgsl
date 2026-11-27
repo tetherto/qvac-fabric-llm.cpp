@@ -41,6 +41,8 @@ struct Params {
     src1_ne1: u32,
     src1_ne2: u32,
     src1_ne3: u32,
+
+    offset_dst: u32,
 };
 
 @group(0) @binding(PARAMS_BINDING)
@@ -99,7 +101,7 @@ fn main(@builtin(num_workgroups) num_wg: vec3<u32>,
     let coords = decode_src1_coords(gid_i);
 
     let src1_idx = params.offset_src1 + src1_idx_from_coords(coords);
-    let dst_idx = params.offset_view + view_rel_from_coords(coords);
+    let dst_idx = params.offset_dst + params.offset_view + view_rel_from_coords(coords);
 
 #ifdef ACC
     dst[dst_idx] = dst[dst_idx] + src1[src1_idx];
@@ -112,12 +114,12 @@ fn main(@builtin(num_workgroups) num_wg: vec3<u32>,
 
     if (rel < params.stride_dst13 * params.src1_ne3 && in_set_view(rel, coords)) {
 #ifdef ACC
-        dst[gid_i] = src0[params.offset_src0 + gid_i] + src1[params.offset_src1 + src1_idx_from_coords(coords)];
+        dst[params.offset_dst + gid_i] = src0[params.offset_src0 + gid_i] + src1[params.offset_src1 + src1_idx_from_coords(coords)];
 #else
-        dst[gid_i] = src1[params.offset_src1 + src1_idx_from_coords(coords)];
+        dst[params.offset_dst + gid_i] = src1[params.offset_src1 + src1_idx_from_coords(coords)];
 #endif
     } else {
-        dst[gid_i] = src0[params.offset_src0 + gid_i];
+        dst[params.offset_dst + gid_i] = src0[params.offset_src0 + gid_i];
     }
 #endif
 }
