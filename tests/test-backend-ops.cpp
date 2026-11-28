@@ -6327,6 +6327,11 @@ struct test_loop_ctrl : public test_case {
     mutable bool has_bf16_counter = false;
     mutable bool supported = false;
 
+    // the Metal fusion label, from the generic fusion debugging API; Metal also fuses a block that ends the graph
+    static constexpr const char * metal_fusion_label = "CONCAT+RMS_NORM+MUL_MAT+MUL_MAT+UNARY+MUL+SUB+MUL_MAT+UNARY+MUL+ADD";
+
+    mutable bool has_metal_fusion_label = false;
+
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "LOOP_CTRL";
@@ -6369,6 +6374,11 @@ struct test_loop_ctrl : public test_case {
                                                     "ggml_backend_vk_loop_ctrl_supported", has_fusion_counter, supported);
         auto bf16 = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_loop_ctrl_bf16_count");
         has_bf16_counter = bf16 != nullptr;
+        if (!has_fusion_counter && !has_bf16_counter) {
+            const int64_t label_count = backend_fusion_label_count(backend, metal_fusion_label);
+            has_metal_fusion_label = label_count >= 0;
+            return has_metal_fusion_label ? (uint64_t) label_count : 0;
+        }
         if (weights != loop_ctrl_weights::graph) {
             return has_bf16_counter ? bf16(backend) : 0;
         }
@@ -6379,11 +6389,13 @@ struct test_loop_ctrl : public test_case {
     bool counted() const { return weights == loop_ctrl_weights::graph ? has_fusion_counter : has_bf16_counter; }
 
     bool expect_fusion() override {
-        return weights != loop_ctrl_weights::f32 && fuses && !split_rows && tail && counted() && supported;
+        return has_metal_fusion_label ? fuses && !split_rows
+                                      : weights != loop_ctrl_weights::f32 && fuses && !split_rows && tail && counted() && supported;
     }
 
     bool expect_no_fusion() override {
-        return (weights == loop_ctrl_weights::f32 || !fuses || split_rows || !tail) && counted();
+        return has_metal_fusion_label ? !fuses || split_rows
+                                      : (weights == loop_ctrl_weights::f32 || !fuses || split_rows || !tail) && counted();
     }
 
     test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true,
@@ -6503,6 +6515,11 @@ struct test_loop_ctrl_reader : public test_loop_ctrl {
     std::string vars() override {
         return test_loop_ctrl::vars() + (reader == loop_ctrl_reader::gate ? ",reader=gate" : ",reader=tanh");
     }
+
+    // Metal fuses the block only when the mix is its one output, so a second reader of the gate keeps it unfused there
+    bool expect_fusion() override { return !has_metal_fusion_label && test_loop_ctrl::expect_fusion(); }
+
+    bool expect_no_fusion() override { return has_metal_fusion_label || test_loop_ctrl::expect_no_fusion(); }
 
     using test_loop_ctrl::build_graph;
 
