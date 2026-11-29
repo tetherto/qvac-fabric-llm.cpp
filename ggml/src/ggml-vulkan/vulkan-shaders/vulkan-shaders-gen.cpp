@@ -1652,6 +1652,8 @@ void process_shaders() {
     string_to_spv("control_mix_f32", "control_mix.comp", {});
     string_to_spv("loop_ctrl_down_f32", "loop_ctrl_down.comp", {});
     string_to_spv("loop_ctrl_up_f32", "loop_ctrl_up.comp", {});
+    string_to_spv("loop_ctrl_down_bf16", "loop_ctrl_down.comp", {{"W_BF16", "1"}});
+    string_to_spv("loop_ctrl_up_bf16", "loop_ctrl_up.comp", {{"W_BF16", "1"}});
     string_to_spv("depth_mix_f32", "depth_mix.comp", {});
     string_to_spv("l2_clip_f32", "l2_clip.comp", {});
     string_to_spv("ssm_conv_back_sx_f32", "ssm_conv_back_sx.comp", {{"A_TYPE", "float"}});

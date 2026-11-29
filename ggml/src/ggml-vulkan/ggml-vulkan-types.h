@@ -1237,6 +1237,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;
     vk_pipeline pipeline_loop_ctrl_up_f32;
+    vk_pipeline pipeline_loop_ctrl_down_bf16;
+    vk_pipeline pipeline_loop_ctrl_up_bf16;
     vk_pipeline pipeline_depth_mix_f32[DEPTH_MIX_LAST_COUNT];
     vk_pipeline pipeline_l2_clip_f32;
     vk_pipeline pipeline_ssm_conv_back_sx_f32;
@@ -1842,6 +1844,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> loop_ctrl_fusion_count {};
     std::atomic<uint64_t> mmid_mul_mul_fusion_count {};
     std::atomic<uint64_t> mmid_prefetch_count {};
+    std::atomic<uint64_t> loop_ctrl_bf16_count {};
     std::atomic<uint64_t> fa_bias_sub_fusion_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
@@ -1865,6 +1868,10 @@ struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
+
+    // BF16 copies of F32 weights in this buffer, keyed by (offset, size); null when the values do not all fit BF16
+    std::mutex bf16_copies_mutex;
+    std::map<std::pair<size_t, size_t>, vk_buffer> bf16_copies;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),

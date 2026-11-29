@@ -524,6 +524,20 @@ static std::string var_to_str(depth_mix_shared shared) {
     return "?";
 }
 
+// where test_loop_ctrl keeps its weights: graph tensors, a weights buffer with random F32 values or with values BF16 holds,
+// or a pair of controllers with the same BF16-exact values in a weights buffer and in the graph
+enum class loop_ctrl_weights { graph, f32, bf16, pair };
+
+static std::string var_to_str(loop_ctrl_weights weights) {
+    switch (weights) {
+        case loop_ctrl_weights::graph: return "graph";
+        case loop_ctrl_weights::f32:   return "f32";
+        case loop_ctrl_weights::bf16:  return "bf16";
+        case loop_ctrl_weights::pair:  return "pair";
+    }
+    return "?";
+}
+
 // what the graph builds behind a short conv's SCALE: nothing, the ADD of a second residual, or that ADD and the
 // RMS_NORM of its rows
 enum class short_conv_tail { none, add, add_norm };
@@ -6193,13 +6207,20 @@ struct test_control_mix : public test_case {
 
 // the Inkling 2 loop controller as control() builds it: one rms_norm of [cur; msg], the rank r down projection, the gain and
 // forget projections and (cur - tanh(forget)*cur) + tanh(gain)*msg. The Vulkan LOOP_CTRL fuses it for up to 8 tokens, and
-// only when a node follows it.
+// only when a node follows it. With weights in a weights buffer whose values BF16 holds, Vulkan reads BF16 copies of them;
+// the pair checks on the backend that those copies give the bytes of the F32 weights.
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const bool    tail;
     const bool    fuses;
+    const loop_ctrl_weights weights;
     const bool    split_rows; // cur and msg reshaped to [n/2, 2, T]: the norm runs over half rows, so nothing fuses
+    std::vector<ggml_tensor *> weight_tensors;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> twins; // a buffer weight of the pair and its graph copy
+    ggml_tensor * out_buffer = nullptr;
+    ggml_tensor * out_graph  = nullptr;
     mutable bool has_fusion_counter = false;
+    mutable bool has_bf16_counter = false;
     mutable bool supported = false;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -6210,33 +6231,97 @@ struct test_loop_ctrl : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, r, T, tail, split_rows);
+        return VARS_TO_STR6(n, r, T, tail, weights, split_rows);
     }
 
     double max_nmse_err() override {
-        return 5e-4; // the gate rounds as in test_mul_mat
+        return weights == loop_ctrl_weights::pair ? 0.0 : 5e-4; // the gate rounds as in test_mul_mat
     }
+
+    // the pair counts the values whose bits differ
+    double err(const float * a, const float * b, size_t count) override {
+        if (weights != loop_ctrl_weights::pair) {
+            return test_case::err(a, b, count);
+        }
+        return (double) count_bit_differences(a, b, count);
+    }
+
+    static size_t count_bit_differences(const float * a, const float * b, size_t count) {
+        size_t diff = 0;
+        for (size_t i = 0; i < count; ++i) {
+            diff += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        }
+        return diff;
+    }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return { out_buffer, out_graph };
+    }
+
+    bool use_weight_context() override { return weights != loop_ctrl_weights::graph; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        return backend_fusion_count(backend, "ggml_backend_vk_loop_ctrl_fusion_count", "ggml_backend_vk_loop_ctrl_supported",
-                                    has_fusion_counter, supported);
+        const uint64_t count = backend_fusion_count(backend, "ggml_backend_vk_loop_ctrl_fusion_count",
+                                                    "ggml_backend_vk_loop_ctrl_supported", has_fusion_counter, supported);
+        auto bf16 = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_loop_ctrl_bf16_count");
+        has_bf16_counter = bf16 != nullptr;
+        if (weights != loop_ctrl_weights::graph) {
+            return has_bf16_counter ? bf16(backend) : 0;
+        }
+        return count;
     }
 
-    bool expect_fusion() override { return fuses && !split_rows && tail && has_fusion_counter && supported; }
+    // the counter of the weights' path: the fused block for graph weights, its BF16 pipelines for buffer weights
+    bool counted() const { return weights == loop_ctrl_weights::graph ? has_fusion_counter : has_bf16_counter; }
 
-    bool expect_no_fusion() override { return (!fuses || split_rows || !tail) && has_fusion_counter; }
+    bool expect_fusion() override {
+        return weights != loop_ctrl_weights::f32 && fuses && !split_rows && tail && counted() && supported;
+    }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true, bool split_rows = false)
-        : n(n), r(r), T(T), tail(tail), fuses(fuses), split_rows(split_rows) {}
+    bool expect_no_fusion() override {
+        return (weights == loop_ctrl_weights::f32 || !fuses || split_rows || !tail) && counted();
+    }
+
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true,
+                   loop_ctrl_weights weights = loop_ctrl_weights::graph, bool split_rows = false)
+        : n(n), r(r), T(T), tail(tail), fuses(fuses), weights(weights), split_rows(split_rows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * cur = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * msg = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
-        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
-        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
         ggml_set_name(cur, "cur");
         ggml_set_name(msg, "msg");
+        if (weights != loop_ctrl_weights::pair) {
+            ggml_tensor * out = build_controller(ctx, weights == loop_ctrl_weights::graph ? ctx : ctx_weights, cur, msg);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        GGML_ASSERT(ctx_weights && tail);
+        out_buffer = build_controller(ctx, ctx_weights, cur, msg);
+        out_graph  = build_controller(ctx, ctx, cur, msg);
+        pair_twins();
+        ggml_tensor * out = ggml_add(ctx, out_buffer, out_graph);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // the pair's weights in build order: the buffer controller's three, then the graph controller's three
+    void pair_twins() {
+        const size_t per_controller = weight_tensors.size() / 2;
+        for (size_t i = 0; i < per_controller; ++i) {
+            twins.emplace_back(weight_tensors[i], weight_tensors[per_controller + i]);
+        }
+    }
+
+    ggml_tensor * build_controller(ggml_context * ctx, ggml_context * ctx_w, ggml_tensor * cur, ggml_tensor * msg) {
+        ggml_tensor * wd = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 2*n, r);
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, r, n);
+        ggml_tensor * wf = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, r, n);
+        weight_tensors.insert(weight_tensors.end(), { wd, wg, wf });
 
         const int64_t rows = split_rows ? 2 : 1;
         ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n/rows, rows, T), ggml_reshape_3d(ctx, msg, n/rows, rows, T), 1);
@@ -6247,17 +6332,58 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
 
         ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
-        if (tail) {
-            out = ggml_scale(ctx, out, 0.5f);
-        }
-        ggml_set_name(out, "out");
-        return out;
+        return tail ? ggml_scale(ctx, out, 0.5f) : out;
     }
 
+    bool is_weight(const ggml_tensor * t) const {
+        return std::find(weight_tensors.begin(), weight_tensors.end(), t) != weight_tensors.end();
+    }
+
+    ggml_tensor * graph_twin(const ggml_tensor * t) const {
+        for (const auto & twin : twins) {
+            if (twin.first == t) {
+                return twin.second;
+            }
+        }
+        return nullptr;
+    }
+
+    bool is_graph_twin(const ggml_tensor * t) const {
+        return std::any_of(twins.begin(), twins.end(), [t](const auto & twin) { return twin.second == t; });
+    }
+
+    bool rounds_to_bf16() const { return weights == loop_ctrl_weights::bf16 || weights == loop_ctrl_weights::pair; }
+
+    // a graph twin takes its values from its buffer weight, whichever context is initialized first
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (is_graph_twin(t)) {
+                continue;
+            }
             init_tensor_uniform(t, -0.5f, 0.5f);
+            if (rounds_to_bf16() && is_weight(t)) {
+                round_to_bf16(t);
+            }
+            if (ggml_tensor * twin = graph_twin(t)) {
+                copy_values(t, twin);
+            }
         }
+    }
+
+    // keeps only the values BF16 holds, as in a model whose F32 weights were converted from BF16
+    static void round_to_bf16(ggml_tensor * t) {
+        std::vector<float> v(ggml_nelements(t));
+        ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+        for (float & x : v) {
+            x = ggml_bf16_to_fp32(ggml_fp32_to_bf16(x));
+        }
+        ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+    }
+
+    static void copy_values(const ggml_tensor * src, ggml_tensor * dst) {
+        std::vector<uint8_t> bytes(ggml_nbytes(src));
+        ggml_backend_tensor_get(src, bytes.data(), 0, bytes.size());
+        ggml_backend_tensor_set(dst, bytes.data(), 0, bytes.size());
     }
 };
 
@@ -6274,8 +6400,11 @@ struct test_loop_ctrl_reader : public test_loop_ctrl {
         return test_loop_ctrl::vars() + (reader == loop_ctrl_reader::gate ? ",reader=gate" : ",reader=tanh");
     }
 
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * out  = test_loop_ctrl::build_graph(ctx);
+    using test_loop_ctrl::build_graph;
+
+    // the harness builds every case through the overload with a weights context
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out  = test_loop_ctrl::build_graph(ctx, ctx_weights);
         ggml_tensor * mix  = out->src[0];
         ggml_tensor * gain = mix->src[1]->src[0];
         ggml_tensor * gate = gain->src[0]->src[1];
@@ -17872,7 +18001,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, false));
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, true, false)); // above 8 tokens the nodes stay separate
     for (int64_t T : {1, 3}) {
-        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, true, true, true));
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, true, true, loop_ctrl_weights::graph, true));
+    }
+    // weights in a weights buffer: random F32 values keep the F32 weights, BF16-exact values take the BF16 copies, and the
+    // pairs check that the copies give the bytes of the F32 weights
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::f32));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, false, true, loop_ctrl_weights::bf16));
+    for (auto [n, r, T] : std::vector<std::array<int64_t, 3>>{ { 2304, 64, 1 }, { 2304, 64, 8 }, { 300, 64, 3 }, { 256, 40, 3 } }) {
+        test_cases.emplace_back(new test_loop_ctrl(n, r, T, true, true, loop_ctrl_weights::pair));
     }
     test_cases.emplace_back(new test_loop_ctrl_wide_rank(64, 65537));
     test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::gate));

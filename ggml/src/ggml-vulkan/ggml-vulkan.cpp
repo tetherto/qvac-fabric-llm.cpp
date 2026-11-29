@@ -5486,6 +5486,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::vector<uint32_t> loop_ctrl_spec = { vk_loop_ctrl_block, vk_loop_ctrl_block / device->subgroup_size };
         ggml_vk_create_pipeline(device, device->pipeline_loop_ctrl_down_f32, "loop_ctrl_down_f32", loop_ctrl_down_f32_len, loop_ctrl_down_f32_data, "main", 4, sizeof(vk_op_loop_ctrl_down_push_constants), {1, 1, 1}, loop_ctrl_spec, 1, false, true, device->subgroup_size);
         ggml_vk_create_pipeline(device, device->pipeline_loop_ctrl_up_f32, "loop_ctrl_up_f32", loop_ctrl_up_f32_len, loop_ctrl_up_f32_data, "main", 6, sizeof(vk_op_loop_ctrl_up_push_constants), {1, 1, 1}, loop_ctrl_spec, 1, false, true, device->subgroup_size);
+        ggml_vk_create_pipeline(device, device->pipeline_loop_ctrl_down_bf16, "loop_ctrl_down_bf16", loop_ctrl_down_bf16_len, loop_ctrl_down_bf16_data, "main", 4, sizeof(vk_op_loop_ctrl_down_push_constants), {1, 1, 1}, loop_ctrl_spec, 1, false, true, device->subgroup_size);
+        ggml_vk_create_pipeline(device, device->pipeline_loop_ctrl_up_bf16, "loop_ctrl_up_bf16", loop_ctrl_up_bf16_len, loop_ctrl_up_bf16_data, "main", 6, sizeof(vk_op_loop_ctrl_up_push_constants), {1, 1, 1}, loop_ctrl_spec, 1, false, true, device->subgroup_size);
     }
     if (ggml_vk_depth_mix_device_ok(device)) {
         for (uint32_t mode = 0; mode < DEPTH_MIX_LAST_COUNT; ++mode) {
@@ -15365,6 +15367,79 @@ static void ggml_vk_control_mix(ggml_backend_vk_context * ctx, vk_context & subc
     ctx->control_mix_fusion_count.fetch_add(1, std::memory_order_relaxed);
 }
 
+// GGML_VK_BF16_WEIGHTS=0 reads F32 weights as F32 even when a BF16 copy would hold the same values
+static bool ggml_vk_bf16_weights_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_BF16_WEIGHTS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// an F32 weight the host does not write while graphs run: a device buffer of weights, and not a trained parameter
+static bool ggml_vk_bf16_copy_eligible(const ggml_tensor * w) {
+    return ggml_vk_bf16_weights_enabled() && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->buffer != nullptr &&
+           ggml_backend_buffer_is_vk(w->buffer) && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           (w->flags & GGML_TENSOR_FLAG_PARAM) == 0;
+}
+
+static constexpr uint32_t vk_bf16_dropped_bits = 0xFFFFu;
+
+static bool ggml_vk_f32_bits_fit_bf16(const std::vector<uint32_t> & bits) {
+    for (const uint32_t b : bits) {
+        if ((b & vk_bf16_dropped_bits) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<uint16_t> ggml_vk_f32_bits_to_bf16(const std::vector<uint32_t> & bits) {
+    std::vector<uint16_t> out(bits.size());
+    for (size_t i = 0; i < bits.size(); ++i) {
+        out[i] = (uint16_t) (bits[i] >> 16);
+    }
+    return out;
+}
+
+// the BF16 copy of size bytes of F32 values at offset in src, or null when a value does not fit BF16
+static vk_buffer ggml_vk_make_bf16_copy(vk_device & device, vk_buffer & src, size_t offset, size_t size) {
+    std::vector<uint32_t> bits(size / sizeof(float));
+    ggml_vk_buffer_read(src, offset, bits.data(), size);
+    if (!ggml_vk_f32_bits_fit_bf16(bits)) {
+        return nullptr;
+    }
+    const std::vector<uint16_t> half = ggml_vk_f32_bits_to_bf16(bits);
+    vk_buffer copy = ggml_vk_create_buffer_device(device, half.size() * sizeof(uint16_t));
+    ggml_vk_buffer_write(copy, 0, half.data(), half.size() * sizeof(uint16_t));
+    return copy;
+}
+
+// a BF16 copy of the weight w that holds its values exactly, made on first use and kept with w's buffer; null when there is none
+static vk_buffer ggml_vk_bf16_copy(ggml_backend_vk_context * ctx, const ggml_tensor * w) {
+    if (!ggml_vk_bf16_copy_eligible(w)) {
+        return nullptr;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) w->buffer->context;
+    const std::pair<size_t, size_t> key = { vk_tensor_offset(w) + w->view_offs, ggml_nbytes(w) };
+    std::lock_guard<std::mutex> guard(buf_ctx->bf16_copies_mutex);
+    auto it = buf_ctx->bf16_copies.find(key);
+    if (it == buf_ctx->bf16_copies.end()) {
+        it = buf_ctx->bf16_copies.emplace(key, ggml_vk_make_bf16_copy(ctx->device, buf_ctx->dev_buffer, key.first, key.second)).first;
+    }
+    return it->second;
+}
+
+// a write into buffer may change weights that have BF16 copies
+static void ggml_vk_drop_bf16_copies(ggml_backend_buffer_t buffer) {
+    if (!ggml_backend_buffer_is_vk(buffer)) {
+        return;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    std::lock_guard<std::mutex> guard(buf_ctx->bf16_copies_mutex);
+    buf_ctx->bf16_copies.clear();
+}
+
 // loop_ctrl_pattern at node_idx: pass 1 writes the gate, pass 2 reads it and writes the mix
 static void ggml_vk_loop_ctrl(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * const * nd = cgraph->nodes + node_idx;
@@ -15380,14 +15455,23 @@ static void ggml_vk_loop_ctrl(ggml_backend_vk_context * ctx, vk_context & subctx
     const uint32_t n_tokens = (uint32_t) cur->ne[1];
     const uint32_t rank     = (uint32_t) wd->ne[1];
 
-    vk_pipeline down = ctx->device->pipeline_loop_ctrl_down_f32;
-    vk_pipeline up   = ctx->device->pipeline_loop_ctrl_up_f32;
+    // the three weights are read as BF16 copies only when all of them have one, so one pipeline pair covers the block
+    const vk_buffer wd16 = ggml_vk_bf16_copy(ctx, wd);
+    const vk_buffer wg16 = wd16 ? ggml_vk_bf16_copy(ctx, wg) : nullptr;
+    const vk_buffer wf16 = wg16 ? ggml_vk_bf16_copy(ctx, wf) : nullptr;
+    const bool bf16 = wf16 != nullptr;
+    const auto weight = [&](const ggml_tensor * w, const vk_buffer & copy) {
+        return bf16 ? vk_subbuffer{ copy, 0, copy->size } : ggml_vk_tensor_subbuffer(ctx, w);
+    };
+
+    vk_pipeline down = bf16 ? ctx->device->pipeline_loop_ctrl_down_bf16 : ctx->device->pipeline_loop_ctrl_down_f32;
+    vk_pipeline up   = bf16 ? ctx->device->pipeline_loop_ctrl_up_bf16   : ctx->device->pipeline_loop_ctrl_up_f32;
     ggml_pipeline_request_descriptor_sets(ctx, down, 1);
     ggml_pipeline_request_descriptor_sets(ctx, up, 1);
 
     const vk_op_loop_ctrl_down_push_constants pc_down = { n, rank, ggml_get_op_params_f32(nd[1], 0) };
     ggml_vk_dispatch_pipeline(ctx, subctx, down,
-        { ggml_vk_tensor_subbuffer(ctx, cur), ggml_vk_tensor_subbuffer(ctx, msg), ggml_vk_tensor_subbuffer(ctx, wd),
+        { ggml_vk_tensor_subbuffer(ctx, cur), ggml_vk_tensor_subbuffer(ctx, msg), weight(wd, wd16),
           ggml_vk_tensor_subbuffer(ctx, gate) },
         pc_down, { rank, n_tokens, 1 });
     ggml_vk_sync_buffers(ctx, subctx);
@@ -15396,9 +15480,12 @@ static void ggml_vk_loop_ctrl(ggml_backend_vk_context * ctx, vk_context & subctx
     const vk_op_loop_ctrl_up_push_constants pc_up = { n, rank };
     ggml_vk_dispatch_pipeline(ctx, subctx, up,
         { ggml_vk_tensor_subbuffer(ctx, cur), ggml_vk_tensor_subbuffer(ctx, msg), ggml_vk_tensor_subbuffer(ctx, gate),
-          ggml_vk_tensor_subbuffer(ctx, wg), ggml_vk_tensor_subbuffer(ctx, wf), ggml_vk_tensor_subbuffer(ctx, dst) },
+          weight(wg, wg16), weight(wf, wf16), ggml_vk_tensor_subbuffer(ctx, dst) },
         pc_up, { CEIL_DIV(n, channels_per_group), n_tokens, 1 });
     ctx->loop_ctrl_fusion_count.fetch_add(1, std::memory_order_relaxed);
+    if (bf16) {
+        ctx->loop_ctrl_bf16_count.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // the nodes of a depth mix block by role; a role the block does not have is null
@@ -19005,6 +19092,7 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
+    ggml_vk_drop_bf16_copies(buffer);
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, val32, size);
 }
@@ -19018,6 +19106,7 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
         return;
     }
 
+    ggml_vk_drop_bf16_copies(buffer);
     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
 }
 
@@ -19032,6 +19121,7 @@ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
+    ggml_vk_drop_bf16_copies(buffer);
     ggml_vk_buffer_write_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_data, stride_tensor, size, n_copies);
 }
 
@@ -19075,6 +19165,7 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
         vk_buffer src_buf = src_buf_ctx->dev_buffer;
         vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
 
+        ggml_vk_drop_bf16_copies(dst->buffer);
         ggml_vk_buffer_copy(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src_buf, vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
 
         return true;
@@ -19087,6 +19178,7 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
 void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
 
+    ggml_vk_drop_bf16_copies(buffer);
     ggml_vk_buffer_memset(ctx->dev_buffer, 0, value, buffer->size);
 }
 
@@ -19256,6 +19348,8 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
         return;
     }
 
+    ggml_vk_drop_bf16_copies(tensor->buffer);
+
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
     vk_context cpy_ctx;
@@ -19411,6 +19505,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst)) {
         return false;
     }
+    ggml_vk_drop_bf16_copies(dst->buffer);
 
     ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
     vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
@@ -25419,6 +25514,12 @@ static uint64_t ggml_backend_vk_loop_ctrl_fusion_count(ggml_backend_t backend) {
     return ctx->loop_ctrl_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_loop_ctrl_bf16_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->loop_ctrl_bf16_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_loop_ctrl_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ggml_vk_loop_ctrl_supported((ggml_backend_vk_context *) backend->context);
@@ -25547,6 +25648,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_control_mix_fusion_count") == 0 && ggml_vk_fuse_control_mix_enabled()) {
         return (void *) ggml_backend_vk_control_mix_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_loop_ctrl_bf16_count") == 0 && ggml_vk_bf16_weights_enabled()) {
+        return (void *) ggml_backend_vk_loop_ctrl_bf16_count;
     }
     if (strcmp(name, "ggml_backend_vk_fa_bias_sub_fusion_count") == 0 && ggml_vk_fa_bias_sub_enabled()) {
         return (void *) ggml_backend_vk_fa_bias_sub_fusion_count;
