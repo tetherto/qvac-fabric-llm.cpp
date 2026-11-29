@@ -6021,6 +6021,7 @@ struct test_short_conv_state : public test_case {
     const int64_t n_heads;
     const short_conv_tail post_scale;
     mutable bool has_fusion_counter = false;
+    mutable bool state_cell_aligned = false;
 
     std::vector<ggml_tensor *> verify;
 
@@ -6045,11 +6046,15 @@ struct test_short_conv_state : public test_case {
         const char * name = n_heads ? "ggml_backend_vk_short_conv_dyn_fusion_count" : "ggml_backend_vk_short_conv_state_add_fusion_count";
         auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, name);
         has_fusion_counter = counter != nullptr;
+        // the fused pass takes no buffer offsets, so it skips a state cell at an offset the device does not align
+        state_cell_aligned = ggml_row_size(GGML_TYPE_F32, 3 * n_channels) % ggml_backend_get_alignment(backend) == 0;
         return counter != nullptr ? counter(backend) : 0;
     }
 
     // the RMS_NORM of one row keeps its ADD on Vulkan devices with the ADD + RMS_NORM partial sums, so only add asserts
-    bool expect_fusion() override { return (n_heads > 0 || post_scale == short_conv_tail::add) && has_fusion_counter; }
+    bool expect_fusion() override {
+        return (n_heads > 0 || post_scale == short_conv_tail::add) && has_fusion_counter && state_cell_aligned;
+    }
 
     test_short_conv_state(int64_t n_channels = 1024, int64_t n_seq_tokens = 1, int64_t n_seqs = 1, int64_t n_heads = 0,
                           short_conv_tail post_scale = short_conv_tail::none)
