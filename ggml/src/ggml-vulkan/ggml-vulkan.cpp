@@ -5480,6 +5480,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_f32, "short_conv_f32", short_conv_f32_len, short_conv_f32_data, "main", 4, sizeof(vk_op_short_conv_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_f32, "short_conv_state_f32", short_conv_state_f32_len, short_conv_state_f32_data, "main", 5, sizeof(vk_op_short_conv_state_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_dyn_f32, "short_conv_dyn_f32", short_conv_dyn_f32_len, short_conv_dyn_f32_data, "main", 6, sizeof(vk_op_short_conv_dyn_push_constants), {32, 16, 1}, {32, 16}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_add_f32, "short_conv_state_add_f32", short_conv_state_add_f32_len, short_conv_state_add_f32_data, "main", 6, sizeof(vk_op_short_conv_state_add_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_control_mix_f32, "control_mix_f32", control_mix_f32_len, control_mix_f32_data, "main", 5, sizeof(vk_op_control_mix_push_constants), {256, 1, 1}, {256}, 1);
     if (ggml_vk_loop_ctrl_device_ok(device)) {
         const std::vector<uint32_t> loop_ctrl_spec = { vk_loop_ctrl_block, vk_loop_ctrl_block / device->subgroup_size };
@@ -15260,18 +15261,42 @@ static void ggml_vk_short_conv(ggml_backend_vk_context * ctx, vk_context & subct
         pc, { (uint32_t) conv->ne[0], (uint32_t) conv->ne[1], (uint32_t) conv->ne[2] });
 }
 
+// the ADD behind the SCALE of the short conv block at node_idx as part of its pass: reads res2 too, writes the ADD
+static void ggml_vk_short_conv_state_add(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx,
+                                         const vk_op_short_conv_state_push_constants & conv_pc) {
+    const ggml_tensor * past  = cgraph->nodes[node_idx]->src[0];
+    const ggml_tensor * state = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * w     = cgraph->nodes[node_idx + 4]->src[1];
+    const ggml_tensor * res   = ggml_vk_short_conv_residual(cgraph->nodes[node_idx + 6], cgraph->nodes[node_idx + 5]);
+    ggml_tensor       * dst   = cgraph->nodes[node_idx + SHORT_CONV_STATE_ADD_NODES - 1];
+    const ggml_tensor * res2  = ggml_vk_short_conv_residual(dst, cgraph->nodes[node_idx + 7]);
+
+    vk_pipeline pipeline = ctx->device->pipeline_short_conv_state_add_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_op_short_conv_state_add_push_constants pc = {
+        conv_pc.x_nb1, conv_pc.x_nb2, conv_pc.w_nb1, conv_pc.res_nb1,
+        (uint32_t) (dst->nb[1] / sizeof(float)),
+        conv_pc.nr, conv_pc.n_t, conv_pc.n_s, conv_pc.scale, conv_pc.bias, conv_pc.state_nb1,
+        (uint32_t) (res2->nb[1] / sizeof(float)),
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, past), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, res),
+          ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, state), ggml_vk_tensor_subbuffer(ctx, res2) },
+        pc, { conv_pc.nr, conv_pc.n_t, conv_pc.n_s });
+    ctx->short_conv_state_add_fusion_count.fetch_add(1, std::memory_order_relaxed);
+}
+
 // short_conv_state_pattern at node_idx (the CONCAT) as one pass: reads past, the kernel and cur, writes the SCALE
-// and the state rows the CPY would write
-static void ggml_vk_short_conv_state(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+// and the state rows the CPY would write; a block of SHORT_CONV_STATE_ADD_NODES writes the ADD behind the SCALE instead
+static void ggml_vk_short_conv_state(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx,
+                                     int len) {
     const ggml_tensor * past  = cgraph->nodes[node_idx]->src[0];
     const ggml_tensor * state = cgraph->nodes[node_idx + 2];
     const ggml_tensor * conv  = cgraph->nodes[node_idx + 4];
     const ggml_tensor * w     = conv->src[1];
     const ggml_tensor * res   = ggml_vk_short_conv_residual(cgraph->nodes[node_idx + 6], cgraph->nodes[node_idx + 5]);
     ggml_tensor       * dst   = cgraph->nodes[node_idx + 7];
-
-    vk_pipeline pipeline = ctx->device->pipeline_short_conv_state_f32;
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_op_short_conv_state_push_constants pc = {
         (uint32_t) (past->nb[1] / sizeof(float)), (uint32_t) (past->nb[2] / sizeof(float)),
@@ -15282,6 +15307,13 @@ static void ggml_vk_short_conv_state(ggml_backend_vk_context * ctx, vk_context &
         ggml_get_op_params_f32(dst, 0), ggml_get_op_params_f32(dst, 1),
         (uint32_t) (state->nb[1] / sizeof(float)),
     };
+    if (len == SHORT_CONV_STATE_ADD_NODES) {
+        ggml_vk_short_conv_state_add(ctx, subctx, cgraph, node_idx, pc);
+        return;
+    }
+
+    vk_pipeline pipeline = ctx->device->pipeline_short_conv_state_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { ggml_vk_tensor_subbuffer(ctx, past), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, res),
           ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, state) },
@@ -17975,6 +18007,14 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     ggml_vk_preallocate_convrot_buffers(ctx);
 }
 
+// whether the RMS_NORM right after the ADD at add_idx takes the sum of squares of its one row from the ADD's partial sums
+static bool ggml_vk_add_rms_pair(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int add_idx) {
+    const int next = add_idx + 1;
+    return next < cgraph->n_nodes && cgraph->nodes[next]->op == GGML_OP_RMS_NORM &&
+           cgraph->nodes[next]->src[0] == cgraph->nodes[add_idx] && ggml_nrows(cgraph->nodes[next]) == 1 &&
+           ctx->device->add_rms_fusion;
+}
+
 bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
     ggml_tensor * node = cgraph->nodes[node_idx];
     if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
@@ -17993,12 +18033,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     ggml_tensor * src3 = node->src[3];
 
     if (node->op == GGML_OP_ADD) {
-        int next_node_idx = node_idx + 1 + ctx->num_additional_fused_ops;
-        if (next_node_idx < cgraph->n_nodes &&
-            cgraph->nodes[next_node_idx]->op == GGML_OP_RMS_NORM &&
-            cgraph->nodes[next_node_idx]->src[0] == cgraph->nodes[next_node_idx - 1] &&
-            ggml_nrows(cgraph->nodes[next_node_idx]) == 1 &&
-            ctx->device->add_rms_fusion) {
+        if (ggml_vk_add_rms_pair(ctx, cgraph, node_idx + ctx->num_additional_fused_ops)) {
             uint32_t size = ggml_vk_rms_partials_size(ctx, cgraph->nodes[node_idx]);
             ctx->do_add_rms_partials_offset_calculation = true;
             if (ctx->prealloc_size_add_rms_partials_offset + size <= ctx->prealloc_size_add_rms_partials) {
@@ -18220,7 +18255,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             break;
         }
         if (ctx->fused_short_conv_state) {
-            ggml_vk_short_conv_state(ctx, compute_ctx, cgraph, node_idx);
+            ggml_vk_short_conv_state(ctx, compute_ctx, cgraph, node_idx, ctx->num_additional_fused_ops + 1);
             break;
         }
         if (ctx->fused_concat_tail >= 0) {
@@ -20304,9 +20339,51 @@ static bool ggml_vk_short_conv_state_shape_ok(const struct ggml_cgraph * cgraph,
     return ggml_vk_short_conv_state_nodes_ok(cgraph, idx);
 }
 
-static bool ggml_vk_can_fuse_short_conv_state(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
-    if (!ggml_vk_fuse_short_conv_state_enabled() || !ggml_vk_short_conv_state_shape_ok(cgraph, node_idx)) {
+// GGML_VK_FUSE_SHORT_CONV_STATE_ADD=0 leaves the residual ADD behind the SCALE as its own pass, in the same graph order
+static bool ggml_vk_fuse_short_conv_state_add_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_FUSE_SHORT_CONV_STATE_ADD");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// short_conv_state_pattern and the ADD of a second residual behind its SCALE, given by index; graph_optimize calls it
+// before the tensors are allocated
+static bool ggml_vk_short_conv_state_add_nodes_ok(const struct ggml_cgraph * cgraph, const int * idx) {
+    const int outputs[] = { idx[2], idx[3], idx[8] };
+    if (!ggml_vk_short_conv_state_nodes_ok(cgraph, idx) ||
+        !ggml_can_fuse_subgraph_ext(cgraph, idx, SHORT_CONV_STATE_ADD_NODES, short_conv_state_add_pattern.begin(), outputs, 3)) {
         return false;
+    }
+    const ggml_tensor * scale = cgraph->nodes[idx[7]];
+    const ggml_tensor * add   = cgraph->nodes[idx[8]];
+    const ggml_tensor * res2  = ggml_vk_short_conv_residual(add, scale);
+    return res2 != nullptr && res2 != scale && res2->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+           res2->nb[0] == sizeof(float) && add->nb[0] == sizeof(float) && ggml_are_same_shape(res2, add) &&
+           ggml_are_same_shape(scale, add);
+}
+
+// whether the block at node_idx also folds the ADD behind its SCALE. An ADD whose one row the next RMS_NORM reads keeps
+// its pass: that norm sums the ADD's partial sums, in another order than its own.
+static bool ggml_vk_short_conv_state_add_fuses(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const int add_idx = node_idx + SHORT_CONV_STATE_NODES;
+    if (!ggml_vk_fuse_short_conv_state_add_enabled() || add_idx >= cgraph->n_nodes) {
+        return false;
+    }
+    int idx[SHORT_CONV_STATE_ADD_NODES];
+    std::iota(idx, idx + SHORT_CONV_STATE_ADD_NODES, node_idx);
+    if (!ggml_vk_short_conv_state_add_nodes_ok(cgraph, idx) || ggml_vk_add_rms_pair(ctx, cgraph, add_idx)) {
+        return false;
+    }
+    const ggml_tensor * add = cgraph->nodes[add_idx];
+    return get_misalign_bytes(ctx, add) == 0 && get_misalign_bytes(ctx, ggml_vk_short_conv_residual(add, cgraph->nodes[add_idx - 1])) == 0;
+}
+
+// the length of the block fused at node_idx: with the ADD behind the SCALE, without it, or 0
+static int ggml_vk_can_fuse_short_conv_state(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_vk_fuse_short_conv_state_enabled() || !ggml_vk_short_conv_state_shape_ok(cgraph, node_idx)) {
+        return 0;
     }
     const ggml_tensor * past  = cgraph->nodes[node_idx]->src[0];
     const ggml_tensor * state = cgraph->nodes[node_idx + 2];
@@ -20316,10 +20393,10 @@ static bool ggml_vk_can_fuse_short_conv_state(const ggml_backend_vk_context * ct
     // the shader takes no per-tensor offsets
     for (const ggml_tensor * n : { past, state, w, res, dst }) {
         if (get_misalign_bytes(ctx, n) != 0) {
-            return false;
+            return 0;
         }
     }
-    return true;
+    return ggml_vk_short_conv_state_add_fuses(ctx, cgraph, node_idx) ? SHORT_CONV_STATE_ADD_NODES : SHORT_CONV_STATE_NODES;
 }
 
 // GGML_VK_FUSE_CONTROL_MIX=0 runs the controller mix as separate passes, in the same graph order
@@ -22398,12 +22475,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "CONCAT_SSM_CONV_SILU";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_vk_can_fuse_short_conv_state(ctx, cgraph, i)) {
-                ctx->num_additional_fused_ops = SHORT_CONV_STATE_NODES - 1;
+            } else if (const int sc_len = ggml_vk_can_fuse_short_conv_state(ctx, cgraph, i); sc_len > 0) {
+                ctx->num_additional_fused_ops = sc_len - 1;
                 ctx->fused_short_conv_state = true;
                 // the state CPY is the second output
                 ctx->fused_ops_write_mask |= 1 << 3;
-                fusion_string = "SHORT_CONV_STATE";
+                fusion_string = sc_len == SHORT_CONV_STATE_ADD_NODES ? "SHORT_CONV_STATE_ADD" : "SHORT_CONV_STATE";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[SHORT_CONV_STATE_CONV] = false;
@@ -22762,17 +22839,29 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         return -1;
     };
 
-    auto const &short_conv_state_idx = [](int start, int conv, int * idx) {
+    // the len nodes of a block: the four head nodes at start, then the conv and the nodes behind it
+    auto const &short_conv_state_idx = [](int start, int conv, int len, int * idx) {
         std::iota(idx, idx + SHORT_CONV_STATE_CONV, start);
-        std::iota(idx + SHORT_CONV_STATE_CONV, idx + SHORT_CONV_STATE_NODES, conv);
+        std::iota(idx + SHORT_CONV_STATE_CONV, idx + len, conv);
     };
 
     // A block's head (the CONCAT, its two views and the state CPY) is deferred to its conv. Only block nodes read the
     // concat, so a node in between, or one the lookahead may place before the conv, orders against the head only
     // through shared storage; another deferred head there must belong to a later conv, so the heads keep their order.
-    struct short_conv_state_block { int start; int conv; bool valid; };
+    struct short_conv_state_block { int start; int conv; int len; bool valid; };
     std::vector<short_conv_state_block> sc_state_blocks;
     std::vector<int> sc_state_head_owner(graph->n_nodes, -1);
+
+    // the block at start with its conv at conv: with the ADD behind the SCALE, which then stays next to it whether or
+    // not it folds, without it, or 0
+    auto const &short_conv_state_len = [&](int start, int conv) -> int {
+        int idx[SHORT_CONV_STATE_ADD_NODES];
+        short_conv_state_idx(start, conv, SHORT_CONV_STATE_ADD_NODES, idx);
+        if (ggml_vk_short_conv_state_add_nodes_ok(graph, idx)) {
+            return SHORT_CONV_STATE_ADD_NODES;
+        }
+        return ggml_vk_short_conv_state_nodes_ok(graph, idx) ? SHORT_CONV_STATE_NODES : 0;
+    };
 
     auto const &find_short_conv_state_candidates = [&]() {
         for (int start = 0; start + SHORT_CONV_STATE_NODES <= graph->n_nodes; ++start) {
@@ -22780,20 +22869,19 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 continue;
             }
             const int conv = short_conv_state_conv(start);
-            int idx[SHORT_CONV_STATE_NODES];
-            short_conv_state_idx(start, conv, idx);
-            if (conv < 0 || !ggml_vk_short_conv_state_nodes_ok(graph, idx)) {
+            const int len  = conv < 0 ? 0 : short_conv_state_len(start, conv);
+            if (len == 0) {
                 continue;
             }
             for (int k = start; k < start + SHORT_CONV_STATE_CONV; ++k) {
                 sc_state_head_owner[k] = (int) sc_state_blocks.size();
             }
-            sc_state_blocks.push_back({ start, conv, true });
+            sc_state_blocks.push_back({ start, conv, len, true });
         }
     };
 
     auto const &short_conv_state_gap_ok = [&](const short_conv_state_block & blk) -> bool {
-        const int body_end = blk.conv + SHORT_CONV_STATE_NODES - SHORT_CONV_STATE_CONV;
+        const int body_end = blk.conv + blk.len - SHORT_CONV_STATE_CONV;
         for (int j = blk.start + SHORT_CONV_STATE_CONV; j < std::min(body_end + NUM_TO_CHECK, graph->n_nodes); ++j) {
             if (j >= blk.conv && j < body_end) {
                 continue;
@@ -22827,23 +22915,25 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
     };
 
-    // the head of each valid block at its conv index, and every block node, which the lookahead must not move
+    // the head and length of each valid block at its conv index, and every block node, which the lookahead must not move
     std::vector<int>  short_conv_state_head(graph->n_nodes, -1);
+    std::vector<int>  short_conv_state_nodes(graph->n_nodes, 0);
     std::vector<bool> in_short_conv_state(graph->n_nodes, false);
     auto const &defer_short_conv_state_heads = [&]() {
         for (const auto & blk : sc_state_blocks) {
             if (!blk.valid) {
                 continue;
             }
-            int idx[SHORT_CONV_STATE_NODES];
-            short_conv_state_idx(blk.start, blk.conv, idx);
-            for (int k : idx) {
-                in_short_conv_state[k] = true;
+            int idx[SHORT_CONV_STATE_ADD_NODES];
+            short_conv_state_idx(blk.start, blk.conv, blk.len, idx);
+            for (int k = 0; k < blk.len; ++k) {
+                in_short_conv_state[idx[k]] = true;
             }
             for (int k = blk.start; k < blk.start + SHORT_CONV_STATE_CONV; ++k) {
                 used[k] = true;
             }
-            short_conv_state_head[blk.conv] = blk.start;
+            short_conv_state_head[blk.conv]  = blk.start;
+            short_conv_state_nodes[blk.conv] = blk.len;
         }
     };
     find_short_conv_state_candidates();
@@ -23161,34 +23251,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
         };
 
-        // the head and the conv's four nodes in fused order; if the conv's nodes were placed (never expected), only
-        // the head goes in, before the conv's plain scheduling
-        auto const &keep_short_conv_state = [&](int start, int conv) -> bool {
-            int idx[SHORT_CONV_STATE_NODES];
-            short_conv_state_idx(start, conv, idx);
-            for (int k = SHORT_CONV_STATE_CONV; k < SHORT_CONV_STATE_NODES; ++k) {
-                if (used[idx[k]]) {
-                    push_short_conv_state_head(start);
-                    return false;
-                }
+        // the fused pass reads past, cur, the kernel and the block's other inputs while it writes out and the state rows
+        auto const &add_short_conv_state_alloc_deps = [&](ggml_tensor * const * block, int len, ggml_tensor * out) {
+            if (!params || !params->add_alloc_dep) {
+                return;
             }
-            ggml_tensor * block[SHORT_CONV_STATE_NODES];
-            for (int k = 0; k < SHORT_CONV_STATE_NODES; ++k) {
-                block[k] = graph->nodes[idx[k]];
-            }
-            ggml_tensor * out = block[SHORT_CONV_STATE_NODES - 1];
-            schedule_ready_nodes(idx[SHORT_CONV_STATE_NODES - 1] + 1);
-            push_short_conv_state_head(start);
             // with GGML_VK_FUSE_SHORT_CONV_STATE=0 the short conv pass reads the concat while it writes the SCALE
-            if (params && params->add_alloc_dep) {
-                params->add_alloc_dep(params->user_data, block[0], out);
-            }
-            for (int k = 0; k < SHORT_CONV_STATE_NODES; ++k) {
-                ggml_tensor * node = block[k];
-                // the fused pass reads past, cur and the kernel while it writes the SCALE and the state rows
-                for (uint32_t s = 0; s < GGML_MAX_SRC && params && params->add_alloc_dep; ++s) {
-                    ggml_tensor * src = node->src[s];
-                    if (src == nullptr || std::find(block, block + SHORT_CONV_STATE_NODES, src) != block + SHORT_CONV_STATE_NODES) {
+            params->add_alloc_dep(params->user_data, block[0], out);
+            for (int k = 0; k < len; ++k) {
+                for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                    ggml_tensor * src = block[k]->src[s];
+                    if (src == nullptr || std::find(block, block + len, src) != block + len) {
                         continue;
                     }
                     params->add_alloc_dep(params->user_data, src, out);
@@ -23196,11 +23269,35 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         params->add_alloc_dep(params->user_data, src->view_src, out);
                     }
                 }
-                if (k >= SHORT_CONV_STATE_CONV) {
-                    new_order.push_back(node);
-                    used_node_set.insert(node);
-                    used[idx[k]] = true;
+            }
+        };
+
+        // the head and the conv's nodes in fused order; if the conv's nodes were placed (never expected), only the head
+        // goes in, before the conv's plain scheduling
+        auto const &keep_short_conv_state = [&](int start, int conv, int len) -> bool {
+            int idx[SHORT_CONV_STATE_ADD_NODES];
+            short_conv_state_idx(start, conv, len, idx);
+            for (int k = SHORT_CONV_STATE_CONV; k < len; ++k) {
+                if (used[idx[k]]) {
+                    push_short_conv_state_head(start);
+                    return false;
                 }
+            }
+            ggml_tensor * block[SHORT_CONV_STATE_ADD_NODES];
+            for (int k = 0; k < len; ++k) {
+                block[k] = graph->nodes[idx[k]];
+            }
+            schedule_ready_nodes(idx[len - 1] + 1);
+            push_short_conv_state_head(start);
+            // the pass writes the SCALE when the ADD behind it does not fold, and the ADD when it does
+            add_short_conv_state_alloc_deps(block, len, block[SHORT_CONV_STATE_NODES - 1]);
+            if (len == SHORT_CONV_STATE_ADD_NODES) {
+                add_short_conv_state_alloc_deps(block, len, block[len - 1]);
+            }
+            for (int k = SHORT_CONV_STATE_CONV; k < len; ++k) {
+                new_order.push_back(block[k]);
+                used_node_set.insert(block[k]);
+                used[idx[k]] = true;
             }
             while (first_unused < graph->n_nodes && used[first_unused]) {
                 first_unused++;
@@ -23283,7 +23380,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             keep_pattern(situ_pattern);
             continue;
         }
-        if (short_conv_state_head[first_unused] >= 0 && keep_short_conv_state(short_conv_state_head[first_unused], first_unused)) {
+        if (short_conv_state_head[first_unused] >= 0 &&
+            keep_short_conv_state(short_conv_state_head[first_unused], first_unused, short_conv_state_nodes[first_unused])) {
             continue;
         }
         if (is_short_conv_block(first_unused)) {
@@ -25375,6 +25473,12 @@ static uint64_t ggml_backend_vk_short_conv_dyn_fusion_count(ggml_backend_t backe
     return ctx->short_conv_dyn_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_short_conv_state_add_fusion_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->short_conv_state_add_fusion_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_l2_clip_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ggml_vk_l2_clip_supported((ggml_backend_vk_context *) backend->context);
@@ -25452,6 +25556,10 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_short_conv_dyn_fusion_count") == 0 && ggml_vk_fuse_short_conv_dyn_enabled()) {
         return (void *) ggml_backend_vk_short_conv_dyn_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_short_conv_state_add_fusion_count") == 0 && ggml_vk_fuse_short_conv_state_enabled() &&
+        ggml_vk_fuse_short_conv_state_add_enabled()) {
+        return (void *) ggml_backend_vk_short_conv_state_add_fusion_count;
     }
     return NULL;
 }

@@ -633,6 +633,11 @@ static constexpr std::initializer_list<std::array<int, 3>> short_conv_edges {
 static constexpr std::initializer_list<ggml_op> short_conv_state_pattern {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
 
+// short_conv_state_pattern with the residual ADD the graph builds right behind the SCALE
+static constexpr std::initializer_list<ggml_op> short_conv_state_add_pattern {
+    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
+static constexpr int SHORT_CONV_STATE_ADD_NODES = (int) short_conv_state_add_pattern.size();
+
 // (cur - tanh(f)*cur) + tanh(g)*m, the Inkling loop controller's mix; built with the gain mat-vec after the SUB
 static constexpr std::initializer_list<ggml_op> control_mix_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> control_mix_built_pattern {
@@ -1228,6 +1233,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_short_conv_state_f32;
     vk_pipeline pipeline_short_conv_dyn_f32;
+    vk_pipeline pipeline_short_conv_state_add_f32;
     vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;
     vk_pipeline pipeline_loop_ctrl_up_f32;
@@ -1839,6 +1845,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_bias_sub_fusion_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
+    std::atomic<uint64_t> short_conv_state_add_fusion_count {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

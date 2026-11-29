@@ -524,6 +524,19 @@ static std::string var_to_str(depth_mix_shared shared) {
     return "?";
 }
 
+// what the graph builds behind a short conv's SCALE: nothing, the ADD of a second residual, or that ADD and the
+// RMS_NORM of its rows
+enum class short_conv_tail { none, add, add_norm };
+
+static std::string var_to_str(short_conv_tail tail) {
+    switch (tail) {
+        case short_conv_tail::none:     return "none";
+        case short_conv_tail::add:      return "add";
+        case short_conv_tail::add_norm: return "add_norm";
+    }
+    return "?";
+}
+
 static std::string var_to_str(ggml_scale_mode mode) {
     std::string str;
     switch (mode & 0xFF) {
@@ -6000,11 +6013,13 @@ struct test_short_conv : public test_case {
 
 // test_short_conv with the conv's state copy: the last 3 concat columns of each channel go to the recurrent state rows.
 // n_heads > 0 adds Inkling 2's input-dependent taps, one per head and lag, as its full-attention K and V convs build them.
+// post_scale adds the layer's residual ADD behind the SCALE, and the RMS_NORM after it.
 struct test_short_conv_state : public test_case {
     const int64_t n_channels;
     const int64_t n_seq_tokens;
     const int64_t n_seqs;
     const int64_t n_heads;
+    const short_conv_tail post_scale;
     mutable bool has_fusion_counter = false;
 
     std::vector<ggml_tensor *> verify;
@@ -6015,6 +6030,9 @@ struct test_short_conv_state : public test_case {
     }
 
     std::string vars() override {
+        if (post_scale != short_conv_tail::none) {
+            return VARS_TO_STR4(n_channels, n_seq_tokens, n_seqs, post_scale);
+        }
         return n_heads ? VARS_TO_STR4(n_channels, n_seq_tokens, n_seqs, n_heads) : VARS_TO_STR3(n_channels, n_seq_tokens, n_seqs);
     }
 
@@ -6024,15 +6042,25 @@ struct test_short_conv_state : public test_case {
     uint64_t fusion_count(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         using counter_fn = uint64_t (*)(ggml_backend_t);
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_short_conv_dyn_fusion_count");
+        const char * name = n_heads ? "ggml_backend_vk_short_conv_dyn_fusion_count" : "ggml_backend_vk_short_conv_state_add_fusion_count";
+        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, name);
         has_fusion_counter = counter != nullptr;
         return counter != nullptr ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return n_heads > 0 && has_fusion_counter; }
+    // the RMS_NORM of one row keeps its ADD on Vulkan devices with the ADD + RMS_NORM partial sums, so only add asserts
+    bool expect_fusion() override { return (n_heads > 0 || post_scale == short_conv_tail::add) && has_fusion_counter; }
 
-    test_short_conv_state(int64_t n_channels = 1024, int64_t n_seq_tokens = 1, int64_t n_seqs = 1, int64_t n_heads = 0)
-        : n_channels(n_channels), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), n_heads(n_heads) {}
+    test_short_conv_state(int64_t n_channels = 1024, int64_t n_seq_tokens = 1, int64_t n_seqs = 1, int64_t n_heads = 0,
+                          short_conv_tail post_scale = short_conv_tail::none)
+        : n_channels(n_channels), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), n_heads(n_heads), post_scale(post_scale) {}
+
+    ggml_tensor * add_tail(ggml_context * ctx, ggml_tensor * out) {
+        ggml_tensor * res2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_channels, n_seq_tokens * n_seqs);
+        ggml_set_name(res2, "res2");
+        out = ggml_add(ctx, res2, out);
+        return post_scale == short_conv_tail::add_norm ? ggml_rms_norm(ctx, out, 1e-6f) : out;
+    }
 
     ggml_tensor * add_dynamic_taps(ggml_context * ctx, ggml_tensor * out, ggml_tensor * x) {
         const int64_t n_tokens = n_seq_tokens * n_seqs;
@@ -6077,6 +6105,9 @@ struct test_short_conv_state : public test_case {
             conv = add_dynamic_taps(ctx, conv, x);
         }
         ggml_tensor * out  = ggml_scale(ctx, ggml_add(ctx, cur, conv), 1.0f / sqrtf(n_heads ? 9.0f : 5.0f));
+        if (post_scale != short_conv_tail::none) {
+            out = add_tail(ctx, out);
+        }
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
@@ -17816,6 +17847,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_short_conv_state(84, 5, 3, 7));
+    for (short_conv_tail post_scale : { short_conv_tail::add, short_conv_tail::add_norm }) {
+        test_cases.emplace_back(new test_short_conv_state(2304, 1, 1, 0, post_scale));
+        test_cases.emplace_back(new test_short_conv_state(67, 5, 3, 0, post_scale));
+        test_cases.emplace_back(new test_short_conv_state(1024, 33, 2, 0, post_scale));
+    }
 
     for (bool with_mm : { true, false }) {
         test_cases.emplace_back(new test_control_mix(2304, 1, with_mm));
