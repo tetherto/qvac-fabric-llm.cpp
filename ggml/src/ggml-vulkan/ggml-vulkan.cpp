@@ -11712,6 +11712,16 @@ static void ggml_vk_perf_mark_subop(ggml_backend_vk_context * ctx, vk_context& s
     subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
 }
 
+// GGML_VK_FA_BIAS_COOP: unset = on for the coopmat1 kernel on RADV RDNA3 (where it was measured), 1 = on for every
+// coopmat1 device, 0 = off
+static bool ggml_vk_fa_bias_coop_enabled(bool radv_rdna3) {
+    static const int env = [] {
+        const char * e = getenv("GGML_VK_FA_BIAS_COOP");
+        return e ? atoi(e) : -1;
+    }();
+    return env > 0 || (env < 0 && radv_rdna3);
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -12042,6 +12052,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (bias_subtrahend) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_SUB;
         ctx->fa_bias_sub_fusion_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    // the shader reads the mask, index and table rows as 4-element vectors; its per-row table window in sfsh holds
+    // a 64-key run of bins up to head size 128 (wider windows fall back to a gather per element)
+    const uint32_t coop_lanes = tuning_params.workgroup_size / tuning_params.block_rows;
+    const bool use_bias_coop = has_bias && mask != nullptr && tuning_params.path == FA_COOPMAT1 && f32acc &&
+                               !use_sparse && !kv_rows_in_shader && gqa_ratio == 1 && HSK <= 128 && HSV <= 128 &&
+                               k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && mask->type == GGML_TYPE_F16 &&
+                               mask->nb[1] == (size_t)KV * sizeof(ggml_fp16_t) && (KV % 4) == 0 &&
+                               ((uint64_t)bias_bins * neq2) % 4 == 0 &&
+                               tuning_params.workgroup_size % tuning_params.block_rows == 0 &&
+                               (tuning_params.block_cols / 4) % coop_lanes == 0 &&
+                               ggml_vk_fa_bias_coop_enabled(radv_rdna3);
+    if (use_bias_coop) {
+        fa_pipeline_state.flags |= FA_FLAG_BIAS_COOP;
+        ctx->fa_bias_coop_count.fetch_add(1, std::memory_order_relaxed);
+        static const bool fa_bias_coop_log = [] {
+            const char * e = getenv("GGML_VK_FA_BIAS_COOP_LOG");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (fa_bias_coop_log) {
+            GGML_LOG_INFO("ggml_vulkan: FA cooperative bias staging N=%u KV=%u heads=%u\n", N, KV, (uint32_t)neq2);
+        }
     }
     if (use_mr) {
         // schedule knobs, each default on (=0 disables); Qwen3.8-27B pp2048 at d32768, FA op time on gfx1151:
@@ -25562,6 +25594,12 @@ static uint64_t ggml_backend_vk_fa_bias_sub_fusion_count(ggml_backend_t backend)
     return ctx->fa_bias_sub_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_fa_bias_coop_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->fa_bias_coop_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_get_rows_bcast_fusion_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -25654,6 +25692,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_bias_sub_fusion_count") == 0 && ggml_vk_fa_bias_sub_enabled()) {
         return (void *) ggml_backend_vk_fa_bias_sub_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_bias_coop_count") == 0) {
+        return (void *) ggml_backend_vk_fa_bias_coop_count;
     }
     if (strcmp(name, "ggml_backend_vk_get_rows_bcast_fusion_count") == 0 && ggml_vk_get_rows_bcast_enabled()) {
         return (void *) ggml_backend_vk_get_rows_bcast_fusion_count;

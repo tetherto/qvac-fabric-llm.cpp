@@ -16078,6 +16078,25 @@ struct test_flash_attn_ext_indexed_bias_dense : public test_flash_attn_ext_index
     }
 };
 
+// the indexed bias staged per row with vector loads (Vulkan coopmat1), the counter asserts the path ran
+struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexed_bias {
+    using test_flash_attn_ext_indexed_bias::test_flash_attn_ext_indexed_bias;
+
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + ",coop=1";
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using counter_fn = uint64_t (*)(ggml_backend_t);
+        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_coop_count");
+        has_fusion_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_fusion_counter; }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -21578,6 +21597,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100, 7, 2, 33, false, false, GGML_TYPE_Q8_0, false, 0, true));
+    // distance bins and 17 or 33 random bins take the per-row table window, 100 random bins mix it with the per-element
+    // fallback, 1025 take only the fallback; up to 8 rows take the GQA path instead
+    for (int64_t kv : {1536, 4608}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, kv, 512, 1, 1025, false, true, GGML_TYPE_F16, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, 1536, 512, 1, 1025, false, true, GGML_TYPE_F16, true, 0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, 1536,  13, 1, 1025, false, true, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, 1100, 256, 2,   33, false, true, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2,   17));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3, 1000,  20, 2,   17));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop( 64, 4, 3,  768,  65, 2,   17, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2,  100));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2, 1025));
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));

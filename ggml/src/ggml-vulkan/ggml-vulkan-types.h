@@ -461,6 +461,7 @@ static constexpr uint32_t FA_FLAG_MR_NOEB      = 512;   // multi-row: no loop-en
 static constexpr uint32_t FA_FLAG_MR_VPOST     = 1024;  // multi-row: V^T loads before the softmax barrier
 static constexpr uint32_t FA_FLAG_KV_ROWS      = 2048;  // K/V rows are read through the kv_rows lists (binding 7)
 static constexpr uint32_t FA_FLAG_BIAS_SUB     = 4096;  // the bias table is read minus a per-query value (binding 10)
+static constexpr uint32_t FA_FLAG_BIAS_COOP    = 8192;  // coopmat1: the tile's mask and indexed bias are staged per row with vector loads
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -1846,6 +1847,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmid_prefetch_count {};
     std::atomic<uint64_t> loop_ctrl_bf16_count {};
     std::atomic<uint64_t> fa_bias_sub_fusion_count {};
+    std::atomic<uint64_t> fa_bias_coop_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};

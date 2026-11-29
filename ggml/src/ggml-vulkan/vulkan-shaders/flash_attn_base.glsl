@@ -392,10 +392,14 @@ float fa_round_to_f16(const float x) {
     return uintBitsToFloat(sign | floatBitsToUint(float(k) * F16_SUBNORMAL_ULP));
 }
 
-// Mask value m plus the indexed bias, rounded to f16 as the fallback's F16 mask stores it.
-float fa_add_bias(const float m, const uint32_t r, const uint32_t m_col) {
-    precise float mb = m + fa_bias(r, m_col);
+// Mask value m plus the indexed bias b, rounded to f16 as the fallback's F16 mask stores it.
+float fa_add_bias_value(const float m, const float b) {
+    precise float mb = m + b;
     return fa_round_to_f16(mb);
+}
+
+float fa_add_bias(const float m, const uint32_t r, const uint32_t m_col) {
+    return fa_add_bias_value(m, fa_bias(r, m_col));
 }
 
 // Bias applied to softmax to stay in fp16 range.
