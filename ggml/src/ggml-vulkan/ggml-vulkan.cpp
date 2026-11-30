@@ -20579,6 +20579,11 @@ static bool ggml_vk_loop_ctrl_edges_ok(ggml_tensor * const * nd) {
            nd[10]->src[0] == nd[9] && nd[10]->src[1] == msg && nd[11]->src[0] == nd[7] && nd[11]->src[1] == nd[10];
 }
 
+// a RESHAPE feeding the CONCAT: one [n] row per token, the row the RMS_NORM and the first pass normalize
+static bool ggml_vk_loop_ctrl_rows_ok(const ggml_tensor * rows, int64_t n, int64_t n_tokens) {
+    return ggml_is_contiguous(rows) && rows->ne[0] == n && rows->ne[1] == 1 && rows->ne[2] == n_tokens && rows->ne[3] == 1;
+}
+
 // f32 contiguous tensors of the shapes the two passes index: cur and msg [n, T], down [2n, rank], gain and forget [rank, n]
 static bool ggml_vk_loop_ctrl_shapes_ok(ggml_tensor * const * nd) {
     const ggml_tensor * cur  = nd[0]->src[0]->src[0];
@@ -20596,6 +20601,7 @@ static bool ggml_vk_loop_ctrl_shapes_ok(ggml_tensor * const * nd) {
         }
     }
     return n_tokens <= vk_loop_ctrl_max_tokens && ggml_are_same_shape(cur, msg) && ggml_are_same_shape(cur, dst) &&
+           ggml_vk_loop_ctrl_rows_ok(nd[0]->src[0], n, n_tokens) && ggml_vk_loop_ctrl_rows_ok(nd[0]->src[1], n, n_tokens) &&
            wd->ne[0] == 2*n && wf->ne[0] == rank && wg->ne[0] == rank && wf->ne[1] == n && wg->ne[1] == n &&
            gate->ne[0] == rank && gate->ne[1] == n_tokens;
 }

@@ -6032,6 +6032,7 @@ struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const bool    tail;
     const bool    fuses;
+    const bool    split_rows; // cur and msg reshaped to [n/2, 2, T]: the norm runs over half rows, so nothing fuses
     mutable bool has_fusion_counter = false;
     mutable bool supported = false;
 
@@ -6043,7 +6044,7 @@ struct test_loop_ctrl : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n, r, T, tail);
+        return VARS_TO_STR5(n, r, T, tail, split_rows);
     }
 
     double max_nmse_err() override {
@@ -6061,12 +6062,12 @@ struct test_loop_ctrl : public test_case {
         return counter != nullptr ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return fuses && tail && has_fusion_counter && supported; }
+    bool expect_fusion() override { return fuses && !split_rows && tail && has_fusion_counter && supported; }
 
-    bool expect_no_fusion() override { return (!fuses || !tail) && has_fusion_counter; }
+    bool expect_no_fusion() override { return (!fuses || split_rows || !tail) && has_fusion_counter; }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true)
-        : n(n), r(r), T(T), tail(tail), fuses(fuses) {}
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true, bool split_rows = false)
+        : n(n), r(r), T(T), tail(tail), fuses(fuses), split_rows(split_rows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * cur = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
@@ -6077,7 +6078,8 @@ struct test_loop_ctrl : public test_case {
         ggml_set_name(cur, "cur");
         ggml_set_name(msg, "msg");
 
-        ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), ggml_reshape_3d(ctx, msg, n, 1, T), 1);
+        const int64_t rows = split_rows ? 2 : 1;
+        ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n/rows, rows, T), ggml_reshape_3d(ctx, msg, n/rows, rows, T), 1);
         gate = ggml_reshape_2d(ctx, ggml_rms_norm(ctx, gate, 1e-6f), 2*n, T);
         gate = ggml_mul_mat(ctx, wd, gate);
 
@@ -17590,6 +17592,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, false));
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, true, false)); // above 8 tokens the nodes stay separate
+    for (int64_t T : {1, 3}) {
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, true, true, true));
+    }
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {
