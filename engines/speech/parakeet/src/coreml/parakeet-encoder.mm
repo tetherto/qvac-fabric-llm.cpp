@@ -855,8 +855,17 @@ uint64_t parakeet_coreml_declared_io_bytes(const char * path_mlmodelc) {
     if (path_mlmodelc == nullptr) return 0;
     @autoreleasepool {
         NSString * path = [[NSString alloc] initWithUTF8String:path_mlmodelc];
-        NSData * data = path ? [NSData dataWithContentsOfFile:[path stringByAppendingPathComponent:@"metadata.json"]] : nil;
-        if (data == nil) return 0;
+        if (path == nil) return 0;
+        NSString * metadata = [path stringByAppendingPathComponent:@"metadata.json"];
+        NSDictionary * attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:metadata error:nil];
+        constexpr NSUInteger max_metadata_bytes = 1024 * 1024;
+        if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular] ||
+            [attributes fileSize] > max_metadata_bytes) return 0;
+        NSFileHandle * handle = [NSFileHandle fileHandleForReadingAtPath:metadata];
+        if (handle == nil) return 0;
+        NSData * data = [handle readDataUpToLength:max_metadata_bytes + 1 error:nil];
+        [handle closeAndReturnError:nil];
+        if (data == nil || data.length > max_metadata_bytes) return 0;
         id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         id description = [root isKindOfClass:[NSArray class]] && [(NSArray *) root count] > 0 ? ((NSArray *) root)[0] : root;
         if (![description isKindOfClass:[NSDictionary class]]) return 0;
