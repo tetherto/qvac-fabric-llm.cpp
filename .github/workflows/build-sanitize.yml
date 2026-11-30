@@ -68,12 +68,6 @@ jobs:
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      # tools/ui picks its prebuilt asset version from the nearest upstream b* tag; the fork doesn't carry recent ones
-      - name: Fetch upstream release tags
-        run: git fetch --quiet --no-tags https://github.com/ggml-org/llama.cpp '+refs/tags/b*:refs/tags/b*'
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
