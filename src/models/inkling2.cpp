@@ -308,10 +308,23 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
 }
 
+// a projection to few rows (an F32 w with ne1 = 64): with many tokens the GPU kernels leave most of the device idle,
+// the tokens as the rows of the product spread the work (4x faster at 512 tokens on an M3 Ultra)
+ggml_tensor * llama_model_inkling2::graph::project_narrow(ggml_tensor * w, ggml_tensor * cur) {
+    const bool plain = loras->empty() && (!hdmd || !hdmd->rot.count(w)) &&
+        (!prec_policy || (!prec_policy->prec_acc.count(w) && !prec_policy->prec_src1.count(w)));
+
+    if (on_cpu || n_tokens < 32 || w->type != GGML_TYPE_F32 || !plain) {
+        return build_lora_mm(w, cur);
+    }
+
+    return ggml_cont(ctx0, ggml_transpose(ctx0, ggml_mul_mat(ctx0, cur, w)));
+}
+
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
     ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
-    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+    gate = project_narrow(loop.ctrl_down[ctrl], gate);
 
     ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
     ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
