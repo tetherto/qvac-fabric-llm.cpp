@@ -1,0 +1,53 @@
+{
+  "registry_prefix": "qvac_models_compiled/ggml",
+  "backends": ["metal", "vulkan", "cuda"],
+  "models": [
+    {
+      "file": "parakeet-ctc-0.6b.q8_0.gguf",
+      "registry_key": "parakeet/2026-05-11/parakeet-ctc-0.6b.q8_0.gguf",
+      "sha256": "934a88915e4bbd87c067ea4a149d711238a516f75d336a74d47dc0a7828ddda4"
+    },
+    {
+      "file": "parakeet-tdt-0.6b-v3.q8_0.gguf",
+      "registry_key": "parakeet/2026-09-30/parakeet-tdt-0.6b-v3.q8_0.gguf",
+      "sha256": "fe3013294baaa39e77615d39ec75c627496c60b95e72b1097674db64eebf9aaf"
+    },
+    {
+      "file": "parakeet-unified-en-0.6b.q8_0.gguf",
+      "registry_key": "parakeet/2026-09-30/parakeet-unified-en-0.6b.q8_0.gguf",
+      "sha256": "8e4d4881ae07ddf3180bba38e98d5e0375b250432fef8a327575b09c37a47d68"
+    },
+    {
+      "file": "diar_sortformer_4spk-v1.q8_0.gguf",
+      "registry_key": "parakeet/2026-05-11/sortformer-4spk-v1.q8_0.gguf",
+      "sha256": "a86507784387612b1fe737cdc52378f6f277dd5e7794166278043b24bcda6541"
+    },
+    {
+      "file": "ggml-tiny.en.bin",
+      "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin",
+      "sha256": "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"
+    }
+  ],
+  "suites": {
+    "parakeet": [
+      { "test": "test-gpu-vs-cpu", "target": "test-gpu-vs-cpu", "backends": ["metal", "vulkan"] },
+      { "test": "test-sched-encoder-determinism-gpu", "target": "test-sched-encoder-determinism" },
+      { "test": "test-sched-diarize-lifecycle-gpu", "target": "test-sched-diarize-lifecycle" },
+      { "test": "test-subsampling-tail-gpu", "target": "test-subsampling-tail" },
+      { "test": "test-pos-proj-cache-parity-gpu", "target": "test-pos-proj-cache-parity" },
+      { "test": "test-attn-path-graph-gpu", "target": "test-attn-path" },
+      { "test": "test-tdt-lstm-parity-gpu", "target": "test-tdt-lstm-parity", "backends": ["metal", "vulkan"] },
+      { "test": "test-tdt-unroll-parity-gpu", "target": "test-tdt-unroll-parity", "backends": ["metal", "vulkan"] },
+      { "test": "test-tdt-deferred-runtime-gpu", "target": "test-tdt-deferred-runtime" },
+      { "test": "test-tdt-decoder-parity-fr-gpu", "target": "test-tdt-decoder-parity" },
+      { "test": "test-encoder-device-decode-parakeet-tdt-0.6b-v3-{backend}-gpu", "target": "test-encoder-device-decode" },
+      { "test": "test-encoder-device-decode-parakeet-unified-en-0.6b-{backend}-gpu", "target": "test-encoder-device-decode" },
+      { "test": "test-streaming-rnnt-{backend}", "target": "test-parakeet-streaming", "backends": ["metal", "vulkan"] },
+      { "test": "test-decoder-determinism-rnnt-{backend}", "target": "test-decoder-determinism", "backends": ["metal", "vulkan"] }
+    ],
+    "whisper": [
+      { "test": "test-whisper-fit-params-gpu", "target": "test-whisper-fit-params" },
+      { "test": "test-whisper-fit-description-gpu", "target": "test-whisper-fit-description" }
+    ]
+  }
+}

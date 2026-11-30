@@ -1,0 +1,195 @@
+# Speech engines on real GPU backends (Metal, Vulkan, CUDA) for changes to the in-tree ggml or the ASR engines.
+# Models and the test list per backend live in engines/speech/ci/gpu-lane.json; see engines/speech/docs/CI.md.
+name: speech GPU CI
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'ggml/**'
+      - 'engines/speech/parakeet/**'
+      - 'engines/speech/third_party/whisper.cpp/**'
+      - 'engines/speech/CMakeLists.txt'
+      - 'engines/speech/cmake/**'
+      - 'engines/speech/ci/gpu-lane.json'
+      - 'engines/speech/ci/scripts/**'
+      - '.github/workflows/speech-gpu-ci.yml'
+  pull_request:
+    paths:
+      - 'ggml/**'
+      - 'engines/speech/parakeet/**'
+      - 'engines/speech/third_party/whisper.cpp/**'
+      - 'engines/speech/CMakeLists.txt'
+      - 'engines/speech/cmake/**'
+      - 'engines/speech/ci/gpu-lane.json'
+      - 'engines/speech/ci/scripts/**'
+      - '.github/workflows/speech-gpu-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: speech-gpu-ci-${{ (github.ref == 'refs/heads/master' && github.run_id) || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: engines/speech
+
+env:
+  NODE_VERSION: '22'
+  REGISTRY_CLIENT_VERSION: '0.7.0'
+  JFK_PHRASE: 'ask not what your country can do for you'
+
+jobs:
+  runner_names:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/speech-reusable-runner-names.yml
+
+  authorize:
+    permissions: {}
+    uses: ./.github/workflows/reusable-authorize-self-hosted.yml
+
+  gpu:
+    name: gpu (${{ matrix.backend }})
+    needs: [runner_names, authorize]
+    if: needs.authorize.outputs.allowed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: metal
+            device_prefix: MTL
+            ggml_options: -DGGML_METAL=ON -DGGML_NATIVE=OFF
+          - backend: vulkan
+            device_prefix: Vulkan
+            ggml_options: -DGGML_VULKAN=ON
+          - backend: cuda
+            device_prefix: CUDA
+            ggml_options: -DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=native
+    runs-on: ${{ matrix.backend == 'metal' && needs.runner_names.outputs.macos_arm64_gpu || needs.runner_names.outputs.linux_x64_gpu }}
+    timeout-minutes: 90
+    env:
+      LD_LIBRARY_PATH: ${{ github.workspace }}/engines/speech/ggml-install/lib
+      FIXTURE_CACHE_NAME: speech-gpu-fixtures
+      FIXTURE_MODELS: ${{ github.workspace }}/engines/speech/gpu-fixtures/models
+    steps:
+      - name: Manual Workspace Cleanup
+        run: rm -rf "$GITHUB_WORKSPACE" && mkdir -p "$GITHUB_WORKSPACE"
+        shell: bash
+        working-directory: .
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Test the GPU lane scripts
+        run: node --test ci/scripts/test/gpu-lane.test.mjs
+
+      - name: Build ggml (in-tree ggml, ${{ matrix.backend }})
+        run: |
+          cmake -S "$GITHUB_WORKSPACE/ggml" -B ggml-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            ${{ matrix.ggml_options }} \
+            -DGGML_BUILD_TESTS=OFF \
+            -DGGML_BUILD_EXAMPLES=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/ggml-install"
+          cmake --build ggml-build --parallel "$(getconf _NPROCESSORS_ONLN)"
+          cmake --install ggml-build
+
+      - name: Install the QVAC registry client
+        run: |
+          client="$RUNNER_TEMP/qvac-registry-client"
+          rm -rf "$client"
+          mkdir -p "$client"
+          echo '{"name": "speech-gpu-ci-registry-client", "private": true}' > "$client/package.json"
+          npm install --prefix "$client" --silent --no-audit --no-fund --ignore-scripts "@qvac/registry-client@$REGISTRY_CLIENT_VERSION"
+
+      - name: Stage the GPU fixtures
+        env:
+          REGISTRY_CLIENT: ${{ runner.temp }}/qvac-registry-client/node_modules/@qvac/registry-client
+        run: node ci/scripts/stage-gpu-fixtures.mjs --cache "$RUNNER_TOOL_CACHE/$FIXTURE_CACHE_NAME" --out "$FIXTURE_MODELS"
+
+      - name: Configure Parakeet
+        run: |
+          cmake -S parakeet -B build-parakeet \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPARAKEET_USE_SYSTEM_GGML=ON \
+            -DPARAKEET_BUILD_TESTS=ON \
+            -DCMAKE_PREFIX_PATH="$PWD/ggml-install" \
+            -DPARAKEET_TEST_MODEL_DIR="$FIXTURE_MODELS" \
+            -DPARAKEET_TEST_AUDIO_DIR="$PWD/parakeet/test/samples"
+
+      - name: Plan the Parakeet GPU suite
+        id: parakeet-plan
+        run: node ci/scripts/gpu-lane-plan.mjs --suite parakeet --backend "${{ matrix.backend }}"
+
+      - name: Build the Parakeet GPU suite
+        env:
+          TARGETS: ${{ steps.parakeet-plan.outputs.targets }}
+        run: |
+          read -r -a targets <<< "$TARGETS"
+          cmake --build build-parakeet --parallel "$(getconf _NPROCESSORS_ONLN)" --target "${targets[@]}"
+
+      - name: Run the Parakeet GPU suite
+        env:
+          TESTS: ${{ steps.parakeet-plan.outputs.tests }}
+        run: |
+          read -r -a tests <<< "$TESTS"
+          required=()
+          for test_name in "${tests[@]}"; do
+            required+=(--require "$test_name")
+          done
+          python3 parakeet/scripts/run-fixture-tests.py --test-dir build-parakeet --label gpu "${required[@]}"
+
+      - name: Configure whisper
+        run: |
+          cmake -S . -B build-whisper \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSPEECH_BUILD_PARAKEET=OFF \
+            -DSPEECH_BUILD_TTS=OFF \
+            -DSPEECH_BUILD_AUDIOGEN=OFF \
+            -DSPEECH_BUILD_TESTS=ON \
+            -DSPEECH_BUILD_WHISPER_TESTS=ON \
+            -DCMAKE_PREFIX_PATH="$PWD/ggml-install"
+
+      - name: Plan the whisper GPU suite
+        id: whisper-plan
+        run: node ci/scripts/gpu-lane-plan.mjs --suite whisper --backend "${{ matrix.backend }}"
+
+      - name: Build the whisper GPU suite
+        env:
+          TARGETS: ${{ steps.whisper-plan.outputs.targets }}
+        run: |
+          read -r -a targets <<< "$TARGETS"
+          cmake --build build-whisper --parallel "$(getconf _NPROCESSORS_ONLN)" --target "${targets[@]}" whisper-cli
+
+      - name: Run the whisper GPU suite
+        env:
+          TESTS: ${{ steps.whisper-plan.outputs.tests }}
+        run: |
+          read -r -a tests <<< "$TESTS"
+          required=()
+          for test_name in "${tests[@]}"; do
+            required+=(--require "$test_name")
+          done
+          python3 parakeet/scripts/run-fixture-tests.py --test-dir build-whisper --label gpu "${required[@]}"
+
+      - name: whisper-cli GPU transcription smoke (jfk.wav)
+        env:
+          DEVICE_PREFIX: ${{ matrix.device_prefix }}
+        run: |
+          ./build-whisper/bin/whisper-cli \
+            -m "$FIXTURE_MODELS/ggml-tiny.en.bin" \
+            -f third_party/whisper.cpp/samples/jfk.wav -nt > whisper-gpu.out 2> whisper-gpu.err \
+            || { cat whisper-gpu.err; exit 1; }
+          cat whisper-gpu.out
+          grep -E "whisper_backend_init_gpu: using ${DEVICE_PREFIX}[0-9]+ backend" whisper-gpu.err \
+            || { cat whisper-gpu.err; echo "::error::whisper-cli did not run on a ${DEVICE_PREFIX} device"; exit 1; }
+          grep -qi "$JFK_PHRASE" whisper-gpu.out \
+            || { echo "::error::expected JFK transcript not found"; exit 1; }
