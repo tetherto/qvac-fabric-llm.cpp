@@ -316,10 +316,18 @@ can add up several models that share one device:
   `CPU`, `CUDA0`, `Vulkan0`, `MTL0`, `GPUOpenCL`, `HTP0`. Two engines on the
   same device report the same name.
 - `device_shares_host_memory` is true for a device that draws from host RAM: the
-  CPU, an integrated GPU, Apple Metal, Hexagon and Android's OpenCL GPUs.
+  CPU, an integrated GPU, Metal devices whose backend reports unified memory,
+  Hexagon and Android's OpenCL GPUs.
 - `device_free_bytes` and `device_total_bytes` are the device's own figures. A
   device that shares host memory and reports none of its own, such as Hexagon,
   carries the CPU's figures.
+
+Whisper and MOSS fit preflights also charge a detected Core ML encoder sidecar
+to host memory alongside the ggml buffers kept for fallback. The estimate
+includes the larger of the sidecar's weight file and its expanded FP16 encoder
+weights, I/O, a load transient and a margin. An unreadable `weights/weight.bin`
+or separate Core ML and ggml memory pools returns
+`coreml-memory-estimate-unavailable` instead of a fit verdict.
 
 ## Use in QVAC
 

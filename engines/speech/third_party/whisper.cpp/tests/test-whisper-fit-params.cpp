@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -142,6 +143,14 @@ int main(int argc, char ** argv) {
         std::filesystem::create_directory(scratch);
         const auto copied_model = scratch / "tiny.bin";
         std::filesystem::copy_file(model_path, copied_model);
+        auto dim_params = whisper_context_default_params();
+        dim_params.use_gpu = false;
+        whisper_context * dim_ctx = whisper_init_from_file_with_params_no_state(model_path.c_str(), dim_params);
+        expect(dim_ctx != nullptr, "cannot read encoder dimensions from the test model");
+        const uint64_t encoder_floor = dim_ctx
+            ? 2ull * (uint64_t) whisper_model_n_audio_ctx(dim_ctx) * (uint64_t) whisper_model_n_audio_state(dim_ctx)
+            : 0;
+        whisper_free(dim_ctx);
         auto coreml_opts = opts;
         const std::string copied_path = copied_model.string();
         coreml_opts.model_path = copied_path.c_str();
@@ -154,7 +163,35 @@ int main(int argc, char ** argv) {
         expect(routed_status == (int) WHISPER_FIT_ERROR &&
                std::strcmp(routed.reason, "coreml-memory-estimate-unavailable") == 0 &&
                routed.report[0] != '\0',
-               "fit omitted the Core ML encoder's memory");
+               "fit accepted a Core ML encoder without measurable weights");
+        std::filesystem::create_directory(scratch / "tiny-encoder.mlmodelc" / "weights");
+        std::ofstream(scratch / "tiny-encoder.mlmodelc" / "weights" / "weight.bin", std::ios::binary)
+            << std::string(4096, 'w');
+        const auto weight_path = scratch / "tiny-encoder.mlmodelc" / "weights" / "weight.bin";
+        std::filesystem::permissions(weight_path, std::filesystem::perms::none);
+        whisper_fit_result unreadable;
+        expect(whisper_fit_params(&coreml_opts, &unreadable) == (int) WHISPER_FIT_ERROR &&
+               std::strcmp(unreadable.reason, "coreml-memory-estimate-unavailable") == 0,
+               "fit accepted an unreadable Core ML weight file");
+        std::filesystem::permissions(weight_path, std::filesystem::perms::owner_all);
+        whisper_fit_result estimated;
+        const int estimated_status = whisper_fit_params(&coreml_opts, &estimated);
+        if (plain.device_shares_host_memory) {
+            expect(estimated_status != (int) WHISPER_FIT_ERROR &&
+                   estimated.host_bytes > plain.host_bytes &&
+                   std::strstr(estimated.report, "coreml:") != nullptr,
+                   "fit omits measurable Core ML encoder memory");
+            expect(encoder_floor > 4096 && estimated.host_bytes >= plain.host_bytes + encoder_floor,
+                   "a 4 KiB sidecar does not charge the encoder FP16 floor");
+            coreml_opts.margin_bytes = UINT64_MAX;
+            whisper_fit_result exhausted;
+            expect(whisper_fit_params(&coreml_opts, &exhausted) == (int) WHISPER_FIT_FAILURE && !exhausted.fits,
+                   "Core ML fit accepted an exhausted memory budget");
+        } else {
+            expect(estimated_status == (int) WHISPER_FIT_ERROR &&
+                   std::strcmp(estimated.reason, "coreml-memory-estimate-unavailable") == 0,
+                   "fit combined separate Core ML and GPU memory pools");
+        }
         std::filesystem::remove_all(scratch);
     }
 #endif

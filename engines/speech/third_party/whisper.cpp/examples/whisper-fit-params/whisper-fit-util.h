@@ -19,6 +19,12 @@
 
 namespace whisper_fit_util {
 
+inline const char * compute_diagnostic(uint64_t projected, uint64_t actual, bool uses_coreml) {
+    if (projected == actual) return "";
+    if (uses_coreml && projected > actual) return "  (expected: Core ML skips the ggml encoder scheduler)";
+    return "  MISMATCH";
+}
+
 inline uint64_t sat_mul(uint64_t a, uint64_t b) {
     if (a == 0 || b == 0) return 0;
     if (a > std::numeric_limits<uint64_t>::max() / b) {

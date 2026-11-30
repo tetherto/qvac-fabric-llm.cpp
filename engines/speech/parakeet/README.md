@@ -14,7 +14,11 @@ F16/Q5/Q8 full-checkpoint smoke cases cover this path. On Metal the decoder reus
 graph per cache window, which makes decoding 29-42% faster on an M3 Ultra with identical
 transcripts ([Metal decoding](docs/moss-transcribe.md#metal-decoding)). Its `parakeet::moss::fit_params` preflight measures
 weights, encoder/decoder graphs, KV cache and host memory, including scheduler storage
-and CPU scratch for the configured threads, using GGUF metadata only; see
+and CPU scratch for the configured threads, using GGUF metadata and, when a Core ML
+encoder sidecar is present, its weight file and bounded I/O metadata. The Core ML
+charge includes an expanded FP16 weight floor and load transient. An unreadable
+`weights/weight.bin` or separate Core ML and ggml memory pools returns
+`coreml-memory-estimate-unavailable`; see
 [docs/moss-transcribe.md](docs/moss-transcribe.md).
 
 The MOSS CPU audio encoder uses fused attention to avoid materializing full

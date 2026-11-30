@@ -78,6 +78,15 @@ void testWhisperCoremlState(const char * model_path) {
         printf("Core ML encoder active with use_gpu=false, ggml backend=%s\n",
                whisper_get_primary_backend_name(ctx));
         whisper_free(ctx);
+        whisper_fit_options fit_options = whisper_fit_default_options();
+        fit_options.model_path = [[model path] UTF8String];
+        fit_options.use_gpu = false;
+        fit_options.n_decoders = 1;
+        whisper_fit_breakdown actual{};
+        bool fit_uses_coreml = false;
+        assert(whisper_fit_actual_with_route(&fit_options, &actual, &fit_uses_coreml) == 0);
+        assert(fit_uses_coreml);
+        assert(actual.compute_bytes > 0);
         ctx = whisper_init_from_file_with_params_no_state([[model path] UTF8String], params);
         assert(ctx != nullptr);
         assert(!whisper_encoder_on_coreml(ctx));
