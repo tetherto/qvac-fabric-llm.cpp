@@ -2075,7 +2075,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+            // the indexed bias runs as a mask per head (kernel_flash_attn_ext_idx_bias), which the kv_rows lists cannot take
+            if (ggml_flash_attn_ext_has_indexed_bias(op) &&
+                (op->src[5] != NULL || !op->src[3] || op->src[3]->type != GGML_TYPE_F16 || op->src[3]->ne[2] != 1 ||
+                 op->src[6]->type != GGML_TYPE_F32 || op->src[7]->type != GGML_TYPE_I32 ||
+                 op->src[6]->ne[0] > INT32_MAX || ggml_nelements(op->src[3])*op->src[0]->ne[2] > INT32_MAX)) {
                 return false;
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice

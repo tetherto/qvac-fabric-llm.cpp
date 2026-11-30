@@ -4716,9 +4716,115 @@ static void ggml_metal_op_flash_attn_ext_reduce(ggml_metal_op_t ctx, const ggml_
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, nrows, 1, 1, 32*nwg, 1, 1);
 }
 
+// an indexed bias runs as the same op with a mask per head and without the bias; the mask is written by
+// kernel_flash_attn_ext_idx_bias into the scratch after the extras of that op
+struct ggml_metal_fa_idx_bias {
+    ggml_tensor mask;
+    ggml_tensor op;
+
+    explicit ggml_metal_fa_idx_bias(const ggml_tensor * src) : mask(*src->src[3]), op(*src) {
+        const ggml_tensor * q = src->src[0];
+
+        mask.view_src  = nullptr;
+        mask.view_offs = 0;
+        mask.ne[2]     = q->ne[2];
+        mask.ne[3]     = q->ne[3];
+        mask.nb[0]     = sizeof(ggml_fp16_t);
+        mask.nb[1]     = mask.nb[0]*mask.ne[0];
+        mask.nb[2]     = mask.nb[1]*mask.ne[1];
+        mask.nb[3]     = mask.nb[2]*mask.ne[2];
+        mask.buffer    = src->view_src ? src->view_src->buffer : src->buffer;
+        mask.data      = nullptr;
+
+        op.src[3] = &mask;
+        op.src[6] = nullptr;
+        op.src[7] = nullptr;
+        ggml_set_op_params_i32(&op, 5, 0);
+    }
+};
+
+static size_t ggml_metal_op_flash_attn_ext_extra_dense(const ggml_tensor * op) {
+    return ggml_metal_op_flash_attn_ext_extra_pad(op) +
+           ggml_metal_op_flash_attn_ext_extra_blk(op) +
+           ggml_metal_op_flash_attn_ext_extra_tmp(op) +
+           ggml_metal_op_flash_attn_ext_extra_kv_f16(op) +
+           ggml_metal_op_flash_attn_ext_extra_idx(op) +
+           ggml_metal_op_flash_attn_ext_extra_rows(op);
+}
+
+size_t ggml_metal_op_flash_attn_ext_extra(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (!ggml_flash_attn_ext_has_indexed_bias(op)) {
+        return ggml_metal_op_flash_attn_ext_extra_dense(op);
+    }
+
+    const ggml_metal_fa_idx_bias ib(op);
+
+    return ggml_metal_op_flash_attn_ext_extra_dense(&ib.op) + GGML_PAD(ggml_nbytes(&ib.mask), 16);
+}
+
+static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, ggml_tensor * op);
+
 int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
+    if (!ggml_flash_attn_ext_has_indexed_bias(op)) {
+        return ggml_metal_op_flash_attn_ext_impl(ctx, op);
+    }
+
+    const ggml_tensor * mask    = op->src[3];
+    const ggml_tensor * table   = op->src[6];
+    const ggml_tensor * indices = op->src[7];
+
+    GGML_ASSERT(mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && op->src[5] == nullptr);
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && indices->type == GGML_TYPE_I32);
+
+    ggml_metal_fa_idx_bias ib(op);
+
+    const size_t offs = ggml_nbytes(op) + ggml_metal_op_flash_attn_ext_extra_dense(&ib.op);
+    ib.mask.data = (char *) op->data + offs;
+
+    ggml_metal_buffer_id bid_mask = ggml_metal_get_buffer_id(op);
+    bid_mask.offs += offs;
+
+    ggml_metal_kargs_flash_attn_ext_idx_bias args = {
+        /*.n_kv   =*/ (int32_t) mask->ne[0],
+        /*.n_q    =*/ (int32_t) op->src[0]->ne[1],
+        /*.n_head =*/ (int32_t) op->src[0]->ne[2],
+        /*.n_bins =*/ (int32_t) table->ne[0],
+        /*.nb31   =*/ mask->nb[1],
+        /*.nb33   =*/ mask->nb[3],
+        /*.nbt1   =*/ table->nb[1],
+        /*.nbt2   =*/ table->nb[2],
+        /*.nbi1   =*/ indices->nb[1],
+    };
+
+    const char * name = "kernel_flash_attn_ext_idx_bias";
+
+    ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    }
+
+    // one thread per 4 keys
+    const int nth = std::min<int>({256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), (int) GGML_PAD((args.n_kv + 3)/4, 32)});
+
+    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+    ggml_metal_encoder_set_bytes   (ctx->enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(mask),    1);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(table),   2);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(indices), 3);
+    ggml_metal_encoder_set_buffer  (ctx->enc, bid_mask,                          4);
+
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, op->src[0]->ne[1], op->src[0]->ne[2], op->src[0]->ne[3], nth, 1, 1);
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    return ggml_metal_op_flash_attn_ext_impl(ctx, &ib.op);
+}
+
+static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, ggml_tensor * op) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 

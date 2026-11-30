@@ -513,6 +513,18 @@ typedef struct {
 } ggml_metal_kargs_flash_attn_ext_blk;
 
 typedef struct {
+    int32_t  n_kv;
+    int32_t  n_q;
+    int32_t  n_head;
+    int32_t  n_bins;
+    uint64_t nb31;
+    uint64_t nb33;
+    uint64_t nbt1;
+    uint64_t nbt2;
+    uint64_t nbi1;
+} ggml_metal_kargs_flash_attn_ext_idx_bias;
+
+typedef struct {
     int32_t  ne01;
     int32_t  ne02;
     int32_t  ne03;

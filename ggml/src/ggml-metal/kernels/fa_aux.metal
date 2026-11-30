@@ -274,6 +274,48 @@ kernel void kernel_flash_attn_ext_blk(
         dst[((i3*args.ne32 + i2)*nblk1 + i1)*nblk0 + i0] = res;
     }
 }
+
+// indexed bias (ggml_flash_attn_ext_add_indexed_bias) as a mask with a head dimension, F16 like the mask:
+//   dst[s][h][q][k] = mask[s][q][k] + table[s*n_q + q][h][indices[s*n_q + q][k]]
+// one threadgroup per (query, head, stream), each thread writes 4 consecutive keys
+kernel void kernel_flash_attn_ext_idx_bias(
+        constant ggml_metal_kargs_flash_attn_ext_idx_bias & args,
+        device const char * mask,
+        device const char * table,
+        device const char * indices,
+        device       half * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    const int32_t q = tgpig[0];
+    const int32_t h = tgpig[1];
+    const int32_t s = tgpig[2];
+
+    const int64_t row = (int64_t) s*args.n_q + q;
+
+    device const half    * m   = (device const half    *) (mask    + q*args.nb31 + s*args.nb33);
+    device const int32_t * idx = (device const int32_t *) (indices + row*args.nbi1);
+    device const float   * t   = (device const float   *) (table   + row*args.nbt2 + h*args.nbt1);
+    device       half    * d   = dst + (((int64_t) s*args.n_head + h)*args.n_q + q)*args.n_kv;
+
+    const bool vec = args.n_kv % 4 == 0;
+
+    for (int32_t k = 4*tpitg[0]; k < args.n_kv; k += 4*ntg[0]) {
+        half4 v;
+        for (short j = 0; j < 4; ++j) {
+            const int32_t kj = min(k + j, args.n_kv - 1);
+            v[j] = (half) ((float) m[kj] + t[clamp(idx[kj], 0, args.n_bins - 1)]);
+        }
+        if (vec) {
+            *(device half4 *) (d + k) = v;
+        } else {
+            for (short j = 0; j < 4 && k + j < args.n_kv; ++j) {
+                d[k + j] = v[j];
+            }
+        }
+    }
+}
+
 // compress the finite entries of each KQ mask row into a list of KV indices (ascending order),
 // padded with -1 up to n_kv_max_padded (a multiple of OP_FLASH_ATTN_EXT_VEC_NCPSG)
 // one threadgroup per mask row; the mask remains the single source of truth for the values
