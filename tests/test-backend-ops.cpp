@@ -21796,6 +21796,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop( 64, 4, 3,  768,  65, 2,   17, false, false));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2,  100));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2, 1025));
+    // the staging's vector loads from a table and indices that start 4 or 256 bytes into their tensors
+    for (size_t view_off : {4, 256}) {
+        auto * tc = new test_flash_attn_ext_indexed_bias_coop(128, 4, 3, 768, 65, 2, 17);
+        tc->view_off = view_off;
+        test_cases.emplace_back(tc);
+    }
     // the folded table: kv = 2 nb gives the model's one-bin step per row (one window per tile), the other causal
     // shapes and the random bins take several windows; 13 and 20 rows run 64-wide subgroups; kv 1001 takes the fallback.
     // each stays below the 1024 keys or the 64 rows from which the multi-row kernel takes the bias
