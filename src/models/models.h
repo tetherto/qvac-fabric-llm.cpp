@@ -2555,6 +2555,10 @@ struct llama_model_inkling2 : public llama_model_base {
         const bool on_cpu;
         static bool model_on_cpu(const llama_model & model);
 
+        // the RMS-normalized states of mix(), each block is normalized once per graph
+        std::map<ggml_tensor *, ggml_tensor *> mix_norm;
+        ggml_tensor * mix_state(ggml_tensor * state);
+
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(

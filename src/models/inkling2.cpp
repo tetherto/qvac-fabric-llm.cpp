@@ -186,31 +186,80 @@ bool llama_model_inkling2::graph::model_on_cpu(const llama_model & model) {
     return true;
 }
 
-// attention over the depth: mix the earlier block outputs and cur with learned queries
+ggml_tensor * llama_model_inkling2::graph::mix_state(ggml_tensor * state) {
+    auto it = mix_norm.find(state);
+    if (it == mix_norm.end()) {
+        it = mix_norm.emplace(state, ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0, state, n_embd, n_tokens), 1e-6f)).first;
+    }
+    return it->second;
+}
+
+// attention over the depth: mix the earlier block outputs and cur with learned queries, [n_embd, n_queries, n_tokens]
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+    const int64_t n_queries = query->ne[1];
+
+    // few tokens (decode, draft verification) and the CPU: the states stacked, one batched mat-mul per token.
+    // on an M3 Ultra the split path below is faster from 32 tokens, and slower in decode where the op count dominates
+    if (on_cpu || n_tokens < 32) {
+        ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+        for (ggml_tensor * block : blocks) {
+            states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
+        }
+        states = ggml_rms_norm(ctx0, states, 1e-6f);
+
+        ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, n_queries, n_tokens));
+
+        ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+        scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+
+        // the weighted sum has K = the number of states: with the scores as src0 n_embd is the long dimension, which is
+        // faster on GPUs, while the CPU is faster with one mat-vec per token (the states as src0). a partly offloaded
+        // model keeps the scores as src0 everywhere, which measured faster than choosing per layer
+        if (on_cpu) {
+            return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+        }
+
+        ggml_tensor * out = ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+        if (n_queries == 1) {
+            return ggml_reshape_3d(ctx0, out, n_embd, 1, n_tokens);
+        }
+        return ggml_cont(ctx0, ggml_permute(ctx0, out, 1, 0, 2, 3));
+    }
+
+    // larger batches on GPUs: the states are not stacked, the batched mat-mul per token over a few states is slow there
+    std::vector<ggml_tensor *> states;
+    states.reserve(blocks.size() + 1);
     for (ggml_tensor * block : blocks) {
-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
+        states.push_back(mix_state(block));
     }
-    states = ggml_rms_norm(ctx0, states, 1e-6f);
+    states.push_back(mix_state(cur));
 
-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+    const int64_t n_states = states.size();
 
-    ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+    // scores [n_tokens, n_queries] of each state, softmax over the states
+    ggml_tensor * scores = nullptr;
+    for (ggml_tensor * state : states) {
+        ggml_tensor * s = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, state, query), n_tokens, n_queries, 1);
+        scores = scores ? ggml_concat(ctx0, scores, s, 2) : s;
+    }
+    scores = ggml_cont(ctx0, ggml_permute(ctx0, scores, 1, 2, 0, 3)); // [n_states, n_tokens, n_queries]
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+    scores = ggml_cont(ctx0, ggml_permute(ctx0, scores, 1, 0, 2, 3)); // [n_tokens, n_states, n_queries]
 
-    // the weighted sum has K = the number of states: with the scores as src0 n_embd is the long dimension, which is
-    // faster on GPUs, while the CPU is faster with one mat-vec per token (the states as src0). a partly offloaded
-    // model keeps the scores as src0 everywhere, which measured faster than choosing per layer
-    if (on_cpu) {
-        return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+    // the weighted sum of the states for each query
+    ggml_tensor * out = nullptr;
+    for (int64_t j = 0; j < n_queries; ++j) {
+        ggml_tensor * acc = nullptr;
+        for (int64_t i = 0; i < n_states; ++i) {
+            ggml_tensor * w = ggml_view_1d(ctx0, scores, n_tokens, (j*n_states + i)*n_tokens*ggml_element_size(scores));
+            ggml_tensor * term = ggml_mul(ctx0, states[i], ggml_reshape_2d(ctx0, w, 1, n_tokens));
+            acc = acc ? ggml_add(ctx0, acc, term) : term;
+        }
+        acc = ggml_reshape_3d(ctx0, acc, n_embd, 1, n_tokens);
+        out = out ? ggml_concat(ctx0, out, acc, 1) : acc;
     }
 
-    ggml_tensor * out = ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
-    if (query->ne[1] == 1) {
-        return ggml_reshape_3d(ctx0, out, n_embd, 1, n_tokens);
-    }
-    return ggml_cont(ctx0, ggml_permute(ctx0, out, 1, 0, 2, 3));
+    return out;
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
