@@ -103,6 +103,7 @@ struct llama_cross {
 
 struct llm_graph_params;
 struct llama_coreml_ffn;
+struct llama_coreml_moe;
 
 //
 // llm_graph_input
@@ -860,6 +861,7 @@ struct llm_graph_params {
     const llama_moe_cache        * moe_cache;
 
     llama_coreml_ffn * coreml_ffn = nullptr;
+    llama_coreml_moe * coreml_moe = nullptr;
 
     const llama_prec_policy * prec_policy = nullptr;
 
@@ -968,7 +970,8 @@ struct llm_graph_params {
             cvec  == other.cvec  &&
             loras == other.loras &&
             cross == other.cross &&
-            coreml_ffn == other.coreml_ffn;
+            coreml_ffn == other.coreml_ffn &&
+            coreml_moe == other.coreml_moe;
     }
 };
 
@@ -1139,6 +1142,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
 
     llama_coreml_ffn * coreml_ffn;
+    llama_coreml_moe * coreml_moe;
 
     const llama_prec_policy * prec_policy;
 

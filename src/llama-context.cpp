@@ -1,5 +1,9 @@
 #include "llama-context.h"
 #include "llama-coreml-ffn-impl.h"
+#ifdef LLAMA_USE_COREML_FFN
+#include "llama-coreml-moe.h"
+#include "models/models.h"
+#endif
 
 #ifdef LLAMA_USE_COREML
 #include "llama-coreml-impl.h"
@@ -687,6 +691,25 @@ llama_context::llama_context(
         }
     }
 
+#ifdef LLAMA_USE_COREML_FFN
+    // prototype: the Core ML MoE sidecar of Inkling 2 from LLAMA_COREML_MOE_DIR
+    if (const char * dir = getenv("LLAMA_COREML_MOE_DIR"); dir && dir[0] && !cparams.training_ctx && !model.no_alloc() &&
+            (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
+        std::vector<int> layer_phys(model.hparams.n_layer());
+        const auto * loop = dynamic_cast<const llama_model_inkling2_loop *>(&model);
+        for (int il = 0; il < (int) layer_phys.size(); ++il) {
+            layer_phys[il] = loop ? loop->layer_phys(il) : il;
+        }
+        std::string error;
+        if (llama_coreml_moe * runtime = llama_coreml_moe_load(dir, model, layer_phys, cparams.n_ubatch, error)) {
+            coreml_moe = decltype(coreml_moe)(runtime, llama_coreml_moe_free);
+            sched_need_reserve = true;
+        } else {
+            LLAMA_LOG_WARN("%s: Core ML MoE sidecar not used: %s\n", __func__, error.c_str());
+        }
+    }
+#endif
+
     // Initialize the full vocabulary token ids for backend samplers.
     {
         const int n_vocab = model.vocab.n_tokens();
@@ -704,6 +727,7 @@ llama_context::~llama_context() {
     synchronize();
 
     coreml_ffn.reset();
+    coreml_moe.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1861,6 +1885,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (!llama_coreml_ffn_check(coreml_ffn.get())) { status = GGML_STATUS_FAILED; }
+#ifdef LLAMA_USE_COREML_FFN
+    if (!llama_coreml_moe_check(coreml_moe.get())) { status = GGML_STATUS_FAILED; }
+#endif
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3234,6 +3261,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.coreml_ffn  =*/ !cparams.training && !cparams.training_ctx && !cparams.cb_eval && ctx_compute.expired() && !compute_share_source ? coreml_ffn.get() : nullptr,
+        /*.coreml_moe  =*/ !cparams.training && !cparams.training_ctx && !cparams.cb_eval && ctx_compute.expired() && !compute_share_source ? coreml_moe.get() : nullptr,
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ hdmd->rot.empty() && hdmd->inv.empty() ? nullptr : hdmd.get(),
         /*.samplers    =*/ sampling.samplers,

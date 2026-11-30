@@ -1150,7 +1150,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
             dev->mtl_device = MTLCreateSystemDefaultDevice();
 
             if (dev->mtl_device) {
-                dev->mtl_queue = [dev->mtl_device newCommandQueue];
+                // a graph with custom ops (Core ML sidecars) ends a command buffer at each GPU/ANE handoff: with the default
+                // 64 the encoder blocks until the GPU retires one and the host runs in lockstep with the GPU
+                dev->mtl_queue = [dev->mtl_device newCommandQueueWithMaxCommandBufferCount:512];
                 if (dev->mtl_queue == nil) {
                     GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
                 }

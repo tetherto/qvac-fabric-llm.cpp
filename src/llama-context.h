@@ -22,6 +22,7 @@
 struct llama_model;
 struct llama_coreml_embedding;
 struct llama_coreml_ffn;
+struct llama_coreml_moe;
 struct llama_coreml_ffn_params;
 class llama_batch_allocr;
 class llama_moe_cache;
@@ -351,6 +352,7 @@ private:
     llama_memory_ptr memory;
     std::unique_ptr<llama_coreml_embedding, void (*)(llama_coreml_embedding *)> coreml{nullptr, nullptr};
     std::unique_ptr<llama_coreml_ffn, void (*)(llama_coreml_ffn *)> coreml_ffn{nullptr, nullptr};
+    std::unique_ptr<llama_coreml_moe, void (*)(llama_coreml_moe *)> coreml_moe{nullptr, nullptr};
     bool coreml_contract_matches() const;
     bool coreml_ubatch_eligible() const;
     bool run_coreml_probe(llama_coreml_embedding * candidate);

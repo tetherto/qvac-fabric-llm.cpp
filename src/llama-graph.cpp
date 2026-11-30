@@ -3,6 +3,9 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#ifdef LLAMA_USE_COREML_FFN
+#include "llama-coreml-moe.h"
+#endif
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1654,6 +1657,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     coreml_ffn       (params.coreml_ffn),
+    coreml_moe       (params.coreml_moe),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
     samplers         (params.samplers),
@@ -2464,6 +2468,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+#ifdef LLAMA_USE_COREML_FFN
+    // the Neural Engine takes the pairs of its resident experts while they have capacity, the GPU skips them (id -1)
+    const bool coreml_moe_split = coreml_moe && llama_coreml_moe_active(coreml_moe, il, n_tokens) &&
+        !weight_before_ffn && moe_cache == nullptr && !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
+        !post_exp_norm && !up_exps_s && !gate_exps_s && !down_exps_s && type_op == LLM_FFN_SITU;
+    if (coreml_moe_split) {
+        selected_experts = llama_coreml_moe_plan(coreml_moe, ctx0, gf, cur, selected_experts, weights, il, 0);
+    }
+#endif
+
     // the experts of host-resident layers may be read from the MoE cache
     ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
 
@@ -2686,6 +2700,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
     }
+
+#ifdef LLAMA_USE_COREML_FFN
+    if (coreml_moe_split) {
+        moe_out = llama_coreml_moe_join(coreml_moe, ctx0, gf, moe_out, il, 0);
+    }
+#endif
 
     cb(moe_out, "ffn_moe_out", il);
 
