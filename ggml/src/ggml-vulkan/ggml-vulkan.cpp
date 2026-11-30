@@ -15483,7 +15483,28 @@ static std::vector<uint16_t> ggml_vk_f32_bits_to_bf16(const std::vector<uint32_t
     return out;
 }
 
-// the BF16 copy of size bytes of F32 values at offset in src, or null when a value does not fit BF16
+// GGML_VK_FORCE_BF16_COPY_FAIL=1 fails every BF16 copy allocation, so tests can check the F32 fallback
+static bool ggml_vk_force_bf16_copy_fail() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_FORCE_BF16_COPY_FAIL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// a device buffer for a BF16 copy, or null when the device has no memory left for it
+static vk_buffer ggml_vk_create_bf16_copy_buffer(vk_device & device, size_t size) {
+    try {
+        if (ggml_vk_force_bf16_copy_fail()) {
+            throw vk::OutOfDeviceMemoryError("GGML_VK_FORCE_BF16_COPY_FAIL");
+        }
+        return ggml_vk_create_buffer_device(device, size);
+    } catch (const vk::SystemError &) {
+        return nullptr;
+    }
+}
+
+// the BF16 copy of size bytes of F32 values at offset in src, or null when a value does not fit BF16 or there is no memory
 static vk_buffer ggml_vk_make_bf16_copy(vk_device & device, vk_buffer & src, size_t offset, size_t size) {
     std::vector<uint32_t> bits(size / sizeof(float));
     ggml_vk_buffer_read(src, offset, bits.data(), size);
@@ -15491,8 +15512,10 @@ static vk_buffer ggml_vk_make_bf16_copy(vk_device & device, vk_buffer & src, siz
         return nullptr;
     }
     const std::vector<uint16_t> half = ggml_vk_f32_bits_to_bf16(bits);
-    vk_buffer copy = ggml_vk_create_buffer_device(device, half.size() * sizeof(uint16_t));
-    ggml_vk_buffer_write(copy, 0, half.data(), half.size() * sizeof(uint16_t));
+    vk_buffer copy = ggml_vk_create_bf16_copy_buffer(device, half.size() * sizeof(uint16_t));
+    if (copy) {
+        ggml_vk_buffer_write(copy, 0, half.data(), half.size() * sizeof(uint16_t));
+    }
     return copy;
 }
 
@@ -25890,7 +25913,7 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_vk_control_mix_fusion_count") == 0 && ggml_vk_fuse_control_mix_enabled()) {
         return (void *) ggml_backend_vk_control_mix_fusion_count;
     }
-    if (strcmp(name, "ggml_backend_vk_loop_ctrl_bf16_count") == 0 && ggml_vk_bf16_weights_enabled()) {
+    if (strcmp(name, "ggml_backend_vk_loop_ctrl_bf16_count") == 0 && ggml_vk_bf16_weights_enabled() && !ggml_vk_force_bf16_copy_fail()) {
         return (void *) ggml_backend_vk_loop_ctrl_bf16_count;
     }
     if (strcmp(name, "ggml_backend_vk_fa_bias_sub_fusion_count") == 0 && ggml_vk_fa_bias_sub_enabled()) {
