@@ -2736,6 +2736,18 @@ struct test_geglu_back : public test_case {
     }
 };
 
+// Adds producer to the test graph, then a CPY of new values into target, so target is written between the producer and
+// the reader the harness adds after it
+static void expand_overwrite(ggml_cgraph * gf, ggml_context * ctx, ggml_tensor * producer, ggml_tensor * target) {
+    if (gf == nullptr) {
+        return;
+    }
+    ggml_build_forward_expand(gf, producer);
+    ggml_tensor * fresh = ggml_new_tensor(ctx, target->type, GGML_MAX_DIMS, target->ne);
+    ggml_set_name(fresh, "fresh");
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, fresh, target));
+}
+
 // GGML_OP_GET_ROWS
 // GET_ROWS of a REPEAT along dim 2, as llama-graph gathers per-expert scales (Vulkan reads the REPEAT's source)
 struct test_get_rows_repeat : public test_case {
@@ -2793,6 +2805,24 @@ struct test_get_rows_repeat : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// the REPEAT's source rewritten before the GET_ROWS, which must read the values the REPEAT read: nothing fuses
+struct test_get_rows_repeat_overwrite : public test_get_rows_repeat {
+    test_get_rows_repeat_overwrite() : test_get_rows_repeat(1, 128, 8, 7) {}
+
+    std::string vars() override { return test_get_rows_repeat::vars() + ",overwrite=1"; }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_get_rows_repeat::build_graph(ctx);
+        ggml_tensor * rep = out->src[0];
+        expand_overwrite(gf, ctx, rep, rep->src[0]);
+        return out;
     }
 };
 
@@ -16027,6 +16057,27 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
     }
 };
 
+// Inkling 2's per-query sink values rewritten between the SUB and the attention, which must read the SUB's values: the
+// SUB stays a separate pass
+struct test_flash_attn_ext_indexed_bias_overwrite : public test_flash_attn_ext_indexed_bias {
+    test_flash_attn_ext_indexed_bias_overwrite()
+        : test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 7, 2, 17, false, true, GGML_TYPE_F16, false, 0, true) {}
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",overwrite=1"; }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext_indexed_bias::build_graph(ctx);
+        ggml_tensor * sub = out->src[6];
+        GGML_ASSERT(sub->op == GGML_OP_SUB);
+        expand_overwrite(gf, ctx, sub, sub->src[1]);
+        return out;
+    }
+};
+
 // the indexed bias with default precision (F16 accumulation where a backend has it) or with ALiBi slopes
 struct test_flash_attn_ext_indexed_bias_params : public test_flash_attn_ext_indexed_bias {
     const ggml_prec prec;
@@ -16390,6 +16441,27 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
         make_bias_indices_out_of_range(idx, clamped, kv, n_bins, oob == bias_oob::past_end_neg);
         test_flash_attn_ext_indexed_bias_self::set_data(ctx, "indices", idx.data());
         test_flash_attn_ext_indexed_bias_self::set_data(ctx, "indices_clamped", clamped.data());
+    }
+};
+
+// the table MUL_MAT's r rewritten before the attention, which must read the table computed from the old r: the MUL_MAT
+// runs and nothing folds
+struct test_flash_attn_ext_bias_fold_overwrite : public test_flash_attn_ext_bias_fold {
+    test_flash_attn_ext_bias_fold_overwrite() : test_flash_attn_ext_bias_fold(128, 4, 3, 768, 65, 2, 17, false, false) {}
+
+    std::string vars() override { return test_flash_attn_ext_bias_fold::vars() + ",overwrite=1"; }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext_bias_fold::build_graph(ctx);
+        ggml_tensor * sub = out->src[6];
+        ggml_tensor * mm  = sub->src[0];
+        GGML_ASSERT(sub->op == GGML_OP_SUB && mm->op == GGML_OP_MUL_MAT);
+        expand_overwrite(gf, ctx, sub, mm->src[1]);
+        return out;
     }
 };
 
@@ -18483,6 +18555,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows_repeat(1, 128, 8, tokens));
     }
     test_cases.emplace_back(new test_get_rows_repeat(67, 16, 4, 33));
+    test_cases.emplace_back(new test_get_rows_repeat_overwrite());
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
@@ -21904,6 +21977,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100, 7, 2, 33, false, false, GGML_TYPE_Q8_0, false, 0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_overwrite());
     // distance bins and 17 or 33 random bins take the per-row table window, 100 random bins mix it with the per-element
     // fallback, 1025 take only the fallback; up to 8 rows take the GQA path instead
     for (int64_t kv : {1536, 4608}) {
@@ -21936,6 +22010,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_bias_fold( 64, 4, 3,  768,  65, 2,   17, false, self));
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1001, 65, 2, 17, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold_overwrite());
     // the multi-row kernel's fold: the model's layout, two heads per workgroup, head size 256, a partial row block, and
     // random bins inside and past its 32-bin window
     for (int64_t kv : {1024, 2048}) {
