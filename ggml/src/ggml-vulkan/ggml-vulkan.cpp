@@ -15579,6 +15579,10 @@ static void ggml_vk_loop_ctrl(ggml_backend_vk_context * ctx, vk_context & subctx
     const vk_buffer wg16 = wd16 ? ggml_vk_bf16_copy(ctx, wg) : nullptr;
     const vk_buffer wf16 = wg16 ? ggml_vk_bf16_copy(ctx, wf) : nullptr;
     const bool bf16 = wf16 != nullptr;
+    if (bf16) {
+        // a write into the weights' buffer drops the cached copies before this work runs
+        subctx->keep_alive.insert(subctx->keep_alive.end(), { wd16, wg16, wf16 });
+    }
     const auto weight = [&](const ggml_tensor * w, const vk_buffer & copy) {
         return bf16 ? vk_subbuffer{ copy, 0, copy->size } : ggml_vk_tensor_subbuffer(ctx, w);
     };

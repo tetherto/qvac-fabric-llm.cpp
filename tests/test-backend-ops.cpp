@@ -6476,13 +6476,15 @@ struct test_loop_ctrl_wide_rank : public test_loop_ctrl {
 // after the write completes, the backend must compute with the new values (Vulkan keeps no BF16 copy of the old ones)
 struct test_loop_ctrl_rewrite : public test_loop_ctrl {
     const bool copy; // ggml_backend_tensor_copy_async of the gain weight into the forget weight, else set_async of -down
+    const bool in_flight; // the write is queued while a compute that reads the BF16 copies has not completed
     ggml_backend_t backend = nullptr;
     std::vector<float> new_down; // read by the queued write until the backend synchronizes
 
-    explicit test_loop_ctrl_rewrite(bool copy) : test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16), copy(copy) {}
+    test_loop_ctrl_rewrite(bool copy, bool in_flight)
+        : test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16), copy(copy), in_flight(in_flight) {}
 
     std::string vars() override {
-        return test_loop_ctrl::vars() + (copy ? ",rewrite=copy" : ",rewrite=set");
+        return test_loop_ctrl::vars() + (copy ? ",rewrite=copy" : ",rewrite=set") + (in_flight ? ",in_flight=1" : "");
     }
 
     ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t b) override {
@@ -6519,6 +6521,9 @@ struct test_loop_ctrl_rewrite : public test_loop_ctrl {
             return;
         }
         ggml_backend_graph_compute(backend, gf);
+        if (in_flight) {
+            ggml_backend_graph_compute_async(backend, gf);
+        }
         queue_rewrite();
         ggml_backend_graph_compute(backend, gf);
         ggml_backend_synchronize(backend);
@@ -18239,7 +18244,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::gate));
     test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::tanh));
     for (bool copy : { true, false }) {
-        test_cases.emplace_back(new test_loop_ctrl_rewrite(copy));
+        for (bool in_flight : { false, true }) {
+            test_cases.emplace_back(new test_loop_ctrl_rewrite(copy, in_flight));
+        }
     }
 
     // Inkling 2's width, a narrow one and an odd one

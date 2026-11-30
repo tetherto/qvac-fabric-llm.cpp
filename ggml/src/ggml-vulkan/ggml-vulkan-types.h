@@ -1418,6 +1418,9 @@ struct vk_context_struct {
 
     std::vector<std::string> debug_labels;
 
+    // buffers its dispatches read that nothing else keeps until the work completes (the context lives until then)
+    std::vector<vk_buffer> keep_alive;
+
     vk_command_pool * p {};
 };
 
