@@ -1810,6 +1810,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> depth_mix_fusion_count {};
     std::atomic<uint64_t> l2_clip_fusion_count {};
     std::atomic<uint64_t> loop_ctrl_fusion_count {};
+    std::atomic<uint64_t> mmid_mul_mul_fusion_count {};
+    std::atomic<uint64_t> mmid_prefetch_count {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

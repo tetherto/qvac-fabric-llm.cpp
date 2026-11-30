@@ -10967,6 +10967,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n, aligned, true);
     ggml_vk_log_mmid_pipeline(pipeline, ne01, ne10, tile_n, scale != nullptr);
+    if (mmid_prefetch) {
+        ctx->mmid_prefetch_count.fetch_add(1, std::memory_order_relaxed);
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
@@ -11427,6 +11430,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
         d_F1 = ggml_vk_tensor_subbuffer(ctx, scale);
         fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE1;
+        if (cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL) {
+            ctx->mmid_mul_mul_fusion_count.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     // Loop over the batch dimension
@@ -24700,6 +24706,26 @@ static bool ggml_backend_vk_loop_ctrl_supported(ggml_backend_t backend) {
     return ggml_vk_loop_ctrl_supported((ggml_backend_vk_context *) backend->context);
 }
 
+static uint64_t ggml_backend_vk_mmid_mul_mul_fusion_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->mmid_mul_mul_fusion_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_mmid_prefetch_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->mmid_prefetch_count.load(std::memory_order_relaxed);
+}
+
+// the device has the register-prefetch MUL_MAT_ID pipelines of every type the route takes
+static bool ggml_backend_vk_mmid_prefetch_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return ggml_vk_mmid_prefetch_enabled(device) && ggml_vk_get_mmid_prefetch_pipeline_map(device, GGML_TYPE_NVFP4) != nullptr &&
+           ggml_vk_get_mmid_prefetch_pipeline_map(device, GGML_TYPE_Q8_0) != nullptr;
+}
+
 static bool ggml_backend_vk_depth_mix_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ggml_vk_depth_mix_supported((ggml_backend_vk_context *) backend->context);
@@ -24764,7 +24790,16 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_vk_l2_clip_supported") == 0) {
         return (void *) ggml_backend_vk_l2_clip_supported;
     }
+    if (strcmp(name, "ggml_backend_vk_mmid_prefetch_count") == 0) {
+        return (void *) ggml_backend_vk_mmid_prefetch_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_prefetch_supported") == 0) {
+        return (void *) ggml_backend_vk_mmid_prefetch_supported;
+    }
     // exported only while the fusion is on, so a test expects the fusion only then
+    if (strcmp(name, "ggml_backend_vk_mmid_mul_mul_fusion_count") == 0 && ggml_vk_fuse_mmid_mul_mul_enabled()) {
+        return (void *) ggml_backend_vk_mmid_mul_mul_fusion_count;
+    }
     if (strcmp(name, "ggml_backend_vk_gdn_cache_fusion_count") == 0 && ggml_vk_fuse_gdn_cache_enabled()) {
         return (void *) ggml_backend_vk_gdn_cache_fusion_count;
     }

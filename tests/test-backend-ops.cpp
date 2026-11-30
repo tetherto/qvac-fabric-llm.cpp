@@ -10597,6 +10597,33 @@ struct test_mul_mat_f16_large_sums : public test_mul_mat {
     }
 };
 
+// the register-prefetch MUL_MAT_ID route a case asserts through its counter, where the backend supports the route
+enum class mmid_prefetch_check { none, taken, not_taken };
+
+static std::string var_to_str(mmid_prefetch_check check) {
+    switch (check) {
+        case mmid_prefetch_check::none:      return "none";
+        case mmid_prefetch_check::taken:     return "taken";
+        case mmid_prefetch_check::not_taken: return "not_taken";
+    }
+    return "?";
+}
+
+using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
+using backend_supported_fn = bool (*)(ggml_backend_t);
+
+static void * backend_proc(ggml_backend_t backend, const char * name) {
+    return ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
+}
+
+// the prefetch counter of backend, and whether the backend runs the route
+static uint64_t mmid_prefetch_count(ggml_backend_t backend, bool & supported) {
+    auto counter = (backend_counter_fn) backend_proc(backend, "ggml_backend_vk_mmid_prefetch_count");
+    auto support = (backend_supported_fn) backend_proc(backend, "ggml_backend_vk_mmid_prefetch_supported");
+    supported = counter != nullptr && support != nullptr && support(backend);
+    return counter != nullptr ? counter(backend) : 0;
+}
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -10610,10 +10637,19 @@ struct test_mul_mat_id : public test_case {
     const int64_t m_v; // rows of as in memory, the experts of as are strided for m_v > m, no view for m_v == 0
     const bool ids_offset;
     const bool skip; // set some ids to a negative value
+    mmid_prefetch_check prefetch_check = mmid_prefetch_check::none;
+    mutable bool prefetch_supported = false;
 
     std::string vars() override {
-        return VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, m_v, ids_offset, skip);
+        const std::string v = VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, m_v, ids_offset, skip);
+        return prefetch_check != mmid_prefetch_check::none ? v + ",prefetch=" + var_to_str(prefetch_check) : v;
     }
+
+    uint64_t fusion_count(ggml_backend_t backend) override { return mmid_prefetch_count(backend, prefetch_supported); }
+
+    bool expect_fusion() override { return prefetch_check == mmid_prefetch_check::taken && prefetch_supported; }
+
+    bool expect_no_fusion() override { return prefetch_check == mmid_prefetch_check::not_taken && prefetch_supported; }
 
     double max_nmse_err() override {
         return 5e-4;
@@ -11098,9 +11134,30 @@ struct test_mul_mat_id_fusion : public test_case {
     const bool mul;
     const bool skip; // set some ids to a negative value
     const bool mul2; // a second MUL after the first (per-expert scale, then router weights)
+    mmid_prefetch_check prefetch_check = mmid_prefetch_check::none;
+    mutable bool counter_supported = false;
 
     std::string vars() override {
-        return VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip) + (mul2 ? ",mul2=1" : "");
+        const std::string v = VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip) + (mul2 ? ",mul2=1" : "");
+        return prefetch_check != mmid_prefetch_check::none ? v + ",prefetch=" + var_to_str(prefetch_check) : v;
+    }
+
+    // mul2 counts the mat-vec's second scale, which takes one token: the router weights then have one row per expert slot
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        if (!mul2) {
+            return mmid_prefetch_count(backend, counter_supported);
+        }
+        auto counter = (backend_counter_fn) backend_proc(backend, "ggml_backend_vk_mmid_mul_mul_fusion_count");
+        counter_supported = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override {
+        return counter_supported && (mul2 ? n == 1 : prefetch_check == mmid_prefetch_check::taken);
+    }
+
+    bool expect_no_fusion() override {
+        return counter_supported && (mul2 ? n > 1 : prefetch_check == mmid_prefetch_check::not_taken);
     }
 
     double max_nmse_err() override {
@@ -17446,6 +17503,13 @@ static void add_single_query_softmax_tests(std::vector<std::unique_ptr<test_case
     }
 }
 
+// tc, asserting through its counter which side of the prefetch window its MUL_MAT_ID route takes
+template <typename T>
+static T * with_prefetch_check(T * tc, mmid_prefetch_check check) {
+    tc->prefetch_check = check;
+    return tc;
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_single_query_softmax_tests(test_cases, false);
@@ -19560,19 +19624,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 160, 64, 256));
     }
     // register-prefetch f16 MUL_MAT_ID (RADV RDNA3): Inkling 2's experts below and inside its 32-128 rows per expert,
-    // broadcast B, the router-weight MUL epilogue, skipped slots, a ragged M tile, uneven rows and strided experts
+    // broadcast B, the router-weight MUL epilogue, skipped slots, a ragged M tile, uneven rows and strided experts;
+    // each case asserts the side of the rows-per-expert window its route takes
+    const auto taken = mmid_prefetch_check::taken;
     for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_Q8_0}) {
         for (int64_t k : {2304, 1152}) {
-            for (int n : {64, 300, 512, 768, 2048}) {
-                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, n, k));
+            for (int n : {64, 300}) {
+                test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, n, k),
+                                                            mmid_prefetch_check::not_taken));
             }
-            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, true, 2304, 512, k));
-            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 512, k, 1, true));
-            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 512, k, 0, false, true));
+            for (int n : {512, 768, 2048}) {
+                test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, n, k), taken));
+            }
+            test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, true, 2304, 512, k), taken));
+            test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 512, k, 1, true), taken));
+            test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 512, k, 0, false, true), taken));
         }
-        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2400, 600, 1216));
-        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 1000, 2240));
-        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 4, false, 2304, 512, 1152, 2432));
+        test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2400, 600, 1216), taken));
+        test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 1000, 2240), taken));
+        test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 4, false, 2304, 512, 1152, 2432), taken));
     }
 
     // CUDA few-row MMQ: 1-3 column groups, 32-row tiles (6170 rows), K = 18 units (uneven over the warps) and 9 units (one unit per ring stage)
