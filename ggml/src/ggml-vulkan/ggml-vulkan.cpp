@@ -20541,7 +20541,7 @@ static int ggml_vk_can_fuse_l2_clip(const ggml_backend_vk_context * ctx, const s
     return ggml_vk_l2_clip_bindings_ok(ctx, m) ? m.n_nodes : 0;
 }
 
-// GGML_VK_FUSE_LOOP_CTRL=0 runs the loop controller as separate nodes, in the same graph order
+// GGML_VK_FUSE_LOOP_CTRL=0 runs the loop controller unfused, its mix as the CONTROL_MIX fusion and graph order
 static bool ggml_vk_fuse_loop_ctrl_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_VK_FUSE_LOOP_CTRL");
