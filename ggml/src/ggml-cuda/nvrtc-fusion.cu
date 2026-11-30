@@ -1939,6 +1939,8 @@ struct nf_dep_ptrs {
 struct nf_deps_cache {
     std::mutex                                                                  mutex;
     std::unordered_map<nf_deps_key, std::vector<nf_dep_ref>, nf_deps_key_hash> entries;
+    uint64_t                                                                    hits   = 0;
+    uint64_t                                                                    misses = 0;
 };
 
 struct nf_graph_codes {
@@ -2068,10 +2070,19 @@ static bool nf_deps_cache_find(const nf_deps_key & key, std::vector<nf_dep_ref> 
     std::lock_guard<std::mutex> lock(cache.mutex);
     const auto                  it = cache.entries.find(key);
     if (it == cache.entries.end()) {
+        cache.misses++;
         return false;
     }
+    cache.hits++;
     refs = it->second;
     return true;
+}
+
+void ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats(uint64_t * hits, uint64_t * misses) {
+    nf_deps_cache &             cache = nf_deps();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    *hits   = cache.hits;
+    *misses = cache.misses;
 }
 
 static void nf_deps_cache_store(const nf_deps_key & key, std::vector<nf_dep_ref> refs) {

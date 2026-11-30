@@ -6984,6 +6984,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS) == 0) {
         return (void *)ggml_backend_cuda_device_graph_alloc_deps;
     }
+    if (strcmp(name, "ggml_backend_cuda_nvrtc_alloc_deps_cache_stats") == 0) {
+        return (void *)ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats;
+    }
 #endif
 #ifdef GGML_CUDA_CUTLASS
     if (strcmp(name, "ggml_backend_begin_async_upload") == 0) {
