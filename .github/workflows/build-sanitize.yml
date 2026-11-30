@@ -68,12 +68,6 @@ jobs:
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      # tools/ui picks its prebuilt asset version from the nearest upstream b* tag; the fork doesn't carry recent ones
-      - name: Fetch upstream release tags
-        run: git fetch --quiet --no-tags https://github.com/ggml-org/llama.cpp '+refs/tags/b*:refs/tags/b*'
 
       # - name: ccache
       #   uses: ggml-org/ccache-action@v1.2.24
@@ -93,6 +87,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DLLAMA_FATAL_WARNINGS=ON \
             -DLLAMA_SANITIZE_${{ matrix.sanitizer }}=ON \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
             -DGGML_VECTOR_INDEX=ON \
             -DGGML_SANITIZE_${{ matrix.sanitizer }}=ON
 
@@ -105,6 +100,7 @@ jobs:
           cmake -B build \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DLLAMA_SANITIZE_${{ matrix.sanitizer }}=ON \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
             -DGGML_VECTOR_INDEX=ON \
             -DGGML_SANITIZE_${{ matrix.sanitizer }}=ON
 
@@ -119,6 +115,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DLLAMA_SANITIZE_${{ matrix.sanitizer }}=ON \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
             -DGGML_VECTOR_INDEX=ON \
             -DGGML_SANITIZE_${{ matrix.sanitizer }}=ON \
             -DGGML_OPENMP=OFF
