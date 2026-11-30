@@ -1057,7 +1057,8 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
                 ggml_flash_attn_ext_set_sinks(tensor_clone, src_clone[4]);
             }
         } else if (tensor->op == GGML_OP_MUL_MAT) {
-            tensor_clone = ggml_mul_mat(ggml_ctx, src_clone[0], src_clone[1]);
+            tensor_clone = src_clone[2] ? ggml_mul_mat_ext(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], nullptr)
+                                        : ggml_mul_mat(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_MUL_MAT_CONVROT) {
             tensor_clone = ggml_mul_mat_convrot(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], ggml_get_op_params_i32(tensor, 0));
             ggml_mul_mat_convrot_set_f16_compat(tensor_clone, ggml_get_op_params_i32(tensor, 1) != 0);
@@ -1066,7 +1067,8 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
         } else if (tensor->op == GGML_OP_ROPE_FLUX) {
             tensor_clone = ggml_rope_flux(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID) {
-            tensor_clone = ggml_mul_mat_id(ggml_ctx, src_clone[0], src_clone[1], src_clone[2]);
+            tensor_clone = src_clone[3] ? ggml_mul_mat_id_ext(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], nullptr)
+                                        : ggml_mul_mat_id(ggml_ctx, src_clone[0], src_clone[1], src_clone[2]);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID_BACK_A) {
             ggml_tensor * as_like = ggml_new_tensor(ggml_ctx, GGML_TYPE_F32, 4, tensor->ne);
             tensor_clone = ggml_mul_mat_id_back_a(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], as_like);
@@ -1770,4 +1772,3 @@ void ggml_vk_check_results_1(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
     VK_LOG_DEBUG("END ggml_vk_check_results_1(" << tensor->name << ")");
 }
 #endif
-
