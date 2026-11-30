@@ -42,6 +42,8 @@ void ggml_cuda_nvrtc_fusion_add_alloc_deps(
 void ggml_cuda_nvrtc_fusion_add_alloc_deps_cached(
         const ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *), void * user_data);
 
+void ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats(uint64_t * hits, uint64_t * misses);
+
 // build the plan for one evaluation of cgraph (before CUDA graph capture), nullptr if nothing fuses
 ggml_cuda_nvrtc_plan * ggml_cuda_nvrtc_fusion_plan(
         ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, std::vector<ggml_cuda_nvrtc_fp8_sink> * sinks);
