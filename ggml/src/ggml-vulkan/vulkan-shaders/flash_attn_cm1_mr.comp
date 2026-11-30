@@ -34,6 +34,7 @@
 // Spec constants reuse the cm1 slots: Br = tokens per workgroup (64 / H), Bc = 64 (the mask_opt
 // block), row_split = H. Host gates: f16 K (contiguous rows) + V^T, HSK == HSV in {128, 256},
 // KV % 64 == 0, f32 accumulation, no split_k, mask shared across heads.
+// An indexed bias is taken only with its table folded (FA_FLAG_BIAS_FOLD): see MR_BIAS.
 
 #include "types.glsl"
 #include "flash_attn_base.glsl"
@@ -54,6 +55,10 @@ layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
 layout (binding = 2) readonly buffer V {float16_t data_v[];};
 layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
+layout (binding = 8) readonly buffer BT4 {vec4 data_bias_table4[];};
+layout (binding = 9) readonly buffer BI4 {ivec4 data_bias_idx4[];};
+layout (binding = 11) readonly buffer BR4 {vec4 data_bias_r4[];};
 
 // one 16 x 16 f16 Q tile per subgroup at the start, then the P tile [ROWS][KT] (f16vec4 units)
 const uint32_t pstride = KT / 4 + 2;
@@ -85,6 +90,22 @@ const bool MR_NOEB = (Flags & 512) != 0;
 // issue the tile's V^T loads right after the S store, before the softmax barrier
 const bool MR_VPOST = (Flags & 1024) != 0;
 
+// Folded bias table: binding 8 holds its weights [FOLD_K, BiasBins], binding 11 its inputs [FOLD_K, heads, queries].
+// A tile's window for row block rb starts at rb's lowest unmasked bin w0: S subgroup (rb, half h) computes bins
+// w0 + 16 h .. + 15 of rb's 16 rows with one f16 WMMA, the table GEMM's single K step. The softmax threads load the
+// next tile's bins and post their bounds, so the window's weights load during PV; a bin past it takes a scalar dot.
+const bool BIAS_FOLDED = (Flags & 16384) != 0;
+// named spec constants per && operand: with an unnamed (Flags & k) != 0 operand glslang emits a branch, which RADV
+// 25.2 fails to compile
+const bool MR_BIAS = USE_BIAS && MASK_ENABLE && BIAS_FOLDED;
+const uint32_t FOLD_K4 = 4;
+const uint32_t TWIN = 32;
+// the window in f16 (an f32 one takes 9 KB more LDS: 4 instead of 5 workgroups per WGP)
+const uint32_t TSTRIDE = TWIN + 8;
+shared float16_t tbl_sh[MR_BIAS ? RB * 16 * TSTRIDE : 1];
+// per tile parity, the lowest and highest unmasked bin of each softmax subgroup's 8 rows
+shared uvec2 bnd_sh[MR_BIAS ? 2 * NSG : 1];
+#define MR_NEG_INF uintBitsToFloat(0xFF800000u)
 
 // 2-bit mask_opt state of 64-key block j for this workgroup's tokens
 uint32_t block_bits(const uint32_t j, const uint32_t mo_offset) {
@@ -100,6 +121,101 @@ uint32_t next_block(uint32_t j, const uint32_t end_j, const uint32_t mo_offset) 
         }
     }
     return j;
+}
+
+// a softmax thread's 4 bins and mask values of the tile at key0 (mask zero when not read)
+void mr_load_tile(out ivec4 bv, out f16vec4 mv, const uint32_t key0, const bool read_mask, const uint32_t query,
+                  const uint32_t m_row_off, const bool row_ok, const bool m_row_ok, const uint32_t seg) {
+    bv = ivec4(0);
+    mv = f16vec4(0.0);
+    if (row_ok) {
+        bv = data_bias_idx4[(query * p.KV + key0 + seg * 4) / 4];
+    }
+    if (read_mask && m_row_ok) {
+        mv = data_mv4[(m_row_off + key0 + seg * 4) / 4];
+    }
+}
+
+// posts the lowest and highest unmasked bin of this softmax subgroup's 8 rows to bnd_sh[slot]
+void mr_post_bounds(const ivec4 bv, const f16vec4 mv, const bool row_ok, const uint32_t slot) {
+    uint32_t bmin = 0xFFFFFFFFu;
+    uint32_t bmax = 0u;
+    if (row_ok) {
+        [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+            if (float(mv[k]) != MR_NEG_INF) {
+                bmin = min(bmin, uint32_t(bv[k]));
+                bmax = max(bmax, uint32_t(bv[k]));
+            }
+        }
+    }
+    bmin = subgroupMin(bmin);
+    bmax = subgroupMax(bmax);
+    if (subgroupElect()) {
+        bnd_sh[slot] = uvec2(bmin, bmax);
+    }
+}
+
+// lowest and highest unmasked bin of row block rb in tile parity par
+uvec2 mr_window(const uint32_t par, const uint32_t rb) {
+    const uvec2 a = bnd_sh[par * NSG + 2 * rb];
+    const uvec2 b = bnd_sh[par * NSG + 2 * rb + 1];
+    return uvec2(min(a.x, b.x), max(a.y, b.y));
+}
+
+// this lane's share (two of the 64 vec4) of the weights of bins base .. base + 15 in f16, zero past the table
+void mr_load_weights(const uint32_t base, out f16vec4 w0, out f16vec4 w1) {
+    const uint32_t bin = gl_SubgroupInvocationID / 2;
+    const uint32_t o = (base + bin) * FOLD_K4 + (gl_SubgroupInvocationID % 2) * 2;
+    w0 = f16vec4(0.0);
+    w1 = f16vec4(0.0);
+    if (base + bin < BiasBins) {
+        w0 = f16vec4(data_bias_table4[o]);
+        w1 = f16vec4(data_bias_table4[o + 1]);
+    }
+}
+
+// whether this lane's half hh of row block rb's window (tile parity par) takes a fold; its weights are loaded if so
+bool mr_prefetch_window(const uint32_t par, const uint32_t rb, const uint32_t hh, inout f16vec4 w0, inout f16vec4 w1) {
+    const uvec2 w = mr_window(par, rb);
+    const uint32_t base = w.x + 16 * hh;
+    const bool fold = w.x <= w.y && base <= w.y;
+    if (fold) {
+        mr_load_weights(base, w0, w1);
+    }
+    return fold;
+}
+
+// table value at a bin past the window: the same f16 inputs, summed by a scalar dot
+float mr_fold_dot(const uint32_t bin, const uint32_t rq) {
+    float t = 0.0;
+    if (bin < BiasBins) {
+        [[unroll]] for (uint32_t k4 = 0; k4 < FOLD_K4; ++k4) {
+            t += dot(vec4(f16vec4(data_bias_table4[bin * FOLD_K4 + k4])), vec4(f16vec4(data_bias_r4[rq + k4])));
+        }
+    }
+    return t;
+}
+
+float mr_bias_minus_sub(const float t, const float sub) {
+    if (!BIAS_SUB) {
+        return t;
+    }
+    // the f32 subtraction of the SUB it replaces, kept apart from the add
+    precise float b = t - sub;
+    return b;
+}
+
+// mask values of a softmax thread's 4 keys plus their table bias (window from bin w0)
+vec4 mr_add_tile_bias(vec4 m, const ivec4 bv, const uint32_t row, const uint32_t rq, const float sub, const uint32_t w0) {
+    [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+        if (m[k] != MR_NEG_INF) {
+            const uint32_t wb = uint32_t(bv[k]) - w0;
+            const float t = wb < TWIN ? float(tbl_sh[row * TSTRIDE + wb]) : mr_fold_dot(uint32_t(bv[k]), rq);
+            precise float mb = m[k] + mr_bias_minus_sub(t, sub);
+            m[k] = mb;
+        }
+    }
+    return m;
 }
 
 void main() {
@@ -155,6 +271,26 @@ void main() {
             subgroupBarrier();
         }
     }
+    // fold: the S lane's row of its row block and that block's table inputs R as a B fragment [k][row]
+    const uint32_t f_tok = ROW_TOK(s_rb * 16 + gl_SubgroupInvocationID / 2);
+    const uint32_t f_query = iq3 * p.nem1 + f_tok;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> RF;
+    if (MR_BIAS) {
+        const uint32_t c4 = (gl_SubgroupInvocationID % 2) * 2;
+        vec4 r0 = vec4(0.0);
+        vec4 r1 = vec4(0.0);
+        if (f_tok < N) {
+            const uint32_t o = (f_query * p.neq2 + ROW_HEAD(s_rb * 16)) * FOLD_K4 + c4;
+            r0 = data_bias_r4[o];
+            r1 = data_bias_r4[o + 1];
+        }
+        stage_sh[sg * 64 + (gl_SubgroupInvocationID / 2) * 4 + c4]     = f16vec4(r0);
+        stage_sh[sg * 64 + (gl_SubgroupInvocationID / 2) * 4 + c4 + 1] = f16vec4(r1);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        coopMatLoad(RF, stage_sh, sg * 64, 4, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupBarrier();
+    }
     barrier();
 
     // ---- softmax thread state: four threads per row ----
@@ -178,6 +314,13 @@ void main() {
     const uint32_t m_row_off = sm_tok * KV;
     const bool m_row_ok = sm_tok < p.nem1;
 
+    const uint32_t sm_query = iq3 * p.nem1 + sm_tok;
+    const uint32_t sm_rq = (sm_query * p.neq2 + ROW_HEAD(sm_row)) * FOLD_K4;
+    float sm_sub = 0.0;
+    if (MR_BIAS && BIAS_SUB && sm_tok < N) {
+        sm_sub = data_bias_sub[sm_query * p.neq2 + ROW_HEAD(sm_row)];
+    }
+
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
     const uint32_t mo_offset = mo_stride * gl_WorkGroupID.x;
 
@@ -194,10 +337,24 @@ void main() {
     uint32_t key0 = j * Bc;
     bool read_mask = false;
 
+    // MR_BIAS: this tile's bins and mask (loaded during the previous tile) and this lane's weights of its window half
+    ivec4 sm_bv = ivec4(0);
+    f16vec4 sm_mv = f16vec4(0.0);
+    f16vec4 fw0 = f16vec4(0.0);
+    f16vec4 fw1 = f16vec4(0.0);
+    bool ffold = false;
+    if (MR_BIAS && j < end_j) {
+        const bool rm = !USE_MASK_OPT || block_bits(j, mo_offset) != MASK_OPT_ALL_ZERO;
+        mr_load_tile(sm_bv, sm_mv, key0, rm, sm_query, m_row_off, sm_tok < N, m_row_ok, sm_seg);
+        mr_post_bounds(sm_bv, sm_mv, sm_tok < N, sg);
+    }
     if (tid < 2) {
         vis_sh[tid] = 0u;
     }
     barrier();
+    if (MR_BIAS && j < end_j) {
+        ffold = mr_prefetch_window(0, s_rb, s_half, fw0, fw1);
+    }
     // vis_sh[tp & 1] is written in this tile's softmax and read in its PV; vis_sh[(tp + 1) & 1] was last read in the
     // previous tile's PV, which every subgroup finished before this tile's S barrier, so the softmax may clear it
     uint32_t tp = 0;
@@ -213,6 +370,13 @@ void main() {
         const uint32_t nkey0 = (kt + 1 < Bc / KT) ? key0 + KT : nj * Bc;
 
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> VB[OT];
+        // MR_BIAS: the next tile's bins and mask, posted as bounds at the end of this tile's softmax
+        ivec4 nsm_bv = ivec4(0);
+        f16vec4 nsm_mv = f16vec4(0.0);
+        if (MR_BIAS && nj < end_j) {
+            const bool nrm = (kt + 1 < Bc / KT) ? read_mask : (!USE_MASK_OPT || block_bits(nj, mo_offset) != MASK_OPT_ALL_ZERO);
+            mr_load_tile(nsm_bv, nsm_mv, nkey0, nrm, sm_query, m_row_off, sm_tok < N, m_row_ok, sm_seg);
+        }
         {
             // ---- S = Q K^T (this subgroup: row block s_rb, head-dim half s_half) ----
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> SAcc[2];
@@ -233,6 +397,24 @@ void main() {
                     coopMatLoad(VB[t], data_vv4, coord, v_stride / 4, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             }
+            if (MR_BIAS && ffold) {
+                // ---- table window of row block s_rb: 16 bins from its lowest + 16 s_half ----
+                const uint32_t vs = sg * 16 * (KT / 4) + (gl_SubgroupInvocationID / 2) * 4 + (gl_SubgroupInvocationID % 2) * 2;
+                vstage_sh[vs]     = fw0;
+                vstage_sh[vs + 1] = fw1;
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> WA;
+                coopMatLoad(WA, vstage_sh, sg * 16 * (KT / 4), KT / 4, gl_CooperativeMatrixLayoutRowMajor);
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> TA =
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+                TA = coopMatMulAdd(WA, RF, TA);
+                const coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> TH =
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(TA);
+                // element (bin b, row r) at (s_rb * 16 + r) * TSTRIDE + 16 s_half + b
+                coopMatStore(TH, tbl_sh, s_rb * 16 * TSTRIDE + 16 * s_half, TSTRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                subgroupBarrier();
+            }
             barrier();
 
             // ---- online softmax ----
@@ -244,7 +426,16 @@ void main() {
                 if (LOGIT_SOFTCAP) {
                     s = p.logit_softcap * tanh(s);
                 }
-                if (read_mask && m_row_ok) {
+                if (MR_BIAS) {
+                    // padding rows past N take no bias, as in the cm1 kernel
+                    vec4 m = vec4(sm_mv);
+                    if (sm_tok < N) {
+                        m = mr_add_tile_bias(m, sm_bv, sm_row, sm_rq, sm_sub, mr_window(tp & 1, sm_row / 16).x);
+                    }
+                    if (sm_tok < N || (read_mask && m_row_ok)) {
+                        s = mix(s + slope * m, vec4(MR_NEG_INF), lessThanEqual(m, vec4(FA_MASK_DEAD)));
+                    }
+                } else if (read_mask && m_row_ok) {
                     const uint32_t mo = m_row_off + key0 + sm_seg * 4;
                     const vec4 m = vec4(data_m[mo], data_m[mo + 1], data_m[mo + 2], data_m[mo + 3]);
                     // a masked key scores -inf outright, so non-finite K data cannot turn it into NaN
@@ -256,7 +447,8 @@ void main() {
                     uint32_t bits = 0u;
                     if (sm_tok < N) {
                         [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                            const bool vis = !m_row_ok || float(data_m[m_row_off + key0 + sm_seg * 4 + k]) > FA_MASK_DEAD;
+                            const float mk = MR_BIAS ? float(sm_mv[k]) : float(data_m[m_row_off + key0 + sm_seg * 4 + k]);
+                            const bool vis = !m_row_ok || mk > FA_MASK_DEAD;
                             bits |= vis ? 1u << (sm_seg * 4 + k) : 0u;
                         }
                     }
@@ -285,8 +477,16 @@ void main() {
                         resc_sh[sg] = moved ? 1u : 0u;
                     }
                 }
+                if (MR_BIAS && nj < end_j) {
+                    mr_post_bounds(nsm_bv, nsm_mv, sm_tok < N, ((tp + 1) & 1) * NSG + sg);
+                }
             }
             barrier();
+
+            // MR_BIAS: the next window's weights load during PV
+            if (MR_BIAS && nj < end_j) {
+                ffold = mr_prefetch_window((tp + 1) & 1, s_rb, s_half, fw0, fw1);
+            }
 
             // ---- O = diag(eM) O + P V ----
             if (!MR_VPOST) {
@@ -339,6 +539,10 @@ void main() {
             if (!MR_NOEB) {
                 barrier();
             }
+        }
+        if (MR_BIAS) {
+            sm_bv = nsm_bv;
+            sm_mv = nsm_mv;
         }
         j = nj;
         key0 = nkey0;

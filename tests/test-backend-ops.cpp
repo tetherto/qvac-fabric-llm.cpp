@@ -16102,18 +16102,20 @@ struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexe
 };
 
 // Inkling 2's table sub(mul_mat(pad(w), r), qsink), computed in the Vulkan coopmat1 tiles; self compares it bit for bit
-// with a CONT-unfolded table, and a KV length that is not a multiple of 4 runs the deferred MUL_MAT (fallback counter)
+// with a CONT-unfolded table, a KV length that is not a multiple of 4 runs the deferred MUL_MAT (fallback counter), and
+// mr asserts the multi-row kernel's fold
 struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
     static constexpr int64_t fold_k = 16;
     const bool self;
+    const bool mr;
     bool supported = false;
     ggml_tensor * out_fold = nullptr;
     ggml_tensor * out_table = nullptr;
 
     test_flash_attn_ext_bias_fold(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins,
-                                  bool causal, bool self)
+                                  bool causal, bool self, bool mr = false)
         : test_flash_attn_ext_indexed_bias(hs, nh, gqa, kv, nb, n_stream, n_bins, false, true, GGML_TYPE_F16, causal, 0, true),
-          self(self) {}
+          self(self), mr(mr) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -16121,7 +16123,7 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
     }
 
     std::string vars() override {
-        return test_flash_attn_ext_indexed_bias::vars() + (self ? ",fold=1,self=1" : ",fold=1");
+        return test_flash_attn_ext_indexed_bias::vars() + (self ? ",fold=1,self=1" : ",fold=1") + (mr ? ",mr=1" : "");
     }
 
     bool fallback() const { return kv % 4 != 0; }
@@ -16130,9 +16132,11 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         using counter_fn = uint64_t (*)(ggml_backend_t);
         using supported_fn = bool (*)(ggml_backend_t);
-        const char * name = fallback() ? "ggml_backend_vk_fa_bias_fold_fallback_count" : "ggml_backend_vk_fa_bias_fold_count";
+        const char * name = mr ? "ggml_backend_vk_fa_mr_bias_count" :
+                            fallback() ? "ggml_backend_vk_fa_bias_fold_fallback_count" : "ggml_backend_vk_fa_bias_fold_count";
         auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, name);
-        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_fold_supported");
+        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, mr ? "ggml_backend_vk_fa_mr_bias_supported" :
+                                                                                   "ggml_backend_vk_fa_bias_fold_supported");
         has_fusion_counter = counter != nullptr;
         supported = support != nullptr && support(backend);
         return counter != nullptr ? counter(backend) : 0;
@@ -21706,9 +21710,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2,  100));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2, 1025));
     // the folded table: kv = 2 nb gives the model's one-bin step per row (one window per tile), the other causal
-    // shapes and the random bins take several windows; 13 and 20 rows run 64-wide subgroups; kv 1001 takes the fallback
+    // shapes and the random bins take several windows; 13 and 20 rows run 64-wide subgroups; kv 1001 takes the fallback.
+    // each stays below the 1024 keys or the 64 rows from which the multi-row kernel takes the bias
     for (bool self : {false, true}) {
-        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1024, 512, 1, 1025, true,  self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3,  960, 480, 1, 1025, true,  self));
         test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1536,  13, 1, 1025, true,  self));
         test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1100,  20, 2, 1025, true,  self));
         test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2,   17, false, self));
@@ -21717,6 +21722,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_bias_fold( 64, 4, 3,  768,  65, 2,   17, false, self));
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1001, 65, 2, 17, false, false));
+    // the multi-row kernel's fold: the model's layout, two heads per workgroup, head size 256, a partial row block, and
+    // random bins inside and past its 32-bin window
+    for (int64_t kv : {1024, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, kv, 512, 1, 1025, true, false, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 2, 1024, 128, 1, 1025, true,  false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(256, 4, 3, 1024, 128, 1, 1025, true,  false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1536, 100, 1, 1025, true,  false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1024, 128, 1,   17, false, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1024, 128, 1,  100, false, false, true));
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));

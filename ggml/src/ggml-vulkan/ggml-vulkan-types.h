@@ -1852,6 +1852,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_bias_coop_count {};
     std::atomic<uint64_t> fa_bias_fold_count {};
     std::atomic<uint64_t> fa_bias_fold_fallback_count {};
+    std::atomic<uint64_t> fa_mr_bias_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};

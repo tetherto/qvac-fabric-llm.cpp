@@ -1840,6 +1840,8 @@ static constexpr int64_t  GGML_VK_FA_BIAS_FOLD_K    = 16;
 static constexpr uint32_t GGML_VK_FA_BIAS_FOLD_ROWS = 16;
 // attention with fewer query rows takes the GQA collapse, never the cooperative staging
 static constexpr int64_t  GGML_VK_FA_BIAS_FOLD_MIN_ROWS = 9;
+// the multi-row kernel takes a folded bias from this many keys (Inkling 2 at 512 keys: no faster than coopmat1)
+static constexpr uint32_t GGML_VK_FA_MR_BIAS_MIN_KV = 1024;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, ggml_type k_type, ggml_type v_type,
@@ -11718,6 +11720,20 @@ static void ggml_vk_perf_mark_subop(ggml_backend_vk_context * ctx, vk_context& s
     subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
 }
 
+// GGML_VK_FA_MR: unset = default routing, 1 = on for every eligible shape, 0 = off
+static int ggml_vk_fa_mr_env() {
+    static const int env = [] {
+        const char * e = getenv("GGML_VK_FA_MR");
+        return e ? atoi(e) : -1;
+    }();
+    return env;
+}
+
+static bool ggml_vk_fa_mr_subgroups_ok(const vk_device & device) {
+    return device->subgroup_size_control && device->subgroup_min_size <= 32 && 32 <= device->subgroup_max_size &&
+           device->subgroup_clustered && device->subgroup_vote;
+}
+
 // GGML_VK_FA_BIAS_COOP: unset = on for the coopmat1 kernel on RADV RDNA3 (where it was measured), 1 = on for every
 // coopmat1 device, 0 = off
 static bool ggml_vk_fa_bias_coop_enabled(const vk_device & device) {
@@ -11994,17 +12010,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // H heads x 64/H tokens that share a KV head. Q stays in registers and each 16-key K/V tile serves all 64
     // rows (cm1 pins Br at 16). K is read as per-head f16 rows (the contiguized scratch for a KV cache view),
     // V from the V^T scratch. GGML_VK_FA_MR_H sets H (default 2 when it divides the GQA ratio, else 1).
-    // GGML_VK_FA_MR: unset = on for head size 256 on RADV RDNA3 (where it was measured: Qwen3.8-27B, FA per
-    // pp2048 ubatch 2067 -> 954 ms at d32768 on gfx1151), 1 = on for every eligible shape, 0 = off.
-    static const int fa_mr_env = [] {
-        const char * e = getenv("GGML_VK_FA_MR");
-        return e ? atoi(e) : -1;
-    }();
+    // GGML_VK_FA_MR unset: on on RADV RDNA3 for head size 256 (Qwen3.8-27B, FA per pp2048 ubatch 2067 -> 954 ms at
+    // d32768 on gfx1151) and for a folded indexed bias from GGML_VK_FA_MR_BIAS_MIN_KV keys (Inkling 2).
     static const int fa_mr_h_env = [] {
         const char * e = getenv("GGML_VK_FA_MR_H");
         return e ? atoi(e) : 0;
     }();
-    const bool fa_mr_on = fa_mr_env > 0 || (fa_mr_env < 0 && HSK == 256 && radv_rdna3);
+    ggml_tensor * bias_fold = ctx->fused_fa_bias_fold;
+    GGML_ASSERT(bias_fold == nullptr || (bias_sub != nullptr && bias_fold == bias_sub->src[0]));
+    const bool mr_bias_ok = has_bias && bias_fold != nullptr && mask != nullptr && KV >= GGML_VK_FA_MR_BIAS_MIN_KV;
+    const int fa_mr_env = ggml_vk_fa_mr_env();
+    const bool fa_mr_on = fa_mr_env > 0 || (fa_mr_env < 0 && radv_rdna3 && (HSK == 256 || mr_bias_ok));
 
     // The V^T region extends prealloc_x past the K/V scratch. When it would grow the allocation, gate the whole
     // scratch (K/V + V^T) on device-local capacity, as the K/V scratch alone is gated above; an allocation that
@@ -12015,7 +12031,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                         ggml_vk_fa_scratch_fits(ctx, ctx->fa_vt_gate, vt_scratch_sz, "V^T", "GGML_VK_FA_VT=1"));
     const uint32_t qk_ratio_mr = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0;
     const uint32_t mr_h = fa_mr_h_env > 0 ? (uint32_t)fa_mr_h_env : ((qk_ratio_mr % 2) == 0 ? 2u : 1u);
-    const bool use_mr = fa_mr_on && vt_ok && f32acc && !has_bias &&
+    const bool use_mr = fa_mr_on && vt_ok && f32acc && (!has_bias || mr_bias_ok) &&
                         k_type_eff == GGML_TYPE_F16 && HSK == HSV && (HSK == 128 || HSK == 256) &&
                         (mr_h == 1 || mr_h == 2 || mr_h == 4) && qk_ratio_mr > 0 && (qk_ratio_mr % mr_h) == 0 &&
                         neq2 == (int64_t)qk_ratio_mr * nek2 && nek2 == nev2 &&
@@ -12023,8 +12039,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                              mask->nb[1] == (size_t)KV * sizeof(ggml_fp16_t))) &&
                         (q_stride % 4) == 0 && (nbq2 % 16) == 0 && (nbq3 % 16) == 0 &&
                         (k_stride % 8) == 0 && (nbk2_eff % 16) == 0 && (nbk3_eff % 16) == 0 &&
-                        ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= 32 && 32 <= ctx->device->subgroup_max_size &&
-                        ctx->device->subgroup_clustered && ctx->device->subgroup_vote;
+                        ggml_vk_fa_mr_subgroups_ok(ctx->device);
     const bool use_vt = vt_ok && (use_mr || fa_vt_env > 0 || radv_rdna3);
     if (use_mr) {
         tuning_params.block_rows = 64 / mr_h;
@@ -12041,8 +12056,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             return e != nullptr && atoi(e) != 0;
         }();
         if (fa_mr_log) {
-            GGML_LOG_INFO("ggml_vulkan: multi-row FA N=%u KV=%u hs=%u heads=%u H=%u gqa=%u mask=%d mask_opt=%d contig=%d\n",
-                          N, KV, HSK, (uint32_t)neq2, mr_h, qk_ratio_mr, mask != nullptr, (int)use_mask_opt, (int)use_dequant_kv);
+            GGML_LOG_INFO("ggml_vulkan: multi-row FA N=%u KV=%u hs=%u heads=%u H=%u gqa=%u mask=%d mask_opt=%d contig=%d bias=%d\n",
+                          N, KV, HSK, (uint32_t)neq2, mr_h, qk_ratio_mr, mask != nullptr, (int)use_mask_opt, (int)use_dequant_kv,
+                          (int)has_bias);
         }
     }
 
@@ -12064,7 +12080,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // the shader reads the mask, index and table rows as 4-element vectors; its per-row table window in sfsh holds
     // a 64-key run of bins up to head size 128 (wider windows fall back to a gather per element)
     const uint32_t coop_lanes = tuning_params.workgroup_size / tuning_params.block_rows;
-    const bool use_bias_coop = has_bias && mask != nullptr && tuning_params.path == FA_COOPMAT1 && f32acc &&
+    const bool use_bias_coop = has_bias && !use_mr && mask != nullptr && tuning_params.path == FA_COOPMAT1 && f32acc &&
                                !use_sparse && !kv_rows_in_shader && gqa_ratio == 1 && HSK <= 128 && HSV <= 128 &&
                                k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && mask->type == GGML_TYPE_F16 &&
                                mask->nb[1] == (size_t)KV * sizeof(ggml_fp16_t) && (KV % 4) == 0 &&
@@ -12083,14 +12099,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             GGML_LOG_INFO("ggml_vulkan: FA cooperative bias staging N=%u KV=%u heads=%u\n", N, KV, (uint32_t)neq2);
         }
     }
-    // FA_BIAS_FOLD: the table's MUL_MAT was not dispatched; with the cooperative staging the tiles compute the table
-    // from its inputs, otherwise the MUL_MAT runs here first
-    ggml_tensor * bias_fold = ctx->fused_fa_bias_fold;
-    GGML_ASSERT(bias_fold == nullptr || (bias_sub != nullptr && bias_fold == bias_sub->src[0]));
-    const bool use_bias_fold = bias_fold != nullptr && use_bias_coop && tuning_params.block_rows == GGML_VK_FA_BIAS_FOLD_ROWS;
+    // FA_BIAS_FOLD: the table's MUL_MAT was not dispatched; with the cooperative staging or the multi-row kernel the
+    // tiles compute the table from its inputs, otherwise the MUL_MAT runs here first
+    const bool use_bias_fold = bias_fold != nullptr &&
+                               ((use_bias_coop && tuning_params.block_rows == GGML_VK_FA_BIAS_FOLD_ROWS) || use_mr);
     if (use_bias_fold) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_FOLD;
         ctx->fa_bias_fold_count.fetch_add(1, std::memory_order_relaxed);
+        if (use_mr) {
+            ctx->fa_mr_bias_count.fetch_add(1, std::memory_order_relaxed);
+        }
         static const bool fa_bias_fold_log = [] {
             const char * e = getenv("GGML_VK_FA_BIAS_FOLD_LOG");
             return e != nullptr && atoi(e) != 0;
@@ -25737,6 +25755,24 @@ static uint64_t ggml_backend_vk_fa_bias_fold_fallback_count(ggml_backend_t backe
     return ctx->fa_bias_fold_fallback_count.load(std::memory_order_relaxed);
 }
 
+// whether a folded bias table from GGML_VK_FA_MR_BIAS_MIN_KV keys runs in the multi-row kernel (ggml_vk_flash_attn's routing)
+static bool ggml_backend_vk_fa_mr_bias_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    const bool radv_rdna3 = device->driver_id == vk::DriverId::eMesaRadv && device->architecture == vk_device_architecture::AMD_RDNA3;
+    const int mr_env = ggml_vk_fa_mr_env();
+    const char * vt_env = getenv("GGML_VK_FA_VT");
+    return ggml_backend_vk_fa_bias_fold_supported(backend) && (mr_env > 0 || (mr_env < 0 && radv_rdna3)) &&
+           (vt_env == nullptr || atoi(vt_env) != 0) && ggml_vk_fa_mr_subgroups_ok(device) &&
+           device->pipeline_dequant_f16_transpose_vt != nullptr;
+}
+
+static uint64_t ggml_backend_vk_fa_mr_bias_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->fa_mr_bias_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_get_rows_bcast_fusion_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -25844,6 +25880,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_bias_fold_fallback_count") == 0) {
         return (void *) ggml_backend_vk_fa_bias_fold_fallback_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_mr_bias_supported") == 0) {
+        return (void *) ggml_backend_vk_fa_mr_bias_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_mr_bias_count") == 0) {
+        return (void *) ggml_backend_vk_fa_mr_bias_count;
     }
     if (strcmp(name, "ggml_backend_vk_get_rows_bcast_fusion_count") == 0 && ggml_vk_get_rows_bcast_enabled()) {
         return (void *) ggml_backend_vk_get_rows_bcast_fusion_count;
