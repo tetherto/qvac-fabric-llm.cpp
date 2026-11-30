@@ -2736,6 +2736,25 @@ struct test_geglu_back : public test_case {
     }
 };
 
+using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
+using backend_supported_fn = bool (*)(ggml_backend_t);
+
+template <typename T>
+static T backend_proc(ggml_backend_t backend, const char * name) {
+    return (T) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
+}
+
+// backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
+// runs the fusion
+static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
+                                     bool & has_counter, bool & supported) {
+    auto counter = backend_proc<backend_counter_fn>(backend, counter_name);
+    auto support = backend_proc<backend_supported_fn>(backend, supported_name);
+    has_counter = counter != nullptr;
+    supported = support != nullptr && support(backend);
+    return counter != nullptr ? counter(backend) : 0;
+}
+
 // Adds producer to the test graph, then a CPY of new values into target, so target is written between the producer and
 // the reader the harness adds after it
 static void expand_overwrite(ggml_cgraph * gf, ggml_context * ctx, ggml_tensor * producer, ggml_tensor * target) {
@@ -2769,9 +2788,7 @@ struct test_get_rows_repeat : public test_case {
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn = uint64_t (*)(ggml_backend_t);
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_get_rows_bcast_fusion_count");
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_get_rows_bcast_fusion_count");
         has_fusion_counter = counter != nullptr;
         return counter != nullptr ? counter(backend) : 0;
     }
@@ -4972,25 +4989,6 @@ struct test_rms_norm_back : public test_case {
     }
 };
 
-using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
-using backend_supported_fn = bool (*)(ggml_backend_t);
-
-template <typename T>
-static T backend_proc(ggml_backend_t backend, const char * name) {
-    return (T) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
-}
-
-// backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
-// runs the fusion
-static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
-                                     bool & has_counter, bool & supported) {
-    auto counter = backend_proc<backend_counter_fn>(backend, counter_name);
-    auto support = backend_proc<backend_supported_fn>(backend, supported_name);
-    has_counter = counter != nullptr;
-    supported = support != nullptr && support(backend);
-    return counter != nullptr ? counter(backend) : 0;
-}
-
 // shapes the fused clip broadcasts (a one-row w, an f of size 1 in dim 2 or 3) and graphs it must leave as separate passes
 // (another reader of the L2_NORM, a SCALE with a bias)
 enum class l2_clip_variant { none, w_one_row, f_one_in_dim2, f_one_in_dim3, l2_reader, scale_bias };
@@ -6101,10 +6099,8 @@ struct test_short_conv_state : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn = uint64_t (*)(ggml_backend_t);
         const char * name = n_heads ? "ggml_backend_vk_short_conv_dyn_fusion_count" : "ggml_backend_vk_short_conv_state_add_fusion_count";
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, name);
+        auto counter = backend_proc<backend_counter_fn>(backend, name);
         has_fusion_counter = counter != nullptr;
         // the fused pass takes no buffer offsets, so it skips a state cell at an offset the device does not align
         state_cell_aligned = ggml_row_size(GGML_TYPE_F32, 3 * n_channels) % ggml_backend_get_alignment(backend) == 0;
@@ -15896,9 +15892,7 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     bool run_whole_graph() override { return sub_sinks; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn = uint64_t (*)(ggml_backend_t);
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_sub_fusion_count");
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_fa_bias_sub_fusion_count");
         has_fusion_counter = counter != nullptr;
         return counter != nullptr ? counter(backend) : 0;
     }
@@ -16292,14 +16286,8 @@ struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexe
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn = uint64_t (*)(ggml_backend_t);
-        using supported_fn = bool (*)(ggml_backend_t);
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_coop_count");
-        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_coop_supported");
-        has_fusion_counter = counter != nullptr;
-        supported = support != nullptr && support(backend);
-        return counter != nullptr ? counter(backend) : 0;
+        return backend_fusion_count(backend, "ggml_backend_vk_fa_bias_coop_count", "ggml_backend_vk_fa_bias_coop_supported",
+                                    has_fusion_counter, supported);
     }
 
     bool expect_fusion() override { return has_fusion_counter && supported; }
@@ -16348,17 +16336,10 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
     bool fallback() const { return kv % 4 != 0; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn = uint64_t (*)(ggml_backend_t);
-        using supported_fn = bool (*)(ggml_backend_t);
         const char * name = mr ? "ggml_backend_vk_fa_mr_bias_count" :
                             fallback() ? "ggml_backend_vk_fa_bias_fold_fallback_count" : "ggml_backend_vk_fa_bias_fold_count";
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, name);
-        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, mr ? "ggml_backend_vk_fa_mr_bias_supported" :
-                                                                                   "ggml_backend_vk_fa_bias_fold_supported");
-        has_fusion_counter = counter != nullptr;
-        supported = support != nullptr && support(backend);
-        return counter != nullptr ? counter(backend) : 0;
+        return backend_fusion_count(backend, name, mr ? "ggml_backend_vk_fa_mr_bias_supported" : "ggml_backend_vk_fa_bias_fold_supported",
+                                    has_fusion_counter, supported);
     }
 
     bool expect_fusion() override { return has_fusion_counter && supported; }
