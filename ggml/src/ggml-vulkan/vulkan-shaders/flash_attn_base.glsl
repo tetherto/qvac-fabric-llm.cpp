@@ -326,6 +326,11 @@ bool fa_mask_index(uint lin, out uint m_col) {
     return !KV_bounds_check || lin < KV;
 }
 
+// A bias index clamped into the table, as CUDA does: the contract excludes other values, but they must not read past it.
+uint32_t fa_bias_bin(const int32_t idx) {
+    return uint32_t(clamp(idx, 0, int32_t(BiasBins) - 1));
+}
+
 // Indexed bias of tile row r at mask column m_col, 0 for padding rows. With the GQA collapse the rows are Q heads.
 float fa_bias(const uint32_t r, const uint32_t m_col) {
     const bool gqa = p.gqa_ratio > 1;
@@ -335,7 +340,7 @@ float fa_bias(const uint32_t r, const uint32_t m_col) {
     }
     const uint32_t query = iq3 * p.nem1 + row;
     const uint32_t head  = gqa ? iq2 + r : iq2;
-    const uint32_t bin   = uint32_t(data_bias_idx[query * KV + m_col]);
+    const uint32_t bin   = fa_bias_bin(data_bias_idx[query * KV + m_col]);
     return data_bias_table[(query * p.neq2 + head) * BiasBins + bin];
 }
 

@@ -15275,6 +15275,118 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
     }
 };
 
+static size_t count_bit_differences(const float * a, const float * b, size_t n) {
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) {
+        d += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+    }
+    return d;
+}
+
+// the indexed-bias attention next to a reference attention on the same inputs, compared bit for bit on Vulkan
+struct test_flash_attn_ext_indexed_bias_self : public test_flash_attn_ext_indexed_bias {
+    ggml_tensor * candidate = nullptr;
+    ggml_tensor * reference = nullptr;
+
+    using test_flash_attn_ext_indexed_bias::test_flash_attn_ext_indexed_bias;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0;
+    }
+
+    double max_nmse_err() override { return 0.0; }
+
+    double err(const float * a, const float * b, size_t n) override { return (double) count_bit_differences(a, b, n); }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return {candidate, reference}; }
+
+    // flash attention over the candidate's q, k, v and sinks with this mask, plus table[indices] when table is set
+    ggml_tensor * attend(ggml_context * ctx, ggml_tensor * mask, ggml_tensor * table, ggml_tensor * indices) {
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, candidate->src[0], candidate->src[1], candidate->src[2], mask, nullptr,
+                                                     1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out, candidate->src[4]);
+        if (table != nullptr) {
+            ggml_flash_attn_ext_add_indexed_bias(out, table, indices);
+        }
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        return out;
+    }
+
+    virtual ggml_tensor * build_reference(ggml_context * ctx) = 0;
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        candidate = test_flash_attn_ext_indexed_bias::build_graph(ctx);
+        reference = build_reference(ctx);
+        ggml_set_name(reference, "reference");
+        ggml_set_output(candidate);
+        ggml_set_output(reference);
+        return ggml_add(ctx, candidate, reference);
+    }
+
+    static std::vector<int32_t> get_i32(ggml_context * ctx, const char * name) {
+        ggml_tensor * t = ggml_get_tensor(ctx, name);
+        std::vector<int32_t> v(ggml_nelements(t));
+        ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+        return v;
+    }
+
+    static void set_data(ggml_context * ctx, const char * name, const void * data) {
+        ggml_tensor * t = ggml_get_tensor(ctx, name);
+        ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+    }
+};
+
+// Bias indices outside the table, and the same indices clamped into it as a backend reads them. Some of the first query's
+// indices pass the end (still inside the buffer without a clamp); neg adds negative indices across all queries.
+static void make_bias_indices_out_of_range(std::vector<int32_t> & idx, std::vector<int32_t> & clamped, int64_t kv, int64_t n_bins,
+                                           bool neg) {
+    static constexpr int64_t past_end_stride = 5;
+    static constexpr int64_t past_end_span   = 4;
+    static constexpr size_t  neg_stride      = 7;
+    clamped = idx;
+    for (int64_t i = 0; i < kv; i += past_end_stride) {
+        idx[i] = (int32_t) (n_bins + (i / past_end_stride) % past_end_span);
+        clamped[i] = (int32_t) n_bins - 1;
+    }
+    for (size_t i = 0; neg && i < idx.size(); i += neg_stride) {
+        idx[i] = i % 2 == 0 ? INT32_MIN : -1 - (int32_t) (i % 3);
+        clamped[i] = 0;
+    }
+}
+
+// out-of-range bias indices read the nearest bin, as CUDA reads them, compared with the indices clamped on the host
+struct test_flash_attn_ext_indexed_bias_clamp : public test_flash_attn_ext_indexed_bias_self {
+    const bool neg;
+
+    test_flash_attn_ext_indexed_bias_clamp(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins, bool neg)
+        : test_flash_attn_ext_indexed_bias_self(128, nh, gqa, kv, nb, n_stream, n_bins), neg(neg) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + ",clamp=1,neg=" + std::to_string(neg);
+    }
+
+    ggml_tensor * build_reference(ggml_context * ctx) override {
+        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_set_name(indices, "indices_clamped");
+        return attend(ctx, candidate->src[3], candidate->src[6], indices);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
+        std::vector<int32_t> idx = get_i32(ctx, "indices");
+        std::vector<int32_t> clamped;
+        make_bias_indices_out_of_range(idx, clamped, kv, n_bins, neg);
+        set_data(ctx, "indices", idx.data());
+        set_data(ctx, "indices_clamped", clamped.data());
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -20614,6 +20726,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (size_t view_off : {4, 256}) {
         for (int64_t nb : {1, 65}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_view(view_off, nb));
+        }
+    }
+    for (int64_t nb : {1, 7, 65}) {
+        for (bool neg : {false, true}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_clamp(2, 3, 768, nb, 2, 17, neg));
         }
     }
     for (int64_t hs : {128, 256}) {
