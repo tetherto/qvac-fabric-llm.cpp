@@ -3850,12 +3850,8 @@ void ggml_cl_xmem_swapped_release_scratch(ggml_backend_opencl_context * backend_
     backend_ctx->xmem_swapped = ggml_cl_xmem_swapped_scratch();
 }
 
-static bool ggml_cl_xmem_grow_image(ggml_backend_opencl_context * backend_ctx, cl_mem & img, size_t & img_w, size_t & img_h,
-                                    cl_channel_type channel_type, size_t width, size_t height) {
-    if (img != nullptr && img_w >= width && img_h >= height) {
-        return true;
-    }
-    ggml_cl_xmem_release_mem(img);
+static cl_mem ggml_cl_xmem_create_image(ggml_backend_opencl_context * backend_ctx, cl_channel_type channel_type,
+                                        size_t width, size_t height) {
     cl_image_format fmt = {};
     fmt.image_channel_order = CL_RGBA;
     fmt.image_channel_data_type = channel_type;
@@ -3864,12 +3860,32 @@ static bool ggml_cl_xmem_grow_image(ggml_backend_opencl_context * backend_ctx, c
     desc.image_width = width;
     desc.image_height = height;
     cl_int err = CL_SUCCESS;
-    img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
-    if (err != CL_SUCCESS) {
-        img = nullptr;
+    cl_mem img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
+    return err == CL_SUCCESS ? img : nullptr;
+}
+
+static bool ggml_cl_xmem_grow_image(ggml_backend_opencl_context * backend_ctx, cl_mem & img, size_t & img_w, size_t & img_h,
+                                    cl_channel_type channel_type, size_t width, size_t height) {
+    if (img != nullptr && img_w >= width && img_h >= height) {
+        return true;
     }
-    img_w = img ? width : 0;
-    img_h = img ? height : 0;
+    // cover the old shape too so alternating wide and tall shapes do not reallocate on every call,
+    // fall back to the requested shape when the union does not fit
+    const size_t grown_w = MAX(width, img_w);
+    const size_t grown_h = MAX(height, img_h);
+    ggml_cl_xmem_release_mem(img);
+    img = ggml_cl_xmem_create_image(backend_ctx, channel_type, grown_w, grown_h);
+    img_w = grown_w;
+    img_h = grown_h;
+    if (img == nullptr && (grown_w != width || grown_h != height)) {
+        img = ggml_cl_xmem_create_image(backend_ctx, channel_type, width, height);
+        img_w = width;
+        img_h = height;
+    }
+    if (img == nullptr) {
+        img_w = 0;
+        img_h = 0;
+    }
     return img != nullptr;
 }
 

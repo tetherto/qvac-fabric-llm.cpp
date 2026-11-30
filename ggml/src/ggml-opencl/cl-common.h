@@ -201,7 +201,16 @@ struct ggml_cl_image2d {
             desc.image_width  = width;
             desc.image_height = height;
             cl_int err;
-            CL_CHECK((image = clCreateImage(context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err), err));
+            image = clCreateImage(context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
+            if (err != CL_SUCCESS && (width != w || height != h)) {
+                // the union of the old and new shape may not fit, try the requested shape alone
+                width  = w;
+                height = h;
+                desc.image_width  = width;
+                desc.image_height = height;
+                image = clCreateImage(context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
+            }
+            CL_CHECK(err);
         }
         return image;
     }
