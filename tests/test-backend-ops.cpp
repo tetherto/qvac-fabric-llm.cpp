@@ -15275,6 +15275,26 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
     }
 };
 
+// the indexed bias with default precision (F16 accumulation where a backend has it) or with ALiBi slopes
+struct test_flash_attn_ext_indexed_bias_params : public test_flash_attn_ext_indexed_bias {
+    const ggml_prec prec;
+    const float max_bias;
+
+    test_flash_attn_ext_indexed_bias_params(int64_t nb, ggml_prec prec, float max_bias)
+        : test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17), prec(prec), max_bias(max_bias) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + ",prec=" + std::to_string(prec) + ",max_bias=" + std::to_string(max_bias);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext_indexed_bias::build_graph(ctx);
+        memcpy(&out->op_params[1], &max_bias, sizeof(max_bias));
+        ggml_prec_set_acc(out, prec);
+        return out;
+    }
+};
+
 static size_t count_bit_differences(const float * a, const float * b, size_t n) {
     size_t d = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -15384,6 +15404,61 @@ struct test_flash_attn_ext_indexed_bias_clamp : public test_flash_attn_ext_index
         make_bias_indices_out_of_range(idx, clamped, kv, n_bins, neg);
         set_data(ctx, "indices", idx.data());
         set_data(ctx, "indices_clamped", clamped.data());
+    }
+};
+
+// the indexed bias against the dense fallback llama builds without it: the gathered bias plus the mask in F32, cast to
+// an F16 mask. Sums sit on f16 ties, at the ends of the f16 range and among the subnormals, so a bias that is not rounded
+// as the cast rounds changes the output bits.
+struct test_flash_attn_ext_indexed_bias_dense : public test_flash_attn_ext_indexed_bias_self {
+    static constexpr int64_t large_query_stride = 3;
+
+    test_flash_attn_ext_indexed_bias_dense(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins)
+        : test_flash_attn_ext_indexed_bias_self(128, nh, gqa, kv, nb, n_stream, n_bins) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + ",dense=1";
+    }
+
+    ggml_tensor * build_reference(ggml_context * ctx) override {
+        ggml_tensor * table   = candidate->src[6];
+        ggml_tensor * indices = candidate->src[7];
+        const int64_t n_head  = table->ne[1];
+        ggml_tensor * bias = ggml_get_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3)), indices);
+        bias = ggml_reshape_4d(ctx, bias, n_head, kv, nb, n_stream);
+        bias = ggml_cont(ctx, ggml_permute(ctx, bias, 2, 0, 1, 3));
+        ggml_tensor * mask = ggml_add(ctx, bias, ggml_cast(ctx, candidate->src[3], GGML_TYPE_F32));
+        return attend(ctx, ggml_cast(ctx, mask, GGML_TYPE_F16), nullptr, nullptr);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
+        static const float mask_values[] = { 0.0f, 0.0f, 1.0f, -1.0f, 0.5f, 2.0f, -0.75f, 1.5f, -INFINITY };
+        // f16 ulps are 2^-11 at 1 and 2^-12 at 0.5, so these land on ties and odd halves; the rest give subnormal sums
+        static const float small_values[] = { 0x1p-11f, 3*0x1p-11f, -0x1p-11f, 5*0x1p-12f, 0x1p-12f, -3*0x1p-12f, 0x1p-13f,
+                                              3.0e-5f, -4.5e-6f, 1.0e-7f, 2.9e-8f, 0.1f, -0.3f, 0.0f };
+        // 65504 is the largest f16 and a sum from 65520 up rounds to inf, so only the negative end reaches it
+        static const float large_values[] = { 65500.0f, 65510.0f, -65500.0f, -65530.0f, 1000.5f, -2047.75f };
+        std::mt19937 gen(0xF16);
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> mh(ggml_nelements(m));
+        std::uniform_int_distribution<size_t> pick_mask(0, std::size(mask_values) - 1);
+        for (auto & h : mh) {
+            h = ggml_fp32_to_fp16(mask_values[pick_mask(gen)]);
+        }
+        set_data(ctx, "m", mh.data());
+
+        ggml_tensor * table = ggml_get_tensor(ctx, "table");
+        const size_t per_query = (size_t) (table->ne[0]*table->ne[1]);
+        std::vector<float> tv(ggml_nelements(table));
+        std::uniform_int_distribution<size_t> pick_small(0, std::size(small_values) - 1);
+        std::uniform_int_distribution<size_t> pick_large(0, std::size(large_values) - 1);
+        for (size_t i = 0; i < tv.size(); ++i) {
+            const bool large = (i / per_query) % large_query_stride == large_query_stride - 1;
+            tv[i] = large ? large_values[pick_large(gen)] : small_values[pick_small(gen)];
+        }
+        set_data(ctx, "table", tv.data());
     }
 };
 
@@ -20729,10 +20804,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     for (int64_t nb : {1, 7, 65}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_params(nb, GGML_PREC_DEFAULT, 0.0f));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_params(nb, GGML_PREC_F32, 8.0f));
         for (bool neg : {false, true}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_clamp(2, 3, 768, nb, 2, 17, neg));
         }
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_dense(2, 1, 768, nb, 2, 17));
     }
+    // Inkling 2 Mini's prefill shape, where the dense fallback's bytes match (a decode row runs another tile shape)
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_dense(8, 3, 1536, 512, 1, 1025));
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(hs, 2, 3, 1000, nb, 2, 17));
