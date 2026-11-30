@@ -2763,6 +2763,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         bool disable_robustness = false, bool require_full_subgroups = false, uint32_t required_subgroup_size = 0,
         bool create_aligned = true, bool pin_subgroup_to_warp = false
     ) {
+        // Non-ID matmul pipelines also bind the bias and the residual of a fused epilogue (mul_mm.comp).
+        if (!key.mul_mat_id) {
+            param_count += 2;
+        }
         auto& vec = device->pipeline_matmul[key];
         const bool first_call = vec.empty();
         for (size_t i = 0; i < tile_configs.size(); i++) {
@@ -7144,8 +7148,11 @@ void ggml_vk_matmul(
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes) {
+        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes,
+        vk_subbuffer fuse_bias, uint32_t fusion_flags, vk_subbuffer fuse_residual) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
+    // The epilogue runs in the store of the tile, so it needs the whole K sum in one dispatch.
+    GGML_ASSERT(fusion_flags == 0 || split_k == 1);
     if (split_k == 1) {
         // a small tile can still produce more workgroups than the device allows on the n axis:
         // split the dispatch into n-chunks, shifting the B and D column windows
@@ -7168,8 +7175,21 @@ void ggml_vk_matmul(
             while (base_work_group_z < batch) {
                 uint32_t groups_z = std::min(batch - base_work_group_z, ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 
-                const vk_mat_mat_push_constants pc = { m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, uint32_t(padded_n - n_base) };
-                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
+                const vk_mat_mat_push_constants pc = { m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, uint32_t(padded_n - n_base), fusion_flags };
+                if (pipeline->parameter_count == 5) {
+                    vk_subbuffer bias_buf = (fusion_flags & MM_EPILOGUE_BIAS) != 0 ? fuse_bias : d_chunk;
+                    vk_subbuffer res_chunk = d_chunk;
+                    if ((fusion_flags & MM_EPILOGUE_RESIDUAL) != 0) {
+                        // laid out like D: shifted with it
+                        res_chunk = fuse_residual;
+                        res_chunk.offset += n_base * d_col_bytes;
+                        res_chunk.size   -= n_base * d_col_bytes;
+                    }
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, bias_buf, res_chunk }, pc, { m, n_chunk, groups_z });
+                } else {
+                    GGML_ASSERT(fusion_flags == 0);
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
+                }
                 base_work_group_z += groups_z;
             }
         }
@@ -7194,7 +7214,11 @@ void ggml_vk_matmul(
 
         const vk_mat_mat_push_constants pc1 = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n };
         // Make sure enough workgroups get assigned for split k to work
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
+        if (pipeline->parameter_count == 5) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer, split_k_buffer, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, split_k_buffer }, pc1, { (CEIL_DIV(m, pipeline->wg_denoms[0]) * pipeline->wg_denoms[0]) * split_k, n, groups_z });
+        }
         base_work_group_z += groups_z;
     }
     ggml_vk_sync_buffers(ctx, subctx);
@@ -7927,7 +7951,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
-    if (!quantize_y && !qx_needs_dequant && src0->type == GGML_TYPE_Q8_0 && y_f32_kernel) {
+    // A fused epilogue (see ggml_vk_can_fuse_mm_epilogue) exists in the plain mul_mm pipelines only, and needs the
+    // whole K sum in one dispatch: no Q8_0 hot pipeline and no split-k.
+    const uint32_t mm_epilogue_flags = ctx->mm_epilogue_flags;
+    if (mm_epilogue_flags == 0 && !quantize_y && !qx_needs_dequant && src0->type == GGML_TYPE_Q8_0 && y_f32_kernel) {
         const bool bk64_f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0->type, GGML_TYPE_F32, (ggml_prec)dst->op_params[0]);
         vk_pipeline hot_pipeline = ggml_vk_get_q8_0_bk64_pipeline(ctx, ne01, ne11, ne10, ne12*ne13, aligned, bk64_f16acc);
         if (hot_pipeline != nullptr) {
@@ -7946,7 +7973,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
     const uint64_t d_ne = ggml_nelements(dst);
 
-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, src0->type);
+    const uint32_t split_k = mm_epilogue_flags != 0 ? 1 : ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, src0->type);
 
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
@@ -8161,6 +8188,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         : (uint64_t)src1->nb[1];
 
     // compute
+    GGML_ASSERT(mm_epilogue_flags == 0 || (!do_tiling && !quantize_y && !tbq_qjl_pass));
     if (do_tiling) {
         ggml_type a_type = qx_needs_dequant ? f16_type : src0->type;
         ggml_type b_type = quantize_y ? GGML_TYPE_Q8_1 : (y_f32_kernel ? GGML_TYPE_F32 : f16_type);
@@ -8183,7 +8211,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ne01, ne11, ne10,
             ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
             split_k, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-            b_col_bytes, (uint64_t)dst->nb[1]
+            b_col_bytes, (uint64_t)dst->nb[1],
+            mm_epilogue_flags != 0 ? ggml_vk_tensor_subbuffer(ctx, ctx->mm_epilogue_bias) : vk_subbuffer{},
+            mm_epilogue_flags,
+            (mm_epilogue_flags & MM_EPILOGUE_RESIDUAL) != 0 ? ggml_vk_tensor_subbuffer(ctx, ctx->mm_epilogue_residual) : vk_subbuffer{}
         );  // NOLINT
 
         // TBQ3_0 / TBQ4_0 QJL (Stage 2) correction pass.
@@ -9086,9 +9117,15 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                !ggml_is_tbq_or_pq_64(src0->type) &&
                (!ggml_is_quantized(src0->type) || ggml_vk_dim01_contiguous(src0))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
+    } else if (ctx->mm_epilogue_flags != 0) {
+        // MUL_MAT + ADD(bias) [+ GELU_ERF | + ADD(residual)]: one GEMM writes the last fused node.
+        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, cgraph->nodes[node_idx + ctx->num_additional_fused_ops], false);
     } else {
         ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
     }
+    ctx->mm_epilogue_flags = 0;
+    ctx->mm_epilogue_bias = nullptr;
+    ctx->mm_epilogue_residual = nullptr;
 }
 
 // scale (optional): the router weights of a fused MUL_MAT_ID+MUL; dst is then the MUL's destination
@@ -17219,6 +17256,106 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
            ggml_are_same_shape(scale_in->src[0], scale_out);
 }
 
+// True when the memory of a and b overlaps. The graph allocator may place a fused node's output in the memory of a
+// GEMM operand whose last reader, in unfused order, is the MUL_MAT: one fused dispatch would then overwrite the operand
+// while other workgroups still read it.
+static bool ggml_vk_mm_epilogue_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->buffer == nullptr || a->buffer != b->buffer || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const uint8_t * a0 = (const uint8_t *) a->data;
+    const uint8_t * b0 = (const uint8_t *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+static bool ggml_vk_mm_epilogue_enabled() {
+    static const bool enabled = getenv("GGML_VK_DISABLE_MM_EPILOGUE") == nullptr;
+    return enabled;
+}
+
+// MUL_MAT + ADD(bias over ne0) [+ GELU_ERF | + ADD(residual)] as one GEMM: the adds and the GELU run in the
+// mul_mm store. Returns the MM_EPILOGUE_* flags, 0 if the pattern does not apply. Only shapes that ggml_vk_mul_mat
+// sends to ggml_vk_mul_mat_q_f16 with a plain mul_mm pipeline are taken; mat-vec shapes keep the MUL_MAT_ADD fusion.
+static uint32_t ggml_vk_can_fuse_mm_epilogue(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool with_gelu,
+                                             bool with_residual = false) {
+    if (with_residual) {
+        // MUL_MAT + ADD(bias) + ADD(residual): the residual is a whole tensor laid out like the output
+        if (node_idx + 2 >= cgraph->n_nodes || !ggml_vk_can_fuse_mm_epilogue(ctx, cgraph, node_idx, false)) {
+            return 0;
+        }
+        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * res_add = cgraph->nodes[node_idx + 2];
+        if (res_add->op != GGML_OP_ADD || (res_add->src[0] != add && res_add->src[1] != add) ||
+            !ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+            return 0;
+        }
+        const ggml_tensor * residual = res_add->src[0] == add ? res_add->src[1] : res_add->src[0];
+        if (residual->type != GGML_TYPE_F32 || res_add->type != GGML_TYPE_F32 || !ggml_is_contiguous(residual) ||
+            !ggml_is_contiguous(res_add) || !ggml_are_same_shape(residual, add) || !ggml_are_same_shape(res_add, add) ||
+            get_misalign_bytes(ctx, residual) != 0) {
+            return 0;
+        }
+        const ggml_tensor * mul = cgraph->nodes[node_idx];
+        if (ggml_vk_mm_epilogue_overlaps(res_add, mul->src[0]) || ggml_vk_mm_epilogue_overlaps(res_add, mul->src[1])) {
+            return 0;
+        }
+        return MM_EPILOGUE_BIAS | MM_EPILOGUE_RESIDUAL;
+    }
+    if (!ggml_vk_mm_epilogue_enabled() || ctx->device->coopmat2 || ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        return 0;
+    }
+    if (node_idx + (with_gelu ? 2 : 1) >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+    if (mul->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
+        return 0;
+    }
+    if (with_gelu) {
+        const ggml_tensor * gelu = cgraph->nodes[node_idx + 2];
+        if (gelu->op != GGML_OP_UNARY || ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU_ERF ||
+            gelu->src[0] != add || gelu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gelu) ||
+            !ggml_are_same_shape(gelu, add)) {
+            return 0;
+        }
+        if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY })) {
+            return 0;
+        }
+    } else if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+        return 0;
+    }
+    const ggml_tensor * src0 = mul->src[0];
+    const ggml_tensor * src1 = mul->src[1];
+    if (add->src[0] != mul && add->src[1] != mul) {
+        return 0;
+    }
+    const ggml_tensor * bias = add->src[0] == mul ? add->src[1] : add->src[0];
+    if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || bias->ne[0] != mul->ne[0] ||
+        ggml_nelements(bias) != bias->ne[0] || get_misalign_bytes(ctx, bias) != 0) {
+        return 0;
+    }
+    if (mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) ||
+        !ggml_is_contiguous(add) || !ggml_are_same_shape(mul, add)) {
+        return 0;
+    }
+    if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16) ||
+        (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16)) {
+        return 0;
+    }
+    // the GEMM branch of ggml_vk_mul_mat: not the M split, FWHT, mat-vec or transposed mat-vec routes
+    if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange ||
+        ggml_vk_can_use_fwht(ctx, src1, mul) || mul->ne[1] <= 1 ||
+        (mul->ne[1] <= mul_mat_vec_max_cols && src1->ne[2] * src1->ne[3] == 1)) {
+        return 0;
+    }
+    const ggml_tensor * last = cgraph->nodes[node_idx + (with_gelu ? 2 : 1)];
+    if (ggml_vk_mm_epilogue_overlaps(last, src0) || ggml_vk_mm_epilogue_overlaps(last, src1)) {
+        return 0;
+    }
+    return MM_EPILOGUE_BIAS | (with_gelu ? MM_EPILOGUE_GELU_ERF : 0);
+}
+
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
@@ -18482,6 +18619,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_concat_tail = -1;
         ctx->fused_ssm_conv_direct = -1;
         ctx->fused_extra_srcs[0] = ctx->fused_extra_srcs[1] = nullptr;
+        ctx->mm_epilogue_flags = 0;
+        ctx->mm_epilogue_bias = nullptr;
+        ctx->mm_epilogue_residual = nullptr;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
@@ -18489,6 +18629,30 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (uint32_t f = ggml_vk_can_fuse_mm_epilogue(ctx, cgraph, i, false, true)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->mm_epilogue_flags = f;
+                ctx->mm_epilogue_bias = cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] ? cgraph->nodes[i + 1]->src[1] : cgraph->nodes[i + 1]->src[0];
+                ctx->mm_epilogue_residual = cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1] ? cgraph->nodes[i + 2]->src[1] : cgraph->nodes[i + 2]->src[0];
+                fusion_string = "MUL_MAT_ADD_ADD_GEMM";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
+                op_srcs_fused_elementwise[2] = true;
+            } else if (uint32_t f = ggml_vk_can_fuse_mm_epilogue(ctx, cgraph, i, true)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->mm_epilogue_flags = f;
+                ctx->mm_epilogue_bias = cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] ? cgraph->nodes[i + 1]->src[1] : cgraph->nodes[i + 1]->src[0];
+                fusion_string = "MUL_MAT_ADD_GELU_ERF";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
+                op_srcs_fused_elementwise[2] = true;
+            } else if (uint32_t f = ggml_vk_can_fuse_mm_epilogue(ctx, cgraph, i, false)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->mm_epilogue_flags = f;
+                ctx->mm_epilogue_bias = cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] ? cgraph->nodes[i + 1]->src[1] : cgraph->nodes[i + 1]->src[0];
+                fusion_string = "MUL_MAT_ADD_GEMM";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
@@ -18879,6 +19043,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 {
     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+    // A MUL_MAT whose epilogue may fuse the following ADD(bias) + GELU_ERF or + ADD: keep the GEMM operands allocated
+    // until the last node of the chain, so the fused output never takes their memory (see
+    // ggml_vk_mm_epilogue_overlaps). Lifetimes only: the node order is not changed, so this runs before the
+    // optimize switch below.
+    if (params && params->add_alloc_dep && ggml_vk_mm_epilogue_enabled() && !ctx->device->disable_fusion) {
+        for (int i = 0; i + 2 < graph->n_nodes; ++i) {
+            ggml_tensor * mul = graph->nodes[i];
+            ggml_tensor * add = graph->nodes[i + 1];
+            ggml_tensor * next = graph->nodes[i + 2];
+            if (mul->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul)) {
+                continue;
+            }
+            const bool gelu = next->op == GGML_OP_UNARY && ggml_get_unary_op(next) == GGML_UNARY_OP_GELU_ERF && next->src[0] == add;
+            const bool residual = next->op == GGML_OP_ADD && (next->src[0] == add || next->src[1] == add);
+            if (!gelu && !residual) {
+                continue;  // MUL_MAT + ADD alone: the ADD is computed in place of the MUL_MAT result
+            }
+            for (ggml_tensor * src : { mul->src[0], mul->src[1] }) {
+                if (src) {
+                    params->add_alloc_dep(params->user_data, src, next);
+                }
+            }
+        }
+    }
 
     if (ctx->device->disable_graph_optimize) {
         return;

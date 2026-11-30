@@ -1241,6 +1241,9 @@ struct vk_mat_mat_qjl_push_constants {
     uint32_t padded_N;
 };
 
+#define MM_EPILOGUE_BIAS     0x1u
+#define MM_EPILOGUE_GELU_ERF 0x2u
+#define MM_EPILOGUE_RESIDUAL 0x4u
 #define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
 
 #define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
@@ -1655,6 +1658,10 @@ struct ggml_backend_vk_context {
     int fused_ssm_conv_direct {-1};  // current SSM_CONV (+SILU) runs direct (index into ssm_conv_direct_matches)
     // set while the current node is a direct conv: srcs read outside node->src (x, state) for the sync tracking
     const ggml_tensor * fused_extra_srcs[2] {};
+    // Set by the fusion pass for a MUL_MAT + ADD(bias) [+ GELU_ERF | + ADD(residual)] that runs as one GEMM.
+    uint32_t mm_epilogue_flags {};
+    const ggml_tensor * mm_epilogue_bias {};
+    const ggml_tensor * mm_epilogue_residual {};
     bool fused_fwht_signed {};
     std::atomic<uint64_t> fwht_fusion_count {};
 
