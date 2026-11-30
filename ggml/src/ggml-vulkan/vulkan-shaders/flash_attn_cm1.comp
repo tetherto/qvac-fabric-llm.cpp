@@ -119,8 +119,8 @@ const uint32_t FOLD_K4 = FOLD_K / 4;
 const uint32_t FOLD_TILES = 5;
 const uint32_t FOLD_WIN = FOLD_TILES * MatBr;
 const uint32_t FOLD_STRIDE4 = FOLD_WIN / 4 + 1;
-shared FLOAT_TYPEV4 fold_r[Br * FOLD_K4];
-shared uvec2 fold_bounds[row_split];
+shared FLOAT_TYPEV4 fold_r[BIAS_FOLD ? Br * FOLD_K4 : 1];
+shared uvec2 fold_bounds[BIAS_FOLD ? row_split : 1];
 
 void fa_fold_load_rows(const uint32_t tid) {
     for (uint32_t idx = tid; idx < Br * FOLD_K4; idx += gl_WorkGroupSize.x) {

@@ -1838,6 +1838,8 @@ static constexpr uint32_t GGML_VK_FA_BINDING_COUNT = 12;
 // FA_FLAG_BIAS_FOLD: the table MUL_MAT's K (flash_attn_cm1.comp FOLD_K) and tile rows (one WMMA of 16 query rows)
 static constexpr int64_t  GGML_VK_FA_BIAS_FOLD_K    = 16;
 static constexpr uint32_t GGML_VK_FA_BIAS_FOLD_ROWS = 16;
+// tile columns whose sfsh and kvsh hold the fold's table window and weights (flash_attn_cm1.comp FOLD_WIN)
+static constexpr uint32_t GGML_VK_FA_BIAS_FOLD_COLS = 64;
 // attention with fewer query rows takes the GQA collapse, never the cooperative staging
 static constexpr int64_t  GGML_VK_FA_BIAS_FOLD_MIN_ROWS = 9;
 // the multi-row kernel takes a folded bias from this many keys (Inkling 2 at 512 keys: no faster than coopmat1)
@@ -11581,7 +11583,8 @@ bool ggml_vk_flash_attn_scalar_shmem_support(const vk_device& device, const vk_f
     return supported;
 }
 
-bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type, ggml_type v_type, uint32_t qjl_quant_k, bool qjl_full_proj) {
+// variant_size: shared arrays only some variants declare, such as the bias fold's
+bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type, ggml_type v_type, uint32_t qjl_quant_k, bool qjl_full_proj, uint32_t variant_size) {
     GGML_UNUSED(v_type);
     // Needs to be kept up to date on shader changes
     const uint32_t Br = params.block_rows;
@@ -11627,7 +11630,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t qjl_proj = qjl_quant_k ? Br * qjl_proj_k * sizeof(float) : 0;
     const uint32_t qjl_corr = (qjl_quant_k && params.path == FA_COOPMAT2) ? Br * Bc * sizeof(float) : 0;
 
-    const uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + v_visible + qjl_proj + qjl_corr;
+    const uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + v_visible + qjl_proj + qjl_corr + variant_size;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
     VK_LOG_DEBUG("ggml_vk_flash_attn_coopmat_shmem_support(HSK=" << hsk << ", HSV=" << hsv << ", f32acc=" << f32acc << ", qjl_quant_k=" << qjl_quant_k << ", qjl_full_proj=" << qjl_full_proj << ", total_size=" << total_size << ", supported=" << supported);
@@ -11734,6 +11737,13 @@ static bool ggml_vk_fa_mr_subgroups_ok(const vk_device & device) {
            device->subgroup_clustered && device->subgroup_vote;
 }
 
+// the bias fold's own shared arrays in flash_attn_cm1.comp: fold_r (f16 vec4 rows) and fold_bounds (a uvec2 per row split)
+static uint32_t ggml_vk_fa_bias_fold_shmem(const vk_fa_tuning_params & params) {
+    const uint32_t fold_r      = params.block_rows * (GGML_VK_FA_BIAS_FOLD_K / 4) * 4 * sizeof(ggml_fp16_t);
+    const uint32_t fold_bounds = params.block_cols / 16 * 2 * sizeof(uint32_t);
+    return fold_r + fold_bounds;
+}
+
 // GGML_VK_FA_BIAS_COOP: unset = on for the coopmat1 kernel on RADV RDNA3 (where it was measured), 1 = on for every
 // coopmat1 device, 0 = off
 static bool ggml_vk_fa_bias_coop_enabled(const vk_device & device) {
@@ -11744,6 +11754,14 @@ static bool ggml_vk_fa_bias_coop_enabled(const vk_device & device) {
     const bool radv_rdna3 = device->driver_id == vk::DriverId::eMesaRadv &&
                             device->architecture == vk_device_architecture::AMD_RDNA3;
     return env > 0 || (env < 0 && radv_rdna3);
+}
+
+// whether the cooperative staging's tiles can compute a folded table: its window fits these tiles' scratch and the
+// fold's own arrays fit shared memory beside the kernel's
+static bool ggml_vk_fa_bias_fold_fits(const vk_device & device, const vk_fa_tuning_params & params, uint32_t hsk, uint32_t hsv) {
+    return params.block_rows == GGML_VK_FA_BIAS_FOLD_ROWS && params.block_cols == GGML_VK_FA_BIAS_FOLD_COLS &&
+           ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, true, GGML_TYPE_F16, GGML_TYPE_F16, 0, false,
+                                                    ggml_vk_fa_bias_fold_shmem(params));
 }
 
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
@@ -12102,7 +12120,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // FA_BIAS_FOLD: the table's MUL_MAT was not dispatched; with the cooperative staging or the multi-row kernel the
     // tiles compute the table from its inputs, otherwise the MUL_MAT runs here first
     const bool use_bias_fold = bias_fold != nullptr &&
-                               ((use_bias_coop && tuning_params.block_rows == GGML_VK_FA_BIAS_FOLD_ROWS) || use_mr);
+                               (use_mr || (use_bias_coop && ggml_vk_fa_bias_fold_fits(ctx->device, tuning_params, HSK, HSV)));
     if (use_bias_fold) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_FOLD;
         ctx->fa_bias_fold_count.fetch_add(1, std::memory_order_relaxed);
@@ -25853,15 +25871,21 @@ static uint64_t ggml_backend_vk_fa_bias_sub_fusion_count(ggml_backend_t backend)
     return ctx->fa_bias_sub_fusion_count.load(std::memory_order_relaxed);
 }
 
+// the tuning of the prefill attention the bias hooks below ask about: head size 128, 512 rows, 1536 keys, f16 K/V
+static constexpr uint32_t vk_fa_bias_probe_head_size = 128;
+
+static vk_fa_tuning_params ggml_vk_fa_bias_probe_params(const vk_device & device) {
+    constexpr uint32_t rows = 512;
+    constexpr uint32_t kv   = 1536;
+    return get_fa_tuning_params(device, vk_fa_bias_probe_head_size, vk_fa_bias_probe_head_size, rows, kv, GGML_TYPE_F16,
+                                GGML_TYPE_F16, true);
+}
+
 // whether prefill attention with an indexed bias, f16 K/V and f32 accumulation stages the bias with vector loads
 static bool ggml_backend_vk_fa_bias_coop_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
-    constexpr uint32_t head_size = 128;
-    constexpr uint32_t rows      = 512;
-    constexpr uint32_t kv        = 1536;
     const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
-    return ggml_vk_fa_bias_coop_enabled(device) &&
-           get_fa_tuning_params(device, head_size, head_size, rows, kv, GGML_TYPE_F16, GGML_TYPE_F16, true).path == FA_COOPMAT1;
+    return ggml_vk_fa_bias_coop_enabled(device) && ggml_vk_fa_bias_probe_params(device).path == FA_COOPMAT1;
 }
 
 static uint64_t ggml_backend_vk_fa_bias_coop_count(ggml_backend_t backend) {
@@ -25874,7 +25898,8 @@ static uint64_t ggml_backend_vk_fa_bias_coop_count(ggml_backend_t backend) {
 static bool ggml_backend_vk_fa_bias_fold_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
-    return ggml_vk_fa_bias_fold_enabled(device) && ggml_backend_vk_fa_bias_coop_supported(backend);
+    return ggml_vk_fa_bias_fold_enabled(device) && ggml_backend_vk_fa_bias_coop_supported(backend) &&
+           ggml_vk_fa_bias_fold_fits(device, ggml_vk_fa_bias_probe_params(device), vk_fa_bias_probe_head_size, vk_fa_bias_probe_head_size);
 }
 
 static uint64_t ggml_backend_vk_fa_bias_fold_count(ggml_backend_t backend) {
