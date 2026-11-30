@@ -2712,6 +2712,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
+    ggml_gallocr_set_device_alloc_deps(sched->galloc, false);
     sched->op_offload = op_offload;
 
     ggml_backend_sched_reset(sched);
