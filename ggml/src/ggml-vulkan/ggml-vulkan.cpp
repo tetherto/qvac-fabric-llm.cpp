@@ -20568,18 +20568,6 @@ static bool ggml_vk_loop_ctrl_supported(const ggml_backend_vk_context * ctx) {
            ctx->device->pipeline_loop_ctrl_down_f32 != nullptr && ctx->device->pipeline_loop_ctrl_up_f32 != nullptr;
 }
 
-static bool ggml_vk_loop_ctrl_ops_match(const struct ggml_cgraph * cgraph, int node_idx) {
-    if (node_idx < 0 || node_idx + loop_ctrl_nodes > cgraph->n_nodes) {
-        return false;
-    }
-    for (int k = 0; k < loop_ctrl_nodes; ++k) {
-        if (cgraph->nodes[node_idx + k]->op != loop_ctrl_pattern.begin()[k]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // the edges of the block: the CONCAT joins the reshaped cur and msg, the gate feeds both projections, the mix combines them
 static bool ggml_vk_loop_ctrl_edges_ok(ggml_tensor * const * nd) {
     const ggml_tensor * cur = nd[0]->src[0]->src[0];
@@ -20629,7 +20617,7 @@ static bool ggml_vk_loop_ctrl_grid_ok(const vk_device & device, ggml_tensor * co
 
 // the block at node_idx as graph_optimize can see it: no address or context state beyond the device support
 static bool ggml_vk_loop_ctrl_block_ok(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
-    if (!ggml_vk_loop_ctrl_supported(ctx) || !ggml_vk_loop_ctrl_ops_match(cgraph, node_idx)) {
+    if (!ggml_vk_loop_ctrl_supported(ctx) || !ggml_vk_ops_match(cgraph, node_idx, loop_ctrl_pattern, 0, loop_ctrl_nodes)) {
         return false;
     }
     ggml_tensor * const * nd = cgraph->nodes + node_idx;
@@ -22565,11 +22553,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
         };
 
-        // the n nodes of a one-pass block (depth mix, L2 clip) at first_unused in graph order, after the ready window nodes
-        auto const &keep_fused_block = [&](int n) {
+        // the n nodes of a fused block (depth mix, L2 clip, loop controller) at first_unused in graph order, after the ready
+        // window nodes; also_written is a block node the fused passes write besides the last one, so it gets its own memory
+        auto const &keep_fused_block = [&](int n, ggml_tensor * also_written = nullptr) {
             ggml_tensor ** block = graph->nodes + first_unused;
             ggml_tensor *  out   = block[n - 1];
             schedule_ready_nodes(first_unused + n);
+            if (also_written != nullptr && params && params->add_alloc_dep) {
+                params->add_alloc_dep(params->user_data, also_written, out);
+            }
             for (int k = 0; k < n; ++k) {
                 // the fused pass reads the block's inputs while it writes the last node
                 for (uint32_t s = 0; s < GGML_MAX_SRC && params && params->add_alloc_dep; ++s) {
@@ -22591,35 +22583,6 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
         };
 
-        // the n nodes of the loop controller block at first_unused in graph order, after the ready window nodes
-        auto const &keep_loop_ctrl = [&]() {
-            ggml_tensor ** block = graph->nodes + first_unused;
-            ggml_tensor *  out   = block[loop_ctrl_out_node];
-            schedule_ready_nodes(first_unused + loop_ctrl_nodes);
-            // the fused passes read cur, msg and the weights while they write the gate and the mix: the gate must not
-            // share memory with the mix
-            if (params && params->add_alloc_dep) {
-                params->add_alloc_dep(params->user_data, block[loop_ctrl_gate_node], out);
-            }
-            for (int k = 0; k < loop_ctrl_nodes; ++k) {
-                for (uint32_t s = 0; s < GGML_MAX_SRC && params && params->add_alloc_dep; ++s) {
-                    ggml_tensor * src = block[k]->src[s];
-                    if (src == nullptr || std::find(block, block + loop_ctrl_nodes, src) != block + loop_ctrl_nodes) {
-                        continue;
-                    }
-                    params->add_alloc_dep(params->user_data, src, out);
-                    if (src->view_src != nullptr) {
-                        params->add_alloc_dep(params->user_data, src->view_src, out);
-                    }
-                }
-                new_order.push_back(block[k]);
-                used_node_set.insert(block[k]);
-                used[first_unused + k] = true;
-            }
-            while (first_unused < graph->n_nodes && used[first_unused]) {
-                first_unused++;
-            }
-        };
 
         // the deferred head nodes of a block, now in front of its conv
         auto const &push_short_conv_state_head = [&](int start) {
@@ -22762,7 +22725,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (is_loop_ctrl_block(first_unused)) {
-            keep_loop_ctrl();
+            keep_fused_block(loop_ctrl_nodes, graph->nodes[first_unused + loop_ctrl_gate_node]);
             continue;
         }
         if (int control_mix_idx[CONTROL_MIX_NODES]; control_mix_block(first_unused, control_mix_idx)) {
