@@ -177,6 +177,12 @@ cmake --build build -j --config Release
 
 ## Core ML support
 
+`whisper_fit_params` includes a detected Core ML encoder sidecar in its host-memory
+estimate alongside ggml fallback buffers. It charges the larger of the compiled
+weight file and expanded FP16 encoder weights, plus I/O, a load transient and a
+margin. An unreadable `weights/weight.bin` or separate Core ML and ggml memory
+pools returns `coreml-memory-estimate-unavailable` instead of a fit verdict.
+
 `whisper_encoder_on_coreml(ctx)` reports whether the default state loaded a
 Core ML encoder. It returns `false` for null or weight-only contexts and builds
 without Core ML. This is separate from `whisper_get_primary_backend_name`,
