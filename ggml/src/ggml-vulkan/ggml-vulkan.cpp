@@ -2239,8 +2239,7 @@ static bool ggml_vk_is_radv_rdna3(const vk_device & device) {
 
 // RDNA4 without VK_EXT_shader_float8 is classified as RDNA3; the device name tells GFX11 apart.
 static bool ggml_vk_is_radv_gfx11(const vk_device & device) {
-    const std::string device_name = device->properties.deviceName.data();
-    return ggml_vk_is_radv_rdna3(device) && device_name.find("GFX11") != std::string::npos;
+    return ggml_vk_is_radv_rdna3(device) && strstr(device->properties.deviceName.data(), "GFX11") != nullptr;
 }
 
 // GGML_VK_MMVQ_WIDE=0 keeps 9-16 column dense mat-muls off the mat-vec.
@@ -11744,16 +11743,14 @@ static uint32_t ggml_vk_fa_bias_fold_shmem(const vk_fa_tuning_params & params) {
     return fold_r + fold_bounds;
 }
 
-// GGML_VK_FA_BIAS_COOP: unset = on for the coopmat1 kernel on RADV RDNA3 (where it was measured), 1 = on for every
+// GGML_VK_FA_BIAS_COOP: unset = on for the coopmat1 kernel on RADV GFX11 (where it was measured), 1 = on for every
 // coopmat1 device, 0 = off
 static bool ggml_vk_fa_bias_coop_enabled(const vk_device & device) {
     static const int env = [] {
         const char * e = getenv("GGML_VK_FA_BIAS_COOP");
         return e ? atoi(e) : -1;
     }();
-    const bool radv_rdna3 = device->driver_id == vk::DriverId::eMesaRadv &&
-                            device->architecture == vk_device_architecture::AMD_RDNA3;
-    return env > 0 || (env < 0 && radv_rdna3);
+    return env > 0 || (env < 0 && ggml_vk_is_radv_gfx11(device));
 }
 
 // whether the cooperative staging's tiles can compute a folded table: its window fits these tiles' scratch and the
@@ -25918,10 +25915,9 @@ static uint64_t ggml_backend_vk_fa_bias_fold_fallback_count(ggml_backend_t backe
 static bool ggml_backend_vk_fa_mr_bias_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
-    const bool radv_rdna3 = device->driver_id == vk::DriverId::eMesaRadv && device->architecture == vk_device_architecture::AMD_RDNA3;
     const int mr_env = ggml_vk_fa_mr_env();
     const char * vt_env = getenv("GGML_VK_FA_VT");
-    return ggml_backend_vk_fa_bias_fold_supported(backend) && (mr_env > 0 || (mr_env < 0 && radv_rdna3)) &&
+    return ggml_backend_vk_fa_bias_fold_supported(backend) && (mr_env > 0 || (mr_env < 0 && ggml_vk_is_radv_gfx11(device))) &&
            (vt_env == nullptr || atoi(vt_env) != 0) && ggml_vk_fa_mr_subgroups_ok(device) &&
            device->pipeline_dequant_f16_transpose_vt != nullptr;
 }
