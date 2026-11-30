@@ -1819,8 +1819,8 @@ struct ggml_backend_vk_context {
     // producer's inputs; the dynamic-tap conv: past, cur, w, taps and the state it writes) for the sync tracking
     const ggml_tensor * fused_extra_srcs[4] {};
     const ggml_tensor * fused_extra_dst {};
-    // nodes of this graph that were not dispatched because their only reader reads their inputs instead
-    // (a bias-table SUB read by its flash attention, the table's MUL_MAT, a REPEAT read by its GET_ROWS)
+    // Skipped producers (a bias-table SUB or its MUL_MAT, a REPEAT) are not dispatched: their only reader reads their
+    // inputs. The matchers refuse a skip when a node before the reader writes an input (alloc deps keep the bias inputs).
     std::vector<const ggml_tensor *> skipped_nodes;
     bool fused_skip_node {};                   // the current node is one of them
     const ggml_tensor * fused_fa_bias_sub {};  // the current flash attention reads this skipped SUB's inputs
