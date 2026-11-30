@@ -43,6 +43,7 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
 layout (binding = 8) readonly buffer BT4 {vec4 data_bias_table4[];};
 layout (binding = 9) readonly buffer BI4 {ivec4 data_bias_idx4[];};
+layout (binding = 11) readonly buffer BR4 {vec4 data_bias_r4[];};
 
 shared float tmpsh[row_split];
 
@@ -110,6 +111,86 @@ void fa_coop_load_window(const uint32_t r, const uint32_t l, const uint32_t a4, 
     }
 }
 
+// Bias fold: the table is not in memory. Binding 8 holds its padded weights [FOLD_K, BiasBins], binding 11 its inputs
+// [FOLD_K, heads, queries]; each tile computes its bins like the table GEMM, one f16 WMMA per 16 bins x 16 rows.
+const bool BIAS_FOLD = (Flags & 16384) != 0;
+const uint32_t FOLD_K = 16;
+const uint32_t FOLD_K4 = FOLD_K / 4;
+const uint32_t FOLD_TILES = 5;
+const uint32_t FOLD_WIN = FOLD_TILES * MatBr;
+const uint32_t FOLD_STRIDE4 = FOLD_WIN / 4 + 1;
+shared FLOAT_TYPEV4 fold_r[Br * FOLD_K4];
+shared uvec2 fold_bounds[row_split];
+
+void fa_fold_load_rows(const uint32_t tid) {
+    for (uint32_t idx = tid; idx < Br * FOLD_K4; idx += gl_WorkGroupSize.x) {
+        const uint32_t row = i * Br + idx / FOLD_K4;
+        const uint32_t query = iq3 * p.nem1 + row;
+        fold_r[idx] = row < N ? FLOAT_TYPEV4(data_bias_r4[(query * p.neq2 + iq2) * FOLD_K4 + idx % FOLD_K4]) : FLOAT_TYPEV4(0.0);
+    }
+}
+
+// Workgroup-wide range of the tile's unmasked bins, from each lane's own range
+uvec2 fa_fold_tile_bounds(const uint32_t bmin, const uint32_t bmax) {
+    const uint32_t mn = subgroupMin(bmin);
+    const uint32_t mx = subgroupMax(bmax);
+    if (subgroupElect()) {
+        fold_bounds[gl_SubgroupID] = uvec2(mn, mx);
+    }
+    barrier();
+    uvec2 res = uvec2(0xFFFFFFFFu, 0u);
+    [[unroll]] for (uint32_t s = 0; s < row_split; ++s) {
+        res = uvec2(min(res.x, fold_bounds[s].x), max(res.y, fold_bounds[s].y));
+    }
+    return res;
+}
+
+void fa_fold_load_weights(const uint32_t tid, const uint32_t w0) {
+    for (uint32_t idx = tid; idx < FOLD_WIN * FOLD_K4; idx += gl_WorkGroupSize.x) {
+        const uint32_t bin = w0 + idx / FOLD_K4;
+        kvsh[idx] = bin < BiasBins ? FLOAT_TYPEV4(data_bias_table4[bin * FOLD_K4 + idx % FOLD_K4]) : FLOAT_TYPEV4(0.0);
+    }
+}
+
+// Table window [FOLD_WIN bins][Br rows] into sfsh (one row's bins contiguous), a 16 x 16 tile per subgroup
+void fa_fold_tiles() {
+    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, FOLD_K, MatBr, gl_MatrixUseB> rmat;
+    coopMatLoad(rmat, fold_r, 0, FOLD_K4, gl_CooperativeMatrixLayoutColumnMajor);
+    for (uint32_t t = gl_SubgroupID; t < FOLD_TILES; t += gl_NumSubgroups) {
+        coopmat<FLOAT_TYPE, gl_ScopeSubgroup, MatBr, FOLD_K, gl_MatrixUseA> wmat;
+        coopMatLoad(wmat, kvsh, t * MatBr * FOLD_K4, FOLD_K4, gl_CooperativeMatrixLayoutRowMajor);
+        coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBr, MatBr, gl_MatrixUseAccumulator> tmat =
+            coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBr, MatBr, gl_MatrixUseAccumulator>(0.0);
+        tmat = coopMatMulAdd(wmat, rmat, tmat);
+        coopMatStore(tmat, sfsh, t * MatBr / 4, FOLD_STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+}
+
+void fa_fold_pick(const uint32_t r, const uint32_t w0, const ivec4 bv[COOP_VECS], inout vec4 tv[COOP_VECS]) {
+    [[unroll]] for (uint32_t v = 0; v < COOP_VECS; ++v) {
+        [[unroll]] for (uint32_t e = 0; e < 4; ++e) {
+            const uint32_t wb = uint32_t(bv[v][e]) - w0;
+            if (wb < FOLD_WIN) {
+                tv[v][e] = float(sfsh[r * FOLD_STRIDE4 + wb / 4][wb % 4]);
+            }
+        }
+    }
+}
+
+// This lane's table values: the tile's bins in windows of FOLD_WIN bins
+void fa_fold_table(const uint32_t tid, const uint32_t r, const uint32_t bmin, const uint32_t bmax, const ivec4 bv[COOP_VECS],
+                   inout vec4 tv[COOP_VECS]) {
+    const uvec2 tb = fa_fold_tile_bounds(bmin, bmax);
+    [[dont_unroll]]
+    for (uint32_t w0 = tb.x; w0 <= tb.y; w0 += FOLD_WIN) {
+        fa_fold_load_weights(tid, w0);
+        barrier();
+        fa_fold_tiles();
+        barrier();
+        fa_fold_pick(r, w0, bv, tv);
+    }
+}
+
 // Stages tile j's mask plus indexed bias into Psh ([column][row / 4]); returns its largest raw mask value
 float fa_bias_coop_stage(const uint32_t j, const uint32_t tid, const uint32_t m_offset, const float sub_row) {
     const uint32_t r = tid / COOP_LANES;
@@ -147,14 +228,24 @@ float fa_bias_coop_stage(const uint32_t j, const uint32_t tid, const uint32_t m_
         }
     }
 
-    const uvec2 rb = fa_coop_row_bounds(r % COOP_ROWS_PER_SUBGROUP, bmin, bmax);
-    const uint32_t a4 = (rowbase + rb.x) / 4;
-    const uint32_t nv = rb.x <= rb.y ? (rowbase + rb.y) / 4 - a4 + 1 : 0;
-    const bool win = nv <= COOP_WIN4;
-    if (win) {
-        fa_coop_load_window(r, l, a4, nv);
+    vec4 tv[COOP_VECS];
+    uint32_t a4 = 0;
+    bool win = false;
+    if (BIAS_FOLD) {
+        [[unroll]] for (uint32_t v = 0; v < COOP_VECS; ++v) {
+            tv[v] = vec4(0.0);
+        }
+        fa_fold_table(tid, r, bmin, bmax, bv, tv);
+    } else {
+        const uvec2 rb = fa_coop_row_bounds(r % COOP_ROWS_PER_SUBGROUP, bmin, bmax);
+        a4 = (rowbase + rb.x) / 4;
+        const uint32_t nv = rb.x <= rb.y ? (rowbase + rb.y) / 4 - a4 + 1 : 0;
+        win = nv <= COOP_WIN4;
+        if (win) {
+            fa_coop_load_window(r, l, a4, nv);
+        }
+        barrier();
     }
-    barrier();
 
     [[unroll]] for (uint32_t v = 0; v < COOP_VECS; ++v) {
         const uint32_t c0 = (l + v * COOP_LANES) * 4;
@@ -165,7 +256,7 @@ float fa_bias_coop_stage(const uint32_t j, const uint32_t tid, const uint32_t m_
                 float b = 0.0;
                 if (!pad && m != neg_inf) {
                     const uint32_t ti = rowbase + uint32_t(bv[v][e]);
-                    const float t = win ? float(sfsh[r * COOP_WIN4 + ti / 4 - a4][ti % 4]) : data_bias_table[ti];
+                    const float t = BIAS_FOLD ? tv[v][e] : win ? float(sfsh[r * COOP_WIN4 + ti / 4 - a4][ti % 4]) : data_bias_table[ti];
                     b = t;
                     if (BIAS_SUB) {
                         // the f32 subtraction of the SUB it replaces, kept apart from the add
@@ -323,6 +414,9 @@ void main() {
     float coop_sub = 0.0;
     if (bias_coop && BIAS_SUB && i * Br + tid / COOP_LANES < N) {
         coop_sub = data_bias_sub[(iq3 * p.nem1 + i * Br + tid / COOP_LANES) * p.neq2 + iq2];
+    }
+    if (bias_coop && BIAS_FOLD) {
+        fa_fold_load_rows(tid);
     }
 
     [[dont_unroll]]

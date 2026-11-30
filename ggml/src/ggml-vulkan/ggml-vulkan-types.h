@@ -462,6 +462,7 @@ static constexpr uint32_t FA_FLAG_MR_VPOST     = 1024;  // multi-row: V^T loads 
 static constexpr uint32_t FA_FLAG_KV_ROWS      = 2048;  // K/V rows are read through the kv_rows lists (binding 7)
 static constexpr uint32_t FA_FLAG_BIAS_SUB     = 4096;  // the bias table is read minus a per-query value (binding 10)
 static constexpr uint32_t FA_FLAG_BIAS_COOP    = 8192;  // coopmat1: the tile's mask and indexed bias are staged per row with vector loads
+static constexpr uint32_t FA_FLAG_BIAS_FOLD    = 16384; // with BIAS_COOP: the tiles compute the table from its MUL_MAT inputs (bindings 8, 11)
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -1814,10 +1815,11 @@ struct ggml_backend_vk_context {
     const ggml_tensor * fused_extra_srcs[4] {};
     const ggml_tensor * fused_extra_dst {};
     // nodes of this graph that were not dispatched because their only reader reads their inputs instead
-    // (a bias-table SUB read by its flash attention, a REPEAT read by its GET_ROWS)
+    // (a bias-table SUB read by its flash attention, the table's MUL_MAT, a REPEAT read by its GET_ROWS)
     std::vector<const ggml_tensor *> skipped_nodes;
     bool fused_skip_node {};                   // the current node is one of them
     const ggml_tensor * fused_fa_bias_sub {};  // the current flash attention reads this skipped SUB's inputs
+    ggml_tensor * fused_fa_bias_fold {};       // and computes this skipped table MUL_MAT, or runs it first
     const ggml_tensor * fused_get_rows_bcast {};  // the current GET_ROWS reads this skipped REPEAT's source
     // per node index of this graph: not dispatched, a later fused pass writes what it would have
     std::vector<uint8_t> skip_node;
@@ -1848,6 +1850,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> loop_ctrl_bf16_count {};
     std::atomic<uint64_t> fa_bias_sub_fusion_count {};
     std::atomic<uint64_t> fa_bias_coop_count {};
+    std::atomic<uint64_t> fa_bias_fold_count {};
+    std::atomic<uint64_t> fa_bias_fold_fallback_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};

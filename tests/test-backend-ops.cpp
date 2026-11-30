@@ -16101,6 +16101,97 @@ struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexe
     bool expect_fusion() override { return has_fusion_counter && supported; }
 };
 
+// Inkling 2's table sub(mul_mat(pad(w), r), qsink), computed in the Vulkan coopmat1 tiles; self compares it bit for bit
+// with a CONT-unfolded table, and a KV length that is not a multiple of 4 runs the deferred MUL_MAT (fallback counter)
+struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
+    static constexpr int64_t fold_k = 16;
+    const bool self;
+    bool supported = false;
+    ggml_tensor * out_fold = nullptr;
+    ggml_tensor * out_table = nullptr;
+
+    test_flash_attn_ext_bias_fold(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins,
+                                  bool causal, bool self)
+        : test_flash_attn_ext_indexed_bias(hs, nh, gqa, kv, nb, n_stream, n_bins, false, true, GGML_TYPE_F16, causal, 0, true),
+          self(self) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + (self ? ",fold=1,self=1" : ",fold=1");
+    }
+
+    bool fallback() const { return kv % 4 != 0; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using counter_fn = uint64_t (*)(ggml_backend_t);
+        using supported_fn = bool (*)(ggml_backend_t);
+        const char * name = fallback() ? "ggml_backend_vk_fa_bias_fold_fallback_count" : "ggml_backend_vk_fa_bias_fold_count";
+        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, name);
+        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_fold_supported");
+        has_fusion_counter = counter != nullptr;
+        supported = support != nullptr && support(backend);
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_fusion_counter && supported; }
+
+    double max_nmse_err() override { return self ? 0.0 : test_flash_attn_ext_indexed_bias::max_nmse_err(); }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return self ? (double) count_bit_differences(a, b, n) : test_flash_attn_ext_indexed_bias::err(a, b, n);
+    }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return self ? std::make_pair(out_fold, out_table) : std::make_pair((ggml_tensor *) nullptr, (ggml_tensor *) nullptr);
+    }
+
+    ggml_tensor * attend(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * m, ggml_tensor * s,
+                         ggml_tensor * table, ggml_tensor * indices) {
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, nullptr, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_add_indexed_bias(out, table, indices);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fold_k, n_bins - 1);
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fold_k, nh*gqa, nb*n_stream);
+        ggml_tensor * qsink = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, nh*gqa, nb*n_stream);
+        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(m, "m");
+        ggml_set_name(s, "s");
+        ggml_set_name(w, "fold_w");
+        ggml_set_name(r, "fold_r");
+        ggml_set_name(qsink, "qsink");
+        ggml_set_name(indices, "indices");
+
+        ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, w, 0, 1, 0, 0), r);
+        out_fold = attend(ctx, q, k, v, m, s, ggml_sub(ctx, table, qsink), indices);
+        ggml_set_name(out_fold, "out_fold");
+        if (!self) {
+            return out_fold;
+        }
+        ggml_tensor * written = ggml_cont(ctx, ggml_mul_mat(ctx, ggml_pad(ctx, w, 0, 1, 0, 0), r));
+        out_table = attend(ctx, q, k, v, m, s, ggml_sub(ctx, written, qsink), indices);
+        ggml_set_name(out_table, "out_table");
+        return ggml_add(ctx, out_fold, out_table);
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -21614,6 +21705,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop( 64, 4, 3,  768,  65, 2,   17, false, false));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2,  100));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2, 1025));
+    // the folded table: kv = 2 nb gives the model's one-bin step per row (one window per tile), the other causal
+    // shapes and the random bins take several windows; 13 and 20 rows run 64-wide subgroups; kv 1001 takes the fallback
+    for (bool self : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1024, 512, 1, 1025, true,  self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1536,  13, 1, 1025, true,  self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1100,  20, 2, 1025, true,  self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2,   17, false, self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2,  100, false, self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2, 1025, false, self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold( 64, 4, 3,  768,  65, 2,   17, false, self));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1001, 65, 2, 17, false, false));
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));

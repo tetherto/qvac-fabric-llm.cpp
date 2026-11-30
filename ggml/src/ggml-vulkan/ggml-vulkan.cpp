@@ -1832,8 +1832,14 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 // compiles the sparse gather path too, so they must not overlap.
 static constexpr uint32_t GGML_VK_FA_FLAG_QJL_FULL_PROJ = 32;
 
-// Q, K, V, mask, sinks, O, mask_opt, sparse/kv_rows, bias table, bias indices, bias subtrahend
-static constexpr uint32_t GGML_VK_FA_BINDING_COUNT = 11;
+// Q, K, V, mask, sinks, O, mask_opt, sparse/kv_rows, bias table, bias indices, bias subtrahend, folded table inputs
+static constexpr uint32_t GGML_VK_FA_BINDING_COUNT = 12;
+
+// FA_FLAG_BIAS_FOLD: the table MUL_MAT's K (flash_attn_cm1.comp FOLD_K) and tile rows (one WMMA of 16 query rows)
+static constexpr int64_t  GGML_VK_FA_BIAS_FOLD_K    = 16;
+static constexpr uint32_t GGML_VK_FA_BIAS_FOLD_ROWS = 16;
+// attention with fewer query rows takes the GQA collapse, never the cooperative staging
+static constexpr int64_t  GGML_VK_FA_BIAS_FOLD_MIN_ROWS = 9;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, ggml_type k_type, ggml_type v_type,
@@ -12077,6 +12083,27 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             GGML_LOG_INFO("ggml_vulkan: FA cooperative bias staging N=%u KV=%u heads=%u\n", N, KV, (uint32_t)neq2);
         }
     }
+    // FA_BIAS_FOLD: the table's MUL_MAT was not dispatched; with the cooperative staging the tiles compute the table
+    // from its inputs, otherwise the MUL_MAT runs here first
+    ggml_tensor * bias_fold = ctx->fused_fa_bias_fold;
+    GGML_ASSERT(bias_fold == nullptr || (bias_sub != nullptr && bias_fold == bias_sub->src[0]));
+    const bool use_bias_fold = bias_fold != nullptr && use_bias_coop && tuning_params.block_rows == GGML_VK_FA_BIAS_FOLD_ROWS;
+    if (use_bias_fold) {
+        fa_pipeline_state.flags |= FA_FLAG_BIAS_FOLD;
+        ctx->fa_bias_fold_count.fetch_add(1, std::memory_order_relaxed);
+        static const bool fa_bias_fold_log = [] {
+            const char * e = getenv("GGML_VK_FA_BIAS_FOLD_LOG");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (fa_bias_fold_log) {
+            GGML_LOG_INFO("ggml_vulkan: FA bias fold N=%u KV=%u heads=%u\n", N, KV, (uint32_t)neq2);
+        }
+    } else if (bias_fold != nullptr) {
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_mul_mat_q_f16(ctx, subctx, bias_fold->src[0], bias_fold->src[1], bias_fold, false);
+        ggml_vk_sync_buffers(ctx, subctx);
+        ctx->fa_bias_fold_fallback_count.fetch_add(1, std::memory_order_relaxed);
+    }
     if (use_mr) {
         // schedule knobs, each default on (=0 disables); Qwen3.8-27B pp2048 at d32768, FA op time on gfx1151:
         //   GGML_VK_FA_MR_LAZY:  skip the O rescale of row blocks whose running max did not move  1171 -> 1095 ms
@@ -12295,7 +12322,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
-    vk_subbuffer bias_table_buf = bias_table ? ggml_vk_tensor_subbuffer(ctx, bias_table) : q_buf;
+    vk_subbuffer bias_table_buf = use_bias_fold ? ggml_vk_tensor_subbuffer(ctx, bias_fold->src[0]) :
+                                  bias_table    ? ggml_vk_tensor_subbuffer(ctx, bias_table) : q_buf;
+    vk_subbuffer bias_fold_buf  = use_bias_fold ? ggml_vk_tensor_subbuffer(ctx, bias_fold->src[1]) : q_buf;
     vk_subbuffer bias_idx_buf   = bias_idx   ? ggml_vk_tensor_subbuffer(ctx, bias_idx)   : q_buf;
     vk_subbuffer bias_sub_buf   = bias_subtrahend ? ggml_vk_tensor_subbuffer(ctx, bias_subtrahend) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
@@ -12584,7 +12613,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf, bias_table_buf, bias_idx_buf, bias_sub_buf},
+                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf, bias_table_buf, bias_idx_buf, bias_sub_buf, bias_fold_buf},
                                     pc, { dispatch_x, workgroups_y, workgroups_z });
 
         ggml_vk_sync_buffers(ctx, subctx);
@@ -12599,7 +12628,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             workgroups_x *= pipeline->wg_denoms[0];
         }
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf, bias_table_buf, bias_idx_buf, bias_sub_buf},
+                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf, bias_table_buf, bias_idx_buf, bias_sub_buf, bias_fold_buf},
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
     }
 
@@ -21706,6 +21735,8 @@ static int ggml_vk_fa_bias_sub_check(const ggml_backend_vk_context * ctx, const 
 
 static bool ggml_vk_fa_bias_sub_at_sub(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
     if (!ggml_vk_fa_bias_sub_enabled() || ggml_vk_fa_bias_sub_check(ctx, cgraph, i, true) < 0) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        GGML_ASSERT((node->op != GGML_OP_SUB || !ggml_vk_is_skipped(ctx, node->src[0])) && "a deferred bias-table MUL_MAT needs its SUB folded");
         return false;
     }
     ctx->skipped_nodes.push_back(cgraph->nodes[i]);
@@ -21725,6 +21756,60 @@ static bool ggml_vk_fa_bias_sub_at_fa(ggml_backend_vk_context * ctx, const ggml_
     ctx->fused_fa_bias_sub = sub;
     ctx->fused_extra_srcs[0] = sub->src[0];
     ctx->fused_extra_srcs[1] = sub->src[1];
+    ggml_tensor * mm = sub->src[0];
+    if (ggml_vk_is_skipped(ctx, mm)) {
+        ctx->fused_fa_bias_fold = mm;
+        ctx->fused_extra_srcs[2] = mm->src[0];
+        ctx->fused_extra_srcs[3] = mm->src[1];
+    }
+    return true;
+}
+
+// GGML_VK_FA_BIAS_FOLD: unset = on wherever the cooperative bias staging is, 0 = off
+static bool ggml_vk_fa_bias_fold_enabled(const vk_device & device) {
+    static const bool env_on = [] {
+        const char * e = getenv("GGML_VK_FA_BIAS_FOLD");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return env_on && ggml_vk_fa_bias_sub_enabled() && ggml_vk_fa_bias_coop_enabled(device);
+}
+
+// Attention index if this F32 MUL_MAT w [16, bins] x r [16, H, T] only feeds a SUB the attention folds, else -1.
+// runtime adds the per-graph checks (query rows, no write to w or r before the attention); the alloc deps use neither.
+static int ggml_vk_fa_bias_fold_check(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool runtime) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(mm)) {
+        return -1;
+    }
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * r = mm->src[1];
+    if (w->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || !ggml_is_contiguous(r) ||
+        w->ne[0] != GGML_VK_FA_BIAS_FOLD_K || w->ne[2] != 1 || w->ne[3] != 1 || r->ne[3] != 1 ||
+        ggml_vk_mul_mat_requests_full_f32(w, r, mm)) {
+        return -1;
+    }
+    const int s = ggml_vk_only_reader(cgraph, i);
+    if (s < 0 || !ggml_vk_reads_only_as(cgraph->nodes[s], mm, 0)) {
+        return -1;
+    }
+    const int fa = ggml_vk_fa_bias_sub_check(ctx, cgraph, s, runtime);
+    if (fa < 0) {
+        return -1;
+    }
+    if (runtime && (cgraph->nodes[fa]->src[0]->ne[1] < GGML_VK_FA_BIAS_FOLD_MIN_ROWS || !w->buffer || !r->buffer ||
+                    get_misalign_bytes(ctx, w) != 0 || get_misalign_bytes(ctx, r) != 0 ||
+                    ggml_vk_written_between(cgraph, i + 1, fa, w, r))) {
+        return -1;
+    }
+    return fa;
+}
+
+static bool ggml_vk_fa_bias_fold_at_mul_mat(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+    if (!ggml_vk_fa_bias_fold_enabled(ctx->device) || ggml_vk_fa_bias_fold_check(ctx, cgraph, i, true) < 0) {
+        return false;
+    }
+    ctx->skipped_nodes.push_back(cgraph->nodes[i]);
+    ctx->fused_skip_node = true;
     return true;
 }
 
@@ -22046,6 +22131,20 @@ static void ggml_vk_short_conv_dyn_add_alloc_deps(const ggml_backend_vk_context 
         for (const ggml_tensor * t : { m.past, m.cur, m.taps }) {
             ggml_tensor * root = const_cast<ggml_tensor *>(t->view_src ? t->view_src : t);
             params->add_alloc_dep(params->user_data, root, graph->nodes[m.scale]);
+        }
+    }
+}
+
+// FA_BIAS_FOLD reads the table MUL_MAT's inputs at the attention: keep them allocated until then
+static void ggml_vk_fa_bias_fold_add_alloc_deps(const ggml_backend_vk_context * ctx, ggml_cgraph * graph,
+                                                const ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const int fa = ggml_vk_fa_bias_fold_check(ctx, graph, i, false);
+        if (fa < 0) {
+            continue;
+        }
+        for (ggml_tensor * input : { graph->nodes[i]->src[0], graph->nodes[i]->src[1] }) {
+            params->add_alloc_dep(params->user_data, input->view_src ? input->view_src : input, graph->nodes[fa]);
         }
     }
 }
@@ -22421,6 +22520,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_short_conv_dyn = -1;
         ctx->fused_skip_node = false;
         ctx->fused_fa_bias_sub = nullptr;
+        ctx->fused_fa_bias_fold = nullptr;
         ctx->fused_get_rows_bcast = nullptr;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -22431,6 +22531,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "SHORT_CONV_DYN";  // the block's nodes are not dispatched
             } else if (ggml_vk_short_conv_dyn_at_scale(ctx, cgraph, i)) {
                 fusion_string = "SHORT_CONV_DYN";
+            } else if (ggml_vk_fa_bias_fold_at_mul_mat(ctx, cgraph, i)) {
+                fusion_string = "FA_BIAS_FOLD";  // the MUL_MAT is not dispatched here
             } else if (ggml_vk_fa_bias_sub_at_sub(ctx, cgraph, i)) {
                 fusion_string = "FA_BIAS_SUB";  // the SUB is not dispatched
             } else if (ggml_vk_fa_bias_sub_at_fa(ctx, cgraph, i)) {
@@ -23959,6 +24061,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     }
     if (ggml_vk_fa_bias_sub_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_fa_bias_sub_add_alloc_deps(ctx, graph, params);
+    }
+    if (ggml_vk_fa_bias_fold_enabled(ctx->device) && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
+        ggml_vk_fa_bias_fold_add_alloc_deps(ctx, graph, params);
     }
     if (ggml_vk_fuse_short_conv_dyn_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_short_conv_dyn_add_alloc_deps(ctx, graph, params);
@@ -25613,6 +25718,25 @@ static uint64_t ggml_backend_vk_fa_bias_coop_count(ggml_backend_t backend) {
     return ctx->fa_bias_coop_count.load(std::memory_order_relaxed);
 }
 
+// whether that attention computes a folded bias table in its tiles (FA_FLAG_BIAS_FOLD)
+static bool ggml_backend_vk_fa_bias_fold_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return ggml_vk_fa_bias_fold_enabled(device) && ggml_backend_vk_fa_bias_coop_supported(backend);
+}
+
+static uint64_t ggml_backend_vk_fa_bias_fold_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->fa_bias_fold_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_fa_bias_fold_fallback_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->fa_bias_fold_fallback_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_get_rows_bcast_fusion_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -25711,6 +25835,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_bias_coop_supported") == 0) {
         return (void *) ggml_backend_vk_fa_bias_coop_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_bias_fold_supported") == 0) {
+        return (void *) ggml_backend_vk_fa_bias_fold_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_bias_fold_count") == 0) {
+        return (void *) ggml_backend_vk_fa_bias_fold_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_bias_fold_fallback_count") == 0) {
+        return (void *) ggml_backend_vk_fa_bias_fold_fallback_count;
     }
     if (strcmp(name, "ggml_backend_vk_get_rows_bcast_fusion_count") == 0 && ggml_vk_get_rows_bcast_enabled()) {
         return (void *) ggml_backend_vk_get_rows_bcast_fusion_count;
