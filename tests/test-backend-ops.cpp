@@ -504,6 +504,9 @@ static std::string var_to_str(ggml_flash_attn_ext_back_target target) {
 enum class depth_mix_head { states, concat, norm };
 // the node that also has a reader outside the mix: none, the states, the last state, or the one-query mix's reshape
 enum class depth_mix_shared { none, states, last, mix };
+// how the mix's inputs and copy are laid out: as the model builds them, the copy of a whole 1-D view of the one-query
+// mix, or a CONT of the transposed states that also reshapes them (a different product that no pass may take)
+enum class depth_mix_layout { model, view_1d, cont_reshape };
 
 static std::string var_to_str(depth_mix_head head) {
     switch (head) {
@@ -520,6 +523,15 @@ static std::string var_to_str(depth_mix_shared shared) {
         case depth_mix_shared::states: return "states";
         case depth_mix_shared::last:   return "last";
         case depth_mix_shared::mix:    return "mix";
+    }
+    return "?";
+}
+
+static std::string var_to_str(depth_mix_layout layout) {
+    switch (layout) {
+        case depth_mix_layout::model:        return "model";
+        case depth_mix_layout::view_1d:      return "view_1d";
+        case depth_mix_layout::cont_reshape: return "cont_reshape";
     }
     return "?";
 }
@@ -6646,12 +6658,13 @@ struct test_depth_mix : public test_case {
     const depth_mix_head   head;
     const bool             view_cont;  // the one-query mix read through the CONT of a view, as an attention input
     const depth_mix_shared shared;
+    const depth_mix_layout layout;
     mutable bool has_fusion_counter = false;
     mutable bool supported = false;
     mutable bool metal = false;
 
     // the Metal kernel takes float4 channels and up to 8 states and 4 queries
-    bool metal_fuses() const { return n_embd % 4 == 0 && n_states <= 8 && n_queries <= 4; }
+    bool metal_fuses() const { return n_embd % 4 == 0 && n_states <= 8 && n_queries <= 4 && layout != depth_mix_layout::cont_reshape; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6659,7 +6672,7 @@ struct test_depth_mix : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR8(n_embd, n_states, n_queries, n_tokens, tail, head, view_cont, shared);
+        return VARS_TO_STR9(n_embd, n_states, n_queries, n_tokens, tail, head, view_cont, shared, layout);
     }
 
     bool run_whole_graph() override { return true; }
@@ -6682,9 +6695,10 @@ struct test_depth_mix : public test_case {
     bool expect_no_fusion() override { return metal ? !metal_fuses() : (!fuses || !supported) && has_fusion_counter; }
 
     test_depth_mix(int64_t n_embd, int64_t n_states, int64_t n_queries, int64_t n_tokens, bool tail = true, bool fuses = true,
-                   depth_mix_head head = depth_mix_head::states, bool view_cont = false, depth_mix_shared shared = depth_mix_shared::none)
+                   depth_mix_head head = depth_mix_head::states, bool view_cont = false, depth_mix_shared shared = depth_mix_shared::none,
+                   depth_mix_layout layout = depth_mix_layout::model)
         : n_embd(n_embd), n_states(n_states), n_queries(n_queries), n_tokens(n_tokens), tail(tail), fuses(fuses),
-          head(head), view_cont(view_cont), shared(shared) {}
+          head(head), view_cont(view_cont), shared(shared), layout(layout) {}
 
     // the last state of the states, as the model builds it: an input or the RMS_NORM of one
     ggml_tensor * build_last(ggml_context * ctx) {
@@ -6719,11 +6733,14 @@ struct test_depth_mix : public test_case {
         ggml_tensor * scores = ggml_mul_mat(ctx, states, queries);
         scores = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-        ggml_tensor * out = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
+        ggml_tensor * states_t = layout == depth_mix_layout::cont_reshape ?
+            ggml_cont_3d(ctx, ggml_transpose(ctx, states), n_states, n_embd/2, 2*n_tokens) : ggml_cont(ctx, ggml_transpose(ctx, states));
+        ggml_tensor * out = ggml_mul_mat(ctx, scores, states_t);
         out = n_queries == 1 ? ggml_reshape_3d(ctx, out, n_embd, 1, n_tokens) : ggml_cont(ctx, ggml_permute(ctx, out, 1, 0, 2, 3));
         ggml_tensor * mix = out;
         if (view_cont) {
-            out = ggml_cont(ctx, ggml_view_2d(ctx, out, n_embd, n_tokens, out->nb[2], 0));
+            out = ggml_cont(ctx, layout == depth_mix_layout::view_1d ? ggml_view_1d(ctx, out, n_embd*n_tokens, 0) :
+                                                                         ggml_view_2d(ctx, out, n_embd, n_tokens, out->nb[2], 0));
         }
         ggml_tensor * shared_node = shared == depth_mix_shared::states ? states : shared == depth_mix_shared::last ? last :
                                     shared == depth_mix_shared::mix ? mix : nullptr;
@@ -18546,6 +18563,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 1, true, true, depth_mix_head::norm, false, depth_mix_shared::states));
     test_cases.emplace_back(new test_depth_mix(2304, 2, 4, 1, true, true, depth_mix_head::norm, false, depth_mix_shared::last));
     test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 7, true, true, depth_mix_head::norm, true, depth_mix_shared::mix));
+    // the copy of a whole 1-D view still fuses and is written per token; a reshaping CONT keeps the nodes separate
+    test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 7, true, true, depth_mix_head::norm, true, depth_mix_shared::none,
+                                               depth_mix_layout::view_1d));
+    test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 7, true, false, depth_mix_head::norm, false, depth_mix_shared::none,
+                                               depth_mix_layout::cont_reshape));
     // no fusion: more states or queries than the Vulkan pass takes, and the mix as the last computed node
     test_cases.emplace_back(new test_depth_mix(300, 9, 3, 7, true, false));
     test_cases.emplace_back(new test_depth_mix(300, 5, 5, 7, true, false));

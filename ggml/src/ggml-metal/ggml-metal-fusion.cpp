@@ -2450,7 +2450,7 @@ static bool ggml_metal_depth_mix_core_ok(const ggml_metal_depth_mix_nodes & m) {
     if (m.soft_max->src[0] != m.scores || m.soft_max->src[1] || m.soft_max->src[2] || ggml_get_op_params_f32(m.soft_max, 1) != 0.0f) {
         return false;
     }
-    if (tr->op != GGML_OP_TRANSPOSE || tr->src[0] != states) {
+    if (tr->op != GGML_OP_TRANSPOSE || tr->src[0] != states || !ggml_are_same_shape(m.cont, tr)) {
         return false;
     }
     return m.out->src[0] == m.soft_max && m.out->src[1] == m.cont && ggml_is_contiguous(m.out);
@@ -2575,6 +2575,11 @@ static bool ggml_metal_fusion_is_f32_matrix(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[2] == 1 && t->ne[3] == 1;
 }
 
+// a RESHAPE feeding the CONCAT: one [n] row per token, the row the RMS_NORM and the first kernel normalize
+static bool ggml_metal_fusion_loop_ctrl_rows_ok(const ggml_tensor * rows, int64_t n, int64_t n_tokens) {
+    return ggml_is_contiguous(rows) && rows->ne[0] == n && rows->ne[1] == 1 && rows->ne[2] == n_tokens && rows->ne[3] == 1;
+}
+
 // the kernels index cur and msg [n, T], the down weight [2n, rank], gain and forget [rank, n] and the gate [rank, T]
 static bool ggml_metal_fusion_loop_ctrl_shapes_ok(const ggml_tensor * const * nodes) {
     const ggml_tensor * cur  = nodes[0]->src[0]->src[0];
@@ -2591,6 +2596,8 @@ static bool ggml_metal_fusion_loop_ctrl_shapes_ok(const ggml_tensor * const * no
     return ggml_metal_fusion_is_f32_matrix(cur) && ggml_metal_fusion_is_f32_matrix(msg) && ggml_metal_fusion_is_f32_matrix(wd) &&
         ggml_metal_fusion_is_f32_matrix(wf) && ggml_metal_fusion_is_f32_matrix(wg) && ggml_metal_fusion_is_f32_matrix(gate) &&
         ggml_metal_fusion_is_f32_matrix(dst) && ggml_are_same_shape(cur, msg) && ggml_are_same_shape(cur, dst) &&
+        ggml_metal_fusion_loop_ctrl_rows_ok(nodes[0]->src[0], n, cur->ne[1]) &&
+        ggml_metal_fusion_loop_ctrl_rows_ok(nodes[0]->src[1], n, cur->ne[1]) &&
         wd->ne[0] == 2*n && wf->ne[0] == rank && wg->ne[0] == rank && wf->ne[1] == n && wg->ne[1] == n &&
         gate->ne[0] == rank && gate->ne[1] == cur->ne[1];
 }

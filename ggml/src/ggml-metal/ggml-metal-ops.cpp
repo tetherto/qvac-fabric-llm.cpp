@@ -906,8 +906,8 @@ static int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
     const int last_mode = m.norm ? GGML_METAL_DEPTH_MIX_LAST_NORM : m.concat ? GGML_METAL_DEPTH_MIX_LAST_READ : GGML_METAL_DEPTH_MIX_LAST_NONE;
 
     // dst holds [n_embd, n_queries, n_tokens] with contiguous channels: the one-query out [1, n_embd, n_tokens], the CONT
-    // of its permute, or the [n_embd, n_tokens] CONT of a view of the one-query out
-    const bool dst_2d = m.tail && m.tail->src[0]->op == GGML_OP_VIEW;
+    // of its permute, or the CONT of a whole view of the one-query out, n_embd floats per token whatever the view's rank
+    const bool dst_copy = m.tail && m.tail->src[0]->op == GGML_OP_VIEW;
 
     ggml_metal_kargs_depth_mix args = {
         /*.n_embd4   =*/ (int32_t) (states->ne[0]/4),
@@ -919,8 +919,8 @@ static int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
         /*.nbs2      =*/ stack->nb[2],
         /*.nbl2      =*/ last->nb[2],
         /*.nbq1      =*/ query->nb[1],
-        /*.nbd1      =*/ m.tail && !dst_2d ? dst->nb[1] : 0,
-        /*.nbd2      =*/ dst_2d ? dst->nb[1] : dst->nb[2],
+        /*.nbd1      =*/ m.tail && !dst_copy ? dst->nb[1] : 0,
+        /*.nbd2      =*/ dst_copy ? states->ne[0]*sizeof(float) : dst->nb[2],
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, last_mode);
