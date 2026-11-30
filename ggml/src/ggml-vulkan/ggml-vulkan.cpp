@@ -17256,6 +17256,18 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
            ggml_are_same_shape(scale_in->src[0], scale_out);
 }
 
+// True when the memory of a and b overlaps. The graph allocator may place a fused node's output in the memory of a
+// GEMM operand whose last reader, in unfused order, is the MUL_MAT: one fused dispatch would then overwrite the operand
+// while other workgroups still read it.
+static bool ggml_vk_mm_epilogue_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->buffer == nullptr || a->buffer != b->buffer || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const uint8_t * a0 = (const uint8_t *) a->data;
+    const uint8_t * b0 = (const uint8_t *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
 static bool ggml_vk_mm_epilogue_enabled() {
     static const bool enabled = getenv("GGML_VK_DISABLE_MM_EPILOGUE") == nullptr;
     return enabled;
@@ -17281,6 +17293,10 @@ static uint32_t ggml_vk_can_fuse_mm_epilogue(const ggml_backend_vk_context * ctx
         if (residual->type != GGML_TYPE_F32 || res_add->type != GGML_TYPE_F32 || !ggml_is_contiguous(residual) ||
             !ggml_is_contiguous(res_add) || !ggml_are_same_shape(residual, add) || !ggml_are_same_shape(res_add, add) ||
             get_misalign_bytes(ctx, residual) != 0) {
+            return 0;
+        }
+        const ggml_tensor * mul = cgraph->nodes[node_idx];
+        if (ggml_vk_mm_epilogue_overlaps(res_add, mul->src[0]) || ggml_vk_mm_epilogue_overlaps(res_add, mul->src[1])) {
             return 0;
         }
         return MM_EPILOGUE_BIAS | MM_EPILOGUE_RESIDUAL;
@@ -17331,6 +17347,10 @@ static uint32_t ggml_vk_can_fuse_mm_epilogue(const ggml_backend_vk_context * ctx
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange ||
         ggml_vk_can_use_fwht(ctx, src1, mul) || mul->ne[1] <= 1 ||
         (mul->ne[1] <= mul_mat_vec_max_cols && src1->ne[2] * src1->ne[3] == 1)) {
+        return 0;
+    }
+    const ggml_tensor * last = cgraph->nodes[node_idx + (with_gelu ? 2 : 1)];
+    if (ggml_vk_mm_epilogue_overlaps(last, src0) || ggml_vk_mm_epilogue_overlaps(last, src1)) {
         return 0;
     }
     return MM_EPILOGUE_BIAS | (with_gelu ? MM_EPILOGUE_GELU_ERF : 0);
@@ -19023,6 +19043,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 {
     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+    // A MUL_MAT whose epilogue may fuse the following ADD(bias) + GELU_ERF or + ADD: keep the GEMM operands allocated
+    // until the last node of the chain, so the fused output never takes their memory (see
+    // ggml_vk_mm_epilogue_overlaps). Lifetimes only: the node order is not changed, so this runs before the
+    // optimize switch below.
+    if (params && params->add_alloc_dep && ggml_vk_mm_epilogue_enabled() && !ctx->device->disable_fusion) {
+        for (int i = 0; i + 2 < graph->n_nodes; ++i) {
+            ggml_tensor * mul = graph->nodes[i];
+            ggml_tensor * add = graph->nodes[i + 1];
+            ggml_tensor * next = graph->nodes[i + 2];
+            if (mul->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul)) {
+                continue;
+            }
+            const bool gelu = next->op == GGML_OP_UNARY && ggml_get_unary_op(next) == GGML_UNARY_OP_GELU_ERF && next->src[0] == add;
+            const bool residual = next->op == GGML_OP_ADD && (next->src[0] == add || next->src[1] == add);
+            if (!gelu && !residual) {
+                continue;  // MUL_MAT + ADD alone: the ADD is computed in place of the MUL_MAT result
+            }
+            for (ggml_tensor * src : { mul->src[0], mul->src[1] }) {
+                if (src) {
+                    params->add_alloc_dep(params->user_data, src, next);
+                }
+            }
+        }
+    }
 
     if (ctx->device->disable_graph_optimize) {
         return;
