@@ -20619,13 +20619,21 @@ static bool ggml_vk_loop_ctrl_shapes_ok(ggml_tensor * const * nd) {
            gate->ne[0] == rank && gate->ne[1] == n_tokens;
 }
 
+// the first pass runs a workgroup per rank row and the second one per group of channels, so both counts fit the device
+static bool ggml_vk_loop_ctrl_grid_ok(const vk_device & device, ggml_tensor * const * nd) {
+    const uint64_t n_groups_max = device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint64_t rank         = nd[3]->src[0]->ne[1];
+    const uint64_t n_channels   = nd[0]->src[0]->src[0]->ne[0];
+    return rank <= n_groups_max && CEIL_DIV(n_channels, vk_loop_ctrl_block / device->subgroup_size) <= n_groups_max;
+}
+
 // the block at node_idx as graph_optimize can see it: no address or context state beyond the device support
 static bool ggml_vk_loop_ctrl_block_ok(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_vk_loop_ctrl_supported(ctx) || !ggml_vk_loop_ctrl_ops_match(cgraph, node_idx)) {
         return false;
     }
     ggml_tensor * const * nd = cgraph->nodes + node_idx;
-    if (!ggml_vk_loop_ctrl_edges_ok(nd) || !ggml_vk_loop_ctrl_shapes_ok(nd)) {
+    if (!ggml_vk_loop_ctrl_edges_ok(nd) || !ggml_vk_loop_ctrl_shapes_ok(nd) || !ggml_vk_loop_ctrl_grid_ok(ctx->device, nd)) {
         return false;
     }
     std::array<int, loop_ctrl_nodes> idxs;
@@ -20637,10 +20645,11 @@ static bool ggml_vk_loop_ctrl_block_ok(const ggml_backend_vk_context * ctx, cons
 static bool ggml_vk_loop_ctrl_addresses_ok(const ggml_backend_vk_context * ctx, ggml_tensor * const * nd) {
     const ggml_tensor * gate = nd[loop_ctrl_gate_node];
     const ggml_tensor * dst  = nd[loop_ctrl_out_node];
-    // the passes take no per-tensor offsets and the gate must outlive the first pass
+    // the passes take no per-tensor offsets and bind each tensor whole, which also keeps the shaders' 32-bit weight
+    // indices in range; the gate must outlive the first pass
     const ggml_tensor * tensors[] = { nd[0]->src[0]->src[0], nd[0]->src[1]->src[0], nd[3]->src[0], nd[4]->src[0], nd[8]->src[0], gate, dst };
     for (const ggml_tensor * t : tensors) {
-        if (get_misalign_bytes(ctx, t) != 0) {
+        if (get_misalign_bytes(ctx, t) != 0 || ggml_nbytes(t) > ctx->device->properties.limits.maxStorageBufferRange) {
             return false;
         }
     }

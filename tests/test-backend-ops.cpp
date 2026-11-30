@@ -6101,6 +6101,15 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+// a rank past the workgroup count some devices allow (65535): they keep the separate nodes, the others fuse
+struct test_loop_ctrl_wide_rank : public test_loop_ctrl {
+    test_loop_ctrl_wide_rank(int64_t n, int64_t r) : test_loop_ctrl(n, r) {}
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return false; }
+};
+
 // Inkling 2's depth mix as mix() builds it on a GPU: softmax(states^T queries / sqrt(n_embd)) over the states, then their
 // weighted sum per query. tail adds a node after it: the mix fuses (Vulkan DEPTH_MIX) only when it is not the last node.
 struct test_depth_mix : public test_case {
@@ -17660,6 +17669,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t T : {1, 3}) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, true, true, true));
     }
+    test_cases.emplace_back(new test_loop_ctrl_wide_rank(64, 65537));
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {
