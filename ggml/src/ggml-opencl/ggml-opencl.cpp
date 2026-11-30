@@ -602,6 +602,7 @@ struct ggml_backend_opencl_context;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
 static void ggml_cl_xmem_swapped_release_scratch(ggml_backend_opencl_context * backend_ctx);
+static void ggml_cl_xmem_gemm_release_scratch(ggml_backend_opencl_context * backend_ctx);
 #endif
 
 // backend device context
@@ -974,6 +975,9 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_adreno_xmem_const;
     bool adreno_xmem_gemm_enabled = false;
     ggml_cl_xmem_swapped_scratch xmem_swapped;
+    // reused by the F16xF32 xmem GEMM, released objects stay alive until their queued kernels finish,
+    // so per call allocations pile up over a whole graph
+    ggml_cl_xmem_swapped_scratch xmem_gemm;
 #endif
 
     // prealloc buffers for MoE router table preprocess
@@ -1875,6 +1879,7 @@ struct ggml_backend_opencl_context {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             ggml_cl_adreno_xmem_attn_release_scratch(this);
             ggml_cl_xmem_swapped_release_scratch(this);
+            ggml_cl_xmem_gemm_release_scratch(this);
 #endif
         }
     }
@@ -27220,6 +27225,11 @@ static bool ggml_cl_can_use_adreno_xmem_gemm_f16_f32(
     return true;
 }
 
+static bool ggml_cl_xmem_grow_image(ggml_backend_opencl_context * backend_ctx, cl_mem & img, size_t & img_w, size_t & img_h,
+                                    cl_channel_type channel_type, size_t width, size_t height);
+static bool ggml_cl_xmem_grow_weights(ggml_backend_opencl_context * backend_ctx, ggml_cl_xmem_swapped_scratch & scratch,
+                                      size_t weight_bytes);
+
 static void ggml_cl_mul_mat_f16_f32_adreno_xmem(
         ggml_backend_t backend,
         const ggml_tensor * src0,
@@ -27249,35 +27259,22 @@ static void ggml_cl_mul_mat_f16_f32_adreno_xmem(
 
     backend_ctx->prealloc_adreno_xmem_const.allocate(backend_ctx->context, xmem_bytes);
 
-    cl_int err = CL_SUCCESS;
-    cl_image_format fmt = {};
-    fmt.image_channel_order = CL_RGBA;
-    fmt.image_channel_data_type = CL_HALF_FLOAT;
-
-    cl_image_desc desc_src = {};
-    desc_src.image_type = CL_MEM_OBJECT_IMAGE2D;
-    desc_src.image_width = static_cast<size_t>(N);
-    desc_src.image_height = static_cast<size_t>(kpack);
-    cl_mem src_img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc_src, nullptr, &err);
-    CL_CHECK(err);
-
     // half accumulators lose precision over the K terms of a weight matmul, accumulate in F32 by default
     // GGML_OPENCL_ADRENO_XMEM_GEMM_F32ACC=0 restores the half accumulators
     static const char * xmem_f32acc_env = getenv("GGML_OPENCL_ADRENO_XMEM_GEMM_F32ACC");
     static const bool   xmem_f32acc     = (xmem_f32acc_env == nullptr || xmem_f32acc_env[0] != '0');
 
-    cl_image_format fmt_dst = fmt;
-    fmt_dst.image_channel_data_type = xmem_f32acc ? CL_FLOAT : CL_HALF_FLOAT;
-
-    cl_image_desc desc_dst = {};
-    desc_dst.image_type = CL_MEM_OBJECT_IMAGE2D;
-    desc_dst.image_width = static_cast<size_t>(N);
-    desc_dst.image_height = static_cast<size_t>(npack);
-    cl_mem dst_img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt_dst, &desc_dst, nullptr, &err);
-    CL_CHECK(err);
-
-    cl_mem weights = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, weight_bytes, nullptr, &err);
-    CL_CHECK(err);
+    ggml_cl_xmem_swapped_scratch & scratch = backend_ctx->xmem_gemm;
+    GGML_ASSERT(ggml_cl_xmem_grow_weights(backend_ctx, scratch, weight_bytes) &&
+                ggml_cl_xmem_grow_image(backend_ctx, scratch.src_img, scratch.src_w, scratch.src_h, CL_HALF_FLOAT,
+                                        static_cast<size_t>(N), static_cast<size_t>(kpack)) &&
+                ggml_cl_xmem_grow_image(backend_ctx, scratch.dst_img, scratch.dst_w, scratch.dst_h,
+                                        xmem_f32acc ? CL_FLOAT : CL_HALF_FLOAT,
+                                        static_cast<size_t>(N), static_cast<size_t>(npack)) &&
+                "ggml_opencl: failed to allocate the Adreno xmem GEMM scratch");
+    cl_mem weights = scratch.weights;
+    cl_mem src_img = scratch.src_img;
+    cl_mem dst_img = scratch.dst_img;
 
     cl_kernel prepack = backend_ctx->kernel_adreno_xmem_prepack_weight_f16;
     CL_CHECK(clSetKernelArg(prepack, 0, sizeof(cl_mem),   &weights));
@@ -27339,10 +27336,6 @@ static void ggml_cl_mul_mat_f16_f32_adreno_xmem(
         CEIL_DIV(static_cast<size_t>(npack), store_lws[1])*store_lws[1]
     };
     backend_ctx->enqueue_ndrange_kernel(store_dst, 2, store_gws, store_lws, dst);
-
-    CL_CHECK(clReleaseMemObject(weights));
-    CL_CHECK(clReleaseMemObject(dst_img));
-    CL_CHECK(clReleaseMemObject(src_img));
 }
 
 static size_t ggml_cl_xmem_swapped_weight_bytes(int K, int M) {
@@ -27421,12 +27414,15 @@ static void ggml_cl_xmem_swapped_release_scratch(ggml_backend_opencl_context * b
     backend_ctx->xmem_swapped = ggml_cl_xmem_swapped_scratch();
 }
 
-static bool ggml_cl_xmem_grow_image(ggml_backend_opencl_context * backend_ctx, cl_mem & img, size_t & img_w, size_t & img_h,
-                                    cl_channel_type channel_type, size_t width, size_t height) {
-    if (img != nullptr && img_w >= width && img_h >= height) {
-        return true;
-    }
-    ggml_cl_xmem_release_mem(img);
+static void ggml_cl_xmem_gemm_release_scratch(ggml_backend_opencl_context * backend_ctx) {
+    ggml_cl_xmem_release_mem(backend_ctx->xmem_gemm.weights);
+    ggml_cl_xmem_release_mem(backend_ctx->xmem_gemm.src_img);
+    ggml_cl_xmem_release_mem(backend_ctx->xmem_gemm.dst_img);
+    backend_ctx->xmem_gemm = ggml_cl_xmem_swapped_scratch();
+}
+
+static cl_mem ggml_cl_xmem_create_image(ggml_backend_opencl_context * backend_ctx, cl_channel_type channel_type,
+                                        size_t width, size_t height) {
     cl_image_format fmt = {};
     fmt.image_channel_order = CL_RGBA;
     fmt.image_channel_data_type = channel_type;
@@ -27435,17 +27431,37 @@ static bool ggml_cl_xmem_grow_image(ggml_backend_opencl_context * backend_ctx, c
     desc.image_width = width;
     desc.image_height = height;
     cl_int err = CL_SUCCESS;
-    img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
-    if (err != CL_SUCCESS) {
-        img = nullptr;
+    cl_mem img = clCreateImage(backend_ctx->context, CL_MEM_READ_WRITE, &fmt, &desc, nullptr, &err);
+    return err == CL_SUCCESS ? img : nullptr;
+}
+
+static bool ggml_cl_xmem_grow_image(ggml_backend_opencl_context * backend_ctx, cl_mem & img, size_t & img_w, size_t & img_h,
+                                    cl_channel_type channel_type, size_t width, size_t height) {
+    if (img != nullptr && img_w >= width && img_h >= height) {
+        return true;
     }
-    img_w = img ? width : 0;
-    img_h = img ? height : 0;
+    // cover the old shape too so alternating wide and tall shapes do not reallocate on every call,
+    // fall back to the requested shape when the union does not fit
+    const size_t grown_w = MAX(width, img_w);
+    const size_t grown_h = MAX(height, img_h);
+    ggml_cl_xmem_release_mem(img);
+    img = ggml_cl_xmem_create_image(backend_ctx, channel_type, grown_w, grown_h);
+    img_w = grown_w;
+    img_h = grown_h;
+    if (img == nullptr && (grown_w != width || grown_h != height)) {
+        img = ggml_cl_xmem_create_image(backend_ctx, channel_type, width, height);
+        img_w = width;
+        img_h = height;
+    }
+    if (img == nullptr) {
+        img_w = 0;
+        img_h = 0;
+    }
     return img != nullptr;
 }
 
-static bool ggml_cl_xmem_grow_weights(ggml_backend_opencl_context * backend_ctx, size_t weight_bytes) {
-    ggml_cl_xmem_swapped_scratch & scratch = backend_ctx->xmem_swapped;
+static bool ggml_cl_xmem_grow_weights(ggml_backend_opencl_context * backend_ctx, ggml_cl_xmem_swapped_scratch & scratch,
+                                      size_t weight_bytes) {
     if (scratch.weights != nullptr && scratch.weight_bytes >= weight_bytes) {
         return true;
     }
@@ -27462,7 +27478,7 @@ static bool ggml_cl_xmem_grow_weights(ggml_backend_opencl_context * backend_ctx,
 static bool ggml_cl_xmem_swapped_ensure_scratch(ggml_backend_opencl_context * backend_ctx, size_t weight_bytes,
                                                 size_t slice_width, size_t kpack, size_t npack) {
     ggml_cl_xmem_swapped_scratch & scratch = backend_ctx->xmem_swapped;
-    return ggml_cl_xmem_grow_weights(backend_ctx, weight_bytes) &&
+    return ggml_cl_xmem_grow_weights(backend_ctx, scratch, weight_bytes) &&
            ggml_cl_xmem_grow_image(backend_ctx, scratch.src_img, scratch.src_w, scratch.src_h, CL_HALF_FLOAT, slice_width, kpack) &&
            ggml_cl_xmem_grow_image(backend_ctx, scratch.dst_img, scratch.dst_w, scratch.dst_h, CL_FLOAT, slice_width, npack);
 }
