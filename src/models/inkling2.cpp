@@ -1,5 +1,8 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
+#ifdef LLAMA_USE_COREML_FFN
+#include "../llama-coreml-moe.h"
+#endif
 
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -190,7 +193,7 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
         return it->second;
     }
 
-    ggml_tensor * res = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, list.back(), n_embd, 1, n_tokens), 1e-6f);
+    ggml_tensor * res = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, list.back(), n_embd, 1, list.back()->ne[1]), 1e-6f);
     if (list.size() > 1) {
         res = ggml_concat(ctx0, res, mix_stack(std::vector<ggml_tensor *>(list.begin(), list.end() - 1)), 1);
     }
@@ -200,6 +203,8 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
 
 // attention over the depth: mix the earlier block outputs and cur with learned queries
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    const int64_t n_tokens = cur->ne[1]; // a half of the batch in a pipelined layer
+
     // [norm(b_n-1), ..., norm(b_0), norm(cur)]
     ggml_tensor * states = mix_stack({cur});
     if (!blocks.empty()) {
@@ -275,6 +280,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
+    const int64_t n_tokens = cur->ne[1]; // a half of the batch in a pipelined layer
+
     // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
     ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
@@ -312,6 +319,10 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
 ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
         ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT(!messages == !loop);
+
+    if (pipelined(il)) {
+        return build_layer_pipelined(il, ip, cur, blocks, messages, loop);
+    }
 
     const auto & layer = model.layers[il];
 
@@ -452,6 +463,200 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(cur, "l_out", il);
 
     return cur;
+}
+
+bool llama_model_inkling2::graph::pipelined(int il) const {
+#ifdef LLAMA_USE_COREML_FFN
+    // LLAMA_COREML_MOE_NOPIPE=1 runs the sidecar on whole batches (faster below 4096-token batches on an M3 Ultra)
+    static const bool off = getenv("LLAMA_COREML_MOE_NOPIPE") != nullptr;
+    return !off && coreml_moe && !on_cpu && ubatch.n_seqs == 1 && cparams.flash_attn && cparams.fused_fa_idx_bias &&
+        n_tokens/2 >= (int64_t) hparams.n_shortconv_l_cache && llama_coreml_moe_active(coreml_moe, il, n_tokens/2);
+#else
+    GGML_UNUSED(il);
+    return false;
+#endif
+}
+
+ggml_tensor * llama_model_inkling2::graph::rows(ggml_tensor * t, int half) {
+    GGML_ASSERT(t->ne[1] == n_tokens && t->ne[2] == 1 && t->ne[3] == 1);
+    ggml_tensor *& res = half_rows[{t, half}];
+    if (!res) {
+        res = ggml_view_2d(ctx0, t, t->ne[0], half_rows_n(half), t->nb[1], half_row0(half)*t->nb[1]);
+    }
+    return res;
+}
+
+ggml_tensor * llama_model_inkling2::graph::convolve_rows(ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * past,
+        ggml_tensor * state, ggml_tensor * history, llm_graph_input_rs * inp, int64_t offset, bool store) {
+    const int64_t n_conv     = hparams.n_shortconv_l_cache;
+    const int64_t n_channels = cur->ne[0];
+    const int64_t n_rows     = cur->ne[1];
+
+    ggml_tensor * prev = past ?
+        ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, past)), n_conv - 1, n_channels, 1) :
+        ggml_view_3d(ctx0, history, n_conv - 1, n_channels, 1, history->nb[1], history->nb[2], offset*history->nb[1]);
+
+    ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_rows, 1));
+    x = ggml_concat(ctx0, prev, x, 0);
+
+    if (store) {
+        build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+    }
+
+    ggml_tensor * out = ggml_reshape_2d(ctx0, ggml_ssm_conv(ctx0, x, weight), n_channels, n_rows);
+
+    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf(n_conv + 1));
+}
+
+// build_layer with the batch in halves A and B, in the order
+//   attention A, MoE of A (its plan starts the Neural Engine), attention B, MoE of B, the joins, the FFN convolution
+// so that the Neural Engine runs A's experts while the GPU runs B's attention. Attention reads the K/V of the whole
+// batch, stored by A's; the short convolutions of B read A's last rows, and only B stores the convolution state
+ggml_tensor * llama_model_inkling2::graph::build_layer_pipelined(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+        ggml_tensor * messages, const loop_layer * loop) {
+#ifdef LLAMA_USE_COREML_FFN
+    const auto & layer = model.layers[il];
+
+    const bool    is_swa       = hparams.is_swa(il);
+    const int64_t n_head       = hparams.n_head(il);
+    const int64_t n_head_kv    = hparams.n_head_kv(il);
+    const int64_t n_embd_head  = hparams.n_embd_head_k(il);
+    const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
+    const int64_t n_conv       = hparams.n_shortconv_l_cache;
+
+    auto message = [&](int ctrl) {
+        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+    };
+
+    ggml_tensor * state   = recr->mctx->get_r_l(il);
+    ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
+    history = ggml_reshape_3d(ctx0, history, n_conv - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+
+    ggml_tensor * inpSA = cur;
+
+    // the attention inputs and projections of the whole batch, as build_layer
+    ggml_tensor * inputs[3] = {cur, cur, cur};
+    if (layer.attn_res_query) {
+        ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
+        for (int j = 0; j < 3; ++j) {
+            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+        }
+    }
+    if (messages) {
+        for (int j = 0; j < 3; ++j) {
+            inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
+        }
+    }
+    if (is_swa && messages) {
+        for (int j = 0; j < 3; ++j) {
+            inputs[j] = build_norm(inputs[j], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        }
+    } else if (is_swa) {
+        inputs[0] = build_norm(inputs[0], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        inputs[1] = inputs[2] = inputs[0];
+    } else {
+        inputs[0] = build_norm(inputs[0], layer.attn_q_inp_norm, nullptr, LLM_NORM_RMS, il);
+        inputs[1] = build_norm(inputs[1], layer.attn_k_inp_norm, nullptr, LLM_NORM_RMS, il);
+        inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
+    }
+
+    ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+    ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+            is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
+    ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+            is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
+    ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+
+    Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+    Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+    Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+    Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+    if (!is_swa) {
+        Qcur = ggml_mul(ctx0, Qcur, tau);
+        Rcur = ggml_mul(ctx0, Rcur, tau);
+    }
+
+    ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+    ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+    table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+    ggml_tensor *& zero = zero_sinks[n_head];
+    if (!zero) {
+        zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+    }
+
+    const bool new_block = ip % hparams.attn_res_block_size == 0;
+    std::vector<ggml_tensor *> blocks_next = blocks;
+    if (new_block) {
+        blocks_next.push_back(inpSA);
+    }
+
+    ggml_tensor * gate_in = inputs[0];
+    ggml_tensor * ffn_inps[2] = {};
+    ggml_tensor * moe[2] = {};
+    ggml_tensor * wo_rows[2] = {};
+
+    for (int h = 0; h < 2; ++h) {
+        const int64_t row0 = half_row0(h), n_h = half_rows_n(h);
+
+        // attention of this half's queries; A stores the K/V of the whole batch
+        ggml_tensor * q = ggml_view_3d(ctx0, Qcur, n_embd_head, n_head, n_h, Qcur->nb[1], Qcur->nb[2], row0*Qcur->nb[2]);
+        ggml_tensor * t = ggml_view_3d(ctx0, table, table->ne[0], n_head, n_h, table->nb[1], table->nb[2], row0*table->nb[2]);
+        ggml_tensor * att = build_attn_rows(inp, q, h == 0 ? Kcur : nullptr, h == 0 ? Vcur : nullptr, t, zero, 1.0f/sqrtf(n_embd_head), il, row0);
+
+        att = ggml_mul(ctx0, att, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, rows(gate_in, h))));
+        wo_rows[h] = build_lora_mm(layer.wo, att);
+
+        ggml_tensor * past = h == 0 ? nullptr :
+            ggml_view_2d(ctx0, wo_rows[0], n_embd, n_conv - 1, wo_rows[0]->nb[1], (wo_rows[0]->ne[1] - (n_conv - 1))*wo_rows[0]->nb[1]);
+        ggml_tensor * x = convolve_rows(wo_rows[h], layer.attn_post_conv, past, state, history, recr, 2*n_embd_k_gqa, h == 1);
+
+        ggml_tensor * x_in = new_block ? x : ggml_add(ctx0, rows(inpSA, h), x);
+        ffn_inps[h] = x_in;
+
+        // the MoE of this half, its join after both halves' experts
+        std::vector<ggml_tensor *> blocks_h;
+        for (ggml_tensor * b : blocks_next) {
+            blocks_h.push_back(rows(b, h));
+        }
+        ggml_tensor * y = ggml_reshape_2d(ctx0, mix(blocks_h, x_in, layer.ffn_res_query), n_embd, n_h);
+        if (messages) {
+            ggml_tensor * msg = ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_h, messages->nb[2],
+                    LOOP_CTRL_FFN*messages->nb[1] + row0*messages->nb[2]));
+            y = control(y, msg, *loop, LOOP_CTRL_FFN);
+        }
+        y = build_norm(y, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+
+        coreml_moe_row0  = row0;
+        coreml_moe_defer = true;
+        moe[h] = build_moe_ffn(y,
+                layer.ffn_gate_inp, nullptr, nullptr, layer.ffn_down_exps, layer.ffn_exp_probs_b,
+                hparams.n_expert, hparams.n_expert_used(il), LLM_FFN_SITU, true, hparams.expert_weights_scale,
+                LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID, il, nullptr,
+                layer.ffn_gate_up_exps, layer.ffn_up_exps_s, layer.ffn_gate_exps_s, layer.ffn_down_exps_s);
+        coreml_moe_row0  = 0;
+        coreml_moe_defer = false;
+    }
+
+    for (int h = 0; h < 2; ++h) {
+        moe[h] = llama_coreml_moe_join(coreml_moe, ctx0, gf, moe[h], il, half_row0(h));
+    }
+
+    blocks = blocks_next;
+
+    ggml_tensor * ffn_inp = ggml_concat(ctx0, ffn_inps[0], ffn_inps[1], 1);
+    cb(ffn_inp, "ffn_inp", il);
+
+    cur = convolve(ggml_concat(ctx0, moe[0], moe[1], 1), layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
+    cb(cur, "ffn_out", il);
+
+    cur = ggml_add(ctx0, ffn_inp, cur);
+    cb(cur, "l_out", il);
+
+    return cur;
+#else
+    GGML_UNUSED(il); GGML_UNUSED(ip); GGML_UNUSED(cur); GGML_UNUSED(blocks); GGML_UNUSED(messages); GGML_UNUSED(loop);
+    GGML_ABORT("pipelined layers need the Core ML MoE sidecar");
+#endif
 }
 
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {

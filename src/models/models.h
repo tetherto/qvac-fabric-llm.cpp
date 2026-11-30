@@ -2591,6 +2591,20 @@ struct llama_model_inkling2 : public llama_model_base {
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
 
         std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+
+        // a batch in two halves (the Core ML MoE sidecar): the Neural Engine runs the experts of the first half while
+        // the GPU runs the attention of the second; the halves' rows of a [n_embd, n_tokens] tensor, kept per graph
+        bool pipelined(int il) const;
+        ggml_tensor * rows(ggml_tensor * t, int half);
+        std::map<std::pair<ggml_tensor *, int>, ggml_tensor *> half_rows;
+        int64_t half_row0(int half) const { return half == 0 ? 0 : n_tokens/2; }
+        int64_t half_rows_n(int half) const { return half == 0 ? n_tokens/2 : n_tokens - n_tokens/2; }
+        // the static short convolution of a half: past [n_channels, n_conv - 1] token-major rows before it, nullptr
+        // for the history of the sequence; only the last half stores the convolution state
+        ggml_tensor * convolve_rows(ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * past, ggml_tensor * state,
+                ggml_tensor * history, llm_graph_input_rs * inp, int64_t offset, bool store);
+        ggml_tensor * build_layer_pipelined(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+                ggml_tensor * messages, const loop_layer * loop);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

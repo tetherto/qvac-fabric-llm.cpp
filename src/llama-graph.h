@@ -1143,6 +1143,10 @@ struct llm_graph_context {
 
     llama_coreml_ffn * coreml_ffn;
     llama_coreml_moe * coreml_moe;
+    // the Core ML MoE call of the next build_moe_ffn: its tokens' first row in the batch, and whether the caller
+    // joins it later (llama_coreml_moe_join), as the halves of a pipelined layer do
+    mutable int64_t coreml_moe_row0  = 0;
+    mutable bool    coreml_moe_defer = false;
 
     const llama_prec_policy * prec_policy;
 
@@ -1557,6 +1561,19 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il) const;
+
+    // the queries of rows [row0, row0 + q_cur->ne[2]) of the batch, flash attention with the indexed bias only;
+    // k_cur and v_cur are stored when given (the rows of the whole batch), nullptr reads the cache as stored
+    ggml_tensor * build_attn_rows(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * table,
+            ggml_tensor * sinks,
+                float     kq_scale,
+                int       il,
+              int64_t     row0) const;
 
     //
     // pooling

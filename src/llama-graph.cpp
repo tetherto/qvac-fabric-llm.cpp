@@ -2474,7 +2474,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         !weight_before_ffn && moe_cache == nullptr && !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
         !post_exp_norm && !up_exps_s && !gate_exps_s && !down_exps_s && type_op == LLM_FFN_SITU;
     if (coreml_moe_split) {
-        selected_experts = llama_coreml_moe_plan(coreml_moe, ctx0, gf, cur, selected_experts, weights, il, 0);
+        selected_experts = llama_coreml_moe_plan(coreml_moe, ctx0, gf, cur, selected_experts, weights, il, coreml_moe_row0);
     }
 #endif
 
@@ -2702,8 +2702,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
 #ifdef LLAMA_USE_COREML_FFN
-    if (coreml_moe_split) {
-        moe_out = llama_coreml_moe_join(coreml_moe, ctx0, gf, moe_out, il, 0);
+    if (coreml_moe_split && !coreml_moe_defer) {
+        moe_out = llama_coreml_moe_join(coreml_moe, ctx0, gf, moe_out, il, coreml_moe_row0);
     }
 #endif
 
@@ -4529,6 +4529,34 @@ ggml_tensor * llm_graph_context::build_attn(
     cb(kq_mask, "kq_mask_rel_pos", il);
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
+}
+
+ggml_tensor * llm_graph_context::build_attn_rows(
+        llm_graph_input_mem_hybrid_iswa_rel * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * table,
+        ggml_tensor * sinks,
+            float     kq_scale,
+            int       il,
+          int64_t     row0) const {
+    GGML_ASSERT(cparams.flash_attn && cparams.fused_fa_idx_bias);
+
+    const bool is_swa = hparams.is_swa(il);
+    auto * inp_attn = inp->get_attn();
+    const auto & attn_mask = is_swa ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask;
+    GGML_ASSERT(attn_mask.rows == nullptr && attn_mask.raw->ne[2] == 1 && attn_mask.raw->ne[3] == 1);
+
+    ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
+    // the mask and distance rows of these queries
+    const int64_t n_rows = q_cur->ne[2];
+    GGML_ASSERT(row0 >= 0 && row0 + n_rows <= attn_mask.raw->ne[1]);
+    ggml_tensor * mask = ggml_view_2d(ctx0, attn_mask.raw, attn_mask.raw->ne[0], n_rows, attn_mask.raw->nb[1], row0*attn_mask.raw->nb[1]);
+    ggml_tensor * rows = ggml_view_2d(ctx0, rel_pos, rel_pos->ne[0], n_rows, rel_pos->nb[1], row0*rel_pos->nb[1]);
+
+    return build_attn_iswa_impl(*this, inp_attn, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, table, mask, nullptr, sinks, nullptr, kq_scale, il, rows);
 }
 
 void llm_graph_context::build_dense_out(
