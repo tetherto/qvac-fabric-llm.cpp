@@ -4842,6 +4842,22 @@ struct test_rms_norm_back : public test_case {
     }
 };
 
+// shapes the fused clip broadcasts (a one-row w, an f of size 1 in dim 2 or 3) and graphs it must leave as separate passes
+// (another reader of the L2_NORM, a SCALE with a bias)
+enum class l2_clip_variant { none, w_one_row, f_one_in_dim2, f_one_in_dim3, l2_reader, scale_bias };
+
+static const char * l2_clip_variant_name(l2_clip_variant v) {
+    switch (v) {
+        case l2_clip_variant::none:          return "none";
+        case l2_clip_variant::w_one_row:     return "w_one_row";
+        case l2_clip_variant::f_one_in_dim2: return "f_one_in_dim2";
+        case l2_clip_variant::f_one_in_dim3: return "f_one_in_dim3";
+        case l2_clip_variant::l2_reader:     return "l2_reader";
+        case l2_clip_variant::scale_bias:    return "scale_bias";
+    }
+    return "?";
+}
+
 // the row L2 clip of Inkling 2: [x*w ->] l2_norm(x, t)*t [-> *f with one f per token]. tail adds a node after it: the clip
 // fuses (Vulkan L2_CLIP) only when it is not the last node.
 struct test_l2_clip : public test_case {
@@ -4850,6 +4866,7 @@ struct test_l2_clip : public test_case {
     const bool  with_f;
     const float thr;
     const bool  tail;
+    const l2_clip_variant variant;
     mutable bool has_fusion_counter = false;
     mutable bool supported = false;
 
@@ -4861,8 +4878,11 @@ struct test_l2_clip : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR5(ne, with_w, with_f, thr, tail);
+        const std::string v = VARS_TO_STR5(ne, with_w, with_f, thr, tail);
+        return variant != l2_clip_variant::none ? v + ",variant=" + l2_clip_variant_name(variant) : v;
     }
+
+    bool fuses() const { return tail && variant != l2_clip_variant::l2_reader && variant != l2_clip_variant::scale_bias; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
@@ -4875,31 +4895,38 @@ struct test_l2_clip : public test_case {
         return counter != nullptr ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return tail && has_fusion_counter && supported; }
+    bool expect_fusion() override { return fuses() && has_fusion_counter && supported; }
 
-    bool expect_no_fusion() override { return !tail && has_fusion_counter; }
+    bool expect_no_fusion() override { return !fuses() && has_fusion_counter; }
 
     test_l2_clip(std::array<int64_t, 4> ne = {128, 24, 3, 1}, bool with_w = true, bool with_f = false, float thr = 22.6f,
-                 bool tail = true)
-        : ne(ne), with_w(with_w), with_f(with_f), thr(thr), tail(tail) {}
+                 bool tail = true, l2_clip_variant variant = l2_clip_variant::none)
+        : ne(ne), with_w(with_w), with_f(with_f), thr(thr), tail(tail), variant(variant) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         ggml_set_name(a, "a");
         ggml_tensor * cur = ggml_scale(ctx, a, 1.0f);
         if (with_w) {
-            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+            const int64_t w_rows = variant == l2_clip_variant::w_one_row ? 1 : ne[1];
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], w_rows);
             ggml_set_name(w, "w");
             cur = ggml_mul(ctx, cur, w);
         }
-        cur = ggml_scale(ctx, ggml_l2_norm(ctx, cur, thr), thr);
+        ggml_tensor * l2 = ggml_l2_norm(ctx, cur, thr);
+        cur = variant == l2_clip_variant::scale_bias ? ggml_scale_bias(ctx, l2, thr, 0.25f) : ggml_scale(ctx, l2, thr);
         if (with_f) {
-            ggml_tensor * f = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, ne[2], ne[3]);
+            const int64_t f_ne2 = variant == l2_clip_variant::f_one_in_dim2 ? 1 : ne[2];
+            const int64_t f_ne3 = variant == l2_clip_variant::f_one_in_dim3 ? 1 : ne[3];
+            ggml_tensor * f = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, f_ne2, f_ne3);
             ggml_set_name(f, "f");
             cur = ggml_mul(ctx, cur, f);
         }
         if (tail) {
             cur = ggml_scale(ctx, cur, 0.5f);
+        }
+        if (variant == l2_clip_variant::l2_reader) {
+            cur = ggml_add(ctx, cur, ggml_sum_rows(ctx, l2));
         }
         ggml_set_name(cur, "out");
         return cur;
@@ -6098,6 +6125,31 @@ struct test_loop_ctrl : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, -0.5f, 0.5f);
         }
+    }
+};
+
+// another node reads the gate, which the first pass writes, so the block still fuses; or it reads the gain's TANH, which no
+// pass writes, so the nodes stay separate
+enum class loop_ctrl_reader { gate, tanh };
+
+struct test_loop_ctrl_reader : public test_loop_ctrl {
+    const loop_ctrl_reader reader;
+
+    test_loop_ctrl_reader(loop_ctrl_reader reader) : test_loop_ctrl(2304, 64, 1, true, reader == loop_ctrl_reader::gate), reader(reader) {}
+
+    std::string vars() override {
+        return test_loop_ctrl::vars() + (reader == loop_ctrl_reader::gate ? ",reader=gate" : ",reader=tanh");
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out  = test_loop_ctrl::build_graph(ctx);
+        ggml_tensor * mix  = out->src[0];
+        ggml_tensor * gain = mix->src[1]->src[0];
+        ggml_tensor * gate = gain->src[0]->src[1];
+        GGML_ASSERT(mix->op == GGML_OP_ADD && gain->op == GGML_OP_UNARY && gate->op == GGML_OP_MUL_MAT);
+        out = ggml_add(ctx, out, ggml_sum_rows(ctx, reader == loop_ctrl_reader::gate ? gate : gain));
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -17670,6 +17722,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, true, true, true));
     }
     test_cases.emplace_back(new test_loop_ctrl_wide_rank(64, 65537));
+    test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::gate));
+    test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::tanh));
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {
@@ -18930,6 +18984,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // as the last node the clip keeps its separate passes
     test_cases.emplace_back(new test_l2_clip({128, 24, 1, 1}, true, true, 22.6f, false));
     test_cases.emplace_back(new test_l2_clip({128, 8, 7, 1}, false, false, 22.6f, false));
+    test_cases.emplace_back(new test_l2_clip({128, 24, 3, 1}, true, false, 22.6f, true, l2_clip_variant::w_one_row));
+    test_cases.emplace_back(new test_l2_clip({128, 8, 7, 2}, false, true, 22.6f, true, l2_clip_variant::f_one_in_dim2));
+    test_cases.emplace_back(new test_l2_clip({128, 8, 7, 2}, false, true, 22.6f, true, l2_clip_variant::f_one_in_dim3));
+    test_cases.emplace_back(new test_l2_clip({128, 8, 7, 1}, true, true, 22.6f, true, l2_clip_variant::l2_reader));
+    test_cases.emplace_back(new test_l2_clip({128, 8, 7, 1}, true, true, 22.6f, true, l2_clip_variant::scale_bias));
 
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));
