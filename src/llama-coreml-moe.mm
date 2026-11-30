@@ -206,19 +206,25 @@ struct llama_coreml_moe {
             require([done waitUntilSignaledValue:job.value - 2 timeoutMS:60000], "Core ML MoE buffer wait timed out");
         }
         moe_buffers & b = bufs[job.buf];
-        std::fill(b.w_in.begin(), b.w_in.end(), (uint16_t) 0);
-        std::fill(b.x_in.begin(), b.x_in.end(), (uint16_t) 0);
+        const int C = capacity, S = n_set;
         const size_t n_slots = job.slots.size();
         const moe_slot * sl = job.slots.data();
         const float * x = job.x;
-        uint16_t * xi = b.x_in.data();
-        uint16_t * wi = b.w_in.data();
+        __fp16 * xi = reinterpret_cast<__fp16 *>(b.x_in.data());
+        __fp16 * wi = reinterpret_cast<__fp16 *>(b.w_in.data());
+        // only the empty slots are zeroed: the filled ones are written below
+        std::vector<uint8_t> used((size_t) S * C, 0);
+        for (size_t i = 0; i < n_slots; ++i) { used[sl[i].row] = 1; }
+        const uint8_t * u = used.data();
         dispatch_apply(16, DISPATCH_APPLY_AUTO, ^(size_t chunk) {
+            for (size_t r = chunk; r < (size_t) S * C; r += 16) {
+                if (!u[r]) { memset(xi + r * K, 0, (size_t) K * sizeof(__fp16)); wi[r] = 0; }
+            }
             for (size_t i = chunk; i < n_slots; i += 16) {
                 const float * src = x + (size_t) sl[i].token * K;
-                uint16_t * dst = xi + (size_t) sl[i].row * K;
-                for (int k = 0; k < K; ++k) { dst[k] = ggml_fp32_to_fp16(src[k]); }
-                wi[sl[i].row] = ggml_fp32_to_fp16(sl[i].weight);
+                __fp16 * dst = xi + (size_t) sl[i].row * K;
+                for (int k = 0; k < K; ++k) { dst[k] = (__fp16) src[k]; }
+                wi[sl[i].row] = (__fp16) sl[i].weight;
             }
         });
         job.t_gathered = clock_type::now();
@@ -247,24 +253,32 @@ struct llama_coreml_moe {
         }
         job.t_predicted = clock_type::now();
 
-        // the GPU added this region's last rows before it reached this call's plan
+        // the GPU added this region's last rows before it reached this call's plan. The slots are in token order: a
+        // token's first slot writes its row and the others add to it; dirty rows without slots this time are zeroed
         const int K = n_embd;
         float * out = static_cast<float *>(part->data) + (size_t) job.row0 * K;
         uint8_t * dr = dirty.data() + job.row0;
-        for (int64_t t = 0; t < job.n_tokens; ++t) {
-            if (dr[t]) { memset(out + (size_t) t * K, 0, (size_t) K * sizeof(float)); dr[t] = 0; }
-        }
         const size_t n_slots = job.slots.size();
         const moe_slot * sl = job.slots.data();
-        for (size_t i = 0; i < n_slots; ++i) { dr[sl[i].token] = 1; }
-        const uint16_t * yo = b.y_out.data();
-        const int k_chunk = (K + 15) / 16;
-        dispatch_apply(16, DISPATCH_APPLY_AUTO, ^(size_t chunk) {
-            const int k0 = (int) chunk * k_chunk, k1 = std::min(K, k0 + k_chunk);
+        std::vector<uint8_t> has((size_t) job.n_tokens, 0);
+        for (size_t i = 0; i < n_slots; ++i) { has[sl[i].token] = 1; }
+        for (int64_t t = 0; t < job.n_tokens; ++t) {
+            if (dr[t] && !has[t]) { memset(out + (size_t) t * K, 0, (size_t) K * sizeof(float)); }
+            dr[t] = has[t];
+        }
+        const __fp16 * yo = reinterpret_cast<const __fp16 *>(b.y_out.data());
+        // 64-channel chunks keep each thread's rows in its own cache lines and vectorize
+        const int n_chunks = (K + 63) / 64;
+        dispatch_apply(n_chunks, DISPATCH_APPLY_AUTO, ^(size_t chunk) {
+            const int k0 = (int) chunk * 64, k1 = std::min(K, k0 + 64);
             for (size_t i = 0; i < n_slots; ++i) {
                 float * dst = out + (size_t) sl[i].token * K;
-                const uint16_t * src = yo + (size_t) sl[i].row * K;
-                for (int k = k0; k < k1; ++k) { dst[k] += ggml_fp16_to_fp32(src[k]); }
+                const __fp16 * src = yo + (size_t) sl[i].row * K;
+                if (i == 0 || sl[i - 1].token != sl[i].token) {
+                    for (int k = k0; k < k1; ++k) { dst[k] = (float) src[k]; }
+                } else {
+                    for (int k = k0; k < k1; ++k) { dst[k] += (float) src[k]; }
+                }
             }
         });
         job.t_done = clock_type::now();
