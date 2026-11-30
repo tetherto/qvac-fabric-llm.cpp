@@ -68,6 +68,9 @@ jobs:
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
+        with:
+          # tools/ui resolves its prebuilt asset version from the upstream b* tag
+          fetch-depth: 0
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
