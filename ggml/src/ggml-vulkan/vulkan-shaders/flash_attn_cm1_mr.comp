@@ -129,7 +129,8 @@ void mr_load_tile(out ivec4 bv, out f16vec4 mv, const uint32_t key0, const bool 
     bv = ivec4(0);
     mv = f16vec4(0.0);
     if (row_ok) {
-        bv = data_bias_idx4[(query * p.KV + key0 + seg * 4) / 4];
+        // clamped as fa_bias clamps, which also bounds the window and the fold reads
+        bv = clamp(data_bias_idx4[(query * p.KV + key0 + seg * 4) / 4], ivec4(0), ivec4(int32_t(BiasBins) - 1));
     }
     if (read_mask && m_row_ok) {
         mv = data_mv4[(m_row_off + key0 + seg * 4) / 4];

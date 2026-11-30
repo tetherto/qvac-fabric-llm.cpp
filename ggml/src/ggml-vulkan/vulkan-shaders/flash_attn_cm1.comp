@@ -217,7 +217,8 @@ float fa_bias_coop_stage(const uint32_t j, const uint32_t tid, const uint32_t m_
                 max_mask = max(max_mask, max(max(float(mv[v][0]), float(mv[v][1])), max(float(mv[v][2]), float(mv[v][3]))));
             }
             if (!pad) {
-                bv[v] = data_bias_idx4[(query * KV + col) / 4];
+                // clamped as fa_bias clamps, which also bounds the fold windows and the table reads below
+                bv[v] = clamp(data_bias_idx4[(query * KV + col) / 4], ivec4(0), ivec4(int32_t(BiasBins) - 1));
                 [[unroll]] for (uint32_t e = 0; e < 4; ++e) {
                     if (float(mv[v][e]) != neg_inf) {
                         bmin = min(bmin, uint32_t(bv[v][e]));

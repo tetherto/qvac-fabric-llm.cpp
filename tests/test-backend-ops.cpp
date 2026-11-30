@@ -16132,15 +16132,32 @@ static void make_bias_indices_out_of_range(std::vector<int32_t> & idx, std::vect
     }
 }
 
-// out-of-range bias indices read the nearest bin, as CUDA reads them, compared with the indices clamped on the host
+// out-of-range bias indices read the nearest bin, as CUDA reads them, compared with the indices clamped on the host;
+// coop asserts that the Vulkan coopmat1 staging read them
 struct test_flash_attn_ext_indexed_bias_clamp : public test_flash_attn_ext_indexed_bias_self {
     const bool neg;
+    const bool coop;
+    bool coop_supported = false;
 
-    test_flash_attn_ext_indexed_bias_clamp(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins, bool neg)
-        : test_flash_attn_ext_indexed_bias_self(128, nh, gqa, kv, nb, n_stream, n_bins), neg(neg) {}
+    test_flash_attn_ext_indexed_bias_clamp(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins, bool neg,
+                                           bool coop = false)
+        : test_flash_attn_ext_indexed_bias_self(128, nh, gqa, kv, nb, n_stream, n_bins), neg(neg), coop(coop) {}
 
     std::string vars() override {
-        return test_flash_attn_ext_indexed_bias::vars() + ",clamp=1,neg=" + std::to_string(neg);
+        const std::string v = test_flash_attn_ext_indexed_bias::vars() + ",clamp=1,neg=" + std::to_string(neg);
+        return coop ? v + ",coop=1" : v;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        if (!coop) {
+            return test_flash_attn_ext_indexed_bias_self::fusion_count(backend);
+        }
+        return backend_fusion_count(backend, "ggml_backend_vk_fa_bias_coop_count", "ggml_backend_vk_fa_bias_coop_supported",
+                                    has_fusion_counter, coop_supported);
+    }
+
+    bool expect_fusion() override {
+        return coop ? has_fusion_counter && coop_supported : test_flash_attn_ext_indexed_bias_self::expect_fusion();
     }
 
     ggml_tensor * build_reference(ggml_context * ctx) override {
@@ -16237,21 +16254,35 @@ struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexe
     bool expect_fusion() override { return has_fusion_counter && supported; }
 };
 
+// bias indices past the table's end, or also below 0, in a folded table (Vulkan only: other backends read them otherwise)
+enum class bias_oob { none, past_end, past_end_neg };
+
 // Inkling 2's table sub(mul_mat(pad(w), r), qsink), computed in the Vulkan coopmat1 tiles; self compares it bit for bit
 // with a CONT-unfolded table, a KV length that is not a multiple of 4 runs the deferred MUL_MAT (fallback counter), and
-// mr asserts the multi-row kernel's fold
+// mr asserts the multi-row kernel's fold. oob compares out-of-range indices with a second fold of the indices clamped.
 struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
     static constexpr int64_t fold_k = 16;
     const bool self;
     const bool mr;
+    const bias_oob oob;
     bool supported = false;
     ggml_tensor * out_fold = nullptr;
     ggml_tensor * out_table = nullptr;
+    ggml_tensor * out_clamped = nullptr;
 
     test_flash_attn_ext_bias_fold(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins,
-                                  bool causal, bool self, bool mr = false)
+                                  bool causal, bool self, bool mr = false, bias_oob oob = bias_oob::none)
         : test_flash_attn_ext_indexed_bias(hs, nh, gqa, kv, nb, n_stream, n_bins, false, true, GGML_TYPE_F16, causal, 0, true),
-          self(self), mr(mr) {}
+          self(self), mr(mr), oob(oob) {
+        GGML_ASSERT(!self || oob == bias_oob::none);
+    }
+
+    bool compares_bits() const { return self || oob != bias_oob::none; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return oob != bias_oob::none && strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0;
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -16259,7 +16290,8 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
     }
 
     std::string vars() override {
-        return test_flash_attn_ext_indexed_bias::vars() + (self ? ",fold=1,self=1" : ",fold=1") + (mr ? ",mr=1" : "");
+        const std::string v = test_flash_attn_ext_indexed_bias::vars() + (self ? ",fold=1,self=1" : ",fold=1") + (mr ? ",mr=1" : "");
+        return oob == bias_oob::none ? v : v + (oob == bias_oob::past_end ? ",oob=past_end" : ",oob=past_end_neg");
     }
 
     bool fallback() const { return kv % 4 != 0; }
@@ -16280,14 +16312,23 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
 
     bool expect_fusion() override { return has_fusion_counter && supported; }
 
-    double max_nmse_err() override { return self ? 0.0 : test_flash_attn_ext_indexed_bias::max_nmse_err(); }
+    double max_nmse_err() override { return compares_bits() ? 0.0 : test_flash_attn_ext_indexed_bias::max_nmse_err(); }
 
     double err(const float * a, const float * b, size_t n) override {
-        return self ? (double) count_bit_differences(a, b, n) : test_flash_attn_ext_indexed_bias::err(a, b, n);
+        return compares_bits() ? (double) count_bit_differences(a, b, n) : test_flash_attn_ext_indexed_bias::err(a, b, n);
     }
 
     std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        if (oob != bias_oob::none) {
+            return { out_fold, out_clamped };
+        }
         return self ? std::make_pair(out_fold, out_table) : std::make_pair((ggml_tensor *) nullptr, (ggml_tensor *) nullptr);
+    }
+
+    // the model pads the table weights with a zero row; the out-of-range cases give the last bin weights, so a bin read
+    // past the end (zero weights in the fold) differs from the clamped one
+    ggml_tensor * table_weights(ggml_context * ctx, ggml_tensor * w) const {
+        return oob == bias_oob::none ? ggml_pad(ctx, w, 0, 1, 0, 0) : w;
     }
 
     ggml_tensor * attend(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * m, ggml_tensor * s,
@@ -16305,7 +16346,7 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
         ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
         ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fold_k, n_bins - 1);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fold_k, oob == bias_oob::none ? n_bins - 1 : n_bins);
         ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fold_k, nh*gqa, nb*n_stream);
         ggml_tensor * qsink = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, nh*gqa, nb*n_stream);
         ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
@@ -16319,16 +16360,36 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
         ggml_set_name(qsink, "qsink");
         ggml_set_name(indices, "indices");
 
-        ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, w, 0, 1, 0, 0), r);
+        ggml_tensor * table = ggml_mul_mat(ctx, table_weights(ctx, w), r);
         out_fold = attend(ctx, q, k, v, m, s, ggml_sub(ctx, table, qsink), indices);
         ggml_set_name(out_fold, "out_fold");
+        if (oob != bias_oob::none) {
+            ggml_tensor * clamped = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+            ggml_set_name(clamped, "indices_clamped");
+            ggml_tensor * table_clamped = ggml_mul_mat(ctx, table_weights(ctx, w), r);
+            out_clamped = attend(ctx, q, k, v, m, s, ggml_sub(ctx, table_clamped, qsink), clamped);
+            ggml_set_name(out_clamped, "out_clamped");
+            return ggml_add(ctx, out_fold, out_clamped);
+        }
         if (!self) {
             return out_fold;
         }
-        ggml_tensor * written = ggml_cont(ctx, ggml_mul_mat(ctx, ggml_pad(ctx, w, 0, 1, 0, 0), r));
+        ggml_tensor * written = ggml_cont(ctx, ggml_mul_mat(ctx, table_weights(ctx, w), r));
         out_table = attend(ctx, q, k, v, m, s, ggml_sub(ctx, written, qsink), indices);
         ggml_set_name(out_table, "out_table");
         return ggml_add(ctx, out_fold, out_table);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
+        if (oob == bias_oob::none) {
+            return;
+        }
+        std::vector<int32_t> idx = test_flash_attn_ext_indexed_bias_self::get_i32(ctx, "indices");
+        std::vector<int32_t> clamped;
+        make_bias_indices_out_of_range(idx, clamped, kv, n_bins, oob == bias_oob::past_end_neg);
+        test_flash_attn_ext_indexed_bias_self::set_data(ctx, "indices", idx.data());
+        test_flash_attn_ext_indexed_bias_self::set_data(ctx, "indices_clamped", clamped.data());
     }
 };
 
@@ -21885,6 +21946,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1536, 100, 1, 1025, true,  false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1024, 128, 1,   17, false, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1024, 128, 1,  100, false, false, true));
+    // out-of-range indices in the coopmat1 staging, the folded table and the multi-row kernel's fold
+    for (bool neg : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_clamp(4, 3,  768,  65, 2,   17, neg, true));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_clamp(8, 3, 1536, 512, 1, 1025, neg, true));
+        const bias_oob oob = neg ? bias_oob::past_end_neg : bias_oob::past_end;
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2,   17, false, false, false, oob));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3,  960, 480, 1, 1025, true,  false, false, oob));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1024, 512, 1, 1025, true,  false, true,  oob));
+    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
