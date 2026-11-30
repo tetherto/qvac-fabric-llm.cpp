@@ -2875,6 +2875,12 @@ if (PARAKEET_BUILD_TESTS)
     parakeet_apply_ccache(test-conv-channels-view)
     parakeet_register_test(test-conv-channels-view LABEL "unit")
 
+    add_executable(test-subsampling-conv-precision test/test_subsampling_conv_precision.cpp)
+    target_link_libraries(test-subsampling-conv-precision PRIVATE ggml)
+    target_include_directories(test-subsampling-conv-precision PRIVATE src ggml/include)
+    parakeet_apply_ccache(test-subsampling-conv-precision)
+    parakeet_register_test(test-subsampling-conv-precision LABEL "unit")
+
     add_executable(test-ggml-log-ownership test/test_ggml_log_ownership.cpp)
     target_link_libraries(test-ggml-log-ownership PRIVATE qvac-parakeet)
     target_include_directories(test-ggml-log-ownership PRIVATE include ggml/include)

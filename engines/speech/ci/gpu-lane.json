@@ -30,7 +30,7 @@
   ],
   "suites": {
     "parakeet": [
-      { "test": "test-gpu-vs-cpu", "target": "test-gpu-vs-cpu", "backends": ["metal", "vulkan"] },
+      { "test": "test-gpu-vs-cpu", "target": "test-gpu-vs-cpu" },
       { "test": "test-sched-encoder-determinism-gpu", "target": "test-sched-encoder-determinism" },
       { "test": "test-sched-diarize-lifecycle-gpu", "target": "test-sched-diarize-lifecycle" },
       { "test": "test-subsampling-tail-gpu", "target": "test-subsampling-tail" },
