@@ -6424,6 +6424,59 @@ struct test_loop_ctrl_wide_rank : public test_loop_ctrl {
     bool expect_no_fusion() override { return false; }
 };
 
+// BF16-exact buffer weights rewritten by an asynchronous write between two computes, as when an engine swaps weights in:
+// after the write completes, the backend must compute with the new values (Vulkan keeps no BF16 copy of the old ones)
+struct test_loop_ctrl_rewrite : public test_loop_ctrl {
+    const bool copy; // ggml_backend_tensor_copy_async of the gain weight into the forget weight, else set_async of -down
+    ggml_backend_t backend = nullptr;
+    std::vector<float> new_down; // read by the queued write until the backend synchronizes
+
+    explicit test_loop_ctrl_rewrite(bool copy) : test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16), copy(copy) {}
+
+    std::string vars() override {
+        return test_loop_ctrl::vars() + (copy ? ",rewrite=copy" : ",rewrite=set");
+    }
+
+    ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t b) override {
+        backend = b;
+        return test_loop_ctrl::weight_buffer_type(b);
+    }
+
+    bool holds_weights(ggml_context * ctx) const {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (is_weight(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // negating keeps the values BF16-exact
+    void queue_rewrite() {
+        ggml_tensor * wd = weight_tensors[0];
+        if (copy) {
+            ggml_backend_tensor_copy_async(backend, backend, weight_tensors[1], weight_tensors[2]);
+            return;
+        }
+        new_down.resize(ggml_nelements(wd));
+        ggml_backend_tensor_get(wd, new_down.data(), 0, ggml_nbytes(wd));
+        std::transform(new_down.begin(), new_down.end(), new_down.begin(), [](float x) { return -x; });
+        ggml_backend_tensor_set_async(backend, wd, new_down.data(), 0, ggml_nbytes(wd));
+    }
+
+    // compute once with the original weights, queue the rewrite, compute while it is queued, then let it complete
+    void initialize_tensors(ggml_context * ctx) override {
+        test_loop_ctrl::initialize_tensors(ctx);
+        if (backend == nullptr || !holds_weights(ctx)) {
+            return;
+        }
+        ggml_backend_graph_compute(backend, gf);
+        queue_rewrite();
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+    }
+};
+
 // Inkling 2's depth mix as mix() builds it on a GPU: softmax(states^T queries / sqrt(n_embd)) over the states, then their
 // weighted sum per query. tail adds a node after it: the mix fuses (Vulkan DEPTH_MIX) only when it is not the last node.
 struct test_depth_mix : public test_case {
@@ -18132,6 +18185,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl_wide_rank(64, 65537));
     test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::gate));
     test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::tanh));
+    for (bool copy : { true, false }) {
+        test_cases.emplace_back(new test_loop_ctrl_rewrite(copy));
+    }
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {

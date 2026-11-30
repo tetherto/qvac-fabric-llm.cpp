@@ -1728,6 +1728,8 @@ struct ggml_backend_vk_context {
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
+    std::vector<ggml_backend_buffer_t> bf16_pending_writes;
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components

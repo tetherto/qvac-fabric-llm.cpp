@@ -15496,9 +15496,15 @@ static vk_buffer ggml_vk_make_bf16_copy(vk_device & device, vk_buffer & src, siz
     return copy;
 }
 
-// a BF16 copy of the weight w that holds its values exactly, made on first use and kept with w's buffer; null when there is none
+// an asynchronous write into buffer that ctx has queued and not yet seen complete
+static bool ggml_vk_bf16_write_pending(const ggml_backend_vk_context * ctx, ggml_backend_buffer_t buffer) {
+    return std::find(ctx->bf16_pending_writes.begin(), ctx->bf16_pending_writes.end(), buffer) != ctx->bf16_pending_writes.end();
+}
+
+// a BF16 copy of the weight w that holds its values exactly, made on first use and kept with w's buffer; null when there is
+// none, or while a queued write may still change w (the copy would read the old values)
 static vk_buffer ggml_vk_bf16_copy(ggml_backend_vk_context * ctx, const ggml_tensor * w) {
-    if (!ggml_vk_bf16_copy_eligible(w)) {
+    if (!ggml_vk_bf16_copy_eligible(w) || ggml_vk_bf16_write_pending(ctx, w->buffer)) {
         return nullptr;
     }
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) w->buffer->context;
@@ -15519,6 +15525,15 @@ static void ggml_vk_drop_bf16_copies(ggml_backend_buffer_t buffer) {
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
     std::lock_guard<std::mutex> guard(buf_ctx->bf16_copies_mutex);
     buf_ctx->bf16_copies.clear();
+}
+
+// a write into buffer queued on ctx: the copies go now, and new ones wait until ctx has synchronized
+static void ggml_vk_drop_bf16_copies_async(ggml_backend_vk_context * ctx, ggml_backend_buffer_t buffer) {
+    ggml_vk_drop_bf16_copies(buffer);
+    if (ggml_backend_buffer_is_vk(buffer) && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        !ggml_vk_bf16_write_pending(ctx, buffer)) {
+        ctx->bf16_pending_writes.push_back(buffer);
+    }
 }
 
 // loop_ctrl_pattern at node_idx: pass 1 writes the gate, pass 2 reads it and writes the mix
@@ -19429,7 +19444,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
         return;
     }
 
-    ggml_vk_drop_bf16_copies(tensor->buffer);
+    ggml_vk_drop_bf16_copies_async(ctx, tensor->buffer);
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
@@ -19586,7 +19601,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst)) {
         return false;
     }
-    ggml_vk_drop_bf16_copies(dst->buffer);
+    ggml_vk_drop_bf16_copies_async(ctx, dst->buffer);
 
     ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
     vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
@@ -19715,6 +19730,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         ctx->compute_ctx.reset();
     }
+    ctx->bf16_pending_writes.clear();
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
