@@ -11714,11 +11714,13 @@ static void ggml_vk_perf_mark_subop(ggml_backend_vk_context * ctx, vk_context& s
 
 // GGML_VK_FA_BIAS_COOP: unset = on for the coopmat1 kernel on RADV RDNA3 (where it was measured), 1 = on for every
 // coopmat1 device, 0 = off
-static bool ggml_vk_fa_bias_coop_enabled(bool radv_rdna3) {
+static bool ggml_vk_fa_bias_coop_enabled(const vk_device & device) {
     static const int env = [] {
         const char * e = getenv("GGML_VK_FA_BIAS_COOP");
         return e ? atoi(e) : -1;
     }();
+    const bool radv_rdna3 = device->driver_id == vk::DriverId::eMesaRadv &&
+                            device->architecture == vk_device_architecture::AMD_RDNA3;
     return env > 0 || (env < 0 && radv_rdna3);
 }
 
@@ -12063,7 +12065,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                ((uint64_t)bias_bins * neq2) % 4 == 0 &&
                                tuning_params.workgroup_size % tuning_params.block_rows == 0 &&
                                (tuning_params.block_cols / 4) % coop_lanes == 0 &&
-                               ggml_vk_fa_bias_coop_enabled(radv_rdna3);
+                               ggml_vk_fa_bias_coop_enabled(ctx->device);
     if (use_bias_coop) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_COOP;
         ctx->fa_bias_coop_count.fetch_add(1, std::memory_order_relaxed);
@@ -25594,6 +25596,17 @@ static uint64_t ggml_backend_vk_fa_bias_sub_fusion_count(ggml_backend_t backend)
     return ctx->fa_bias_sub_fusion_count.load(std::memory_order_relaxed);
 }
 
+// whether prefill attention with an indexed bias, f16 K/V and f32 accumulation stages the bias with vector loads
+static bool ggml_backend_vk_fa_bias_coop_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    constexpr uint32_t head_size = 128;
+    constexpr uint32_t rows      = 512;
+    constexpr uint32_t kv        = 1536;
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return ggml_vk_fa_bias_coop_enabled(device) &&
+           get_fa_tuning_params(device, head_size, head_size, rows, kv, GGML_TYPE_F16, GGML_TYPE_F16, true).path == FA_COOPMAT1;
+}
+
 static uint64_t ggml_backend_vk_fa_bias_coop_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -25695,6 +25708,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_bias_coop_count") == 0) {
         return (void *) ggml_backend_vk_fa_bias_coop_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_bias_coop_supported") == 0) {
+        return (void *) ggml_backend_vk_fa_bias_coop_supported;
     }
     if (strcmp(name, "ggml_backend_vk_get_rows_bcast_fusion_count") == 0 && ggml_vk_get_rows_bcast_enabled()) {
         return (void *) ggml_backend_vk_get_rows_bcast_fusion_count;

@@ -16078,9 +16078,10 @@ struct test_flash_attn_ext_indexed_bias_dense : public test_flash_attn_ext_index
     }
 };
 
-// the indexed bias staged per row with vector loads (Vulkan coopmat1), the counter asserts the path ran
+// the indexed bias staged per row with vector loads (Vulkan coopmat1), the counter asserts the path ran where it is on
 struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexed_bias {
     using test_flash_attn_ext_indexed_bias::test_flash_attn_ext_indexed_bias;
+    bool supported = false;
 
     std::string vars() override {
         return test_flash_attn_ext_indexed_bias::vars() + ",coop=1";
@@ -16089,12 +16090,15 @@ struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexe
     uint64_t fusion_count(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
         using counter_fn = uint64_t (*)(ggml_backend_t);
+        using supported_fn = bool (*)(ggml_backend_t);
         auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_coop_count");
+        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_fa_bias_coop_supported");
         has_fusion_counter = counter != nullptr;
+        supported = support != nullptr && support(backend);
         return counter != nullptr ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return has_fusion_counter; }
+    bool expect_fusion() override { return has_fusion_counter && supported; }
 };
 
 // GGML_OP_CROSS_ENTROPY_LOSS
