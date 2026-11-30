@@ -43,6 +43,15 @@ constexpr uint64_t U64_MAX = std::numeric_limits<uint64_t>::max();
 int main() {
     whisper_log_set(log_callback_null, nullptr);
 
+    expect(std::strcmp(compute_diagnostic(100, 100, true), "") == 0,
+           "matching Core ML compute must not be annotated");
+    expect(std::strstr(compute_diagnostic(100, 80, true), "expected") != nullptr,
+           "Core ML compute reduction must be identified");
+    expect(std::strstr(compute_diagnostic(100, 120, true), "MISMATCH") != nullptr,
+           "Core ML compute underestimation must remain a mismatch");
+    expect(std::strstr(compute_diagnostic(100, 80, false), "MISMATCH") != nullptr,
+           "ggml compute difference must remain a mismatch");
+
     // ── Strict parsers: garbage fails, never coerces ────────────────────────
     {
         int i = 7;
