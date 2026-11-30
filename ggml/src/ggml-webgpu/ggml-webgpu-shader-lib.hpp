@@ -1337,7 +1337,7 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<int, webgpu_pipeline> arange_pipelines;         // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> count_equal_pipelines;    // key is src_overlap
     std::unordered_map<int, webgpu_pipeline> opt_step_pipelines;       // key is op
-    std::unordered_map<int, webgpu_pipeline> out_prod_pipelines;       // key is fixed, no variants yet
+    std::unordered_map<int, webgpu_pipeline> out_prod_pipelines;       // key is src0 type
     std::unordered_map<ggml_webgpu_back_pipeline_key, webgpu_pipeline, ggml_webgpu_back_pipeline_key_hash>
                                              back_pipelines;           // op/inplace/overlap
     std::unordered_map<int, webgpu_pipeline> repeat_back_pipelines;    // key is fixed, no variants yet
@@ -1987,21 +1987,58 @@ class ggml_webgpu_shader_lib {
     }
 
     webgpu_pipeline get_out_prod_pipeline(const ggml_webgpu_shader_lib_context & context) {
-        auto it = out_prod_pipelines.find(1);
+        const ggml_type src0_type = context.src0->type;
+        const int       key       = static_cast<int>(src0_type);
+
+        auto it = out_prod_pipelines.find(key);
         if (it != out_prod_pipelines.end()) {
             return it->second;
         }
 
         std::vector<std::string> defines;
+        std::string              variant = std::string("out_prod_") + ggml_type_name(src0_type);
+
+        switch (src0_type) {
+            case GGML_TYPE_F32:
+                defines.push_back("F32");
+                defines.push_back("SRC0_TYPE=f32");
+                break;
+            case GGML_TYPE_F16:
+                defines.push_back("F16");
+                defines.push_back("SRC0_TYPE=f16");
+                break;
+            case GGML_TYPE_BF16:
+                defines.push_back("BF16");
+                defines.push_back("SRC0_TYPE=u32");
+                break;
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+                {
+                    // quantized rows are read as bytes and decoded per element
+                    std::string type_upper = ggml_type_name(src0_type);
+                    std::transform(type_upper.begin(), type_upper.end(), type_upper.begin(), ::toupper);
+                    defines.push_back(type_upper);
+                    defines.push_back("SRC0_TYPE=u32");
+                    defines.push_back("U32_DEQUANT_HELPERS");
+                    defines.push_back("BYTE_HELPERS");
+                }
+                break;
+            default:
+                GGML_ABORT("Unsupported src0 type for out_prod shader");
+        }
+
         defines.push_back(std::string("WG_SIZE=") + std::to_string(context.max_wg_size));
 
         auto processed           = preprocessor.preprocess(wgsl_out_prod, defines);
         auto decisions           = std::make_shared<ggml_webgpu_generic_shader_decisions>();
         decisions->wg_size       = context.max_wg_size;
-        webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, "out_prod");
+        webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context         = decisions;
-        out_prod_pipelines[1]    = pipeline;
-        return out_prod_pipelines[1];
+        out_prod_pipelines[key]  = pipeline;
+        return out_prod_pipelines[key];
     }
 
     webgpu_pipeline get_opt_step_pipeline(const ggml_webgpu_shader_lib_context & context) {

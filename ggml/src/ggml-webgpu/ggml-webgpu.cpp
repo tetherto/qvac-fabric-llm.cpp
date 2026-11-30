@@ -3216,18 +3216,16 @@ static webgpu_encoded_op ggml_webgpu_out_prod(webgpu_context & ctx,
 
     std::vector<uint32_t> params = {
         (uint32_t) ggml_nelements(dst),
-        (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src0) / ggml_type_size(src0->type)),
+        (uint32_t) ggml_webgpu_tensor_misalignment(ctx, src0),
         (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, src1) / ggml_type_size(src1->type)),
         (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
-        (uint32_t) src0->ne[0],
         (uint32_t) src0->ne[1],
         (uint32_t) src0->ne[2],
         (uint32_t) src0->ne[3],
-        (uint32_t) (src0->nb[0] / ggml_type_size(src0->type)),
-        (uint32_t) (src0->nb[1] / ggml_type_size(src0->type)),
-        (uint32_t) (src0->nb[2] / ggml_type_size(src0->type)),
-        (uint32_t) (src0->nb[3] / ggml_type_size(src0->type)),
-        (uint32_t) src1->ne[0],
+        (uint32_t) src0->nb[0],
+        (uint32_t) src0->nb[1],
+        (uint32_t) src0->nb[2],
+        (uint32_t) src0->nb[3],
         (uint32_t) (src1->nb[0] / ggml_type_size(src1->type)),
         (uint32_t) (src1->nb[1] / ggml_type_size(src1->type)),
         (uint32_t) (src1->nb[2] / ggml_type_size(src1->type)),
@@ -5565,8 +5563,35 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             }
             break;
         case GGML_OP_OUT_PROD:
-            supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
-                          ggml_is_contiguous(op);
+            {
+                bool supported_src0_type = false;
+                switch (src0->type) {
+                    case GGML_TYPE_F32:
+                    case GGML_TYPE_F16:
+                    case GGML_TYPE_BF16:
+                        supported_src0_type = true;
+                        break;
+                    case GGML_TYPE_Q4_0:
+                    case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                        {
+                            const size_t block_size = ggml_type_size(src0->type);
+                            supported_src0_type     = src0->nb[0] == block_size && src0->nb[1] % block_size == 0 &&
+                                                      src0->nb[2] % block_size == 0 && src0->nb[3] % block_size == 0;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+
+                const bool src0_fits_u32 =
+                    ggml_nbytes(src0) <=
+                    (UINT32_MAX - ctx->webgpu_global_ctx->capabilities.limits.minStorageBufferOffsetAlignment);
+                supports_op = op->type == GGML_TYPE_F32 && supported_src0_type && src0_fits_u32 &&
+                              src1->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+            }
             break;
         case GGML_OP_SILU_BACK:
             supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
