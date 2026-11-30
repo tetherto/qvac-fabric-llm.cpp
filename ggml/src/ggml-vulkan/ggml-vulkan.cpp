@@ -11770,6 +11770,20 @@ static bool ggml_vk_fa_bias_fold_fits(const vk_device & device, const vk_fa_tuni
                                                     ggml_vk_fa_bias_fold_shmem(params));
 }
 
+// query rows from which the prefill dequantizes quantized K/V once into an f16 scratch for the f16 attention
+static constexpr int64_t GGML_VK_FA_DEQUANT_MIN_ROWS = 64;
+
+// f32 accumulation unless the precision allows f16 and the device has it; GGML_VK_FA_F16ACC=1 forces f16 for experiments
+static bool ggml_vk_fa_f32acc(const vk_device & device, const ggml_tensor * dst) {
+    bool f32acc = !device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || dst->src[1]->type == GGML_TYPE_BF16;
+    if (const char * e = std::getenv("GGML_VK_FA_F16ACC")) {
+        if (e[0] == '1' && device->fp16) {
+            f32acc = false;
+        }
+    }
+    return f32acc;
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -11840,16 +11854,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t workgroups_y = (uint32_t)neq2;
     uint32_t workgroups_z = (uint32_t)neq3;
 
-    bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
-
-    // qvac: allow forcing f16 accumulation for FA tuning experiments. Halves
-    // accumulator register/bandwidth pressure (often a Mali win) at the cost of
-    // precision; gated by env so it can be A/B'd against the accuracy check.
-    if (const char * e = std::getenv("GGML_VK_FA_F16ACC")) {
-        if (e[0] == '1' && ctx->device->fp16) {
-            f32acc = false;
-        }
-    }
+    const bool f32acc = ggml_vk_fa_f32acc(ctx->device, dst);
 
     {
         static bool caps_logged = false;
@@ -11901,7 +11906,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const char * fa_dequant_env = getenv("GGML_VK_FA_DEQUANT");
     const bool fa_dequant_off = fa_dequant_env && fa_dequant_env[0] == '0';
     const bool fa_dequant_on  = fa_dequant_env && fa_dequant_env[0] == '1';
-    const bool use_dequant_kv = !fa_dequant_off && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    const bool use_dequant_kv = !fa_dequant_off && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= GGML_VK_FA_DEQUANT_MIN_ROWS &&
                                 kv_scratch_src_ok &&
                                 k_nel_scratch * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 v_nel_scratch * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -21928,6 +21933,24 @@ static bool ggml_vk_fa_bias_fold_enabled(const vk_device & device) {
     return env_on && ggml_vk_fa_bias_sub_enabled() && ggml_vk_fa_bias_coop_enabled(device);
 }
 
+// the attention's fold conditions that hold for the whole graph: f32 accumulation, K/V read as f16 (an F16 pair, or a
+// quantized pair the prefill dequantizes), an F16 mask of KV-long rows, and the coopmat1 staging's or the multi-row shapes
+static bool ggml_vk_fa_bias_fold_attention_ok(const vk_device & device, const ggml_tensor * fa) {
+    const ggml_tensor * k    = fa->src[1];
+    const ggml_tensor * v    = fa->src[2];
+    const ggml_tensor * mask = fa->src[3];
+    const int64_t kv = fa->src[5] ? fa->src[5]->ne[0] : k->ne[1];
+    auto quantized = [](const ggml_tensor * t) {
+        return t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F32;
+    };
+    const bool kv_f16     = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+    const bool kv_dequant = quantized(k) && quantized(v) && fa->src[0]->ne[1] >= GGML_VK_FA_DEQUANT_MIN_ROWS;
+    const bool coop_shape = k->ne[0] <= 128 && v->ne[0] <= 128 && kv % 4 == 0;
+    const bool mr_shape   = k->ne[0] == v->ne[0] && (k->ne[0] == 128 || k->ne[0] == 256) && kv >= GGML_VK_FA_MR_BIAS_MIN_KV;
+    return ggml_vk_fa_f32acc(device, fa) && (kv_f16 || kv_dequant) && mask != nullptr && mask->type == GGML_TYPE_F16 &&
+           mask->nb[1] == (size_t) kv * sizeof(ggml_fp16_t) && (coop_shape || mr_shape);
+}
+
 // Attention index if this F32 MUL_MAT w [16, bins] x r [16, H, T] only feeds a SUB the attention folds, else -1.
 // runtime adds the per-graph checks (query rows, no write to w or r before the attention); the alloc deps use neither.
 static int ggml_vk_fa_bias_fold_check(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool runtime) {
@@ -21947,7 +21970,7 @@ static int ggml_vk_fa_bias_fold_check(const ggml_backend_vk_context * ctx, const
         return -1;
     }
     const int fa = ggml_vk_fa_bias_sub_check(ctx, cgraph, s, runtime);
-    if (fa < 0) {
+    if (fa < 0 || !ggml_vk_fa_bias_fold_attention_ok(ctx->device, cgraph->nodes[fa])) {
         return -1;
     }
     if (runtime && (cgraph->nodes[fa]->src[0]->ne[1] < GGML_VK_FA_BIAS_FOLD_MIN_ROWS || !w->buffer || !r->buffer ||
