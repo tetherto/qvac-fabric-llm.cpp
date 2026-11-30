@@ -110,6 +110,10 @@ extern "C" {
     __attribute__((visibility("hidden")))
 #endif
     bool ggml_gallocr_share_buffers(struct ggml_gallocr * dst, struct ggml_gallocr * src);
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    void ggml_gallocr_set_device_alloc_deps(struct ggml_gallocr * galloc, bool enabled);
 
     //
     // Backend (meta)
@@ -144,6 +148,10 @@ extern "C" {
 
         void * user_data;
     };
+
+    #define GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS "ggml_backend_dev_graph_alloc_deps"
+    typedef void (*ggml_backend_dev_graph_alloc_deps_t)(
+        ggml_backend_dev_t dev, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params);
 
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);
