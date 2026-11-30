@@ -15119,12 +15119,14 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     const ggml_type type_KV;
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    size_t view_off = 0;    // table and indices start this many bytes into larger tensors
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR12(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, causal, n_kv_max);
+        const std::string v = VARS_TO_STR12(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, causal, n_kv_max);
+        return view_off != 0 ? v + ",view_off=" + std::to_string(view_off) : v;
     }
 
     double max_nmse_err() override {
@@ -15136,6 +15138,18 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
                                      bool causal = false, int64_t n_kv_max = 0)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
           causal(causal), n_kv_max(n_kv_max) {}
+
+    // a contiguous 2-D or 3-D tensor, or a contiguous view of one that starts view_off bytes into a larger 1-D tensor
+    ggml_tensor * new_bias_tensor(ggml_context * ctx, ggml_type type, int n_dims, const int64_t * ne) {
+        if (view_off == 0) {
+            return ggml_new_tensor(ctx, type, n_dims, ne);
+        }
+        const size_t ts = ggml_type_size(type);
+        const int64_t ne2 = n_dims == 3 ? ne[2] : 1;
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, type, ne[0]*ne[1]*ne2 + view_off/ts);
+        return n_dims == 3 ? ggml_view_3d(ctx, base, ne[0], ne[1], ne2, ne[0]*ts, ne[0]*ne[1]*ts, view_off)
+                           : ggml_view_2d(ctx, base, ne[0], ne[1], ne[0]*ts, view_off);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -15155,10 +15169,12 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
             ggml_set_name(r, "r");
         }
 
-        ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
+        const int64_t ne_table[3] = { n_bins, nh*gqa, nb*n_stream };
+        ggml_tensor * table = new_bias_tensor(ctx, GGML_TYPE_F32, 3, ne_table);
         ggml_set_name(table, "table");
 
-        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        const int64_t ne_indices[2] = { kv, nb*n_stream };
+        ggml_tensor * indices = new_bias_tensor(ctx, GGML_TYPE_I32, 2, ne_indices);
         ggml_set_name(indices, "indices");
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
@@ -15249,6 +15265,13 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// the indexed bias with its table and indices as views that start view_off bytes into larger tensors
+struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexed_bias {
+    test_flash_attn_ext_indexed_bias_view(size_t off, int64_t nb) : test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17) {
+        view_off = off;
     }
 };
 
@@ -20587,6 +20610,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 4096, nb, 2, 33, false, true, GGML_TYPE_F16, false, 512));
     }
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(256, 2, 3, 768, 65, 2, 17));
+    // 4 bytes in is below most storage-buffer alignments, 256 bytes in meets all of them
+    for (size_t view_off : {4, 256}) {
+        for (int64_t nb : {1, 65}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_view(view_off, nb));
+        }
+    }
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(hs, 2, 3, 1000, nb, 2, 17));
