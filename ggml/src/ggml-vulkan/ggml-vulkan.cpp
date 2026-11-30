@@ -21968,7 +21968,7 @@ static bool ggml_vk_short_conv_dyn_tap_ok(const ggml_cgraph * cgraph, const ggml
         !view || view->op != GGML_OP_VIEW || view->src[0] != cc) {
         return false;
     }
-    for (const ggml_tensor * t : { win3, cont, tr, view }) {
+    for (const ggml_tensor * t : { term, win3, cont, tr, view }) {
         if (ggml_vk_use_count(cgraph, t) != 1) {
             return false;
         }

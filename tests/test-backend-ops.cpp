@@ -551,13 +551,16 @@ static std::string var_to_str(short_conv_tail tail) {
     return "?";
 }
 
-// what the dynamic short conv must keep unfused besides the model's chain: the raw SSM_CONV as a graph output
-enum class short_conv_probe { none, conv_output };
+// what the dynamic short conv must keep unfused besides the model's chain: the raw SSM_CONV as a graph output, and the
+// lag-0 product's reshape (term) with a second reader or as a graph output
+enum class short_conv_probe { none, conv_output, term_reader, term_output };
 
 static std::string var_to_str(short_conv_probe probe) {
     switch (probe) {
         case short_conv_probe::none:        return "none";
         case short_conv_probe::conv_output: return "conv_output";
+        case short_conv_probe::term_reader: return "term_reader";
+        case short_conv_probe::term_output: return "term_output";
     }
     return "?";
 }
@@ -6107,9 +6110,26 @@ struct test_short_conv_state : public test_case {
             ggml_tensor * window = ggml_view_3d(ctx, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (3 - lag) * x->nb[0]);
             window = ggml_cont(ctx, ggml_transpose(ctx, window));
             window = ggml_reshape_3d(ctx, window, n_channels / n_heads, n_heads, n_tokens);
-            out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), n_channels, n_tokens));
+            ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), n_channels, n_tokens);
+            if (lag == 0) {
+                probe_term(ctx, term);
+            }
+            out = ggml_add(ctx, out, term);
         }
         return out;
+    }
+
+    // term_reader reads term once more outside the chain, term_output asks for term itself
+    void probe_term(ggml_context * ctx, ggml_tensor * term) {
+        if (probe != short_conv_probe::term_reader && probe != short_conv_probe::term_output) {
+            return;
+        }
+        ggml_tensor * t = probe == short_conv_probe::term_reader ? ggml_scale(ctx, term, 2.0f) : term;
+        ggml_set_output(t);
+        verify.push_back(t);
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -18180,8 +18200,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_short_conv_state(84, 5, 3, 7));
-    for (int64_t n_seq_tokens : { 1, 4 }) {
-        test_cases.emplace_back(new test_short_conv_state_probe(n_seq_tokens, 2, short_conv_probe::conv_output));
+    for (short_conv_probe probe : { short_conv_probe::conv_output, short_conv_probe::term_reader, short_conv_probe::term_output }) {
+        for (int64_t n_seq_tokens : { 1, 4 }) {
+            test_cases.emplace_back(new test_short_conv_state_probe(n_seq_tokens, 2, probe));
+        }
     }
     for (short_conv_tail post_scale : { short_conv_tail::add, short_conv_tail::add_norm }) {
         test_cases.emplace_back(new test_short_conv_state(2304, 1, 1, 0, post_scale));
