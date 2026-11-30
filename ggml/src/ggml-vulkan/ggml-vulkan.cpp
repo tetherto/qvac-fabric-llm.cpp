@@ -22017,6 +22017,16 @@ static bool ggml_vk_short_conv_dyn_hazard(const ggml_cgraph * cgraph, int from, 
 
 // Structural match of a dynamic-tap short conv at the CONCAT nodes[i] (inkling2 convolve with dynamic taps): fills m
 // and the indices of the nodes the fused pass replaces. With runtime = true it also checks the addresses.
+// one of the n nodes at idxs is a graph output
+static bool ggml_vk_nodes_have_output(const ggml_cgraph * cgraph, const int * idxs, int n) {
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[idxs[k]]->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_vk_short_conv_dyn_check(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i,
                                          ggml_backend_vk_context::short_conv_dyn_match & m, int * nodes, bool runtime) {
     const ggml_tensor * cc = cgraph->nodes[i];
@@ -22087,6 +22097,10 @@ static bool ggml_vk_short_conv_dyn_check(const ggml_backend_vk_context * ctx, co
         return false;
     }
     nodes[k++] = cpy;
+    // the pass writes the state rows of the CPY but none of the other skipped results
+    if (ggml_vk_nodes_have_output(cgraph, nodes, SHORT_CONV_DYN_SKIPPED - 1)) {
+        return false;
+    }
     m.scale = scale;
     m.past  = past;
     m.cur   = cur;

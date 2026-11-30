@@ -551,6 +551,17 @@ static std::string var_to_str(short_conv_tail tail) {
     return "?";
 }
 
+// what the dynamic short conv must keep unfused besides the model's chain: the raw SSM_CONV as a graph output
+enum class short_conv_probe { none, conv_output };
+
+static std::string var_to_str(short_conv_probe probe) {
+    switch (probe) {
+        case short_conv_probe::none:        return "none";
+        case short_conv_probe::conv_output: return "conv_output";
+    }
+    return "?";
+}
+
 static std::string var_to_str(ggml_scale_mode mode) {
     std::string str;
     switch (mode & 0xFF) {
@@ -6034,6 +6045,7 @@ struct test_short_conv_state : public test_case {
     const int64_t n_seqs;
     const int64_t n_heads;
     const short_conv_tail post_scale;
+    short_conv_probe probe = short_conv_probe::none;
     mutable bool has_fusion_counter = false;
     mutable bool state_cell_aligned = false;
 
@@ -6048,7 +6060,8 @@ struct test_short_conv_state : public test_case {
         if (post_scale != short_conv_tail::none) {
             return VARS_TO_STR4(n_channels, n_seq_tokens, n_seqs, post_scale);
         }
-        return n_heads ? VARS_TO_STR4(n_channels, n_seq_tokens, n_seqs, n_heads) : VARS_TO_STR3(n_channels, n_seq_tokens, n_seqs);
+        const std::string v = n_heads ? VARS_TO_STR4(n_channels, n_seq_tokens, n_seqs, n_heads) : VARS_TO_STR3(n_channels, n_seq_tokens, n_seqs);
+        return probe != short_conv_probe::none ? v + ",probe=" + var_to_str(probe) : v;
     }
 
     bool run_whole_graph() override { return true; }
@@ -6067,8 +6080,11 @@ struct test_short_conv_state : public test_case {
 
     // the RMS_NORM of one row keeps its ADD on Vulkan devices with the ADD + RMS_NORM partial sums, so only add asserts
     bool expect_fusion() override {
-        return (n_heads > 0 || post_scale == short_conv_tail::add) && has_fusion_counter && state_cell_aligned;
+        return (n_heads > 0 || post_scale == short_conv_tail::add) && probe == short_conv_probe::none && has_fusion_counter &&
+               state_cell_aligned;
     }
+
+    bool expect_no_fusion() override { return n_heads > 0 && probe != short_conv_probe::none && has_fusion_counter; }
 
     test_short_conv_state(int64_t n_channels = 1024, int64_t n_seq_tokens = 1, int64_t n_seqs = 1, int64_t n_heads = 0,
                           short_conv_tail post_scale = short_conv_tail::none)
@@ -6119,7 +6135,12 @@ struct test_short_conv_state : public test_case {
         }
         verify.push_back(cpy);
 
-        ggml_tensor * conv = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), n_channels, n_seq_tokens * n_seqs);
+        ggml_tensor * raw = ggml_ssm_conv(ctx, x, w);
+        if (probe == short_conv_probe::conv_output) {
+            ggml_set_output(raw);
+            verify.push_back(raw);
+        }
+        ggml_tensor * conv = ggml_reshape_2d(ctx, raw, n_channels, n_seq_tokens * n_seqs);
         if (n_heads) {
             conv = add_dynamic_taps(ctx, conv, x);
         }
@@ -6130,6 +6151,13 @@ struct test_short_conv_state : public test_case {
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
+    }
+};
+
+// the dynamic short conv with a probe that keeps its nodes separate
+struct test_short_conv_state_probe : public test_short_conv_state {
+    test_short_conv_state_probe(int64_t n_seq_tokens, int64_t n_seqs, short_conv_probe p) : test_short_conv_state(1024, n_seq_tokens, n_seqs, 8) {
+        probe = p;
     }
 };
 
@@ -18152,6 +18180,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_short_conv_state(84, 5, 3, 7));
+    for (int64_t n_seq_tokens : { 1, 4 }) {
+        test_cases.emplace_back(new test_short_conv_state_probe(n_seq_tokens, 2, short_conv_probe::conv_output));
+    }
     for (short_conv_tail post_scale : { short_conv_tail::add, short_conv_tail::add_norm }) {
         test_cases.emplace_back(new test_short_conv_state(2304, 1, 1, 0, post_scale));
         test_cases.emplace_back(new test_short_conv_state(67, 5, 3, 0, post_scale));
