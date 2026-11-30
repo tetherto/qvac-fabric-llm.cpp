@@ -124,6 +124,11 @@ layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[]
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#ifndef MUL_MAT_ID
+// Inputs of a fused MUL_MAT + ADD(bias) [+ GELU_ERF | + ADD(residual)]. The residual is laid out like D.
+layout (binding = 3) readonly buffer FUSE_BIAS {D_TYPE data_fuse_bias[];};
+layout (binding = 4) readonly buffer FUSE_RESIDUAL {D_TYPE data_fuse_residual[];};
+#endif
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
@@ -158,6 +163,8 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint padded_N;
+    uint fusion_flags;
 #endif
 } p;
 
@@ -211,6 +218,46 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 
 #ifdef MULMAT_QUANT
 #include "iq_shmem_init.glsl"
+#endif
+
+#ifndef MUL_MAT_ID
+#define MM_EPILOGUE_BIAS     1u
+#define MM_EPILOGUE_GELU_ERF 2u
+#define MM_EPILOGUE_RESIDUAL 4u
+
+// Same formula as op_gelu_erf in unary.comp, so a fused GELU_ERF matches the standalone op.
+float mm_epilogue_gelu_erf(float a) {
+    const float p_erf  = 0.3275911f;
+    const float a1_erf = 0.254829592f;
+    const float a2_erf = -0.284496736f;
+    const float a3_erf = 1.421413741f;
+    const float a4_erf = -1.453152027f;
+    const float a5_erf = 1.061405429f;
+
+    const float SQRT_2_INV = 0.70710678118654752440084436210484f;
+    const float a_div_sqr2 = a * SQRT_2_INV;
+    const float sign_x = sign(a_div_sqr2);
+    const float x = abs(a_div_sqr2);
+    const float t = 1.0f / (1.0f + p_erf * x);
+    const float y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
+    return 0.5f * a * (1.0f + sign_x * y);
+}
+
+// row: the output row (the M index), which selects the bias element. idx: the index written in D, which
+// selects the residual element. A residual may share its memory with D (in-place ADD): each element is read
+// before the same invocation writes it.
+D_TYPE mm_epilogue(float v, uint row, uint idx) {
+    if ((p.fusion_flags & MM_EPILOGUE_BIAS) != 0) {
+        v += float(data_fuse_bias[row]);
+    }
+    if ((p.fusion_flags & MM_EPILOGUE_GELU_ERF) != 0) {
+        v = mm_epilogue_gelu_erf(v);
+    }
+    if ((p.fusion_flags & MM_EPILOGUE_RESIDUAL) != 0) {
+        v = float(data_fuse_residual[idx]) + v;
+    }
+    return D_TYPE(v);
+}
 #endif
 
 void main() {
@@ -416,14 +463,34 @@ void main() {
             if (is_aligned && is_in_bounds) {
                 // Full coopMat is within bounds and stride_d is aligned with 16B
                 coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype = coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
-                coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+                const uint d_offset = offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM;
+                if (p.fusion_flags != 0) {
+                    // Fused epilogue on the accumulator, so the tile keeps the direct store. The bias is a
+                    // column broadcast: a column-major load with stride 0.
+                    if ((p.fusion_flags & MM_EPILOGUE_BIAS) != 0) {
+                        coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_bias;
+                        coopMatLoad(cm_bias, data_fuse_bias, dr + cm_row * TM, 0, gl_CooperativeMatrixLayoutColumnMajor);
+                        cm_dtype += cm_bias;
+                    }
+                    if ((p.fusion_flags & MM_EPILOGUE_GELU_ERF) != 0) {
+                        [[unroll]] for (int e = 0; e < cm_dtype.length(); ++e) {
+                            cm_dtype[e] = D_TYPE(mm_epilogue_gelu_erf(float(cm_dtype[e])));
+                        }
+                    }
+                    if ((p.fusion_flags & MM_EPILOGUE_RESIDUAL) != 0) {
+                        coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_res;
+                        coopMatLoad(cm_res, data_fuse_residual, d_offset, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+                        cm_dtype = cm_res + cm_dtype;
+                    }
+                }
+                coopMatStore(cm_dtype, data_d, d_offset, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
             } else if (is_in_bounds) {
                 // Full coopMat is within bounds, but stride_d is not aligned
                 coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
 
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 [[unroll]] for (uint col = 0; col < TN; col += storestride) {
-                    data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                    data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = mm_epilogue(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r);
                 }
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             } else if (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N) {
@@ -433,7 +500,7 @@ void main() {
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 [[unroll]] for (uint col = 0; col < TN; col += storestride) {
                     if (dr + cm_row * TM + store_r < p.M && dc + cm_col * TN + col + store_c < p.N) {
-                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = mm_epilogue(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), dr + cm_row * TM + store_r, offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r);
                     }
                 }
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -465,10 +532,10 @@ void main() {
                     }
 #else
                     if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = mm_epilogue(float(sums[sums_idx].x), dr_warp + 2 * cr, offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr);
                     }
                     if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = mm_epilogue(float(sums[sums_idx].y), dr_warp + 2 * cr + 1, offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1);
                     }
 #endif // MUL_MAT_ID
                 }
