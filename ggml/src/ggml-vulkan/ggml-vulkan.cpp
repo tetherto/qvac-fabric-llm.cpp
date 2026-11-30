@@ -15504,19 +15504,77 @@ static vk_buffer ggml_vk_create_bf16_copy_buffer(vk_device & device, size_t size
     }
 }
 
-// the BF16 copy of size bytes of F32 values at offset in src, or null when a value does not fit BF16 or there is no memory
-static vk_buffer ggml_vk_make_bf16_copy(vk_device & device, vk_buffer & src, size_t offset, size_t size) {
-    std::vector<uint32_t> bits(size / sizeof(float));
-    ggml_vk_buffer_read(src, offset, bits.data(), size);
-    if (!ggml_vk_f32_bits_fit_bf16(bits)) {
-        return nullptr;
+// a weight's place in the BF16 copies of its buffer
+struct vk_bf16_key {
+    ggml_backend_vk_buffer_context * buf;
+    std::pair<size_t, size_t> range;
+};
+
+// the loop controller's down, gain and forget weights, and their BF16 copies
+static constexpr size_t vk_loop_ctrl_n_weights = 3;
+using vk_bf16_weights = std::array<const ggml_tensor *, vk_loop_ctrl_n_weights>;
+using vk_bf16_keys    = std::array<vk_bf16_key, vk_loop_ctrl_n_weights>;
+using vk_bf16_values  = std::array<std::vector<uint16_t>, vk_loop_ctrl_n_weights>;
+using vk_bf16_copies  = std::array<vk_buffer, vk_loop_ctrl_n_weights>;
+
+// the BF16 values of key's weight, empty when one does not fit BF16
+static std::vector<uint16_t> ggml_vk_read_bf16(const vk_bf16_key & key) {
+    std::vector<uint32_t> bits(key.range.second / sizeof(float));
+    ggml_vk_buffer_read(key.buf->dev_buffer, key.range.first, bits.data(), key.range.second);
+    return ggml_vk_f32_bits_fit_bf16(bits) ? ggml_vk_f32_bits_to_bf16(bits) : std::vector<uint16_t>();
+}
+
+// the BF16 values of every weight, or all empty when one of them does not fit BF16
+static vk_bf16_values ggml_vk_read_bf16_values(const vk_bf16_keys & keys) {
+    vk_bf16_values values;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        values[i] = ggml_vk_read_bf16(keys[i]);
+        if (values[i].empty()) {
+            return {};
+        }
     }
-    const std::vector<uint16_t> half = ggml_vk_f32_bits_to_bf16(bits);
-    vk_buffer copy = ggml_vk_create_bf16_copy_buffer(device, half.size() * sizeof(uint16_t));
-    if (copy) {
-        ggml_vk_buffer_write(copy, 0, half.data(), half.size() * sizeof(uint16_t));
+    return values;
+}
+
+// a device buffer per weight holding its values, or all null when the device has no memory left for one
+static vk_bf16_copies ggml_vk_upload_bf16_values(ggml_backend_vk_context * ctx, const vk_bf16_values & values) {
+    vk_bf16_copies copies;
+    for (size_t i = 0; i < values.size(); ++i) {
+        copies[i] = ggml_vk_create_bf16_copy_buffer(ctx->device, values[i].size() * sizeof(uint16_t));
+        if (!copies[i]) {
+            return {};
+        }
+        ctx->bf16_copy_count.fetch_add(1, std::memory_order_relaxed);
+        ggml_vk_buffer_write(copies[i], 0, values[i].data(), values[i].size() * sizeof(uint16_t));
     }
-    return copy;
+    return copies;
+}
+
+// copies of all the weights, or none, so a weight that cannot have one leaves no unused copies of the others
+static vk_bf16_copies ggml_vk_make_bf16_copies(ggml_backend_vk_context * ctx, const vk_bf16_keys & keys) {
+    const vk_bf16_values values = ggml_vk_read_bf16_values(keys);
+    return values[0].empty() ? vk_bf16_copies {} : ggml_vk_upload_bf16_values(ctx, values);
+}
+
+// the cached copies of every key; false when a key has none cached
+static bool ggml_vk_find_bf16_copies(const vk_bf16_keys & keys, vk_bf16_copies & copies) {
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::lock_guard<std::mutex> guard(keys[i].buf->bf16_copies_mutex);
+        const auto it = keys[i].buf->bf16_copies.find(keys[i].range);
+        if (it == keys[i].buf->bf16_copies.end()) {
+            return false;
+        }
+        copies[i] = it->second;
+    }
+    return true;
+}
+
+// a null copy records that the weight reads as F32, so the values are read once
+static void ggml_vk_store_bf16_copies(const vk_bf16_keys & keys, const vk_bf16_copies & copies) {
+    for (size_t i = 0; i < keys.size(); ++i) {
+        std::lock_guard<std::mutex> guard(keys[i].buf->bf16_copies_mutex);
+        keys[i].buf->bf16_copies[keys[i].range] = copies[i];
+    }
 }
 
 // an asynchronous write into buffer that ctx has queued and not yet seen complete
@@ -15524,20 +15582,33 @@ static bool ggml_vk_bf16_write_pending(const ggml_backend_vk_context * ctx, ggml
     return std::find(ctx->bf16_pending_writes.begin(), ctx->bf16_pending_writes.end(), buffer) != ctx->bf16_pending_writes.end();
 }
 
-// a BF16 copy of the weight w that holds its values exactly, made on first use and kept with w's buffer; null when there is
-// none, or while a queued write may still change w (the copy would read the old values)
-static vk_buffer ggml_vk_bf16_copy(ggml_backend_vk_context * ctx, const ggml_tensor * w) {
-    if (!ggml_vk_bf16_copy_eligible(w) || ggml_vk_bf16_write_pending(ctx, w->buffer)) {
-        return nullptr;
+// the weights' cache places; false when one is not eligible or a queued write may still change it (a copy would read the
+// old values)
+static bool ggml_vk_bf16_keys(const ggml_backend_vk_context * ctx, const vk_bf16_weights & weights, vk_bf16_keys & keys) {
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const ggml_tensor * w = weights[i];
+        if (!ggml_vk_bf16_copy_eligible(w) || ggml_vk_bf16_write_pending(ctx, w->buffer)) {
+            return false;
+        }
+        keys[i] = { (ggml_backend_vk_buffer_context *) w->buffer->context, { vk_tensor_offset(w) + w->view_offs, ggml_nbytes(w) } };
     }
-    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) w->buffer->context;
-    const std::pair<size_t, size_t> key = { vk_tensor_offset(w) + w->view_offs, ggml_nbytes(w) };
-    std::lock_guard<std::mutex> guard(buf_ctx->bf16_copies_mutex);
-    auto it = buf_ctx->bf16_copies.find(key);
-    if (it == buf_ctx->bf16_copies.end()) {
-        it = buf_ctx->bf16_copies.emplace(key, ggml_vk_make_bf16_copy(ctx->device, buf_ctx->dev_buffer, key.first, key.second)).first;
+    return true;
+}
+
+// BF16 copies that hold the weights' values exactly, made on first use and kept with their buffers: all of them, or all
+// null when one weight has none
+static vk_bf16_copies ggml_vk_bf16_copies(ggml_backend_vk_context * ctx, const vk_bf16_weights & weights) {
+    vk_bf16_keys keys;
+    if (!ggml_vk_bf16_keys(ctx, weights, keys)) {
+        return {};
     }
-    return it->second;
+    vk_bf16_copies copies;
+    if (!ggml_vk_find_bf16_copies(keys, copies)) {
+        copies = ggml_vk_make_bf16_copies(ctx, keys);
+        ggml_vk_store_bf16_copies(keys, copies);
+    }
+    const bool all = std::all_of(copies.begin(), copies.end(), [](const vk_buffer & c) { return c != nullptr; });
+    return all ? copies : vk_bf16_copies {};
 }
 
 // a write into buffer may change weights that have BF16 copies
@@ -15575,13 +15646,14 @@ static void ggml_vk_loop_ctrl(ggml_backend_vk_context * ctx, vk_context & subctx
     const uint32_t rank     = (uint32_t) wd->ne[1];
 
     // the three weights are read as BF16 copies only when all of them have one, so one pipeline pair covers the block
-    const vk_buffer wd16 = ggml_vk_bf16_copy(ctx, wd);
-    const vk_buffer wg16 = wd16 ? ggml_vk_bf16_copy(ctx, wg) : nullptr;
-    const vk_buffer wf16 = wg16 ? ggml_vk_bf16_copy(ctx, wf) : nullptr;
-    const bool bf16 = wf16 != nullptr;
+    const vk_bf16_copies copies = ggml_vk_bf16_copies(ctx, { wd, wg, wf });
+    const vk_buffer & wd16 = copies[0];
+    const vk_buffer & wg16 = copies[1];
+    const vk_buffer & wf16 = copies[2];
+    const bool bf16 = wd16 != nullptr;
     if (bf16) {
         // a write into the weights' buffer drops the cached copies before this work runs
-        subctx->keep_alive.insert(subctx->keep_alive.end(), { wd16, wg16, wf16 });
+        subctx->keep_alive.insert(subctx->keep_alive.end(), copies.begin(), copies.end());
     }
     const auto weight = [&](const ggml_tensor * w, const vk_buffer & copy) {
         return bf16 ? vk_subbuffer{ copy, 0, copy->size } : ggml_vk_tensor_subbuffer(ctx, w);
@@ -25728,6 +25800,11 @@ static uint64_t ggml_backend_vk_loop_ctrl_fusion_count(ggml_backend_t backend) {
     return ctx->loop_ctrl_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_bf16_copy_count(ggml_backend_t backend) {
+    const ggml_backend_vk_context * ctx = (const ggml_backend_vk_context *) backend->context;
+    return ctx->bf16_copy_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_loop_ctrl_bf16_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -25916,6 +25993,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_control_mix_fusion_count") == 0 && ggml_vk_fuse_control_mix_enabled()) {
         return (void *) ggml_backend_vk_control_mix_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_bf16_copy_count") == 0) {
+        return (void *) ggml_backend_vk_bf16_copy_count;
     }
     if (strcmp(name, "ggml_backend_vk_loop_ctrl_bf16_count") == 0 && ggml_vk_bf16_weights_enabled() && !ggml_vk_force_bf16_copy_fail()) {
         return (void *) ggml_backend_vk_loop_ctrl_bf16_count;

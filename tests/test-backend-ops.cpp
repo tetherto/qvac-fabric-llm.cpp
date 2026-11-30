@@ -6530,6 +6530,36 @@ struct test_loop_ctrl_rewrite : public test_loop_ctrl {
     }
 };
 
+// BF16-exact down and gain weights beside a forget weight that is not: the block reads all three as F32 and makes no copy
+struct test_loop_ctrl_forget_f32 : public test_loop_ctrl {
+    mutable bool has_copy_counter = false;
+
+    test_loop_ctrl_forget_f32() : test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16) {}
+
+    std::string vars() override {
+        return test_loop_ctrl::vars() + ",forget=f32";
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto copies = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_bf16_copy_count");
+        has_copy_counter = copies != nullptr;
+        return copies != nullptr ? copies(backend) : 0;
+    }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_copy_counter; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_loop_ctrl::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t == weight_tensors[2]) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            }
+        }
+    }
+};
+
 // Inkling 2's depth mix as mix() builds it on a GPU: softmax(states^T queries / sqrt(n_embd)) over the states, then their
 // weighted sum per query. tail adds a node after it: the mix fuses (Vulkan DEPTH_MIX) only when it is not the last node.
 struct test_depth_mix : public test_case {
@@ -18248,6 +18278,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_loop_ctrl_rewrite(copy, in_flight));
         }
     }
+    test_cases.emplace_back(new test_loop_ctrl_forget_f32());
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {
