@@ -2421,9 +2421,16 @@ static bool ggml_vk_dense_f16coopmat_route(const vk_device & device, ggml_type t
     return (!glu_pair && ggml_vk_dense_f16coopmat_l_tile(type, m, n, k)) || ggml_vk_mm_xl_pipeline(device, type, m, n, k) != nullptr;
 }
 
-// depth_mix.comp keeps one sum per score and subgroup in shared memory, so it needs subgroups of a fixed size
+// RMS_NORM reduces with subgroup operations on these devices and in shared memory elsewhere
+static bool ggml_vk_rms_norm_uses_subgroups(const vk_device & device) {
+    return (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) &&
+           device->subgroup_arithmetic && device->subgroup_require_full_support;
+}
+
+// depth_mix.comp keeps one sum per score and subgroup in shared memory, so it needs subgroups of a fixed size; its norm
+// sums like the subgroup RMS_NORM, so it runs only where RMS_NORM does
 static bool ggml_vk_depth_mix_device_ok(const vk_device & device) {
-    if (!device->subgroup_arithmetic || !device->subgroup_require_full_support || vk_depth_mix_block_size % device->subgroup_size != 0) {
+    if (!ggml_vk_rms_norm_uses_subgroups(device) || vk_depth_mix_block_size % device->subgroup_size != 0) {
         return false;
     }
     const size_t n_scores = (size_t) vk_depth_mix_max_queries * vk_depth_mix_max_states;
@@ -4742,7 +4749,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_norm_mul_add_f32, "norm_mul_add_f32", norm_f32_len, norm_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
-    const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_arithmetic && device->subgroup_require_full_support;
+    const bool rms_subgroups = ggml_vk_rms_norm_uses_subgroups(device);
     const uint32_t rms_set_rows_block_size = 128;
 #define RMS_SHADER(name) (rms_subgroups ? name##_subgroup_len : name##_len), (rms_subgroups ? name##_subgroup_data : name##_data)
     // 128/256/512 block sizes, picked by row length

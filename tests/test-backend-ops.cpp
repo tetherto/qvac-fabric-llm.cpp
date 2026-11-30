@@ -6144,7 +6144,8 @@ struct test_depth_mix : public test_case {
 
     bool expect_fusion() override { return fuses && has_fusion_counter && supported; }
 
-    bool expect_no_fusion() override { return !fuses && has_fusion_counter; }
+    // a device the mix does not run on (its norm would sum unlike RMS_NORM there) keeps the nodes separate
+    bool expect_no_fusion() override { return (!fuses || !supported) && has_fusion_counter; }
 
     test_depth_mix(int64_t n_embd, int64_t n_states, int64_t n_queries, int64_t n_tokens, bool tail = true, bool fuses = true,
                    depth_mix_head head = depth_mix_head::states, bool view_cont = false, depth_mix_shared shared = depth_mix_shared::none)
