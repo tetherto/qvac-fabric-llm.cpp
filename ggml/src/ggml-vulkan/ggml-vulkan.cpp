@@ -11731,6 +11731,15 @@ static int ggml_vk_fa_mr_env() {
     return env;
 }
 
+// GGML_VK_FA_VT, read once: unset = default routing, 1 = on everywhere, 0 = off (see ggml_vk_flash_attn)
+static int ggml_vk_fa_vt_env() {
+    static const int env = [] {
+        const char * e = getenv("GGML_VK_FA_VT");
+        return e ? atoi(e) : -1;
+    }();
+    return env;
+}
+
 static bool ggml_vk_fa_mr_subgroups_ok(const vk_device & device) {
     return device->subgroup_size_control && device->subgroup_min_size <= 32 && 32 <= device->subgroup_max_size &&
            device->subgroup_clustered && device->subgroup_vote;
@@ -12002,10 +12011,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // GGML_VK_FA_VT: unset = on for the cm1 kernel on RADV RDNA3, 1 = on everywhere, 0 = off (this also turns
     // off the multi-row kernel, which reads V only from the V^T scratch). The cm1 kernel cannot use it with
     // shmem staging, which stages V rows from the row-major layout. =1 also skips the capacity check below.
-    static const int fa_vt_env = [] {
-        const char * e = getenv("GGML_VK_FA_VT");
-        return e ? atoi(e) : -1;
-    }();
+    const int fa_vt_env = ggml_vk_fa_vt_env();
     // dest row stride KV + 128: 2 * KV bytes is a multiple of 4 KB for every KV admitted here, which would put
     // the 16 hd rows of a fragment on one memory channel; +256 B moves consecutive rows to the next channel
     const uint32_t vt_kv_pad = KV + 128;
@@ -25916,9 +25922,8 @@ static bool ggml_backend_vk_fa_mr_bias_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
     const int mr_env = ggml_vk_fa_mr_env();
-    const char * vt_env = getenv("GGML_VK_FA_VT");
     return ggml_backend_vk_fa_bias_fold_supported(backend) && (mr_env > 0 || (mr_env < 0 && ggml_vk_is_radv_gfx11(device))) &&
-           (vt_env == nullptr || atoi(vt_env) != 0) && ggml_vk_fa_mr_subgroups_ok(device) &&
+           ggml_vk_fa_vt_env() != 0 && ggml_vk_fa_mr_subgroups_ok(device) &&
            device->pipeline_dequant_f16_transpose_vt != nullptr;
 }
 
