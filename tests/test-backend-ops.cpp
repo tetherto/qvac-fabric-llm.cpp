@@ -4842,6 +4842,25 @@ struct test_rms_norm_back : public test_case {
     }
 };
 
+using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
+using backend_supported_fn = bool (*)(ggml_backend_t);
+
+template <typename T>
+static T backend_proc(ggml_backend_t backend, const char * name) {
+    return (T) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
+}
+
+// backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
+// runs the fusion
+static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
+                                     bool & has_counter, bool & supported) {
+    auto counter = backend_proc<backend_counter_fn>(backend, counter_name);
+    auto support = backend_proc<backend_supported_fn>(backend, supported_name);
+    has_counter = counter != nullptr;
+    supported = support != nullptr && support(backend);
+    return counter != nullptr ? counter(backend) : 0;
+}
+
 // shapes the fused clip broadcasts (a one-row w, an f of size 1 in dim 2 or 3) and graphs it must leave as separate passes
 // (another reader of the L2_NORM, a SCALE with a bias)
 enum class l2_clip_variant { none, w_one_row, f_one_in_dim2, f_one_in_dim3, l2_reader, scale_bias };
@@ -4885,14 +4904,8 @@ struct test_l2_clip : public test_case {
     bool fuses() const { return tail && variant != l2_clip_variant::l2_reader && variant != l2_clip_variant::scale_bias; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn   = uint64_t (*)(ggml_backend_t);
-        using supported_fn = bool (*)(ggml_backend_t);
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_l2_clip_fusion_count");
-        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_l2_clip_supported");
-        has_fusion_counter = counter != nullptr;
-        supported = support != nullptr && support(backend);
-        return counter != nullptr ? counter(backend) : 0;
+        return backend_fusion_count(backend, "ggml_backend_vk_l2_clip_fusion_count", "ggml_backend_vk_l2_clip_supported",
+                                    has_fusion_counter, supported);
     }
 
     bool expect_fusion() override { return fuses() && has_fusion_counter && supported; }
@@ -6079,14 +6092,8 @@ struct test_loop_ctrl : public test_case {
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn   = uint64_t (*)(ggml_backend_t);
-        using supported_fn = bool (*)(ggml_backend_t);
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_loop_ctrl_fusion_count");
-        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_loop_ctrl_supported");
-        has_fusion_counter = counter != nullptr;
-        supported = support != nullptr && support(backend);
-        return counter != nullptr ? counter(backend) : 0;
+        return backend_fusion_count(backend, "ggml_backend_vk_loop_ctrl_fusion_count", "ggml_backend_vk_loop_ctrl_supported",
+                                    has_fusion_counter, supported);
     }
 
     bool expect_fusion() override { return fuses && !split_rows && tail && has_fusion_counter && supported; }
@@ -6193,14 +6200,8 @@ struct test_depth_mix : public test_case {
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        using counter_fn   = uint64_t (*)(ggml_backend_t);
-        using supported_fn = bool (*)(ggml_backend_t);
-        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_depth_mix_fusion_count");
-        auto support = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_depth_mix_supported");
-        has_fusion_counter = counter != nullptr;
-        supported = support != nullptr && support(backend);
-        return counter != nullptr ? counter(backend) : 0;
+        return backend_fusion_count(backend, "ggml_backend_vk_depth_mix_fusion_count", "ggml_backend_vk_depth_mix_supported",
+                                    has_fusion_counter, supported);
     }
 
     bool expect_fusion() override { return fuses && has_fusion_counter && supported; }
@@ -10671,17 +10672,10 @@ static std::string var_to_str(mmid_prefetch_check check) {
     return "?";
 }
 
-using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
-using backend_supported_fn = bool (*)(ggml_backend_t);
-
-static void * backend_proc(ggml_backend_t backend, const char * name) {
-    return ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
-}
-
 // the prefetch counter of backend, and whether the backend runs the route
 static uint64_t mmid_prefetch_count(ggml_backend_t backend, bool & supported) {
-    auto counter = (backend_counter_fn) backend_proc(backend, "ggml_backend_vk_mmid_prefetch_count");
-    auto support = (backend_supported_fn) backend_proc(backend, "ggml_backend_vk_mmid_prefetch_supported");
+    auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_mmid_prefetch_count");
+    auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmid_prefetch_supported");
     supported = counter != nullptr && support != nullptr && support(backend);
     return counter != nullptr ? counter(backend) : 0;
 }
@@ -11200,7 +11194,7 @@ struct test_mul_mat_id_fusion : public test_case {
     mutable bool counter_supported = false;
 
     std::string vars() override {
-        const std::string v = VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip) + (mul2 ? ",mul2=1" : "");
+        const std::string v = VARS_TO_STR12(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip, mul2);
         return prefetch_check != mmid_prefetch_check::none ? v + ",prefetch=" + var_to_str(prefetch_check) : v;
     }
 
@@ -11209,7 +11203,7 @@ struct test_mul_mat_id_fusion : public test_case {
         if (!mul2) {
             return mmid_prefetch_count(backend, counter_supported);
         }
-        auto counter = (backend_counter_fn) backend_proc(backend, "ggml_backend_vk_mmid_mul_mul_fusion_count");
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_mmid_mul_mul_fusion_count");
         counter_supported = counter != nullptr;
         return counter != nullptr ? counter(backend) : 0;
     }
