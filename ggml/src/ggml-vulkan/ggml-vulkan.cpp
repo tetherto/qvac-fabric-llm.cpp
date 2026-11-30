@@ -2313,8 +2313,8 @@ static bool ggml_vk_mm_prefetch_type(ggml_type type) {
     }
 }
 
-// RADV GFX11 (RDNA3 and RDNA3.5), the measured family; GGML_VK_MMID_PREFETCH=0 keeps the MoE expert GEMMs of
-// ggml_vk_mmid_prefetch_route on int8 MMQ.
+// RADV GFX11 (RDNA3 and RDNA3.5), the measured family, which also leaves out RDNA4 parts classified as RDNA3;
+// GGML_VK_MMID_PREFETCH=0 keeps the MoE expert GEMMs of ggml_vk_mmid_prefetch_route on int8 MMQ.
 static bool ggml_vk_mmid_prefetch_enabled(const vk_device & device) {
     static const bool on = [] {
         const char * e = getenv("GGML_VK_MMID_PREFETCH");
@@ -8349,7 +8349,8 @@ static bool ggml_vk_mmid_can_quantize_y(const ggml_backend_vk_context * ctx, con
            (src1->ne[1] * src1->ne[0]) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
 }
 
-// The measured envelope: Inkling 2 Mini's expert GEMMs (M 2304, K 1152 and 2304) at 32 to 128 rows per expert
+// Inkling 2 Mini's expert GEMMs (M 2304, K 1152 and 2304) at 32 to 128 rows per expert, the shapes measured on gfx1151
+// (pp512 +8.5%); other MoE shapes keep int8 MMQ until they are measured
 static constexpr uint64_t mmid_prefetch_min_m = 2304;
 static constexpr uint64_t mmid_prefetch_min_k = 1152;
 static constexpr uint64_t mmid_prefetch_max_k = 2304;
