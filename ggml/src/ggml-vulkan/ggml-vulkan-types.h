@@ -1234,7 +1234,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_tail_f32;
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_short_conv_state_f32;
-    vk_pipeline pipeline_short_conv_dyn_f32;
+    vk_pipeline pipeline_short_conv_state_dyn_f32;
     vk_pipeline pipeline_short_conv_state_add_f32;
     vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;

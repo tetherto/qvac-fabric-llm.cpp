@@ -5488,7 +5488,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tail_f32,        "ssm_conv_tail_f32",        ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1}, {256, 1, 0, 0, 2, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_f32, "short_conv_f32", short_conv_f32_len, short_conv_f32_data, "main", 4, sizeof(vk_op_short_conv_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_f32, "short_conv_state_f32", short_conv_state_f32_len, short_conv_state_f32_data, "main", 5, sizeof(vk_op_short_conv_state_push_constants), {32, 16, 1}, {32, 16}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_short_conv_dyn_f32, "short_conv_dyn_f32", short_conv_dyn_f32_len, short_conv_dyn_f32_data, "main", 6, sizeof(vk_op_short_conv_dyn_push_constants), {32, 16, 1}, {32, 16}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_dyn_f32, "short_conv_state_dyn_f32", short_conv_state_dyn_f32_len, short_conv_state_dyn_f32_data, "main", 6, sizeof(vk_op_short_conv_dyn_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_add_f32, "short_conv_state_add_f32", short_conv_state_add_f32_len, short_conv_state_add_f32_data, "main", 6, sizeof(vk_op_short_conv_state_add_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_control_mix_f32, "control_mix_f32", control_mix_f32_len, control_mix_f32_data, "main", 5, sizeof(vk_op_control_mix_push_constants), {256, 1, 1}, {256}, 1);
     if (ggml_vk_loop_ctrl_device_ok(device)) {
@@ -15427,7 +15427,7 @@ static void ggml_vk_short_conv_state(ggml_backend_vk_context * ctx, vk_context &
 // a dynamic-tap short conv as one pass at its SCALE: reads past, w, cur and the taps, writes dst and the state rows
 static void ggml_vk_short_conv_dyn(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_backend_vk_context::short_conv_dyn_match & m,
                                    ggml_tensor * dst) {
-    vk_pipeline pipeline = ctx->device->pipeline_short_conv_dyn_f32;
+    vk_pipeline pipeline = ctx->device->pipeline_short_conv_state_dyn_f32;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const uint32_t T = (uint32_t) (m.cur->ne[1] / m.past->ne[2]);
