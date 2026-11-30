@@ -5,6 +5,8 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -771,6 +773,232 @@ static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(!graph_reuses_allocation(true));
 }
 
+static int device_alloc_deps_calls = 0;
+
+static void test_device_graph_alloc_deps(ggml_backend_dev_t /*dev*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    device_alloc_deps_calls++;
+    GGML_ASSERT(graph->n_nodes == 3);
+    params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
+}
+
+static const char * test_reg_get_name(ggml_backend_reg_t /*reg*/) {
+    return "dummy_reg";
+}
+
+static void * test_reg_get_proc_address(ggml_backend_reg_t /*reg*/, const char * name) {
+    return strcmp(name, GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS) == 0 ? (void *) test_device_graph_alloc_deps : nullptr;
+}
+
+static void attach_alloc_deps_reg(dummy_backend & backend, ggml_backend_reg & reg) {
+    reg.iface.get_name         = test_reg_get_name;
+    reg.iface.get_proc_address = test_reg_get_proc_address;
+    backend.context->device.reg = &reg;
+}
+
+static void build_scale_chain(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x[4]) {
+    x[0] = make_input_with_size(ctx, 16);
+    x[1] = ggml_scale(ctx, x[0], 2.0f);
+    x[2] = ggml_scale(ctx, x[1], 2.0f);
+    x[3] = ggml_scale(ctx, x[2], 2.0f);
+    ggml_set_output(x[3]);
+    ggml_build_forward_expand(graph, x[3]);
+}
+
+static bool gallocr_reuses_allocation(bool device_alloc_deps) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * x[4];
+    build_scale_chain(ctx, graph, x);
+
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_reg reg{};
+    if (device_alloc_deps) {
+        attach_alloc_deps_reg(backend, reg);
+    }
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    return x[1]->data == x[2]->data;
+}
+
+static void test_device_alloc_deps_keep_tensor_alive() {
+    device_alloc_deps_calls = 0;
+    GGML_ASSERT(gallocr_reuses_allocation(false));
+    GGML_ASSERT(device_alloc_deps_calls == 0);
+    GGML_ASSERT(!gallocr_reuses_allocation(true));
+    GGML_ASSERT(device_alloc_deps_calls == 1);
+}
+
+static void test_device_alloc_deps_not_used_by_sched() {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * x[4];
+    build_scale_chain(ctx, graph, x);
+
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_reg reg{};
+    attach_alloc_deps_reg(backend, reg);
+
+    device_alloc_deps_calls = 0;
+    ggml_backend_sched_ptr sched = dummy_backend_sched_new(backend);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(device_alloc_deps_calls == 0);
+    GGML_ASSERT(x[1]->data == x[2]->data);
+}
+
+static const char * const FUSION_COUNTER_PROC = "ggml_backend_cuda_nvrtc_fusion_count";
+static const int64_t      FUSION_ROW_SIZE     = 64;
+static const int64_t      FUSION_WIDE_ROWS    = 64;
+static const int64_t      FUSION_NARROW_ROWS  = 8;
+static const int64_t      FUSION_SIDE_ROWS    = 16;
+static const int64_t      FUSION_BIAS_ROWS    = 1;
+static const size_t       FUSION_GRAPH_SIZE   = 16;
+static const float        FUSION_VALUE_STEP   = 0.37f;
+static const float        FUSION_VALUE_SCALE  = 2.0f;
+
+using fusion_counter_fn = uint64_t (*)(ggml_backend_t);
+
+struct fusion_device {
+    ggml_backend_ptr  backend;
+    fusion_counter_fn counter = nullptr;
+};
+
+struct fusion_inputs {
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buffer;
+    ggml_tensor *           main = nullptr;
+    ggml_tensor *           side = nullptr;
+};
+
+struct fusion_graph {
+    ggml_context_ptr ctx;
+    ggml_cgraph *    graph = nullptr;
+    ggml_tensor *    out   = nullptr;
+};
+
+struct fusion_run {
+    uint64_t           fused = 0;
+    std::vector<float> values;
+};
+
+static fusion_device find_fusion_device() {
+    ggml_backend_load_all();
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev  = ggml_backend_dev_get(i);
+        void *             proc = ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), FUSION_COUNTER_PROC);
+        if (proc != nullptr) {
+            return { ggml_backend_ptr(ggml_backend_dev_init(dev, nullptr)), (fusion_counter_fn) proc };
+        }
+    }
+    return {};
+}
+
+static void fill_fusion_tensor(ggml_tensor * t, float offset) {
+    std::vector<float> values(ggml_nelements(t));
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = FUSION_VALUE_SCALE * std::sin(FUSION_VALUE_STEP * ((float) i + offset));
+    }
+    ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+}
+
+static fusion_inputs make_fusion_inputs(const fusion_device & dev, int64_t rows) {
+    ggml_init_params params = { 2 * ggml_tensor_overhead(), nullptr, true };
+    fusion_inputs in;
+    in.ctx    = ggml_context_ptr(ggml_init(params));
+    in.main   = ggml_new_tensor_2d(in.ctx.get(), GGML_TYPE_F32, FUSION_ROW_SIZE, rows);
+    in.side   = ggml_new_tensor_2d(in.ctx.get(), GGML_TYPE_F32, FUSION_ROW_SIZE, FUSION_SIDE_ROWS);
+    in.buffer = ggml_backend_buffer_ptr(ggml_backend_alloc_ctx_tensors(in.ctx.get(), dev.backend.get()));
+    fill_fusion_tensor(in.main, 0.0f);
+    fill_fusion_tensor(in.side, 1.0f);
+    return in;
+}
+
+static fusion_graph build_fusion_graph(const fusion_inputs & in) {
+    ggml_init_params params = { FUSION_GRAPH_SIZE * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    fusion_graph g;
+    g.ctx = ggml_context_ptr(ggml_init(params));
+    ggml_context * ctx       = g.ctx.get();
+    ggml_tensor *  head      = ggml_soft_max(ctx, in.main);
+    ggml_tensor *  activated = ggml_gelu(ctx, ggml_cont(ctx, head));
+    ggml_tensor *  side      = ggml_soft_max(ctx, in.side);
+    ggml_tensor *  bias      = ggml_view_2d(ctx, side, FUSION_ROW_SIZE, FUSION_BIAS_ROWS, side->nb[1], 0);
+    g.out                    = ggml_add(ctx, activated, bias);
+    ggml_set_output(g.out);
+    g.graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g.graph, g.out);
+    return g;
+}
+
+static fusion_run compute_fusion_graph(const fusion_device & dev, ggml_gallocr_t galloc, const fusion_graph & g) {
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, g.graph));
+    fusion_run r;
+    const uint64_t before = dev.counter(dev.backend.get());
+    GGML_ASSERT(ggml_backend_graph_compute(dev.backend.get(), g.graph) == GGML_STATUS_SUCCESS);
+    r.fused = dev.counter(dev.backend.get()) - before;
+    r.values.resize(ggml_nelements(g.out));
+    ggml_backend_tensor_get(g.out, r.values.data(), 0, ggml_nbytes(g.out));
+    return r;
+}
+
+struct fusion_graph_pair {
+    fusion_graph wide;
+    fusion_graph narrow;
+};
+
+static fusion_graph_pair build_fusion_graph_pair(const fusion_inputs & wide, const fusion_inputs & narrow) {
+    return { build_fusion_graph(wide), build_fusion_graph(narrow) };
+}
+
+static fusion_run run_narrow_after_wide(const fusion_device & dev, const fusion_graph_pair & graphs) {
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(dev.backend.get())));
+    compute_fusion_graph(dev, galloc.get(), graphs.wide);
+    return compute_fusion_graph(dev, galloc.get(), graphs.narrow);
+}
+
+static fusion_run run_narrow_fresh(const fusion_device & dev, const fusion_inputs & narrow) {
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(dev.backend.get())));
+    fusion_graph     narrow_graph = build_fusion_graph(narrow);
+    return compute_fusion_graph(dev, galloc.get(), narrow_graph);
+}
+
+static bool fusion_device_missing(const fusion_device & dev) {
+    if (!dev.backend) {
+        printf("(no device with generated fused kernels) ");
+    }
+    return !dev.backend;
+}
+
+static void expect_same_fused_run(const fusion_run & actual, const fusion_run & expected) {
+    GGML_ASSERT(expected.fused > 0);
+    GGML_ASSERT(actual.fused == expected.fused);
+    GGML_ASSERT(actual.values.size() == expected.values.size());
+    GGML_ASSERT(memcmp(actual.values.data(), expected.values.data(), expected.values.size() * sizeof(float)) == 0);
+}
+
+static void test_device_alloc_deps_fusion_layout() {
+    fusion_device dev = find_fusion_device();
+    if (fusion_device_missing(dev)) {
+        return;
+    }
+    fusion_inputs    wide      = make_fusion_inputs(dev, FUSION_WIDE_ROWS);
+    fusion_inputs    narrow    = make_fusion_inputs(dev, FUSION_NARROW_ROWS);
+    const fusion_run inherited = run_narrow_after_wide(dev, build_fusion_graph_pair(wide, narrow));
+    const fusion_run fresh     = run_narrow_fresh(dev, narrow);
+    expect_same_fused_run(inherited, fresh);
+}
+
+static void test_device_alloc_deps_replayed_for_new_graphs() {
+    fusion_device dev = find_fusion_device();
+    if (fusion_device_missing(dev)) {
+        return;
+    }
+    fusion_inputs           wide     = make_fusion_inputs(dev, FUSION_WIDE_ROWS);
+    fusion_inputs           narrow   = make_fusion_inputs(dev, FUSION_NARROW_ROWS);
+    const fusion_graph_pair first    = build_fusion_graph_pair(wide, narrow);
+    const fusion_graph_pair second   = build_fusion_graph_pair(wide, narrow);
+    const fusion_run        planned  = run_narrow_after_wide(dev, first);
+    const fusion_run        replayed = run_narrow_after_wide(dev, second);
+    expect_same_fused_run(replayed, planned);
+}
+
 // Check that the size reported by ggml_backend_alloc_ctx_tensors_from_buft_size
 // matches the actual size of the buffer allocated for the ctx tensors
 static ggml_backend_buffer_ptr check_size_matches(ggml_backend_buffer_type_t buft, ggml_context * ctx) {
@@ -1314,6 +1542,8 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+    run("test_device_alloc_deps_keep_tensor_alive", test_device_alloc_deps_keep_tensor_alive);
+    run("test_device_alloc_deps_not_used_by_sched", test_device_alloc_deps_not_used_by_sched);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
@@ -1335,5 +1565,7 @@ int main() {
     run("test_shared_buffers", test_shared_buffers);
     run("test_shared_buffers_tensor_extras(SIZE_MAX)", []() { test_shared_buffers_tensor_extras(SIZE_MAX); });
     run("test_shared_buffers_tensor_extras(16)", []() { test_shared_buffers_tensor_extras(16); });
+    run("test_device_alloc_deps_fusion_layout", test_device_alloc_deps_fusion_layout);
+    run("test_device_alloc_deps_replayed_for_new_graphs", test_device_alloc_deps_replayed_for_new_graphs);
     return 0;
 }
