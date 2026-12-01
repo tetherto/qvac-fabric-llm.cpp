@@ -56,7 +56,7 @@ jobs:
   ctest:
     needs: authorize
     if: needs.authorize.outputs.allowed == 'true'
-    runs-on: qvac-ubuntu2404-x64
+    runs-on: ubuntu-24.04
 
     continue-on-error: ${{ matrix.sanitizer == 'THREAD' }}
 
@@ -91,20 +91,29 @@ jobs:
           cmake -B build \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DLLAMA_SANITIZE_${{ matrix.sanitizer }}=ON \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
             -DGGML_VECTOR_INDEX=ON \
             -DGGML_SANITIZE_${{ matrix.sanitizer }}=ON
 
           cmake --build build --config RelWithDebInfo -j $(nproc)
+
+      # Clang 18 on ubuntu-24.04 clashes with test-vector-index's operator new/delete under TSan; Clang 22 matches the old runners
+      - name: Install Clang 22
+        if: ${{ matrix.sanitizer == 'THREAD' }}
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 22
 
       - name: Build (no OpenMP)
         id: cmake_build_no_openmp
         if: ${{ matrix.sanitizer == 'THREAD' }}
         run: |
           cmake -B build \
-            -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER=clang-22 \
+            -DCMAKE_CXX_COMPILER=clang++-22 \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DLLAMA_SANITIZE_${{ matrix.sanitizer }}=ON \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
             -DGGML_VECTOR_INDEX=ON \
             -DGGML_SANITIZE_${{ matrix.sanitizer }}=ON \
             -DGGML_OPENMP=OFF
