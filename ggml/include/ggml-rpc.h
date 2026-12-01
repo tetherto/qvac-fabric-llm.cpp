@@ -16,14 +16,22 @@ extern "C" {
 // upstream b11514 owns 8 (fork 108); the fork wire diverged at pick 300
 // (command queue, session ids, acks), so fork majors here run one ahead of
 // the b11259 fork. Upstream b12429 owns 10 (fork base 110), so the b12032
-// fork's majors are rebased two up on this line:
-// 111 adds butterfly communicator rounds and round-tagged peer frames
-//     (b12032 fork: 109, b11259 fork: 108). Not wire-compatible with fork 109/110.
-// 111.1 adds RPC_CMD_SET_TENSOR_2D_HASH (b12032 fork: 109.1, b11259 fork: 108.1).
+// fork's majors are rebased two up on the b12429 line.
+// Upstream b12859 still owns 10, but this line keeps upstream's slot for
+// GGML_OP_SIGMOID_BACK where the b12429 fork inserted it mid-enum, so every
+// op after it serializes one id lower than on that fork. A line must not
+// reuse a major that an earlier line shipped (qvac-b12429 ends on 121), so
+// this line runs the b12429 fork's majors twelve up: add 12 to every major
+// bump picked from that fork.
+// 123 adds butterfly communicator rounds and round-tagged peer frames
+//     (b12429 fork: 111, b12032 fork: 109, b11259 fork: 108). Not
+//     wire-compatible with fork 109/110/111.
+// 123.1 adds RPC_CMD_SET_TENSOR_2D_HASH (b12429 fork: 111.1, b12032 fork:
+//     109.1, b11259 fork: 108.1).
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    111
+#define RPC_PROTO_MAJOR_VERSION    123
 #define RPC_PROTO_MINOR_VERSION    1
 #define RPC_PROTO_PATCH_VERSION    2
 
