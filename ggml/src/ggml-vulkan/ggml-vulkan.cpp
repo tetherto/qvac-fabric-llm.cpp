@@ -22310,6 +22310,20 @@ static bool ggml_vk_short_conv_dyn_at_scale(ggml_backend_vk_context * ctx, const
     return false;
 }
 
+// the fusion that skips nodes, decided at node i by the one matcher that takes its op: its name, or nullptr
+static const char * ggml_vk_skip_fusion_at(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+    switch (cgraph->nodes[i]->op) {
+        case GGML_OP_CONCAT:         return ggml_vk_short_conv_dyn_at_concat(ctx, cgraph, i) ? "SHORT_CONV_DYN" : nullptr;
+        case GGML_OP_SCALE:          return ggml_vk_short_conv_dyn_at_scale(ctx, cgraph, i) ? "SHORT_CONV_DYN" : nullptr;
+        case GGML_OP_MUL_MAT:        return ggml_vk_fa_bias_fold_at_mul_mat(ctx, cgraph, i) ? "FA_BIAS_FOLD" : nullptr;
+        case GGML_OP_SUB:            return ggml_vk_fa_bias_sub_at_sub(ctx, cgraph, i) ? "FA_BIAS_SUB" : nullptr;
+        case GGML_OP_FLASH_ATTN_EXT: return ggml_vk_fa_bias_sub_at_fa(ctx, cgraph, i) ? "FA_BIAS_SUB" : nullptr;
+        case GGML_OP_REPEAT:         return ggml_vk_get_rows_bcast_at_repeat(ctx, cgraph, i) ? "GET_ROWS_BCAST" : nullptr;
+        case GGML_OP_GET_ROWS:       return ggml_vk_get_rows_bcast_at_get_rows(ctx, cgraph, i) ? "GET_ROWS_BCAST" : nullptr;
+        default:                     return nullptr;
+    }
+}
+
 // the dynamic-tap conv reads past, cur and the taps at its SCALE: keep them allocated until then
 static void ggml_vk_short_conv_dyn_add_alloc_deps(const ggml_backend_vk_context * ctx, ggml_cgraph * graph,
                                                   const ggml_backend_graph_optimize_params * params) {
@@ -22718,20 +22732,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (ctx->skip_node[i]) {
                 ctx->fused_skip_node = true;  // part of a block whose fused pass runs at a later node
-            } else if (ggml_vk_short_conv_dyn_at_concat(ctx, cgraph, i)) {
-                fusion_string = "SHORT_CONV_DYN";  // the block's nodes are not dispatched
-            } else if (ggml_vk_short_conv_dyn_at_scale(ctx, cgraph, i)) {
-                fusion_string = "SHORT_CONV_DYN";
-            } else if (ggml_vk_fa_bias_fold_at_mul_mat(ctx, cgraph, i)) {
-                fusion_string = "FA_BIAS_FOLD";  // the MUL_MAT is not dispatched here
-            } else if (ggml_vk_fa_bias_sub_at_sub(ctx, cgraph, i)) {
-                fusion_string = "FA_BIAS_SUB";  // the SUB is not dispatched
-            } else if (ggml_vk_fa_bias_sub_at_fa(ctx, cgraph, i)) {
-                fusion_string = "FA_BIAS_SUB";
-            } else if (ggml_vk_get_rows_bcast_at_repeat(ctx, cgraph, i)) {
-                fusion_string = "GET_ROWS_BCAST";  // the REPEAT is not dispatched
-            } else if (ggml_vk_get_rows_bcast_at_get_rows(ctx, cgraph, i)) {
-                fusion_string = "GET_ROWS_BCAST";
+            } else if (const char * skip_fusion = ggml_vk_skip_fusion_at(ctx, cgraph, i)) {
+                fusion_string = skip_fusion;
             } else if (num_adds) {
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
