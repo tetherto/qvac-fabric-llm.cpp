@@ -875,6 +875,43 @@ void * comp_result;
 size_t comp_size;
 size_t comp_nb[GGML_MAX_DIMS];
 size_t check_counter = 0;
+
+// nodes a skip-style fusion left undispatched: their buffers, and views of them, hold no result
+static std::set<const ggml_tensor *> ggml_vk_debug_skipped(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    std::set<const ggml_tensor *> skipped(ctx->skipped_nodes.begin(), ctx->skipped_nodes.end());
+    for (int i = 0; i < (int) ctx->skip_node.size() && i < cgraph->n_nodes; ++i) {
+        if (ctx->skip_node[i]) {
+            skipped.insert(cgraph->nodes[i]);
+        }
+    }
+    return skipped;
+}
+
+static bool ggml_vk_debug_unwritten(const std::set<const ggml_tensor *> & skipped, const ggml_tensor * t) {
+    return skipped.count(t) != 0 || (t->view_src != nullptr && skipped.count(t->view_src) != 0);
+}
+
+// appends the unwritten nodes t reads, their own sources first, so the CPU reference rebuilds them
+static void ggml_vk_debug_add_unwritten_srcs(const std::set<const ggml_tensor *> & skipped, ggml_tensor * t, std::vector<ggml_tensor *> & nodes) {
+    for (ggml_tensor * src : t->src) {
+        if (src != nullptr && ggml_vk_debug_unwritten(skipped, src) && std::find(nodes.begin(), nodes.end(), src) == nodes.end()) {
+            ggml_vk_debug_add_unwritten_srcs(skipped, src, nodes);
+            nodes.push_back(src);
+        }
+    }
+}
+
+// the fused nodes in order, each after the unwritten nodes it reads
+static std::vector<ggml_tensor *> ggml_vk_debug_check_nodes(const ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int tensor_idx) {
+    const std::set<const ggml_tensor *> skipped = ggml_vk_debug_skipped(ctx, cgraph);
+    std::vector<ggml_tensor *> nodes;
+    for (int f = 0; f < ctx->num_additional_fused_ops + 1; ++f) {
+        ggml_vk_debug_add_unwritten_srcs(skipped, cgraph->nodes[tensor_idx + f], nodes);
+        nodes.push_back(cgraph->nodes[tensor_idx + f]);
+    }
+    return nodes;
+}
+
 void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int tensor_idx) {
     ggml_tensor * tensor = cgraph->nodes[tensor_idx + ctx->num_additional_fused_ops];
     if (tensor->op == GGML_OP_COUNT_EQUAL_MASKED || tensor->op == GGML_OP_TRANSPOSE || tensor->op == GGML_OP_SET_ROWS || tensor->op == GGML_OP_ARGMAX || tensor->op == GGML_OP_CROSS_ENTROPY_LOSS_MASKED_BACK || tensor->op == GGML_OP_FLASH_ATTN_EXT_BACK) {
@@ -904,8 +941,8 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 
     struct ggml_tensor * tensor_clone = nullptr;
 
-    for (int f = 0; f < ctx->num_additional_fused_ops + 1; ++f) {
-        tensor = cgraph->nodes[tensor_idx + f];
+    for (ggml_tensor * node : ggml_vk_debug_check_nodes(ctx, cgraph, tensor_idx)) {
+        tensor = node;
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             ggml_tensor * srci = tensor->src[i];
             if (srci == nullptr) {

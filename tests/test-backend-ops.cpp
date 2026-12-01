@@ -524,6 +524,47 @@ static std::string var_to_str(depth_mix_shared shared) {
     return "?";
 }
 
+// where test_loop_ctrl keeps its weights: graph tensors, a weights buffer with random F32 values or with values BF16 holds,
+// or a pair of controllers with the same BF16-exact values in a weights buffer and in the graph
+enum class loop_ctrl_weights { graph, f32, bf16, pair };
+
+static std::string var_to_str(loop_ctrl_weights weights) {
+    switch (weights) {
+        case loop_ctrl_weights::graph: return "graph";
+        case loop_ctrl_weights::f32:   return "f32";
+        case loop_ctrl_weights::bf16:  return "bf16";
+        case loop_ctrl_weights::pair:  return "pair";
+    }
+    return "?";
+}
+
+// what the graph builds behind a short conv's SCALE: nothing, the ADD of a second residual, or that ADD and the
+// RMS_NORM of its rows
+enum class short_conv_tail { none, add, add_norm };
+
+static std::string var_to_str(short_conv_tail tail) {
+    switch (tail) {
+        case short_conv_tail::none:     return "none";
+        case short_conv_tail::add:      return "add";
+        case short_conv_tail::add_norm: return "add_norm";
+    }
+    return "?";
+}
+
+// what the dynamic short conv must keep unfused besides the model's chain: the raw SSM_CONV as a graph output, and the
+// lag-0 product's reshape (term) with a second reader or as a graph output
+enum class short_conv_probe { none, conv_output, term_reader, term_output };
+
+static std::string var_to_str(short_conv_probe probe) {
+    switch (probe) {
+        case short_conv_probe::none:        return "none";
+        case short_conv_probe::conv_output: return "conv_output";
+        case short_conv_probe::term_reader: return "term_reader";
+        case short_conv_probe::term_output: return "term_output";
+    }
+    return "?";
+}
+
 static std::string var_to_str(ggml_scale_mode mode) {
     std::string str;
     switch (mode & 0xFF) {
@@ -2695,7 +2736,113 @@ struct test_geglu_back : public test_case {
     }
 };
 
+using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
+using backend_supported_fn = bool (*)(ggml_backend_t);
+
+template <typename T>
+static T backend_proc(ggml_backend_t backend, const char * name) {
+    return (T) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
+}
+
+// backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
+// runs the fusion
+static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
+                                     bool & has_counter, bool & supported) {
+    auto counter = backend_proc<backend_counter_fn>(backend, counter_name);
+    auto support = backend_proc<backend_supported_fn>(backend, supported_name);
+    has_counter = counter != nullptr;
+    supported = support != nullptr && support(backend);
+    return counter != nullptr ? counter(backend) : 0;
+}
+
+// Adds producer to the test graph, then a CPY of new values into target, so target is written between the producer and
+// the reader the harness adds after it
+static void expand_overwrite(ggml_cgraph * gf, ggml_context * ctx, ggml_tensor * producer, ggml_tensor * target) {
+    if (gf == nullptr) {
+        return;
+    }
+    ggml_build_forward_expand(gf, producer);
+    ggml_tensor * fresh = ggml_new_tensor(ctx, target->type, GGML_MAX_DIMS, target->ne);
+    ggml_set_name(fresh, "fresh");
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, fresh, target));
+}
+
 // GGML_OP_GET_ROWS
+// GET_ROWS of a REPEAT along dim 2, as llama-graph gathers per-expert scales (Vulkan reads the REPEAT's source)
+struct test_get_rows_repeat : public test_case {
+    const int64_t n;      // cols
+    const int64_t m;      // rows
+    const int64_t r;      // rows to get per token
+    const int64_t tokens;
+    mutable bool has_fusion_counter = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GET_ROWS_REPEAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n, m, r, tokens);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_get_rows_bcast_fusion_count");
+        has_fusion_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_fusion_counter; }
+
+    test_get_rows_repeat(int64_t n = 1, int64_t m = 128, int64_t r = 8, int64_t tokens = 7)
+        : n(n), m(m), r(r), tokens(tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, m, 1);
+        ggml_set_name(in, "in");
+        ggml_tensor * rep = ggml_repeat_4d(ctx, in, n, m, tokens, 1);
+        ggml_set_name(rep, "rep");
+        ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r, tokens);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * out = ggml_get_rows(ctx, rep, rows);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (auto & d : data) {
+                    d = rand() % m;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// the REPEAT's source rewritten before the GET_ROWS, which must read the values the REPEAT read: nothing fuses
+struct test_get_rows_repeat_overwrite : public test_get_rows_repeat {
+    test_get_rows_repeat_overwrite() : test_get_rows_repeat(1, 128, 8, 7) {}
+
+    std::string vars() override { return test_get_rows_repeat::vars() + ",overwrite=1"; }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_get_rows_repeat::build_graph(ctx);
+        ggml_tensor * rep = out->src[0];
+        expand_overwrite(gf, ctx, rep, rep->src[0]);
+        return out;
+    }
+};
+
 struct test_get_rows : public test_case {
     const ggml_type type;
     const int n; // cols
@@ -4842,25 +4989,6 @@ struct test_rms_norm_back : public test_case {
     }
 };
 
-using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
-using backend_supported_fn = bool (*)(ggml_backend_t);
-
-template <typename T>
-static T backend_proc(ggml_backend_t backend, const char * name) {
-    return (T) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
-}
-
-// backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
-// runs the fusion
-static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
-                                     bool & has_counter, bool & supported) {
-    auto counter = backend_proc<backend_counter_fn>(backend, counter_name);
-    auto support = backend_proc<backend_supported_fn>(backend, supported_name);
-    has_counter = counter != nullptr;
-    supported = support != nullptr && support(backend);
-    return counter != nullptr ? counter(backend) : 0;
-}
-
 // shapes the fused clip broadcasts (a one-row w, an f of size 1 in dim 2 or 3) and graphs it must leave as separate passes
 // (another reader of the L2_NORM, a SCALE with a bias)
 enum class l2_clip_variant { none, w_one_row, f_one_in_dim2, f_one_in_dim3, l2_reader, scale_bias };
@@ -5939,11 +6067,18 @@ struct test_short_conv : public test_case {
     }
 };
 
-// test_short_conv with the conv's state copy: the last 3 concat columns of each channel go to the recurrent state rows
+// test_short_conv with the conv's state copy: the last 3 concat columns of each channel go to the recurrent state rows.
+// n_heads > 0 adds Inkling 2's input-dependent taps, one per head and lag, as its full-attention K and V convs build them.
+// post_scale adds the layer's residual ADD behind the SCALE, and the RMS_NORM after it.
 struct test_short_conv_state : public test_case {
     const int64_t n_channels;
     const int64_t n_seq_tokens;
     const int64_t n_seqs;
+    const int64_t n_heads;
+    const short_conv_tail post_scale;
+    short_conv_probe probe = short_conv_probe::none;
+    mutable bool has_fusion_counter = false;
+    mutable bool state_cell_aligned = false;
 
     std::vector<ggml_tensor *> verify;
 
@@ -5953,14 +6088,75 @@ struct test_short_conv_state : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_channels, n_seq_tokens, n_seqs);
+        if (post_scale != short_conv_tail::none) {
+            return VARS_TO_STR4(n_channels, n_seq_tokens, n_seqs, post_scale);
+        }
+        const std::string v = n_heads ? VARS_TO_STR4(n_channels, n_seq_tokens, n_seqs, n_heads) : VARS_TO_STR3(n_channels, n_seq_tokens, n_seqs);
+        return probe != short_conv_probe::none ? v + ",probe=" + var_to_str(probe) : v;
     }
 
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
-    test_short_conv_state(int64_t n_channels = 1024, int64_t n_seq_tokens = 1, int64_t n_seqs = 1)
-        : n_channels(n_channels), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs) {}
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const char * name = n_heads ? "ggml_backend_vk_short_conv_dyn_fusion_count" : "ggml_backend_vk_short_conv_state_add_fusion_count";
+        auto counter = backend_proc<backend_counter_fn>(backend, name);
+        has_fusion_counter = counter != nullptr;
+        // the fused pass takes no buffer offsets, so it skips a state cell at an offset the device does not align
+        state_cell_aligned = ggml_row_size(GGML_TYPE_F32, 3 * n_channels) % ggml_backend_get_alignment(backend) == 0;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    // the RMS_NORM of one row keeps its ADD on Vulkan devices with the ADD + RMS_NORM partial sums, so only add asserts
+    bool expect_fusion() override {
+        return (n_heads > 0 || post_scale == short_conv_tail::add) && probe == short_conv_probe::none && has_fusion_counter &&
+               state_cell_aligned;
+    }
+
+    bool expect_no_fusion() override { return n_heads > 0 && probe != short_conv_probe::none && has_fusion_counter; }
+
+    test_short_conv_state(int64_t n_channels = 1024, int64_t n_seq_tokens = 1, int64_t n_seqs = 1, int64_t n_heads = 0,
+                          short_conv_tail post_scale = short_conv_tail::none)
+        : n_channels(n_channels), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), n_heads(n_heads), post_scale(post_scale) {}
+
+    ggml_tensor * add_tail(ggml_context * ctx, ggml_tensor * out) {
+        ggml_tensor * res2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_channels, n_seq_tokens * n_seqs);
+        ggml_set_name(res2, "res2");
+        out = ggml_add(ctx, res2, out);
+        return post_scale == short_conv_tail::add_norm ? ggml_rms_norm(ctx, out, 1e-6f) : out;
+    }
+
+    ggml_tensor * add_dynamic_taps(ggml_context * ctx, ggml_tensor * out, ggml_tensor * x) {
+        const int64_t n_tokens = n_seq_tokens * n_seqs;
+        ggml_tensor * taps = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4 * n_heads, n_tokens);
+        ggml_set_name(taps, "taps");
+        ggml_tensor * dynamic = ggml_reshape_3d(ctx, taps, 4, n_heads, n_tokens);
+        for (int64_t lag = 0; lag < 4; ++lag) {
+            ggml_tensor * tap    = ggml_view_3d(ctx, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag * dynamic->nb[0]);
+            ggml_tensor * window = ggml_view_3d(ctx, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (3 - lag) * x->nb[0]);
+            window = ggml_cont(ctx, ggml_transpose(ctx, window));
+            window = ggml_reshape_3d(ctx, window, n_channels / n_heads, n_heads, n_tokens);
+            ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), n_channels, n_tokens);
+            if (lag == 0) {
+                probe_term(ctx, term);
+            }
+            out = ggml_add(ctx, out, term);
+        }
+        return out;
+    }
+
+    // term_reader reads term once more outside the chain, term_output asks for term itself
+    void probe_term(ggml_context * ctx, ggml_tensor * term) {
+        if (probe != short_conv_probe::term_reader && probe != short_conv_probe::term_output) {
+            return;
+        }
+        ggml_tensor * t = probe == short_conv_probe::term_reader ? ggml_scale(ctx, term, 2.0f) : term;
+        ggml_set_output(t);
+        verify.push_back(t);
+        if (gf) {
+            ggml_build_forward_expand(gf, t);
+        }
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -5985,11 +6181,29 @@ struct test_short_conv_state : public test_case {
         }
         verify.push_back(cpy);
 
-        ggml_tensor * conv = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), n_channels, n_seq_tokens * n_seqs);
-        ggml_tensor * out  = ggml_scale(ctx, ggml_add(ctx, cur, conv), 1.0f / sqrtf(5.0f));
+        ggml_tensor * raw = ggml_ssm_conv(ctx, x, w);
+        if (probe == short_conv_probe::conv_output) {
+            ggml_set_output(raw);
+            verify.push_back(raw);
+        }
+        ggml_tensor * conv = ggml_reshape_2d(ctx, raw, n_channels, n_seq_tokens * n_seqs);
+        if (n_heads) {
+            conv = add_dynamic_taps(ctx, conv, x);
+        }
+        ggml_tensor * out  = ggml_scale(ctx, ggml_add(ctx, cur, conv), 1.0f / sqrtf(n_heads ? 9.0f : 5.0f));
+        if (post_scale != short_conv_tail::none) {
+            out = add_tail(ctx, out);
+        }
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
+    }
+};
+
+// the dynamic short conv with a probe that keeps its nodes separate
+struct test_short_conv_state_probe : public test_short_conv_state {
+    test_short_conv_state_probe(int64_t n_seq_tokens, int64_t n_seqs, short_conv_probe p) : test_short_conv_state(1024, n_seq_tokens, n_seqs, 8) {
+        probe = p;
     }
 };
 
@@ -6067,13 +6281,20 @@ struct test_control_mix : public test_case {
 
 // the Inkling 2 loop controller as control() builds it: one rms_norm of [cur; msg], the rank r down projection, the gain and
 // forget projections and (cur - tanh(forget)*cur) + tanh(gain)*msg. The Vulkan LOOP_CTRL fuses it for up to 8 tokens, and
-// only when a node follows it.
+// only when a node follows it. With weights in a weights buffer whose values BF16 holds, Vulkan reads BF16 copies of them;
+// the pair checks on the backend that those copies give the bytes of the F32 weights.
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const bool    tail;
     const bool    fuses;
+    const loop_ctrl_weights weights;
     const bool    split_rows; // cur and msg reshaped to [n/2, 2, T]: the norm runs over half rows, so nothing fuses
+    std::vector<ggml_tensor *> weight_tensors;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> twins; // a buffer weight of the pair and its graph copy
+    ggml_tensor * out_buffer = nullptr;
+    ggml_tensor * out_graph  = nullptr;
     mutable bool has_fusion_counter = false;
+    mutable bool has_bf16_counter = false;
     mutable bool supported = false;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -6084,33 +6305,97 @@ struct test_loop_ctrl : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, r, T, tail, split_rows);
+        return VARS_TO_STR6(n, r, T, tail, weights, split_rows);
     }
 
     double max_nmse_err() override {
-        return 5e-4; // the gate rounds as in test_mul_mat
+        return weights == loop_ctrl_weights::pair ? 0.0 : 5e-4; // the gate rounds as in test_mul_mat
     }
+
+    // the pair counts the values whose bits differ
+    double err(const float * a, const float * b, size_t count) override {
+        if (weights != loop_ctrl_weights::pair) {
+            return test_case::err(a, b, count);
+        }
+        return (double) count_bit_differences(a, b, count);
+    }
+
+    static size_t count_bit_differences(const float * a, const float * b, size_t count) {
+        size_t diff = 0;
+        for (size_t i = 0; i < count; ++i) {
+            diff += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        }
+        return diff;
+    }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return { out_buffer, out_graph };
+    }
+
+    bool use_weight_context() override { return weights != loop_ctrl_weights::graph; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        return backend_fusion_count(backend, "ggml_backend_vk_loop_ctrl_fusion_count", "ggml_backend_vk_loop_ctrl_supported",
-                                    has_fusion_counter, supported);
+        const uint64_t count = backend_fusion_count(backend, "ggml_backend_vk_loop_ctrl_fusion_count",
+                                                    "ggml_backend_vk_loop_ctrl_supported", has_fusion_counter, supported);
+        auto bf16 = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_loop_ctrl_bf16_count");
+        has_bf16_counter = bf16 != nullptr;
+        if (weights != loop_ctrl_weights::graph) {
+            return has_bf16_counter ? bf16(backend) : 0;
+        }
+        return count;
     }
 
-    bool expect_fusion() override { return fuses && !split_rows && tail && has_fusion_counter && supported; }
+    // the counter of the weights' path: the fused block for graph weights, its BF16 pipelines for buffer weights
+    bool counted() const { return weights == loop_ctrl_weights::graph ? has_fusion_counter : has_bf16_counter; }
 
-    bool expect_no_fusion() override { return (!fuses || split_rows || !tail) && has_fusion_counter; }
+    bool expect_fusion() override {
+        return weights != loop_ctrl_weights::f32 && fuses && !split_rows && tail && counted() && supported;
+    }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true, bool split_rows = false)
-        : n(n), r(r), T(T), tail(tail), fuses(fuses), split_rows(split_rows) {}
+    bool expect_no_fusion() override {
+        return (weights == loop_ctrl_weights::f32 || !fuses || split_rows || !tail) && counted();
+    }
+
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true,
+                   loop_ctrl_weights weights = loop_ctrl_weights::graph, bool split_rows = false)
+        : n(n), r(r), T(T), tail(tail), fuses(fuses), weights(weights), split_rows(split_rows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * cur = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * msg = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
-        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
-        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
         ggml_set_name(cur, "cur");
         ggml_set_name(msg, "msg");
+        if (weights != loop_ctrl_weights::pair) {
+            ggml_tensor * out = build_controller(ctx, weights == loop_ctrl_weights::graph ? ctx : ctx_weights, cur, msg);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        GGML_ASSERT(ctx_weights && tail);
+        out_buffer = build_controller(ctx, ctx_weights, cur, msg);
+        out_graph  = build_controller(ctx, ctx, cur, msg);
+        pair_twins();
+        ggml_tensor * out = ggml_add(ctx, out_buffer, out_graph);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // the pair's weights in build order: the buffer controller's three, then the graph controller's three
+    void pair_twins() {
+        const size_t per_controller = weight_tensors.size() / 2;
+        for (size_t i = 0; i < per_controller; ++i) {
+            twins.emplace_back(weight_tensors[i], weight_tensors[per_controller + i]);
+        }
+    }
+
+    ggml_tensor * build_controller(ggml_context * ctx, ggml_context * ctx_w, ggml_tensor * cur, ggml_tensor * msg) {
+        ggml_tensor * wd = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 2*n, r);
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, r, n);
+        ggml_tensor * wf = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, r, n);
+        weight_tensors.insert(weight_tensors.end(), { wd, wg, wf });
 
         const int64_t rows = split_rows ? 2 : 1;
         ggml_tensor * gate = ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n/rows, rows, T), ggml_reshape_3d(ctx, msg, n/rows, rows, T), 1);
@@ -6121,17 +6406,58 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
 
         ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
-        if (tail) {
-            out = ggml_scale(ctx, out, 0.5f);
-        }
-        ggml_set_name(out, "out");
-        return out;
+        return tail ? ggml_scale(ctx, out, 0.5f) : out;
     }
 
+    bool is_weight(const ggml_tensor * t) const {
+        return std::find(weight_tensors.begin(), weight_tensors.end(), t) != weight_tensors.end();
+    }
+
+    ggml_tensor * graph_twin(const ggml_tensor * t) const {
+        for (const auto & twin : twins) {
+            if (twin.first == t) {
+                return twin.second;
+            }
+        }
+        return nullptr;
+    }
+
+    bool is_graph_twin(const ggml_tensor * t) const {
+        return std::any_of(twins.begin(), twins.end(), [t](const auto & twin) { return twin.second == t; });
+    }
+
+    bool rounds_to_bf16() const { return weights == loop_ctrl_weights::bf16 || weights == loop_ctrl_weights::pair; }
+
+    // a graph twin takes its values from its buffer weight, whichever context is initialized first
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (is_graph_twin(t)) {
+                continue;
+            }
             init_tensor_uniform(t, -0.5f, 0.5f);
+            if (rounds_to_bf16() && is_weight(t)) {
+                round_to_bf16(t);
+            }
+            if (ggml_tensor * twin = graph_twin(t)) {
+                copy_values(t, twin);
+            }
         }
+    }
+
+    // keeps only the values BF16 holds, as in a model whose F32 weights were converted from BF16
+    static void round_to_bf16(ggml_tensor * t) {
+        std::vector<float> v(ggml_nelements(t));
+        ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+        for (float & x : v) {
+            x = ggml_bf16_to_fp32(ggml_fp32_to_bf16(x));
+        }
+        ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+    }
+
+    static void copy_values(const ggml_tensor * src, ggml_tensor * dst) {
+        std::vector<uint8_t> bytes(ggml_nbytes(src));
+        ggml_backend_tensor_get(src, bytes.data(), 0, bytes.size());
+        ggml_backend_tensor_set(dst, bytes.data(), 0, bytes.size());
     }
 };
 
@@ -6148,8 +6474,11 @@ struct test_loop_ctrl_reader : public test_loop_ctrl {
         return test_loop_ctrl::vars() + (reader == loop_ctrl_reader::gate ? ",reader=gate" : ",reader=tanh");
     }
 
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * out  = test_loop_ctrl::build_graph(ctx);
+    using test_loop_ctrl::build_graph;
+
+    // the harness builds every case through the overload with a weights context
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out  = test_loop_ctrl::build_graph(ctx, ctx_weights);
         ggml_tensor * mix  = out->src[0];
         ggml_tensor * gain = mix->src[1]->src[0];
         ggml_tensor * gate = gain->src[0]->src[1];
@@ -6167,6 +6496,94 @@ struct test_loop_ctrl_wide_rank : public test_loop_ctrl {
     bool expect_fusion() override { return false; }
 
     bool expect_no_fusion() override { return false; }
+};
+
+// BF16-exact buffer weights rewritten by an asynchronous write between two computes, as when an engine swaps weights in:
+// after the write completes, the backend must compute with the new values (Vulkan keeps no BF16 copy of the old ones)
+struct test_loop_ctrl_rewrite : public test_loop_ctrl {
+    const bool copy; // ggml_backend_tensor_copy_async of the gain weight into the forget weight, else set_async of -down
+    const bool in_flight; // the write is queued while a compute that reads the BF16 copies has not completed
+    ggml_backend_t backend = nullptr;
+    std::vector<float> new_down; // read by the queued write until the backend synchronizes
+
+    test_loop_ctrl_rewrite(bool copy, bool in_flight)
+        : test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16), copy(copy), in_flight(in_flight) {}
+
+    std::string vars() override {
+        return test_loop_ctrl::vars() + (copy ? ",rewrite=copy" : ",rewrite=set") + (in_flight ? ",in_flight=1" : "");
+    }
+
+    ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t b) override {
+        backend = b;
+        return test_loop_ctrl::weight_buffer_type(b);
+    }
+
+    bool holds_weights(ggml_context * ctx) const {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (is_weight(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // negating keeps the values BF16-exact
+    void queue_rewrite() {
+        ggml_tensor * wd = weight_tensors[0];
+        if (copy) {
+            ggml_backend_tensor_copy_async(backend, backend, weight_tensors[1], weight_tensors[2]);
+            return;
+        }
+        new_down.resize(ggml_nelements(wd));
+        ggml_backend_tensor_get(wd, new_down.data(), 0, ggml_nbytes(wd));
+        std::transform(new_down.begin(), new_down.end(), new_down.begin(), [](float x) { return -x; });
+        ggml_backend_tensor_set_async(backend, wd, new_down.data(), 0, ggml_nbytes(wd));
+    }
+
+    // compute once with the original weights, queue the rewrite, compute while it is queued, then let it complete
+    void initialize_tensors(ggml_context * ctx) override {
+        test_loop_ctrl::initialize_tensors(ctx);
+        if (backend == nullptr || !holds_weights(ctx)) {
+            return;
+        }
+        ggml_backend_graph_compute(backend, gf);
+        if (in_flight) {
+            ggml_backend_graph_compute_async(backend, gf);
+        }
+        queue_rewrite();
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+    }
+};
+
+// BF16-exact down and gain weights beside a forget weight that is not: the block reads all three as F32 and makes no copy
+struct test_loop_ctrl_forget_f32 : public test_loop_ctrl {
+    mutable bool has_copy_counter = false;
+
+    test_loop_ctrl_forget_f32() : test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16) {}
+
+    std::string vars() override {
+        return test_loop_ctrl::vars() + ",forget=f32";
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto copies = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_bf16_copy_count");
+        has_copy_counter = copies != nullptr;
+        return copies != nullptr ? copies(backend) : 0;
+    }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_copy_counter; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_loop_ctrl::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t == weight_tensors[2]) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            }
+        }
+    }
 };
 
 // Inkling 2's depth mix as mix() builds it on a GPU: softmax(states^T queries / sqrt(n_embd)) over the states, then their
@@ -15458,15 +15875,29 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     const ggml_type type_KV;
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    const bool sub_sinks;   // the table is SUB(table, per-query value), as Inkling 2 builds it
     size_t view_off = 0;    // table and indices start this many bytes into larger tensors
+    mutable bool has_fusion_counter = false;
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
         const std::string v = VARS_TO_STR12(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, causal, n_kv_max);
-        return view_off != 0 ? v + ",view_off=" + std::to_string(view_off) : v;
+        const std::string w = view_off != 0 ? v + ",view_off=" + std::to_string(view_off) : v;
+        return sub_sinks ? w + ",sub_sinks=1" : w;
     }
+
+    // whole graph, so a backend can fold the SUB into the attention
+    bool run_whole_graph() override { return sub_sinks; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_fa_bias_sub_fusion_count");
+        has_fusion_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return sub_sinks && has_fusion_counter; }
 
     double max_nmse_err() override {
         return 5e-4;
@@ -15474,9 +15905,9 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
 
     test_flash_attn_ext_indexed_bias(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     bool causal = false, int64_t n_kv_max = 0)
+                                     bool causal = false, int64_t n_kv_max = 0, bool sub_sinks = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          causal(causal), n_kv_max(n_kv_max) {}
+          causal(causal), n_kv_max(n_kv_max), sub_sinks(sub_sinks) {}
 
     // a contiguous 2-D or 3-D tensor, or a contiguous view of one that starts view_off bytes into a larger 1-D tensor
     ggml_tensor * new_bias_tensor(ggml_context * ctx, ggml_type type, int n_dims, const int64_t * ne) {
@@ -15511,6 +15942,12 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
         const int64_t ne_table[3] = { n_bins, nh*gqa, nb*n_stream };
         ggml_tensor * table = new_bias_tensor(ctx, GGML_TYPE_F32, 3, ne_table);
         ggml_set_name(table, "table");
+        if (sub_sinks) {
+            ggml_tensor * qsink = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, nh*gqa, nb*n_stream);
+            ggml_set_name(qsink, "qsink");
+            table = ggml_sub(ctx, table, qsink);
+            ggml_set_name(table, "table_sub");
+        }
 
         const int64_t ne_indices[2] = { kv, nb*n_stream };
         ggml_tensor * indices = new_bias_tensor(ctx, GGML_TYPE_I32, 2, ne_indices);
@@ -15598,7 +16035,7 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
                 ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "table") == 0) {
                 init_tensor_uniform(t, -4.0f, 4.0f);
-            } else if (strcmp(t->name, "s") == 0) {
+            } else if (strcmp(t->name, "s") == 0 || strcmp(t->name, "qsink") == 0) {
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else {
                 init_tensor_uniform(t);
@@ -15611,6 +16048,27 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
 struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexed_bias {
     test_flash_attn_ext_indexed_bias_view(size_t off, int64_t nb) : test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17) {
         view_off = off;
+    }
+};
+
+// Inkling 2's per-query sink values rewritten between the SUB and the attention, which must read the SUB's values: the
+// SUB stays a separate pass
+struct test_flash_attn_ext_indexed_bias_overwrite : public test_flash_attn_ext_indexed_bias {
+    test_flash_attn_ext_indexed_bias_overwrite()
+        : test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 7, 2, 17, false, true, GGML_TYPE_F16, false, 0, true) {}
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",overwrite=1"; }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext_indexed_bias::build_graph(ctx);
+        ggml_tensor * sub = out->src[6];
+        GGML_ASSERT(sub->op == GGML_OP_SUB);
+        expand_overwrite(gf, ctx, sub, sub->src[1]);
+        return out;
     }
 };
 
@@ -15719,15 +16177,32 @@ static void make_bias_indices_out_of_range(std::vector<int32_t> & idx, std::vect
     }
 }
 
-// out-of-range bias indices read the nearest bin, as CUDA reads them, compared with the indices clamped on the host
+// out-of-range bias indices read the nearest bin, as CUDA reads them, compared with the indices clamped on the host;
+// coop asserts that the Vulkan coopmat1 staging read them
 struct test_flash_attn_ext_indexed_bias_clamp : public test_flash_attn_ext_indexed_bias_self {
     const bool neg;
+    const bool coop;
+    bool coop_supported = false;
 
-    test_flash_attn_ext_indexed_bias_clamp(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins, bool neg)
-        : test_flash_attn_ext_indexed_bias_self(128, nh, gqa, kv, nb, n_stream, n_bins), neg(neg) {}
+    test_flash_attn_ext_indexed_bias_clamp(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins, bool neg,
+                                           bool coop = false)
+        : test_flash_attn_ext_indexed_bias_self(128, nh, gqa, kv, nb, n_stream, n_bins), neg(neg), coop(coop) {}
 
     std::string vars() override {
-        return test_flash_attn_ext_indexed_bias::vars() + ",clamp=1,neg=" + std::to_string(neg);
+        const std::string v = test_flash_attn_ext_indexed_bias::vars() + ",clamp=1,neg=" + std::to_string(neg);
+        return coop ? v + ",coop=1" : v;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        if (!coop) {
+            return test_flash_attn_ext_indexed_bias_self::fusion_count(backend);
+        }
+        return backend_fusion_count(backend, "ggml_backend_vk_fa_bias_coop_count", "ggml_backend_vk_fa_bias_coop_supported",
+                                    has_fusion_counter, coop_supported);
+    }
+
+    bool expect_fusion() override {
+        return coop ? has_fusion_counter && coop_supported : test_flash_attn_ext_indexed_bias_self::expect_fusion();
     }
 
     ggml_tensor * build_reference(ggml_context * ctx) override {
@@ -15798,6 +16273,195 @@ struct test_flash_attn_ext_indexed_bias_dense : public test_flash_attn_ext_index
             tv[i] = large ? large_values[pick_large(gen)] : small_values[pick_small(gen)];
         }
         set_data(ctx, "table", tv.data());
+    }
+};
+
+// the indexed bias staged per row with vector loads (Vulkan coopmat1), the counter asserts the path ran where it is on
+struct test_flash_attn_ext_indexed_bias_coop : public test_flash_attn_ext_indexed_bias {
+    using test_flash_attn_ext_indexed_bias::test_flash_attn_ext_indexed_bias;
+    bool supported = false;
+
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + ",coop=1";
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_fa_bias_coop_count", "ggml_backend_vk_fa_bias_coop_supported",
+                                    has_fusion_counter, supported);
+    }
+
+    bool expect_fusion() override { return has_fusion_counter && supported; }
+};
+
+// bias indices past the table's end, or also below 0, in a folded table (Vulkan only: other backends read them otherwise)
+enum class bias_oob { none, past_end, past_end_neg };
+
+// how the Vulkan attention takes a foldable table: it folds it, the MUL_MAT stays in place (the attention cannot fold:
+// quantized K/V read directly, or a KV length that is not a multiple of 4 below the multi-row length), or the attention
+// refuses a fold the graph allowed and runs the deferred MUL_MAT first (quantized K/V that are not a KV-cache view)
+enum class bias_fold_route { fold, keep, fallback };
+
+// Inkling 2's table sub(mul_mat(pad(w), r), qsink), computed in the Vulkan coopmat1 tiles; self compares it bit for bit
+// with a CONT-unfolded table, and mr asserts the multi-row kernel's fold. oob compares out-of-range indices with a second
+// fold of the indices clamped.
+struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
+    static constexpr int64_t fold_k = 16;
+    static constexpr int64_t dequant_min_rows = 64;
+    static constexpr int64_t mr_bias_min_kv = 1024;
+    const bool self;
+    const bool mr;
+    const bias_oob oob;
+    bool supported = false;
+    ggml_tensor * out_fold = nullptr;
+    ggml_tensor * out_table = nullptr;
+    ggml_tensor * out_clamped = nullptr;
+
+    test_flash_attn_ext_bias_fold(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins,
+                                  bool causal, bool self, bool mr = false, bias_oob oob = bias_oob::none, ggml_type type_KV = GGML_TYPE_F16)
+        : test_flash_attn_ext_indexed_bias(hs, nh, gqa, kv, nb, n_stream, n_bins, false, true, type_KV, causal, 0, true),
+          self(self), mr(mr), oob(oob) {
+        GGML_ASSERT(!self || oob == bias_oob::none);
+    }
+
+    bool compares_bits() const { return self || oob != bias_oob::none; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return oob != bias_oob::none && strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    std::string vars() override {
+        const std::string v = test_flash_attn_ext_indexed_bias::vars() + (self ? ",fold=1,self=1" : ",fold=1") + (mr ? ",mr=1" : "");
+        return oob == bias_oob::none ? v : v + (oob == bias_oob::past_end ? ",oob=past_end" : ",oob=past_end_neg");
+    }
+
+    bias_fold_route route() const {
+        const bool kv_f16 = type_KV == GGML_TYPE_F16;
+        if ((!kv_f16 && nb < dequant_min_rows) || (kv % 4 != 0 && kv < mr_bias_min_kv)) {
+            return bias_fold_route::keep;
+        }
+        return kv_f16 ? bias_fold_route::fold : bias_fold_route::fallback;
+    }
+
+    // keep counts both the folds and the fallbacks, so a skipped MUL_MAT of either kind fails it
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const char * supported_name = mr ? "ggml_backend_vk_fa_mr_bias_supported" : "ggml_backend_vk_fa_bias_fold_supported";
+        const bias_fold_route r = route();
+        const char * name = r == bias_fold_route::fallback ? "ggml_backend_vk_fa_bias_fold_fallback_count" :
+                            mr ? "ggml_backend_vk_fa_mr_bias_count" : "ggml_backend_vk_fa_bias_fold_count";
+        const uint64_t count = backend_fusion_count(backend, name, supported_name, has_fusion_counter, supported);
+        auto fallbacks = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_fa_bias_fold_fallback_count");
+        return r == bias_fold_route::keep && fallbacks != nullptr ? count + fallbacks(backend) : count;
+    }
+
+    bool expect_fusion() override { return route() != bias_fold_route::keep && has_fusion_counter && supported; }
+
+    bool expect_no_fusion() override { return route() == bias_fold_route::keep && has_fusion_counter && supported; }
+
+    double max_nmse_err() override { return compares_bits() ? 0.0 : test_flash_attn_ext_indexed_bias::max_nmse_err(); }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return compares_bits() ? (double) count_bit_differences(a, b, n) : test_flash_attn_ext_indexed_bias::err(a, b, n);
+    }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        if (oob != bias_oob::none) {
+            return { out_fold, out_clamped };
+        }
+        return self ? std::make_pair(out_fold, out_table) : std::make_pair((ggml_tensor *) nullptr, (ggml_tensor *) nullptr);
+    }
+
+    // the model pads the table weights with a zero row; the out-of-range cases give the last bin weights, so a bin read
+    // past the end (zero weights in the fold) differs from the clamped one
+    ggml_tensor * table_weights(ggml_context * ctx, ggml_tensor * w) const {
+        return oob == bias_oob::none ? ggml_pad(ctx, w, 0, 1, 0, 0) : w;
+    }
+
+    ggml_tensor * attend(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * m, ggml_tensor * s,
+                         ggml_tensor * table, ggml_tensor * indices) {
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, nullptr, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_add_indexed_bias(out, table, indices);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fold_k, oob == bias_oob::none ? n_bins - 1 : n_bins);
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fold_k, nh*gqa, nb*n_stream);
+        ggml_tensor * qsink = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, nh*gqa, nb*n_stream);
+        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(m, "m");
+        ggml_set_name(s, "s");
+        ggml_set_name(w, "fold_w");
+        ggml_set_name(r, "fold_r");
+        ggml_set_name(qsink, "qsink");
+        ggml_set_name(indices, "indices");
+
+        ggml_tensor * table = ggml_mul_mat(ctx, table_weights(ctx, w), r);
+        out_fold = attend(ctx, q, k, v, m, s, ggml_sub(ctx, table, qsink), indices);
+        ggml_set_name(out_fold, "out_fold");
+        if (oob != bias_oob::none) {
+            ggml_tensor * clamped = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+            ggml_set_name(clamped, "indices_clamped");
+            ggml_tensor * table_clamped = ggml_mul_mat(ctx, table_weights(ctx, w), r);
+            out_clamped = attend(ctx, q, k, v, m, s, ggml_sub(ctx, table_clamped, qsink), clamped);
+            ggml_set_name(out_clamped, "out_clamped");
+            return ggml_add(ctx, out_fold, out_clamped);
+        }
+        if (!self) {
+            return out_fold;
+        }
+        ggml_tensor * written = ggml_cont(ctx, ggml_mul_mat(ctx, table_weights(ctx, w), r));
+        out_table = attend(ctx, q, k, v, m, s, ggml_sub(ctx, written, qsink), indices);
+        ggml_set_name(out_table, "out_table");
+        return ggml_add(ctx, out_fold, out_table);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
+        if (oob == bias_oob::none) {
+            return;
+        }
+        std::vector<int32_t> idx = test_flash_attn_ext_indexed_bias_self::get_i32(ctx, "indices");
+        std::vector<int32_t> clamped;
+        make_bias_indices_out_of_range(idx, clamped, kv, n_bins, oob == bias_oob::past_end_neg);
+        test_flash_attn_ext_indexed_bias_self::set_data(ctx, "indices", idx.data());
+        test_flash_attn_ext_indexed_bias_self::set_data(ctx, "indices_clamped", clamped.data());
+    }
+};
+
+// the table MUL_MAT's r rewritten before the attention, which must read the table computed from the old r: the MUL_MAT
+// runs and nothing folds
+struct test_flash_attn_ext_bias_fold_overwrite : public test_flash_attn_ext_bias_fold {
+    test_flash_attn_ext_bias_fold_overwrite() : test_flash_attn_ext_bias_fold(128, 4, 3, 768, 65, 2, 17, false, false) {}
+
+    std::string vars() override { return test_flash_attn_ext_bias_fold::vars() + ",overwrite=1"; }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext_bias_fold::build_graph(ctx);
+        ggml_tensor * sub = out->src[6];
+        ggml_tensor * mm  = sub->src[0];
+        GGML_ASSERT(sub->op == GGML_OP_SUB && mm->op == GGML_OP_MUL_MAT);
+        expand_overwrite(gf, ctx, sub, mm->src[1]);
+        return out;
     }
 };
 
@@ -17698,6 +18362,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_short_conv_state(2304, 1, 1));
     test_cases.emplace_back(new test_short_conv_state(2304, 4, 1));
     test_cases.emplace_back(new test_short_conv_state(1024, 33, 2));
+    for (int64_t n_seqs : { 1, 2 }) {
+        for (int64_t n_seq_tokens : { 1, 4, 33 }) {
+            test_cases.emplace_back(new test_short_conv_state(1024, n_seq_tokens, n_seqs, 8));
+        }
+    }
+    test_cases.emplace_back(new test_short_conv_state(84, 5, 3, 7));
+    for (short_conv_probe probe : { short_conv_probe::conv_output, short_conv_probe::term_reader, short_conv_probe::term_output }) {
+        for (int64_t n_seq_tokens : { 1, 4 }) {
+            test_cases.emplace_back(new test_short_conv_state_probe(n_seq_tokens, 2, probe));
+        }
+    }
+    for (short_conv_tail post_scale : { short_conv_tail::add, short_conv_tail::add_norm }) {
+        test_cases.emplace_back(new test_short_conv_state(2304, 1, 1, 0, post_scale));
+        test_cases.emplace_back(new test_short_conv_state(67, 5, 3, 0, post_scale));
+        test_cases.emplace_back(new test_short_conv_state(1024, 33, 2, 0, post_scale));
+    }
 
     for (bool with_mm : { true, false }) {
         test_cases.emplace_back(new test_control_mix(2304, 1, with_mm));
@@ -17713,11 +18393,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, false));
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, true, false)); // above 8 tokens the nodes stay separate
     for (int64_t T : {1, 3}) {
-        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, true, true, true));
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, true, true, loop_ctrl_weights::graph, true));
+    }
+    // weights in a weights buffer: random F32 values keep the F32 weights, BF16-exact values take the BF16 copies, and the
+    // pairs check that the copies give the bytes of the F32 weights
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::f32));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, true, true, loop_ctrl_weights::bf16));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 1, false, true, loop_ctrl_weights::bf16));
+    for (auto [n, r, T] : std::vector<std::array<int64_t, 3>>{ { 2304, 64, 1 }, { 2304, 64, 8 }, { 300, 64, 3 }, { 256, 40, 3 } }) {
+        test_cases.emplace_back(new test_loop_ctrl(n, r, T, true, true, loop_ctrl_weights::pair));
     }
     test_cases.emplace_back(new test_loop_ctrl_wide_rank(64, 65537));
     test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::gate));
     test_cases.emplace_back(new test_loop_ctrl_reader(loop_ctrl_reader::tanh));
+    for (bool copy : { true, false }) {
+        for (bool in_flight : { false, true }) {
+            test_cases.emplace_back(new test_loop_ctrl_rewrite(copy, in_flight));
+        }
+    }
+    test_cases.emplace_back(new test_loop_ctrl_forget_f32());
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {
@@ -17856,6 +18550,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_K, 4096, 5, 4, 1, 1, false, false, 0, 0.03f));
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // per-expert scales: 128 experts, 8 used, decode to prefill; and wider rows
+    for (int64_t tokens : {1, 7, 512}) {
+        test_cases.emplace_back(new test_get_rows_repeat(1, 128, 8, tokens));
+    }
+    test_cases.emplace_back(new test_get_rows_repeat(67, 16, 4, 33));
+    test_cases.emplace_back(new test_get_rows_repeat_overwrite());
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
@@ -18800,7 +19500,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_l2_norm     (GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-12f, false, false));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-6f, false, false));
 
-    for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
+    for (uint32_t n : {1, 127, 129, 511, 513, 2048, 2816, 4096, 16385}) {
         test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {n, 3, 2, 1}));
         test_cases.emplace_back(new test_rms_norm_mul_rope({n, 3, 2, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NORMAL, true, false));
         test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {n, 3, 2, 1}, 1e-6f, false, false, false, false, true));
@@ -20252,9 +20952,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // MUL_MAT_ID+MUL+MUL (per-expert scale, then router weights): one token fuses on the Vulkan mat-vec, four do not
-    for (int bs : {1, 4}) {
-        for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+    // MUL_MAT_ID+MUL+MUL (per-expert scale, then router weights): one token fuses on the Vulkan mat-vec, four do not;
+    // 129 and 512 tokens fuse in the GEMM epilogue (prefetch for NVFP4 and Q8_0, int8 MMQ for Q4_0)
+    for (int bs : {1, 4, 129, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 2304, bs, 1152, 1, true, false, true));
         }
         test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_NVFP4, GGML_TYPE_F32, 16, 16, false, 256, bs, 512, 1, true, true, true));
@@ -21266,7 +21967,72 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t kv : {1536, 4608}) {
         for (int64_t nb : {1, 512}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, true));
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, true, 0, true));
         }
+    }
+    // the table as Inkling 2 builds it: a SUB of the per-query sink value
+    for (bool kv_rows : {false, true}) {
+        for (int64_t nb : {1, 7, 65}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17, kv_rows, true, GGML_TYPE_F16, false, 0, true));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100, 7, 2, 33, false, false, GGML_TYPE_Q8_0, false, 0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_overwrite());
+    // distance bins and 17 or 33 random bins take the per-row table window, 100 random bins mix it with the per-element
+    // fallback, 1025 take only the fallback; up to 8 rows take the GQA path instead
+    for (int64_t kv : {1536, 4608}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, kv, 512, 1, 1025, false, true, GGML_TYPE_F16, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, 1536, 512, 1, 1025, false, true, GGML_TYPE_F16, true, 0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, 1536,  13, 1, 1025, false, true, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 8, 3, 1100, 256, 2,   33, false, true, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2,   17));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3, 1000,  20, 2,   17));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop( 64, 4, 3,  768,  65, 2,   17, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2,  100));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_coop(128, 4, 3,  768,  65, 2, 1025));
+    // the staging's vector loads from a table and indices that start 4 or 256 bytes into their tensors
+    for (size_t view_off : {4, 256}) {
+        auto * tc = new test_flash_attn_ext_indexed_bias_coop(128, 4, 3, 768, 65, 2, 17);
+        tc->view_off = view_off;
+        test_cases.emplace_back(tc);
+    }
+    // the folded table: kv = 2 nb gives the model's one-bin step per row (one window per tile), the other causal
+    // shapes and the random bins take several windows; 13 and 20 rows run 64-wide subgroups; kv 1001 and q8_0 K/V at 13 rows
+    // keep the MUL_MAT, and q8_0 K/V at 65 rows take the fallback. Each stays below the 1024 keys or the 64 rows from which
+    // the multi-row kernel takes the bias
+    for (bool self : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3,  960, 480, 1, 1025, true,  self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1536,  13, 1, 1025, true,  self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1100,  20, 2, 1025, true,  self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2,   17, false, self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2,  100, false, self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2, 1025, false, self));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold( 64, 4, 3,  768,  65, 2,   17, false, self));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1001, 65, 2, 17, false, false));
+    for (int64_t nb : {13, 65}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 768, nb, 2, 17, false, false, false, bias_oob::none, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold_overwrite());
+    // the multi-row kernel's fold: the model's layout, two heads per workgroup, head size 256, a partial row block, and
+    // random bins inside and past its 32-bin window
+    for (int64_t kv : {1024, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, kv, 512, 1, 1025, true, false, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 2, 1024, 128, 1, 1025, true,  false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(256, 4, 3, 1024, 128, 1, 1025, true,  false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1536, 100, 1, 1025, true,  false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1024, 128, 1,   17, false, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3, 1024, 128, 1,  100, false, false, true));
+    // out-of-range indices in the coopmat1 staging, the folded table and the multi-row kernel's fold
+    for (bool neg : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_clamp(4, 3,  768,  65, 2,   17, neg, true));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_clamp(8, 3, 1536, 512, 1, 1025, neg, true));
+        const bias_oob oob = neg ? bias_oob::past_end_neg : bias_oob::past_end;
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 4, 3,  768,  65, 2,   17, false, false, false, oob));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3,  960, 480, 1, 1025, true,  false, false, oob));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1024, 512, 1, 1025, true,  false, true,  oob));
     }
 
     // sparse mask with large batch size

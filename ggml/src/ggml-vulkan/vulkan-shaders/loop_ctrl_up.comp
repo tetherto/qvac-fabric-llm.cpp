@@ -5,6 +5,10 @@
 
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
+#ifdef W_BF16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 256;
 layout(constant_id = 1) const uint NUM_SUBGROUPS = 4;
@@ -14,8 +18,18 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer C  { float cur[]; };   // [n, n_tokens]
 layout(binding = 1) readonly buffer M  { float msg[]; };   // [n, n_tokens]
 layout(binding = 2) readonly buffer G  { float gate[]; };  // [rank, n_tokens]
+#ifdef W_BF16
+// BF16 copies that hold the same values as the F32 weights
+layout(binding = 3) readonly buffer WG { uint16_t wg[]; }; // [rank, n]
+layout(binding = 4) readonly buffer WF { uint16_t wf[]; }; // [rank, n]
+float gain_weight(const uint i)   { return uintBitsToFloat(uint(wg[i]) << 16); }
+float forget_weight(const uint i) { return uintBitsToFloat(uint(wf[i]) << 16); }
+#else
 layout(binding = 3) readonly buffer WG { float wg[]; };    // [rank, n]
 layout(binding = 4) readonly buffer WF { float wf[]; };    // [rank, n]
+float gain_weight(const uint i)   { return wg[i]; }
+float forget_weight(const uint i) { return wf[i]; }
+#endif
 layout(binding = 5) writeonly buffer D { float dst[]; };   // [n, n_tokens]
 
 layout(push_constant) uniform PushConstants {
@@ -41,8 +55,8 @@ void main() {
     float forget = 0.0f;
     for (uint k = gl_SubgroupInvocationID; k < rank; k += gl_SubgroupSize) {
         const float x = gate[t * rank + k];
-        gain   += wg[ch * rank + k] * x;
-        forget += wf[ch * rank + k] * x;
+        gain   += gain_weight(ch * rank + k) * x;
+        forget += forget_weight(ch * rank + k) * x;
     }
     gain   = subgroupAdd(gain);
     forget = subgroupAdd(forget);
