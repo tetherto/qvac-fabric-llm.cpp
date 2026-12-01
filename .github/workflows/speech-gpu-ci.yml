@@ -185,6 +185,7 @@ jobs:
           DEVICE_PREFIX: ${{ matrix.device_prefix }}
         run: |
           ./build-whisper/bin/whisper-cli \
+            --device "${DEVICE_PREFIX}0" \
             -m "$FIXTURE_MODELS/ggml-tiny.en.bin" \
             -f third_party/whisper.cpp/samples/jfk.wav -nt > whisper-gpu.out 2> whisper-gpu.err \
             || { cat whisper-gpu.err; exit 1; }
