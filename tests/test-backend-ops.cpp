@@ -21185,6 +21185,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
 
+    // Metal MUL_MAT_ID grouped by expert on the few-row MMA kernels: Inkling 2 shapes (128 experts, 8 used, K = 2304),
+    // 6 to 31 tokens (up to 248 pairs), skipped ids, and few experts, so that an expert selected by more than 8 pairs runs
+    // as several groups (8 experts, 4 used: 12 pairs an expert at 24 tokens)
+    for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t n : {6, 8, 16, 24, 31}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 256, n, 2304));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 256, 8, 2304, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 256, 24, 2304, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,   8, 4, false, 256, 24, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  16, 4, false, 256, 31, 2304, 0, false, true));
+    }
+    // Qwen4-35B-A3B shapes (256 experts, 8 used; gate/up K = 2048, down K = 512) in the K-quant types of unsloth's
+    // UD-Q4_K_M experts, 2 to 31 tokens
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t n : {2, 4, 8, 16, 31}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+    }
     // the first column counts of the per-type few-row ranges that the lists above skip
     for (int64_t n : {2, 3, 4, 6, 7}) {
         for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
