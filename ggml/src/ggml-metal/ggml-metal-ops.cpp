@@ -4728,8 +4728,9 @@ int ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * ids  = op->op == GGML_OP_MUL_MAT_ID ? op->src[2] : nullptr;
 
-    const bool per_channel_expert = ids && scale->ne[0] == op->ne[0] && scale->ne[1] == src0->ne[2];
-    const bool per_expert         = ids && (ggml_nelements(scale) == src0->ne[2] || per_channel_expert);
+    const bool has_ids            = ids != nullptr;
+    const bool per_channel_expert = has_ids && scale->ne[0] == op->ne[0] && scale->ne[1] == src0->ne[2];
+    const bool per_expert         = has_ids && (ggml_nelements(scale) == src0->ne[2] || per_channel_expert);
     const bool per_channel        = per_expert ? per_channel_expert : scale->ne[0] == op->ne[0] && ggml_nelements(scale) > 1;
 
     ggml_metal_kargs_mul_mat_scale args = {
@@ -4740,9 +4741,10 @@ int ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, int idx) {
         /*.nb3     =*/ op->nb[3],
         /*.s_nb0   =*/ per_channel ? scale->nb[0] : 0,
         /*.s_nb1   =*/ per_expert ? (per_channel_expert ? scale->nb[1] : scale->nb[0]) : 0,
-        /*.ids_nb0 =*/ per_expert ? ids->nb[0] : 0,
-        /*.ids_nb1 =*/ per_expert ? ids->nb[1] : 0,
+        /*.ids_nb0 =*/ has_ids ? ids->nb[0] : 0,
+        /*.ids_nb1 =*/ has_ids ? ids->nb[1] : 0,
         /*.use_ids =*/ per_expert,
+        /*.has_ids =*/ has_ids,
     };
 
     ggml_metal_op_concurrency_reset(ctx);
@@ -4751,9 +4753,9 @@ int ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale),                  1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(per_expert ? ids : scale), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),                     3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale),                 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(has_ids ? ids : scale), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),                    3);
 
     const int nth = std::min<int64_t>(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), op->ne[0]);
 
