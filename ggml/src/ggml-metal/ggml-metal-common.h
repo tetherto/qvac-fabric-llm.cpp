@@ -57,6 +57,7 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mma (const struct ggml_tensor * op);
+bool ggml_metal_op_mul_mat_id_use_grp (const struct ggml_tensor * op);
 int  ggml_metal_mul_mv_mma_id_rt      (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 

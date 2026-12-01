@@ -1297,6 +1297,33 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_id(gg
     return pipeline;
 }
 
+// simdgroups per threadgroup of kernel_mul_mm_id_grp, which split K
+static constexpr int GGML_METAL_MM_ID_GRP_NSG = 2;
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_mul_mm_id_grp_%s_%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type));
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    int nsg = GGML_METAL_MM_ID_GRP_NSG;
+    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(res) < nsg*32) {
+        nsg /= 2;
+    }
+
+    // 32 rows per threadgroup; the iq4_nl table (256 half2), then the parts of K of simdgroups 1.. (32 rows x 16 pairs)
+    res.nsg  = nsg;
+    res.nr0  = 32;
+    res.nr1  = 16;
+    res.smem = std::max((size_t) 256*2*sizeof(uint16_t), (size_t) (nsg - 1)*32*16*sizeof(float));
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op, int nsplit) {
     char base[256];
     char name[256];
