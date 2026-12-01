@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream, existsSync, mkdirSync, renameSync, rmSync, symlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
@@ -60,8 +60,9 @@ export async function sha256File(path) {
 }
 
 export async function stageModels(models, options) {
-  createDirectories([options.cacheDir, options.outDir])
-  await stageEach(models, options)
+  const absolute = { ...options, cacheDir: resolve(options.cacheDir), outDir: resolve(options.outDir) }
+  createDirectories([absolute.cacheDir, absolute.outDir])
+  await stageEach(models, absolute)
 }
 
 function createDirectories(directories) {

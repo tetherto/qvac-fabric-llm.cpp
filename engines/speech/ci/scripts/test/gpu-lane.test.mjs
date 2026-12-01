@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 
 import {
@@ -128,6 +128,16 @@ test('missing models are downloaded, verified and linked', async (t) => {
     assert.equal(readlinkSync(staged), join(options.cacheDir, entry.file))
     assert.equal(await sha256File(staged), entry.sha256)
   }
+})
+
+test('relative cache and output paths link to the cached model', async (t) => {
+  const { cacheDir, outDir, log } = scratch(t)
+  const models = [model('one.gguf', 'one')]
+  const options = { cacheDir: relative(process.cwd(), cacheDir), outDir: relative(process.cwd(), outDir), log }
+  await stageModels(models, { ...options, download: writingDownload({ 'one.gguf': 'one' }, []) })
+  const staged = join(outDir, 'one.gguf')
+  assert.equal(readlinkSync(staged), resolve(cacheDir, 'one.gguf'))
+  assert.equal(readFileSync(staged, 'utf8'), 'one')
 })
 
 test('verified cached models are not downloaded again', async (t) => {
