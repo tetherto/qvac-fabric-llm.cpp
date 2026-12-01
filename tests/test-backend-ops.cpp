@@ -504,6 +504,9 @@ static std::string var_to_str(ggml_flash_attn_ext_back_target target) {
 enum class depth_mix_head { states, concat, norm };
 // the node that also has a reader outside the mix: none, the states, the last state, or the one-query mix's reshape
 enum class depth_mix_shared { none, states, last, mix };
+// how the mix's inputs and copy are laid out: as the model builds them, the copy of a whole 1-D view of the one-query
+// mix, or a CONT of the transposed states that also reshapes them (a different product that no pass may take)
+enum class depth_mix_layout { model, view_1d, cont_reshape };
 
 static std::string var_to_str(depth_mix_head head) {
     switch (head) {
@@ -520,6 +523,15 @@ static std::string var_to_str(depth_mix_shared shared) {
         case depth_mix_shared::states: return "states";
         case depth_mix_shared::last:   return "last";
         case depth_mix_shared::mix:    return "mix";
+    }
+    return "?";
+}
+
+static std::string var_to_str(depth_mix_layout layout) {
+    switch (layout) {
+        case depth_mix_layout::model:        return "model";
+        case depth_mix_layout::view_1d:      return "view_1d";
+        case depth_mix_layout::cont_reshape: return "cont_reshape";
     }
     return "?";
 }
@@ -5007,6 +5019,8 @@ static const char * l2_clip_variant_name(l2_clip_variant v) {
 
 // the row L2 clip of Inkling 2: [x*w ->] l2_norm(x, t)*t [-> *f with one f per token]. tail adds a node after it: the clip
 // fuses (Vulkan L2_CLIP) only when it is not the last node.
+static int64_t backend_fusion_label_count(ggml_backend_t backend, const char * label);
+
 struct test_l2_clip : public test_case {
     const std::array<int64_t, 4> ne;
     const bool  with_w;
@@ -5016,6 +5030,11 @@ struct test_l2_clip : public test_case {
     const l2_clip_variant variant;
     mutable bool has_fusion_counter = false;
     mutable bool supported = false;
+    mutable bool has_fusion_label = false;
+
+    std::string fusion_label() const {
+        return std::string(with_w ? "MUL+" : "") + "L2_NORM+SCALE" + (with_f ? "+MUL" : "");
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5029,16 +5048,26 @@ struct test_l2_clip : public test_case {
         return variant != l2_clip_variant::none ? v + ",variant=" + l2_clip_variant_name(variant) : v;
     }
 
-    bool fuses() const { return tail && variant != l2_clip_variant::l2_reader && variant != l2_clip_variant::scale_bias; }
+    bool clip_fuses() const { return variant != l2_clip_variant::l2_reader && variant != l2_clip_variant::scale_bias; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t label_count = backend_fusion_label_count(backend, fusion_label().c_str());
+        has_fusion_label = label_count >= 0;
+        if (has_fusion_label) {
+            return (uint64_t) label_count;
+        }
         return backend_fusion_count(backend, "ggml_backend_vk_l2_clip_fusion_count", "ggml_backend_vk_l2_clip_supported",
                                     has_fusion_counter, supported);
     }
 
-    bool expect_fusion() override { return fuses() && has_fusion_counter && supported; }
+    // Vulkan keeps the separate passes when the clip is the last node, Metal fuses it there too
+    bool expect_fusion() override {
+        return clip_fuses() && (has_fusion_label || (tail && has_fusion_counter && supported));
+    }
 
-    bool expect_no_fusion() override { return !fuses() && has_fusion_counter; }
+    bool expect_no_fusion() override {
+        return !clip_fuses() ? (has_fusion_label || has_fusion_counter) : (!has_fusion_label && !tail && has_fusion_counter);
+    }
 
     test_l2_clip(std::array<int64_t, 4> ne = {128, 24, 3, 1}, bool with_w = true, bool with_f = false, float thr = 22.6f,
                  bool tail = true, l2_clip_variant variant = l2_clip_variant::none)
@@ -5992,6 +6021,11 @@ struct test_situ : public test_case {
     const float beta;
     const float lb;
 
+    // the Metal fusion label, from the generic fusion debugging API
+    static constexpr const char * fusion_label = "SCALE+UNARY+SCALE+UNARY+MUL+SCALE+UNARY+SCALE+MUL";
+
+    mutable bool has_fusion_label = false;
+
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "SITU";
@@ -6002,6 +6036,14 @@ struct test_situ : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override { return has_fusion_label; }
 
     test_situ(std::array<int64_t, 3> ne = {1152, 8, 4}, float beta = 4.0f, float lb = 25.0f)
         : ne(ne), beta(beta), lb(lb) {}
@@ -6297,6 +6339,11 @@ struct test_loop_ctrl : public test_case {
     mutable bool has_bf16_counter = false;
     mutable bool supported = false;
 
+    // the Metal fusion label, from the generic fusion debugging API; Metal also fuses a block that ends the graph
+    static constexpr const char * metal_fusion_label = "CONCAT+RMS_NORM+MUL_MAT+MUL_MAT+UNARY+MUL+SUB+MUL_MAT+UNARY+MUL+ADD";
+
+    mutable bool has_metal_fusion_label = false;
+
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "LOOP_CTRL";
@@ -6339,6 +6386,11 @@ struct test_loop_ctrl : public test_case {
                                                     "ggml_backend_vk_loop_ctrl_supported", has_fusion_counter, supported);
         auto bf16 = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_loop_ctrl_bf16_count");
         has_bf16_counter = bf16 != nullptr;
+        if (!has_fusion_counter && !has_bf16_counter) {
+            const int64_t label_count = backend_fusion_label_count(backend, metal_fusion_label);
+            has_metal_fusion_label = label_count >= 0;
+            return has_metal_fusion_label ? (uint64_t) label_count : 0;
+        }
         if (weights != loop_ctrl_weights::graph) {
             return has_bf16_counter ? bf16(backend) : 0;
         }
@@ -6349,11 +6401,13 @@ struct test_loop_ctrl : public test_case {
     bool counted() const { return weights == loop_ctrl_weights::graph ? has_fusion_counter : has_bf16_counter; }
 
     bool expect_fusion() override {
-        return weights != loop_ctrl_weights::f32 && fuses && !split_rows && tail && counted() && supported;
+        return has_metal_fusion_label ? fuses && !split_rows
+                                      : weights != loop_ctrl_weights::f32 && fuses && !split_rows && tail && counted() && supported;
     }
 
     bool expect_no_fusion() override {
-        return (weights == loop_ctrl_weights::f32 || !fuses || split_rows || !tail) && counted();
+        return has_metal_fusion_label ? !fuses || split_rows
+                                      : (weights == loop_ctrl_weights::f32 || !fuses || split_rows || !tail) && counted();
     }
 
     test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool tail = true, bool fuses = true,
@@ -6474,6 +6528,11 @@ struct test_loop_ctrl_reader : public test_loop_ctrl {
         return test_loop_ctrl::vars() + (reader == loop_ctrl_reader::gate ? ",reader=gate" : ",reader=tanh");
     }
 
+    // Metal fuses the block only when the mix is its one output, so a second reader of the gate keeps it unfused there
+    bool expect_fusion() override { return !has_metal_fusion_label && test_loop_ctrl::expect_fusion(); }
+
+    bool expect_no_fusion() override { return has_metal_fusion_label || test_loop_ctrl::expect_no_fusion(); }
+
     using test_loop_ctrl::build_graph;
 
     // the harness builds every case through the overload with a weights context
@@ -6587,7 +6646,8 @@ struct test_loop_ctrl_forget_f32 : public test_loop_ctrl {
 };
 
 // Inkling 2's depth mix as mix() builds it on a GPU: softmax(states^T queries / sqrt(n_embd)) over the states, then their
-// weighted sum per query. tail adds a node after it: the mix fuses (Vulkan DEPTH_MIX) only when it is not the last node.
+// weighted sum per query. tail adds a node after it: the mix fuses (Vulkan DEPTH_MIX) only when it is not the last node;
+// fuses is Vulkan's expectation, metal_fuses() Metal's (DEPTH_MIX there also fuses as the last node).
 struct test_depth_mix : public test_case {
     const int64_t n_embd;
     const int64_t n_states;
@@ -6598,8 +6658,13 @@ struct test_depth_mix : public test_case {
     const depth_mix_head   head;
     const bool             view_cont;  // the one-query mix read through the CONT of a view, as an attention input
     const depth_mix_shared shared;
+    const depth_mix_layout layout;
     mutable bool has_fusion_counter = false;
     mutable bool supported = false;
+    mutable bool metal = false;
+
+    // the Metal kernel takes float4 channels and up to 8 states and 4 queries
+    bool metal_fuses() const { return n_embd % 4 == 0 && n_states <= 8 && n_queries <= 4 && layout != depth_mix_layout::cont_reshape; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6607,7 +6672,7 @@ struct test_depth_mix : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR8(n_embd, n_states, n_queries, n_tokens, tail, head, view_cont, shared);
+        return VARS_TO_STR9(n_embd, n_states, n_queries, n_tokens, tail, head, view_cont, shared, layout);
     }
 
     bool run_whole_graph() override { return true; }
@@ -6617,19 +6682,23 @@ struct test_depth_mix : public test_case {
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        return backend_fusion_count(backend, "ggml_backend_vk_depth_mix_fusion_count", "ggml_backend_vk_depth_mix_supported",
-                                    has_fusion_counter, supported);
+        auto metal_counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_metal_depth_mix_fusion_count");
+        metal = metal_counter != nullptr;
+        const uint64_t count = backend_fusion_count(backend, "ggml_backend_vk_depth_mix_fusion_count",
+                                                    "ggml_backend_vk_depth_mix_supported", has_fusion_counter, supported);
+        return has_fusion_counter ? count : metal ? metal_counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return fuses && has_fusion_counter && supported; }
+    bool expect_fusion() override { return metal ? metal_fuses() : fuses && has_fusion_counter && supported; }
 
     // a device the mix does not run on (its norm would sum unlike RMS_NORM there) keeps the nodes separate
-    bool expect_no_fusion() override { return (!fuses || !supported) && has_fusion_counter; }
+    bool expect_no_fusion() override { return metal ? !metal_fuses() : (!fuses || !supported) && has_fusion_counter; }
 
     test_depth_mix(int64_t n_embd, int64_t n_states, int64_t n_queries, int64_t n_tokens, bool tail = true, bool fuses = true,
-                   depth_mix_head head = depth_mix_head::states, bool view_cont = false, depth_mix_shared shared = depth_mix_shared::none)
+                   depth_mix_head head = depth_mix_head::states, bool view_cont = false, depth_mix_shared shared = depth_mix_shared::none,
+                   depth_mix_layout layout = depth_mix_layout::model)
         : n_embd(n_embd), n_states(n_states), n_queries(n_queries), n_tokens(n_tokens), tail(tail), fuses(fuses),
-          head(head), view_cont(view_cont), shared(shared) {}
+          head(head), view_cont(view_cont), shared(shared), layout(layout) {}
 
     // the last state of the states, as the model builds it: an input or the RMS_NORM of one
     ggml_tensor * build_last(ggml_context * ctx) {
@@ -6664,11 +6733,14 @@ struct test_depth_mix : public test_case {
         ggml_tensor * scores = ggml_mul_mat(ctx, states, queries);
         scores = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-        ggml_tensor * out = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
+        ggml_tensor * states_t = layout == depth_mix_layout::cont_reshape ?
+            ggml_cont_3d(ctx, ggml_transpose(ctx, states), n_states, n_embd/2, 2*n_tokens) : ggml_cont(ctx, ggml_transpose(ctx, states));
+        ggml_tensor * out = ggml_mul_mat(ctx, scores, states_t);
         out = n_queries == 1 ? ggml_reshape_3d(ctx, out, n_embd, 1, n_tokens) : ggml_cont(ctx, ggml_permute(ctx, out, 1, 0, 2, 3));
         ggml_tensor * mix = out;
         if (view_cont) {
-            out = ggml_cont(ctx, ggml_view_2d(ctx, out, n_embd, n_tokens, out->nb[2], 0));
+            out = ggml_cont(ctx, layout == depth_mix_layout::view_1d ? ggml_view_1d(ctx, out, n_embd*n_tokens, 0) :
+                                                                         ggml_view_2d(ctx, out, n_embd, n_tokens, out->nb[2], 0));
         }
         ggml_tensor * shared_node = shared == depth_mix_shared::states ? states : shared == depth_mix_shared::last ? last :
                                     shared == depth_mix_shared::mix ? mix : nullptr;
@@ -8027,15 +8099,21 @@ struct test_qwen35_elementwise : public test_case {
 // concat columns into the conv state cache, adjacent as the qwen35 graphs build it (Metal fuses them into one kernel).
 // with inplace the state is the cache row the copy writes. Verified nodes: the SiLU output and the new state.
 // with n_norm, the L2 norms of the first n_norm heads of hd channels follow (n_norm/2 q heads, then the k heads, as
-// build_gdn_l2_norm builds them), which Metal also folds into the kernel
+// build_gdn_l2_norm builds them), which Metal also folds into the kernel.
+// with resid, the output is scale(add(x, ssm_conv)) as the Inkling short convs build it, with x the new input column
 struct test_ssm_conv_state : public test_case {
     const int64_t channels, n_t, n_s;
     const bool inplace;
     const bool extra_reader; // a whole-concat reader: no fusion
     const int64_t n_norm;
     const int64_t hd;
+    const bool resid;
+    const bool res_add; // with resid: a second residual added after the scale
 
     const char * fusion_label() const {
+        if (resid) {
+            return res_add ? "CONCAT+CPY+SSM_CONV+ADD+SCALE+ADD" : "CONCAT+CPY+SSM_CONV+ADD+SCALE";
+        }
         return n_norm > 0 ? "CONCAT+CPY+SSM_CONV+UNARY+RMS_NORM+SCALE+RMS_NORM+SCALE" : "CONCAT+CPY+SSM_CONV+UNARY";
     }
 
@@ -8052,7 +8130,7 @@ struct test_ssm_conv_state : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR7(channels, n_t, n_s, inplace, extra_reader, n_norm, hd);
+        return VARS_TO_STR7(channels, n_t, n_s, inplace, extra_reader, n_norm, hd) + (resid ? ",resid=1" : "") + (res_add ? ",res_add=1" : "");
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -8065,8 +8143,8 @@ struct test_ssm_conv_state : public test_case {
     bool expect_no_fusion() override { return has_fusion_label && !(n_t == 1 && !extra_reader); }
 
     test_ssm_conv_state(int64_t channels = 64, int64_t n_t = 1, int64_t n_s = 1, bool inplace = false, bool extra_reader = false,
-            int64_t n_norm = 0, int64_t hd = 128)
-        : channels(channels), n_t(n_t), n_s(n_s), inplace(inplace), extra_reader(extra_reader), n_norm(n_norm), hd(hd) {}
+            int64_t n_norm = 0, int64_t hd = 128, bool resid = false, bool res_add = false)
+        : channels(channels), n_t(n_t), n_s(n_s), inplace(inplace), extra_reader(extra_reader), n_norm(n_norm), hd(hd), resid(resid), res_add(res_add) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -8085,9 +8163,22 @@ struct test_ssm_conv_state : public test_case {
         }
         ggml_tensor * x_src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_t, n_s);
         ggml_set_name(x_src, "x_src");
-        ggml_tensor * x = ggml_scale(ctx, x_src, 0.5f); // an allocatable intermediate, like the qkv projection
+        // an allocatable intermediate, like the qkv projection: a [C, n_t*n_s] tensor viewed as [C, n_t, n_s] when resid
+        ggml_tensor * cur = resid ? ggml_scale(ctx, ggml_reshape_2d(ctx, x_src, C, n_t*n_s), 0.5f) : nullptr;
+        ggml_tensor * x   = resid ? ggml_reshape_3d(ctx, cur, C, n_t, n_s) : ggml_scale(ctx, x_src, 0.5f);
         ggml_tensor * kern = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
         ggml_set_name(kern, "kernel");
+
+        // the residual stream is computed before the conv step
+        ggml_tensor * res = nullptr;
+        if (resid && res_add) {
+            ggml_tensor * res_src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, n_t*n_s);
+            ggml_set_name(res_src, "res_src");
+            res = ggml_scale(ctx, res_src, 0.25f);
+            if (gf) {
+                ggml_build_forward_expand(gf, res);
+            }
+        }
 
         ggml_tensor * cc   = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
         ggml_tensor * tail = ggml_view_3d(ctx, cc, 3, C, n_s, cc->nb[1], cc->nb[2], ggml_row_size(cc->type, n_t));
@@ -8097,7 +8188,13 @@ struct test_ssm_conv_state : public test_case {
         }
         verify.push_back(cpy);
 
-        ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, cc, kern));
+        ggml_tensor * conv = ggml_ssm_conv(ctx, cc, kern);
+        ggml_tensor * out  = resid ?
+            ggml_scale(ctx, ggml_add(ctx, cur, ggml_reshape_2d(ctx, conv, C, n_t*n_s)), 1.0f/sqrtf(9.0f)) :
+            ggml_silu(ctx, conv);
+        if (res) {
+            out = ggml_add(ctx, res, out);
+        }
         ggml_set_name(out, "out");
         if (gf) {
             ggml_build_forward_expand(gf, out);
@@ -13779,6 +13876,22 @@ struct test_topk_moe : public test_case {
     // Verify two outputs
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
 
+    // the Metal label of the biased sigmoid routing with a unit-scale sum bias and a weight scale (Inkling 2)
+    static constexpr const char * sigmoid_fusion_label = "UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+SCALE+DIV+SCALE";
+
+    mutable bool has_fusion_label = false;
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, sigmoid_fusion_label);
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override {
+        return has_fusion_label && gating_func == GATING_FUNC_SIGMOID && bias_probs && norm_bias && scale_w != 0.0f &&
+               n_expert_groups == 1;
+    }
+
     // allow output in arbitrary order
     double err(const float * a, const float * b, size_t n) override {
         std::vector<float> a2(n);
@@ -18426,6 +18539,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // wider than the states the Vulkan pass keeps in registers
     test_cases.emplace_back(new test_depth_mix(3000, 5, 3, 7));
     test_cases.emplace_back(new test_depth_mix(3000, 2, 1, 1));
+    // more float4 channels than a Metal threadgroup has threads
+    test_cases.emplace_back(new test_depth_mix(8200, 3, 2, 3, true, true, depth_mix_head::norm));
     // the states as the model builds them, a CONCAT of the stack with the last state, which may be an RMS_NORM
     for (depth_mix_head head : { depth_mix_head::concat, depth_mix_head::norm }) {
         for (int64_t n_states : { 2, 5 }) {
@@ -18448,6 +18563,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 1, true, true, depth_mix_head::norm, false, depth_mix_shared::states));
     test_cases.emplace_back(new test_depth_mix(2304, 2, 4, 1, true, true, depth_mix_head::norm, false, depth_mix_shared::last));
     test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 7, true, true, depth_mix_head::norm, true, depth_mix_shared::mix));
+    // the copy of a whole 1-D view still fuses and is written per token; a reshaping CONT keeps the nodes separate
+    test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 7, true, true, depth_mix_head::norm, true, depth_mix_shared::none,
+                                               depth_mix_layout::view_1d));
+    test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 7, true, false, depth_mix_head::norm, false, depth_mix_shared::none,
+                                               depth_mix_layout::cont_reshape));
     // no fusion: more states or queries than the Vulkan pass takes, and the mix as the last computed node
     test_cases.emplace_back(new test_depth_mix(300, 9, 3, 7, true, false));
     test_cases.emplace_back(new test_depth_mix(300, 5, 5, 7, true, false));
@@ -19670,12 +19790,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (bool with_f : { false, true }) {
             for (std::array<int64_t, 4> ne : { std::array<int64_t, 4>{128, 24, 1, 1}, std::array<int64_t, 4>{128, 8, 7, 1},
                                                std::array<int64_t, 4>{16, 24, 5, 1}, std::array<int64_t, 4>{128, 24, 512, 1},
-                                               std::array<int64_t, 4>{1500, 2, 3, 2} }) {
+                                               std::array<int64_t, 4>{1500, 2, 3, 2}, std::array<int64_t, 4>{130, 6, 3, 1} }) {
                 test_cases.emplace_back(new test_l2_clip(ne, with_w, with_f, ne[0] == 16 ? 8.0f : 22.6f));
             }
         }
     }
-    // as the last node the clip keeps its separate passes
+    // the clip as the last node of the graph
     test_cases.emplace_back(new test_l2_clip({128, 24, 1, 1}, true, true, 22.6f, false));
     test_cases.emplace_back(new test_l2_clip({128, 8, 7, 1}, false, false, 22.6f, false));
     test_cases.emplace_back(new test_l2_clip({128, 24, 3, 1}, true, false, 22.6f, true, l2_clip_variant::w_one_row));
@@ -19683,6 +19803,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_l2_clip({128, 8, 7, 2}, false, true, 22.6f, true, l2_clip_variant::f_one_in_dim3));
     test_cases.emplace_back(new test_l2_clip({128, 8, 7, 1}, true, true, 22.6f, true, l2_clip_variant::l2_reader));
     test_cases.emplace_back(new test_l2_clip({128, 8, 7, 1}, true, true, 22.6f, true, l2_clip_variant::scale_bias));
+    test_cases.emplace_back(new test_l2_clip({128, 24, 3, 1}, true, true, 22.6f, true, l2_clip_variant::scale_bias));
+    test_cases.emplace_back(new test_l2_clip({130, 8, 3, 1}, false, false, 22.6f, true, l2_clip_variant::scale_bias));
 
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));
@@ -20249,6 +20371,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 31, 509, 2051, {1, 1}, {1, 1}));
+
+    // a few rows of a few columns against many rows, batched (the weighted sum over the depth states of Inkling 2)
+    for (int64_t m : {1, 3, 8, 33}) {
+        for (int64_t k : {2, 5, 24, 31}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, 2304, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, 97, k, {7, 2}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, 33, k, {2, 3}, {2, 1}));
+        }
+    }
+    // Inkling 2's relative-position bias table: 1025 bins of 16 against 24 heads, broadcast over 512 tokens, and in decode
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 24, 16, {1, 1}, {512, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 24, 16, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 27, 16, {1, 1}, {3, 1}));
+    // few output tiles over a long K (split K on Metal's tensor path): Inkling 2's loop controller down projection
+    // and attention sinks, Qwen3.5's GDN alpha, then a broadcast batch with a partial last K slice, and F16
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 64, 512, 4608, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 24, 512, 2304, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 48, 512, 5120, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 64, 200, 1000, {2, 1}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1024, 64, 4608, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 64, 300,  640, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 
@@ -21318,6 +21461,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {8192, 2, 1, 1}, dim == 0 ? 4096 : 1, dim, 0));
     }
 
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_concat(type, {64, 4, 512, 1}, 512, 2, 0));
+        test_cases.emplace_back(new test_concat(type, {66, 4, 512, 1}, 512, 2, 0));
+        test_cases.emplace_back(new test_concat(type, {128, 4, 512, 1}, 512, 2, 1));
+
+        for (int dim : { 0, 1, 3 }) {
+            test_cases.emplace_back(new test_concat(type, {300, 4, 5, 1}, 300, dim, 0));
+        }
+        test_cases.emplace_back(new test_concat(type, {1025, 4, 512, 1}, 1025, 0, 0));
+        test_cases.emplace_back(new test_concat(type, {3, 4, 512, 1}, 5, 0, 0));
+    }
+
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {98306, 8, 1, 1}, 286, 0, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {98306, 8, 1, 1}, 286, 0, 0));
+
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
         for (uint32_t i = 4; i <= 1024*1024; i *= 2) {
             test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {i-1, 1, 1, 1}));
@@ -22035,6 +22193,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_bias_fold(128, 8, 3, 1024, 512, 1, 1025, true,  false, true,  oob));
     }
 
+    // mask-row and KV-length tails: 3 query rows, 777 mask columns
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 777, 3, 1, 1025, false, true, GGML_TYPE_F16, true));
+
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -22483,6 +22644,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
     test_cases.emplace_back(new test_topk_moe({128, 4, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true));
+    test_cases.emplace_back(new test_topk_moe({128, 8, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true));
+    test_cases.emplace_back(new test_topk_moe({128, 512, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true));
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
@@ -22558,6 +22721,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv_state(192,   1, ns, inplace, false, 2,  64));
         }
         test_cases.emplace_back(new test_ssm_conv_state(640, 2, 1, inplace, false, 4, 128)); // two new columns: no fusion
+        // the Inkling short conv: scale(x + conv) with the state copy
+        for (int64_t ns : {1, 2, 5}) {
+            test_cases.emplace_back(new test_ssm_conv_state(130,  1, ns, inplace, false, 0, 128, true));
+            test_cases.emplace_back(new test_ssm_conv_state(2304, 1, ns, inplace, false, 0, 128, true));
+        }
+        test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace, false, 0, 128, true)); // two new columns: no fusion
+        test_cases.emplace_back(new test_ssm_conv_state(130, 1, 1, inplace, true,  0, 128, true)); // another concat reader: no fusion
+        // with the trailing residual ADD
+        for (int64_t ns : {1, 2, 5}) {
+            test_cases.emplace_back(new test_ssm_conv_state(130,  1, ns, inplace, false, 0, 128, true, true));
+            test_cases.emplace_back(new test_ssm_conv_state(2304, 1, ns, inplace, false, 0, 128, true, true));
+        }
+        test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace, false, 0, 128, true, true)); // two new columns: no fusion
     }
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
