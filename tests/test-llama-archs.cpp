@@ -1441,14 +1441,12 @@ static int test_qsa_unified_multiseq(size_t seed, float stdev) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> distribution(0.0f, 0.1f);
 
+    // pos is section-major like the legacy M-RoPE embedding batch: pos[j*n + i]
     struct image_batch {
-        std::vector<float>          embd;
-        std::vector<llama_pos>      pos;
-        std::vector<int32_t>        n_seq_id;
-        std::vector<llama_seq_id>   seq_id;
-        std::vector<llama_seq_id *> seq_id_ptr;
-        std::vector<int8_t>         logits;
-        llama_batch                 batch = {};
+        int                       n = 0;
+        std::vector<float>        embd;
+        std::vector<llama_pos>    pos;
+        std::vector<llama_seq_id> seq_id;
     };
 
     // {seq, n_patches, first pos}; the patches of the sequences are interleaved token by token
@@ -1468,38 +1466,40 @@ static int test_qsa_unified_multiseq(size_t seed, float stdev) {
 
         auto ib = std::make_unique<image_batch>();
         const int n = (int) order.size();
+        ib->n = n;
         ib->embd.resize((size_t) n*n_embd);
         for (float & value : ib->embd) {
             value = distribution(rng);
         }
         ib->pos.assign(4*n, 0);
-        ib->n_seq_id.assign(n, 1);
         ib->seq_id.resize(n);
-        ib->seq_id_ptr.resize(n);
-        ib->logits.assign(n, 1);
         for (int i = 0; i < n; ++i) {
             ib->pos[i]       = order[i][2] + order[i][1]/8;
             ib->pos[i + n]   = order[i][1]/8;
             ib->pos[i + 2*n] = order[i][1]%8;
-            ib->seq_id[i]     = order[i][0];
-            ib->seq_id_ptr[i] = &ib->seq_id[i];
+            ib->seq_id[i]    = order[i][0];
         }
-        ib->batch.n_tokens = n;
-        ib->batch.embd     = ib->embd.data();
-        ib->batch.pos      = ib->pos.data();
-        ib->batch.n_seq_id = ib->n_seq_id.data();
-        ib->batch.seq_id   = ib->seq_id_ptr.data();
-        ib->batch.logits   = ib->logits.data();
         return ib;
     };
 
-    auto decode = [n_vocab](llama_context * ctx, llama_batch batch) {
-        GGML_ASSERT(llama_decode(ctx, batch) == 0);
+    // a llama_batch_ext belongs to one context, so each context gets its own copy of the step
+    auto decode = [n_vocab, n_embd](llama_context * ctx, const image_batch & ib) {
+        const int n = ib.n;
+        llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
+        for (int i = 0; i < n; ++i) {
+            const int32_t idx = llama_batch_ext_add_embd(batch.get(), ib.seq_id[i],
+                    { ib.embd.data() + (size_t) i*n_embd, 1, n_embd });
+            GGML_ASSERT(idx == i);
+            const llama_pos pos[4] = { ib.pos[i], ib.pos[i + n], ib.pos[i + 2*n], ib.pos[i + 3*n] };
+            GGML_ASSERT(llama_batch_ext_set_pos(batch.get(), idx, pos));
+            GGML_ASSERT(llama_batch_ext_set_output_logits(batch.get(), idx, true));
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
         llama_synchronize(ctx);
 
         std::vector<float> result;
-        result.reserve((size_t) batch.n_tokens*n_vocab);
-        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        result.reserve((size_t) n*n_vocab);
+        for (int32_t i = 0; i < n; ++i) {
             const float * row = llama_get_logits_ith(ctx, i);
             GGML_ASSERT(row != nullptr);
             result.insert(result.end(), row, row + n_vocab);
@@ -1514,9 +1514,9 @@ static int test_qsa_unified_multiseq(size_t seed, float stdev) {
     steps.push_back(make_batch({ { 1, 16, 8 }, { 0, 32, 8 } }));
 
     for (const auto & step : steps) {
-        const auto actual   = decode(unified.second.get(), step->batch);
-        const auto expected = decode(streams.second.get(), step->batch);
-        const auto baseline = decode(dense.second.get(),   step->batch);
+        const auto actual   = decode(unified.second.get(), *step);
+        const auto expected = decode(streams.second.get(), *step);
+        const auto baseline = decode(dense.second.get(),   *step);
 
         // unified matches per-stream to ~1e-14, sparse differs from dense by ~1e-9
         GGML_ASSERT(nmse(actual, expected) < 1e-11);
