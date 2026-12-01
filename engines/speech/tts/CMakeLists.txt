@@ -2681,7 +2681,13 @@ if (TTS_CPP_BUILD_TESTS)
         target_compile_definitions(test-audio8-codec-coreml-parity PRIVATE TTS_CPP_USE_COREML
             QVAC_COREML_NS=${_tcb_coreml_ns})
         target_include_directories(test-audio8-codec-coreml-parity PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include")
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src")
+        # Hermetic: a fake model and cache entry, no fixtures or device.
+        add_test(NAME test-audio8-codec-coreml-load-lease
+                 COMMAND test-audio8-codec-coreml-parity --load-lease)
+        set_tests_properties(test-audio8-codec-coreml-load-lease PROPERTIES
+                             LABELS "unit")
     endif()
     target_include_directories(test-audio8-codec-coreml-parity PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test"

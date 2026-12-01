@@ -129,36 +129,13 @@ planned_codec plan_codec(const std::string & path,
     return codec;
 }
 
-using codec_context = std::unique_ptr<audio8_coreml_codec_context,
-                                      decltype(&audio8_coreml_codec_free)>;
-
 pcm::LoadResult load_codec_sidecar(const pcm::LoadRequest & req) {
-    pcm::LoadResult result;
-    if (!pcm::generation::begin_load(req, result))
-        return result;
-    if (req.geometry.size() != 3) {
-        result.error =
-            pcm::Error::deterministic("audio8: missing codec geometry");
-        pcm::generation::end_load(req, result);
-        return result;
-    }
-    auto * model =
-        audio8_coreml_codec_init(req.artifact_path.c_str(), req.geometry[0],
-                                 req.geometry[1], pcm::to_string(req.units));
-    codec_context context(model, audio8_coreml_codec_free);
-    const auto window = audio8_coreml_codec_window_frames(model);
-    if (!model) {
-        result.error = pcm::Error::transient(
-            "audio8: could not load codec sidecar " + req.artifact_path);
-    } else if (req.tmpl != nullptr &&
-               (window != GENERATED_WINDOW || window <= req.geometry[2])) {
-        result.error = pcm::Error::deterministic(
-            "audio8: unexpected generated codec window");
-    } else {
-        result.model = std::move(context);
-    }
-    pcm::generation::end_load(req, result);
-    return result;
+    static const codec_load_ops ops = {
+        &audio8_coreml_codec_init,
+        &audio8_coreml_codec_window_frames,
+        &audio8_coreml_codec_free,
+    };
+    return load_codec_sidecar_with(req, ops);
 }
 
 pcm::Error warm_codec(void * model, const pcm::LoadRequest & req) {
@@ -198,6 +175,40 @@ class acquired_codec final : public codec_coreml_model {
 };
 
 } // namespace
+
+pcm::LoadResult load_codec_sidecar_with(const pcm::LoadRequest & req,
+                                        const codec_load_ops & ops) {
+    pcm::LoadResult result;
+    if (!pcm::generation::begin_load(req, result))
+        return result;
+    if (req.geometry.size() != 3) {
+        result.error =
+            pcm::Error::deterministic("audio8: missing codec geometry");
+        pcm::generation::end_load(req, result);
+        return result;
+    }
+    auto * model = ops.init(req.artifact_path.c_str(), req.geometry[0],
+                            req.geometry[1], pcm::to_string(req.units));
+    std::unique_ptr<audio8_coreml_codec_context,
+                    void (*)(audio8_coreml_codec_context *)>
+        context(model, ops.free);
+    const auto window = ops.window(model);
+    if (!model) {
+        result.error = pcm::Error::transient(
+            "audio8: could not load codec sidecar " + req.artifact_path);
+    } else if (req.tmpl != nullptr &&
+               (window != GENERATED_WINDOW || window <= req.geometry[2])) {
+        result.error = pcm::Error::deterministic(
+            "audio8: unexpected generated codec window");
+    } else {
+        result.model = std::move(context);
+    }
+    // A rejected model is torn down while its cache lease is still held, so
+    // a concurrent prune cannot remove the artifact under the teardown.
+    context.reset();
+    pcm::generation::end_load(req, result);
+    return result;
+}
 
 uint64_t prebuilt_codec_ane_reserve(const std::string & path) {
     struct stat weights{};

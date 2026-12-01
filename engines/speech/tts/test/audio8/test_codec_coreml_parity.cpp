@@ -27,11 +27,13 @@ int main() {
 
 #else
 
+#include "audio8/codec_coreml.h"
 #include "audio8/coreml_path.h"
 #include "audio8/coreml_windows.h"
 #include "audio8/internal.h"
 #include "audio8/window_stream.h"
 #include "backend_util.h"
+#include "cache.h"
 #include "gguf.h"
 #include "test_env_portable.h"
 #include "tiny_lm.h"
@@ -1309,9 +1311,86 @@ void check_unvalidated(const std::string & gguf, const std::string & cache) {
                disabled_status.dump());
 }
 
+// A generated model Core ML opens but the window check rejects is destroyed
+// while its shared cache lease is held: a prune (exclusive key lock) taken
+// from inside the deleter must still block. Uses no model or device.
+const pcm::cache::Layout * g_lease_layout = nullptr;
+constexpr char LEASE_KEY[] = "0123456789abcdef0123456789abcdef";
+int g_fake_context = 0;
+int g_fake_frees = 0;
+bool g_free_saw_lease = false;
+
+audio8_coreml_codec_context * fake_init(const char *, int64_t, int64_t,
+                                        const char *) {
+    return reinterpret_cast<audio8_coreml_codec_context *>(&g_fake_context);
+}
+int64_t fake_short_window(const audio8_coreml_codec_context * model) {
+    return model ? 32 : 0;
+}
+void fake_free(audio8_coreml_codec_context *) {
+    ++g_fake_frees;
+    pcm::cache::KeyLock prune;
+    g_free_saw_lease =
+        pcm::cache::KeyLock::take(*g_lease_layout, LEASE_KEY,
+                                  pcm::cache::KeyLock::Mode::exclusive,
+                                  prune) ==
+        pcm::cache::KeyLock::Result::would_block;
+}
+
+void check_rejected_load_keeps_lease(const fs::path & root) {
+    fs::remove_all(root);
+    const pcm::cache::Layout layout(root.string());
+    expect(layout.ensure().ok(), "could not create the lease test cache");
+    const std::string dir = layout.artifact_dir("audio8-codec-w64", LEASE_KEY);
+    fs::create_directories(fs::path(dir) / "model.mlmodelc");
+    {
+        std::ofstream(fs::path(dir) / "model.mlmodelc" / "model.mil") << "mil";
+    }
+    pcm::cache::ArtifactInfo info;
+    info.artifact_key = LEASE_KEY;
+    info.template_id = "audio8-codec-w64";
+    info.inventory = pcm::cache::inventory_of(dir, dir + "/model.mlmodelc");
+    {
+        std::ofstream(fs::path(dir) / "artifact.json")
+            << pcm::cache::to_json(info);
+    }
+    expect(pcm::cache::validate(dir) == pcm::cache::Validity::ok,
+           "the lease test artifact is not adoptable");
+
+    static const int fake_template = 0;
+    pcm::LoadRequest req;
+    req.artifact_path = dir + "/model.mlmodelc";
+    req.tmpl = &fake_template;
+    req.geometry = {8, 4, 2};
+    g_lease_layout = &layout;
+    g_fake_frees = 0;
+    g_free_saw_lease = false;
+    const codec_load_ops ops = {&fake_init, &fake_short_window, &fake_free};
+    auto result = load_codec_sidecar_with(req, ops);
+    expect(!result.model && !result.error.ok() && result.lease_fd < 0,
+           "a short generated window must be rejected without a lease");
+    expect(g_fake_frees == 1, "the rejected model was not destroyed once");
+    expect(g_free_saw_lease,
+           "the rejected model was destroyed after its cache lease closed");
+    pcm::cache::KeyLock prune;
+    expect(pcm::cache::KeyLock::take(layout, LEASE_KEY,
+                                     pcm::cache::KeyLock::Mode::exclusive,
+                                     prune) == pcm::cache::KeyLock::Result::ok,
+           "the rejected load leaked its cache lease");
+    g_lease_layout = nullptr;
+    fs::remove_all(root);
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--load-lease") {
+        check_rejected_load_keeps_lease(
+            fs::path(test_tmpdir()) /
+            ("audio8-load-lease-" + test_process_tag()));
+        std::printf("%s\n", g_failures == 0 ? "PASS" : "FAIL");
+        return g_failures == 0 ? 0 : 1;
+    }
     if (argc == 3 && std::string(argv[1]) == "--prebuilt-overlap") {
         check_prebuilt_overlap(argv[2]);
         std::printf("%s\n", g_failures == 0 ? "PASS" : "FAIL");

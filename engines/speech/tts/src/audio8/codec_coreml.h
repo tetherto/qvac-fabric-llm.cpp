@@ -4,7 +4,10 @@
 #include "tts-cpp/fit.h"
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
+
+struct audio8_coreml_codec_context;
 
 #ifdef QVAC_COREML_NS
 #include "qvac_coreml/slot.h"
@@ -76,6 +79,22 @@ uint64_t prebuilt_codec_ane_reserve(const std::string & path);
 // True when the route plans the adjacent prebuilt sidecar, whose resident
 // memory fit does not price. Always false without Core ML.
 bool codec_plans_prebuilt(const std::string & path, const CoremlOptions & options);
+
+#if defined(TTS_CPP_USE_COREML) && defined(QVAC_COREML_NS)
+// The codec LoadFn with its Core ML entry points injectable, so tests can
+// observe the cache lease while a rejected model is destroyed.
+struct codec_load_ops {
+    audio8_coreml_codec_context * (*init)(const char * path,
+                                          int64_t latent_dim,
+                                          int64_t frame_size,
+                                          const char * compute_units);
+    int64_t (*window)(const audio8_coreml_codec_context * model);
+    void (*free)(audio8_coreml_codec_context * model);
+};
+QVAC_COREML_NS::LoadResult
+load_codec_sidecar_with(const QVAC_COREML_NS::LoadRequest & req,
+                        const codec_load_ops & ops);
+#endif
 
 // Fit plans only from a template match and adjacent sidecar presence. No
 // model load, generation, cache or hint lookup takes place here.
