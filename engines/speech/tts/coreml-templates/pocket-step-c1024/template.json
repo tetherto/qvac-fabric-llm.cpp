@@ -1,0 +1,178 @@
+{
+  "schema": 1,
+  "id": "pocket-step-c1024",
+  "family": "pocket",
+  "stage": "step",
+  "export_kind": "pocket-flow-step-v1",
+  "exporter": {
+    "path": "tts/scripts/export-pocket-coreml.py",
+    "sha256": "12ecd776b9cdad9bec7242554727542e2a812d49ad285cb076827b116722a067",
+    "args": [
+      "--gguf",
+      "{gguf}",
+      "--output",
+      "{out}",
+      "--context",
+      "1024"
+    ],
+    "gguf_name": "flow-lm.gguf"
+  },
+  "min_os": {
+    "macos": "15.0"
+  },
+  "multifunction_ane": false,
+  "default_compute_units": "cpu_and_gpu",
+  "shareable": false,
+  "pad_safe": false,
+  "match": {
+    "architecture": "pocket-tts-flow-lm",
+    "metadata": {
+      "pocket.dim": 1024,
+      "pocket.heads": 16,
+      "pocket.layers": 6,
+      "pocket.ff_dim": 4096,
+      "pocket.latent_dim": 32,
+      "pocket.flow_dim": 512,
+      "pocket.flow_depth": 6
+    }
+  },
+  "provided": [
+    {
+      "key": "pocket.time_bias",
+      "shape": [
+        1,
+        512
+      ]
+    }
+  ],
+  "toolchain": {
+    "coremltools": "9.0",
+    "torch": "2.7.0",
+    "numpy": "1.26.4"
+  },
+  "functions": [
+    {
+      "name": "main",
+      "inputs": [
+        {
+          "name": "latent",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            32
+          ]
+        },
+        {
+          "name": "noise",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            32
+          ]
+        },
+        {
+          "name": "cos",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            32
+          ]
+        },
+        {
+          "name": "sin",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            32
+          ]
+        },
+        {
+          "name": "mask",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            1,
+            1,
+            1024
+          ]
+        },
+        {
+          "name": "write_mask",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            1,
+            1024,
+            1
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "hidden",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            1024
+          ]
+        },
+        {
+          "name": "next_latent",
+          "dtype": "fp32",
+          "shape": [
+            1,
+            32
+          ]
+        }
+      ]
+    }
+  ],
+  "stateful": true,
+  "weight_bin_size": 169075712,
+  "patches": [
+    {
+      "spec_offset": 592,
+      "len": 64,
+      "sentinel_hex": "61653164613135386336353864656530343564383836663964393935396236636333653062363462626236386436346161653862643734373866366265393938"
+    }
+  ],
+  "state_bytes": 25165824,
+  "expected_warm_load_ms": {
+    "main": 0
+  },
+  "memory": {
+    "runtime_weight_bytes": 169075712,
+    "workspace_bytes": 378688384,
+    "compile_peak_bytes": 75497472,
+    "ane_compile_reserve_bytes": null,
+    "load_peak_bytes": {
+      "cpu_and_ane": null,
+      "all": null,
+      "cpu_and_gpu": 590348288,
+      "cpu_only": null
+    },
+    "margin": 1.0,
+    "coreml_bound": "measured",
+    "validated_for": [
+      {
+        "units": "cpu_and_gpu",
+        "os": "27.2.1",
+        "chip": "M2"
+      },
+      {
+        "units": "cpu_and_gpu",
+        "os": "26.7.2",
+        "chip": "M4 Max"
+      }
+    ],
+    "measured": {
+      "margin": 1.25,
+      "runs": 72,
+      "resident_bytes": 572955776,
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts (72 run reports: 27 on an Apple M2, macOS 27.2.1; 45 on the CI runners' Apple M4 Max, macOS 26.7.2), rounded up to 1 MiB, so the envelope's own margin is 1.0. The schedule (test-pocket-coreml --generated BUNDLE --memory-schedule DIR) generates, compiles, loads and warms both Pocket sidecars in the background (one Core ML job at a time) while ggml FlowLM and Mimi keep working: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this stage's prepare over the footprint just before it began, and load_peak_bytes its load and warm-up over the footprint just before the load. The two templates' resident parts (weights, 2 x I/O, the step's KV state and the step's workspace_bytes) together cover 1.25 x the largest steady state with both sidecars running, over the footprint just before the first load (458.5 MiB, M4 Max): on the M4 Max the step on cpu_and_gpu holds GPU working memory the M2 does not (steady up to 4.4 x the M2's largest, 103.3 MiB), which the step's workspace_bytes carries; Mimi's workspace is 0. The step runs on cpu_and_gpu, which never compiles for the Neural Engine."
+    }
+  },
+  "prefer_ggml_on": [],
+  "literals": [],
+  "generation_peak_bytes": 25165824
+}
