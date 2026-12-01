@@ -52,6 +52,9 @@ class codec_coreml {
                                                 const codec_source & source,
                                                 const CoremlOptions & options,
                                                 codec_budget budget);
+    // A build without Core ML: no route, the policy kept for strict calls
+    // and status.
+    static std::shared_ptr<codec_coreml> unbuilt(const CoremlOptions & options);
     ~codec_coreml();
 
     codec_coreml_call acquire(const std::atomic<bool> * cancel) const;

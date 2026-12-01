@@ -19,6 +19,12 @@
 #include <thread>
 #endif
 
+#ifndef TTS_CPP_USE_COREML
+#include "json.hpp"
+
+#include <cstdlib>
+#endif
+
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -484,16 +490,99 @@ FitCoreml fit_codec_coreml(const std::string & path,
 
 #else
 
-struct codec_coreml::Impl {};
+// A build without Core ML keeps the resolved policy so a required call still
+// fails, and reports the codec as unsupported(build) in the shared schema.
+struct codec_coreml::Impl {
+    bool strict = false;
+    CoremlOptions::Prewarm prewarm = CoremlOptions::Prewarm::predicted;
+    std::string units;
+    std::string cache_dir;
 
-codec_coreml_call codec_coreml::acquire(const std::atomic<bool> *) const {
-    return {};
+    nlohmann::json stage() const {
+        nlohmann::json j;
+        j["stage"] = "codec_synthesis";
+        j["function"] = "main";
+        j["state"] = "unsupported(build)";
+        j["route"] = "none";
+        j["compute_units"] = units;
+        j["label"] = "ggml";
+        j["artifact_key"] = nullptr;
+        j["path"] = nullptr;
+        j["hint"] = nullptr;
+        j["timings_ms"] = {{"queued", 0}, {"digest", 0}, {"write", 0},
+                           {"compile", 0}, {"load", 0},   {"warm", 0}};
+        j["bytes_on_disk"] = 0;
+        j["error"] = nullptr;
+        j["error_class"] = nullptr;
+        return j;
+    }
+
+    std::string group(const char * kind, CoremlOptions::Prewarm scope) const {
+        nlohmann::json j;
+        j["group"] = kind;
+        j["success"] = true;
+        j["nothing_to_prepare"] = true;
+        j["slots"] = nlohmann::json::array();
+        j["skipped_route_none"] = nlohmann::json::array();
+        if (scope != CoremlOptions::Prewarm::none)
+            j["skipped_route_none"].push_back(stage());
+        return j.dump();
+    }
+};
+
+std::shared_ptr<codec_coreml>
+codec_coreml::unbuilt(const CoremlOptions & options) {
+    const auto env = [](const char * name) { return std::getenv(name); };
+    auto impl = std::make_unique<Impl>();
+    // The kill switch wins over an explicit or environment requirement.
+    if (env("AUDIO8_COREML_DISABLE") == nullptr) {
+        impl->strict = options.use == CoremlOptions::Use::require ||
+                       (options.use == CoremlOptions::Use::unset &&
+                        env("AUDIO8_COREML_STRICT") != nullptr);
+    }
+    if (options.prewarm != CoremlOptions::Prewarm::unset)
+        impl->prewarm = options.prewarm;
+    impl->units = options.compute_units.value_or("");
+    if (impl->units.empty()) {
+        const char * units = env("AUDIO8_COREML_COMPUTE_UNITS");
+        const std::string value = units ? units : "";
+        impl->units = value == "all" || value == "cpu_and_ane" ||
+                              value == "cpu_and_gpu" || value == "cpu_only"
+                          ? value
+                          : "all";
+    }
+    if (options.cache_dir) {
+        impl->cache_dir = *options.cache_dir;
+    } else if (const char * shared = env("QVAC_COREML_CACHE_DIR")) {
+        impl->cache_dir = shared;
+    }
+    return std::shared_ptr<codec_coreml>(new codec_coreml(std::move(impl)));
 }
-std::string codec_coreml::status() const { return "{}"; }
-std::string codec_coreml::construction_json() const { return "{}"; }
-std::string codec_coreml::prewarm(CoremlOptions::Prewarm, bool,
+
+codec_coreml_call codec_coreml::acquire(const std::atomic<bool> * cancel) const {
+    codec_coreml_call call;
+    call.strict = impl_->strict;
+    if (call.strict && !(cancel && cancel->load(std::memory_order_relaxed))) {
+        throw std::runtime_error("audio8: required codec sidecar unavailable "
+                                 "(unsupported(build))");
+    }
+    return call;
+}
+std::string codec_coreml::status() const {
+    nlohmann::json j;
+    j["schema"] = 1;
+    j["engine"] = "audio8";
+    j["cache_dir"] = impl_->cache_dir;
+    j["generation"] = {{"supported", false}, {"reason", "build"}};
+    j["stages"] = nlohmann::json::array({impl_->stage()});
+    return j.dump();
+}
+std::string codec_coreml::construction_json() const {
+    return impl_->group("construction", impl_->prewarm);
+}
+std::string codec_coreml::prewarm(CoremlOptions::Prewarm scope, bool,
                                   const std::atomic<uint64_t> &) const {
-    return "{}";
+    return impl_->group("prewarm", scope);
 }
 bool codec_coreml::wait(int64_t, const std::atomic<uint64_t> *) const {
     return false;

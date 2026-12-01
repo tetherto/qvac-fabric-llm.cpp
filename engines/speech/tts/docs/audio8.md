@@ -743,6 +743,11 @@ polls readiness and `coreml_wait()` lets callers wait for an existing request.
 `SynthesisResult::codec_synthesis_backend` records the actual backend and
 `coreml_pending` is true when the call used ggml while the sidecar was pending.
 A host combining calls can report `mixed` if their labels differ.
+Builds without Core ML keep the resolved policy: the status reports the codec
+as `unsupported(build)` on route `none`, request groups succeed with nothing
+to prepare and list the codec as skipped unless the scope is `none`, and
+`use = require` (or `AUDIO8_COREML_STRICT`) still makes synthesis fail unless
+`AUDIO8_COREML_DISABLE` is set.
 
 `FitOptions::coreml` uses the same policy. Fit retains the ggml allocation
 including the synthesis arena. For an eligible generated route it also

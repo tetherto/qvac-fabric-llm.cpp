@@ -179,10 +179,15 @@ public:
     // actually used by a particular call.
     bool codec_on_coreml() const;
 
-    // Shared status JSON (schema 1), or "{}" without Core ML support.
+    // Shared status JSON (schema 1). In builds without TTS_CPP_COREML the
+    // codec stage is unsupported(build) on route none and generation is
+    // unsupported for "build"; coreml.use = require (or AUDIO8_COREML_STRICT)
+    // still makes synthesis throw unless AUDIO8_COREML_DISABLE is set.
     std::string coreml_status() const;
     // Shared request-group JSON for the construction request or a new prewarm.
     // Passing wait=true waits for the group or cancellation from another thread.
+    // A codec with no Core ML route makes an empty group that succeeds, and
+    // lists the codec in "skipped_route_none" unless the scope is none.
     std::string coreml_construction_json() const;
     std::string coreml_prewarm(CoremlOptions::Prewarm scope, bool wait);
     // Poll with zero, or wait for ready, a terminal/idle/deferred state, the

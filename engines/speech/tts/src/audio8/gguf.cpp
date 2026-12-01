@@ -1254,7 +1254,8 @@ static bool load_codec_impl(const std::string & path, int n_gpu_layers,
             codec_coreml::create(model, path, source, coreml, budget);
     }
 #else
-    (void)coreml;
+    if (model.has_decoder && !measure)
+        model.coreml = codec_coreml::unbuilt(coreml);
     (void)budget;
 #endif
     return true;

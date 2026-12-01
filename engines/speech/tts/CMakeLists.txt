@@ -2544,6 +2544,13 @@ if (TTS_CPP_BUILD_TESTS)
         add_executable(audio8-codec-bench-fixture test/audio8/codec_bench_fixture.cpp)
         target_link_libraries(audio8-codec-bench-fixture PRIVATE tts-cpp ggml)
         target_include_directories(audio8-codec-bench-fixture PRIVATE src)
+        if (TTS_CPP_COREML)
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=1)
+        else()
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=0)
+        endif()
         tts_cpp_apply_ccache(audio8-codec-bench-fixture)
         add_test(NAME test-audio8-codec-bench-runner
                  COMMAND "${Python3_EXECUTABLE}"
