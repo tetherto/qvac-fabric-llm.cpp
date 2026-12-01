@@ -15098,6 +15098,7 @@ static void ggml_vk_control_mix(ggml_backend_vk_context * ctx, vk_context & subc
         { ggml_vk_tensor_subbuffer(ctx, f), ggml_vk_tensor_subbuffer(ctx, cur), ggml_vk_tensor_subbuffer(ctx, g),
           ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst) },
         pc, { ne0, nrows, 1 });
+    ctx->control_mix_fusion_count.fetch_add(1, std::memory_order_relaxed);
 }
 
 void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -23728,6 +23729,12 @@ static uint64_t ggml_backend_vk_gdn_cache_fusion_count(ggml_backend_t backend) {
     return ctx->gdn_cache_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_control_mix_fusion_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->control_mix_fusion_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_glu_mul_mat_supported(ggml_backend_t backend, ggml_type w_type) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ggml_vk_glu_mul_mat_device_ok((ggml_backend_vk_context *) backend->context, w_type, GGML_PREC_DEFAULT);
@@ -23761,6 +23768,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     // exported only while the fusion is on, so a test expects the fusion only then
     if (strcmp(name, "ggml_backend_vk_gdn_cache_fusion_count") == 0 && ggml_vk_fuse_gdn_cache_enabled()) {
         return (void *) ggml_backend_vk_gdn_cache_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_control_mix_fusion_count") == 0 && ggml_vk_fuse_control_mix_enabled()) {
+        return (void *) ggml_backend_vk_control_mix_fusion_count;
     }
     return NULL;
 }

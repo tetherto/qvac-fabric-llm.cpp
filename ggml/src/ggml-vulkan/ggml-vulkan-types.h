@@ -1763,6 +1763,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
+    std::atomic<uint64_t> control_mix_fusion_count {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

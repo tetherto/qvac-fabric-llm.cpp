@@ -5917,10 +5917,23 @@ struct test_control_mix : public test_case {
     const int64_t n_tokens;
     const bool    with_mm;
 
+    mutable bool has_fusion_counter = false;
+
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "CONTROL_MIX";
     }
+
+    // Vulkan exports the counter only while GGML_VK_FUSE_CONTROL_MIX leaves the fusion on
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        using counter_fn = uint64_t (*)(ggml_backend_t);
+        auto counter = (counter_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_control_mix_fusion_count");
+        has_fusion_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_fusion_counter; }
 
     std::string vars() override {
         return VARS_TO_STR3(n_embd, n_tokens, with_mm);
@@ -5943,7 +5956,12 @@ struct test_control_mix : public test_case {
         }
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, gate->ne[0], n_embd);
         ggml_set_name(w, name);
-        return ggml_mul_mat(ctx, w, gate);
+        ggml_tensor * mm = ggml_mul_mat(ctx, w, gate);
+        // graph_optimize runs the gate mat-muls before the mix, which leaves the six mix nodes adjacent
+        if (gf) {
+            ggml_build_forward_expand(gf, mm);
+        }
+        return mm;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
