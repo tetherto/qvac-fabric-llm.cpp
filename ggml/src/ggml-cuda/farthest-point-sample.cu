@@ -6,7 +6,7 @@ constexpr int block_size = 256;
 constexpr int max_points = 1024;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-__device__ void reduce_best(float & distance, int & point, int & rank) {
+static __device__ __forceinline__ void reduce_best(float & distance, int & point, int & rank) {
     for (int delta = 16; delta > 0; delta >>= 1) {
         const float candidate = __shfl_down_sync(0xffffffffu, distance, delta);
         const int candidate_point = __shfl_down_sync(0xffffffffu, point, delta);
