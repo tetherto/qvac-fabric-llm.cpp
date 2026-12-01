@@ -14,6 +14,7 @@
 
 htp_op_code htp_op_remap(const struct ggml_tensor * t) {
     switch (t->op) {
+        case GGML_OP_CUSTOM:          return HTP_OP_CONV_TAPS_F32;
         case GGML_OP_FLASH_ATTN_EXT:  return HTP_OP_FLASH_ATTN_EXT;
         case GGML_OP_MUL_MAT:         return htp_is_hadamard(t) ? HTP_OP_HADAMARD : HTP_OP_MUL_MAT;
         case GGML_OP_MUL_MAT_ID:      return HTP_OP_MUL_MAT_ID;
@@ -68,6 +69,7 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_TIMESTEP_EMBEDDING: return HTP_OP_TIMESTEP_EMBEDDING;
         case GGML_OP_UPSCALE:         return HTP_OP_UPSCALE;
         case GGML_OP_LIGHTNING_INDEXER: return HTP_OP_LIGHTNING_INDEXER;
+        case GGML_OP_SNAKE:           return HTP_OP_SNAKE;
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(t)) {
@@ -355,8 +357,8 @@ static bool htp_kparams_solve_flash_attn(
         return false;
     }
 
-    // K/V row lists (ggml_flash_attn_ext_rows) are not supported
-    if (op->src[5] != nullptr) {
+    // K/V row lists and indexed bias are not supported
+    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_indexed_bias(op)) {
         return false;
     }
 
@@ -449,7 +451,7 @@ static bool htp_kparams_solve_flash_attn(
             kparams->Br                  = Br;
             kparams->Bc                  = Bc;
             kparams->n_kv_blocks         = (nek1 + Bc - 1) / Bc;
-            kparams->n_hvx               = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+            kparams->n_hvx               = hmx_fa_runs_threaded(kparams->n_kv_blocks, (size_t) G * neq1, n_hvx) ? n_hvx : 1;
             kparams->u.hmx.g_br          = hex_align_up(G * Br, 32);
             kparams->u.hmx.pipeline      = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? 1 : 0;
             kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head);
@@ -1206,18 +1208,16 @@ bool htp_kparams_solve_mmidnx(
     return ok;
 }
 
-static bool htp_kparams_solve_binary(
+static bool htp_kparams_solve_binary_impl(
     const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * op_tensor,
+    uint32_t op,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * src2,
+    const struct ggml_tensor * dst,
     struct htp_binary_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
-
-    const uint32_t op = htp_op_remap(op_tensor);
-    const struct ggml_tensor * src0 = op_tensor->src[0];
-    const struct ggml_tensor * src1 = op_tensor->src[1];
-    const struct ggml_tensor * src2 = (op == HTP_OP_ADD_ID) ? op_tensor->src[2] : nullptr;
-    const struct ggml_tensor * dst  = op_tensor;
 
     const bool is_add_id = (op == HTP_OP_ADD_ID);
     if (is_add_id) {
@@ -1428,6 +1428,50 @@ static bool htp_kparams_solve_binary(
     return true;
 }
 
+static bool htp_kparams_solve_binary(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op_tensor,
+    struct htp_binary_kernel_params * kparams
+) {
+    const uint32_t op = htp_op_remap(op_tensor);
+    const struct ggml_tensor * src2 = (op == HTP_OP_ADD_ID) ? op_tensor->src[2] : nullptr;
+    return htp_kparams_solve_binary_impl(sess, op, op_tensor->src[0], op_tensor->src[1], src2, op_tensor, kparams);
+}
+
+static const size_t HTP_BINARY_PLANE_ROW_MAX_BYTES = 64 * 1024;
+static const size_t HTP_BINARY_PLAIN_INPUTS        = 2;
+
+static bool htp_binary_is_plain(uint32_t op) {
+    return op == HTP_OP_ADD || op == HTP_OP_SUB || op == HTP_OP_MUL || op == HTP_OP_DIV;
+}
+
+static bool htp_tensor_has_contiguous_planes(const struct ggml_tensor * t) {
+    const size_t elem_size = ggml_type_size(t->type);
+    return t->nb[0] == elem_size && t->nb[1] == (size_t) t->ne[0] * elem_size;
+}
+
+static bool htp_binary_scales_whole_planes(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * dst, uint32_t n_hvx) {
+    const size_t plane_bytes = (size_t) src0->ne[0] * src0->ne[1] * ggml_type_size(src0->type);
+    const bool   per_plane   = src1->ne[0] == 1 && src1->ne[1] == 1 && ggml_nelements(src1) > 1;
+    const bool   same_layout = ggml_are_same_shape(src0, dst) && src0->type == dst->type && src0->type == src1->type;
+    return per_plane && same_layout && src0->ne[1] > 1 &&
+           htp_tensor_has_contiguous_planes(src0) && htp_tensor_has_contiguous_planes(dst) &&
+           plane_bytes <= HTP_BINARY_PLANE_ROW_MAX_BYTES &&
+           (uint64_t) src0->ne[2] * src0->ne[3] >= n_hvx;
+}
+
+static struct ggml_tensor htp_tensor_merge_plane_rows(const struct ggml_tensor * t) {
+    struct ggml_tensor merged = *t;
+    merged.ne[0] = t->ne[0] * t->ne[1];
+    merged.ne[1] = t->ne[2];
+    merged.ne[2] = t->ne[3];
+    merged.ne[3] = 1;
+    merged.nb[1] = t->nb[2];
+    merged.nb[2] = t->nb[3];
+    merged.nb[3] = t->nb[3] * t->ne[3];
+    return merged;
+}
+
 // collapse contiguous dims of elementwise ops so that rows fill at least one HVX vector
 static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, size_t elem_size, uint32_t n_hvx) {
     if (n_tensors == 0 || !tensors[0]) {
@@ -1530,6 +1574,26 @@ static void htp_collapse_dims(struct ggml_tensor ** tensors, size_t n_tensors, s
     }
 }
 
+static bool htp_unary_reduces_whole_rows(uint32_t op) {
+    return op == HTP_OP_NORM || op == HTP_OP_NORM_AFFINE || op == HTP_OP_RMS_NORM || op == HTP_OP_L2_NORM;
+}
+
+static uint32_t htp_unary_fit_row_hvx(uint32_t op, ggml_type type, uint32_t n_hvx, size_t vtcm_size, size_t src0_row_size, size_t dst_row_size) {
+    if (!htp_unary_reduces_whole_rows(op) || type != GGML_TYPE_F32) {
+        return n_hvx;
+    }
+    const size_t staged_row_size = 2 * (hex_round_up(src0_row_size, 128) + hex_round_up(dst_row_size, 128));
+    const size_t fitting_hvx     = staged_row_size > 0 ? vtcm_size / staged_row_size : n_hvx;
+    return (uint32_t) (std::max<size_t>(1, (std::min<size_t>)(n_hvx, fitting_hvx)));
+}
+
+static uint32_t htp_unary_weight_row_elems(uint32_t op, const struct ggml_tensor * src1) {
+    if (op == HTP_OP_NORM_AFFINE) {
+        return (uint32_t) (HTP_NORM_AFFINE_TERMS * htp_norm_affine_term_bytes(ggml_nelements(src1)) / sizeof(float));
+    }
+    return htp_unary_has_weight(op) ? (uint32_t) src1->ne[0] : 0;
+}
+
 static bool htp_kparams_solve_unary_impl(
     const struct ggml_hexagon_session * sess,
     uint32_t op,
@@ -1592,13 +1656,15 @@ static bool htp_kparams_solve_unary_impl(
     const uint32_t src0_nrows          = src0->ne[1] * src0->ne[2] * src0->ne[3];
     const uint32_t min_rows_per_hvx    = (uint32_t) (std::max<size_t>(1, (128 + dst_data_row_size - 1) / dst_data_row_size));
     const uint32_t max_hvx             = (std::max)(1u, src0_nrows / min_rows_per_hvx);
-    const uint32_t n_hvx               = (std::min)(htp_session_n_hvx(sess), max_hvx);
     const size_t   vtcm_size           = htp_session_vtcm_size(sess);
+    const uint32_t n_hvx               = htp_unary_fit_row_hvx(op, src0->type, (std::min)(htp_session_n_hvx(sess), max_hvx),
+                                                               vtcm_size, src0->ne[0] * elem_size, dst_data_row_size);
 
     kparams->n_hvx = n_hvx;
 
-    const bool has_weight       = (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD);
-    const bool broadcast_weight = has_weight && (src1->ne[1] * src1->ne[2] * src1->ne[3] == 1);
+    const bool has_weight       = htp_unary_has_weight(op);
+    const bool broadcast_weight = (op == HTP_OP_NORM_AFFINE) ||
+                                  (has_weight && (src1->ne[1] * src1->ne[2] * src1->ne[3] == 1));
     if (op == HTP_OP_RMS_NORM_MUL_ADD && !broadcast_weight) {
         return false;
     }
@@ -1621,7 +1687,7 @@ static bool htp_kparams_solve_unary_impl(
     uint32_t vtcm_row_per_hvx    = 0;
 
     htp_unary_solve_layout(&L, op, src0->ne[0], dst->ne[0],
-                           has_weight ? src1->ne[0] : 0,
+                           htp_unary_weight_row_elems(op, src1),
                            max_block, broadcast_weight, n_hvx, vtcm_size, elem_size,
                            &col_tile, &vtcm_row_per_hvx);
 
@@ -1668,6 +1734,16 @@ bool htp_kparams_solve_rms_norm_mul_add(
     struct htp_unary_kernel_params * kparams
 ) {
     return htp_kparams_solve_unary_impl(sess, HTP_OP_RMS_NORM_MUL_ADD, src0, src1, dst, kparams);
+}
+
+bool htp_kparams_solve_norm_affine(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * weight,
+    const struct ggml_tensor * dst,
+    struct htp_unary_kernel_params * kparams
+) {
+    return htp_kparams_solve_unary_impl(sess, HTP_OP_NORM_AFFINE, src0, weight, dst, kparams);
 }
 
 bool htp_kparams_solve_repeat_get_rows(
@@ -1775,6 +1851,14 @@ static bool htp_kparams_solve_set_rows(
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op->src[2] ? op->src[2] : op;
+
+    const auto * owner = htp_repack_owner(dst);
+    const uint32_t owner_flags = htp_owned_flags(dst);
+    if (htp_is_tiled_weight_type(dst->type) &&
+        ((owner_flags & HTP_TENSOR_TILED) ||
+         (owner->buffer && ggml_backend_buffer_get_usage(owner->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS))) {
+        return false;
+    }
 
     if (dst->type == GGML_TYPE_Q8_0 && src0->ne[0] < 32) {
         return false;
@@ -2044,6 +2128,15 @@ static bool htp_kparams_solve_sum_rows(
     return true;
 }
 
+static constexpr int64_t HTP_GLU_F16_PAIR_ELEMS = 2 * (128 / sizeof(float));
+
+static bool htp_glu_accepts_dst_type(uint32_t op, const struct ggml_tensor * src0, const struct ggml_tensor * dst) {
+    if (op == HTP_OP_GLU_GEGLU && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
+        return dst->ne[0] % HTP_GLU_F16_PAIR_ELEMS == 0;
+    }
+    return dst->type == src0->type;
+}
+
 bool htp_kparams_solve_unary_mul_glu(
     const struct ggml_hexagon_session * sess,
     uint32_t op,
@@ -2057,7 +2150,7 @@ bool htp_kparams_solve_unary_mul_glu(
     if (!htp_op_is_glu((htp_op_code) op)) {
         return false;
     }
-    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) || dst->type != src0->type) {
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) || !htp_glu_accepts_dst_type(op, src0, dst)) {
         return false;
     }
     if ((op == HTP_OP_GLU_GEGLU_QUICK || op == HTP_OP_GLU_GEGLU_ERF) && src0->type != GGML_TYPE_F32) {
@@ -3084,6 +3177,18 @@ static bool htp_kparams_solve_cpy(
         return true;
     }
 
+    const bool strided_conversion = same_extents && !sameshape &&
+                                    ((src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) ||
+                                     (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32));
+    if (strided_conversion) {
+        kparams->kernel_type             = HTP_COPY_KERNEL_STRIDED_CONVERT;
+        kparams->total_rows              = (uint32_t) (src0->ne[1] * src0->ne[2] * src0->ne[3]);
+        kparams->n_hvx                   = n_hvx > 0 ? (uint8_t) n_hvx : 4;
+        kparams->u.strided.div_ne01      = init_fastdiv_values((uint32_t) src0->ne[1]);
+        kparams->u.strided.div_ne02_ne01 = init_fastdiv_values((uint32_t) (src0->ne[2] * src0->ne[1]));
+        return true;
+    }
+
     if (!sameshape) {
         return false;
     }
@@ -3957,6 +4062,112 @@ static bool htp_kparams_solve_roll(
     return true;
 }
 
+static bool htp_snake_tensor_fits(const struct ggml_tensor * t) {
+    uint64_t span = ggml_type_size(t->type);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] <= 0 || t->ne[i] > INT32_MAX || t->nb[i] > INT32_MAX) {
+            return false;
+        }
+        const uint64_t extent = i == 0 ? t->ne[i] / ggml_blck_size(t->type) : t->ne[i];
+        if (extent == 0) {
+            return false;
+        }
+        span += (extent - 1) * t->nb[i];
+        if (span > INT32_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void htp_conv_taps_cpu(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const auto * w = dst->src[0];
+    const auto * x = dst->src[1];
+    const int step = int(reinterpret_cast<intptr_t>(userdata));
+    const int64_t first = step < 0 ? w->ne[2] - 1 : 0;
+    for (int64_t r = ith; r < dst->ne[1]; r += nth) {
+        float * out = reinterpret_cast<float *>(static_cast<uint8_t *>(dst->data) + r * dst->nb[1]);
+        for (int64_t c = 0; c < dst->ne[0]; ++c) {
+            float total = 0.0f;
+            for (int64_t t = 0; t < w->ne[2]; ++t) {
+                const auto * weights = reinterpret_cast<const ggml_fp16_t *>(
+                    static_cast<const uint8_t *>(w->data) + t * w->nb[2] + c * w->nb[1]);
+                const auto * input = reinterpret_cast<const float *>(
+                    static_cast<const uint8_t *>(x->data) + (first + r + t * step) * x->nb[1]);
+                float product = 0.0f;
+                for (int64_t k = 0; k < w->ne[0]; ++k) {
+                    const volatile float term = ggml_fp16_to_fp32(weights[k]) * input[k];
+                    product += term;
+                }
+                const volatile float rounded = product;
+                total = t == 0 ? rounded : total + rounded;
+            }
+            out[c] = total;
+        }
+    }
+}
+
+static bool htp_kparams_solve_conv_taps(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_conv_taps_params * p
+) {
+    if (op->op != GGML_OP_CUSTOM) return false;
+    ggml_custom_op_params custom;
+    memcpy(&custom, op->op_params, sizeof(custom));
+    if (custom.fun != htp_conv_taps_cpu) return false;
+    const auto * w = op->src[0];
+    const auto * x = op->src[1];
+    if (!w || !x || w->type != GGML_TYPE_F16 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+        w->ne[0] < 64 || w->ne[0] % 32 || w->ne[1] < 4 || w->ne[1] % 4 ||
+        w->ne[2] < 2 || w->ne[2] > HTP_CONV_TAPS_MAX_TAPS || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+        op->ne[2] != 1 || op->ne[3] != 1 || op->ne[0] != w->ne[1] || x->ne[0] != w->ne[0] ||
+        op->ne[1] <= 0 || !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(op)) return false;
+    for (int i = 2; i < GGML_MAX_SRC; ++i) if (op->src[i]) return false;
+    const intptr_t encoded = reinterpret_cast<intptr_t>(custom.userdata);
+    if (encoded != -1 && (encoded < 1 || encoded > HTP_CONV_TAPS_MAX_STEP)) return false;
+    const int step = int(encoded);
+    const int distance = step < 0 ? -step : step;
+    const uint32_t n_threads = htp_session_n_hvx(sess);
+    const uint64_t vtcm_size = htp_session_vtcm_size(sess);
+    if (x->ne[1] < op->ne[1] + (w->ne[2] - 1) * distance || n_threads == 0) return false;
+
+    if (opt_dma64 || htp_session_mdev_count(sess) != 1 || ggml_nbytes(w) > UINT32_MAX ||
+        ggml_nbytes(x) > UINT32_MAX || ggml_nbytes(op) > UINT32_MAX) return false;
+    const uint64_t working_bytes = uint64_t(w->nb[2]) + uint64_t(x->nb[1]) * op->ne[1] + ggml_nbytes(op);
+    if (working_bytes <= vtcm_size) return false;
+
+    const uint64_t worker_bytes = (uint64_t(HTP_CONV_TAPS_TILE_ROWS) * op->ne[0] * sizeof(float) + HTP_CONV_TAPS_ALIGNMENT - 1) & ~uint64_t(HTP_CONV_TAPS_ALIGNMENT - 1);
+    const uint64_t total = worker_bytes * n_threads;
+    if (total > vtcm_size || total > UINT32_MAX) return false;
+    *p = {step, uint32_t(step < 0 ? w->ne[2] - 1 : 0), HTP_CONV_TAPS_TILE_ROWS, uint32_t(worker_bytes), uint32_t(total)};
+    return true;
+}
+
+static bool htp_kparams_solve_snake(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_snake_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    const struct ggml_tensor * x        = op->src[0];
+    const struct ggml_tensor * alpha    = op->src[1];
+    const struct ggml_tensor * inv_beta = op->src[2];
+    if (htp_session_mdev_count(sess) > 1 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+        alpha->type != GGML_TYPE_F32 || inv_beta->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!(ggml_is_contiguous(x) && ggml_is_contiguous(op) && x->ne[2] == 1 && x->ne[3] == 1 &&
+          ggml_is_contiguous(alpha) && ggml_is_contiguous(inv_beta) && ggml_nelements(alpha) == x->ne[1] &&
+          ggml_nelements(inv_beta) == x->ne[1] && htp_snake_tensor_fits(x) && htp_snake_tensor_fits(op))) {
+        return false;
+    }
+
+    kparams->n_hvx = (std::min)(htp_session_n_hvx(sess), (uint32_t) x->ne[1]);
+    return true;
+}
+
 static bool htp_kparams_solve_diag(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -4061,6 +4272,155 @@ static bool htp_kparams_solve_solve_tri(
     return true;
 }
 
+static const size_t   HTP_CONV2D_TILE_BYTES           = 2048;
+static const uint64_t HTP_CONV2D_WIN_PHASE_COST       = 480;
+static const uint64_t HTP_CONV2D_WIN_CROUTON_COST     = 4;
+static const uint64_t HTP_CONV2D_WIN_WEIGHT_TILE_COST = 1;
+static const uint32_t HTP_CONV2D_WIN_MIN_HVX          = 2;
+static const uint32_t HTP_CONV2D_WIN_MAX_CHUNK        = 512;
+static const uint32_t HTP_CONV2D_WIN_MIN_CHUNK        = 8;
+static const uint32_t HTP_CONV2D_WIN_SEG_TILES        = 8;
+static const uint32_t HTP_CONV2D_WIN_MAX_SEG_T        = 32;
+
+struct htp_conv2d_win_shape {
+    uint32_t n_rt;
+    uint32_t n_wt;
+    uint32_t n_cc;
+    uint32_t n_ch;
+    uint32_t n_tiles;
+    uint32_t halo;
+    uint32_t n_hvx;
+    uint32_t c_in;
+    uint32_t out_width;
+    uint32_t in_width;
+    bool     cwhn;
+    bool     fold;
+    size_t   weight_scratch;
+    size_t   vtcm_size;
+};
+
+struct htp_conv2d_win_fit {
+    uint32_t rt_block;
+    uint32_t ct;
+    uint32_t seg_b;
+    uint32_t seg_t;
+    uint32_t n_hvx;
+    size_t   stage;
+    size_t   thr;
+    size_t   total;
+};
+
+static size_t htp_conv2d_win_stage_size(const struct htp_conv2d_win_shape & shape, uint32_t seg_b) {
+    if (shape.fold) {
+        return hex_round_up((size_t) shape.c_in * ((seg_b * 32 + shape.out_width - 1) / shape.out_width + 1) * shape.in_width * sizeof(float) + 256, 128);
+    }
+    if (shape.cwhn) {
+        return hex_round_up((size_t) seg_b * 32 * shape.c_in * sizeof(float) + 256, 128);
+    }
+    return hex_round_up((size_t) shape.n_ch * seg_b * 32 * sizeof(float), 128);
+}
+
+static void htp_conv2d_win_measure(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit & fit) {
+    const size_t out_stage = (size_t) HTP_CONV2D_WIN_OBUF * 32 * fit.seg_t * 32 * sizeof(float);
+    fit.stage = htp_conv2d_win_stage_size(shape, fit.seg_b);
+    fit.thr   = hex_round_up((std::max)(2 * fit.stage + out_stage, shape.weight_scratch), HTP_CONV2D_TILE_BYTES);
+
+    const size_t w_size = (size_t) fit.rt_block * shape.n_wt * shape.n_cc * HTP_CONV2D_TILE_BYTES;
+    const size_t act    = (size_t) shape.n_cc * (fit.ct + shape.halo) * HTP_CONV2D_TILE_BYTES;
+    const size_t out    = (size_t) fit.rt_block * fit.ct * HTP_CONV2D_TILE_BYTES;
+    struct htp_conv2d_vtcm_layout layout;
+    htp_conv2d_vtcm_layout_build(&layout, fit.rt_block, w_size, act, out, fit.thr, fit.n_hvx);
+    fit.total = layout.total_bytes;
+}
+
+static bool htp_conv2d_win_fits(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit & fit) {
+    htp_conv2d_win_measure(shape, fit);
+    return fit.total <= shape.vtcm_size;
+}
+
+static uint32_t htp_conv2d_win_max_rt_block(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit fit) {
+    fit.rt_block = 1;
+    if (!htp_conv2d_win_fits(shape, fit)) {
+        return 0;
+    }
+    const size_t per_rt = ((size_t) shape.n_wt * shape.n_cc + 2 * fit.ct) * HTP_CONV2D_TILE_BYTES;
+    fit.rt_block = (uint32_t) (std::min<size_t>)(shape.n_rt, 1 + (shape.vtcm_size - fit.total) / per_rt);
+    while (fit.rt_block > 1 && !htp_conv2d_win_fits(shape, fit)) {
+        fit.rt_block--;
+    }
+    return fit.rt_block;
+}
+
+static uint64_t htp_conv2d_win_cost(const struct htp_conv2d_win_shape & shape, const struct htp_conv2d_win_fit & fit) {
+    const uint64_t n_blocks     = (shape.n_rt + fit.rt_block - 1) / fit.rt_block;
+    const uint64_t n_chunks     = (shape.n_tiles + fit.ct - 1) / fit.ct;
+    const uint64_t packed_tiles = shape.n_tiles + n_chunks * shape.halo;
+    const uint64_t n_packs      = n_chunks <= HTP_CONV2D_WIN_ACT_BUFFERS ? 1 : n_blocks;
+    const uint64_t crouton_work = n_packs * packed_tiles * shape.n_cc * HTP_CONV2D_WIN_CROUTON_COST;
+    const uint64_t weight_work  = (uint64_t) shape.n_rt * shape.n_wt * shape.n_cc * HTP_CONV2D_WIN_WEIGHT_TILE_COST;
+    const uint64_t phases       = n_blocks * (n_chunks + 2) * HTP_CONV2D_WIN_PHASE_COST;
+    return (crouton_work + weight_work) * shape.n_hvx / fit.n_hvx + phases;
+}
+
+static void htp_conv2d_win_consider(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit candidate,
+                                    struct htp_conv2d_win_fit & best, uint64_t & best_cost) {
+    candidate.rt_block = htp_conv2d_win_max_rt_block(shape, candidate);
+    if (candidate.rt_block == 0) {
+        return;
+    }
+    htp_conv2d_win_measure(shape, candidate);
+    const uint64_t cost = htp_conv2d_win_cost(shape, candidate);
+    if (cost < best_cost) {
+        best      = candidate;
+        best_cost = cost;
+    }
+}
+
+static void htp_conv2d_win_consider_segments(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit candidate,
+                                             struct htp_conv2d_win_fit & best, uint64_t & best_cost) {
+    while (true) {
+        htp_conv2d_win_consider(shape, candidate, best, best_cost);
+        if (candidate.seg_b == 1 && candidate.seg_t == 1) {
+            return;
+        }
+        candidate.seg_b = (std::max)(candidate.seg_b / 2, 1u);
+        candidate.seg_t = (std::max)(candidate.seg_t / 2, 1u);
+    }
+}
+
+static uint32_t htp_conv2d_win_start_chunk(uint32_t n_tiles, uint32_t halo) {
+    const uint32_t quarter = (std::max)(4 * halo, (n_tiles + 3) / 4);
+    const uint32_t bounded = (std::min)((std::max)(quarter, HTP_CONV2D_WIN_MIN_CHUNK), HTP_CONV2D_WIN_MAX_CHUNK);
+    return (std::min)(bounded, n_tiles);
+}
+
+static void htp_conv2d_win_consider_kept_croutons(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit candidate,
+                                                  struct htp_conv2d_win_fit & best, uint64_t & best_cost) {
+    for (uint32_t n_chunks = 1; n_chunks <= HTP_CONV2D_WIN_ACT_BUFFERS; n_chunks++) {
+        candidate.ct = (shape.n_tiles + n_chunks - 1) / n_chunks;
+        if (candidate.ct <= HTP_CONV2D_WIN_MAX_CHUNK) {
+            htp_conv2d_win_consider_segments(shape, candidate, best, best_cost);
+        }
+    }
+}
+
+static void htp_conv2d_win_consider_chunks(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit start,
+                                           struct htp_conv2d_win_fit & best, uint64_t & best_cost) {
+    htp_conv2d_win_consider_kept_croutons(shape, start, best, best_cost);
+    for (struct htp_conv2d_win_fit candidate = start; candidate.ct >= 1; candidate.ct /= 2) {
+        htp_conv2d_win_consider_segments(shape, candidate, best, best_cost);
+    }
+}
+
+static bool htp_conv2d_win_fit_vtcm(const struct htp_conv2d_win_shape & shape, struct htp_conv2d_win_fit start, struct htp_conv2d_win_fit & best) {
+    const uint32_t min_hvx   = (std::min)(HTP_CONV2D_WIN_MIN_HVX, shape.n_hvx);
+    uint64_t       best_cost = UINT64_MAX;
+    for (start.n_hvx = shape.n_hvx; start.n_hvx >= min_hvx; start.n_hvx--) {
+        htp_conv2d_win_consider_chunks(shape, start, best, best_cost);
+    }
+    return best_cost != UINT64_MAX;
+}
+
 // Implicit GEMM over sliding windows of fp16 input croutons (HMX activation:single), no im2col
 static bool htp_kparams_conv2d_win(
     const struct ggml_hexagon_session * sess,
@@ -4126,7 +4486,6 @@ static bool htp_kparams_conv2d_win(
     const uint32_t n_rt  = (Cout + 31) / 32;
     const uint64_t n_q   = (uint64_t) (N * IHS - (IHS - OH) - 1) * SR + OW;
     const uint32_t nth   = kp->n_hvx;
-    const size_t   tile  = 2048;
 
     if ((uint64_t) N * IHS * SR + moff + 64 >= (1ull << 31)) {
         return false;
@@ -4161,129 +4520,26 @@ static bool htp_kparams_conv2d_win(
         wscr = 2 * (size_t) w_cs * 32 * 128;
     }
 
-    uint32_t rt_block = n_rt;
-    uint32_t ct       = (std::max)(4 * halo, (n_tiles + 3) / 4);
-    ct = (std::min)((std::max)(ct, 8u), 512u);
-    ct = (std::min)(ct, n_tiles);
-    uint32_t seg_b = 8;
-    // longer output rows make the output DMA more efficient
-    uint32_t seg_t = (std::min)(32u, (std::max)(8u, (OW + 31) / 32));
+    const struct htp_conv2d_win_shape shape = {
+        n_rt, n_wt, n_cc, n_ch, n_tiles, halo, nth, Cin, OW, IW, cwhn, fold, wscr, htp_session_vtcm_size(sess),
+    };
+    struct htp_conv2d_win_fit start = {};
+    start.ct    = htp_conv2d_win_start_chunk(n_tiles, halo);
+    start.seg_b = HTP_CONV2D_WIN_SEG_TILES;
+    start.seg_t = (std::min)(HTP_CONV2D_WIN_MAX_SEG_T, (std::max)(HTP_CONV2D_WIN_SEG_TILES, (OW + 31) / 32));
 
-    while (rt_block > 1 && (size_t) rt_block * n_wt * n_cc * tile > htp_session_vtcm_size(sess) / 2) {
-        rt_block = (rt_block + 1) / 2;
+    struct htp_conv2d_win_fit fit = {};
+    if (!htp_conv2d_win_fit_vtcm(shape, start, fit)) {
+        return false;
     }
-
-    size_t stage = 0, thr = 0, act = 0, out = 0, w_size = 0, total = 0;
-    uint32_t n_bc = 0;
-    while (true) {
-        n_bc   = ct + halo;
-        stage  = cwhn ? (size_t) seg_b * 32 * Cin * sizeof(float) + 256 : (size_t) n_ch * seg_b * 32 * sizeof(float);
-        if (fold) {
-            // raw input rows of the staged pixels with 128 bytes of read slack on both sides
-            stage = (size_t) Cin * ((seg_b * 32 + OW - 1) / OW + 1) * IW * sizeof(float) + 256;
-        }
-        stage  = hex_round_up(stage, 128);
-        thr    = hex_round_up((std::max)(2 * stage + (size_t) HTP_CONV2D_WIN_OBUF * 32 * seg_t * 32 * sizeof(float), wscr), tile);
-        w_size = (size_t) rt_block * n_wt * n_cc * tile;
-        act    = (size_t) n_cc * n_bc * tile;
-        out    = (size_t) rt_block * ct * tile;
-        struct htp_conv2d_vtcm_layout L;
-        htp_conv2d_vtcm_layout_build(&L, rt_block, w_size, act, out, thr, nth);
-        total  = L.total_bytes;
-        if (total <= htp_session_vtcm_size(sess)) {
-            break;
-        }
-        if (ct > 64) {
-            ct /= 2;
-        } else if (rt_block > 1) {
-            rt_block = (rt_block + 1) / 2;
-        } else if (seg_b > 1 || seg_t > 1) {
-            seg_b = (std::max)(seg_b / 2, 1u);
-            seg_t = (std::max)(seg_t / 2, 1u);
-        } else if (ct > 1) {
-            ct /= 2;
-        } else {
-            return false;
-        }
-    }
-
-    uint32_t n_hvx = nth;
-    // Keep the fold schedule, where output traffic can dominate input packing.
-    if (!fold && rt_block < n_rt && ct > 0 && nth > 0) {
-        const uint32_t old_rt  = rt_block;
-        const uint32_t ct_max  = (std::min)((std::min)((std::max)(4 * halo, (n_tiles + 3) / 4), 512u), n_tiles);
-        const size_t   budget  = htp_session_vtcm_size(sess);
-        // Approximate chunk overhead in input crouton work units.
-        const size_t   c_chunk = 8;
-        const uint32_t tail    = n_tiles % ct;
-        const size_t   work =
-            (size_t) (n_tiles / ct) * ((ct + halo + nth - 1) / nth) + (tail ? (tail + halo + nth - 1) / nth : 0);
-        size_t best_cost =
-            (size_t) ((n_rt + rt_block - 1) / rt_block) * (n_cc * work + c_chunk * (n_tiles / ct + (tail != 0)));
-        bool found = false;
-
-        // Keep output DMA segments. Try larger kernel blocks to avoid rebuilding input croutons.
-        for (uint32_t rb = n_rt; rb > old_rt && !found; rb = (rb + 1) / 2) {
-            for (uint32_t nt = nth; nt > 0; nt /= 2) {
-                for (uint32_t sb = 8; sb > 0; sb /= 2) {
-                    const size_t input_stage = hex_round_up(cwhn ? (size_t) sb * 32 * Cin * sizeof(float) + 256 : (size_t) n_ch * sb * 32 * sizeof(float), 128);
-                    const size_t scratch = hex_round_up(
-                        (std::max)(2 * input_stage + (size_t) HTP_CONV2D_WIN_OBUF * 32 * seg_t * 32 * sizeof(float),
-                                   wscr),
-                        tile);
-                    if (n_cc == 0 || n_wt > budget / tile / n_cc / rb || halo > budget / tile / n_cc ||
-                        scratch > budget / nt) {
-                        continue;
-                    }
-                    const size_t weights = (size_t) rb * n_wt * n_cc * tile;
-                    htp_conv2d_vtcm_layout fixed;
-                    htp_conv2d_vtcm_layout_build(&fixed, rb, weights, (size_t) n_cc * halo * tile, 0, scratch, nt);
-                    if (fixed.total_bytes >= budget) {
-                        continue;
-                    }
-                    const size_t   per_ct        = 2 * ((size_t) n_cc + rb) * tile;
-                    const uint32_t cap           = (uint32_t) (std::min)((size_t) ct_max, (budget - fixed.total_bytes) / per_ct);
-                    const uint32_t aligned       = (cap + halo) / nt * nt;
-                    const uint32_t candidates[2] = { cap, aligned > halo ? aligned - halo : 0 };
-                    for (uint32_t i = 0; i < 2; i++) {
-                        const uint32_t candidate = candidates[i];
-                        if (candidate == 0 || (i > 0 && candidate == cap)) {
-                            continue;
-                        }
-                        if (hex_round_up((size_t) T * sizeof(uint32_t), 128) + 2 * hex_round_up((size_t) candidate, 128) > HTP_DDR_SPAD_SIZE) {
-                            continue;
-                        }
-                        const uint32_t rem        = n_tiles % candidate;
-                        const size_t   input_work = (size_t) (n_tiles / candidate) * ((candidate + halo + nt - 1) / nt) + (rem ? (rem + halo + nt - 1) / nt : 0);
-                        const size_t   chunks     = n_tiles / candidate + (rem != 0);
-                        const size_t   cost       = (size_t) ((n_rt + rb - 1) / rb) * (n_cc * input_work + c_chunk * chunks);
-                        if (cost < best_cost) {
-                            const size_t input  = (size_t) n_cc * (candidate + halo) * tile;
-                            const size_t output = (size_t) rb * candidate * tile;
-                            htp_conv2d_vtcm_layout L;
-                            htp_conv2d_vtcm_layout_build(&L, rb, weights, input, output, scratch, nt);
-                            if (L.total_bytes > budget) {
-                                continue;
-                            }
-                            found     = true;
-                            best_cost = cost;
-                            rt_block  = rb;
-                            ct        = candidate;
-                            seg_b     = sb;
-                            n_hvx     = nt;
-                            stage     = input_stage;
-                            thr       = scratch;
-                            act       = input;
-                            out       = output;
-                            w_size    = weights;
-                            total     = L.total_bytes;
-                            n_bc      = candidate + halo;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    const uint32_t rt_block = fit.rt_block;
+    const uint32_t ct       = fit.ct;
+    const uint32_t seg_b    = fit.seg_b;
+    const uint32_t seg_t    = fit.seg_t;
+    const uint32_t n_bc     = ct + halo;
+    const size_t   stage    = fit.stage;
+    const size_t   thr      = fit.thr;
+    const size_t   total    = fit.total;
 
     if (hex_round_up((size_t) T * sizeof(uint32_t), 128) + 2 * hex_round_up((size_t) ct, 128) > HTP_DDR_SPAD_SIZE) {
         return false;
@@ -4295,7 +4551,7 @@ static bool htp_kparams_conv2d_win(
     const uint32_t n_cs = (32 + CS - 1) / CS;
 
     kp->kernel_type        = (uint8_t) HTP_CONV2D_KERNEL_HMX_WINDOW;
-    kp->n_hvx              = (uint8_t) n_hvx;
+    kp->n_hvx              = (uint8_t) fit.n_hvx;
     kp->cwhn               = cwhn ? 1 : 0;
     kp->w_kmajor           = !w_rows ? 1 : 0;
     kp->n_row_tiles        = n_rt;
@@ -5414,6 +5670,11 @@ static bool htp_kparams_solve_lightning_indexer(
     const struct ggml_tensor * op,
     struct htp_lid_kernel_params * kparams
 ) {
+    // no K row list (ggml_lightning_indexer_rows): the kernel reads K row by row
+    if (op->src[4] != nullptr) {
+        return false;
+    }
+
     if (htp_lightning_indexer_can_collapse(op->src[0], op->src[1], op->src[2], op->src[3], op)) {
         struct ggml_tensor q_c, k_c, w_c, m_c, d_c;
         htp_lightning_indexer_collapse_tensors(op->src[0], op->src[1], op->src[2], op->src[3], op,
@@ -5433,8 +5694,37 @@ static inline bool htp_kparams_invoke(
     return SolveFn(sess, op, kparams ? (KParams *) kparams : &tmp);
 }
 
+static bool htp_opnode_is_plain_binary(const htp_opnode & node) {
+    return htp_binary_is_plain(node.opcode) && node.inputs.size() == HTP_BINARY_PLAIN_INPUTS &&
+           node.inputs[0] && node.inputs[1] && !node.outputs.empty() && node.outputs[0];
+}
+
+static void htp_opnode_merge_binary_plane_rows(const struct ggml_hexagon_session * sess, htp_opnode & node) {
+    const struct ggml_tensor * src0 = node.inputs[0];
+    const struct ggml_tensor * src1 = node.inputs[1];
+    const struct ggml_tensor * dst  = node.outputs[0];
+    if (!htp_binary_scales_whole_planes(src0, src1, dst, htp_session_n_hvx(sess))) {
+        return;
+    }
+    const struct ggml_tensor src0_merged = htp_tensor_merge_plane_rows(src0);
+    const struct ggml_tensor src1_merged = htp_tensor_merge_plane_rows(src1);
+    const struct ggml_tensor dst_merged  = htp_tensor_merge_plane_rows(dst);
+    struct htp_binary_kernel_params probe;
+    if (!htp_kparams_solve_binary_impl(sess, node.opcode, &src0_merged, &src1_merged, nullptr, &dst_merged, &probe)) {
+        return;
+    }
+    node.inputs[0]  = node.add_dummy(src0_merged);
+    node.inputs[1]  = node.add_dummy(src1_merged);
+    node.outputs[0] = node.add_dummy(dst_merged);
+}
+
 void htp_opnode_collapse(const struct ggml_hexagon_session * sess, htp_opnode & node) {
     const uint32_t n_hvx = htp_session_n_hvx(sess);
+
+    if (htp_opnode_is_plain_binary(node)) {
+        htp_opnode_merge_binary_plane_rows(sess, node);
+        return;
+    }
 
     if (htp_op_is_unary(node.opcode) && htp_unary_is_elementwise(node.opcode)) {
         if (node.inputs.empty() || !node.inputs[0] || node.outputs.empty() || !node.outputs[0]) {
@@ -5642,6 +5932,9 @@ bool htp_kparams_solve(
         const ggml_tensor * src3 = node.inputs.size() > 3 ? node.inputs[3] : nullptr;
         return htp_kparams_solve_lightning_indexer_impl(sess, src0, src1, src2, src3, dst, node.kparams<htp_lid_kernel_params>());
     }
+    if (htp_opnode_is_plain_binary(node)) {
+        return htp_kparams_solve_binary_impl(sess, node.opcode, src0, src1, nullptr, dst, node.kparams<htp_binary_kernel_params>());
+    }
 
     return htp_kparams_solve(sess, node.node, node.kernel_params);
 }
@@ -5769,6 +6062,12 @@ bool htp_kparams_solve(
 
         case HTP_OP_DSV4_HC_POST:
             return htp_kparams_invoke<htp_kparams_solve_dsv4_hc_post>(sess, op, kparams);
+
+        case HTP_OP_SNAKE:
+            return htp_kparams_invoke<htp_kparams_solve_snake>(sess, op, kparams);
+
+        case HTP_OP_CONV_TAPS_F32:
+            return htp_kparams_invoke<htp_kparams_solve_conv_taps>(sess, op, kparams);
 
         default:
             if (htp_op_is_unary(opcode)) {
