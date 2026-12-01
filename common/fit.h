@@ -57,6 +57,12 @@ bool common_fit_auto_prefetch_weights(
 bool common_fit_host_weights_evictable(
         enum llama_load_mode load_mode, bool mmap_supported, bool any_device_shares_host);
 
+// Bytes a device wraps beyond the mapped weights when it holds them in views no larger than
+// max_buffer_size. Consecutive views overlap by the largest tensor plus a page, so no tensor
+// straddles two views, and the device counts the overlap twice (see ggml_metal_buffer_map).
+size_t common_fit_mapped_views_overlap(
+        size_t mapped_size, size_t max_buffer_size, size_t max_tensor_size, size_t page_size);
+
 // Pure decision arithmetic, exposed for tests (tests/test-fit-params.cpp).
 // The projected figures are resident demand per row; "shares_host" marks
 // devices whose memory is the same physical pool as the host's.

@@ -234,6 +234,21 @@ static void test_host_weights_evictable() {
     }
 }
 
+static void test_mapped_views_overlap() {
+    constexpr size_t page       = 16384;
+    constexpr size_t max_buffer = 100 * page;
+    constexpr size_t max_tensor = 9 * page + 1; // padded to 10 pages, plus one page of slack: views overlap by 11 pages
+
+    expect_i64("weights within one view",
+        common_fit_mapped_views_overlap(100 * page, max_buffer, max_tensor, page), 0);
+    // views at 0 and 89 pages, the second ends at 150: 161 pages wrapped
+    expect_i64("two views overlap once",
+        common_fit_mapped_views_overlap(150 * page, max_buffer, max_tensor, page), 11 * page);
+    // views at 0, 89 and 178 pages, the third ends at 250: 272 pages wrapped
+    expect_i64("three views overlap twice",
+        common_fit_mapped_views_overlap(250 * page, max_buffer, max_tensor, page), 22 * page);
+}
+
 int main() {
     ggml_time_init();
     test_compact_override_rollback();
@@ -247,6 +262,7 @@ int main() {
     test_automatic_acceleration();
     test_auto_cache_preserves_context_fitting();
     test_host_weights_evictable();
+    test_mapped_views_overlap();
     // --- common_fit_shared_pool_deficit ---
 
     // nd == 1, discrete GPU: device demand never counts against the host pool.

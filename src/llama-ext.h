@@ -114,6 +114,9 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// size in bytes of the largest weight held in a buffer of this type, 0 if there is none
+LLAMA_API size_t llama_model_max_tensor_size(const struct llama_model * model, ggml_backend_buffer_type_t buft);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

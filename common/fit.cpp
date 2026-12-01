@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
 // enum to identify part of a layer for distributing its tensors:
 enum common_layer_fraction_t {
@@ -54,6 +58,33 @@ private:
     std::lock_guard<std::mutex> lock; // declared first: held until the level is restored
     ggml_log_level previous;
 };
+
+static bool common_fit_devices_support_mmap(const std::vector<ggml_backend_dev_t> & devs) {
+    if (!llama_supports_mmap()) {
+        return false;
+    }
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.mmap_support) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool common_fit_load_maps_file(enum llama_load_mode load_mode, bool mmap_supported) {
+    return load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
+        (load_mode == LLAMA_LOAD_MODE_AUTO && mmap_supported);
+}
+
+static size_t common_fit_page_size() {
+#ifdef _WIN32
+    return 4096;
+#else
+    return (size_t) sysconf(_SC_PAGESIZE);
+#endif
+}
 
 // a model probed next to the measured one, its context passed as the measured context's ctx_other
 struct common_fit_probe_other {
@@ -148,6 +179,26 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 ret[i].mb.compute += mb.compute;
                 break;
             }
+        }
+    }
+
+    // the probe never maps the file, so the views a device wraps mapped weights in are added here
+    std::vector<ggml_backend_dev_t> model_devs(nd);
+    for (size_t i = 0; i < nd; i++) {
+        model_devs[i] = llama_model_get_device(model, i);
+    }
+    if (common_fit_load_maps_file(mparams->load_mode, common_fit_devices_support_mmap(model_devs))) {
+        const size_t page_size = common_fit_page_size();
+        for (size_t i = 0; i < nd; i++) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(model_devs[i], &props);
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(model_devs[i]);
+            const auto mapped = memory_breakdown.find(buft);
+            if (!props.caps.buffer_from_host_ptr || mapped == memory_breakdown.end()) {
+                continue;
+            }
+            ret[i].mb.model += common_fit_mapped_views_overlap(
+                mapped->second.model, ggml_backend_buft_get_max_size(buft), llama_model_max_tensor_size(model, buft), page_size);
         }
     }
 
@@ -451,25 +502,25 @@ static bool ggml_dev_shares_host_memory(ggml_backend_dev_t dev) {
     return props.memory_unified;
 }
 
-static bool common_fit_devices_support_mmap(const std::vector<ggml_backend_dev_t> & devs) {
-    if (!llama_supports_mmap()) {
-        return false;
-    }
-    for (ggml_backend_dev_t dev : devs) {
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(dev, &props);
-        if (!props.caps.mmap_support) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool common_fit_host_weights_evictable(
         enum llama_load_mode load_mode, bool mmap_supported, bool any_device_shares_host) {
-    const bool maps_file = load_mode == LLAMA_LOAD_MODE_MMAP ||
-        (load_mode == LLAMA_LOAD_MODE_AUTO && mmap_supported);
-    return maps_file && !any_device_shares_host;
+    const bool locked = load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+    return common_fit_load_maps_file(load_mode, mmap_supported) && !locked && !any_device_shares_host;
+}
+
+size_t common_fit_mapped_views_overlap(
+        size_t mapped_size, size_t max_buffer_size, size_t max_tensor_size, size_t page_size) {
+    const size_t mapped_aligned = GGML_PAD(mapped_size, page_size);
+    const size_t view_overlap   = GGML_PAD(max_tensor_size, page_size) + page_size;
+    if (mapped_aligned <= max_buffer_size || view_overlap >= max_buffer_size) {
+        return 0;
+    }
+    const size_t view_step = max_buffer_size - view_overlap;
+    size_t wrapped = 0;
+    for (size_t offset = 0; offset < mapped_size; offset += view_step) {
+        wrapped += offset + max_buffer_size <= mapped_size ? max_buffer_size : mapped_aligned - offset;
+    }
+    return wrapped - mapped_aligned;
 }
 
 size_t common_fit_host_model_resident(
