@@ -2767,6 +2767,61 @@ struct temp_files {
     }
 };
 
+// a draft's weights repacked for the CPU are reported as copies whether it is measured alone or next to its target
+static int test_fit_draft_repacked_weights() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    // unique per run, so that concurrent runs do not share the files
+    const std::string prefix = (std::filesystem::temp_directory_path() /
+        ("test-fit-draft-repack-" + std::to_string(std::random_device{}()) + "-")).string();
+    temp_files files = { { prefix + "f32.gguf", prefix + "q4_0.gguf" } };
+    const std::string & path_f32  = files.paths[0];
+    const std::string & path_q4_0 = files.paths[1];
+    {
+        auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        auto model = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+        llama_model_save_to_file(model.first.get(), path_f32.c_str());
+    }
+    // Q4_0 is a type the CPU repacks into its own layout
+    llama_model_quantize_params qparams = llama_model_quantize_default_params();
+    qparams.ftype = LLAMA_FTYPE_MOSTLY_Q4_0;
+    if (llama_model_quantize(path_f32.c_str(), path_q4_0.c_str(), &qparams) != 0) {
+        printf("FAIL: could not quantize the draft to Q4_0\n");
+        return 1;
+    }
+
+    auto mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = cparams.n_ubatch = 8;
+    cparams.n_seq_max = 1;
+
+    std::vector<ggml_backend_dev_t> devs;
+    uint32_t n_layer     = 0;
+    uint32_t n_ctx_train = 0;
+    uint32_t n_expert    = 0;
+    const auto alone = common_get_device_memory_data(path_q4_0.c_str(), &mparams, &cparams, devs, n_layer, n_ctx_train,
+                                                     n_expert, GGML_LOG_LEVEL_ERROR);
+    const common_fit_extra_model draft = { path_q4_0.c_str(), &mparams, &cparams, false };
+    const auto beside = common_get_extra_device_memory_data(&draft, path_q4_0.c_str(), &mparams, &cparams,
+                                                            devs, n_layer, n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
+
+    const size_t copied_alone  = alone.back().model_copied;
+    const size_t copied_beside = beside.back().model_copied;
+    if (copied_alone != copied_beside || copied_beside > beside.back().model) {
+        printf("FAIL: draft repacked weights: %zu bytes alone, %zu bytes beside its target, of %zu host weight bytes\n",
+                copied_alone, copied_beside, beside.back().model);
+        return 1;
+    }
+    if (copied_alone == 0) {
+        printf("draft repacked weights test passed: this CPU repacks no Q4_0 weights\n");
+    } else {
+        printf("draft repacked weights test passed: %zu bytes repacked\n", copied_alone);
+    }
+    return 0;
+}
+
 // a borrowing draft is measured next to its target with only its own memory, a target of another width is refused
 static int test_fit_borrowing_draft() {
     const size_t seed = 1234;
@@ -3003,6 +3058,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();
+    }
+    if (argc == 2 && strcmp(argv[1], "--fit-draft-repacked-weights") == 0) {
+        return test_fit_draft_repacked_weights();
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
