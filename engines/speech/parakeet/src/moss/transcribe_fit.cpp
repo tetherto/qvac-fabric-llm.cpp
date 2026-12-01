@@ -1,5 +1,4 @@
 #include "moss/transcribe_fit.h"
-#include "coreml_fit.h"
 #include "fit_util.h"
 #include "moss/transcribe_audio.h"
 #include "moss/transcribe_coreml.h"
@@ -7,13 +6,14 @@
 #include "moss/transcribe_request.h"
 #include "parakeet/moss_transcribe_fit.h"
 #include "parakeet_ctc.h"
+
 #ifdef PARAKEET_USE_COREML
 #include "coreml/parakeet-encoder.h"
+#include "moss/transcribe_coreml_slot.h"
 #endif
 
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
 #include <limits>
 #include <sstream>
 
@@ -26,36 +26,6 @@ using fitutil::sat_mul;
 constexpr uint64_t VECTOR_CAPACITY_FACTOR = 2;
 constexpr uint64_t TRANSCRIPT_COPIES = 4;
 constexpr int MAX_THREADS = 1024;
-
-bool uses_coreml(const TranscribeOptions & options) {
-#ifdef PARAKEET_USE_COREML
-    return !detail::read_coreml_policy().disabled &&
-        std::filesystem::is_directory(detail::transcribe_encoder_sidecar_path(options.model_path));
-#else
-    (void) options;
-    return false;
-#endif
-}
-
-#ifdef PARAKEET_USE_COREML
-uint64_t coreml_encoder_bytes(const detail::TranscribeModel & model, const std::string & sidecar) {
-    const CoremlEncoderFitRoute route = coreml_encoder_fit_route(sidecar, true);
-    if (route.weight_file_bytes == 0) return 0;
-    const auto & config = model.config();
-    const uint64_t input = sat_mul((uint64_t) config.audio.chunk_frames, (uint64_t) config.audio.n_mels);
-    const uint64_t output = sat_mul((uint64_t) (config.encoder.n_ctx / config.merge_size),
-                                    (uint64_t) config.text.n_embd);
-    CoremlFitProgram program;
-    program.weight_file_bytes = route.weight_file_bytes;
-    program.runtime_floor_bytes = sat_mul(model.encoder_parameters(), (uint64_t) 2);
-    program.io_bytes = std::max(sat_mul(sat_add(input, output), sizeof(float)),
-                                parakeet_coreml_declared_io_bytes(sidecar.c_str()));
-    // The all-units load transient also covers explicit CPU/GPU/ANE policies.
-    program.units = CoremlFitUnits::all;
-    const CoremlCharge charge = coreml_programs_charge({program});
-    return sat_add(charge.resident, charge.transient);
-}
-#endif
 
 struct Workload {
     size_t samples;
@@ -182,10 +152,45 @@ void measure_workload(FitResult & result, detail::TranscribeModel & model,
     result.host_bytes = sat_add(result.host_bytes, resident);
 }
 
+// The Core ML encoder the engine would take (an adjacent bundle, the
+// generated encoder, or none), priced through the shared runtime's slot
+// (detail::transcribe_encoder_fit) and charged to host memory, so both the
+// top-level verdict and coreml.fits include it. The route never depends on
+// the Core ML cache, so the projection is the same before and after the
+// first load. False, with the result an Error, when the charge has no
+// estimate: a bundle without a readable weights file, or a device whose
+// memory pool is not the host's.
+bool apply_coreml(FitResult & result, const TranscribeOptions & options, const detail::TranscribeModel & model) {
+    result.coreml.encoder_route = "none";
+#ifdef PARAKEET_USE_COREML
+    const CoremlSidecars sidecars(options.coreml, nullptr, false, detail::TRANSCRIBE_COREML_ENV_PREFIX);
+    const auto & config = model.config();
+    const detail::TranscribeEncoderWindow window{config.audio.n_mels, config.audio.chunk_frames,
+                                                 config.encoder.n_ctx / config.merge_size, config.text.n_embd};
+    const detail::TranscribeEncoderFit fit = detail::transcribe_encoder_fit(
+        sidecars, options.model_path, window, model.encoder_parameters(), parakeet_coreml_declared_io_bytes);
+    result.coreml.disabled_reason = fit.enabled ? std::string() : fit.disabled_reason;
+    const bool prebuilt = fit.route == pcm::Route::prebuilt;
+    if (!prebuilt && fit.route != pcm::Route::generate) return true;
+    const uint64_t bytes =
+        prebuilt && fit.weight_file_bytes == 0 ? 0 : sat_add(fit.charge.resident, fit.charge.transient);
+    if (!detail::charge_coreml_encoder(result, bytes)) return false;
+    result.coreml.encoder_route = prebuilt ? "prebuilt" : "generate";
+    result.coreml.validated = fit.validated;
+#else
+    (void) options;
+    (void) model;
+    result.coreml.disabled_reason = "build";
+#endif
+    return true;
+}
+
 } // namespace
 
 bool detail::charge_coreml_encoder(FitResult & result, uint64_t bytes) {
     if (bytes == 0 || !result.device_shares_host_memory) {
+        result.status = FitStatus::Error;
+        result.fits = false;
         result.reason = "coreml-memory-estimate-unavailable";
         result.report = bytes == 0
             ? "Core ML encoder bundle has no readable weights/weight.bin.\n"
@@ -193,7 +198,6 @@ bool detail::charge_coreml_encoder(FitResult & result, uint64_t bytes) {
         return false;
     }
     result.coreml.bytes = bytes;
-    result.coreml.encoder_route = "prebuilt";
     result.host_bytes = sat_add(result.host_bytes, bytes);
     return true;
 }
@@ -229,12 +233,17 @@ void detail::finish_transcribe_fit(FitResult &result, uint64_t margin) {
 
 void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uint64_t margin) {
     detail::finish_transcribe_fit(result, margin);
-    if (result.coreml.bytes == 0) return;
     result.ggml_required_bytes = sat_add(result.device.total_bytes, margin);
-    result.ggml_required_bytes = sat_add(result.ggml_required_bytes, ggml_host_bytes);
+    if (result.device_shares_host_memory) {
+        result.ggml_required_bytes = sat_add(result.ggml_required_bytes, ggml_host_bytes);
+    }
     result.ggml_only_fits = result.ggml_required_bytes != std::numeric_limits<uint64_t>::max() &&
         result.ggml_required_bytes <= result.device_free_bytes;
     result.coreml.fits = result.fits;
+    result.report += "core ml: " +
+        (result.coreml.disabled_reason.empty() ? std::string("enabled") : result.coreml.disabled_reason) +
+        ", encoder " + result.coreml.encoder_route +
+        ", ggml-only verdict " + (result.ggml_only_fits ? "fits" : "does-not-fit") + "\n";
 }
 
 FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest & request,
@@ -265,13 +274,7 @@ FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest 
         result.model_type = "moss-transcribe";
         measure_workload(result, model, tokenizer, workload);
         const uint64_t ggml_host_bytes = result.host_bytes;
-        if (uses_coreml(options)) {
-#ifdef PARAKEET_USE_COREML
-            const std::string sidecar = detail::transcribe_encoder_sidecar_path(options.model_path);
-            const uint64_t bytes = coreml_encoder_bytes(model, sidecar);
-            if (!detail::charge_coreml_encoder(result, bytes)) return result;
-#endif
-        }
+        if (!apply_coreml(result, options, model)) return result;
         detail::finish_coreml_fit(result, ggml_host_bytes, margin_bytes);
     } catch (const std::exception & error) {
         const std::string message = error.what();
