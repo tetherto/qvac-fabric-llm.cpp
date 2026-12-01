@@ -441,6 +441,27 @@ static bool ggml_dev_shares_host_memory(ggml_backend_dev_t dev) {
     return props.memory_unified;
 }
 
+static bool common_fit_devices_support_mmap(const std::vector<ggml_backend_dev_t> & devs) {
+    if (!llama_supports_mmap()) {
+        return false;
+    }
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.mmap_support) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_fit_host_weights_evictable(
+        enum llama_load_mode load_mode, bool mmap_supported, bool any_device_shares_host) {
+    const bool maps_file = load_mode == LLAMA_LOAD_MODE_MMAP ||
+        (load_mode == LLAMA_LOAD_MODE_AUTO && mmap_supported);
+    return maps_file && !any_device_shares_host;
+}
+
 bool common_fit_auto_moe_cache_backend(const char * backend_name, bool explicit_auto) {
     if (backend_name && std::string(backend_name) == "OpenCL") {
         return false;
@@ -657,12 +678,14 @@ static void common_params_fit_impl(
 
     // Host demand must be measured in the same currency as host availability.
     // The probe loads with LLAMA_LOAD_MODE_NONE, so mb.model counts the full
-    // weight bytes as resident buffers — but under the caller's real
-    // LLAMA_LOAD_MODE_MMAP those pages are file-backed and evictable, i.e.
-    // exactly the pages the availability metric deliberately leaves in the
-    // pool. Charging them as resident would inflate demand by the size of
-    // pages supply has already declared available.
-    const bool host_model_evictable = mparams->load_mode == LLAMA_LOAD_MODE_MMAP;
+    // weight bytes as resident buffers — but when the real load maps the file
+    // those pages are file-backed and evictable, i.e. exactly the pages the
+    // availability metric deliberately leaves in the pool. A device that
+    // shares host memory reads the mapped pages on every pass, so there they
+    // stay resident and count.
+    const bool any_device_shares_host = std::find(shares_host.begin(), shares_host.end(), true) != shares_host.end();
+    const bool host_model_evictable = common_fit_host_weights_evictable(
+        mparams->load_mode, common_fit_devices_support_mmap(devs), any_device_shares_host);
     auto host_resident = [&](const llama_device_memory_data & host_row, size_t host_model_copied) -> int64_t {
         int64_t projected = host_row.mb.total();
         if (host_model_evictable) {

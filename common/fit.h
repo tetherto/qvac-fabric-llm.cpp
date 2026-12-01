@@ -52,6 +52,11 @@ bool common_fit_auto_prefetch_weights(
         const llama_context_params & cparams, bool automatic,
         uint32_t n_expert, size_t n_devices, bool shares_host, bool copy_stream);
 
+// Whether the host-side weights are file pages the system can evict: the load maps the file
+// (MMAP, or AUTO where mapping is supported) and no device shares host memory with it.
+bool common_fit_host_weights_evictable(
+        enum llama_load_mode load_mode, bool mmap_supported, bool any_device_shares_host);
+
 // Pure decision arithmetic, exposed for tests (tests/test-fit-params.cpp).
 // The projected figures are resident demand per row; "shares_host" marks
 // devices whose memory is the same physical pool as the host's.

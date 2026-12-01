@@ -210,6 +210,30 @@ static void test_compact_override_rollback() {
     }
 }
 
+static void test_host_weights_evictable() {
+    struct evictable_case {
+        const char *   label;
+        llama_load_mode load_mode;
+        bool           mmap_supported;
+        bool           shares_host;
+        bool           evictable;
+    };
+    const evictable_case cases[] = {
+        {"mmap",                              LLAMA_LOAD_MODE_MMAP,       true,  false, true },
+        {"auto maps the file",                LLAMA_LOAD_MODE_AUTO,       true,  false, true },
+        {"auto without mmap support",         LLAMA_LOAD_MODE_AUTO,       false, false, false},
+        {"none",                              LLAMA_LOAD_MODE_NONE,       true,  false, false},
+        {"mlock",                             LLAMA_LOAD_MODE_MLOCK,      true,  false, false},
+        {"mmap with mlock",                   LLAMA_LOAD_MODE_MMAP_MLOCK, true,  false, false},
+        {"direct io",                         LLAMA_LOAD_MODE_DIRECT_IO,  true,  false, false},
+        {"mmap next to a shared device",      LLAMA_LOAD_MODE_MMAP,       true,  true,  false},
+        {"auto next to a shared device",      LLAMA_LOAD_MODE_AUTO,       true,  true,  false},
+    };
+    for (const auto & tc : cases) {
+        expect_i64(tc.label, common_fit_host_weights_evictable(tc.load_mode, tc.mmap_supported, tc.shares_host), tc.evictable);
+    }
+}
+
 int main() {
     ggml_time_init();
     test_compact_override_rollback();
@@ -222,6 +246,7 @@ int main() {
     test_auto_cache_backends();
     test_automatic_acceleration();
     test_auto_cache_preserves_context_fitting();
+    test_host_weights_evictable();
     // --- common_fit_shared_pool_deficit ---
 
     // nd == 1, discrete GPU: device demand never counts against the host pool.
