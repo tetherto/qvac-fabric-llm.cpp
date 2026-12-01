@@ -44,12 +44,18 @@ extern "C" {
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
-// Any change to these ids breaks the wire format, so it needs a major bump.
+// The appended farthest-point sampler is local-only. Keep the 121 wire limit
+// and reject newer op ids before decoding a remote tensor.
+#define GGML_RPC_OP_COUNT          131
+
+// Any change to the wire ids needs a major bump.
 // GGML_TYPE_COUNT is pinned by PQ2_0/PTQ1_0 and does not move with the types
 // below it; the TBQ/PQ family can move without changing the count, so check
 // its first id instead.
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 131, "GGML_OP_COUNT has changed - update RPC_PROTO_MAJOR_VERSION");
+static_assert(GGML_OP_FARTHEST_POINT_SAMPLE == GGML_RPC_OP_COUNT &&
+              GGML_OP_COUNT == GGML_RPC_OP_COUNT + 1,
+              "GGML op ids have changed - review RPC_PROTO_MAJOR_VERSION");
 static_assert(GGML_TYPE_TBQ3_0 == 52, "GGML_TYPE_TBQ3_0 has moved - update RPC_PROTO_MAJOR_VERSION");
 #endif
 

@@ -1269,13 +1269,15 @@ static rpc_tensor serialize_tensor(const ggml_tensor *                        te
         result.ne[i] = tensor->ne[i];
         result.nb[i] = tensor->nb[i];
     }
-    result.op = tensor->op;
+    // A local result can cross devices as data without serializing its op.
+    const bool local_op = tensor->op >= GGML_RPC_OP_COUNT;
+    result.op = local_op ? GGML_OP_NONE : tensor->op;
     for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
-        result.op_params[i] = tensor->op_params[i];
+        result.op_params[i] = local_op ? 0 : tensor->op_params[i];
     }
     result.flags = tensor->flags;
     for (uint32_t i = 0; i < GGML_MAX_SRC; i++) {
-        result.src[i] = reinterpret_cast<uint64_t>(tensor->src[i]);
+        result.src[i] = local_op ? 0 : reinterpret_cast<uint64_t>(tensor->src[i]);
     }
     result.view_src = reinterpret_cast<uint64_t>(tensor->view_src);
     result.view_offs = tensor->view_offs;
@@ -1718,6 +1720,11 @@ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, g
             return GGML_STATUS_FAILED;
         }
     } else {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            if (cgraph->nodes[i]->op >= GGML_RPC_OP_COUNT) {
+                return GGML_STATUS_FAILED;
+            }
+        }
         std::vector<uint8_t> input;
         serialize_graph(rpc_ctx->device, cgraph, rpc_ctx->cmd_queue, input);
         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(input.size()).c_str());
@@ -2335,6 +2342,10 @@ void rpc_server::forget_extras(ggml_backend_buffer_t buffer) {
 }
 
 ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
+    if (tensor->op >= GGML_RPC_OP_COUNT) {
+        LOG_ERROR("[%s] unsupported tensor op received: %u\n", __func__, tensor->op);
+        return nullptr;
+    }
     // Validate tensor type before using it
     if (tensor->type >= GGML_TYPE_COUNT) {
         LOG_ERROR("[%s] invalid tensor type received: %u\n", __func__, tensor->type);
@@ -4066,7 +4077,8 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (op->op == GGML_OP_LIGHTNING_INDEXER && op->src[4] != nullptr) {
         return false; // the K row list of ggml_lightning_indexer_rows: CPU and CUDA only
     }
-    return op->op != GGML_OP_MUL_MAT_CONVROT && op->op != GGML_OP_CONVROT &&
+    return op->op < GGML_RPC_OP_COUNT &&
+           op->op != GGML_OP_MUL_MAT_CONVROT && op->op != GGML_OP_CONVROT &&
            op->op != GGML_OP_SSM_CONV_RAGGED && op->op != GGML_OP_GATED_DELTA_NET_RAGGED &&
            op->op != GGML_OP_GATED_DELTA_NET_DEFERRED && op->op != GGML_OP_GDN_CONV_DEFERRED &&
            op->op != GGML_OP_ROPE_FLUX && op->op != GGML_OP_TOP_K_ROWS &&
