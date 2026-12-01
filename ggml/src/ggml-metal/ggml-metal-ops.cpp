@@ -4482,6 +4482,62 @@ static int ggml_metal_op_mul_mat_id_mma(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// MUL_MAT_ID of a few tokens on the matrix units, grouped by expert (see kernel_mul_mm_id_grp)
+static int ggml_metal_op_mul_mat_id_grp(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_grp(lib, op);
+
+    ggml_metal_kargs_mul_mv_ext args = {
+        /*.ne00  =*/ ne00,
+        /*.ne01  =*/ ne01,
+        /*.ne02  =*/ ne02,
+        /*.nb00  =*/ nb00,
+        /*.nb01  =*/ nb01,
+        /*.nb02  =*/ nb02,
+        /*.nb03  =*/ nb03,
+        /*.ne10  =*/ ne10,
+        /*.ne11  =*/ ne11,
+        /*.ne12  =*/ ne12,
+        /*.nb10  =*/ nb10,
+        /*.nb11  =*/ nb11,
+        /*.nb12  =*/ nb12,
+        /*.nb13  =*/ nb13,
+        /*.ne0   =*/ ne0,
+        /*.ne1   =*/ ne1,
+        /*.r2    =*/ 1,
+        /*.r3    =*/ 1,
+        /*.nei0  =*/ ne20,
+        /*.nei1  =*/ ne21,
+        /*.nbi1  =*/ nb21,
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 4);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    // one threadgroup per 32 rows and (token, slot) pair; only the first pair of each group computes
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 - 1)/pipeline.nr0, 1, ne20*ne21, 32, pipeline.nsg, 1);
+
+    return 1;
+}
+
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
@@ -4534,6 +4590,10 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     // from mul_mm_id's batch size on it runs the batch: at 32 tokens of 8 experts (256 pairs) it is 8% faster on an M5
     // Ultra than the grouped few-row kernels
     const bool use_mm = ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm);
+
+    if (props_dev->has_tensor_mmid && ggml_metal_op_mul_mat_id_use_grp(op)) {
+        return ggml_metal_op_mul_mat_id_grp(ctx, idx);
+    }
 
     if (!use_mm && props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_id_use_mma(op)) {
         return ggml_metal_op_mul_mat_id_mma(ctx, idx);

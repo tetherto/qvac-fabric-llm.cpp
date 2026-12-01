@@ -1064,3 +1064,190 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f16")]]   kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_iq4_nl_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_tq2_0,   QK_NL, dequantize_tq2_0,   float,  float4x4,  half, half2x4>;
+
+#ifdef GGML_METAL_HAS_TENSOR
+// MUL_MAT_ID of a few tokens on the matrix units, grouped by expert (see mmid_grp): the threadgroup of the first pair of
+// a group computes 32 rows of the expert for the up to 16 pairs of the group with 16 x 32 x 32 simdgroup matmuls whose
+// inputs are both cooperative tensors, so the weights are decoded into registers and never staged.
+//
+// such a matmul gives lane l the src1 columns m0 and m0 + 8 and the src0 rows m0 + 8*t (t = 0..3), each at the K offsets
+// kb + 16*s + 0..3 (s = 0, 1), where m0 = (l%8)/2 + 4*(l/16) and kb = 4*(l%2) + 8*((l/8)%2), and the dst rows
+// kb + 16*h + 0..3 (h = 0, 1) of columns m0 and m0 + 8 (the layout is implementation defined: the device checks it at init,
+// see has_tensor_mmid). a K step is one block of 32, whose values kb + e and 16 + kb + e a lane decodes for its 4 rows.
+// the simdgroups of a threadgroup split the blocks and sum their parts at the end
+
+// iq4_nl: the values kb + e and 16 + kb + e are the low and high nibbles of quant byte kb + e, one read of a byte-pair table
+struct mmid_mm_iq4_nl {
+    enum { block_bytes = 18 };
+    enum { lut = 1 };
+
+    static void decode(device const uchar * blk, short kb, threadgroup const half2 * tab, thread half4 & lo, thread half4 & hi) {
+        const half   d  = *((device const half   *) (blk));
+        const ushort q0 = *((device const ushort *) (blk + 2 + kb));
+        const ushort q1 = *((device const ushort *) (blk + 4 + kb));
+
+        const half2 v0 = d*tab[q0 & 0xFF];
+        const half2 v1 = d*tab[q0 >> 8];
+        const half2 v2 = d*tab[q1 & 0xFF];
+        const half2 v3 = d*tab[q1 >> 8];
+
+        lo = half4(v0.x, v1.x, v2.x, v3.x);
+        hi = half4(v0.y, v1.y, v2.y, v3.y);
+    }
+};
+
+template<typename Q>
+kernel void kernel_mul_mm_id_grp(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * src2,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort nsg  [[simdgroups_per_threadgroup]]) {
+    constexpr short NC  = 16; // pairs per group, the src1 columns of a matmul
+    constexpr short NR0 = 32; // src0 rows per threadgroup
+    constexpr short NK  = 32; // K per matmul, one block
+
+    const mmid_grp g = mmid_grp_init<NC>(src2, args.nbi1, args.nei0, args.nei1, tgpig.z, tiisg);
+
+    const int r0 = tgpig.x*NR0;
+
+    if (!g.first) {
+        // a pair with id -1 writes zeros to its rows
+        if (g.ex < 0 && sgitg == 0) {
+            device float * d = (device float *) dst + ((uint64_t) (tgpig.z/args.nei0)*args.ne1 + tgpig.z%args.nei0)*args.ne0;
+            for (int r = r0 + tiisg; r < min(r0 + NR0, args.ne01); r += 32) {
+                d[r] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    threadgroup half2 * tab = (threadgroup half2 *) shmem;
+    if (Q::lut) {
+        for (short i = tiitg; i < 256; i += 32*nsg) {
+            tab[i] = half2((half) kvalues_iq4nl_f[i & 0xF], (half) kvalues_iq4nl_f[i >> 4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NC, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto cL = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cR = mm.get_right_input_cooperative_tensor<half, half, float>();
+    auto cT = mm.get_destination_cooperative_tensor<decltype(cL), decltype(cR), float>();
+
+    FOR_UNROLL (int16_t i = 0; i < cT.get_capacity(); ++i) {
+        cT[i] = 0.0f;
+    }
+
+    const short m0 = (tiisg%8)/2 + 4*(tiisg/16);
+    const short kb = 4*(tiisg%2) + 8*((tiisg/8)%2);
+
+    // src1 columns m0 and m0 + 8 of the group, zeros past it
+    bool bv[2];
+    device const float4 * y[2];
+    FOR_UNROLL (short c = 0; c < 2; ++c) {
+        bv[c] = m0 + 8*c < g.nc;
+        const int p = mmid_grp_pair(g, m0 + 8*c);
+        y[c] = (device const float4 *) (src1 + (uint64_t) ((p%args.nei0)%args.ne11)*args.nb11 + (uint64_t) (p/args.nei0)*args.nb12) + kb/4;
+    }
+
+    // src0 rows m0 + 8*t, clamped
+    device const uchar * x[4];
+    FOR_UNROLL (short t = 0; t < 4; ++t) {
+        const int row = min(r0 + m0 + 8*t, args.ne01 - 1);
+        x[t] = (device const uchar *) (src0 + (uint64_t) g.ex*args.nb02 + (uint64_t) row*args.nb01);
+    }
+
+    const int n_blk = args.ne00/NK;
+
+    for (int ib = sgitg; ib < n_blk; ib += nsg) {
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            half4 lo;
+            half4 hi;
+            Q::decode(x[t] + Q::block_bytes*ib, kb, tab, lo, hi);
+
+            FOR_UNROLL (short e = 0; e < 4; ++e) {
+                cR[     4*t + e] = lo[e];
+                cR[16 + 4*t + e] = hi[e];
+            }
+        }
+
+        FOR_UNROLL (short s = 0; s < 2; ++s) {
+            FOR_UNROLL (short c = 0; c < 2; ++c) {
+                const half4 v = bv[c] ? (half4) y[c][(NK*ib + 16*s)/4] : half4(0.0h);
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    cL[8*s + 4*c + e] = v[e];
+                }
+            }
+        }
+
+        mm.run(cL, cR, cT);
+    }
+
+    // simdgroup 0 sums the parts of K; the other parts reuse the table's threadgroup memory
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float * red = (threadgroup float *) shmem;
+
+    if (sgitg > 0) {
+        FOR_UNROLL (short h = 0; h < 2; ++h) {
+            FOR_UNROLL (short c = 0; c < 2; ++c) {
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    red[((sgitg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT[8*h + 4*c + e];
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg > 0) {
+        return;
+    }
+
+    FOR_UNROLL (short c = 0; c < 2; ++c) {
+        const short j = m0 + 8*c;
+        if (j >= g.nc) {
+            continue;
+        }
+
+        const int p = mmid_grp_pair(g, j);
+        device float * dj = (device float *) dst + ((uint64_t) (p/args.nei0)*args.ne1 + p%args.nei0)*args.ne0 + r0;
+
+        FOR_UNROLL (short h = 0; h < 2; ++h) {
+            float4 v;
+            FOR_UNROLL (short e = 0; e < 4; ++e) {
+                float sum = cT[8*h + 4*c + e];
+                for (short sg = 1; sg < nsg; ++sg) {
+                    sum += red[((sg - 1)*NC + j)*NR0 + kb + 16*h + e];
+                }
+                v[e] = sum;
+            }
+
+            const short r = kb + 16*h;
+            if (r0 + r + 3 < args.ne01) {
+                *((device float4 *) (dj + r)) = v;
+            } else {
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    if (r0 + r + e < args.ne01) {
+                        dj[r + e] = v[e];
+                    }
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_id_grp<mmid_mm_iq4_nl>) mul_mm_id_grp_t;
+
+template [[host_name("kernel_mul_mm_id_grp_iq4_nl_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_nl>;
+#endif // GGML_METAL_HAS_TENSOR

@@ -207,6 +207,31 @@ int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
     return 1;
 }
 
+// MUL_MAT_ID on the matrix units grouped by expert (kernel_mul_mm_id_grp), for the devices with has_tensor_mmid: iq4_nl, at
+// most 256 (token, slot) pairs, fewer tokens than mul_mm_id takes
+bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne20 = ids->ne[0]; // n_expert_used
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    // an expert costs the same for 1 to 16 pairs, so this pays once the tokens share experts, from the same sharing as the
+    // grouped few-row MMA kernels (ggml_metal_op_mul_mat_id_use_mma): on an M5 Ultra with Inkling 2 Mini (128 experts, 8
+    // used) from 6 tokens
+    const bool shared = 8*ne20*ne21 >= 3*src0->ne[2];
+
+    // q8_0 loads twice the quant bytes per value of a lane, which on an M5 Ultra made its experts slower than on the
+    // few-row MMA kernels
+    return src0->type == GGML_TYPE_IQ4_NL &&
+        src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
+        ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX && !ggml_metal_op_mul_mat_id_use_mm(op, true) &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
+}
+
 bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
