@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <thread>
 #endif
 
@@ -398,16 +399,25 @@ bool codec_coreml::wait(int64_t timeout_ms,
                         const std::atomic<uint64_t> * cancels) const {
     if (!impl_->slot)
         return false;
+    return wait_codec_ready([this] { return impl_->slot->state(); },
+                            timeout_ms, cancels);
+}
+
+bool wait_codec_ready(const std::function<pcm::SlotState()> & state,
+                      int64_t timeout_ms,
+                      const std::atomic<uint64_t> * cancels) {
     const auto start = pcm::Clock::now();
     const auto since = cancels ? cancels->load(std::memory_order_relaxed) : 0;
     for (;;) {
-        const auto state = impl_->slot->state();
-        if (state == pcm::SlotState::ready)
-            return true;
-        if (pcm::is_terminal(state) || state == pcm::SlotState::idle ||
-            state == pcm::SlotState::deferred_memory)
-            return false;
+        // A cancel observed on wake wins over a load that became ready
+        // during the same poll interval.
         if (cancels && cancels->load(std::memory_order_relaxed) != since)
+            return false;
+        const auto now = state();
+        if (now == pcm::SlotState::ready)
+            return true;
+        if (pcm::is_terminal(now) || now == pcm::SlotState::idle ||
+            now == pcm::SlotState::deferred_memory)
             return false;
         if (timeout_ms >= 0 &&
             pcm::Clock::now() - start >= std::chrono::milliseconds(timeout_ms))

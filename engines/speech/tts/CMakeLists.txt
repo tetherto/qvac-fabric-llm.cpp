@@ -2684,9 +2684,9 @@ if (TTS_CPP_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include"
             "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src")
         # Hermetic: a fake model and cache entry, no fixtures or device.
-        add_test(NAME test-audio8-codec-coreml-load-lease
-                 COMMAND test-audio8-codec-coreml-parity --load-lease)
-        set_tests_properties(test-audio8-codec-coreml-load-lease PROPERTIES
+        add_test(NAME test-audio8-codec-coreml-hermetic
+                 COMMAND test-audio8-codec-coreml-parity --hermetic)
+        set_tests_properties(test-audio8-codec-coreml-hermetic PROPERTIES
                              LABELS "unit")
     endif()
     target_include_directories(test-audio8-codec-coreml-parity PRIVATE

@@ -1381,13 +1381,48 @@ void check_rejected_load_keeps_lease(const fs::path & root) {
     fs::remove_all(root);
 }
 
+// A cancel that lands while the waiter sleeps between polls wins over the
+// slot becoming ready in the same interval.
+void check_wait_cancel_before_ready() {
+    std::atomic<uint64_t> cancels{0};
+    std::atomic<int> polls{0};
+    std::atomic<bool> ready{false};
+    const auto slot_state = [&] {
+        polls.fetch_add(1);
+        return ready.load() ? pcm::SlotState::ready : pcm::SlotState::loading;
+    };
+    std::thread loader([&] {
+        while (polls.load() == 0)
+            std::this_thread::yield();
+        // The waiter is now inside its poll sleep.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        cancels.fetch_add(1);
+        ready.store(true);
+    });
+    const bool waited = wait_codec_ready(slot_state, 1000, &cancels);
+    loader.join();
+    expect(!waited, "a cancelled readiness wait reported the codec ready");
+    polls = 0;
+    ready = false;
+    std::atomic<uint64_t> quiet{0};
+    std::thread later([&] {
+        while (polls.load() == 0)
+            std::this_thread::yield();
+        ready.store(true);
+    });
+    const bool became_ready = wait_codec_ready(slot_state, 1000, &quiet);
+    later.join();
+    expect(became_ready, "an uncancelled readiness wait missed the ready slot");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
-    if (argc == 2 && std::string(argv[1]) == "--load-lease") {
+    if (argc == 2 && std::string(argv[1]) == "--hermetic") {
         check_rejected_load_keeps_lease(
             fs::path(test_tmpdir()) /
             ("audio8-load-lease-" + test_process_tag()));
+        check_wait_cancel_before_ready();
         std::printf("%s\n", g_failures == 0 ? "PASS" : "FAIL");
         return g_failures == 0 ? 0 : 1;
     }

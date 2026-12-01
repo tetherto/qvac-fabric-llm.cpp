@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 struct audio8_coreml_codec_context;
@@ -94,6 +95,12 @@ struct codec_load_ops {
 QVAC_COREML_NS::LoadResult
 load_codec_sidecar_with(const QVAC_COREML_NS::LoadRequest & req,
                         const codec_load_ops & ops);
+
+// codec_coreml::wait over an injectable slot state. Returns false once the
+// cancel epoch moves, even when the slot became ready in the same interval.
+bool wait_codec_ready(const std::function<QVAC_COREML_NS::SlotState()> & state,
+                      int64_t timeout_ms,
+                      const std::atomic<uint64_t> * cancels);
 #endif
 
 // Fit plans only from a template match and adjacent sidecar presence. No
