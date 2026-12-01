@@ -274,7 +274,8 @@ common_memory_reports common_measure_memory(common_params & params) {
     return res;
 }
 
-static common_device_memory_data_vec common_device_memory_data_from(const std::vector<llama_device_memory_data> & impl) {
+static common_device_memory_data_vec common_device_memory_data_from(
+        const std::vector<llama_device_memory_data> & impl, size_t host_model_copied) {
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {
         ret[i].total   = impl[i].total;
@@ -282,6 +283,9 @@ static common_device_memory_data_vec common_device_memory_data_from(const std::v
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+    }
+    if (!ret.empty()) {
+        ret.back().model_copied = host_model_copied;
     }
     return ret;
 }
@@ -295,8 +299,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level) {
-    return common_device_memory_data_from(common_get_device_memory_data_impl(
-        path_model, mparams, cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level));
+    size_t host_model_copied = 0;
+    auto rows = common_get_device_memory_data_impl(
+        path_model, mparams, cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, nullptr, &host_model_copied);
+    return common_device_memory_data_from(rows, host_model_copied);
 }
 
 // a draft that cannot create its context alone is measured again next to a probe of the main model, as the load creates it
@@ -359,11 +365,15 @@ common_device_memory_data_vec common_get_extra_device_memory_data(
     const common_fit_extra_model extra_copy = { extra->path_model, extra->mparams, &cparams_extra, extra->shares_model };
 
     common_fit_extra_state state;
-    common_device_memory_data_vec ret = common_device_memory_data_from(common_get_extra_device_memory_data_impl(
-        extra_copy, path_main, mparams_main, cparams_main, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, state));
+    size_t host_model_copied = 0;
+    auto rows = common_get_extra_device_memory_data_impl(
+        extra_copy, path_main, mparams_main, cparams_main, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, state,
+        &host_model_copied);
+    common_device_memory_data_vec ret = common_device_memory_data_from(rows, host_model_copied);
     if (extra->shares_model) {
         for (common_device_memory_data & row : ret) {
-            row.model = 0;
+            row.model        = 0;
+            row.model_copied = 0;
         }
     }
     return ret;
@@ -460,6 +470,16 @@ bool common_fit_host_weights_evictable(
     const bool maps_file = load_mode == LLAMA_LOAD_MODE_MMAP ||
         (load_mode == LLAMA_LOAD_MODE_AUTO && mmap_supported);
     return maps_file && !any_device_shares_host;
+}
+
+size_t common_fit_host_model_resident(
+           const llama_model_params & mparams,
+    const std::vector<ggml_backend_dev_t> & devs,
+    const common_device_memory_data & host_row) {
+    const bool any_device_shares_host = std::any_of(devs.begin(), devs.end(), ggml_dev_shares_host_memory);
+    const bool evictable = common_fit_host_weights_evictable(
+        mparams.load_mode, common_fit_devices_support_mmap(devs), any_device_shares_host);
+    return evictable ? host_row.model_copied : host_row.model;
 }
 
 bool common_fit_auto_moe_cache_backend(const char * backend_name, bool explicit_auto) {
@@ -606,6 +626,7 @@ static void common_params_fit_impl(
         }
     }
     const dmds_t dmds_main = dmds_full;
+    const size_t host_model_copied_main = host_model_copied_full;
     add_extra_memory(dmds_full, &host_model_copied_full);
 
     // valid only while the parameters are still those of the first probe
@@ -614,7 +635,7 @@ static void common_params_fit_impl(
             return;
         }
         measurement->measured    = true;
-        measurement->memory      = common_device_memory_data_from(dmds_main);
+        measurement->memory      = common_device_memory_data_from(dmds_main, host_model_copied_main);
         measurement->devs        = devs;
         measurement->n_layer     = hp_ngl;
         measurement->n_ctx_train = hp_nct;
@@ -1511,8 +1532,8 @@ enum common_params_fit_status common_fit_params_measured(
         return status;
     }
     try {
-        measurement->memory = common_device_memory_data_from(common_get_device_memory_data_impl(
-            path_model, mparams, cparams, measurement->devs, measurement->n_layer, measurement->n_ctx_train, measurement->n_expert, log_level));
+        measurement->memory = common_get_device_memory_data(
+            path_model, mparams, cparams, measurement->devs, measurement->n_layer, measurement->n_ctx_train, measurement->n_expert, log_level);
         measurement->measured = true;
     } catch (const std::exception & e) {
         LOG_WRN("%s: failed to measure the fitted params: %s\n", __func__, e.what());
