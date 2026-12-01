@@ -206,21 +206,15 @@ struct llama_coreml_moe {
             require([done waitUntilSignaledValue:job.value - 2 timeoutMS:60000], "Core ML MoE buffer wait timed out");
         }
         moe_buffers & b = bufs[job.buf];
-        const int C = capacity, S = n_set;
         const size_t n_slots = job.slots.size();
         const moe_slot * sl = job.slots.data();
         const float * x = job.x;
         __fp16 * xi = reinterpret_cast<__fp16 *>(b.x_in.data());
         __fp16 * wi = reinterpret_cast<__fp16 *>(b.w_in.data());
-        // only the empty slots are zeroed: the filled ones are written below
-        std::vector<uint8_t> used((size_t) S * C, 0);
-        for (size_t i = 0; i < n_slots; ++i) { used[sl[i].row] = 1; }
-        const uint8_t * u = used.data();
+        // Predictions are independent per row. Scatter only consumes assigned slots.
         dispatch_apply(16, DISPATCH_APPLY_AUTO, ^(size_t chunk) {
-            for (size_t r = chunk; r < (size_t) S * C; r += 16) {
-                if (!u[r]) { memset(xi + r * K, 0, (size_t) K * sizeof(__fp16)); wi[r] = 0; }
-            }
-            for (size_t i = chunk; i < n_slots; i += 16) {
+            const size_t end = n_slots * (chunk + 1) / 16;
+            for (size_t i = n_slots * chunk / 16; i < end; ++i) {
                 const float * src = x + (size_t) sl[i].token * K;
                 __fp16 * dst = xi + (size_t) sl[i].row * K;
                 for (int k = 0; k < K; ++k) { dst[k] = (__fp16) src[k]; }
