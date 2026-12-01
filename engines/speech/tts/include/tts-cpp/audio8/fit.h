@@ -23,10 +23,13 @@
 //               (and, when cloning, the encoder's convolution block and
 //               full-reference analysis graphs)
 //
-// An active Core ML codec decoder sidecar returns Error with reason
-// "coreml-memory-estimate-unavailable" until its resident memory is priced.
+// A prebuilt Core ML codec decoder sidecar that the route would use returns
+// Error with reason "coreml-memory-estimate-unavailable" until its resident
+// memory is priced. A generated decoder is charged its template envelope
+// (FitResult::coreml).
 // See tts-cpp/fit.h for the status contract and result layout.
 
+#include "tts-cpp/coreml_options.h"
 #include "tts-cpp/export.h"
 #include "tts-cpp/fit.h"
 
@@ -76,6 +79,9 @@ struct FitOptions {
     // Free-memory headroom that must remain on the device for the projection
     // to count as fitting.
     uint64_t margin_bytes = 256ull * 1024 * 1024;
+
+    // Same Core ML route policy as EngineOptions::coreml.
+    CoremlOptions coreml;
 };
 
 // Project the model set + workload in `opts` against the device memory
