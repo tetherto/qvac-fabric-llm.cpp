@@ -19663,7 +19663,8 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
     return true;
 }
 
-// GGML_VK_FUSE_SHORT_CONV=0 runs the conv, its residual ADD and its SCALE as separate passes, in the same graph order
+// GGML_VK_FUSE_SHORT_CONV=0 runs a conv without a state concat, its residual ADD and its SCALE as separate passes;
+// Inkling 2's convs take the state form, which GGML_VK_FUSE_SHORT_CONV_STATE=0 splits
 static bool ggml_vk_fuse_short_conv_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_VK_FUSE_SHORT_CONV");
