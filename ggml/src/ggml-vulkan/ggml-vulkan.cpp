@@ -22310,6 +22310,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
         return true;
     };
+
+    // the fused-block matchers read only the graph, whose order holds until new_order replaces it, so each start is
+    // matched once (-1 = not matched yet); used[] filters the result per call
+    std::vector<int> depth_mix_len(graph->n_nodes, -1);
+    std::vector<int> l2_clip_len(graph->n_nodes, -1);
+    std::vector<int> loop_ctrl_ok(graph->n_nodes, -1);
+
     while (first_unused < graph->n_nodes) {
         std::vector<int> current_set;
 
@@ -22425,7 +22432,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 
         // the node count of a depth mix block at start, gated on the fusion's own predicate, or 0
         auto const &depth_mix_block = [&](int start) -> int {
-            const int n = ggml_vk_depth_mix_block(ctx, graph, start).n_nodes;
+            if (depth_mix_len[start] < 0) {
+                depth_mix_len[start] = ggml_vk_depth_mix_block(ctx, graph, start).n_nodes;
+            }
+            const int n = depth_mix_len[start];
             for (int k = 0; k < n; ++k) {
                 if (used[start + k]) {
                     return 0;
@@ -22448,7 +22458,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // the node count of an L2 clip block at start, gated on the fusion's structure so GGML_VK_FUSE_L2_CLIP=0 keeps the
         // order, or 0
         auto const &l2_clip_block = [&](int start) -> int {
-            const int n = ggml_vk_l2_clip_block(ctx, graph, start).n_nodes;
+            if (l2_clip_len[start] < 0) {
+                l2_clip_len[start] = ggml_vk_l2_clip_block(ctx, graph, start).n_nodes;
+            }
+            const int n = l2_clip_len[start];
             for (int k = 0; k < n; ++k) {
                 if (used[start + k]) {
                     return 0;
@@ -22477,7 +22490,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     return false;
                 }
             }
-            return ggml_vk_loop_ctrl_block_ok(ctx, graph, start);
+            if (loop_ctrl_ok[start] < 0) {
+                loop_ctrl_ok[start] = ggml_vk_loop_ctrl_block_ok(ctx, graph, start) ? 1 : 0;
+            }
+            return loop_ctrl_ok[start] != 0;
         };
 
         // neither the lookahead nor the view pass may pull a node out of the block
