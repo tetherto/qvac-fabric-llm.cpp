@@ -19,6 +19,33 @@ test fails when one drops the filter. Run the tests with:
 node --test engines/speech/ci/scripts/test/*.test.mjs
 ```
 
+## GPU lane
+
+`speech-gpu-ci.yml` runs the Parakeet and Whisper GPU tests on real devices for
+every change to `ggml/`, `parakeet/`, the Whisper subtree, or the lane itself:
+Metal on the self-hosted Apple runner, Vulkan and CUDA on the self-hosted NVIDIA
+runner, each against a ggml built with only that GPU backend. The CPU lanes never
+reach the GPU graph paths (Parakeet's channels-first depthwise convolution, for
+one), so a ggml change that breaks them only shows up here.
+
+`engines/speech/ci/gpu-lane.json` is the single source for the lane:
+
+- `models`: the q8_0 Parakeet GGUFs (QVAC registry) and `ggml-tiny.en.bin`
+  (pinned Hugging Face revision), each with its sha256.
+  `ci/scripts/stage-gpu-fixtures.mjs` keeps them in the runner's tool cache,
+  re-checks every digest on each run, downloads only missing or mismatched
+  files, and links them into the directory passed as `PARAKEET_TEST_MODEL_DIR`.
+- `suites`: the CTest names and their build targets. `{backend}` expands to the
+  matrix backend, and `backends` limits an entry to the backends it passes on.
+  `ci/scripts/gpu-lane-plan.mjs` prints the tests and targets for one suite and
+  backend. The job builds only those targets and requires every listed test to
+  execute and pass (`parakeet/scripts/run-fixture-tests.py --require`).
+
+A Whisper `whisper-cli` transcription of `jfk.wav` with `ggml-tiny.en.bin` must
+also report the matrix GPU device and the expected text. To add a test, add its
+entry (and any model) to the manifest; the script tests check that each model is
+pinned and that the workflow matrix matches the manifest backends.
+
 Windows builds use Ninja with the x64 MSVC environment and four compile workers.
 Ccache stores compiler outputs separately for each engine; cache keys include the
 ggml pin and commit, with fallbacks to earlier builds of the same engine. Ccache

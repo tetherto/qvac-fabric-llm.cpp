@@ -26,6 +26,7 @@ const ADDON_WORKFLOWS = new Set([
   'speech-whisper-ci.yml',
   'speech-whisper-divergence-guard.yml',
   'speech-engines-cross-ci.yml',
+  'speech-gpu-ci.yml',
   'speech-tts-ci.yml',
   'speech-audiogen-ci.yml',
   'speech-parakeet-ci.yml',
