@@ -27,6 +27,10 @@
 
 static bool compare(const char *, const std::vector<float> &, const std::vector<float> &, double, double);
 
+static void require(bool ok, const std::string & what) {
+    if (!ok) throw std::runtime_error(what);
+}
+
 struct compute_units_guard {
     const char * name = "COSYVOICE_COREML_COMPUTE_UNITS";
     bool present = std::getenv(name) != nullptr;
@@ -79,6 +83,51 @@ static void check_coreml_fit() {
         setenv(units.name, "cpu_and_ane", 1);
         std::filesystem::remove(path);
     }
+}
+
+// The LM and flow-DiT sidecars load on the units resolved once with the
+// stages: explicit options win over COSYVOICE_COREML_COMPUTE_UNITS (an invalid
+// value is ignored, never fatal), with and without a sidecar next to the GGUF.
+static void check_legacy_units() {
+    compute_units_guard units;
+    const auto directory = std::filesystem::path(test_tmpdir()) / ("cosyvoice-legacy-units-" + test_process_tag());
+    std::filesystem::create_directories(directory);
+    struct cleanup {
+        std::filesystem::path path;
+        ~cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } guard{directory};
+    const std::string flow = (directory / "flow.gguf").string(), hift = (directory / "hift.gguf").string();
+    auto legacy = [&](const tts_cpp::CoremlOptions & o) -> std::optional<std::string> {
+        const auto stages = cosyvoice_coreml_stages::create(flow, hift, o, false, false);
+        return stages ? stages->legacy_units() : std::nullopt;
+    };
+    tts_cpp::CoremlOptions cpu_only;
+    cpu_only.compute_units = "cpu_only";
+    for (const bool sidecar : {false, true}) {
+        if (sidecar) std::filesystem::create_directory(tts_cpp::detail::coreml_sidecar_path(flow, ""));
+        const std::string with = sidecar ? " with a sidecar" : " without a sidecar";
+        setenv(units.name, "not-a-unit", 1);
+#ifdef TTS_CPP_USE_COREML
+        require(legacy(cpu_only) == std::optional<std::string>("cpu_only"),
+                "explicit cpu_only over an invalid environment value" + with);
+        require(!cosyvoice_coreml::load_with_units(flow, "", "cpu_only"),
+                "an explicit-units load reads no environment" + with);
+        setenv(units.name, "all", 1);
+        require(legacy(cpu_only) == std::optional<std::string>("cpu_only"), "explicit cpu_only over all" + with);
+        require(legacy({}) == std::optional<std::string>("all"), "the environment's units when none is explicit" + with);
+        setenv(units.name, "disabled", 1);
+        require(!legacy({}), "the legacy disabled value turns the sidecars off" + with);
+        tts_cpp::CoremlOptions on;
+        on.use = tts_cpp::CoremlOptions::Use::automatic;
+        require(legacy(on) == std::optional<std::string>("cpu_and_ane"), "an explicit use wins over disabled" + with);
+#else
+        require(!legacy(cpu_only), "no legacy sidecar without Core ML" + with);
+#endif
+    }
+    std::cout << "legacy sidecars: units resolved once, explicit options over the environment\n";
 }
 
 static std::vector<int> generate_lm(model_ctx & model, const std::vector<int> & text, int steps) {
@@ -284,10 +333,6 @@ static std::vector<float> native_lm_logits(const std::string & path, const std::
 
 // ---- the front-end, F0 and HiFT stages on the shared runtime -----------------
 
-static void require(bool ok, const std::string & what) {
-    if (!ok) throw std::runtime_error(what);
-}
-
 // A fake model's retire counter, as the shared runtime's binding would see it.
 struct retire_probe {
     std::shared_ptr<int> count = std::make_shared<int>(0);
@@ -436,6 +481,50 @@ static void check_f0_redo(const std::string & gguf) {
                 std::memcmp(redone.data(), reference.data(), redone.size() * sizeof(float)) == 0,
             "the F0 unit redone on ggml equals the ggml unit bit for bit");
     std::cout << "F0 redo: a failed prediction is retired and the unit redone on ggml, bit-equal\n";
+}
+
+// The HiFT decoder's model is taken once, after the F0 prediction, the
+// excitation and the source STFT and right before the decode: a sidecar that
+// becomes ready while the source is prepared serves that same decode (a
+// twin of the HiFT template's reference manifest; fake Core ML models).
+static void check_hift_acquire(const std::string & gguf) {
+    auto hift = cosyvoice_load_gguf(gguf);
+    struct cleanup {
+        model_ctx & m;
+        ~cleanup() { cosyvoice_free(m); }
+    } guard{hift};
+    const int frames = 8, source = frames * 120 + 1;
+    const std::map<std::string, std::vector<int64_t>> f0_dims = {{"mel", {1, 80, frames}}, {"f0", {1, frames}}};
+    const std::map<std::string, std::vector<int64_t>> hift_dims = {
+        {"mel", {1, 80, frames}}, {"source_stft", {1, 18, source}}, {"spec", {1, 18, source}}};
+    auto f0_done = std::make_shared<bool>(false);
+    auto f0_fill = filling_predict(f0_dims, 120.0f);
+    retire_probe probe;
+    hift.coreml_f0 = cosyvoice_coreml::fake(
+        f0_dims,
+        [f0_done, f0_fill](const char * const * in_names, const float * const * in, int n_in, const char * const * names,
+                           float * const * out, int n) {
+            *f0_done = true;  // the source is prepared from here on
+            return f0_fill(in_names, in, n_in, names, out, n);
+        },
+        "coreml-ane", probe.binding(false));
+    auto decoder = cosyvoice_coreml::fake(hift_dims, filling_predict(hift_dims, 0.0f), "coreml-ane", probe.binding(false));
+    int acquisitions = 0;
+    bool after_f0 = false;
+    // The slot becomes ready while the source is prepared: before the F0
+    // prediction it has no model.
+    hift.acquire_decoder = [&]() -> std::shared_ptr<cosyvoice_coreml> {
+        ++acquisitions;
+        after_f0 = *f0_done;
+        return *f0_done ? decoder : nullptr;
+    };
+    std::vector<float> mel(80 * frames, -4.0f);
+    const auto wav = cosyvoice_hift_synth(hift, mel, frames, 42);
+    require(acquisitions == 1 && after_f0, "the decoder is acquired once, after the source is prepared");
+    require(decoder->predictions() == 1 && hift.coreml == decoder,
+            "a decoder ready during source preparation serves that same decode");
+    require(wav.size() == (size_t) frames * 480, "the decode's waveform");
+    std::cout << "HiFT acquisition: taken once right before the decode, after the source STFT\n";
 }
 
 // ---- memory schedule attribution (per stage) ---------------------------------------------
@@ -654,6 +743,27 @@ static void generated_gates(const std::string & dir, const std::string & cache) 
             "a call before the sidecars are ready runs on ggml (coreml_pending)");
     require(max_abs_diff(pending.pcm, ggml.pcm) <= 1e-6,
             "a pending call equals the Core ML-off output (max diff " + std::to_string(max_abs_diff(pending.pcm, ggml.pcm)) + ")");
+    // At the generated HiFT's width while it is still prepared (the last and
+    // slowest in the queue): one frame wider runs on ggml and is not pending;
+    // at the width the call is pending (or, if the sidecar became ready
+    // during the bounded wait, served).
+    const std::string hift_gguf = dir + "/cosyvoice3-hift-f32.gguf";
+    const int f0_width = cosyvoice_generated_capacity(cosyvoice_stage::f0);
+    {
+        tts_cpp::CoremlOptions bo;
+        bo.cache_dir = cache;
+        bo.prewarm = tts_cpp::CoremlOptions::Prewarm::none;
+        auto boundary = cosyvoice_coreml_stages::create(dir + "/cosyvoice3-flow-f32.gguf", hift_gguf, bo, true, false);
+        const int width = cosyvoice_generated_capacity(cosyvoice_stage::hift);
+        const std::string source = cosyvoice_source_identity(hift_gguf);
+        const bool was_ready = status_state(boundary->status_json(), "hift") == "ready";
+        const cosyvoice_stage_call wide = boundary->acquire(cosyvoice_stage::hift, width + 1, nullptr, source);
+        require(!wide.model && !wide.pending, "a unit wider than the generated HiFT runs on ggml, not pending");
+        const cosyvoice_stage_call at = boundary->acquire(cosyvoice_stage::hift, width, nullptr, source);
+        require(was_ready || at.pending || at.model,
+                "a unit at the generated HiFT's width is pending while the sidecar is prepared");
+        if (!was_ready && at.pending) std::cout << "width boundary: at the width pending, one wider not pending\n";
+    }
     require(engine.coreml_wait(-1), "every generated sidecar becomes ready: " + engine.coreml_status());
     const std::string status = engine.coreml_status();
     for (const char * stage : {"frontend", "f0", "hift"}) {
@@ -689,7 +799,8 @@ static void generated_gates(const std::string & dir, const std::string & cache) 
     ggml_backend_cpu_set_n_threads(flow.backend, 8);
     int frames = 0, coreml_frames = 0;
     const auto mel = cosyvoice_flow_run(flow, prompt, tokens, features, features.size() / 80, embedding, frames);
-    const cosyvoice_stage_call fe = stages->acquire(cosyvoice_stage::frontend, (int) (prompt.size() + tokens.size()), nullptr);
+    const cosyvoice_stage_call fe = stages->acquire(cosyvoice_stage::frontend, (int) (prompt.size() + tokens.size()), nullptr,
+                                                    cosyvoice_source_identity(dir + "/cosyvoice3-flow-f32.gguf"));
     flow.coreml_frontend = fe.model;
     const auto mel_coreml = cosyvoice_flow_run(flow, prompt, tokens, features, features.size() / 80, embedding, coreml_frames);
     require(fe.model && fe.model->predictions() == 1, "the generated front-end ran");
@@ -701,8 +812,9 @@ static void generated_gates(const std::string & dir, const std::string & cache) 
     ggml_backend_cpu_set_n_threads(hift.backend, 8);
     const auto f0 = cosyvoice_hift_f0(hift, mel, frames);
     const auto wav = cosyvoice_hift_synth(hift, mel, frames, 42, nullptr, &f0);
-    const cosyvoice_stage_call f0_call = stages->acquire(cosyvoice_stage::f0, frames, nullptr);
-    const cosyvoice_stage_call hift_call = stages->acquire(cosyvoice_stage::hift, frames, nullptr);
+    const std::string hift_source = cosyvoice_source_identity(dir + "/cosyvoice3-hift-f32.gguf");
+    const cosyvoice_stage_call f0_call = stages->acquire(cosyvoice_stage::f0, frames, nullptr, hift_source);
+    const cosyvoice_stage_call hift_call = stages->acquire(cosyvoice_stage::hift, frames, nullptr, hift_source);
     hift.coreml_f0 = f0_call.model;
     const auto f0_coreml = cosyvoice_hift_f0(hift, mel, frames);
     passed = compare("f0 (generated)", f0, f0_coreml, 0.9999, 5.0) && passed;
@@ -710,13 +822,140 @@ static void generated_gates(const std::string & dir, const std::string & cache) 
     const auto wav_coreml = cosyvoice_hift_synth(hift, mel, frames, 42, nullptr, &f0);
     require(f0_call.model && hift_call.model && f0_call.model->predictions() == 1 && hift_call.model->predictions() == 1,
             "the generated F0 and HiFT ran");
+    require(fe.model->dimensions("token_ids") ==
+                    std::vector<int64_t>{1, cosyvoice_generated_capacity(cosyvoice_stage::frontend)} &&
+                f0_call.model->dimensions("mel") == std::vector<int64_t>{1, 80, f0_width} &&
+                hift_call.model->dimensions("mel") ==
+                    std::vector<int64_t>{1, 80, cosyvoice_generated_capacity(cosyvoice_stage::hift)},
+            "the generated sidecars' widths are the ones acquire() checks");
+    {
+        const cosyvoice_stage_call at = stages->acquire(cosyvoice_stage::f0, f0_width, nullptr, hift_source);
+        const cosyvoice_stage_call wide = stages->acquire(cosyvoice_stage::f0, f0_width + 1, nullptr, hift_source);
+        require(at.model && !wide.model && !wide.pending,
+                "once ready, a unit at the F0 width runs on Core ML and one frame wider on ggml, not pending");
+    }
     passed = compare("hift (generated, pinned F0)", wav, wav_coreml, 0.999, 0.01) && passed;
     hift.coreml.reset();
     hift.coreml_f0.reset();
     cosyvoice_free(hift);
     require(passed, "generated stage parity");
+
+    // A ready generated sidecar never serves a call that loaded another file:
+    // stages on a copy of the HiFT GGUF adopt the cached artifacts, then the
+    // copy is replaced by another file of the same geometry.
+    {
+        const fs::path swap = fs::path(cache).parent_path() / ("cosyvoice-swap-" + test_process_tag());
+        fs::remove_all(swap);
+        fs::create_directories(swap);
+        const std::string copy = (swap / "cosyvoice3-hift-f32.gguf").string();
+        fs::copy_file(dir + "/cosyvoice3-hift-f32.gguf", copy);
+        auto copied = cosyvoice_coreml_stages::create(dir + "/cosyvoice3-flow-f32.gguf", copy, opts, true, false);
+        require(copied->wait(-1, nullptr, 0), "stages on a copy of the HiFT GGUF are ready");
+        const cosyvoice_stage_call same =
+            copied->acquire(cosyvoice_stage::hift, frames, nullptr, cosyvoice_source_identity(copy));
+        require(same.model != nullptr, "a call that loaded the sidecar's own file runs on Core ML");
+        fs::copy_file(dir + "/cosyvoice3-hift-f32.gguf", copy + ".new");
+        fs::rename(copy + ".new", copy);
+        for (cosyvoice_stage s : {cosyvoice_stage::f0, cosyvoice_stage::hift}) {
+            const cosyvoice_stage_call other = copied->acquire(s, frames, nullptr, cosyvoice_source_identity(copy));
+            require(!other.model && !other.pending, std::string(cosyvoice_stage_name(s)) +
+                                                        ": a ready sidecar does not serve a call that loaded the "
+                                                        "replacement GGUF");
+        }
+        copied.reset();
+        std::error_code ec;
+        fs::remove_all(swap, ec);
+    }
     std::cout << "generated: pending call equals ggml, every stage generated and ready, parity at the stage gates, "
                  "cached adoption\n";
+}
+
+// A generated sidecar serves a unit only when the call loaded the file the
+// sidecar is generated from: once the GGUF at the path is replaced by another
+// one of the same geometry, the unit runs on ggml without requesting the
+// slot (not pending), and fails under strict. Hermetic: nothing is requested,
+// so nothing is generated (twins of the templates' reference manifests).
+// Returns false (skipped) when this host plans no generated route.
+static bool check_source_identity(const std::string & flow_twin, const std::string & hift_twin) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(test_tmpdir()) / ("cosyvoice-source-identity-" + test_process_tag());
+    fs::remove_all(dir);
+    fs::create_directories(dir / "cache");
+    struct cleanup {
+        fs::path path;
+        ~cleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } guard{dir};
+    const std::string flow = (dir / "flow.gguf").string(), hift = (dir / "hift.gguf").string();
+    fs::copy_file(flow_twin, flow);
+    fs::copy_file(hift_twin, hift);
+    tts_cpp::CoremlOptions o;
+    o.cache_dir = (dir / "cache").string();
+    o.prewarm = tts_cpp::CoremlOptions::Prewarm::none;
+    auto stages = cosyvoice_coreml_stages::create(flow, hift, o, true, false);
+    for (const cosyvoice_stage_route & r : stages->plan().stages) {
+        if (r.route != "generate") {
+            std::cout << "source identity: no generated route here (" << r.state << " " << r.reason << "), skipped\n";
+            return false;
+        }
+    }
+    const std::string before = cosyvoice_source_identity(hift);
+    require(!before.empty(), "the identity of a readable file");
+    // Replaced atomically by a file of the same geometry (here the same bytes).
+    fs::copy_file(hift_twin, hift + ".new");
+    fs::rename(hift + ".new", hift);
+    const std::string after = cosyvoice_source_identity(hift);
+    require(!after.empty() && after != before, "a replaced file has another identity");
+    for (cosyvoice_stage s : {cosyvoice_stage::f0, cosyvoice_stage::hift}) {
+        const cosyvoice_stage_call call = stages->acquire(s, 100, nullptr, after);
+        require(!call.model && !call.pending, std::string(cosyvoice_stage_name(s)) +
+                                                  ": a call that loaded the replacement runs on ggml, not pending");
+        require(status_state(stages->status_json(), cosyvoice_stage_name(s)) == "idle",
+                std::string(cosyvoice_stage_name(s)) + ": the slot is not requested for that call: " +
+                    stages->status_json());
+    }
+    const cosyvoice_stage_call during =
+        stages->acquire(cosyvoice_stage::hift, 100, nullptr, cosyvoice_loaded_identity(before, after));
+    require(!during.model && !during.pending, "a file replaced during the call's load runs on ggml");
+    require(cosyvoice_loaded_identity(after, after) == after, "an unchanged file keeps its identity across the load");
+    // A unit wider than a generated sidecar is known before acquiring: it
+    // runs on ggml at once, not pending, the slot not requested; a unit at
+    // the width is pending (and requests the slot).
+    const std::string flow_source = cosyvoice_source_identity(flow);
+    for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) {
+        const auto s = static_cast<cosyvoice_stage>(i);
+        const cosyvoice_stage_call wide =
+            stages->acquire(s, cosyvoice_generated_capacity(s) + 1, nullptr, i == 0 ? flow_source : after);
+        require(!wide.model && !wide.pending && status_state(stages->status_json(), cosyvoice_stage_name(s)) == "idle",
+                std::string(cosyvoice_stage_name(s)) + ": a unit wider than the generated sidecar runs on ggml, "
+                                                        "not pending: " + stages->status_json());
+    }
+
+    o.use = tts_cpp::CoremlOptions::Use::require;
+    auto strict = cosyvoice_coreml_stages::create(flow, hift, o, true, false);
+    fs::copy_file(hift_twin, hift + ".new");
+    fs::rename(hift + ".new", hift);
+    bool threw = false;
+    try {
+        strict->acquire(cosyvoice_stage::hift, 100, nullptr, cosyvoice_source_identity(hift));
+    } catch (const std::runtime_error & e) {
+        threw = std::string(e.what()).find("generated from another file") != std::string::npos;
+    }
+    require(threw, "under strict a call that loaded another file fails");
+    threw = false;
+    try {
+        strict->acquire(cosyvoice_stage::f0, cosyvoice_generated_capacity(cosyvoice_stage::f0) + 1, nullptr,
+                        cosyvoice_source_identity(hift));
+    } catch (const std::runtime_error & e) {
+        threw = std::string(e.what()).find("is wider than") != std::string::npos;
+    }
+    require(threw && status_state(strict->status_json(), "f0") == "idle",
+            "under strict a unit wider than the generated sidecar fails at once");
+    std::cout << "source identity and width: a replaced GGUF or a wider unit runs on ggml (not pending), strict "
+                 "fails\n";
+    return true;
 }
 
 static std::string host_chip() {
@@ -833,6 +1072,8 @@ static void memory_schedule(const std::string & dir, const std::string & cache_d
     const auto t0 = std::chrono::steady_clock::now();
     auto stages = cosyvoice_coreml_stages::create(flow_gguf, hift_gguf, opts, true, false);
     watched.store(stages.get());
+    const std::string flow_source = cosyvoice_source_identity(flow_gguf);
+    const std::string hift_source = cosyvoice_source_identity(hift_gguf);
     int ggml_calls = 0, coreml_calls[COSYVOICE_STAGE_COUNT] = {0, 0, 0};
     // ggml alone while the construction group prepares, loads and warms the
     // three stages in pipeline order, so each stage's phases overlap inference
@@ -843,11 +1084,11 @@ static void memory_schedule(const std::string & dir, const std::string & cache_d
         ++ggml_calls;
     }
     while (std::chrono::steady_clock::now() - t0 < std::chrono::minutes(5)) {
-        const cosyvoice_stage_call fe = stages->acquire(cosyvoice_stage::frontend, (int) tokens.size(), nullptr);
+        const cosyvoice_stage_call fe = stages->acquire(cosyvoice_stage::frontend, (int) tokens.size(), nullptr, flow_source);
         std::vector<float> mu, spks;
         if (fe.model && cosyvoice_coreml_frontend(fe.model, tokens, speaker, mu, spks)) ++coreml_calls[0];
-        const cosyvoice_stage_call f0 = stages->acquire(cosyvoice_stage::f0, frames, nullptr);
-        const cosyvoice_stage_call hc = stages->acquire(cosyvoice_stage::hift, frames, nullptr);
+        const cosyvoice_stage_call f0 = stages->acquire(cosyvoice_stage::f0, frames, nullptr, hift_source);
+        const cosyvoice_stage_call hc = stages->acquire(cosyvoice_stage::hift, frames, nullptr, hift_source);
         hift.coreml_f0 = f0.model;
         hift.coreml = hc.model;
         cosyvoice_hift_synth(hift, mel, frames, 42);
@@ -922,7 +1163,8 @@ int main(int argc, char ** argv) {
         if (argc == 2 && (std::string(argv[1]) == "--stages-fixture" ||
                           std::string(argv[1]) == "--lm-fixture" ||
                           std::string(argv[1]) == "--routing-fixture")) return 77;
-        if (argc == 4 && (std::string(argv[1]) == "--generated" || std::string(argv[1]) == "--memory-schedule")) {
+        if (argc == 4 && (std::string(argv[1]) == "--generated" || std::string(argv[1]) == "--memory-schedule" ||
+                          std::string(argv[1]) == "--source-identity")) {
             std::cerr << "SKIP: built without TTS_CPP_COREML\n";
             return 77;
         }
@@ -935,7 +1177,14 @@ int main(int argc, char ** argv) {
             memory_schedule(argv[2], argv[3]);
             return 0;
         }
+        if (argc == 4 && std::string(argv[1]) == "--source-identity") {
+            return check_source_identity(argv[2], argv[3]) ? 0 : 77;
+        }
 #endif
+        if (argc == 3 && std::string(argv[1]) == "--hift-acquire") {
+            check_hift_acquire(argv[2]);
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--f0-redo") {
             check_f0_redo(argv[2]);
             return 0;
@@ -1039,6 +1288,7 @@ int main(int argc, char ** argv) {
             return 0;
         }
         check_coreml_fit();
+        check_legacy_units();
         check_unavailable_stages();
         check_stage_retire_seam();
         check_memory_schedule_attribution();

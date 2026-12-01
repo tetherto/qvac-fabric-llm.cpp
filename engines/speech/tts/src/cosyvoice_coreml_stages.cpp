@@ -55,6 +55,18 @@ const char * cosyvoice_stage_suffix(cosyvoice_stage s) {
     return "";
 }
 
+int cosyvoice_generated_capacity(cosyvoice_stage s) {
+    // The templates' input widths: cosyvoice3-frontend-f1024 token_ids
+    // [1, 512], cosyvoice3-hift-f0-m512 and cosyvoice3-hift-m512 mel
+    // [1, 80, 512].
+    switch (s) {
+        case cosyvoice_stage::frontend: return 512;
+        case cosyvoice_stage::f0: return 512;
+        case cosyvoice_stage::hift: return 512;
+    }
+    return 0;
+}
+
 std::string cosyvoice_merge_label(const std::string & acc, const std::string & next) {
     if (acc.empty() || acc == next) return next;
     return COSYVOICE_MIXED_LABEL;
@@ -340,6 +352,11 @@ planned_stage plan_stage(cosyvoice_stage s, const std::string & gguf, const pcm:
     return out;
 }
 
+std::string identity_of(const pcm::SourceStat & st) {
+    return std::to_string(st.dev) + ":" + std::to_string(st.ino) + ":" + std::to_string(st.size) + ":" +
+           std::to_string(st.mtime_ns);
+}
+
 const std::string & stage_gguf(cosyvoice_stage s, const std::string & flow, const std::string & hift) {
     return s == cosyvoice_stage::frontend ? flow : hift;
 }
@@ -382,12 +399,20 @@ bool cosyvoice_coreml_enabled(const tts_cpp::CoremlOptions & options) {
     return resolve(options).enabled();
 }
 
+std::string cosyvoice_source_identity(const std::string & path) {
+    pcm::SourceStat st;
+    return pcm::generation::source_stat(path, st) ? identity_of(st) : std::string();
+}
+
 struct cosyvoice_coreml_stages::impl {
     pcm::Resolved resolved;
     planned_stage stages[COSYVOICE_STAGE_COUNT];
     cosyvoice_coreml_plan plan;
     std::shared_ptr<pcm::Manager> manager;
     std::shared_ptr<pcm::Slot> slots[COSYVOICE_STAGE_COUNT];
+    // Generated routes: the identity of the GGUF the sidecar is generated
+    // from (sampled at construction; "" when it could not be read).
+    std::string source_identity[COSYVOICE_STAGE_COUNT];
     pcm::SlotStatus none_status[COSYVOICE_STAGE_COUNT];
     std::shared_ptr<pcm::Group> construction;
     std::mutex mu;  // guards `prewarms`
@@ -466,9 +491,14 @@ std::shared_ptr<cosyvoice_coreml_stages> cosyvoice_coreml_stages::create(const s
             // The engine reads the GGUF again for every synthesis (each stage's
             // weights load per call), so the identity is the file at the path
             // when the engine is made: prepare fails with source_changed when
-            // the path names another file by then, and the stage stays on ggml.
+            // the path names another file by then, and acquire() serves a
+            // call only when the call loaded that same file.
             pcm::SourceStat source;
-            if (!pcm::generation::source_stat(ps.gguf, source)) source.changed = true;
+            if (pcm::generation::source_stat(ps.gguf, source)) {
+                p->source_identity[i] = identity_of(source);
+            } else {
+                source.changed = true;
+            }
             spec.tmpl = c.tmpl;
             spec.prepare = pcm::generation::prepare_request(c, source, p->resolved);
             spec.prepare_fn = &pcm::generation::prepare;
@@ -503,11 +533,37 @@ std::shared_ptr<cosyvoice_coreml_stages> cosyvoice_coreml_stages::create(const s
 cosyvoice_coreml_stages::cosyvoice_coreml_stages(std::unique_ptr<impl> p) : p_(std::move(p)) {}
 cosyvoice_coreml_stages::~cosyvoice_coreml_stages() = default;
 
-cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage s, int frames, const std::atomic<bool> * cancel) {
+cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage s, int frames, const std::atomic<bool> * cancel,
+                                                     const std::string & loaded_source) {
     cosyvoice_stage_call call;
     const int i = static_cast<int>(s);
     const std::shared_ptr<pcm::Slot> & slot = p_->slots[i];
     if (!slot) return call;
+    // A generated sidecar has a fixed width: a wider unit can never run on
+    // it, so it runs on ggml now, without requesting or waiting for the slot.
+    if (p_->stages[i].plan.route == pcm::Route::generate && frames > cosyvoice_generated_capacity(s)) {
+        if (p_->resolved.strict()) {
+            throw std::runtime_error(std::string("cosyvoice: the Core ML ") + cosyvoice_stage_name(s) +
+                                     " sidecar cannot serve this call (" + std::to_string(frames) +
+                                     " is wider than its " + std::to_string(cosyvoice_generated_capacity(s)) +
+                                     "); Core ML strict policy is enabled (use = require / COSYVOICE_COREML_STRICT)");
+        }
+        return call;
+    }
+    // A generated sidecar holds the weights of the file it was generated
+    // from; a call that loaded another file (the checkpoint was replaced at
+    // the same path) runs on ggml, without requesting the slot.
+    if (p_->stages[i].plan.route == pcm::Route::generate &&
+        (loaded_source.empty() || loaded_source != p_->source_identity[i])) {
+        if (p_->resolved.strict()) {
+            throw std::runtime_error(std::string("cosyvoice: the Core ML ") + cosyvoice_stage_name(s) +
+                                     " sidecar cannot serve this call (it is generated from another file than " +
+                                     p_->stages[i].gguf +
+                                     " holds now); Core ML strict policy is enabled (use = require / "
+                                     "COSYVOICE_COREML_STRICT)");
+        }
+        return call;
+    }
     const int64_t budget_ms = std::max<int64_t>(
         GGML_FLOOR_MS, (int64_t) (GGML_MS_PER_FRAME[i] * (double) std::max(frames, 0)));
     const auto deadline = pcm::Clock::now() + std::chrono::milliseconds(budget_ms);
@@ -533,6 +589,10 @@ cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage s, int fra
 }
 
 bool cosyvoice_coreml_stages::strict() const { return p_->resolved.strict(); }
+std::optional<std::string> cosyvoice_coreml_stages::legacy_units() const {
+    if (!p_->resolved.enabled()) return std::nullopt;
+    return std::string(pcm::to_string(p_->resolved.units_or(*pcm::parse_compute_units(DEFAULT_UNITS))));
+}
 const cosyvoice_coreml_plan & cosyvoice_coreml_stages::plan() const { return p_->plan; }
 bool cosyvoice_coreml_stages::active(cosyvoice_stage s) const { return p_->slots[static_cast<int>(s)] != nullptr; }
 
@@ -647,8 +707,13 @@ std::shared_ptr<cosyvoice_coreml_stages> cosyvoice_coreml_stages::create(const s
 
 cosyvoice_coreml_stages::cosyvoice_coreml_stages(std::unique_ptr<impl> p) : p_(std::move(p)) {}
 cosyvoice_coreml_stages::~cosyvoice_coreml_stages() = default;
-cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage, int, const std::atomic<bool> *) { return {}; }
+std::string cosyvoice_source_identity(const std::string &) { return {}; }
+cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage, int, const std::atomic<bool> *,
+                                                     const std::string &) {
+    return {};
+}
 bool cosyvoice_coreml_stages::strict() const { return false; }
+std::optional<std::string> cosyvoice_coreml_stages::legacy_units() const { return std::nullopt; }
 const cosyvoice_coreml_plan & cosyvoice_coreml_stages::plan() const { return p_->plan; }
 bool cosyvoice_coreml_stages::active(cosyvoice_stage) const { return false; }
 std::string cosyvoice_coreml_stages::status_json() const { return "{}"; }

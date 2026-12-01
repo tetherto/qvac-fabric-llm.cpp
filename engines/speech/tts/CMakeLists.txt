@@ -1601,6 +1601,11 @@ if (TTS_CPP_BUILD_TESTS)
         add_test(NAME test-cosyvoice-coreml-f0-redo COMMAND test-cosyvoice-coreml --f0-redo "${_cosy_hift_twin}")
         set_tests_properties(test-cosyvoice-coreml-f0-redo PROPERTIES LABELS "unit"
                              FIXTURES_REQUIRED cosyvoice-hift-twin)
+        # The HiFT decoder is acquired right before the decode, after the
+        # source STFT, so a sidecar ready by then serves that decode.
+        add_test(NAME test-cosyvoice-coreml-hift-acquire COMMAND test-cosyvoice-coreml --hift-acquire "${_cosy_hift_twin}")
+        set_tests_properties(test-cosyvoice-coreml-hift-acquire PROPERTIES LABELS "unit"
+                             FIXTURES_REQUIRED cosyvoice-hift-twin)
     endif()
 
     # The front-end, F0 and HiFT Core ML routes never read the cache, so fit
@@ -1629,6 +1634,12 @@ if (TTS_CPP_BUILD_TESTS)
                          --seed 1 --types f32 -o "${_cosy_flow_twin}")
         set_tests_properties(test-cosyvoice-frontend-twin PROPERTIES LABELS "unit"
                              FIXTURES_SETUP cosyvoice-frontend-twin)
+        # A generated sidecar serves only calls that loaded the file it was
+        # generated from (a GGUF replaced at the same path runs on ggml).
+        add_test(NAME test-cosyvoice-coreml-source-identity
+                 COMMAND test-cosyvoice-coreml --source-identity "${_cosy_flow_twin}" "${_cosy_hift_twin}")
+        set_tests_properties(test-cosyvoice-coreml-source-identity PROPERTIES LABELS "unit" SKIP_RETURN_CODE 77
+                             FIXTURES_REQUIRED "cosyvoice-frontend-twin;cosyvoice-hift-twin")
         add_test(NAME test-cosyvoice-fit-stable
                  COMMAND test-cosyvoice-fit-stable --flow "${_cosy_flow_twin}" --hift "${_cosy_hift_twin}")
         set_tests_properties(test-cosyvoice-fit-stable PROPERTIES LABELS "unit"

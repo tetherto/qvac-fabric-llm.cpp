@@ -24,6 +24,7 @@
 #include "cosyvoice_coreml.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -107,6 +108,11 @@ struct model_ctx {
     std::shared_ptr<cosyvoice_coreml> coreml;
     std::shared_ptr<cosyvoice_coreml> coreml_frontend;
     std::shared_ptr<cosyvoice_coreml> coreml_f0;
+    // HiFT: when set, cosyvoice_hift_synth takes the decoder's Core ML model
+    // (into `coreml`) from it once, after the F0, excitation and source STFT
+    // and right before the decode, so a sidecar that became ready meanwhile
+    // serves this decode.
+    std::function<std::shared_ptr<cosyvoice_coreml>()> acquire_decoder;
 };
 
 // Load a GGUF into a resident model_ctx (all tensors materialised).

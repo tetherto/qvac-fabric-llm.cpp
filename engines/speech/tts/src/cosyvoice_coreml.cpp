@@ -46,7 +46,6 @@ void require_finite(const float * values, const std::vector<int64_t> & shape) {
 
 bool cosyvoice_coreml::has_sidecar(const std::string & gguf, const std::string & suffix) {
 #ifdef TTS_CPP_USE_COREML
-    if (units_env_disabled()) return false;
     return tts_cpp::detail::coreml_sidecar_exists(tts_cpp::detail::coreml_sidecar_path(gguf, suffix));
 #else
     (void) gguf;
@@ -62,9 +61,20 @@ std::shared_ptr<cosyvoice_coreml> cosyvoice_coreml::load(const std::string & ggu
     if (units && std::string(units) != "cpu_only" && std::string(units) != "cpu_and_ane" &&
         std::string(units) != "cpu_and_gpu" && std::string(units) != "all")
         throw std::invalid_argument("cosyvoice: invalid COSYVOICE_COREML_COMPUTE_UNITS");
+    return load_with_units(gguf, suffix, units ? units : "cpu_and_ane");
+#else
+    (void) gguf;
+    (void) suffix;
+    return {};
+#endif
+}
+
+std::shared_ptr<cosyvoice_coreml> cosyvoice_coreml::load_with_units(const std::string & gguf, const std::string & suffix,
+                                                                    const std::string & units) {
+#ifdef TTS_CPP_USE_COREML
     const auto path = tts_cpp::detail::coreml_sidecar_path(gguf, suffix);
     if (!has_sidecar(gguf, suffix)) return {};
-    auto * model = moss_coreml_load(path.c_str(), units ? units : "cpu_and_ane");
+    auto * model = moss_coreml_load(path.c_str(), units.c_str());
     if (!model) {
         std::fprintf(stderr, "cosyvoice: Core ML model unavailable, retaining ggml: %s\n", path.c_str());
         return {};
@@ -76,6 +86,7 @@ std::shared_ptr<cosyvoice_coreml> cosyvoice_coreml::load(const std::string & ggu
 #else
     (void) gguf;
     (void) suffix;
+    (void) units;
     return {};
 #endif
 }

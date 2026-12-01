@@ -267,10 +267,6 @@ struct Engine::Impl {
                                              : "transcript given: zero-shot mode");
         }
 
-        if (cosyvoice_coreml_enabled(opts.coreml)) {
-            coreml_lm = cosyvoice_coreml::load(llm_path_);
-            coreml_flow = cosyvoice_coreml::load(flow_path_);
-        }
         // Fit's memory-degrade: with a budget, Core ML is dropped when only the
         // ggml verdict fits, for the workload and headroom the caller's fit
         // assessed. The other stages load per synthesis, so this reads the
@@ -297,6 +293,14 @@ struct Engine::Impl {
 #endif
         coreml_stages = cosyvoice_coreml_stages::create(flow_path_, hift_path_, opts.coreml,
                                                         opts.coreml_ignore_prebuilt, degrade);
+        // The LM and flow-DiT sidecars load now, on the units resolved once
+        // with the stages (the explicit options over the environment).
+        if (coreml_stages) {
+            if (const std::optional<std::string> units = coreml_stages->legacy_units()) {
+                coreml_lm = cosyvoice_coreml::load_with_units(llm_path_, "", *units);
+                coreml_flow = cosyvoice_coreml::load_with_units(flow_path_, "", *units);
+            }
+        }
         backend_guard.armed = false;
     }
 
@@ -314,9 +318,10 @@ struct Engine::Impl {
     // Full text -> 24 kHz PCM pipeline.  `instruct` is the already-resolved
     // bare instruction ("" = zero-shot).  `tmg` / `out_tokens` are optional.
     // One stage unit's Core ML model, acquired at the unit's start.
-    cosyvoice_stage_call acquire(cosyvoice_stage s, int frames, SynthesisResult * res) {
+    cosyvoice_stage_call acquire(cosyvoice_stage s, int frames, const std::string & loaded_source,
+                                 SynthesisResult * res) {
         if (!coreml_stages) return {};
-        cosyvoice_stage_call call = coreml_stages->acquire(s, frames, &cancel_flag);
+        cosyvoice_stage_call call = coreml_stages->acquire(s, frames, &cancel_flag, loaded_source);
         if (res && call.pending) res->coreml_pending = true;
         return call;
     }
@@ -427,14 +432,20 @@ struct Engine::Impl {
         int mel_len = 0;
         std::vector<float> mel;
         {
+            // The identity of the file these weights came from: a generated
+            // front-end serves this call only when it was generated from it.
+            const std::string flow_before = cosyvoice_source_identity(flow_path_);
             model_ctx flow_m = cosyvoice_load_gguf(flow_path_, backend);
             ModelGuard flow_guard(flow_m);
+            const std::string flow_source =
+                cosyvoice_loaded_identity(flow_before, cosyvoice_source_identity(flow_path_));
             flow_m.n_threads = opts.n_threads;
             flow_m.coreml = coreml_flow;
             // The front-end's unit is this flow call: its model is taken once,
             // here, and held until the call returns.
-            const cosyvoice_stage_call frontend = acquire(
-                cosyvoice_stage::frontend, (int) (voice_prompt_token.size() + speech_tokens.size()), res);
+            const cosyvoice_stage_call frontend =
+                acquire(cosyvoice_stage::frontend, (int) (voice_prompt_token.size() + speech_tokens.size()),
+                        flow_source, res);
             flow_m.coreml_frontend = frontend.model;
             mel = cosyvoice_flow_run(
                 flow_m, voice_prompt_token, speech_tokens,
@@ -445,15 +456,23 @@ struct Engine::Impl {
 
         // Stage 3 — CausalHiFT vocoder: mel -> 24 kHz PCM.
         {
+            const std::string hift_before = cosyvoice_source_identity(hift_path_);
             model_ctx hift_m = cosyvoice_load_gguf(hift_path_, backend);
             ModelGuard hift_guard(hift_m);
+            const std::string hift_source =
+                cosyvoice_loaded_identity(hift_before, cosyvoice_source_identity(hift_path_));
             hift_m.n_threads = opts.n_threads;
-            // The F0 and HiFT units are this vocoder call: both models are
-            // taken once, here, and held until it returns.
-            const cosyvoice_stage_call f0 = acquire(cosyvoice_stage::f0, mel_len, res);
-            const cosyvoice_stage_call hift = acquire(cosyvoice_stage::hift, mel_len, res);
-            hift_m.coreml = hift.model;
+            // The F0 unit is this call's F0 prediction, taken here at its
+            // start; the HiFT unit is its decode, taken once right before the
+            // decode (after the excitation and source STFT). Both are held
+            // until the call returns.
+            const cosyvoice_stage_call f0 = acquire(cosyvoice_stage::f0, mel_len, hift_source, res);
+            cosyvoice_stage_call hift;
             hift_m.coreml_f0 = f0.model;
+            hift_m.acquire_decoder = [&] {
+                hift = acquire(cosyvoice_stage::hift, mel_len, hift_source, res);
+                return hift.model;
+            };
             std::vector<float> pcm = cosyvoice_hift_synth(hift_m, mel, mel_len, opts.seed, tmg);
             record(cosyvoice_stage::f0, f0, res);
             record(cosyvoice_stage::hift, hift, res);

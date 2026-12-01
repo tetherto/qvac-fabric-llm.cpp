@@ -54,8 +54,16 @@ public:
                                            int n_inputs, const char * const * output_names,
                                            float * const * outputs, int n_outputs)>;
 
+    // Whether a sidecar sits next to `gguf` (whatever the environment says).
     static bool has_sidecar(const std::string & gguf, const std::string & suffix = "");
+    // Opens the sidecar next to `gguf` on the units COSYVOICE_COREML_COMPUTE_UNITS
+    // names (tools and tests; "disabled" opens nothing).
     static std::shared_ptr<cosyvoice_coreml> load(const std::string & gguf, const std::string & suffix = "");
+    // Opens the sidecar next to `gguf` on `units` (the Engine's resolved
+    // options), reading no environment; null when there is none or it does
+    // not load.
+    static std::shared_ptr<cosyvoice_coreml> load_with_units(const std::string & gguf, const std::string & suffix,
+                                                             const std::string & units);
     // Wraps `moss_model` (a moss_coreml_model kept alive by `owner`) for one
     // unit of work on the shared runtime.
     static std::shared_ptr<cosyvoice_coreml> borrow(std::shared_ptr<void> owner, void * moss_model,

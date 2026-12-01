@@ -2184,6 +2184,7 @@ std::vector<float> cosyvoice_hift_synth(model_ctx & m,
     auto s_stft = run_stft(m, src);
     if (tmg) tmg->hift_stft_ms += cosy_ms_since(t_stft, m.backend);
     int T_stft = (int)(s_stft.size() / 18);
+    if (m.acquire_decoder) m.coreml = m.acquire_decoder();
     auto t_dec = cosy_clk::now();
     auto wav = run_hift_decode(m, mel, T_mel, s_stft, T_stft);
     if (tmg) tmg->hift_decode_ms += cosy_ms_since(t_dec, m.backend);

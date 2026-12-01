@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 // ---- the front-end, F0 and HiFT stages on the shared Core ML runtime -------
@@ -67,6 +68,22 @@ cosyvoice_coreml_plan cosyvoice_plan_coreml(const std::string & flow_gguf, const
 // (the COSYVOICE_COREML_* environment included): false when Core ML is off.
 bool cosyvoice_coreml_enabled(const tts_cpp::CoremlOptions & options);
 
+// The identity of the file at `path` (device, inode, size and modification
+// time), or "" when it cannot be read or the build has no Core ML. An engine
+// samples it before and after it loads a stage's GGUF for a call and passes
+// cosyvoice_loaded_identity of the two samples to acquire().
+std::string cosyvoice_source_identity(const std::string & path);
+// The identity of the file one load read: the samples taken before and after
+// it when they agree, else "" (the file was replaced during the load).
+inline std::string cosyvoice_loaded_identity(const std::string & before, const std::string & after) {
+    return before == after ? before : std::string();
+}
+
+// The widest unit a generated sidecar of the stage serves, in the units
+// acquire() takes: front-end tokens (512; 1024 mel frames), F0 and HiFT mel
+// frames (512 each). A wider unit runs on ggml.
+int cosyvoice_generated_capacity(cosyvoice_stage s);
+
 // What one stage unit runs on, acquired once at its start and held for the
 // whole unit.
 struct cosyvoice_stage_call {
@@ -92,11 +109,22 @@ public:
     ~cosyvoice_coreml_stages();
 
     // Once per stage unit. `frames` sizes the bounded wait for a warm load
-    // (never longer than the unit would take on ggml). Throws
-    // std::runtime_error when use = require and the stage cannot serve the
-    // unit (failed, retired, timed out).
-    cosyvoice_stage_call acquire(cosyvoice_stage s, int frames, const std::atomic<bool> * cancel);
+    // (never longer than the unit would take on ggml). `loaded_source` is the
+    // identity of the GGUF this call loaded the stage's ggml weights from
+    // (cosyvoice_loaded_identity): a generated sidecar serves the unit only
+    // when it was generated from that same file, so a checkpoint replaced at
+    // the same path after the engine was made runs on ggml (not pending).
+    // Throws std::runtime_error when use = require and the stage cannot serve
+    // the unit (failed, retired, timed out, generated from another file, or
+    // a generated sidecar narrower than the unit: that one is known before
+    // acquiring, so the call runs on ggml at once, not pending).
+    cosyvoice_stage_call acquire(cosyvoice_stage s, int frames, const std::atomic<bool> * cancel,
+                                 const std::string & loaded_source);
     bool strict() const;
+    // The compute units the synchronous LM and flow-DiT sidecars load on,
+    // from the options resolved once at construction; nullopt when Core ML
+    // is off for this Engine (or not built).
+    std::optional<std::string> legacy_units() const;
     const cosyvoice_coreml_plan & plan() const;
     // Whether the stage has a slot (route != none).
     bool active(cosyvoice_stage s) const;
