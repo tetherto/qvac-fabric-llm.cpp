@@ -7127,13 +7127,24 @@ struct test_repacked_mul_mat : public test_case {
         return build_graph(ctx, ctx);
     }
 
+    // NVFP4 needs a per-tensor weight scale (upstream #28898). Keep it in the
+    // graph context: ctx_weights lives in the repacked buffer type.
+    ggml_tensor * new_weight_scale(ggml_context * ctx) {
+        if (!ggml_needs_scale(type)) {
+            return nullptr;
+        }
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(s, "s");
+        return s;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         GGML_ASSERT(ctx_weights != nullptr);
         ggml_tensor * weight = ::ggml_new_tensor_2d(ctx_weights, type, k, m);
         ggml_set_name(weight, "weight");
         ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(input, "input");
-        ggml_tensor * out = ggml_mul_mat(ctx, weight, input);
+        ggml_tensor * out = ggml_mul_mat_ext(ctx, weight, input, new_weight_scale(ctx), nullptr);
         ggml_set_name(out, "out");
         return out;
     }
@@ -7281,8 +7292,9 @@ struct test_cutlass_mul_mat : public test_repacked_mul_mat {
 
         ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(input, "input");
-        ggml_tensor * native = ggml_mul_mat(ctx, weight_native, input);
-        ggml_tensor * repacked = ggml_mul_mat(ctx, weight_alias, input);
+        ggml_tensor * scale = new_weight_scale(ctx);
+        ggml_tensor * native = ggml_mul_mat_ext(ctx, weight_native, input, scale, nullptr);
+        ggml_tensor * repacked = ggml_mul_mat_ext(ctx, weight_alias, input, scale, nullptr);
         pair_output = ggml_concat(ctx, native, repacked, 1);
         ggml_set_name(pair_output, "out");
         return pair_output;
