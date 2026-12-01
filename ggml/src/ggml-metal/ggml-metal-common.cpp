@@ -61,8 +61,9 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
 
-// MUL_MAT_ID on the few-row MMA kernels: the most (token, slot) pairs the kernels group by expert
-static constexpr int64_t GGML_METAL_MMA_ID_PAIRS_MAX = 128;
+// MUL_MAT_ID on the few-row MMA kernels: the most (token, slot) pairs the kernels group by expert (32*MMID_GRP_H in
+// kernels/common.h)
+static constexpr int64_t GGML_METAL_MMA_ID_PAIRS_MAX = 256;
 
 // weights per K step of the q5_K, q6_K, pq2_0 and generic few-row MMA kernels, and of the iq4 kernel
 static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
@@ -197,8 +198,13 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }
 
+// groups of 8 pairs (one 8-column tile) at every batch size: the tokens of a batch rarely share an expert more than a few
+// times (Inkling 2 Mini, 128 experts, 8 used: ~2 pairs an expert at 8 to 24 tokens), so 16-column groups were mostly
+// padding. on an M5 Ultra 16-column groups ran a 12-token Inkling 2 Mini step in 43.3 ms against 34.1, a 24-token one in
+// 55.5 against 45.4; an expert that more pairs selected runs as several groups
 int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
-    return op->src[2]->ne[1] > GGML_METAL_MMA_TILE_ROWS ? 2 : 1;
+    GGML_UNUSED(op);
+    return 1;
 }
 
 bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {
