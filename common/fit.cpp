@@ -77,7 +77,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
-        const common_fit_probe_other * other = nullptr) {
+        const common_fit_probe_other * other = nullptr,
+        size_t * host_model_copied = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     // declared first so that it outlives the measured context that borrows from it
@@ -124,14 +125,19 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
     for (const auto & [buft, mb] : memory_breakdown) {
-        if (ggml_backend_buft_is_host(buft)) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const bool host_memory = ggml_backend_buft_is_host(buft);
+        const bool cpu_layout  = !host_memory && dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        if (host_memory || cpu_layout) {
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
+            if (cpu_layout && host_model_copied != nullptr) {
+                *host_model_copied += mb.model;
+            }
             continue;
         }
 
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
             continue;
         }
@@ -304,12 +310,14 @@ static std::vector<llama_device_memory_data> common_get_extra_device_memory_data
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
-        common_fit_extra_state & state) {
+        common_fit_extra_state & state,
+        size_t * host_model_copied = nullptr) {
     std::string error_alone;
     if (!state.borrows) {
         try {
             return common_get_device_memory_data_impl(
-                extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level);
+                extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level,
+                nullptr, host_model_copied);
         } catch (const common_params_fit_exception & e) {
             // an MTP context on the main model's weights never borrows through ctx_other
             if (extra.shares_model || state.borrow_fails) {
@@ -321,7 +329,8 @@ static std::vector<llama_device_memory_data> common_get_extra_device_memory_data
     const common_fit_probe_other main = { path_main, mparams_main, cparams_main };
     try {
         auto ret = common_get_device_memory_data_impl(
-            extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, &main);
+            extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, &main,
+            host_model_copied);
         state.borrows = true;
         return ret;
     } catch (const std::runtime_error & e) {
@@ -482,13 +491,14 @@ static void common_params_fit_impl(
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
     const bool     n_ctx_auto = cparams->n_ctx == 0;
 
-    dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
-    uint32_t n_ctx_extra = 0;  // context that memory was measured at
+    dmds_t   dmds_extra;                 // memory of the extra model, laid out on the devices of the main model
+    size_t   host_model_copied_extra = 0;
+    uint32_t n_ctx_extra = 0;            // context that memory was measured at
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
     // a borrowing draft keeps the main model placement of its measurement, later placement changes do not move it
-    auto add_extra_memory = [&](dmds_t & dmds) {
+    auto add_extra_memory = [&](dmds_t & dmds, size_t * host_model_copied = nullptr) {
         if (extra == nullptr) {
             return;
         }
@@ -505,14 +515,16 @@ static void common_params_fit_impl(
                 __func__, cparams->n_ctx);
 
             dmds_t measured;
+            host_model_copied_extra = 0;
             try {
                 measured = common_get_extra_device_memory_data_impl(
                     *extra, path_model, mparams, cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level,
-                    extra_state);
+                    extra_state, &host_model_copied_extra);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
                 dmds_extra = dmds_t(devs.size() + 1);
+                host_model_copied_extra = 0;
                 n_ctx_extra = cparams->n_ctx;
                 return;
             }
@@ -533,6 +545,7 @@ static void common_params_fit_impl(
                 for (llama_device_memory_data & dmd : dmds_extra) {
                     dmd.mb.model = 0;
                 }
+                host_model_copied_extra = 0;
             }
 
             n_ctx_extra = cparams->n_ctx;
@@ -543,12 +556,17 @@ static void common_params_fit_impl(
             dmds[id].mb.context += dmds_extra[id].mb.context;
             dmds[id].mb.compute += dmds_extra[id].mb.compute;
         }
+        if (host_model_copied != nullptr) {
+            *host_model_copied += host_model_copied_extra;
+        }
     };
 
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
-    dmds_t dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+    size_t host_model_copied_full = 0;
+    dmds_t dmds_full = common_get_device_memory_data_impl(
+        path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &host_model_copied_full);
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -561,11 +579,13 @@ static void common_params_fit_impl(
         if (n_streams > 1 || cparams->rope_freq_scale != 0.0f) {
             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                 __func__, n_ctx_max, n_streams);
-            dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            host_model_copied_full = 0;
+            dmds_full = common_get_device_memory_data_impl(
+                path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &host_model_copied_full);
         }
     }
     const dmds_t dmds_main = dmds_full;
-    add_extra_memory(dmds_full);
+    add_extra_memory(dmds_full, &host_model_copied_full);
 
     // valid only while the parameters are still those of the first probe
     auto record_first_probe = [&]() {
@@ -635,6 +655,22 @@ static void common_params_fit_impl(
         }
     }
 
+    // Host demand must be measured in the same currency as host availability.
+    // The probe loads with LLAMA_LOAD_MODE_NONE, so mb.model counts the full
+    // weight bytes as resident buffers — but under the caller's real
+    // LLAMA_LOAD_MODE_MMAP those pages are file-backed and evictable, i.e.
+    // exactly the pages the availability metric deliberately leaves in the
+    // pool. Charging them as resident would inflate demand by the size of
+    // pages supply has already declared available.
+    const bool host_model_evictable = mparams->load_mode == LLAMA_LOAD_MODE_MMAP;
+    auto host_resident = [&](const llama_device_memory_data & host_row, size_t host_model_copied) -> int64_t {
+        int64_t projected = host_row.mb.total();
+        if (host_model_evictable) {
+            projected -= host_row.mb.model - host_model_copied;
+        }
+        return projected;
+    };
+
     int64_t sum_free            = 0;
     int64_t sum_projected_free  = 0;
     int64_t sum_projected_used  = 0;
@@ -643,15 +679,7 @@ static void common_params_fit_impl(
     projected_free_per_device.reserve(nd);
 
     if (nd == 0) {
-        // Budget against what the host can actually still hand out, in
-        // resident terms: with the caller on mmap the weight pages are
-        // file-backed and evictable, so they are not demand against an
-        // availability metric that counts them as free (see host_resident
-        // below — duplicated here because this branch runs before it).
-        sum_projected_used = dmds_full.back().mb.total();
-        if (mparams->load_mode == LLAMA_LOAD_MODE_MMAP) {
-            sum_projected_used -= dmds_full.back().mb.model;
-        }
+        sum_projected_used = host_resident(dmds_full.back(), host_model_copied_full);
         sum_free           = dmds_full.back().free;
         sum_projected_free = sum_free - sum_projected_used;
         LOG_TRC("%s: projected to use %" PRId64 " MiB of host memory vs. %" PRId64 " MiB of available host memory\n",
@@ -688,22 +716,6 @@ static void common_params_fit_impl(
             __func__, sum_projected_used/MiB, sum_free/MiB);
     }
 
-    // Host demand must be measured in the same currency as host availability.
-    // The probe loads with LLAMA_LOAD_MODE_NONE, so mb.model counts the full
-    // weight bytes as resident buffers — but under the caller's real
-    // LLAMA_LOAD_MODE_MMAP those pages are file-backed and evictable, i.e.
-    // exactly the pages the availability metric deliberately leaves in the
-    // pool. Charging them as resident would inflate demand by the size of
-    // pages supply has already declared available.
-    const bool host_model_evictable = mparams->load_mode == LLAMA_LOAD_MODE_MMAP;
-    auto host_resident = [&](const llama_device_memory_data & host_row) -> int64_t {
-        int64_t projected = host_row.mb.total();
-        if (host_model_evictable) {
-            projected -= host_row.mb.model;
-        }
-        return projected;
-    };
-
     // Combined budget for the host row plus every device that shares physical
     // memory with the host. The per-device rows cannot see this sum: on
     // Apple silicon, a model with most layers on the GPU and the rest on the
@@ -723,7 +735,7 @@ static void common_params_fit_impl(
             }
         }
         host_shared_deficit = common_fit_shared_pool_deficit(
-            dev_projected, shares_host, dmds_full.back().free, host_resident(dmds_full.back()), margins[0]);
+            dev_projected, shares_host, dmds_full.back().free, host_resident(dmds_full.back(), host_model_copied_full), margins[0]);
         if (host_shared_deficit > 0) {
             LOG_TRC("%s: host + shared-memory devices projected to overshoot available host memory by %" PRId64 " MiB\n",
                 __func__, host_shared_deficit/MiB);
@@ -822,13 +834,12 @@ static void common_params_fit_impl(
 
                     int64_t sum_projected_used_min_ctx = 0;
                     cparams->n_ctx = n_ctx_min_total;
-                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
-                    add_extra_memory(dmds_min_ctx);
+                    size_t host_model_copied_min_ctx = 0;
+                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(
+                        path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &host_model_copied_min_ctx);
+                    add_extra_memory(dmds_min_ctx, &host_model_copied_min_ctx);
                     if (nd == 0) {
-                        sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
-                        if (mparams->load_mode == LLAMA_LOAD_MODE_MMAP) {
-                            sum_projected_used_min_ctx -= dmds_min_ctx.back().mb.model;
-                        }
+                        sum_projected_used_min_ctx = host_resident(dmds_min_ctx.back(), host_model_copied_min_ctx);
                     } else {
                         for (size_t id = 0; id < nd; id++) {
                             sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total();
@@ -1092,7 +1103,7 @@ static void common_params_fit_impl(
     // moving layers between a unified device and the host barely moves the
     // resident host demand (context/compute shifts remain a known
     // imprecision).
-    const int64_t host_resident_full = host_resident(dmds_full.back());
+    const int64_t host_resident_full = host_resident(dmds_full.back(), host_model_copied_full);
     size_t n_shares_host = 0;
     for (size_t id = 0; id < nd; id++) {
         n_shares_host += shares_host[id] ? 1 : 0;
