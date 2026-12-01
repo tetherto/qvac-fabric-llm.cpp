@@ -656,6 +656,33 @@ kernel void kernel_mul_mm_id(
     }
 }
 
+// sums the K slices of a split-K mat-mul in slice order: partials [batch][nsplit][ne] -> dst [batch][ne]
+float mul_mm_splitk_sum(device const float * part, int nsplit, int64_t ne) {
+    float sum = 0.0f;
+
+    for (int s = 0; s < nsplit; ++s) {
+        sum += part[s*ne];
+    }
+
+    return sum;
+}
+
+kernel void kernel_mul_mm_splitk_reduce(
+        constant ggml_metal_kargs_mul_mm_splitk_reduce & args,
+        device const float * part,
+        device       float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint3  tpitg[[thread_position_in_threadgroup]],
+        uint3  ntg  [[threads_per_threadgroup]]) {
+    const int64_t i = (int64_t) tgpig.x*ntg.x + tpitg.x;
+
+    if (i >= args.ne) {
+        return;
+    }
+
+    dst[(uint64_t) tgpig.y*args.ne + i] = mul_mm_splitk_sum(part + (uint64_t) tgpig.y*args.nsplit*args.ne + i, args.nsplit, args.ne);
+}
+
 // matrix-matrix multiplication
 //
 

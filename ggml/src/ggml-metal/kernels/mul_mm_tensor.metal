@@ -10,6 +10,7 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant short   FC_mul_mm_nsplit       [[function_constant(FC_MUL_MM + 8)]]; // K slices of kernel_mul_mm_tensor
 
 // each block_q contains 16*nl weights
 template<
@@ -39,8 +40,9 @@ kernel void kernel_mul_mm_tensor(
     const int M = args.ne0;
     const int N = args.ne1;
 
-    // Batch dimension handling
-    const int im = tgpig.z;
+    // Batch dimension handling; with a split K, z also carries the K slice
+    const int im = tgpig.z / FC_mul_mm_nsplit;
+    const int is = tgpig.z % FC_mul_mm_nsplit;
     const int i12 = im % FC_mul_mm_ne12;
     const int i13 = im / FC_mul_mm_ne12;
 
@@ -82,8 +84,13 @@ kernel void kernel_mul_mm_tensor(
 
     auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
-    // Accumulate partial results over K dimension
-    for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
+    const int k_steps = (K + N_MM_NK_TOTAL - 1)/N_MM_NK_TOTAL;
+    const int k_per   = (k_steps + FC_mul_mm_nsplit - 1)/FC_mul_mm_nsplit;
+    const int k_begin = is*k_per*N_MM_NK_TOTAL;
+    const int k_end   = min(K, k_begin + k_per*N_MM_NK_TOTAL);
+
+    // Accumulate partial results over this slice of the K dimension
+    for (int loop_k = k_begin; loop_k < k_end; loop_k += N_MM_NK_TOTAL) {
         // === PHASE 1: Dequantization of A into threadgroup memory ===
         for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
             const int row = work / N_MM_NK;
@@ -140,13 +147,13 @@ kernel void kernel_mul_mm_tensor(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store result tile to output matrix (with batch offset)
+    // Store result tile to output matrix (with batch offset; z = batch*nsplit + slice, a split K stores partials)
     // a slice is not used because its byte offset is int32 and wraps at 2 GiB
     // ref: https://github.com/ggml-org/llama.cpp/pull/28748
     const int tileM = min(NRA, M - ra);
     const int tileN = min(NRB, N - rb);
 
-    device float * dstTile = (device float *)dst + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
+    device float * dstTile = (device float *)dst + (uint64_t) tgpig.z * N * M + (uint64_t) rb * M + ra;
 
     auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
     cT.store(tD);

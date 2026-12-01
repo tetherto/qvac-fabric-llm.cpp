@@ -299,10 +299,16 @@ hy_v4_flash         ,1   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      4
 hy_v4_flash         ,1   ,any     ,RMS_NORM+MUL                ,     32
 hy_v4_flash         ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      3
 hy_v4_flash         ,1   ,any     ,UNARY+MUL                   ,      4
+inkling2            ,1   ,any     ,L2_NORM+SCALE               ,      3
 inkling2            ,1   ,any     ,MUL+ADD                     ,      6
+inkling2            ,1   ,any     ,MUL+L2_NORM+SCALE           ,      4
+inkling2            ,1   ,any     ,MUL+L2_NORM+SCALE+MUL       ,      2
+inkling2            ,1   ,decode  ,RMS_NORM+CONCAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT,      5
+inkling2            ,1   ,prefill ,RMS_NORM+CONCAT+REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT,      5
 inkling2            ,1   ,any     ,RMS_NORM+MUL                ,     10
+inkling2            ,1   ,any     ,SCALE+UNARY+SCALE+UNARY+MUL+SCALE+UNARY+SCALE+MUL,      3
 inkling2            ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+SCALE+DIV+SCALE,      3
-inkling2            ,1   ,any     ,UNARY+MUL                   ,      6
+inkling2            ,1   ,any     ,UNARY+MUL                   ,      3
 internlm2           ,0   ,prefill ,MUL_MAT+ADD                 ,      3
 internlm2           ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 internlm2           ,0   ,any     ,RMS_NORM+MUL                ,      5
@@ -696,6 +702,8 @@ xing4_0             ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
 xverse              ,0   ,prefill ,MUL_MAT+ADD                 ,      3
 xverse              ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 xverse              ,0   ,any     ,RMS_NORM+MUL                ,      5
+zaya1               ,1   ,any     ,L2_NORM+SCALE               ,      2
+zaya1               ,1   ,any     ,L2_NORM+SCALE+MUL           ,      2
 zaya1               ,1   ,prefill ,MUL_MAT+ADD                 ,      2
 zaya1               ,1   ,decode  ,MUL_MAT_ID+GLU              ,      2
 zaya1               ,1   ,decode  ,MUL_MAT_ID+MUL              ,      2
