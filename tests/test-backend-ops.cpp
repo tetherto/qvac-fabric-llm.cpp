@@ -3655,6 +3655,42 @@ struct test_argmax_special : public test_case {
     }
 };
 
+struct test_farthest_point_sample : public test_case {
+    const int points;
+    const int samples;
+    const int batch;
+
+    test_farthest_point_sample(int points, int samples, int batch)
+        : points(points), samples(samples), batch(batch) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(points, samples, batch);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, points, batch);
+        ggml_set_name(input, "points");
+        return ggml_farthest_point_sample(ctx, input, samples, 0.001f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * input = ggml_get_tensor(ctx, "points");
+        std::vector<float> xyz(ggml_nelements(input));
+        if (points == 6) {
+            xyz = {0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0.01f, 0, 0, -2, 0, 0};
+        } else {
+            std::mt19937 rng(42);
+            std::uniform_real_distribution<float> distribution(0.1f, 0.3f);
+            std::generate(xyz.begin(), xyz.end(), [&] { return distribution(rng); });
+        }
+        ggml_backend_tensor_set(input, xyz.data(), 0, xyz.size() * sizeof(float));
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+};
+
 // GGML_OP_COUNT_EQUAL
 struct test_count_equal : public test_case {
     const ggml_type type;
@@ -19568,6 +19604,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_count_equal_masked(GGML_TYPE_F32, {4,  500, 1, 1}));
     test_cases.emplace_back(new test_count_equal_masked(GGML_TYPE_F32, {4, 5000, 1, 1}));
 
+    test_cases.emplace_back(new test_farthest_point_sample(6, 5, 1));
+    test_cases.emplace_back(new test_farthest_point_sample(1024, 512, 2));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}));

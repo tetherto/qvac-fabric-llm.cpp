@@ -1,0 +1,80 @@
+#version 450
+
+#include "generic_head.glsl"
+
+#define GROUP_SIZE 128
+layout(local_size_x = GROUP_SIZE) in;
+
+layout(binding = 0) readonly buffer Points { float points[]; };
+layout(binding = 1) writeonly buffer Indices { int indices[]; };
+
+shared float nearest[1024];
+shared float best_distance[GROUP_SIZE];
+shared uint best_point[GROUP_SIZE];
+shared uint best_rank[GROUP_SIZE];
+shared uint selected;
+
+void main() {
+    const uint n = p.KX;
+    const uint samples = p.KY;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint batch = gl_WorkGroupID.x;
+    const uint input_base = batch * n * 3;
+    const uint output_base = batch * samples;
+    const uint lanes = min(512u, 1u << findMSB(n));
+
+    for (uint i = tid; i < n; i += GROUP_SIZE) {
+        const uint base = input_base + i * 3;
+        const vec3 xyz = vec3(points[base], points[base + 1], points[base + 2]);
+        nearest[i] = dot(xyz, xyz) > p.param1 ? 1.0e10 : -1.0;
+    }
+    if (tid == 0) {
+        selected = 0;
+        indices[output_base] = 0;
+    }
+    barrier();
+
+    for (uint sample_id = 1; sample_id < samples; ++sample_id) {
+        const uint base = input_base + selected * 3;
+        const vec3 xyz = vec3(points[base], points[base + 1], points[base + 2]);
+        float distance = -1.0;
+        uint point = 0;
+        uint rank = n * 512;
+        for (uint i = tid; i < n; i += GROUP_SIZE) {
+            if (nearest[i] < 0.0) {
+                continue;
+            }
+            const uint field = input_base + i * 3;
+            const vec3 diff = vec3(points[field], points[field + 1], points[field + 2]) - xyz;
+            const float candidate = min(nearest[i], dot(diff, diff));
+            nearest[i] = candidate;
+            const uint candidate_rank = (bitfieldReverse(i % lanes) >> 23) * n + i;
+            if (candidate > distance || (candidate == distance && candidate_rank < rank)) {
+                distance = candidate;
+                point = i;
+                rank = candidate_rank;
+            }
+        }
+        best_distance[tid] = distance;
+        best_point[tid] = point;
+        best_rank[tid] = rank;
+        barrier();
+        for (uint width = GROUP_SIZE / 2; width > 0; width /= 2) {
+            if (tid < width) {
+                const uint other = tid + width;
+                if (best_distance[other] > best_distance[tid] ||
+                    (best_distance[other] == best_distance[tid] && best_rank[other] < best_rank[tid])) {
+                    best_distance[tid] = best_distance[other];
+                    best_point[tid] = best_point[other];
+                    best_rank[tid] = best_rank[other];
+                }
+            }
+            barrier();
+        }
+        if (tid == 0) {
+            selected = best_point[0];
+            indices[output_base + sample_id] = int(selected);
+        }
+        barrier();
+    }
+}

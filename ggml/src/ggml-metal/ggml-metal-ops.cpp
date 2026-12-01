@@ -664,6 +664,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_pool_2d(ctx, idx);
             } break;
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
+            {
+                n_fuse = ggml_metal_op_farthest_point_sample(ctx, idx);
+            } break;
         case GGML_OP_ARGMAX:
             {
                 n_fuse = ggml_metal_op_argmax(ctx, idx);
@@ -8038,6 +8042,30 @@ size_t ggml_metal_op_argmax_extra(const ggml_tensor * op) {
 
     // partial max + partial argmax for every row
     return (sizeof(float) + sizeof(int32_t)) * npart * ne01;
+}
+
+int ggml_metal_op_farthest_point_sample(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * op = ctx->node(idx);
+    uint32_t points = uint32_t(op->src[0]->ne[1]);
+    uint32_t lanes = 1;
+    while (lanes < 512 && lanes * 2 <= points) {
+        lanes *= 2;
+    }
+    ggml_metal_kargs_farthest_point_sample args = {
+        points, uint32_t(op->ne[0]), lanes, ggml_get_op_params_f32(op, 0)
+    };
+
+    const char * name = "kernel_farthest_point_sample";
+    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    }
+    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+    ggml_metal_encoder_set_bytes(ctx->enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(op), 2);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, op->src[0]->ne[2], 1, 1, 128, 1, 1);
+    return 1;
 }
 
 int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
