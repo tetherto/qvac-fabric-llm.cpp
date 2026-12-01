@@ -633,6 +633,11 @@ add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (GGML_VULKAN)
+    # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve
+    llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -b Vulkan0 -o LOOP_CTRL)
+    set_tests_properties(test-vk-bf16-copy-fail PROPERTIES ENVIRONMENT "GGML_VK_FORCE_BF16_COPY_FAIL=1")
+endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)

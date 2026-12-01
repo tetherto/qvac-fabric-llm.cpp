@@ -683,6 +683,11 @@ static constexpr std::initializer_list<std::array<int, 3>> short_conv_edges {
 static constexpr std::initializer_list<ggml_op> short_conv_state_pattern {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
 
+// short_conv_state_pattern with the residual ADD the graph builds right behind the SCALE
+static constexpr std::initializer_list<ggml_op> short_conv_state_add_pattern {
+    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
+static constexpr int SHORT_CONV_STATE_ADD_NODES = (int) short_conv_state_add_pattern.size();
+
 // (cur - tanh(f)*cur) + tanh(g)*m, the Inkling loop controller's mix; built with the gain mat-vec after the SUB
 static constexpr std::initializer_list<ggml_op> control_mix_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> control_mix_built_pattern {
@@ -1270,9 +1275,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_tail_f32;
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_short_conv_state_f32;
+    vk_pipeline pipeline_short_conv_state_dyn_f32;
+    vk_pipeline pipeline_short_conv_state_add_f32;
     vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;
     vk_pipeline pipeline_loop_ctrl_up_f32;
+    vk_pipeline pipeline_loop_ctrl_down_bf16;
+    vk_pipeline pipeline_loop_ctrl_up_bf16;
     vk_pipeline pipeline_depth_mix_f32[DEPTH_MIX_LAST_COUNT];
     vk_pipeline pipeline_l2_clip_f32;
     vk_pipeline pipeline_ssm_conv_back_sx_f32;
@@ -1472,6 +1481,9 @@ struct vk_context_struct {
     std::vector<vk_staging_memset> memsets;
 
     std::vector<std::string> debug_labels;
+
+    // buffers its dispatches read that nothing else keeps until the work completes (the context lives until then)
+    std::vector<vk_buffer> keep_alive;
 
     vk_command_pool * p {};
 };
@@ -1789,6 +1801,8 @@ struct ggml_backend_vk_context {
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
+    std::vector<ggml_backend_buffer_t> bf16_pending_writes;
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
@@ -1871,8 +1885,29 @@ struct ggml_backend_vk_context {
     std::vector<ssm_conv_direct_match> ssm_conv_direct_matches;
     int fused_concat_tail {-1};      // current CONCAT writes only its tail (index into ssm_conv_direct_matches)
     int fused_ssm_conv_direct {-1};  // current SSM_CONV (+SILU) runs direct (index into ssm_conv_direct_matches)
-    // set while the current node is a direct conv: srcs read outside node->src (x, state) for the sync tracking
-    const ggml_tensor * fused_extra_srcs[2] {};
+    // set while the current node reads or writes tensors outside node->src and node (direct conv: x, state; a skipped
+    // producer's inputs; the dynamic-tap conv: past, cur, w, taps and the state it writes) for the sync tracking
+    const ggml_tensor * fused_extra_srcs[4] {};
+    const ggml_tensor * fused_extra_dst {};
+    // Skipped producers (a REPEAT read by its GET_ROWS) are not dispatched: their only reader reads their inputs. The
+    // matchers refuse a skip when a node before the reader writes an input.
+    std::vector<const ggml_tensor *> skipped_nodes;
+    bool fused_skip_node {};                   // the current node is one of them
+    const ggml_tensor * fused_get_rows_bcast {};  // the current GET_ROWS reads this skipped REPEAT's source
+    // per node index of this graph: not dispatched, a later fused pass writes what it would have
+    std::vector<uint8_t> skip_node;
+    // dynamic-tap short convs (Inkling 2) matched in this graph: decided at the CONCAT, run at the SCALE
+    struct short_conv_dyn_match {
+        int scale;                  // node index of the SCALE the fused pass writes
+        const ggml_tensor * past;   // [3, C, S]
+        const ggml_tensor * cur;    // [C, T * S], the conv input and the residual
+        const ggml_tensor * w;      // [4, C]
+        const ggml_tensor * taps;   // [4 * n_heads, T * S]
+        const ggml_tensor * state;  // [3 * C, S], the state rows the CPY writes
+        int64_t head_size;
+    };
+    std::vector<short_conv_dyn_match> short_conv_dyn_matches;
+    int fused_short_conv_dyn {-1};  // current SCALE runs a dynamic-tap conv (index into short_conv_dyn_matches)
     bool fused_fwht_signed {};
     // GLU whose result the next MUL_MAT writes as its B straight from the GLU inputs (GLU_MUL_MAT: q8_1, or f16 for XL)
     ggml_tensor * fused_glu_q8_1 {};
@@ -1885,6 +1920,11 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> loop_ctrl_fusion_count {};
     std::atomic<uint64_t> mmid_mul_mul_fusion_count {};
     std::atomic<uint64_t> mmid_prefetch_count {};
+    std::atomic<uint64_t> loop_ctrl_bf16_count {};
+    std::atomic<uint64_t> bf16_copy_count {};  // BF16 weight copies this context allocated
+    std::atomic<uint64_t> get_rows_bcast_fusion_count {};
+    std::atomic<uint64_t> short_conv_dyn_fusion_count {};
+    std::atomic<uint64_t> short_conv_state_add_fusion_count {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
@@ -1904,6 +1944,10 @@ struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
+
+    // BF16 copies of F32 weights in this buffer, keyed by (offset, size); null when the values do not all fit BF16
+    std::mutex bf16_copies_mutex;
+    std::map<std::pair<size_t, size_t>, vk_buffer> bf16_copies;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
