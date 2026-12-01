@@ -5,6 +5,7 @@ export const PATH_FILTERED_EVENTS = ['push', 'pull_request']
 export const GGML_BUILD_WORKFLOWS = [
   '.github/workflows/speech-audiogen-ci.yml',
   '.github/workflows/speech-engines-cross-ci.yml',
+  '.github/workflows/speech-gpu-ci.yml',
   '.github/workflows/speech-parakeet-ci.yml',
   '.github/workflows/speech-tts-ci.yml',
   '.github/workflows/speech-whisper-ci.yml',
