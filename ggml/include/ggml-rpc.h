@@ -19,10 +19,12 @@ extern "C" {
 // 151 adds RPC_CMD_SYNCHRONIZE and the op ids of the all-reduce.
 // 152 adds butterfly communicator rounds and round-tagged peer frames.
 // 152.1 adds RPC_CMD_SET_TENSOR_2D_HASH.
+// 153 keeps the numbers of this line exactly 30 above the majors of the
+//     b12859 line, so a bump picked from there becomes +30.
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    152
+#define RPC_PROTO_MAJOR_VERSION    153
 #define RPC_PROTO_MINOR_VERSION    1
 #define RPC_PROTO_PATCH_VERSION    2
 
