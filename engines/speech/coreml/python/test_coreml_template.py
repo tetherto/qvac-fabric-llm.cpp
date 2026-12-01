@@ -563,7 +563,7 @@ class QTwinTypesTest(unittest.TestCase):
         # The Pocket templates' references are all f32; their recipes accept
         # f16, so twin Q must convert every source tensor (the step's F16
         # matrix tier included). Parler's recipe is f32-only: nothing lower.
-        root = HERE.parents[2] / "engines" / "tts" / "coreml-templates"
+        root = HERE.parents[1] / "tts" / "coreml-templates"
         for tid, n in (("pocket-step-c1024", 119), ("pocket-mimi", 44), ("parler-dac-w128", 0)):
             tdir = root / tid
             plan = ctpl.q_twin_tensor_types(ctpl.load_manifest(tdir / "reference-gguf.json"),
