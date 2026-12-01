@@ -1612,6 +1612,9 @@ static const ggml_backend_buffer_i ggml_backend_cuda_repacked_buffer_interface =
     /* .cpy_tensor      = */ ggml_backend_cuda_repacked_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_cuda_buffer_clear,
     /* .reset           = */ nullptr,
+    /* .set_tensor_n    = */ nullptr,
+    /* .get_tensor_n    = */ nullptr,
+    /* .cpy_tensor_n    = */ nullptr,
 };
 
 static ggml_backend_buffer_t ggml_backend_cuda_repacked_buffer_type_alloc_buffer(
@@ -1637,9 +1640,11 @@ static size_t ggml_backend_cuda_repacked_buffer_type_get_alloc_size(
 static const ggml_backend_buffer_type_i ggml_backend_cuda_repacked_buffer_type_interface = {
     /* .get_name         = */ ggml_backend_cuda_repacked_buffer_type_get_name,
     /* .alloc_buffer     = */ ggml_backend_cuda_repacked_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n   = */ nullptr,
     /* .get_alignment    = */ ggml_backend_cuda_buffer_type_get_alignment,
     /* .get_max_size     = */ nullptr,
     /* .get_alloc_size   = */ ggml_backend_cuda_repacked_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n = */ nullptr,
     /* .is_host          = */ nullptr,
 };
 
