@@ -693,6 +693,15 @@ static void common_params_fit_impl(
         }
         return projected;
     };
+    auto shared_pool_used = [&](const dmds_t & dmds, size_t host_model_copied) -> int64_t {
+        int64_t used = host_resident(dmds.back(), host_model_copied);
+        for (size_t id = 0; id < nd; id++) {
+            if (shares_host[id]) {
+                used += dmds[id].mb.total();
+            }
+        }
+        return used;
+    };
 
     int64_t sum_free            = 0;
     int64_t sum_projected_free  = 0;
@@ -814,9 +823,10 @@ static void common_params_fit_impl(
             for (size_t id = 0; id < nd; id++) {
                 global_surplus -= margins[id];
             }
-            // A host-side deficit must force a reduction even when the device
-            // rows individually have surplus.
-            global_surplus -= host_shared_deficit;
+            // the free memory of a shared device is the host pool itself, so its surplus cannot cover the pool's deficit
+            if (host_shared_deficit > 0) {
+                global_surplus = std::min(global_surplus, -host_shared_deficit);
+            }
         }
         if (global_surplus < 0 && !auto_moe_cache) {
             if (nd <= 1) {
@@ -836,11 +846,6 @@ static void common_params_fit_impl(
                         for (size_t id = 0; id < nd; id++) {
                             sum_used_target -= margins[id];
                         }
-                        // The deficit forced entry into this reduction; both
-                        // sides of the comparison below must be measured against
-                        // the same budget or the interpolation ratio exceeds 1
-                        // and inflates the context instead of reducing it.
-                        sum_used_target -= host_shared_deficit;
                     }
                     if (nd > 1) {
                         // for multiple devices we need to be more conservative in terms of how much context we think can fit:
@@ -868,8 +873,19 @@ static void common_params_fit_impl(
                             sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total();
                         }
                     }
-                    const uint32_t n_ctx_reduced = common_fit_reduced_n_ctx(
-                        sum_used_target, sum_projected_used, sum_projected_used_min_ctx, n_ctx_max, n_ctx_min_total, n_streams);
+                    auto reduced_n_ctx = [&](int64_t used_target, int64_t used, int64_t used_min_ctx) -> uint32_t {
+                        if (used <= used_target) {
+                            return n_ctx_max;
+                        }
+                        return common_fit_reduced_n_ctx(used_target, used, used_min_ctx, n_ctx_max, n_ctx_min_total, n_streams);
+                    };
+                    uint32_t n_ctx_reduced = reduced_n_ctx(sum_used_target, sum_projected_used, sum_projected_used_min_ctx);
+                    if (any_device_shares_host) {
+                        const int64_t pool_target = dmds_full.back().free - margins[0];
+                        n_ctx_reduced = std::min(n_ctx_reduced, reduced_n_ctx(pool_target,
+                            shared_pool_used(dmds_full, host_model_copied_full),
+                            shared_pool_used(dmds_min_ctx, host_model_copied_min_ctx)));
+                    }
                     if (n_ctx_reduced > 0) {
                         cparams->n_ctx = n_ctx_reduced;
 
@@ -1120,12 +1136,9 @@ static void common_params_fit_impl(
 
     std::vector<int64_t> targets; // maximum acceptable memory use per device
     targets.reserve(nd);
-    // Resident host demand at the full-parameter probe, used to cap the
-    // budget of devices that draw from the host pool. Static across the
-    // descent: with mmap the host-side weights are excluded above, so
-    // moving layers between a unified device and the host barely moves the
-    // resident host demand (context/compute shifts remain a known
-    // imprecision).
+    // Resident host demand at the full-parameter probe caps the budget of
+    // devices that draw from the host pool. Layers moved to the host add to
+    // that demand, so the final placement is checked against the pool again.
     const int64_t host_resident_full = host_resident(dmds_full.back(), host_model_copied_full);
     size_t n_shares_host = 0;
     for (size_t id = 0; id < nd; id++) {
@@ -1145,6 +1158,25 @@ static void common_params_fit_impl(
         targets.push_back(target);
         LOG_TRC("%s: id=%zu, target=%" PRId64 " MiB\n", __func__, id, targets[id]/MiB);
     }
+
+    auto set_placement_within_shared_pool = [&](
+            const std::vector<ngl_t> & ngl_per_device,
+            const std::vector<ggml_backend_buffer_type_t> & overflow_bufts) {
+        set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        if (!any_device_shares_host) {
+            return;
+        }
+        size_t host_model_copied = 0;
+        dmds_t dmds_placed = common_get_device_memory_data_impl(
+            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &host_model_copied);
+        add_extra_memory(dmds_placed, &host_model_copied);
+        const int64_t pool_free_after = dmds_full.back().free - shared_pool_used(dmds_placed, host_model_copied);
+        if (pool_free_after < margins[0]) {
+            throw common_params_fit_exception("the placement leaves " + std::to_string(pool_free_after/MiB) +
+                " MiB of the memory shared by the host and unified devices, short of the " +
+                std::to_string(margins[0]/MiB) + " MiB target, abort");
+        }
+    };
 
     std::vector<ggml_backend_buffer_type_t> overflow_bufts; // which bufts the first partial layer of a device overflows to:
     overflow_bufts.reserve(nd);
@@ -1223,7 +1255,7 @@ static void common_params_fit_impl(
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
-        set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        set_placement_within_shared_pool(ngl_per_device, overflow_bufts);
         return;
     }
 
@@ -1368,7 +1400,7 @@ static void common_params_fit_impl(
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
     }
 
-    set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+    set_placement_within_shared_pool(ngl_per_device, overflow_bufts);
 }
 
 static enum common_params_fit_status common_fit_params_with_measurement(

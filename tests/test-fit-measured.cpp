@@ -47,6 +47,17 @@ static void expect_matches_probe(const char * label, const char * path,
     expect(label, same);
 }
 
+static bool any_shares_host_memory(const std::vector<ggml_backend_dev_t> & devs) {
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.memory_unified || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static common_params_fit_status fit(const char * path, llama_model_params & mparams, llama_context_params & cparams,
         size_t margin, common_fit_measurement & measurement) {
     static std::vector<float> split(llama_max_devices(), 0.0f);
@@ -102,6 +113,8 @@ int main(int argc, char ** argv) {
         const auto status = fit(path, mparams, cparams, SIZE_MAX / 4, measurement);
         if (measurement.devs.empty()) {
             expect("a fit without room fails without a device", status == COMMON_PARAMS_FIT_STATUS_FAILURE);
+        } else if (any_shares_host_memory(measurement.devs)) {
+            expect("a fit without room fails when the host shares device memory", status == COMMON_PARAMS_FIT_STATUS_FAILURE);
         } else {
             expect("a fit without room reduces the placement", status == COMMON_PARAMS_FIT_STATUS_SUCCESS &&
                 mparams.n_gpu_layers != llama_model_default_params().n_gpu_layers);

@@ -22,7 +22,7 @@ struct common_fit_extra_model {
     bool shares_model;
 };
 
-// fits mparams and cparams to free device memory (assumes system memory is unlimited)
+// fits mparams and cparams to free device memory (system memory counts only where a device shares it)
 //   - returns SUCCESS if parameters fit, FAILURE if they cannot fit, or ERROR on a hard error
 //   - restores parameters, tensor split, and null-terminated overrides on FAILURE or ERROR
 //   - fit/memory probes are serialized; log-level filtering affects only the probe thread
