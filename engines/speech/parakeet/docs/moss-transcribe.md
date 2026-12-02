@@ -254,10 +254,11 @@ windows went: `ggml`, the Core ML placement label (`coreml-all`,
 
 | Option | Effect |
 |---|---|
-| `use` | `automatic` (default): Core ML once the sidecar is ready, ggml until then. `off`: ggml only. `require`: each window waits for the sidecar, and a window it cannot serve (no sidecar, a failed load or prediction) throws instead of running on ggml. |
+| `use` | `automatic` (default): Core ML once the sidecar is ready, ggml until then. `off`: ggml only. `require`: each window waits for the sidecar, and a window it cannot serve (no sidecar, a failed load or prediction, or a build without Core ML) throws instead of running on ggml. |
 | `wait` | `none` (default on macOS): never block. `construct`: the constructor waits until the sidecar is ready or has failed. `call`: each window waits. |
 | `generate` | `background` (default): generate the sidecar from the GGUF when none sits beside it. `never`: only an adjacent sidecar. |
 | `cache_dir` | Where generated sidecars and warm-load hints are kept. Unset: `QVAC_COREML_CACHE_DIR`, else no cache (no generation). |
+| `prewarm` | `predicted` (default) and `minimal` request the sidecar at construction; `none` requests nothing until a window asks for it or `coreml_prewarm` is called. |
 | `compute_units` | `all` (the default), `cpu_and_gpu`, `cpu_and_ane` or `cpu_only`. |
 | `memory_budget_bytes` | The budget the host assessed fit against (with `TranscribeOptions::coreml_fit`, its totals): when the Core ML-inclusive verdict fails and the ggml-only one passes, the engine resolves `use = off` (`memory`). |
 
@@ -267,7 +268,11 @@ The environment variables of earlier releases keep their meaning:
 option is unset. `TranscribeEngine::coreml_status_json()` reports the sidecar's
 state, route (`prebuilt`, `generated` or `cached`), compute units, label and
 timings; `coreml_construction_json()` and `coreml_wait(timeout_ms)` report and
-wait for the construction load. The CLI takes the same options as
+wait for the construction load. `coreml_prewarm(scope, wait)` requests the
+sidecar as its own group (it is the minimal set and the whole set, so any
+scope but `none` requests it) and, with `wait`, returns once it is ready or
+has failed, with the group's result as JSON; after constructing with
+`prewarm = none` it loads the sidecar before the first transcription. The CLI takes the same options as
 `--coreml-use`, `--coreml-wait`, `--coreml-generate`, `--coreml-prewarm`,
 `--coreml-compute-units` and `--coreml-cache-dir` (default
 `~/Library/Application Support/qvac-speech/coreml`), writes the status with
@@ -305,7 +310,25 @@ margin; a generated one with the template's measured constants (see the
 memory validation below). An adjacent sidecar without a readable
 `weights/weight.bin`, or either route on a device whose memory pool is not the
 host's, returns `Error` / `coreml-memory-estimate-unavailable`. The projection never reads the
-cache, so it is the same before and after the first load.
+cache or the warm hints, so it is the same before and after the first load.
+An unknown `compute_units` (or another option the engine would refuse)
+returns `Error` / `invalid-arguments`, with the option named in `report`.
+
+With `options.coreml.memory_budget_bytes` set, both verdicts compare against
+that budget instead of the device's free memory (`device_free_bytes`
+reports it), as the engine's memory-degrade does. When the Core
+ML-inclusive verdict then fails and the ggml-only one passes, the engine
+would turn Core ML off for memory and run on ggml, so fit reports that
+fallback: `coreml.fits` is false, `coreml.disabled_reason` is `memory`,
+`coreml.bytes` keeps the charge, and `fits` and `host_bytes` are the
+ggml-only ones.
+
+A cold Neural Engine load waits until available memory reaches the
+artifact's compiler reserve (`deferred(memory)` in the status meanwhile). An
+adjacent sidecar takes the larger of 1.6 times its weight file and, when the
+GGUF matches the template and the template was validated for the resolved
+compute units, the template's measured `ane_compile_reserve_bytes`: the
+exporter's bundle compiles the same network as the generated one.
 
 ### Memory validation
 
@@ -547,27 +570,38 @@ emoji).
 `test-moss-transcribe` also covers the sidecar routing without Core ML, on
 fake encoder routes: the sidecar path rule, window and row selection, a
 sidecar of another window, a window that runs on ggml while the sidecar is
-pending, retiring a failed sidecar, `use = require`, the per-run backend
-report and the `--coreml-*` flags. `test-parakeet-coreml-route` checks the
-encoder slot's glue on the runtime with fake loaders: the `MOSS_COREML_*`
-variables, the slot request and the fit charge per route.
+pending, retiring a failed sidecar, `use = require` (also from
+`MOSS_COREML_STRICT` in a build without Core ML, where the first window
+throws), the per-run backend report and the `--coreml-*` flags;
+`test-moss-transcribe-fit` checks that a memory budget replaces the free
+memory reading. `test-parakeet-coreml-route` checks the encoder slot's glue on
+the runtime with fake loaders: the `MOSS_COREML_*` variables, the slot
+request, the fit charge per route, and the compiler reserve of an adjacent
+sidecar (a cold load deferred at a reading between the default and the
+measured reserve).
 `test-export-moss-transcribe-coreml` (Python; skips without `numpy` or
 `torch`) checks the exporter's PyTorch rebuild against an independent NumPy
 Whisper encoder and adaptor on tiny random weights, the sidecar name rule, and,
 with `coremltools`, the converted program's input and output.
-`test-moss-transcribe-coreml-parity` runs on a Mac with a compiled sidecar: set
-`MOSS_TRANSCRIBE_COREML_MODEL` to the GGUF and pass a 16 kHz WAV. It loads the
-sidecar through the engine's runtime path, compares a full and a short window
-with the ggml encoder (cosine 0.999 for the window, 0.99 for every token),
+`test-moss-transcribe-coreml-parity` first checks, on a tiny model, the fit's
+charge for an adjacent sidecar, its verdicts at a memory budget at, one byte
+under and below the Core ML-inclusive total, an unknown `compute_units`, and
+`coreml_prewarm` after constructing with `prewarm = none`. Then it runs on a
+Mac with a compiled sidecar: set `MOSS_TRANSCRIBE_COREML_MODEL` to the GGUF and
+pass a 16 kHz WAV (otherwise it skips there). It loads the sidecar through the
+engine's runtime path, compares a full window (the sample repeated to 30 s, so
+all 375 tokens) and a short one with the ggml encoder (cosine 0.999 for the
+window, 0.99 for every token),
 checks that a transcription runs on the sidecar and follows the ggml
 transcript, and covers `use = require` without a sidecar and an invalid
 sidecar. `test-moss-transcribe-coreml-generated` (registered when the CMake
 cache variable `PARAKEET_TEST_MOSS_GENERATED_GGUF` names a GGUF with no sidecar
 beside it) generates the encoder into an empty cache and fails unless it did,
 then checks the same window and transcript parity, a second instance adopting
-the cached encoder, the same fit with an empty and a full cache, units the
-template was not validated for, and memory-degrade one byte below the Core
-ML-inclusive verdict. `moss-transcribe-coreml-memory` is the memory validation
+the cached encoder, the same fit with an empty and a full cache and with no
+warm hint, a fresh one and a stale one (route, validated charge and both
+verdicts at the same budgets), units the template was not validated for, and
+memory-degrade one byte below the Core ML-inclusive verdict. `moss-transcribe-coreml-memory` is the memory validation
 behind the template's constants (below).
 `bench-moss-transcribe-coreml` (same arguments) prints one window's time on
 ggml and on Core ML for the compute units in `MOSS_COREML_COMPUTE_UNITS`;
