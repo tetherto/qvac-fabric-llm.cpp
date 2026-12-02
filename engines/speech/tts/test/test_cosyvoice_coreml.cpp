@@ -130,6 +130,77 @@ static void check_legacy_units() {
     std::cout << "legacy sidecars: units resolved once, explicit options over the environment\n";
 }
 
+// A build without Core ML keeps the policy the Engine resolves: use = require
+// (or COSYVOICE_COREML_STRICT) fails each stage unit instead of running it on
+// ggml, COSYVOICE_COREML_DISABLE overrides it, and the status and group JSON
+// the Engine returns list the three stages as unsupported(build).
+static void check_unbuilt_policy() {
+#ifndef TTS_CPP_USE_COREML
+    struct env_guard {
+        const char * name;
+        bool present = std::getenv(name) != nullptr;
+        std::string value = present ? std::getenv(name) : "";
+        ~env_guard() {
+            if (present) setenv(name, value.c_str(), 1);
+            else unsetenv(name);
+        }
+    } strict_env{"COSYVOICE_COREML_STRICT"}, disable_env{"COSYVOICE_COREML_DISABLE"},
+        units_env{"COSYVOICE_COREML_COMPUTE_UNITS"};
+    unsetenv("COSYVOICE_COREML_STRICT");
+    unsetenv("COSYVOICE_COREML_DISABLE");
+    unsetenv("COSYVOICE_COREML_COMPUTE_UNITS");
+    const auto throws = [](const std::shared_ptr<cosyvoice_coreml_stages> & st, cosyvoice_stage s) {
+        try {
+            st->acquire(s, 1, nullptr, "");
+        } catch (const std::runtime_error & e) {
+            return std::string(e.what()).find("unsupported(build)") != std::string::npos;
+        }
+        return false;
+    };
+    tts_cpp::CoremlOptions require_opts;
+    require_opts.use = tts_cpp::CoremlOptions::Use::require;
+    auto st = cosyvoice_coreml_stages::create("flow.gguf", "hift.gguf", require_opts, false, false);
+    require(st != nullptr, "a build without Core ML returned no stages");
+    for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) {
+        require(throws(st, static_cast<cosyvoice_stage>(i)), "use = require ran a unit on ggml without Core ML");
+    }
+    std::atomic<bool> cancelled{true};
+    require(!st->acquire(cosyvoice_stage::hift, 1, &cancelled, "").model, "a cancelled unit has no model");
+    const std::string status = st->status_json();
+    require(status.find("\"reason\":\"build\"") != std::string::npos, "status without generation reason build");
+    size_t unsupported = 0;
+    for (size_t at = status.find("\"state\":\"unsupported(build)\""); at != std::string::npos;
+         at = status.find("\"state\":\"unsupported(build)\"", at + 1)) {
+        ++unsupported;
+    }
+    require(unsupported == COSYVOICE_STAGE_COUNT && status.find("\"stage\":\"frontend\"") != std::string::npos &&
+                status.find("\"stage\":\"f0\"") != std::string::npos &&
+                status.find("\"stage\":\"hift\"") != std::string::npos,
+            "every stage unsupported(build) in the status: " + status);
+    for (const std::string & group :
+         {st->construction_json(), st->prewarm_json(tts_cpp::CoremlOptions::Prewarm::all, true, nullptr, 0)}) {
+        require(group.find("\"success\":true") != std::string::npos &&
+                    group.find("\"nothing_to_prepare\":true") != std::string::npos &&
+                    group.find("\"slots\":[]") != std::string::npos &&
+                    group.find("\"skipped_route_none\":[{") != std::string::npos,
+                "an empty group without Core ML: " + group);
+    }
+    require(!st->wait(0, nullptr, 0), "a wait without Core ML reported ready stages");
+    setenv("COSYVOICE_COREML_DISABLE", "1", 1);
+    st = cosyvoice_coreml_stages::create("flow.gguf", "hift.gguf", require_opts, false, false);
+    require(!throws(st, cosyvoice_stage::frontend) && !st->strict(), "COSYVOICE_COREML_DISABLE overrides require");
+    unsetenv("COSYVOICE_COREML_DISABLE");
+    setenv("COSYVOICE_COREML_STRICT", "1", 1);
+    st = cosyvoice_coreml_stages::create("flow.gguf", "hift.gguf", {}, false, false);
+    require(throws(st, cosyvoice_stage::f0), "COSYVOICE_COREML_STRICT ran a unit on ggml without Core ML");
+    tts_cpp::CoremlOptions automatic;
+    automatic.use = tts_cpp::CoremlOptions::Use::automatic;
+    st = cosyvoice_coreml_stages::create("flow.gguf", "hift.gguf", automatic, false, false);
+    require(!throws(st, cosyvoice_stage::f0), "an explicit use = automatic wins over COSYVOICE_COREML_STRICT");
+    std::cout << "no Core ML build: require fails each unit, disable overrides, stages unsupported(build)\n";
+#endif
+}
+
 static std::vector<int> generate_lm(model_ctx & model, const std::vector<int> & text, int steps) {
     constexpr int seed = 42;
     return cosyvoice_llm_generate(model, cosyvoice_qwen_hp(model), text, {2}, steps,
@@ -529,6 +600,42 @@ static void check_hift_acquire(const std::string & gguf) {
 
 // ---- memory schedule attribution (per stage) ---------------------------------------------
 
+// The blocking waits (Engine::coreml_wait and a waited coreml_prewarm) read
+// the cancel counter before each poll: a cancel that lands while the waiter
+// sleeps wins over the last stage becoming ready (or the group finishing) in
+// the same interval. Without a cancel the same release is observed.
+static void check_wait_cancel_before_ready() {
+    for (const bool cancelled : {true, false}) {
+        std::atomic<uint64_t> cancels{0};
+        std::atomic<int> polls{0};
+        std::atomic<bool> ready{false};
+        const auto poll = [&] {
+            polls.fetch_add(1);
+            return ready.load() ? cosyvoice_wait_poll::done : cosyvoice_wait_poll::waiting;
+        };
+        std::thread loader([&] {
+            while (polls.load() == 0) std::this_thread::yield();
+            // The waiter is now inside its poll sleep: the held load is
+            // released just after the cancel.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (cancelled) cancels.fetch_add(1);
+            ready.store(true);
+        });
+        const bool waited = cosyvoice_wait_until(poll, 5000, &cancels, 0, 50);
+        loader.join();
+        if (cancelled) {
+            require(!waited, "a cancelled Core ML wait reported its stages ready");
+        } else {
+            require(waited, "an uncancelled Core ML wait missed the ready stages");
+        }
+    }
+    // A state that cannot become ready ends the wait at once.
+    std::atomic<uint64_t> quiet{0};
+    require(!cosyvoice_wait_until([] { return cosyvoice_wait_poll::stop; }, -1, &quiet, 0),
+            "a terminal stage did not end the Core ML wait");
+    std::cout << "Core ML waits: a cancel wins over a stage becoming ready in the same poll interval\n";
+}
+
 namespace qm = qvac_coreml_memory;
 
 // One footprint sample of the CosyVoice memory schedule, with each stage's
@@ -580,8 +687,11 @@ struct cosy_stage_charges {
 // One line per charge the run exceeds, or per state it never sampled: each
 // stage's prepare and load+warm and (on the Neural Engine) ANECompilerService's
 // absolute size while it loaded, 1.25 x measured; the steady state with every
-// stage ready, 1.25 x measured, against the resident parts summed; the whole
-// run, as measured, against the envelope (qvac_coreml_memory::mem_failures).
+// stage ready, 1.25 x measured, against the resident parts summed, both over
+// the footprint just before the first load and over the warm ggml baseline
+// (what the templates' resident parts are derived from: the generations leave
+// memory behind that the steady state keeps); the whole run, as measured,
+// against the envelope (qvac_coreml_memory::mem_failures).
 static std::vector<std::string> cosy_mem_failures(const cosy_mem & m, const cosy_stage_charges (&c)[COSYVOICE_STAGE_COUNT],
                                                   const uint64_t (&ane_load_peak)[COSYVOICE_STAGE_COUNT],
                                                   uint64_t resident, uint64_t envelope) {
@@ -600,6 +710,12 @@ static std::vector<std::string> cosy_mem_failures(const cosy_mem & m, const cosy
     b.generated = b.compiled = b.loaded = b.warmed = true;  // per stage (above)
     b.prepare = b.load_warm = 0;
     for (const std::string & f : qm::mem_failures(b, 0, {0, 0, resident, 0, envelope})) out.push_back("all " + f);
+    const uint64_t need = (uint64_t) std::ceil((double) m.all.steady_over_base * qm::MEASURED_MARGIN);
+    if (m.all.ready && need > resident) {
+        out.push_back("all steady state over the warm ggml baseline (resident): " +
+                      std::to_string(m.all.steady_over_base) + " bytes measured, x1.25 = " + std::to_string(need) +
+                      " over the charged " + std::to_string(resident));
+    }
     return out;
 }
 
@@ -635,28 +751,39 @@ static void check_memory_schedule_attribution() {
             "memory schedule: each stage's prepare over the footprint just before it began");
     require(m.stage[0].load_warm == 0 && m.stage[1].load_warm == 20 && m.stage[2].load_warm == 25,
             "memory schedule: each stage's load+warm over the footprint just before it began");
-    require(m.all.steady == 20 && m.all.total == 75 && m.all.ready,
-            "memory schedule: steady with every stage ready over the first load, whole run over the baseline");
+    require(m.all.steady == 20 && m.all.steady_over_base == 70 && m.all.total == 75 && m.all.ready,
+            "memory schedule: steady with every stage ready over the first load and over the warm ggml baseline, "
+            "whole run over the baseline");
+    // The resident parts cover 1.25 x the ready peak over the warm ggml
+    // baseline: 1.25 x 70 = 87.5.
     const cosy_stage_charges ok[COSYVOICE_STAGE_COUNT] = {{25, 1, 0}, {7, 25, 0}, {32, 32, 63}};
     const uint64_t ane[COSYVOICE_STAGE_COUNT] = {0, 0, 50};
-    require(cosy_mem_failures(m, ok, ane, 25, 75).empty(), "memory schedule: a run within every charge");
+    require(cosy_mem_failures(m, ok, ane, 88, 75).empty(), "memory schedule: a run within every charge");
     // 1.25 x 25 = 31.25: a 32 charge holds it, 31 does not.
     cosy_stage_charges low[COSYVOICE_STAGE_COUNT] = {{25, 1, 0}, {7, 25, 0}, {31, 32, 63}};
-    require(contains_text(cosy_mem_failures(m, low, ane, 25, 75), "hift prepare"),
+    require(contains_text(cosy_mem_failures(m, low, ane, 88, 75), "hift prepare"),
             "memory schedule: the margin applies to each stage's prepare");
     const uint64_t ane_high[COSYVOICE_STAGE_COUNT] = {0, 0, 51};
-    require(contains_text(cosy_mem_failures(m, ok, ane_high, 25, 75), "ANECompilerService"),
+    require(contains_text(cosy_mem_failures(m, ok, ane_high, 88, 75), "ANECompilerService"),
             "memory schedule: 1.25 x the compiler's size while a stage loads must fit its reserve");
-    require(contains_text(cosy_mem_failures(m, ok, ane, 24, 75), "steady state") &&
-                contains_text(cosy_mem_failures(m, ok, ane, 25, 74), "whole run"),
+    require(contains_text(cosy_mem_failures(m, ok, ane, 87, 75), "over the warm ggml baseline") &&
+                contains_text(cosy_mem_failures(m, ok, ane, 88, 74), "whole run"),
             "memory schedule: the steady state carries the margin, the whole run is held to the envelope as measured");
+    // A resident charge that holds the steady state over the first load (1.25
+    // x 20 = 25) and the whole run, but not the ready peak over the warm ggml
+    // baseline, fails.
+    {
+        const std::vector<std::string> f = cosy_mem_failures(m, ok, ane, 25, 75);
+        require(f.size() == 1 && contains_text(f, "all steady state over the warm ggml baseline (resident)"),
+                "memory schedule: the resident charge must cover the ready peak over the warm ggml baseline");
+    }
     std::vector<cosy_mem_sample> partial = run;
     partial.resize(12);
-    require(contains_text(cosy_mem_failures(cosy_mem_of(partial, 100), ok, ane, 25, 75), "never sampled the slot ready"),
+    require(contains_text(cosy_mem_failures(cosy_mem_of(partial, 100), ok, ane, 88, 75), "never sampled the slot ready"),
             "memory schedule: a run without every stage ready fails");
     partial = run;
     partial[1].stage[0] = P::digest;
-    require(contains_text(cosy_mem_failures(cosy_mem_of(partial, 100), ok, ane, 25, 75),
+    require(contains_text(cosy_mem_failures(cosy_mem_of(partial, 100), ok, ane, 88, 75),
                           "frontend the schedule never sampled the slot generating"),
             "memory schedule: a digest alone does not count as the generation");
     std::cout << "memory schedule attribution and margins: ok\n";
@@ -1291,6 +1418,8 @@ int main(int argc, char ** argv) {
         check_legacy_units();
         check_unavailable_stages();
         check_stage_retire_seam();
+        check_wait_cancel_before_ready();
+        check_unbuilt_policy();
         check_memory_schedule_attribution();
         setenv("COSYVOICE_COREML_COMPUTE_UNITS", "disabled", 1);
         if (cosyvoice_coreml::load(test_tmpdir() + "/unavailable-cosyvoice.gguf"))

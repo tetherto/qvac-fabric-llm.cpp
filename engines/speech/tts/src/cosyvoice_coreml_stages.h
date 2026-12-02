@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -84,6 +85,17 @@ inline std::string cosyvoice_loaded_identity(const std::string & before, const s
 // frames (512 each). A wider unit runs on ggml.
 int cosyvoice_generated_capacity(cosyvoice_stage s);
 
+// What one poll of a blocking Core ML wait saw: still waiting, done (every
+// stage ready, or the group finished), or a state that ends the wait early.
+enum class cosyvoice_wait_poll { waiting, done, stop };
+// Polls `poll` every `interval_ms` until it reports done (true) or stop
+// (false), `timeout_ms` passes (< 0: no limit; false) or `cancels` differs
+// from `since` (false). The cancel counter is read before each poll, so a
+// cancel that lands while the waiter sleeps wins over a completion in the
+// same interval.
+bool cosyvoice_wait_until(const std::function<cosyvoice_wait_poll()> & poll, int64_t timeout_ms,
+                          const std::atomic<uint64_t> * cancels, uint64_t since, int interval_ms = 20);
+
 // What one stage unit runs on, acquired once at its start and held for the
 // whole unit.
 struct cosyvoice_stage_call {
@@ -100,9 +112,11 @@ public:
     // three routes. Creates a slot per stage whose route is not none and
     // issues the construction group in pipeline order (front-end, F0, HiFT),
     // waiting for it with wait = construct. `memory_degrade` resolves
-    // use = off (fit's memory-degrade). Returns null in builds without
-    // TTS_CPP_COREML. Throws std::invalid_argument for invalid options and
-    // std::runtime_error when use = require cannot be met.
+    // use = off (fit's memory-degrade). In builds without TTS_CPP_COREML the
+    // stages have no slots: every stage is unsupported(build), groups have
+    // nothing to prepare, and use = require makes acquire() throw (unless
+    // Core ML is disabled). Throws std::invalid_argument for invalid options
+    // and std::runtime_error when use = require cannot be met.
     static std::shared_ptr<cosyvoice_coreml_stages> create(const std::string & flow_gguf, const std::string & hift_gguf,
                                                            const tts_cpp::CoremlOptions & options,
                                                            bool ignore_prebuilt, bool memory_degrade);
@@ -134,7 +148,8 @@ public:
     std::string construction_json() const;
     // Issues another group over every stage with a slot (scope none: an empty
     // group) and, with `wait`, blocks until it finishes or `cancels` differs
-    // from `since`. Returns its result JSON.
+    // from `since`. Returns its result JSON; a cancelled wait reports
+    // success false, even when the last stage became ready meanwhile.
     std::string prewarm_json(tts_cpp::CoremlOptions::Prewarm scope, bool wait,
                              const std::atomic<uint64_t> * cancels, uint64_t since);
     // Blocks until every stage with a slot is ready or one is terminal,

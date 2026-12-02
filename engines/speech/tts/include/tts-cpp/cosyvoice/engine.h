@@ -243,7 +243,8 @@ struct EngineOptions {
     // ready the stage runs on ggml (SynthesisResult::coreml_pending), and
     // coreml.wait = construct makes the constructor wait instead. A stage
     // whose prediction fails is retired and redone on ggml (use = require
-    // fails the call instead). Unset fields fall back to the COSYVOICE_COREML_*
+    // fails the call instead, also in a build without Core ML, where no stage
+    // has a sidecar; COSYVOICE_COREML_DISABLE overrides it). Unset fields fall back to the COSYVOICE_COREML_*
     // environment (COSYVOICE_COREML_COMPUTE_UNITS, default cpu_and_ane;
     // COSYVOICE_COREML_STRICT; COSYVOICE_COREML_DISABLE, or the legacy
     // COSYVOICE_COREML_COMPUTE_UNITS=disabled). Use = off also keeps the LM
@@ -388,8 +389,9 @@ public:
 
     // Core ML status of the front-end, F0 and HiFT stages as JSON (schema 1:
     // engine, cache_dir, generation, stages with state, route, compute units,
-    // label, artifact key, timings and error). "{}" in builds without
-    // TTS_CPP_COREML.
+    // label, artifact key, timings and error). Builds without TTS_CPP_COREML
+    // report generation unsupported (reason "build") and every stage
+    // unsupported(build).
     std::string coreml_status() const;
     // Waits until every stage with a sidecar is ready or one has failed,
     // `timeout_ms` passes (< 0: no limit) or cancel() is called. True when all
@@ -398,14 +400,16 @@ public:
     // memory (deferred). coreml_wait(0) only polls.
     bool coreml_wait(int64_t timeout_ms = -1) const;
     // The construction group's result as JSON ("group", "success",
-    // "nothing_to_prepare", "slots", "skipped_route_none"); "{}" without
-    // Core ML. With coreml.wait = construct the constructor returned once it
+    // "nothing_to_prepare", "slots", "skipped_route_none"). Without Core ML
+    // it has nothing to prepare (success) and lists the three stages as
+    // skipped. With coreml.wait = construct the constructor returned once it
     // finished.
     std::string coreml_construction() const;
     // Requests another group: scope none requests nothing, any other scope
     // the three stages (CosyVoice's minimal set). With `wait` it blocks until
-    // every requested stage is ready or terminal, or cancel() is called.
-    // Returns the group's result as JSON ("{}" without Core ML).
+    // every requested stage is ready or terminal, or cancel() is called (a
+    // cancelled wait reports success false). Returns the group's result as
+    // JSON, the same shape as coreml_construction().
     std::string coreml_prewarm(CoremlOptions::Prewarm scope, bool wait);
 
 private:

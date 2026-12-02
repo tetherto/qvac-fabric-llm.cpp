@@ -25,6 +25,10 @@
 #include <optional>
 #endif
 
+#ifndef TTS_CPP_USE_COREML
+#include "json.hpp"
+#endif
+
 namespace {
 [[maybe_unused]] constexpr int max_feature_dimensions = 8;
 constexpr const char * UNITS_ENV = "COSYVOICE_COREML_COMPUTE_UNITS";
@@ -65,6 +69,20 @@ int cosyvoice_generated_capacity(cosyvoice_stage s) {
         case cosyvoice_stage::hift: return 512;
     }
     return 0;
+}
+
+bool cosyvoice_wait_until(const std::function<cosyvoice_wait_poll()> & poll, int64_t timeout_ms,
+                          const std::atomic<uint64_t> * cancels, uint64_t since, int interval_ms) {
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        if (cancels && cancels->load() != since) return false;
+        const cosyvoice_wait_poll seen = poll();
+        if (seen != cosyvoice_wait_poll::waiting) return seen == cosyvoice_wait_poll::done;
+        if (timeout_ms >= 0 && std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(timeout_ms)) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+    }
 }
 
 std::string cosyvoice_merge_label(const std::string & acc, const std::string & next) {
@@ -415,8 +433,6 @@ struct cosyvoice_coreml_stages::impl {
     std::string source_identity[COSYVOICE_STAGE_COUNT];
     pcm::SlotStatus none_status[COSYVOICE_STAGE_COUNT];
     std::shared_ptr<pcm::Group> construction;
-    std::mutex mu;  // guards `prewarms`
-    std::vector<std::shared_ptr<pcm::Group>> prewarms;
 
     std::vector<pcm::GroupRequest> requests(pcm::Priority p) const {
         std::vector<pcm::GroupRequest> out;
@@ -631,12 +647,14 @@ std::string cosyvoice_coreml_stages::construction_json() const {
 }
 
 namespace {
+// The group's result once it finished; a cancelled wait is interrupted and
+// reports success false, whatever the slots reached meanwhile.
 pcm::PrewarmResult wait_group(pcm::Group & g, const std::atomic<uint64_t> * cancels, uint64_t since) {
-    while (!g.finished()) {
-        if (cancels && cancels->load() != since) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    return g.result();
+    const bool finished = cosyvoice_wait_until(
+        [&] { return g.finished() ? cosyvoice_wait_poll::done : cosyvoice_wait_poll::waiting; }, -1, cancels, since);
+    pcm::PrewarmResult r = g.result();
+    if (!finished) r.success = false;
+    return r;
 }
 }  // namespace
 
@@ -644,11 +662,9 @@ std::string cosyvoice_coreml_stages::prewarm_json(tts_cpp::CoremlOptions::Prewar
                                                   const std::atomic<uint64_t> * cancels, uint64_t since) {
     std::vector<pcm::GroupRequest> requests;
     if (scope != tts_cpp::CoremlOptions::Prewarm::none) requests = p_->requests(pcm::Priority::minimal);
+    // The group lives only for this call: its requests stay queued in the
+    // runtime after it is dropped.
     std::shared_ptr<pcm::Group> g = p_->manager->issue_group(pcm::GroupKind::prewarm, requests, wait, p_->skipped());
-    {
-        std::lock_guard<std::mutex> lock(p_->mu);
-        p_->prewarms.push_back(g);
-    }
     return pcm::to_json(wait ? wait_group(*g, cancels, since) : g->result());
 }
 
@@ -656,24 +672,24 @@ bool cosyvoice_coreml_stages::wait(int64_t timeout_ms, const std::atomic<uint64_
     bool any = false;
     for (const auto & slot : p_->slots) any = any || slot != nullptr;
     if (!any) return false;
-    const auto start = pcm::Clock::now();
-    for (;;) {
-        bool all_ready = true;
-        for (const auto & slot : p_->slots) {
-            if (!slot) continue;
-            const pcm::SlotState st = slot->state();
-            if (st == pcm::SlotState::ready) continue;
-            // Terminal, or nothing will move it without a request: idle
-            // (prewarm none before the first call, or evicted) and
-            // deferred(memory).
-            if (pcm::is_terminal(st) || st == pcm::SlotState::idle || st == pcm::SlotState::deferred_memory) return false;
-            all_ready = false;
-        }
-        if (all_ready) return true;
-        if (cancels && cancels->load() != since) return false;
-        if (timeout_ms >= 0 && pcm::Clock::now() - start >= std::chrono::milliseconds(timeout_ms)) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    return cosyvoice_wait_until(
+        [&] {
+            cosyvoice_wait_poll seen = cosyvoice_wait_poll::done;
+            for (const auto & slot : p_->slots) {
+                if (!slot) continue;
+                const pcm::SlotState st = slot->state();
+                if (st == pcm::SlotState::ready) continue;
+                // Terminal, or nothing will move it without a request: idle
+                // (prewarm none before the first call, or evicted) and
+                // deferred(memory).
+                if (pcm::is_terminal(st) || st == pcm::SlotState::idle || st == pcm::SlotState::deferred_memory) {
+                    return cosyvoice_wait_poll::stop;
+                }
+                seen = cosyvoice_wait_poll::waiting;
+            }
+            return seen;
+        },
+        timeout_ms, cancels, since);
 }
 
 #else  // !TTS_CPP_USE_COREML
@@ -694,33 +710,104 @@ bool cosyvoice_coreml_enabled(const tts_cpp::CoremlOptions & options) {
     return false;
 }
 
+// A build without Core ML keeps the resolved policy, so a required unit still
+// fails, and reports the three stages as unsupported(build) in the shared
+// status and group schema.
 struct cosyvoice_coreml_stages::impl {
     cosyvoice_coreml_plan plan;
+    bool strict = false;
+    std::string units;
+    std::string cache_dir;
+
+    nlohmann::json stage(cosyvoice_stage s) const {
+        nlohmann::json j;
+        j["stage"] = cosyvoice_stage_name(s);
+        j["function"] = "main";
+        j["state"] = "unsupported(build)";
+        j["route"] = "none";
+        j["compute_units"] = units;
+        j["label"] = COSYVOICE_GGML_LABEL;
+        j["artifact_key"] = nullptr;
+        j["path"] = nullptr;
+        j["hint"] = nullptr;
+        j["timings_ms"] = {{"queued", 0}, {"digest", 0}, {"write", 0}, {"compile", 0}, {"load", 0}, {"warm", 0}};
+        j["bytes_on_disk"] = 0;
+        j["error"] = nullptr;
+        j["error_class"] = nullptr;
+        return j;
+    }
+    // A group of no slots: nothing to prepare, which counts as success; the
+    // three stages are listed as skipped (route none), as a Core ML build
+    // lists stages it cannot route.
+    std::string group(const char * kind) const {
+        nlohmann::json j;
+        j["group"] = kind;
+        j["success"] = true;
+        j["nothing_to_prepare"] = true;
+        j["slots"] = nlohmann::json::array();
+        j["skipped_route_none"] = nlohmann::json::array();
+        for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) {
+            j["skipped_route_none"].push_back(stage(static_cast<cosyvoice_stage>(i)));
+        }
+        return j.dump();
+    }
 };
 
 std::shared_ptr<cosyvoice_coreml_stages> cosyvoice_coreml_stages::create(const std::string &, const std::string &,
                                                                          const tts_cpp::CoremlOptions & options, bool,
-                                                                         bool) {
+                                                                         bool memory_degrade) {
     validate_options(options);
-    return nullptr;
+    using Use = tts_cpp::CoremlOptions::Use;
+    auto p = std::make_unique<impl>();
+    p->plan = cosyvoice_plan_coreml("", "", options);
+    // The same precedence as a Core ML build: COSYVOICE_COREML_DISABLE (and
+    // the legacy units value "disabled" when `use` is unset) wins over an
+    // explicit or environment requirement.
+    if (std::getenv("COSYVOICE_COREML_DISABLE") == nullptr && !memory_degrade) {
+        p->strict = options.use == Use::require ||
+                    (options.use == Use::unset && !units_env_disabled() &&
+                     std::getenv("COSYVOICE_COREML_STRICT") != nullptr);
+    }
+    const char * env_units = std::getenv(UNITS_ENV);
+    p->units = options.compute_units.value_or(env_units && valid_units(env_units) ? env_units : "cpu_and_ane");
+    if (options.cache_dir) {
+        p->cache_dir = *options.cache_dir;
+    } else if (const char * shared = std::getenv("QVAC_COREML_CACHE_DIR")) {
+        p->cache_dir = shared;
+    }
+    return std::shared_ptr<cosyvoice_coreml_stages>(new cosyvoice_coreml_stages(std::move(p)));
 }
 
 cosyvoice_coreml_stages::cosyvoice_coreml_stages(std::unique_ptr<impl> p) : p_(std::move(p)) {}
 cosyvoice_coreml_stages::~cosyvoice_coreml_stages() = default;
 std::string cosyvoice_source_identity(const std::string &) { return {}; }
-cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage, int, const std::atomic<bool> *,
+cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage s, int, const std::atomic<bool> * cancel,
                                                      const std::string &) {
+    if (p_->strict && !(cancel && cancel->load())) {
+        throw std::runtime_error(std::string("cosyvoice: no usable Core ML ") + cosyvoice_stage_name(s) +
+                                 " sidecar (unsupported(build): this build has no Core ML); Core ML strict policy "
+                                 "is enabled (use = require / COSYVOICE_COREML_STRICT)");
+    }
     return {};
 }
-bool cosyvoice_coreml_stages::strict() const { return false; }
+bool cosyvoice_coreml_stages::strict() const { return p_->strict; }
 std::optional<std::string> cosyvoice_coreml_stages::legacy_units() const { return std::nullopt; }
 const cosyvoice_coreml_plan & cosyvoice_coreml_stages::plan() const { return p_->plan; }
 bool cosyvoice_coreml_stages::active(cosyvoice_stage) const { return false; }
-std::string cosyvoice_coreml_stages::status_json() const { return "{}"; }
-std::string cosyvoice_coreml_stages::construction_json() const { return "{}"; }
+std::string cosyvoice_coreml_stages::status_json() const {
+    nlohmann::json j;
+    j["schema"] = 1;
+    j["engine"] = "cosyvoice";
+    j["cache_dir"] = p_->cache_dir;
+    j["generation"] = {{"supported", false}, {"reason", "build"}};
+    j["stages"] = nlohmann::json::array();
+    for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) j["stages"].push_back(p_->stage(static_cast<cosyvoice_stage>(i)));
+    return j.dump();
+}
+std::string cosyvoice_coreml_stages::construction_json() const { return p_->group("construction"); }
 std::string cosyvoice_coreml_stages::prewarm_json(tts_cpp::CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> *,
                                                   uint64_t) {
-    return "{}";
+    return p_->group("prewarm");
 }
 bool cosyvoice_coreml_stages::wait(int64_t, const std::atomic<uint64_t> *, uint64_t) const { return false; }
 
