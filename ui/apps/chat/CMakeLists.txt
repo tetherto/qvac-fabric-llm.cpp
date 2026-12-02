@@ -18,7 +18,7 @@ if(DEFINED LLAMA_WEBUI_HF_BUCKET)
     message(DEPRECATION "LLAMA_WEBUI_HF_BUCKET is deprecated, use LLAMA_UI_HF_BUCKET instead")
 endif()
 
-set(LLAMA_UI_BASE_VERSION "b11739" CACHE STRING "UI asset version of the upstream release this branch is based on, the fallback before latest")
+set(LLAMA_UI_BASE_VERSION "b12859" CACHE STRING "UI asset version of the upstream release this branch is based on, the fallback before latest")
 
 # Resolve HF asset version: explicit env var > upstream base tag > LLAMA_UI_BASE_VERSION
 if(DEFINED ENV{HF_WEBUI_VERSION})
