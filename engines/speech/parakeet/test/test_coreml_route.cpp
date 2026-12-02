@@ -73,6 +73,10 @@
 //                         resident part and the rest, zero for a prebuilt,
 //                         mismatching or unvalidated route, and the same
 //                         before and after generation (fit-stable)
+//   eou-window            the EOU template's capacity is the steady-state
+//                         window of an EOU stream with the default options
+//                         (left context + chunk + lookahead, as stream_start
+//                         sizes it: 1 + samples / hop mel frames)
 //   diarizer-capacities   fit and discovery choose the same generated
 //                         capacities; a capacity that is not generated keeps
 //                         a status-only slot that never serves a pass, is
@@ -91,6 +95,8 @@
 #include "coreml_fit.h"
 #include "encoder_route.h"
 #include "long_form.h"
+#include "parakeet/streaming.h"
+#include "streaming_defaults.h"
 #include "qvac_coreml/generation.h"
 
 #if defined(QVAC_COREML_HAVE_GGML)
@@ -1653,6 +1659,21 @@ void case_generated_encoder() {
     ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
 }
 
+// The EOU encoder template is traced at the mel width of a default EOU
+// stream's full window, so every steady-state window fits it exactly.
+void case_eou_window() {
+    const StreamingOptions defaults;
+    const int chunk_ms = resolve_transcription_chunk_ms(defaults.chunk_ms, /*full_eu=*/false);
+    const int sr = 16000, hop = 160;  // every EOU GGUF's preprocessor
+    const int window_samples = sr * defaults.left_context_ms / 1000 + sr * chunk_ms / 1000 +
+                               sr * defaults.right_lookahead_ms / 1000;
+    const int window_mel = 1 + window_samples / hop;
+    CHECK(window_mel == 1301, "the default EOU stream window is 1301 mel frames");
+    const std::vector<std::string> & ids = encoder_template_ids();
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-eou-120m-f" + std::to_string(window_mel)) != ids.end(),
+          "the EOU encoder template is traced at that window");
+}
+
 // The diarizer capacities of a model: fit and discovery choose the same ones
 // (diarizer_capacities + plan); a template capacity that is not generated
 // keeps a status-only slot, which the construction group lists (every one of
@@ -2085,6 +2106,7 @@ int main() {
 #if defined(QVAC_COREML_HAVE_GGML)
     case_generated_sidecar();
     case_generated_encoder();
+    case_eou_window();
     case_diarizer_capacities();
     case_diarizer_loaded_source();
 #endif

@@ -2473,6 +2473,52 @@ if (PARAKEET_BUILD_TESTS)
             ARGS     "${_qvp_indic_f16_gguf}" "${_qvp_hi_wav}" "hi"
             REQUIRES "${_qvp_indic_f16_gguf}" "${_qvp_hi_wav}" "${_qvp_indic_coreml}")
 
+        # The long-form token gate: on an input of a minute or more the
+        # transcript with the Core ML encoder ready equals the ggml one token
+        # for token (an input over the encoder's capacity runs on the ggml
+        # plan), and the same engine serves a short input on Core ML. Fails,
+        # never skips, when no Core ML encoder is planned.
+        add_executable(test-parakeet-coreml-long-form-gate test/test_coreml_long_form_gate.cpp)
+        target_link_libraries(test-parakeet-coreml-long-form-gate PRIVATE qvac-parakeet)
+        target_include_directories(test-parakeet-coreml-long-form-gate PRIVATE include)
+        parakeet_apply_ccache(test-parakeet-coreml-long-form-gate)
+
+        # Encoders generated from the GGUF alone (no bundle beside it): each
+        # `<family>=<gguf>` entry runs the transcript parity gate (batch and
+        # streaming tokens equal to ggml) on its generated encoder, from an
+        # empty cache, and the long-form token gate. A skip fails these tests:
+        # the encoder must have been generated and active.
+        set(PARAKEET_TEST_GENERATED_ENCODER_GGUFS "" CACHE STRING
+            "Semicolon-separated <family>=<gguf> entries, each GGUF with no encoder bundle beside it (generated Core ML encoders)")
+        if (PARAKEET_COREML)
+            foreach (_qvp_gen_entry IN LISTS PARAKEET_TEST_GENERATED_ENCODER_GGUFS)
+                string(REPLACE "=" ";" _qvp_gen_pair "${_qvp_gen_entry}")
+                list(GET _qvp_gen_pair 0 _qvp_gen_family)
+                list(GET _qvp_gen_pair 1 _qvp_gen_gguf)
+                set(_qvp_gen_wav "${_qvp_jfk_wav}")
+                set(_qvp_gen_lang "")
+                if (_qvp_gen_family STREQUAL "indic")
+                    set(_qvp_gen_wav "${_qvp_hi_wav}")
+                    set(_qvp_gen_lang "hi")
+                endif()
+                set(_qvp_gen_cache "${CMAKE_CURRENT_BINARY_DIR}/coreml-generated-encoder-cache/${_qvp_gen_family}")
+                add_test(NAME test-transcribe-coreml-parity-generated-${_qvp_gen_family}
+                    COMMAND /bin/sh -c "rm -rf '${_qvp_gen_cache}' && exec \"$0\" \"$@\""
+                            $<TARGET_FILE:test-transcribe-coreml-parity> "${_qvp_gen_gguf}" "${_qvp_gen_wav}"
+                            ${_qvp_gen_lang})
+                set_tests_properties(test-transcribe-coreml-parity-generated-${_qvp_gen_family} PROPERTIES
+                    LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
+                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_cache}")
+                add_test(NAME test-parakeet-coreml-long-form-gate-generated-${_qvp_gen_family}
+                    COMMAND test-parakeet-coreml-long-form-gate "${_qvp_gen_gguf}" "${_qvp_gen_wav}"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/test/samples/abcba.wav" 60)
+                set_tests_properties(test-parakeet-coreml-long-form-gate-generated-${_qvp_gen_family} PROPERTIES
+                    LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400
+                    DEPENDS test-transcribe-coreml-parity-generated-${_qvp_gen_family}
+                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_cache}")
+            endforeach()
+        endif()
+
         add_executable(test-diarize-coreml-short-parity
             test/test_diarize_coreml_short_parity.cpp)
         target_link_libraries(test-diarize-coreml-short-parity PRIVATE qvac-parakeet)

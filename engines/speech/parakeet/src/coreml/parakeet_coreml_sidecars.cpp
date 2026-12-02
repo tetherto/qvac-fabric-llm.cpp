@@ -292,12 +292,7 @@ std::vector<std::shared_ptr<pcm::Slot>> CoremlSidecars::slots() const {
 
 const std::vector<std::string> & encoder_template_ids() {
     static const std::vector<std::string> ids = {
-        "parakeet-tdt-0.6b-f1501",   // TDT 0.6B v3, masked
-        "parakeet-tdt-1.1b-f1501",   // TDT 1.1B, masked
-        "parakeet-ctc-0.6b-f1501",   // CTC 0.6B and IndicConformer 600M
-        "parakeet-unified-0.6b-f1501",  // Unified RNN-T 0.6B, offline
-        "parakeet-eou-120m-f1301",   // EOU 120M, the steady-state streaming window
-        "parakeet-mosaic-f512",      // Mosaic and Mosaic Compact, masked
+        "parakeet-eou-120m-f1301",  // EOU 120M, the steady-state streaming window
     };
     return ids;
 }
