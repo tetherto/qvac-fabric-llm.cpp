@@ -1869,8 +1869,44 @@ uint32_t llama_memory_recurrent_context::get_n_planes() const {
     return mem->n_rs_seq > 0 && !mem->gdn_deferred ? 1 + mem->n_rs_seq : 1;
 }
 
-int32_t llama_memory_recurrent_context::s_copy_snapshot(int i, uint32_t k) const {
-    return (int32_t) (k * mem->size) + mem->cells[i + mem->head].src0;
+uint32_t llama_memory_recurrent_context::n_moved_snapshots(uint32_t i) const {
+    const uint32_t row  = mem->head + i;
+    const auto &   cell = mem->cells[row];
+
+    return !cell.is_empty() && cell.src0 != (int32_t) row ? cell.rs_max : 0;
+}
+
+uint32_t llama_memory_recurrent_context::get_n_snapshot_rows(uint32_t n_seqs) const {
+    if (get_n_planes() == 1) {
+        return 0;
+    }
+    if (is_full) {
+        return (get_n_planes() - 1) * (get_n_rs() - n_seqs);
+    }
+
+    uint32_t n = 0;
+    for (uint32_t i = n_seqs; i < get_n_rs(); ++i) {
+        n += n_moved_snapshots(i);
+    }
+    return n;
+}
+
+uint32_t llama_memory_recurrent_context::set_input_cell_snapshot_rows(uint32_t i, int32_t * src, int32_t * dst) const {
+    const uint32_t row = mem->head + i;
+    const uint32_t n   = n_moved_snapshots(i);
+
+    for (uint32_t k = 1; k <= n; ++k) {
+        src[k - 1] = (int32_t) (k * mem->size) + mem->cells[row].src0;
+        dst[k - 1] = (int32_t) (k * mem->size + row);
+    }
+    return n;
+}
+
+void llama_memory_recurrent_context::set_input_snapshot_rows(uint32_t n_seqs, int32_t * src, int32_t * dst) const {
+    uint32_t j = 0;
+    for (uint32_t i = n_seqs; i < get_n_rs(); ++i) {
+        j += set_input_cell_snapshot_rows(i, src + j, dst + j);
+    }
 }
 
 void llama_memory_recurrent_context::get_moved_range(uint32_t n_seqs, uint32_t & i0, uint32_t & i1) const {

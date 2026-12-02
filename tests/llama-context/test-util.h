@@ -127,6 +127,10 @@ struct ctx_opts {
     // false creates the context with GGML_SCHED_DEBUG_REALLOC=0, for a case whose re-reserves
     // depend on the backend
     bool realloc_check = true;
+
+    // a scheduler eval callback, for a case that inspects the graph nodes (null = none)
+    ggml_backend_sched_eval_callback cb_eval           = nullptr;
+    void *                           cb_eval_user_data = nullptr;
 };
 
 llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check = true);

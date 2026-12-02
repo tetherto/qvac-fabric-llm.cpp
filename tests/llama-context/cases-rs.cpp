@@ -679,9 +679,22 @@ struct case_multi_seq_cell_swap : ctx_test {
     }
 };
 
+// the rows of each rollback snapshot copy that build_rs adds for the extra states moved out by a ubatch
+struct snapshot_rows {
+    std::vector<int64_t> rows;
+
+    static bool record(ggml_tensor * t, bool ask, void * user_data) {
+        if (ask && strcmp(t->name, "rs_snapshots") == 0) {
+            static_cast<snapshot_rows *>(user_data)->rows.push_back(t->src[0]->ne[1]);
+        }
+        return false;
+    }
+};
+
 // one batch holds a draft of seq left and one token of seqs a and b: the split emits left alone first, then the
 // ubatch {a, b} moves left out of the cell between them. left must still roll back to its own snapshot, whatever
-// rollback bound the cell it lands in held for b (0 after b's prompt, 2 after a 3-token step of b).
+// rollback bound the cell it lands in held for b (0 after b's prompt, 2 after a 3-token step of b). a neighbour that
+// drafts too but keeps its cell between them must roll back as well, and only the snapshots of left are copied.
 struct case_multi_seq_swap_rollback : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
 
@@ -708,16 +721,29 @@ struct case_multi_seq_swap_rollback : ctx_test {
         constexpr llama_pos n_step_b = 3; // b's step before the batch, so that its cell can roll back 2 tokens
         constexpr double    nmse_eps = 1e-4; // see case_multi_seq_split_replay
 
+        struct rollback_case {
+            const char *              name;
+            bool                      unified;
+            std::vector<llama_seq_id> order;     // the seqs take their cells in this order, left between a and b
+            llama_seq_id              a;
+            llama_seq_id              b;         // the cell of b receives left
+            llama_seq_id              left;
+            llama_seq_id              neighbour; // drafts too, from the cell between left and b (-1 = none)
+            bool                      b_step;    // b decodes a short step first, so its cell keeps a nonzero rollback bound
+        };
+
         // see case_multi_seq_cell_swap for the realloc check
-        const auto make_ctx_seqs = [&](bool unified) {
+        const auto make_ctx_seqs = [&](const rollback_case & c, snapshot_rows * rows) {
             ctx_opts opts;
-            opts.n_ctx         = 256;
-            opts.n_batch       = 64;
-            opts.n_ubatch      = 64;
-            opts.n_seq_max     = 3;
-            opts.n_rs_seq      = 8;
-            opts.kv_unified    = unified ? 1 : 0;
-            opts.realloc_check = false;
+            opts.n_ctx             = 256;
+            opts.n_batch           = 64;
+            opts.n_ubatch          = 64;
+            opts.n_seq_max         = (uint32_t) c.order.size();
+            opts.n_rs_seq          = 8;
+            opts.kv_unified        = c.unified ? 1 : 0;
+            opts.realloc_check     = false;
+            opts.cb_eval           = rows ? snapshot_rows::record : nullptr;
+            opts.cb_eval_user_data = rows;
             return mr.ctx(opts);
         };
 
@@ -739,9 +765,11 @@ struct case_multi_seq_swap_rollback : ctx_test {
         };
 
         // the logits barely depend on the recurrent state of the generated models, so the state is compared too
-        const auto check = [&](const char * name, llama_context * ctx, llama_seq_id seq, const float * logits,
-                const std::vector<pos_range> & history, bool unified) -> case_result {
-            llama_context_ptr ctx_ref = make_ctx_seqs(unified);
+        const auto check = [&](const rollback_case & c, llama_context * ctx, llama_seq_id seq, const float * logits,
+                const std::vector<pos_range> & history) -> case_result {
+            const char * name = c.name;
+
+            llama_context_ptr ctx_ref = make_ctx_seqs(c, nullptr);
             const float * logits_ref = nullptr;
             for (const auto & range : history) {
                 logits_ref = ctx_ref ? decode_chunks(ctx_ref.get(), { { seq, range } }) : nullptr;
@@ -766,27 +794,34 @@ struct case_multi_seq_swap_rollback : ctx_test {
             return case_result::pass();
         };
 
-        struct rollback_case {
-            const char * name;
-            bool         unified;
-            llama_seq_id order[3]; // the seqs take their cells in this order, left between a and b
-            llama_seq_id a;
-            llama_seq_id b;        // the cell of b receives left
-            bool         b_step;   // b decodes a short step first, so its cell keeps a nonzero rollback bound
-        };
-
-        // without a unified cache the split takes increasing seq ids, so a and b are 0 and 1 there
+        // without a unified cache the split takes increasing seq ids, so a and b are 0 and 1 there. with a neighbour
+        // the split runs left and the neighbour first (alone or together), then {a, b}
         const rollback_case cases[] = {
-            { "unified refused", true,  { 0, 1, 2 }, 0, 2, false },
-            { "split refused",   false, { 0, 2, 1 }, 0, 1, false },
-            { "unified stale",   true,  { 0, 1, 2 }, 0, 2, true  },
-            { "split stale",     false, { 0, 2, 1 }, 0, 1, true  },
+            { "unified refused",   true,  { 0, 1, 2 },    0, 2, 1, -1, false },
+            { "split refused",     false, { 0, 2, 1 },    0, 1, 2, -1, false },
+            { "unified stale",     true,  { 0, 1, 2 },    0, 2, 1, -1, true  },
+            { "split stale",       false, { 0, 2, 1 },    0, 1, 2, -1, true  },
+            { "unified neighbour", true,  { 0, 1, 2, 3 }, 0, 3, 1,  2, false },
+            { "split neighbour",   false, { 0, 2, 3, 1 }, 0, 1, 2,  3, false },
         };
 
         bool ran = false;
 
+        const std::vector<pos_range> history_rolled_back = {
+            { 0, n_prompt }, { n_prompt, n_prompt + n_keep }, { n_prompt + n_keep, n_prompt + n_keep + 1 } };
+
+        // rolls seq back to its first draft token, decodes one more and compares it with its reference
+        const auto check_rollback = [&](const rollback_case & c, llama_context * ctx, llama_seq_id seq) -> case_result {
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx), seq, n_prompt + n_keep, -1),
+                    std::string(c.name) + ": the rollback of seq " + std::to_string(seq) + " was refused");
+
+            const float * logits = decode_chunks(ctx, { { seq, { n_prompt + n_keep, n_prompt + n_keep + 1 } } });
+            return check(c, ctx, seq, logits, history_rolled_back);
+        };
+
         const auto run_case = [&](const rollback_case & c) -> case_result {
-            llama_context_ptr ctx = make_ctx_seqs(c.unified);
+            snapshot_rows     rows;
+            llama_context_ptr ctx = make_ctx_seqs(c, &rows);
             if (!ctx) {
                 return case_result::fail(std::string(c.name) + ": failed to init context");
             }
@@ -795,7 +830,7 @@ struct case_multi_seq_swap_rollback : ctx_test {
             }
             ran = true;
 
-            const llama_seq_id left = 3 - c.a - c.b;
+            const llama_seq_id left = c.left;
 
             bool ok = true;
             for (llama_seq_id s : c.order) {
@@ -813,22 +848,35 @@ struct case_multi_seq_swap_rollback : ctx_test {
             history_b.push_back({ pos_b, pos_b + 1 });
 
             // b comes last, so the logits of the batch are b's
-            const float * logits = decode_chunks(ctx.get(), {
-                { left, { n_prompt, n_prompt + n_draft } },
-                { c.a,  { n_prompt, n_prompt + 1 } },
-                { c.b,  { pos_b, pos_b + 1 } },
-            });
-            case_result res = check(c.name, ctx.get(), c.b, logits, history_b, c.unified);
+            chunk_list chunks = { { left, { n_prompt, n_prompt + n_draft } } };
+            if (c.neighbour >= 0) {
+                chunks.push_back({ c.neighbour, { n_prompt, n_prompt + n_draft } });
+            }
+            chunks.push_back({ c.a, { n_prompt, n_prompt + 1 } });
+            chunks.push_back({ c.b, { pos_b, pos_b + 1 } });
+
+            rows.rows.clear();
+            const float * logits = decode_chunks(ctx.get(), chunks);
+            case_result res = check(c, ctx.get(), c.b, logits, history_b);
             if (res.status != test_status::PASS) {
                 return res;
             }
 
-            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), left, n_prompt + n_keep, -1),
-                    std::string(c.name) + ": the rollback of the moved seq was refused");
+            // only left moved, so each copy holds its snapshots 1..rs_max: none of the neighbour, none in deferred mode
+            const bool rows_ok = gdn_deferred_requested(mr.model) ? rows.rows.empty() :
+                std::all_of(rows.rows.begin(), rows.rows.end(), [](int64_t n) { return n == n_draft - 1; });
+            TLOG_INF("%s: %s: %zu snapshot copies\n", __func__, c.name, rows.rows.size());
+            CTX_REQUIRE(rows_ok, std::string(c.name) + ": a snapshot copy holds other rows than the moved seq's");
 
-            logits = decode_chunks(ctx.get(), { { left, { n_prompt + n_keep, n_prompt + n_keep + 1 } } });
-            return check(c.name, ctx.get(), left, logits,
-                    { { 0, n_prompt }, { n_prompt, n_prompt + n_keep }, { n_prompt + n_keep, n_prompt + n_keep + 1 } }, c.unified);
+            // the neighbour rolls back first: on inkling2 with a unified cache, a seq that rolls back after another seq's
+            // rollback and decode drifts, also without a move
+            if (c.neighbour >= 0) {
+                res = check_rollback(c, ctx.get(), c.neighbour);
+                if (res.status != test_status::PASS) {
+                    return res;
+                }
+            }
+            return check_rollback(c, ctx.get(), left);
         };
 
         // every sub-case runs, so a failure names all the layouts it breaks

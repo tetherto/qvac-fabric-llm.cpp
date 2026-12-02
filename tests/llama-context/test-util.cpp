@@ -393,6 +393,10 @@ llama_context_ptr make_ctx(llama_model * model, const common_params & params, co
     if (opts.type_v != GGML_TYPE_COUNT) {
         cparams.type_v = opts.type_v;
     }
+    if (opts.cb_eval) {
+        cparams.cb_eval           = opts.cb_eval;
+        cparams.cb_eval_user_data = opts.cb_eval_user_data;
+    }
 
     return init_ctx(model, cparams, opts.fill, opts.realloc_check);
 }
