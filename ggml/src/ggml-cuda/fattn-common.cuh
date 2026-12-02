@@ -18,6 +18,32 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+#define FATTN_BIAS_FOLD_REL 16 // rows of a folded bias table, one k step of the KQ tiles
+#define FATTN_F16_MAX       65504.0f
+
+// the factors of a folded bias table as 16 bit values: one out of range must not turn a product with zero into NaN
+static __device__ __forceinline__ half2 ggml_cuda_fattn_fold_half2(const float2 v) {
+    return make_half2(fminf(fmaxf(v.x, -FATTN_F16_MAX), FATTN_F16_MAX), fminf(fmaxf(v.y, -FATTN_F16_MAX), FATTN_F16_MAX));
+}
+
+// How a kernel reads an indexed bias itself.
+enum fattn_bias_mode {
+    FATTN_BIAS_NONE,  // not at all: the bias is part of a mask per head
+    FATTN_BIAS_TABLE, // table[bins[cell, query], head, query] is added to the mask of an unmasked cell
+    FATTN_BIAS_FOLD,  // the table is the product rel_bins^T rel_rows minus rel_sinks and is never written
+};
+
+// bins has the layout of the indices with 16 bit elements, already clamped to the table.
+struct fattn_kernel_bias {
+    const float    * table;     // [n_bins, n_head, n_q*n_stream], nullptr for a folded table
+    const uint16_t * bins;
+    int32_t          n_bins;
+    const half2    * rel_bins;  // [n_bins][FATTN_BIAS_FOLD_REL/2]
+    const float    * rel_rows;  // [FATTN_BIAS_FOLD_REL, n_head, n_q*n_stream]
+    const float    * rel_sinks; // [n_head, n_q*n_stream]
+    int32_t          zero_bin;  // a bin whose rel_bins row is zero, so that its cells need no product, or -1
+};
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -40,7 +66,36 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const fattn_kernel_bias bias);
+
+// ggml_cuda_flash_attn_ext hands an indexed bias to the kernel as I16 bins, any other one reaches it as a mask per head
+static inline bool ggml_cuda_fattn_has_kernel_bias(const ggml_tensor * dst) {
+    return ggml_flash_attn_ext_has_indexed_bias(dst) && dst->src[7]->type == GGML_TYPE_I16;
+}
+
+// a folded table reaches the kernel as an F16 stand-in: the bins as data, the rows and sinks as sources
+static inline fattn_bias_mode ggml_cuda_fattn_get_bias_mode(const ggml_tensor * dst) {
+    if (!ggml_cuda_fattn_has_kernel_bias(dst)) {
+        return FATTN_BIAS_NONE;
+    }
+    return dst->src[6]->type == GGML_TYPE_F16 ? FATTN_BIAS_FOLD : FATTN_BIAS_TABLE;
+}
+
+static inline fattn_kernel_bias ggml_cuda_fattn_get_kernel_bias(const ggml_tensor * dst) {
+    const ggml_tensor *    table = dst->src[6];
+    const uint16_t * const bins  = ggml_cuda_fattn_has_kernel_bias(dst) ? (const uint16_t *) dst->src[7]->data : nullptr;
+    switch (ggml_cuda_fattn_get_bias_mode(dst)) {
+        case FATTN_BIAS_TABLE:
+            return { (const float *) table->data, bins, (int32_t) table->ne[0], nullptr, nullptr, nullptr, -1 };
+        case FATTN_BIAS_FOLD:
+            return { nullptr, bins, (int32_t) table->ne[1], (const half2 *) table->data, (const float *) table->src[0]->data,
+                     (const float *) table->src[1]->data, ggml_get_op_params_i32(table, 0) };
+        case FATTN_BIAS_NONE:
+            break;
+    }
+    return { nullptr, nullptr, 0, nullptr, nullptr, nullptr, -1 };
+}
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1319,7 +1374,8 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        ggml_cuda_fattn_get_kernel_bias(KQV)
     );
     CUDA_CHECK(cudaGetLastError());
 
