@@ -318,12 +318,17 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * s_copy;  // I32 [n_rs]
+    // I32 [n_rs + n_snap]: the source of each state, then of the n_snap rollback snapshots that the extra states moved
+    // out by the ubatch take along (see build_rs)
+    ggml_tensor * s_copy;
 
     // views of s_copy, computed once per graph
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main;  // I32 [n_seqs]
-    ggml_tensor * s_copy_tail;  // I32 [n_rs - 1]
+    ggml_tensor * s_copy_tail;  // I32 [n_copy - 1], n_copy = the length of s_copy
+
+    // I32 [n_snap], the state rows those snapshots land in, null when n_snap is 0
+    ggml_tensor * s_snap_dst = nullptr;
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
@@ -1559,7 +1564,8 @@ struct llm_graph_context {
                 int32_t   rs_zero,
             const llm_graph_get_rows_fn & get_state_rows = nullptr,
                    bool   in_place = false,
-                   bool   from_cache = true) const;
+                   bool   from_cache = true,
+            ggml_tensor * snap_dst = nullptr) const;
 
     llm_graph_input_rs * build_rs_inp() const;
 

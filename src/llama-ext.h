@@ -121,6 +121,19 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// whether the recurrent states run the deferred gated delta net commit; init turns a request off where a device lacks its ops
+LLAMA_API bool llama_memory_gdn_deferred(const llama_memory_t mem);
+
+// whether the recurrent states roll back by replaying the kept pending tokens (rs_replay) instead of from snapshots
+LLAMA_API bool llama_memory_rs_replay(const llama_memory_t mem);
+
+// whether the recurrent states keep rollback snapshots (rollback enabled, neither rs_replay nor the deferred commit)
+LLAMA_API bool llama_memory_rs_snapshots(const llama_memory_t mem);
+
+// a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
+LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,
+        std::vector<uint8_t> & meta, std::vector<float> & values);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);

@@ -247,6 +247,17 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // planes of size rows in the r and s states: 1 + n_rs_seq with rollback snapshots (neither rs_replay nor the
+    // deferred gdn commit), else 1
+    uint32_t get_n_planes() const;
+
+    // the rollback snapshot rows that the extra states moved out by the ubatch take along (see build_rs); the full
+    // (reserve) context reports every snapshot of every extra state
+    uint32_t get_n_snapshot_rows(uint32_t n_seqs) const;
+
+    // the source and destination rows of those snapshots, get_n_snapshot_rows(n_seqs) of each
+    void set_input_snapshot_rows(uint32_t n_seqs, int32_t * src, int32_t * dst) const;
+
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
@@ -270,6 +281,12 @@ public:
 private:
     // the source of s_copy(i), without consuming the pending rollback index
     int32_t s_copy_src(int i) const;
+
+    // snapshots 1..rs_max of state i when the ubatch moved its cell out, else none: a rollback reads no other one
+    uint32_t n_moved_snapshots(uint32_t i) const;
+
+    // writes the snapshot rows of state i, returns how many
+    uint32_t set_input_cell_snapshot_rows(uint32_t i, int32_t * src, int32_t * dst) const;
 
     const llama_memory_status status;
 
