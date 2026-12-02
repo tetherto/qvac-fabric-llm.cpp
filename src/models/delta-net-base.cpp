@@ -308,10 +308,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_deferred(
     // both history slots of a cell are adjacent rows
     ggml_tensor * hist2 = ggml_reshape_2d(ctx0, hist, 2 * hist->ne[0], hist->ne[1] / 2);
 
-    // a fresh cell starts from a zero conv window.
+    // a fresh cell starts from a zero conv window. a fill, not a scale by 0, so a NaN left in the cell does not stick (#31913).
     // like the extra copies below, the nodes are zero-sized when unused so the graph matches the reserved one
-    ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0,
-        ggml_view_1d(ctx0, hist2, hist2->ne[0] * (rs_z >= 0), rs_z * hist2->nb[1] * (rs_z >= 0)), 0));
+    ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0,
+        ggml_view_1d(ctx0, hist2, hist2->ne[0] * (rs_z >= 0), rs_z * hist2->nb[1] * (rs_z >= 0)), 0.0f));
 
     ggml_tensor * out = ggml_gdn_conv_deferred(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
             mctx_cur->get_gdn_k(), n_norm, head_dim, eps);
