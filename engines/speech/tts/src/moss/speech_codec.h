@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <functional>
 #include <memory>
 #include <string>
@@ -36,7 +37,8 @@ bool decoder_uses_gpu(const BackendRequest & backend);
 class SpeechCodec {
 public:
     SpeechCodec(const std::string & codec_path, const BackendRequest & backend,
-                int n_threads, const CoremlOptions & coreml = {});
+                int n_threads, const CoremlOptions & coreml = {},
+                std::optional<uint64_t> coreml_ggml_bytes = std::nullopt);
     ~SpeechCodec();
     SpeechCodec(const SpeechCodec &) = delete;
     SpeechCodec & operator=(const SpeechCodec &) = delete;

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 
@@ -214,6 +215,64 @@ std::unique_ptr<SpeechTokenizerSidecar> open_speech_tokenizer_sidecar(const std:
     return std::make_unique<CoremlSpeechTokenizer>(std::move(model), std::move(mel), std::move(states));
 }
 
+namespace {
+
+// An attached sidecar (tests and tools) as a stage that is always ready until
+// a failed prediction retires it.
+class AttachedStage final : public CoremlStage {
+public:
+    AttachedStage(std::unique_ptr<SpeechTokenizerSidecar> sidecar, bool strict, int mel_frames)
+        : sidecar_(std::move(sidecar)), strict_(strict), mel_frames_(mel_frames) {}
+
+    StageCall acquire(const std::atomic<bool> *) override {
+        StageCall call;
+        if (sidecar_) call.model = std::make_shared<Model>(this);
+        return call;
+    }
+    bool strict() const override { return strict_; }
+    bool routed() const override { return sidecar_ != nullptr; }
+    bool ready() const override { return sidecar_ != nullptr; }
+    std::string state() const override { return sidecar_ ? "ready" : "retired"; }
+    std::string status() const override { return "{}"; }
+    std::string construction_json() const override { return "{}"; }
+    std::string prewarm(CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> &) override { return "{}"; }
+    bool wait(int64_t, const std::atomic<uint64_t> *) const override { return ready(); }
+
+private:
+    class Model final : public StageModel {
+    public:
+        explicit Model(AttachedStage * stage) : stage_(stage), sidecar_(stage->sidecar_) {}
+        int window() const override { return stage_->mel_frames_; }
+        bool predict(const std::vector<float> & input, std::vector<float> & output) override {
+            return sidecar_->pooled_states(input, output);
+        }
+        const char * label() const override { return sidecar_->label(); }
+        void retire() override { stage_->sidecar_.reset(); }
+
+    private:
+        AttachedStage * stage_;
+        std::shared_ptr<SpeechTokenizerSidecar> sidecar_;
+    };
+
+    std::shared_ptr<SpeechTokenizerSidecar> sidecar_;
+    bool strict_;
+    int mel_frames_;
+};
+
+} // namespace
+
+uint64_t speech_ggml_projection(const std::vector<std::string> & gguf_paths) {
+    uint64_t bytes = SPEECH_COREML_TURN_HEADROOM_BYTES;
+    for (const std::string & path : gguf_paths) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(path, ec);
+        bytes = ec ? std::numeric_limits<uint64_t>::max()
+                   : (bytes > std::numeric_limits<uint64_t>::max() - size ? std::numeric_limits<uint64_t>::max()
+                                                                          : bytes + size);
+    }
+    return bytes;
+}
+
 void normalize_whisper_log_mel(std::vector<float> & mel) {
     if (mel.empty()) {
         return;
@@ -234,9 +293,9 @@ struct SpeechTokenizer::Impl {
     std::vector<float> mel_filters;
     std::vector<float> code_bias;
     int n_threads = 1;
-    std::unique_ptr<SpeechTokenizerSidecar> sidecar;
-    std::unique_ptr<MossCoremlGeneration> generation;
-    bool strict = false;
+    std::shared_ptr<CoremlStage> stage;
+    const std::atomic<bool> * cancel = nullptr;
+    bool run_pending = false;
     AttentionLayout attention_layout = AttentionLayout::Automatic;
     bool fused = false;
     StageBackends backends;
@@ -369,13 +428,13 @@ struct SpeechTokenizer::Impl {
     }
 
     void load(const std::string & path, const BackendRequest & request,
-              int threads, const CoremlOptions & coreml) {
+              int threads, const CoremlOptions & coreml,
+              std::optional<uint64_t> ggml_bytes) {
         if (!within(threads, 1, MAX_THREADS)) {
             fail("threads must be 1.." + std::to_string(MAX_THREADS));
         }
         n_threads = threads;
-        generation = std::make_unique<MossCoremlGeneration>(
-            GeneratedStage::speech_tokenizer, path, coreml);
+        const GgufSample source(path);
         file = gguf_init_from_file(path.c_str(), {true, &metadata});
         if (!file || !metadata) {
             fail("cannot read GGUF: " + path);
@@ -394,13 +453,10 @@ struct SpeechTokenizer::Impl {
         mel_filters = read_tensor(find("whispervq.mel_filters"));
         code_bias = half_squared_norms(read_tensor(find("whispervq.codebook")), (size_t) config.codebook_size,
                 (size_t) config.n_embd);
-        const CoremlPolicy policy = generation->prebuilt_policy();
-        sidecar = open_speech_tokenizer_sidecar(path, config, policy);
         const SpeechSegmentCapacity capacity = speech_segment_capacity(config);
-        generation->start({1, config.n_mels, capacity.mel_frames},
-                          {1, capacity.tokens, config.n_embd});
-        // start() drops strictness when a memory budget suppresses generation.
-        strict = generation->prebuilt_policy().strict;
+        stage = make_coreml_stage(GeneratedStage::speech_tokenizer, path, source, coreml,
+                                  {config.n_mels, capacity.mel_frames, capacity.tokens, config.n_embd},
+                                  ggml_bytes ? ggml_bytes : std::optional<uint64_t>(speech_ggml_projection({path})));
     }
 
     std::vector<float> log_mel(const float * samples, size_t count) const {
@@ -536,40 +592,21 @@ struct SpeechTokenizer::Impl {
         return read_codes(codes, tokens);
     }
 
-    bool sidecar_takes(int64_t mel_frames) const {
-        return sidecar && mel_frames == speech_segment_capacity(config).mel_frames;
-    }
-
-    bool pooled_on_sidecar(const std::vector<float> & mel, std::vector<float> & pooled) {
-        if (!sidecar->pooled_states(mel, pooled)) {
-            sidecar.reset();
-            return false;
-        }
-        backends.note(sidecar->label());
-        return true;
-    }
-
-    std::vector<int32_t> encode_frames(const std::vector<float> & mel,
-                                       int64_t mel_frames, bool full_segment) {
+    std::vector<int32_t> encode_frames(const std::vector<float> & mel, int64_t mel_frames, bool full_segment,
+                                       const StageCall & call) {
         const int64_t tokens = mel_frames / CONV_DOWNSAMPLE / config.pooling_kernel;
-        std::vector<float> pooled;
-        if (sidecar_takes(mel_frames) && pooled_on_sidecar(mel, pooled)) {
-            return quantize_pooled(pooled, tokens);
-        }
-        if (generation && full_segment) {
-            auto model = generation->acquire();
-            if (model) {
-                if (model->predict(mel, pooled)) {
-                    backends.note(model->label());
-                    return quantize_pooled(pooled, tokens);
-                }
-                model->retire();
+        if (call.model && mel_frames == speech_segment_capacity(config).mel_frames) {
+            std::vector<float> pooled;
+            if (call.model->predict(mel, pooled)) {
+                backends.note(call.model->label());
+                return quantize_pooled(pooled, tokens);
             }
+            // Retired process-wide; this segment is redone on ggml.
+            call.model->retire();
         }
-        // A partial segment never runs on the generated tokenizer, so it is not
-        // a strict failure while that route exists.
-        if (strict && !sidecar &&
-            (full_segment || !generation || !generation->can_generate())) {
+        // A partial segment never runs on Core ML, so under a strict policy
+        // it fails only when the stage has no Core ML route at all.
+        if (stage->strict() && (full_segment || !stage->routed())) {
             fail_strict(OWNER, "tokenizer");
         }
         backends.note(GGML_STAGE_BACKEND);
@@ -602,10 +639,20 @@ struct SpeechTokenizer::Impl {
         if (count == 0 || count > (size_t) config.chunk_samples) {
             fail("segment must hold 1.." + std::to_string(config.chunk_samples) + " samples");
         }
+        // A full segment is the Core ML unit: its route is chosen here, once,
+        // before any of its work, and a cancel ends the wait with no result.
+        const bool full_segment = count == (size_t) config.chunk_samples;
+        StageCall call;
+        if (full_segment) {
+            call = stage->acquire(cancel);
+            run_pending = run_pending || call.pending;
+            if (cancel && cancel->load()) {
+                return {};
+            }
+        }
         const std::vector<float> mel = log_mel(samples, count);
         std::vector<int32_t> codes =
-            encode_frames(mel, (int64_t)(mel.size() / (size_t)config.n_mels),
-                          count == (size_t)config.chunk_samples);
+            encode_frames(mel, (int64_t) (mel.size() / (size_t) config.n_mels), full_segment, call);
         codes.resize(std::min(codes.size(), speech_segment_tokens(config, count)));
         return codes;
     }
@@ -624,10 +671,11 @@ struct SpeechTokenizer::Impl {
 SpeechTokenizer::SpeechTokenizer(const std::string & codec_path,
                                  const BackendRequest & backend, int n_threads,
                                  AttentionLayout attention,
-                                 const CoremlOptions & coreml)
+                                 const CoremlOptions & coreml,
+                                 std::optional<uint64_t> coreml_ggml_bytes)
     : impl_(new Impl) {
     impl_->attention_layout = attention;
-    impl_->load(codec_path, backend, n_threads, coreml);
+    impl_->load(codec_path, backend, n_threads, coreml, coreml_ggml_bytes);
 }
 
 SpeechTokenizer::~SpeechTokenizer() = default;
@@ -649,23 +697,33 @@ std::vector<int32_t> SpeechTokenizer::encode(const std::vector<float> & pcm_16k,
 }
 
 void SpeechTokenizer::attach_sidecar(std::unique_ptr<SpeechTokenizerSidecar> sidecar, bool strict) {
-    impl_->generation.reset();
-    impl_->sidecar = std::move(sidecar);
-    impl_->strict = strict;
+    impl_->stage = std::make_shared<AttachedStage>(std::move(sidecar), strict,
+                                                   speech_segment_capacity(impl_->config).mel_frames);
+}
+
+void SpeechTokenizer::attach_stage(std::shared_ptr<CoremlStage> stage) {
+    impl_->stage = std::move(stage);
 }
 
 bool SpeechTokenizer::on_coreml() const {
-    return impl_->sidecar || (impl_->generation && impl_->generation->ready());
+    return impl_->stage->ready();
 }
 
-std::string SpeechTokenizer::coreml_status_json() const {
-    return impl_->generation
-               ? impl_->generation->status_json(impl_->sidecar != nullptr)
-               : "{}";
+CoremlStage & SpeechTokenizer::coreml() const {
+    return *impl_->stage;
+}
+
+void SpeechTokenizer::set_cancel(const std::atomic<bool> * cancel) {
+    impl_->cancel = cancel;
 }
 
 void SpeechTokenizer::begin_run() {
     impl_->backends.begin();
+    impl_->run_pending = false;
+}
+
+bool SpeechTokenizer::run_pending() const {
+    return impl_->run_pending;
 }
 
 std::string SpeechTokenizer::run_backend() const {

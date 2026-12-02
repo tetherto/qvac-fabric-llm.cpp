@@ -5,6 +5,7 @@
 #include "moss/speech_lm.h"
 #include "moss/speech_prompt.h"
 #include "moss/speech_request.h"
+#include "moss/speech_tokenizer.h"
 
 #include "backend_selection.h"
 
@@ -38,7 +39,7 @@ constexpr float MAX_REPLY_SECONDS = 3600.0f;
 // Reply length the resident decoder is sized for; its stage arenas grow with the reply.
 constexpr float PLANNED_REPLY_SECONDS = 30.0f;
 // KV cache and prefill/step graphs of a turn, on top of both weight sets.
-constexpr uint64_t TURN_HEADROOM_BYTES = 2048ull * 1024 * 1024;
+constexpr uint64_t TURN_HEADROOM_BYTES = detail::SPEECH_COREML_TURN_HEADROOM_BYTES;
 
 [[noreturn]] void fail(const std::string & message) {
     throw std::runtime_error("moss speech: " + message);
@@ -159,6 +160,9 @@ struct SpeechEngine::Impl {
     bool stages_resident = false;
     uint64_t planned_decoder_bytes = 0;
     std::atomic<bool> cancel_requested{false};
+    // Counts cancel() calls. A blocking coreml_wait() or coreml_prewarm()
+    // ends when it moves past the value seen when the wait started.
+    std::atomic<uint64_t> coreml_cancels{0};
     std::mutex respond_mutex;
 
     void load() {
@@ -171,7 +175,9 @@ struct SpeechEngine::Impl {
         const detail::BackendRequest request = detail::backend_request(options);
         lm = std::make_unique<SpeechLM>(options.model_path, request, options.n_threads);
         codec = std::make_unique<SpeechCodec>(
-            options.codec_path, request, options.n_threads, options.coreml);
+            options.codec_path, request, options.n_threads, options.coreml,
+            detail::speech_ggml_projection({options.model_path, options.codec_path}));
+        codec->tokenizer().set_cancel(&cancel_requested);
         tokenizer = std::make_unique<SpeechTextTokenizer>(lm->tokenizer_tokens(), lm->tokenizer_merges(),
                 lm->tokenizer_types());
         hold_stages_together();
@@ -369,6 +375,7 @@ struct SpeechEngine::Impl {
         codec->tokenizer().begin_run();
         SpeechResult result = run(request, progress);
         result.tokenizer_backend = codec->tokenizer().run_backend();
+        result.coreml_pending = codec->tokenizer().run_pending();
         return result;
     }
 };
@@ -386,6 +393,7 @@ SpeechResult SpeechEngine::respond(const SpeechRequest & request, const SpeechPr
 
 void SpeechEngine::cancel() noexcept {
     impl_->cancel_requested = true;
+    impl_->coreml_cancels.fetch_add(1, std::memory_order_relaxed);
 }
 
 int SpeechEngine::sample_rate() const noexcept {
@@ -404,8 +412,20 @@ bool SpeechEngine::tokenizer_on_coreml() const noexcept {
     return impl_->codec->tokenizer().on_coreml();
 }
 
-std::string SpeechEngine::tokenizer_coreml_status_json() const {
-    return impl_->codec->tokenizer().coreml_status_json();
+std::string SpeechEngine::coreml_status() const {
+    return impl_->codec->tokenizer().coreml().status();
+}
+
+std::string SpeechEngine::coreml_construction_json() const {
+    return impl_->codec->tokenizer().coreml().construction_json();
+}
+
+std::string SpeechEngine::coreml_prewarm(CoremlOptions::Prewarm scope, bool wait) {
+    return impl_->codec->tokenizer().coreml().prewarm(scope, wait, impl_->coreml_cancels);
+}
+
+bool SpeechEngine::coreml_wait(int64_t timeout_ms) const {
+    return impl_->codec->tokenizer().coreml().wait(timeout_ms, &impl_->coreml_cancels);
 }
 
 } // namespace tts_cpp::moss
