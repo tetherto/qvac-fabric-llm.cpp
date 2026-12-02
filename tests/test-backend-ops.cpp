@@ -9361,6 +9361,95 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// quantizes random rows of k weights into data, each at a multiple of row_stride bytes
+static void init_quantized_rows(ggml_type type, int64_t k, int64_t n_rows, size_t row_stride, std::vector<uint8_t> & data) {
+    std::default_random_engine gen(std::random_device{}());
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    std::vector<float> row(k);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        std::generate(row.begin(), row.end(), [&]() { return distribution(gen); });
+        ggml_quantize_chunk(type, row.data(), data.data() + r*row_stride, 0, 1, k, nullptr);
+    }
+}
+
+// NVFP4 weights on Metal in layouts the generic MUL_MAT cases miss: activations without a kernel (CPU fallback), a
+// partial final row tile at the end of the weight buffer, and rows padded by a byte count that is not a multiple of
+// the block size. other backends are not checked against these layouts here
+struct test_mul_mat_nvfp4_metal : public test_case {
+    const ggml_type type_b;
+    const int64_t   m;
+    const int64_t   n;
+    const int64_t   k;
+    const int64_t   row_pad; // bytes between the end of a weight row and the start of the next
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_b, m, n, k, row_pad);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "MTL") != 0;
+    }
+
+    bool use_weight_context() override { return true; }
+
+    // without sentinels the weights end at their buffer, so a read past the last row leaves it
+    bool use_weight_context_sentinels() override { return false; }
+
+    test_mul_mat_nvfp4_metal(ggml_type type_b, int64_t m, int64_t n, int64_t k, int64_t row_pad = 0)
+        : type_b(type_b), m(m), n(n), k(k), row_pad(row_pad) {}
+
+    size_t row_stride() const {
+        return ggml_row_size(GGML_TYPE_NVFP4, k) + row_pad;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = nullptr;
+        if (row_pad == 0) {
+            a = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_NVFP4, k, m);
+        } else {
+            const size_t  block_size = ggml_type_size(GGML_TYPE_NVFP4);
+            const int64_t n_blocks   = (int64_t) ((m*row_stride() + block_size - 1) / block_size);
+            ggml_tensor * rows = ggml_new_tensor_1d(ctx_weights, GGML_TYPE_NVFP4, n_blocks*ggml_blck_size(GGML_TYPE_NVFP4));
+            ggml_set_name(rows, "a_rows");
+            a = ggml_view_2d(ctx, rows, k, m, row_stride(), 0);
+        }
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, type_b, k, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a_rows") == 0) {
+                std::vector<uint8_t> data(ggml_nbytes(t), 0);
+                init_quantized_rows(GGML_TYPE_NVFP4, k, m, row_stride(), data);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 static ggml_backend_buffer_type_t test_repacked_weight_buffer_type(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -20719,6 +20808,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // MMQ quantizes a shared src1 once per Q8_1 layout (Q8_0, Q6_K: D4; Q4_K: DS4); 96 rows take the bounds-checked kernel
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {256, 96, 512}));
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}, {256, 128, 512}, 200));
+
+    // NVFP4 on Metal: Q8_0 activations have no kernel there, so they stay on the CPU
+    for (int64_t n : {1, 32}) {
+        test_cases.emplace_back(new test_mul_mat_nvfp4_metal(GGML_TYPE_Q8_0, 16, n, 256));
+    }
+    // a 147456-byte row is 9 pages, so rows 5..7 of the last 4-row tile lie past the weight buffer
+    test_cases.emplace_back(new test_mul_mat_nvfp4_metal(GGML_TYPE_F32, 5, 1, 262144));
+    // padded rows: n = 1 takes the mat-vec kernel, n = 4 the few-row MMA, n = 32 the mat-mat kernel. 30+ rows keep
+    // the nmse against the Q8_0-rounded CPU reference stable
+    for (int64_t n : {1, 4, 32}) {
+        test_cases.emplace_back(new test_mul_mat_nvfp4_metal(GGML_TYPE_F32, 34, n,  64, 28));
+        test_cases.emplace_back(new test_mul_mat_nvfp4_metal(GGML_TYPE_F32, 31, n, 256, 16));
+    }
 
     // BF16 is absent from base_types: add the 3 standard non-contig permutations explicitly
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16,  1, 256, {2, 3}, {1, 1}, {0, 2, 1, 3}));

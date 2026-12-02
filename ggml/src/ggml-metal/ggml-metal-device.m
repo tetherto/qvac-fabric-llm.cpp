@@ -1648,6 +1648,11 @@ static bool ggml_metal_supports_mul_mat_op(
         return false;
     }
 
+    // NVFP4 kernels take F32 activations, and F16 on the matrix-matrix path only
+    if (op->src[0]->type == GGML_TYPE_NVFP4 && op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16) {
+        return false;
+    }
+
     if (op->src[1]->type != GGML_TYPE_F16) {
         return true;
     }
