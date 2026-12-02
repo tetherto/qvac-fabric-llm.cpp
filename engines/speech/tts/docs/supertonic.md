@@ -387,7 +387,7 @@ load 0.9-1.0 s, warm-up 5 ms).
 the sidecar is generated, compiled, loaded and warmed in the background) on
 every validated host, rounded up to 1 MiB, with no further envelope margin.
 Hosts: an M2 (macOS 27.2.1, 14 runs) and the M4 Max CI runner (macOS 26.7.2,
-54 runs). Both templates compile the same program with the same weights, so
+60 runs). Both templates compile the same program with the same weights, so
 the load, resident and compiler-reserve charges are taken over both
 templates' runs; the prepare is each template's own.
 
@@ -397,7 +397,7 @@ templates' runs; the prepare is each template's own.
 | prepare, `supertonic-vocoder-pw2d-w64` | 37.7 | 52.5 | 66 |
 | load and warm-up | 6.1 | 51.5 | 65 |
 | steady state from the load start | 6.5 | 52.0 | 66 (resident) |
-| `ANECompilerService` while loading (absolute) | 297.9 | 659.1 | 824 (reserve) |
+| `ANECompilerService` while loading (absolute) | 297.9 | 788.2 | 986 (reserve) |
 
 Envelope fit charges: 131 MiB for `supertonic-vocoder-w64` (resident 66 +
 its load, 65) and 132 MiB for `supertonic-vocoder-pw2d-w64` (resident 66 +
@@ -409,8 +409,8 @@ process (32-52 MiB), and the largest set the load and resident charges. `ANEComp
 held 74-244 MiB before every M2 load and 168-622 MiB before every M4 Max load
 (no clean start; on the CI runner it depends on other jobs' compiles), so its growth during the load (at most 53 MiB) would
 understate a cold compile on a clean host; the reserve is 1.25 times its
-largest absolute size while loading on any validated host (659.1 MiB on the
-M4 Max), as for the Parler DAC. The CI step "Memory schedule (generated
+largest absolute size while loading on any validated host (788.2 MiB on the
+M4 Max CI runners), as for the Parler DAC. The CI step "Memory schedule (generated
 Supertonic vocoder, overlapped, this runner)" reruns the schedule on every
 change and fails when 1.25 times a phase's measurement exceeds its constant,
 when the whole run exceeds the envelope, or when a probe fails.
