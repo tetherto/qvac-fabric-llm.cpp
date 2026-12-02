@@ -414,9 +414,10 @@ ExprP parse_expr(Cursor & c, int depth = 0) {
 // Ops of this generator version. Later generator versions add more.
 const std::set<std::string> kOps = {"t",    "f32",   "f64",  "f16",  "add",   "mul", "div",   "recip", "clip",
                                     "reshape", "permute", "take", "concat", "slice", "neg", "zeros", "ones", "lit",
-                                    "sub", "sqrt", "meta_f", "meta_s", "provided", "tile", "exp", "l2norm"};
+                                    "sub", "sqrt", "meta_f", "meta_s", "provided", "tile", "exp", "l2norm",
+                                    "sin",  "cos"};
 // Ops that exist in the language but belong to a later generator version.
-const std::set<std::string> kLaterOps = {"full", "sin", "cos", "matmul"};
+const std::set<std::string> kLaterOps = {"full", "matmul"};
 
 std::string shape_str(const std::vector<int64_t> & s) {
     std::string o = "[";
@@ -788,7 +789,7 @@ private:
             e.ulp = e.args[0]->ulp;
             return;
         }
-        if (op == "exp") {
+        if (op == "exp" || op == "sin" || op == "cos") {
             arity(e, 1);
             value(*e.args[0]);
             e.dtype = e.args[0]->dtype;

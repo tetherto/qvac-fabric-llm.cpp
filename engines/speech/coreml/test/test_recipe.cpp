@@ -864,6 +864,43 @@ void case_op_exp() {
     CHECK(ulp == std::vector<bool>({true, false}));
 }
 
+// sin and cos as the FastConformer encoders' relative positional table uses
+// them: element-wise libm in f64, rounded to the operand's dtype, and every
+// blob that reads one is `ulp`.
+void case_op_sin_cos() {
+    const std::vector<float> a = {0.0f, 1.0f, -2.0f, 0.5f, 3000.0f, -4999.0f};
+    MemSource s = src_a(a);
+    auto out = run(recipe_text("t", zeros64(), kSrcA,
+                               {blob("fp32", 6, "f32(sin(t(\"a\")))"),
+                                blob("fp32", 6, "f32(cos(t(\"a\")))"),
+                                blob("fp32", 6, "f32(sin(f64(t(\"a\"))))"),
+                                blob("fp32", 6, "f32(mul(t(\"a\"), cos(0)))")}),
+                   s);
+    CHECK(out.size() == 4);
+    if (out.size() != 4) return;
+    const auto sn = f32s(out[0]), cs = f32s(out[1]), s64 = f32s(out[2]), m = f32s(out[3]);
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double x = static_cast<double>(a[i]);
+        CHECK(bits(sn[i]) == bits(static_cast<float>(std::sin(x))));
+        CHECK(bits(cs[i]) == bits(static_cast<float>(std::cos(x))));
+        CHECK(bits(s64[i]) == bits(sn[i]));  // f64 in, f32 out: the same single rounding
+        CHECK(bits(m[i]) == bits(a[i]));     // a weak operand stays weak: cos(0) is 1
+    }
+    CHECK(bits(sn[0]) == 0u && bits(cs[0]) == bits(1.0f));
+
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(sin(t(\"a\"), 1))\nend\n", "takes 1 argument");
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(cos(t(\"a\"), 1))\nend\n", "takes 1 argument");
+    const recipe::Recipe r = recipe::parse(recipe_text(
+        "t", zeros64(), kSrcA,
+        {let_("c = cos(t(\"a\"))"), blob("fp16", 6, "f16(mul(sin(t(\"a\")), 2))"), blob("fp16", 6, "f16(c)"),
+         blob("fp16", 6, "f16(t(\"a\"))")}));
+    std::vector<bool> ulp;
+    for (const recipe::Item & it : r.items) {
+        if (it.kind == recipe::Item::Kind::blob) ulp.push_back(it.ulp);
+    }
+    CHECK(ulp == std::vector<bool>({true, true, false}));
+}
+
 void case_op_l2norm() {
     MemSource s = src_a({1, 2, 3, 4, 5, 6});
     auto out = run(recipe_text("t", zeros64(), kSrcA,
@@ -1937,6 +1974,7 @@ int main(int argc, char ** argv) {
                          {"op-sub-sqrt", case_op_sub_sqrt},
                          {"op-tile", case_op_tile},
                          {"op-exp", case_op_exp},
+                         {"op-sin-cos", case_op_sin_cos},
                          {"op-l2norm", case_op_l2norm},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},

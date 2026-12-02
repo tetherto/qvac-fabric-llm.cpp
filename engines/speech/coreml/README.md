@@ -541,10 +541,10 @@ permute take concat`, `let` bindings, and:
 | `meta_s("key")` | a GGUF metadata string (`meta "key" str`); only the value of a `patch ... str` line or a `provided()` dependency |
 | `provided("key", [deps...])` | an f32 array of the shape `template.json` `provided` declares for `key` (`{"key", "shape"}`), computed by the C++ function the engine registered under `key` (`recipe::register_provided`). `deps` lists what it reads, each `t("name")`, `meta_f("key")` or `meta_s("key")` of a declared `source` or `meta` line, so the source digest covers it; the function sees only those. A blob that uses it is `ulp` |
 | `tile(x, axis, n)` | `n` copies of `x` one after the other along `axis` (`np.tile` on that axis); on a 1-D array, torch's `x.repeat(n)`: `[a,b,c]` → `[a,b,c,a,b,c]`, not NumPy's element-wise `repeat` |
-| `exp(x)` | `exp` computed in f64 by libm, rounded to `x`'s dtype |
+| `exp(x)`, `sin(x)`, `cos(x)` | the function computed in f64 by libm, element-wise, rounded to `x`'s dtype |
 | `l2norm(x, [axes...])` | `sqrt` of the sum of squares over the distinct `axes`, which are kept with size 1 (so the result broadcasts against `x`); the squares are summed in f64 in row-major order over the reduced elements and the f64 root is rounded to `x`'s dtype |
 
-A blob whose expression contains `exp`, `l2norm`, or `provided()` is compared in the `ulp`
+A blob whose expression contains `exp`, `sin`, `cos`, `l2norm`, or `provided()` is compared in the `ulp`
 class (at most 1 ulp, or within 2^-10 of the blob's largest magnitude): libm
 and the exporter's own arithmetic (NumPy's `float32` `exp`, a pairwise `f32`
 sum) may round differently in the last place. Every other blob must be
