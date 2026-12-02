@@ -61,8 +61,23 @@ jobs:
     if: needs.authorize.outputs.allowed == 'true'
     runs-on: qvac-ubuntu2204-x64
     timeout-minutes: 180
+    env:
+      RECLAIM_IMAGE: busybox:1.37
 
     steps:
+      # a container job that ran as root on this runner (the MUSA build of a branch without its
+      # ownership restore) leaves files that the checkout cannot remove; a root container takes them back
+      - name: Reclaim workspace
+        shell: bash
+        run: |
+          foreign=$(find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print -quit 2>/dev/null || true)
+          if [ -z "$foreign" ]; then
+            exit 0
+          fi
+          echo "::warning title=Workspace reclaimed::$foreign is not owned by the runner's user"
+          docker run --rm -v "$GITHUB_WORKSPACE:/workspace" "$RECLAIM_IMAGE" chown -R "$(id -u):$(id -g)" /workspace ||
+            echo "::warning title=Workspace not reclaimed::docker could not restore the ownership, the checkout may fail"
+
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
