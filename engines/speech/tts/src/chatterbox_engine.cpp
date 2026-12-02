@@ -1,4 +1,5 @@
 #include "tts-cpp/chatterbox/engine.h"
+#include "tts-cpp/chatterbox/fit.h"
 
 #include <atomic>
 #include <chrono>
@@ -110,6 +111,22 @@ struct Engine::Impl {
                                              opts.coreml_strict ? (*opts.coreml_strict ? 1 : 0) : -1,
                                              /*disabled=*/false);
         detail::validate_coreml_options(coreml);
+        // Fit's memory-degrade: with a budget, Core ML is dropped when only
+        // the ggml projection fits it. Decided before the weights load, so it
+        // reads the same free memory fit_params reports.
+        if (coreml.memory_budget_bytes) {
+            FitOptions fit;
+            fit.t3_gguf_path = opts.t3_gguf_path;
+            fit.s3gen_gguf_path = opts.s3gen_gguf_path;
+            fit.n_gpu_layers = opts.n_gpu_layers;
+            fit.n_ctx = opts.n_ctx;
+            fit.kv_cache_type = opts.kv_cache_type;
+            fit.backends_dir = opts.backends_dir;
+            fit.backend = opts.backend;
+            fit.n_predict = opts.n_predict;
+            fit.coreml = coreml;
+            if (fit_params(fit).coreml.disabled_reason == "memory") coreml.use = CoremlOptions::Use::off;
+        }
 
         ggml_time_init();
         g_log_verbose = opts.verbose ? 1 : 0;

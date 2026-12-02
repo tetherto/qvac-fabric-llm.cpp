@@ -102,6 +102,61 @@ std::string coreml_stage_path(const std::string & s3gen_gguf, const char * suffi
 // loaded or cached.
 bool coreml_prebuilt_route(const std::string & s3gen_gguf, const CoremlOptions & options);
 
+// Template ids of the generated route, per stage (s3gen_stage value). The
+// encoder template serves both variants; the CFM templates differ in batch
+// (b1: Turbo's meanflow, b2: Multilingual's classifier-free guidance) and the
+// HiFT templates in the variant name the exporter records in the program.
+std::vector<std::string> coreml_template_ids(int stage);
+
+// The S3Gen Core ML route fit charges, decided like s3gen_sidecars::create
+// from options, OS, build, template match and adjacent sidecars, never from
+// the cache. `route` is "prebuilt" when any stage has an adjacent sidecar
+// (its memory is not priced), else "generate" when any stage generates, else
+// "none". For a generated route `envelope_bytes` is the stages' Core ML
+// envelope: the resident part of every generated stage plus the largest
+// stage transient, times the templates' margin (coreml_resident_weight_copies
+// says how many weight copies a stage's resident part holds).
+struct coreml_fit_route {
+    std::string route = "none";
+    uint64_t envelope_bytes = 0;
+    bool validated = false;  // every generated stage's envelope was measured for its units
+};
+coreml_fit_route coreml_route_for_fit(const std::string & s3gen_gguf, const CoremlOptions & options);
+
+// What one generated stage charges, unmargined (the memory validation holds
+// each phase to its own constant): its template, function count and units,
+// the prepare transient (generation_peak_bytes + 8 MiB + compile_peak_bytes),
+// the load-and-warm transient for its units, the resident part (weights times
+// coreml_resident_weight_copies, twice the functions' I/O, state, workspace),
+// the template's margin and the cold Neural Engine load's memory reserve.
+struct coreml_stage_charge {
+    int stage = 0;
+    std::string route = "none";  // "prebuilt" | "generate" | "none"
+    std::string reason;          // why "none"
+    std::string template_id;
+    std::string units;
+    size_t functions = 0;
+    uint64_t prepare_bytes = 0, load_bytes = 0, resident_bytes = 0, ane_reserve_bytes = 0;
+    double margin = 0;
+    bool validated = false;
+};
+std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_gguf, const CoremlOptions & options);
+
+// The weight copies a generated stage of `functions` functions keeps
+// resident: the encoder's functions share one copy (measured on the Neural
+// Engine), HiFT has one function, and every resident CFM function holds its
+// own copy, so CFM charges min(functions, COREML_RESIDENT_CAP), or every
+// function with prewarm all.
+size_t coreml_resident_weight_copies(int stage, size_t functions, bool prewarm_all);
+
+// The S3Gen loader's record of the file it streamed the weights from, so a
+// generated sidecar is made only from that file: the path's identity before
+// the loader's first open, then the descriptor the weights were read
+// through. Without the Core ML generator both do nothing.
+struct s3gen_source_probe;
+std::shared_ptr<s3gen_source_probe> coreml_s3gen_source_before(const std::string & path);
+void coreml_s3gen_source_loaded(const std::shared_ptr<s3gen_source_probe> & before, int weights_fd);
+
 // "frames_512,frames_640" + "frames_" -> {512, 640} (sorted, unique).
 std::vector<int> coreml_buckets(const std::string & function_names, const std::string & prefix);
 

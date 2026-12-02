@@ -8,7 +8,11 @@
 
 #ifdef TTS_CPP_USE_COREML
 #include "moss/coreml/runner.h"
+#include "qvac_coreml/generation.h"
 #include "qvac_coreml/manager.h"
+#ifdef QVAC_COREML_GENERATE
+#include "../coreml-provided/chatterbox.h"
+#endif
 #endif
 
 #include <sys/stat.h>
@@ -20,6 +24,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -192,6 +197,8 @@ int64_t expected_warm_load_ms(s3gen_stage stage, int width, size_t functions, bo
 
 // The runtime's loader for every Chatterbox function (a plain function
 // pointer: it captures nothing; units arrive resolved in the request).
+// A generated artifact loads under the shared lease of its cache entry
+// (generation::begin_load / end_load; both do nothing for a prebuilt one).
 pcm::LoadResult load_function(const pcm::LoadRequest & req) {
     coreml_test().record_load(req.stage + "/" + req.function);
     if (const int delay = coreml_test().load_delay_ms.load(); delay > 0) {
@@ -199,6 +206,7 @@ pcm::LoadResult load_function(const pcm::LoadRequest & req) {
     }
     while (coreml_test().hold_loads.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     pcm::LoadResult result;
+    if (!pcm::generation::begin_load(req, result)) return result;
     const char * units = pcm::to_string(req.units);
     moss_coreml_model * raw = req.function == "main"
         ? moss_coreml_load(req.artifact_path.c_str(), units)
@@ -206,10 +214,51 @@ pcm::LoadResult load_function(const pcm::LoadRequest & req) {
     if (raw == nullptr) {
         result.error = pcm::Error::deterministic("chatterbox: cannot load Core ML " + req.stage + " " +
                                                  req.artifact_path + " (" + req.function + ")");
+        pcm::generation::end_load(req, result);
         return result;
     }
     result.model = std::shared_ptr<void>(raw, [](void * m) { moss_coreml_free(static_cast<moss_coreml_model *>(m)); });
+    pcm::generation::end_load(req, result);
     return result;
+}
+
+// The S3Gen GGUFs this process streamed weights from, by real path: what a
+// generated sidecar may be made from (coreml_s3gen_source_loaded).
+std::mutex & loaded_sources_mu() {
+    static auto * mu = new std::mutex;
+    return *mu;
+}
+std::map<std::string, pcm::SourceStat> & loaded_sources() {
+    static auto * table = new std::map<std::string, pcm::SourceStat>;
+    return *table;
+}
+
+std::optional<pcm::SourceStat> loaded_source_of(const std::string & real_path) {
+    std::lock_guard<std::mutex> lock(loaded_sources_mu());
+    auto it = loaded_sources().find(real_path);
+    if (it == loaded_sources().end()) return std::nullopt;
+    return it->second;
+}
+
+bool same_file(const pcm::SourceStat & a, const pcm::SourceStat & b) {
+    return a.path == b.path && a.size == b.size && a.mtime_ns == b.mtime_ns && a.ino == b.ino && a.dev == b.dev;
+}
+
+// PrepareFn of a generated stage: generation::prepare from the file this
+// process streamed the S3Gen weights from. Until the S3Gen loader has read
+// them (tts-cli makes its slots first), the job is re-queued with backoff; a
+// file other than the one the slot was made for (replaced since) fails with
+// source_changed, and the stage stays on ggml.
+pcm::PrepareResult prepare_generated(const pcm::PrepareRequest & req, pcm::PrepareContext & ctx) {
+    const std::optional<pcm::SourceStat> loaded = loaded_source_of(req.source.path);
+    if (!loaded) {
+        pcm::PrepareResult wait;
+        wait.would_block = true;
+        return wait;
+    }
+    pcm::PrepareRequest r = req;
+    if (loaded->changed || !same_file(*loaded, req.source)) r.source.changed = true;
+    return pcm::generation::prepare(r, ctx);
 }
 
 // One prediction on neutral inputs right after the load, so a call's first
@@ -382,6 +431,54 @@ bool coreml_prebuilt_route(const std::string & s3gen_gguf, const CoremlOptions &
     (void) s3gen_gguf;
 #endif
     return false;
+}
+
+std::vector<std::string> coreml_template_ids(int stage) {
+    switch ((s3gen_stage) stage) {
+    case s3gen_stage::encoder: return {"chatterbox-enc"};
+    case s3gen_stage::cfm: return {"chatterbox-cfm-b1", "chatterbox-cfm-b2"};
+    case s3gen_stage::hift: return {"chatterbox-hift-w128", "chatterbox-mtl-hift-w128"};
+    }
+    return {};
+}
+
+size_t coreml_resident_weight_copies(int stage, size_t functions, bool prewarm_all) {
+    if ((s3gen_stage) stage != s3gen_stage::cfm || functions == 0) return functions == 0 ? 0 : 1;
+    return prewarm_all ? functions : std::min(functions, COREML_RESIDENT_CAP);
+}
+
+struct s3gen_source_probe {
+#ifdef TTS_CPP_USE_COREML
+    std::string path;
+    pcm::SourceStat before;
+    bool ok = false;
+#endif
+};
+
+std::shared_ptr<s3gen_source_probe> coreml_s3gen_source_before(const std::string & path) {
+    auto probe = std::make_shared<s3gen_source_probe>();
+#ifdef TTS_CPP_USE_COREML
+    probe->path = path;
+    probe->ok = pcm::generation::source_stat(path, probe->before);
+#else
+    (void) path;
+#endif
+    return probe;
+}
+
+void coreml_s3gen_source_loaded(const std::shared_ptr<s3gen_source_probe> & before, int weights_fd) {
+#ifdef TTS_CPP_USE_COREML
+    if (!before || before->path.empty()) return;
+    pcm::SourceStat after;
+    const bool ok = pcm::generation::source_stat_fd(weights_fd, before->path, after);
+    pcm::SourceStat loaded = pcm::generation::loaded_source(before->before, before->ok, after, ok, before->path);
+    if (loaded.path.empty()) return;
+    std::lock_guard<std::mutex> lock(loaded_sources_mu());
+    loaded_sources()[loaded.path] = loaded;
+#else
+    (void) before;
+    (void) weights_fd;
+#endif
 }
 
 std::vector<int> coreml_buckets(const std::string & function_names, const std::string & prefix) {
@@ -772,7 +869,8 @@ std::string with_construction(std::string status, const std::string & constructi
 
 struct s3gen_sidecars::impl {
     struct stage_slots {
-        bool present = false;  // the sidecar exists and Core ML may use it
+        bool present = false;  // the sidecar exists (or is generated) and Core ML may use it
+        bool generated = false;  // route generate: made from the GGUF through a template
         std::string unusable;  // present but lists no usable function: why
         std::string path;
         std::vector<int> widths;                          // empty for HiFT
@@ -850,7 +948,7 @@ struct s3gen_sidecars::impl {
             f.reason = st.unusable;
             f.error = st.unusable;
             f.error_class = pcm::ErrorClass::deterministic;
-            f.route = pcm::StatusRoute::prebuilt;
+            f.route = st.generated ? pcm::StatusRoute::generated : pcm::StatusRoute::prebuilt;
             f.compute_units = pcm::to_string(units);
             f.label = GGML_STAGE_BACKEND;
             f.path = st.path;
@@ -948,10 +1046,74 @@ std::map<std::string, std::shared_ptr<s3gen_sidecars>> & sets() {
 
 std::string set_key(const std::string & gguf, const pcm::Resolved & r) {
     std::ostringstream key;
-    key << gguf << '\n' << (int) r.use << '/' << (int) r.wait << '/' << (int) r.prewarm << '/'
-        << (r.compute_units ? (int) *r.compute_units : -1) << '/' << (r.strict_wait_ms ? *r.strict_wait_ms : -1)
-        << '\n' << r.cache_dir;
+    key << gguf << '\n' << (int) r.use << '/' << (int) r.generate << '/' << (int) r.wait << '/' << (int) r.prewarm
+        << '/' << (r.compute_units ? (int) *r.compute_units : -1) << '/'
+        << (r.strict_wait_ms ? *r.strict_wait_ms : -1) << '\n' << r.cache_dir;
     return key.str();
+}
+
+// One stage's route: an adjacent prebuilt sidecar wins; otherwise a
+// template that matches the GGUF generates the stage when the options, the
+// OS and the template's validated units allow it (plan()). Reads the GGUF's
+// metadata and tensor shapes only, never the cache.
+struct stage_plan {
+    std::string prebuilt_path;
+    pcm::Plan plan;
+    std::optional<pcm::generation::Candidate> candidate;
+};
+
+stage_plan plan_stage(const std::string & gguf, int s, const pcm::Resolved & r, pcm::ComputeUnits units,
+                      const pcm::Manager & manager) {
+    stage_plan out;
+    out.prebuilt_path = coreml_stage_path(gguf, STAGE_SUFFIXES[s]);
+    pcm::PlanInput in;
+    in.coreml_built = true;
+    in.generation_built = pcm::generation::built();
+    in.prebuilt_present = ::tts_cpp::detail::coreml_sidecar_exists(out.prebuilt_path);
+    // Without a cache directory, or with generation off, nothing can be
+    // generated: the GGUF is not opened.
+    if (in.generation_built && !in.prebuilt_present && r.enabled() && !r.cache_dir.empty() &&
+        r.generate != pcm::Generate::never) {
+#ifdef QVAC_COREML_GENERATE
+        pcm::chatterbox_provided::register_all();
+#endif
+        std::vector<pcm::generation::Candidate> found = pcm::generation::probe(coreml_template_ids(s), gguf, r);
+        for (auto & c : found) {
+            if (c.available && c.matched) {
+                out.candidate = std::move(c);
+                break;
+            }
+        }
+        for (auto & c : found) {
+            if (!out.candidate && c.available) out.candidate = std::move(c);  // for its reason
+        }
+    }
+    const bool available = out.candidate && out.candidate->available;
+    in.template_available = available;
+    in.template_matched = available && out.candidate->matched;
+    if (available) {
+        in.validated_units = out.candidate->memory.validated_units;
+        in.multifunction_ane = out.candidate->multifunction_ane;
+    }
+    in.units = units;
+    in.platform = manager.platform();
+    in.os = manager.os_version();
+    out.plan = pcm::plan(in, r);
+    return out;
+}
+
+// The identity a generated stage asks to be made from: the file this
+// process streamed the S3Gen weights from when it has, else the path's file
+// now (prepare_generated then waits for the S3Gen load and checks that it
+// read this same file).
+pcm::SourceStat generation_source(const std::string & gguf) {
+    pcm::SourceStat now;
+    const bool ok = pcm::generation::source_stat(gguf, now);
+    if (ok) {
+        if (std::optional<pcm::SourceStat> loaded = loaded_source_of(now.path)) return *loaded;
+    }
+    now.changed = !ok;
+    return now;
 }
 
 } // namespace
@@ -964,44 +1126,48 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
     p->resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
     if (!p->resolved.enabled()) return nullptr;
     p->units = p->resolved.units_or(pcm::ComputeUnits::cpu_and_ane);
+    p->manager = pcm::Manager::instance();
+    stage_plan plans[S3GEN_STAGES];
     bool any = false;
-    for (const char * suffix : STAGE_SUFFIXES) {
-        any = any || ::tts_cpp::detail::coreml_sidecar_exists(coreml_stage_path(s3gen_gguf, suffix));
+    for (int s = 0; s < S3GEN_STAGES; ++s) {
+        plans[s] = plan_stage(s3gen_gguf, s, p->resolved, p->units, *p->manager);
+        any = any || plans[s].plan.route != pcm::Route::none;
     }
     if (!any) return nullptr;
     for (const std::string & w : p->resolved.warnings) std::fprintf(stderr, "chatterbox: %s\n", w.c_str());
 
-    p->manager = pcm::Manager::instance();
     p->facts = s3gen_read_facts(s3gen_gguf);
     const pcm::SlotPolicy policy = pcm::SlotPolicy::from(p->resolved);
     const bool capped = p->resolved.prewarm != pcm::Prewarm::all;
     const char * prefixes[S3GEN_STAGES] = {COREML_ENCODER_PREFIX, COREML_CFM_PREFIX, nullptr};
+    std::optional<pcm::SourceStat> source;  // generated stages: one identity for the call's stages
     for (int s = 0; s < S3GEN_STAGES; ++s) {
         auto & st = p->stages[s];
-        st.path = coreml_stage_path(s3gen_gguf, STAGE_SUFFIXES[s]);
-        pcm::PlanInput in;
-        in.coreml_built = true;
-        in.generation_built = false;  // prebuilt sidecars only: no generation templates yet
-        in.prebuilt_present = ::tts_cpp::detail::coreml_sidecar_exists(st.path);
-        in.units = p->units;
-        in.platform = p->manager->platform();
-        in.os = p->manager->os_version();
-        const pcm::Plan route = pcm::plan(in, p->resolved);
-        if (route.route == pcm::Route::none) continue;
+        const stage_plan & sp = plans[s];
+        if (sp.plan.route == pcm::Route::none) continue;
         st.present = true;
+        st.generated = sp.plan.route == pcm::Route::generate;
+        st.path = st.generated ? std::string() : sp.prebuilt_path;
 
         std::vector<std::pair<int, std::string>> functions;  // (width, function name)
         if (prefixes[s] != nullptr) {
-            char names[FUNCTION_LIST_BYTES] = {};
-            if (moss_coreml_function_names(st.path.c_str(), names, sizeof(names)) <= 0) {
-                st.unusable = "cannot list the functions of " + st.path + " (needs macOS 15 / iOS 18)";
-                std::fprintf(stderr, "chatterbox: %s, retaining ggml for the %s\n", st.unusable.c_str(),
-                             STAGE_NAMES[s]);
-                continue;
+            std::string names_list;
+            if (st.generated) {
+                for (const std::string & f : sp.candidate->functions) names_list += (names_list.empty() ? "" : ",") + f;
+            } else {
+                char names[FUNCTION_LIST_BYTES] = {};
+                if (moss_coreml_function_names(st.path.c_str(), names, sizeof(names)) <= 0) {
+                    st.unusable = "cannot list the functions of " + st.path + " (needs macOS 15 / iOS 18)";
+                    std::fprintf(stderr, "chatterbox: %s, retaining ggml for the %s\n", st.unusable.c_str(),
+                                 STAGE_NAMES[s]);
+                    continue;
+                }
+                names_list = names;
             }
-            st.widths = coreml_buckets(names, prefixes[s]);
+            st.widths = coreml_buckets(names_list, prefixes[s]);
             if (st.widths.empty()) {
-                st.unusable = st.path + " has no " + prefixes[s] + "* functions";
+                st.unusable = (st.generated ? "template " + sp.candidate->template_id : st.path) + " has no " +
+                              prefixes[s] + "* functions";
                 std::fprintf(stderr, "chatterbox: %s, retaining ggml for the %s\n", st.unusable.c_str(),
                              STAGE_NAMES[s]);
                 continue;
@@ -1011,22 +1177,36 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
         } else {
             functions.emplace_back(0, "main");
         }
-        const uint64_t reserve = pcm::units_include_ane(p->units)
-            ? (uint64_t) (ANE_COMPILE_RESERVE_FACTOR * (double) file_bytes(st.path + WEIGHTS_FILE))
-            : 0;
+        uint64_t reserve = 0;
+        if (st.generated) {
+            reserve = pcm::generation::ane_compile_reserve_bytes(sp.candidate->memory, p->units);
+        } else if (pcm::units_include_ane(p->units)) {
+            reserve = (uint64_t) (ANE_COMPILE_RESERVE_FACTOR * (double) file_bytes(st.path + WEIGHTS_FILE));
+        }
+        if (st.generated && !source) source = generation_source(s3gen_gguf);
         for (const auto & [width, function] : functions) {
             pcm::SlotSpec spec;
             spec.engine = ENGINE_NAME;
             spec.stage = STAGE_NAMES[s];
             spec.function = function;
             spec.units = p->units;
-            spec.route = route.route;
-            spec.artifact_path = st.path;
+            spec.route = sp.plan.route;
             spec.load_fn = &load_function;
             spec.warm_fn = &warm_function;
             spec.ane_compile_reserve_bytes = reserve;
             spec.expected_warm_load_ms =
                 expected_warm_load_ms((s3gen_stage) s, width, functions.size(), p->facts.meanflow);
+            if (st.generated) {
+                const pcm::generation::Candidate & c = *sp.candidate;
+                spec.tmpl = c.tmpl;
+                spec.prepare = pcm::generation::prepare_request(c, *source, p->resolved);
+                spec.prepare_fn = &prepare_generated;
+                if (auto it = c.expected_warm_load_ms.find(function); it != c.expected_warm_load_ms.end()) {
+                    spec.expected_warm_load_ms = it->second;
+                }
+            } else {
+                spec.artifact_path = st.path;
+            }
             spec.pool = st.pool;
             st.slots.emplace(width, p->manager->make_slot(std::move(spec), policy));
         }
@@ -1222,8 +1402,12 @@ bool s3gen_sidecars::wait(int64_t timeout_ms, const std::atomic<bool> * cancel) 
 
 std::string s3gen_sidecars::status_json() const {
     pcm::GenerationStatus generation;
-    generation.supported = false;
-    generation.reason = "no_template";
+    generation.supported = pcm::generation::built() && p_->manager->platform() == pcm::Platform::macos;
+    if (!generation.supported) {
+        generation.reason = !pcm::generation::built() ? "build" : "os";
+    } else if (p_->resolved.cache_dir.empty()) {
+        generation.reason = "no_cache_dir";
+    }
     pcm::EngineStatus status = p_->manager->status(ENGINE_NAME, p_->resolved.cache_dir, p_->all_slots(), generation);
     const auto failures = p_->discovery_failures();
     status.stages.insert(status.stages.end(), failures.begin(), failures.end());
@@ -1283,6 +1467,67 @@ size_t s3gen_sidecars::live(s3gen_stage) const { return 0; }
 std::string s3gen_sidecars::state(s3gen_stage, int) const { return {}; }
 
 #endif
+
+std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_gguf, const CoremlOptions & options) {
+    validate_coreml_options(options);
+    std::vector<coreml_stage_charge> out;
+#ifdef TTS_CPP_USE_COREML
+    if (s3gen_gguf.empty()) return out;
+    const pcm::Resolved resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
+    if (!resolved.enabled()) return out;
+    const pcm::ComputeUnits units = resolved.units_or(pcm::ComputeUnits::cpu_and_ane);
+    const std::shared_ptr<pcm::Manager> manager = pcm::Manager::instance();
+    for (int s = 0; s < S3GEN_STAGES; ++s) {
+        const stage_plan sp = plan_stage(s3gen_gguf, s, resolved, units, *manager);
+        coreml_stage_charge c;
+        c.stage = s;
+        c.route = pcm::to_string(sp.plan.route);
+        c.reason = sp.plan.reason;
+        c.units = pcm::to_string(units);
+        if (sp.candidate) c.template_id = sp.candidate->template_id;
+        if (sp.plan.route == pcm::Route::generate) {
+            const pcm::generation::TemplateMemory & m = sp.candidate->memory;
+            c.functions = sp.candidate->functions.size();
+            const size_t copies =
+                coreml_resident_weight_copies(s, c.functions, resolved.prewarm == pcm::Prewarm::all);
+            c.prepare_bytes = pcm::generation::prepare_peak_bytes(m);
+            c.load_bytes = pcm::generation::load_peak_bytes(m, units);
+            c.resident_bytes =
+                pcm::generation::resident_bytes(m) + (copies > 1 ? (copies - 1) * m.runtime_weight_bytes : 0);
+            c.ane_reserve_bytes = pcm::generation::ane_compile_reserve_bytes(m, units);
+            c.margin = m.margin > 0 ? m.margin : 1.25;
+            c.validated =
+                std::find(m.validated_units.begin(), m.validated_units.end(), units) != m.validated_units.end();
+        }
+        out.push_back(std::move(c));
+    }
+#else
+    (void) s3gen_gguf;
+#endif
+    return out;
+}
+
+coreml_fit_route coreml_route_for_fit(const std::string & s3gen_gguf, const CoremlOptions & options) {
+    coreml_fit_route out;
+    bool prebuilt = false, generated = false, validated = true;
+    uint64_t resident = 0, transient = 0;
+    double margin = 0.0;
+    for (const coreml_stage_charge & c : coreml_stage_charges(s3gen_gguf, options)) {
+        if (c.route == "prebuilt") prebuilt = true;
+        if (c.route != "generate") continue;
+        generated = true;
+        resident += c.resident_bytes;
+        transient = std::max({transient, c.prepare_bytes, c.load_bytes});
+        margin = std::max(margin, c.margin);
+        validated = validated && c.validated;
+    }
+    out.route = prebuilt ? "prebuilt" : generated ? "generate" : "none";
+    if (out.route == "generate") {
+        out.envelope_bytes = (uint64_t) std::ceil((double) (resident + transient) * margin);
+        out.validated = validated;
+    }
+    return out;
+}
 
 } // namespace tts_cpp::chatterbox::detail
 

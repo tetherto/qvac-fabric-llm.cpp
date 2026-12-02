@@ -65,19 +65,22 @@ FitResult fit_params(const FitOptions & opts) {
         return r;
     }
 
-    // The prebuilt S3Gen Core ML route runs outside ggml: its resident models
-    // and prediction buffers are not projected yet (CosyVoice's rule), so it
-    // keeps this refusal until the route's memory is measured. The route
-    // depends only on presence and options, so the verdict is the same before
-    // and after the sidecars load.
-    bool coreml_route = false;
+    // The S3Gen Core ML route depends only on presence, options, OS and the
+    // templates' match, never on what is loaded or cached, so the verdict is
+    // the same before and after the sidecars load or are generated. A
+    // prebuilt sidecar runs outside ggml and its resident models and
+    // prediction buffers are not projected yet (CosyVoice's rule), so it
+    // keeps this refusal until the route's memory is measured; generated
+    // sidecars add their templates' measured Core ML envelope below.
+    detail::coreml_fit_route coreml_route;
     try {
-        coreml_route = detail::coreml_prebuilt_route(opts.s3gen_gguf_path, opts.coreml);
+        coreml_route = detail::coreml_route_for_fit(opts.s3gen_gguf_path, opts.coreml);
     } catch (const std::invalid_argument &) {
         r.reason = "invalid-arguments";
         return r;
     }
-    if (coreml_route) {
+    r.coreml.route = coreml_route.route;
+    if (coreml_route.route == "prebuilt") {
         r.reason = "coreml-memory-estimate-unavailable";
         r.report = "The S3Gen Core ML sidecars' resident models and prediction buffers cannot be projected; "
                    "set CHATTERBOX_COREML_DISABLE=1 to project the ggml S3Gen instead.\n";
@@ -219,7 +222,26 @@ FitResult fit_params(const FitOptions & opts) {
     if (r.device_shares_host_memory) {
         required = sat_add(required, r.host_bytes);
     }
-    r.fits   = required <= r.device_free_bytes;
+    // Core ML-inclusive verdict: the ggml projection keeps its residency
+    // (ggml serves every stage until its sidecar is ready) plus the generated
+    // stages' envelope. With coreml.memory_budget_bytes every verdict compares
+    // against min(free, budget), and when only the ggml projection fits, the
+    // Engine resolves use = off (memory-degrade) and charges ggml alone.
+    const bool generate = coreml_route.route == "generate";
+    r.coreml.bytes = generate ? coreml_route.envelope_bytes : 0;
+    r.coreml.validated = generate && coreml_route.validated;
+    uint64_t limit = r.device_free_bytes;
+    if (opts.coreml.memory_budget_bytes) {
+        limit = std::min<uint64_t>(limit, (uint64_t) std::max<int64_t>(*opts.coreml.memory_budget_bytes, 0));
+    }
+    const uint64_t with_coreml = sat_add(required, r.coreml.bytes);
+    r.coreml.ggml_only_fits = required <= limit;
+    r.coreml.fits = with_coreml <= limit;
+    const bool degraded = generate && opts.coreml.memory_budget_bytes.has_value() && with_coreml > limit &&
+                          required <= limit;
+    if (degraded) r.coreml.disabled_reason = "memory";
+    const uint64_t charged = generate && !degraded ? with_coreml : required;
+    r.fits   = charged <= limit;
     r.status = r.fits ? FitStatus::Success : FitStatus::Failure;
     r.reason = r.fits ? "fits" : "does-not-fit";
 
@@ -265,12 +287,22 @@ FitResult fit_params(const FitOptions & opts) {
         std::snprintf(line, sizeof(line), "margin:          %14s\n",
                       fmt_mib(opts.margin_bytes).c_str());
         s += line;
+        if (generate) {
+            std::snprintf(line, sizeof(line), "core ml:         %14s (generated S3Gen sidecars%s%s)\n",
+                          fmt_mib(r.coreml.bytes).c_str(), r.coreml.validated ? ", validated" : "",
+                          degraded ? "; memory-degrade: ggml only" : "");
+            s += line;
+        }
+        if (limit < r.device_free_bytes) {
+            std::snprintf(line, sizeof(line), "budget:          %14s\n", fmt_mib(limit).c_str());
+            s += line;
+        }
         if (r.fits) {
             std::snprintf(line, sizeof(line), "verdict: FITS (headroom %s)\n",
-                          fmt_mib(r.device_free_bytes - required).c_str());
+                          fmt_mib(limit - charged).c_str());
         } else {
             std::snprintf(line, sizeof(line), "verdict: DOES NOT FIT (short by %s)\n",
-                          fmt_mib(required - r.device_free_bytes).c_str());
+                          fmt_mib(charged - limit).c_str());
         }
         s += line;
         r.report = std::move(s);
