@@ -51,6 +51,8 @@ int main() {
 #include <memory>
 #include <thread>
 
+#include <sys/wait.h>
+
 using namespace tts_cpp::audio8::detail;
 namespace fs = std::filesystem;
 using tts_cpp::CoremlOptions;
@@ -196,7 +198,7 @@ void check_route_policy(const std::string & gguf) {
     }
     expect(!disabled_codec.model.coreml->wait(0),
            "disable must override require");
-    const auto call = disabled_codec.model.coreml->acquire(nullptr);
+    const auto call = disabled_codec.model.coreml->acquire(0, nullptr);
     expect(!call.model && !call.pending && !call.strict,
            "disable must latch ggml");
     expect(disabled_codec.model.coreml->status().find(
@@ -228,7 +230,7 @@ void check_cancellation(codec_model & coreml) {
     scoped_env strict("AUDIO8_COREML_STRICT", "1");
     const bool ran = decode(coreml, codes, LONG_FRAMES, after_one, pcm, timing, error);
     expect(!ran && error == CANCELLED, "cancel " + std::string(ran ? "was ignored" : "stopped with '" + error + "'"));
-    const int window = coreml.coreml->acquire(nullptr).model->window();
+    const int window = coreml.coreml->acquire(0, nullptr).model->window();
     const size_t one_window = static_cast<size_t>(std::min(window, LONG_FRAMES)) * coreml.hp.frame_size;
     expect(pcm.size() == one_window, "cancel kept " + std::to_string(pcm.size()) +
                                          " samples, expected one window of " + std::to_string(one_window));
@@ -258,7 +260,7 @@ bool stream_frames(window_stream & stream, int n_frames, std::string & error) {
 }
 
 int leading_windows(codec_model & model, int n_frames) {
-    const int window = model.coreml->acquire(nullptr).model->window();
+    const int window = model.coreml->acquire(0, nullptr).model->window();
     return static_cast<int>(
                plan_coreml_windows(n_frames, window, synthesis_context_frames(model)).size()) -
            1;
@@ -275,7 +277,7 @@ void check_streamed(codec_model & coreml, int n_frames) {
     std::string error;
     expect(decode(coreml, rows, n_frames, nullptr, batch, t_batch, error),
            "batch decode failed: " + error);
-    const auto call = coreml.coreml->acquire(nullptr);
+    const auto call = coreml.coreml->acquire(0, nullptr);
     const std::unique_ptr<window_stream> stream =
         open_synthesis_stream(coreml, call, frames, N_THREADS, nullptr);
     if (!stream) {
@@ -305,7 +307,7 @@ void check_streamed(codec_model & coreml, int n_frames) {
 void check_streamed_cancel(codec_model & coreml) {
     const std::vector<int32_t> rows = make_codes(coreml.hp, LONG_FRAMES, 11u);
     const std::vector<int32_t> frames = frame_major(rows, coreml.hp.num_codebooks, LONG_FRAMES);
-    const auto call = coreml.coreml->acquire(nullptr);
+    const auto call = coreml.coreml->acquire(0, nullptr);
     const std::unique_ptr<window_stream> stream = open_synthesis_stream(
         coreml, call, frames, N_THREADS, [] { return true; });
     if (!stream) {
@@ -428,7 +430,7 @@ void check_unservable_sidecar(const std::string & dir, const std::string & lm) {
     if (!load(gguf, codec)) return;
     expect(codec.model.coreml->wait(0),
            "the fallback fixture's sidecar did not load");
-    const auto call = codec.model.coreml->acquire(nullptr);
+    const auto call = codec.model.coreml->acquire(0, nullptr);
     if (!call.model)
         return;
     const int window = call.model->window();
@@ -974,7 +976,7 @@ bool check_overlap(owned_codec & codec, bool generated, uint64_t budget,
     const auto deadline = steady_clock::now() + minutes(3);
     try {
         while (steady_clock::now() < deadline && ready_calls < 2) {
-            const auto call = codec.model.coreml->acquire(nullptr);
+            const auto call = codec.model.coreml->acquire(0, nullptr);
             if (!(call.model || call.pending)) {
                 fail("generation ended before the slot became ready: " +
                      codec.model.coreml->status());
@@ -1134,13 +1136,18 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
            "a budget below the ggml estimate incorrectly reported a fit");
     auto small_engine_options = opts;
     small_engine_options.coreml = small.coreml;
+    // Fit refuses, but construction is not a fit gate: a ggml-only engine
+    // constructs under this budget, so the projection keeps generation off
+    // instead of throwing.
     try {
-        Engine refused(small_engine_options);
-        fail("construction admitted generation when neither route fit");
-    } catch (const std::runtime_error & e) {
-        expect(std::string(e.what()).find("supplied memory budget") !=
-                   std::string::npos,
-               std::string("construction failed for another reason: ") + e.what());
+        Engine below(small_engine_options);
+        const auto status = stage(below.coreml_status());
+        expect(status.at("state") == "disabled" && !below.codec_on_coreml(),
+               "a budget below the ggml estimate did not keep generation "
+               "off: " + status.dump());
+    } catch (const std::exception & e) {
+        fail(std::string("a budget below the ggml estimate refused "
+                         "construction: ") + e.what());
     }
 
     {
@@ -1188,7 +1195,7 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
     options.use = CoremlOptions::Use::require;
     if (!load(gguf, cpu, options))
         return;
-    (void)cpu.model.coreml->acquire(nullptr);
+    (void)cpu.model.coreml->acquire(0, nullptr);
     expect(stage(cpu.model.coreml->status()).at("route") == "cached",
            "second slot did not adopt the existing artifact");
     check_parity("generated short", ggml.model, cpu.model, SHORT_FRAMES);
@@ -1236,6 +1243,38 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
             "public stream vs after generation: frames=%d cosine=%.7f\n",
             result.frames, cos);
     }
+    {
+        // The development override plans as if the adjacent prebuilt were
+        // absent: fit prices the generated route and construction adopts the
+        // cached artifact instead of loading the (empty) prebuilt.
+        const auto dir = fs::path(lm).parent_path() / "ignore-prebuilt";
+        fs::create_directories(dir);
+        const auto local = dir / "codec.gguf";
+        fs::create_symlink(fs::absolute(gguf), local);
+        fs::create_directory(coreml_codec_sidecar_path(local.string()));
+        expect(codec_plans_prebuilt(local.string(), options) &&
+                   !codec_plans_prebuilt(local.string(), options, true),
+               "the prebuilt override did not change the planned route");
+        auto priced = fit_options(lm, local.string(), options);
+        expect(fit_params(priced).reason == "coreml-memory-estimate-unavailable",
+               "fit priced a planned prebuilt");
+        priced.coreml_ignore_prebuilt = true;
+        const auto overridden = fit_params(priced);
+        expect(overridden.coreml.route == "generate" &&
+                   overridden.coreml.bytes == cold.coreml.bytes,
+               "fit with the prebuilt override did not price generation: " +
+                   overridden.report);
+        auto engine_opts = engine_options(lm, local.string());
+        engine_opts.coreml = options;
+        engine_opts.coreml.wait = CoremlOptions::Wait::construct;
+        engine_opts.coreml_ignore_prebuilt = true;
+        Engine engine(engine_opts);
+        const auto status = stage(engine.coreml_status());
+        expect(status.at("route") == "cached" && status.at("state") == "ready",
+               "construction with the prebuilt override did not adopt the "
+               "generated artifact: " + status.dump());
+        fs::remove_all(dir);
+    }
     check_fit_stable(workload, cold, cache);
     check_source_changes(gguf, cache / "source-changes", options);
     fs::remove(lm);
@@ -1276,7 +1315,7 @@ void check_unvalidated(const std::string & gguf, const std::string & cache) {
     expect(status.at("state") == "unsupported(unvalidated_units)" &&
                status.at("compute_units") == "all",
            "unvalidated generation should be suppressed: " + status.dump());
-    const auto call = codec.model.coreml->acquire(nullptr);
+    const auto call = codec.model.coreml->acquire(0, nullptr);
     expect(!call.model && !call.pending && !call.strict,
            "suppressed route should latch ggml immediately");
 
@@ -1285,7 +1324,7 @@ void check_unvalidated(const std::string & gguf, const std::string & cache) {
     if (!load(gguf, strict, options))
         return;
     try {
-        (void)strict.model.coreml->acquire(nullptr);
+        (void)strict.model.coreml->acquire(0, nullptr);
         fail("require unexpectedly accepted an unsupported generated route");
     } catch (const std::runtime_error & e) {
         expect(std::string(e.what()).find("unvalidated_units") !=
@@ -1415,6 +1454,56 @@ void check_wait_cancel_before_ready() {
     expect(became_ready, "an uncancelled readiness wait missed the ready slot");
 }
 
+// One process of the warm-hint check: load the prebuilt with the default
+// prewarm and no wait, then take the first acquisition at the Engine's frame
+// cap. Exit 0 when it got the Core ML model, 3 when it ran pending.
+// `--prime` waits for ready first, so the load writes its warm hint.
+int warm_hint_child(const std::string & gguf, const std::string & cache,
+                    bool prime) {
+    CoremlOptions options;
+    options.cache_dir = cache;
+    options.generate = CoremlOptions::Generate::never;
+    owned_codec codec;
+    if (!load(gguf, codec, options))
+        return 1;
+    if (prime)
+        return codec.model.coreml->wait(-1) ? 0 : 1;
+    const auto call =
+        codec.model.coreml->acquire(AUDIO8_DEFAULT_MAX_FRAMES, nullptr);
+    std::printf("warm-hint child: %s\n",
+                call.model ? "coreml" : call.pending ? "pending" : "ggml");
+    return call.model ? 0 : 3;
+}
+
+// A fresh process whose prebuilt has a warm hint serves its first call on
+// Core ML: the acquisition waits for the hinted load when it ends before the
+// call's estimated ggml synthesis time.
+void check_warm_hint_first_call(const std::string & self,
+                                const std::string & gguf) {
+    const fs::path cache = fs::path(test_tmpdir()) /
+                           ("audio8-warm-hint-" + test_process_tag());
+    fs::remove_all(cache);
+    const auto run = [&](const char * mode) {
+        const std::string command = "\"" + self + "\" " + mode + " \"" + gguf +
+                                    "\" \"" + cache.string() + "\"";
+        const int status = std::system(command.c_str());
+        return status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    };
+    expect(run("--warm-hint-prime") == 0,
+           "the warm-hint priming process did not reach ready");
+    const int warm = run("--warm-hint-child");
+    expect(warm == 0, "a fresh process with a warm hint ran its first call "
+                      "off Core ML (exit " + std::to_string(warm) + ")");
+    fs::remove_all(cache);
+}
+
+void check_acquire_budget() {
+    expect(codec_acquire_budget_ms(0) == 20 && codec_acquire_budget_ms(-4) == 20,
+           "a call with no frames lost the bounded-wait floor");
+    expect(codec_acquire_budget_ms(AUDIO8_DEFAULT_MAX_FRAMES) >= 1000,
+           "the frame cap's bounded wait does not cover a warm load");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1423,6 +1512,7 @@ int main(int argc, char ** argv) {
             fs::path(test_tmpdir()) /
             ("audio8-load-lease-" + test_process_tag()));
         check_wait_cancel_before_ready();
+        check_acquire_budget();
         std::printf("%s\n", g_failures == 0 ? "PASS" : "FAIL");
         return g_failures == 0 ? 0 : 1;
     }
@@ -1434,6 +1524,9 @@ int main(int argc, char ** argv) {
     if (argc == 4) {
         try {
             const std::string mode = argv[1];
+            if (mode == "--warm-hint-prime" || mode == "--warm-hint-child")
+                return warm_hint_child(argv[2], argv[3],
+                                       mode == "--warm-hint-prime");
             if (mode == "--generated")
                 check_generated(argv[2], argv[3]);
             else if (mode == "--unvalidated")
@@ -1493,7 +1586,7 @@ int main(int argc, char ** argv) {
         fail("sidecar at " + sidecar + " did not initialise");
         return 1;
     }
-    const int window = coreml.model.coreml->acquire(nullptr).model->window();
+    const int window = coreml.model.coreml->acquire(0, nullptr).model->window();
     const int context = synthesis_context_frames(coreml.model);
     std::fprintf(stderr, "[coreml-parity] sidecar %s: window %d frames, causal context %d frames\n",
                  sidecar.c_str(), window, context);
@@ -1509,6 +1602,7 @@ int main(int argc, char ** argv) {
     check_streamed(coreml.model, LONG_FRAMES);
     check_streamed_cancel(coreml.model);
 
+    check_warm_hint_first_call(argv[0], gguf);
     check_public_load_status(tiny_lm, gguf, /*want_loaded=*/true, "sidecar present");
     {
         scoped_env disabled("AUDIO8_COREML_DISABLE", "1");

@@ -405,7 +405,8 @@ bool load_codec(const std::string & path, int n_gpu_layers,
                 const std::string & backend, codec_model & model,
                 std::string * error, const CoremlOptions & coreml = {},
                 codec_budget budget = codec_budget::unprojected,
-                const std::function<void()> & upload_observer = {});
+                const std::function<void()> & upload_observer = {},
+                bool ignore_prebuilt = false);
 void free_codec(codec_model & model);
 
 // Prompt frames, laid out the way the model reads them: row 0 is the semantic

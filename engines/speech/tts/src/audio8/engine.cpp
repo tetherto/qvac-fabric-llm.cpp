@@ -387,9 +387,12 @@ struct Engine::Impl {
                              const AudioCallback & callback) {
         require(!text.empty(), "the text to speak must not be empty");
         cancel_requested.store(false, std::memory_order_relaxed);
+        // The frame cap sizes the bounded wait; the call cannot synthesize
+        // more frames than that.
         const codec_coreml_call call =
-            decoder.coreml ? decoder.coreml->acquire(&cancel_requested)
-                           : codec_coreml_call{};
+            decoder.coreml
+                ? decoder.coreml->acquire(frame_budget(0), &cancel_requested)
+                : codec_coreml_call{};
         check_cancel();
         const int n_threads = resolve_threads(opts.n_threads);
 
@@ -499,7 +502,7 @@ Engine::Engine(const EngineOptions & opts) : pimpl_(new Impl()) {
     auto budget = codec_budget::unprojected;
 #ifdef TTS_CPP_USE_COREML
     if (codec_needs_budget_projection(opts.codec_decoder_gguf_path,
-                                      opts.coreml)) {
+                                      opts.coreml, opts.coreml_ignore_prebuilt)) {
         FitOptions fit;
         fit.lm_gguf_path = opts.lm_gguf_path;
         fit.codec_decoder_gguf_path = opts.codec_decoder_gguf_path;
@@ -512,18 +515,17 @@ Engine::Engine(const EngineOptions & opts) : pimpl_(new Impl()) {
         fit.reference_seconds = opts.fit_reference_seconds;
         fit.margin_bytes = opts.fit_margin_bytes;
         fit.coreml = opts.coreml;
+        fit.coreml_ignore_prebuilt = opts.coreml_ignore_prebuilt;
+        // The projection only decides whether generation may start: it never
+        // refuses a construction the ggml-only engine would accept. A failed
+        // projection keeps generation off (unprojected); a budget that not
+        // even ggml meets degrades to ggml like any memory-degrade.
         const auto projection = fit_params(fit);
-        if (projection.status == FitStatus::Error) {
-            throw std::runtime_error(
-                "audio8: could not assess Core ML memory budget (" +
-                projection.reason + ")");
-        }
-        if (projection.coreml.route == "generate" && projection.coreml.validated) {
-            if (!projection.fits) {
-                throw std::runtime_error(
-                    "audio8: model does not fit under the supplied memory budget");
-            }
-            budget = projection.coreml.disabled_reason == "memory"
+        if (projection.status != FitStatus::Error &&
+            projection.coreml.route == "generate" &&
+            projection.coreml.validated) {
+            budget = !projection.fits ||
+                             projection.coreml.disabled_reason == "memory"
                          ? codec_budget::degrade
                          : codec_budget::projected;
         }
@@ -551,7 +553,7 @@ Engine::Engine(const EngineOptions & opts) : pimpl_(new Impl()) {
     // uploads.
     if (!load_codec(opts.codec_decoder_gguf_path, opts.n_gpu_layers,
                     opts.backend, pimpl_->decoder, &error, opts.coreml,
-                    budget)) {
+                    budget, {}, opts.coreml_ignore_prebuilt)) {
         throw std::runtime_error(error);
     }
 

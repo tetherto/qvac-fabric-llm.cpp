@@ -721,13 +721,28 @@ cache. On macOS, `audio8-cli` defaults to
 `generate = never` permits adjacent prebuilts, `prewarm = none` defers
 the request to first use and `wait = construct` waits for the construction
 request. `wait = call` waits at synthesis entry. With the default macOS wait
-policy, pending stages use ggml and a warm load can get a brief bounded wait.
+policy, pending stages use ggml, and a load with a warm hint is waited on
+while it ends before the call's estimated ggml synthesis time (the frame cap
+at 2 ms per frame, at least 20 ms), so a new process with a prebuilt or
+cached sidecar usually serves its first call on Core ML.
 `use = require` makes an unavailable sidecar or a prediction failure an
 error. `Engine::cancel()` interrupts a synthesis or prewarm waiting for a
 sidecar.
 Generation checks the decoder GGUF's identity across the weight upload and
 again when the preparation job reopens it. If the source changes, the
 automatic route uses ggml and the required route reports the failure.
+
+`audio8-cli` exposes the same policy: `--coreml-cache-dir DIR`,
+`--coreml-units UNITS`, `--coreml-wait none|construct|call`,
+`--coreml-prewarm none|minimal|predicted|all` and `--coreml-require`.
+`--coreml-status-json FILE` writes the status JSON after synthesis, with the
+codec's route, state and per-stage timings (`queued`, `digest`, `write`,
+`compile`, `load`, `warm`) and its bytes on disk, and the CLI prints
+`[audio8-coreml] construct_ms=... codec=... coreml_pending=...` to stderr.
+`--coreml-ignore-prebuilt` is a development flag
+(`EngineOptions::coreml_ignore_prebuilt`, `FitOptions::coreml_ignore_prebuilt`):
+fit and construction plan as if no sidecar sat next to the decoder, so a
+benchmark measures the generated route on a bundle that ships a prebuilt.
 
 `AUDIO8_COREML_DISABLE=1` forces ggml. `AUDIO8_COREML_STRICT=1` and
 `AUDIO8_COREML_COMPUTE_UNITS=cpu_only|cpu_and_gpu|cpu_and_ane|all` supply
@@ -754,8 +769,11 @@ including the synthesis arena. For an eligible generated route it also
 charges the template's resident memory, one preparation or load transient
 and the window-stream buffers. Fit does not read the artifact cache or warm
 hints. An explicit budget that fits only ggml resolves Core ML off for that
-instance. If a prebuilt disappears during construction and generation has no
-fit projection, the new route reports `unsupported(unprojected_budget)`.
+instance, and so does a budget that not even ggml fits: the projection never
+makes construction fail where a ggml-only engine would construct. If the
+projection itself fails, or a prebuilt disappears during construction and
+generation has no fit projection, the route reports
+`unsupported(unprojected_budget)`.
 Pass the assessed budget in `EngineOptions::coreml.memory_budget_bytes`
 and carry over its prompt token count, reference duration and margin through
 the engine's fit fields. With a prebuilt sidecar the route would use, fit returns
@@ -926,7 +944,7 @@ ctest -R audio8 --output-on-failure
 | `test-audio8-ras` | the repetition-aware window: which draws enter it, eligibility, eviction, and the retry's nucleus |
 | `test-audio8-engine` | both public paths end to end against the decoded waveforms, and the refusal of GGUFs that disagree |
 | `test-audio8-timing` | that the per-stage times are disjoint and bounded by the total they are reported against |
-| `test-audio8-cli` | the CLI's flags, `-ngl` and `--n-gpu-layers` among them, and the `--dump-codes` file format |
+| `test-audio8-cli` | the CLI's flags, `-ngl` and `--n-gpu-layers` among them, the `--coreml-*` flags and the `--dump-codes` file format |
 | `test-audio8-cli-verbose` | the same flags through the binary: `--verbose` reaching stderr and codes surviving a synthesis |
 | `test-audio8-sampling-filter` | the top-k / top-p / temperature candidate filter on synthetic score vectors: k and p cutoffs, temperature ordering, degenerate cases |
 | `test-audio8-lm-fusion` | the load-time stacked projections against the separate weights, byte for byte, on a synthetic LM in f32 and q8_0 |

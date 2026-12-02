@@ -50,6 +50,20 @@ void validate_codec_coreml_options(const CoremlOptions & options) {
     }
 }
 
+// ggml Metal synthesis costs about 6 ms per frame on an M2 (the codec's
+// share of a Q8_0 synthesis at RTF 0.9). Two milliseconds keeps the estimate
+// below what faster GPUs take, so a bounded wait never outlasts the ggml call
+// it replaces; the floor still admits a warm load for a short call.
+constexpr double GGML_CODEC_MS_PER_FRAME = 2.0;
+constexpr int64_t GGML_CODEC_MS_FLOOR = 20;
+
+int64_t codec_acquire_budget_ms(int frames) {
+    return std::max<int64_t>(
+        GGML_CODEC_MS_FLOOR,
+        static_cast<int64_t>(GGML_CODEC_MS_PER_FRAME *
+                             static_cast<double>(std::max(frames, 0))));
+}
+
 uint64_t codec_fit_capacity(const CoremlOptions & options, uint64_t free_bytes) {
     if (!options.memory_budget_bytes)
         return free_bytes;
@@ -100,7 +114,8 @@ struct planned_codec {
 planned_codec plan_codec(const std::string & path,
                          const pcm::Resolved & options,
                          const pcm::Manager & manager,
-                         bool source_changed = false) {
+                         bool source_changed = false,
+                         bool ignore_prebuilt = false) {
     planned_codec codec;
     codec.prebuilt = coreml_codec_sidecar_path(path);
     pcm::PlanInput input;
@@ -109,6 +124,7 @@ planned_codec plan_codec(const std::string & path,
     input.platform = manager.platform();
     input.os = manager.os_version();
     input.prebuilt_present =
+        !ignore_prebuilt &&
         ::tts_cpp::detail::coreml_sidecar_exists(codec.prebuilt);
     if (options.enabled() && input.generation_built && !input.prebuilt_present) {
         auto candidates = pcm::generation::probe({TEMPLATE_ID}, path, options);
@@ -255,7 +271,7 @@ struct codec_coreml::Impl {
 std::shared_ptr<codec_coreml>
 codec_coreml::create(const codec_model & codec, const std::string & path,
                      const codec_source & source, const CoremlOptions & options,
-                     codec_budget budget) {
+                     codec_budget budget, bool ignore_prebuilt) {
     auto impl = std::make_unique<Impl>();
     impl->options = resolve(options);
     for (const auto & warning : impl->options.warnings) {
@@ -263,7 +279,8 @@ codec_coreml::create(const codec_model & codec, const std::string & path,
     }
     impl->manager = pcm::Manager::instance();
     auto codec_plan =
-        plan_codec(path, impl->options, *impl->manager, source.stat.changed);
+        plan_codec(path, impl->options, *impl->manager, source.stat.changed,
+                   ignore_prebuilt);
     if (codec_plan.plan.route == pcm::Route::generate &&
         impl->options.memory_budget_bytes) {
         if (budget == codec_budget::degrade) {
@@ -335,7 +352,7 @@ codec_coreml::create(const codec_model & codec, const std::string & path,
 }
 
 codec_coreml_call
-codec_coreml::acquire(const std::atomic<bool> * cancel) const {
+codec_coreml::acquire(int frames, const std::atomic<bool> * cancel) const {
     codec_coreml_call call;
     call.strict = impl_->options.strict();
     if (cancel && cancel->load(std::memory_order_relaxed))
@@ -350,11 +367,14 @@ codec_coreml::acquire(const std::atomic<bool> * cancel) const {
         }
         return call;
     }
-    // A cold load never blocks the default acquisition. A warm hint may wait
-    // within this short deadline; explicit call / require use the slot policy.
-    constexpr auto WARM_WAIT_BUDGET = std::chrono::milliseconds(20);
+    // A cold load never blocks the default acquisition. A warm-hinted load
+    // may be waited on until the call's estimated ggml synthesis time;
+    // explicit call / require use the slot policy.
     auto acquired = impl_->slot->acquire(
-        pcm::Demand::now, pcm::Clock::now() + WARM_WAIT_BUDGET, cancel);
+        pcm::Demand::now,
+        pcm::Clock::now() +
+            std::chrono::milliseconds(codec_acquire_budget_ms(frames)),
+        cancel);
     if (acquired.model) {
         call.model =
             std::make_shared<acquired_codec>(std::move(acquired.model));
@@ -433,25 +453,31 @@ bool wait_codec_ready(const std::function<pcm::SlotState()> & state,
 }
 
 bool codec_needs_budget_projection(const std::string & path,
-                                   const CoremlOptions & options) {
+                                   const CoremlOptions & options,
+                                   bool ignore_prebuilt) {
     return options.memory_budget_bytes &&
-           plan_codec(path, resolve(options), *pcm::Manager::instance())
+           plan_codec(path, resolve(options), *pcm::Manager::instance(), false,
+                      ignore_prebuilt)
                    .plan.route == pcm::Route::generate;
 }
 
-bool codec_plans_prebuilt(const std::string & path, const CoremlOptions & options) {
-    return plan_codec(path, resolve(options), *pcm::Manager::instance()).plan.route == pcm::Route::prebuilt;
+bool codec_plans_prebuilt(const std::string & path, const CoremlOptions & options,
+                          bool ignore_prebuilt) {
+    return plan_codec(path, resolve(options), *pcm::Manager::instance(), false,
+                      ignore_prebuilt)
+               .plan.route == pcm::Route::prebuilt;
 }
 
 FitCoreml fit_codec_coreml(const std::string & path,
                            const CoremlOptions & options, uint64_t ggml_bytes,
                            uint64_t free_bytes, int frames,
-                           const codec_model & model) {
+                           const codec_model & model, bool ignore_prebuilt) {
     using fitutil::sat_add;
     using fitutil::sat_mul;
     FitCoreml result;
     auto resolved = resolve(options);
-    const auto codec = plan_codec(path, resolved, *pcm::Manager::instance());
+    const auto codec = plan_codec(path, resolved, *pcm::Manager::instance(),
+                                  false, ignore_prebuilt);
     result.route = pcm::to_string(codec.plan.route);
     if (resolved.use == pcm::Use::off)
         result.disabled_reason = resolved.disabled_reason;
@@ -559,7 +585,7 @@ codec_coreml::unbuilt(const CoremlOptions & options) {
     return std::shared_ptr<codec_coreml>(new codec_coreml(std::move(impl)));
 }
 
-codec_coreml_call codec_coreml::acquire(const std::atomic<bool> * cancel) const {
+codec_coreml_call codec_coreml::acquire(int, const std::atomic<bool> * cancel) const {
     codec_coreml_call call;
     call.strict = impl_->strict;
     if (call.strict && !(cancel && cancel->load(std::memory_order_relaxed))) {
@@ -588,13 +614,13 @@ bool codec_coreml::wait(int64_t, const std::atomic<uint64_t> *) const {
     return false;
 }
 
-bool codec_plans_prebuilt(const std::string &, const CoremlOptions &) {
+bool codec_plans_prebuilt(const std::string &, const CoremlOptions &, bool) {
     return false;
 }
 
 FitCoreml fit_codec_coreml(const std::string &, const CoremlOptions & options,
                            uint64_t ggml_bytes, uint64_t free_bytes, int,
-                           const codec_model &) {
+                           const codec_model &, bool) {
     FitCoreml result;
     result.ggml_only_fits = result.fits =
         ggml_bytes <= codec_fit_capacity(options, free_bytes);

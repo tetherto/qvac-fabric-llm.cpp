@@ -1168,7 +1168,8 @@ static bool load_codec_impl(const std::string & path, int n_gpu_layers,
                             const std::string & backend, codec_model & model,
                             std::string * error, fit_load_measure * measure,
                             const CoremlOptions & coreml, codec_budget budget,
-                            const std::function<void()> * upload_observer) {
+                            const std::function<void()> * upload_observer,
+                            bool ignore_prebuilt) {
     gguf_file file(path, !measure);
     if (!file.ok()) {
         if (error) *error = "audio8: failed to open " + path;
@@ -1251,12 +1252,14 @@ static bool load_codec_impl(const std::string & path, int n_gpu_layers,
 #ifdef TTS_CPP_USE_COREML
     if (model.has_decoder && !measure) {
         model.coreml =
-            codec_coreml::create(model, path, source, coreml, budget);
+            codec_coreml::create(model, path, source, coreml, budget,
+                                 ignore_prebuilt);
     }
 #else
     if (model.has_decoder && !measure)
         model.coreml = codec_coreml::unbuilt(coreml);
     (void)budget;
+    (void)ignore_prebuilt;
 #endif
     return true;
 }
@@ -1265,10 +1268,11 @@ bool load_codec(const std::string & path, int n_gpu_layers,
                 const std::string & backend, codec_model & model,
                 std::string * error, const CoremlOptions & coreml,
                 codec_budget budget,
-                const std::function<void()> & upload_observer) {
+                const std::function<void()> & upload_observer,
+                bool ignore_prebuilt) {
     validate_codec_coreml_options(coreml);
     return load_codec_impl(path, n_gpu_layers, backend, model, error, nullptr,
-                           coreml, budget, &upload_observer);
+                           coreml, budget, &upload_observer, ignore_prebuilt);
 }
 
 bool load_codec_metadata_only(const std::string & path, int n_gpu_layers,
@@ -1276,7 +1280,7 @@ bool load_codec_metadata_only(const std::string & path, int n_gpu_layers,
                               fit_load_measure & measure, std::string * error) {
     measure = fit_load_measure{};
     return load_codec_impl(path, n_gpu_layers, backend, model, error, &measure,
-                           {}, codec_budget::unprojected, nullptr);
+                           {}, codec_budget::unprojected, nullptr, false);
 }
 
 void free_codec(codec_model & model) {

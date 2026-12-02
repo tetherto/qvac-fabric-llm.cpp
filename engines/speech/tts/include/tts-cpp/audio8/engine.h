@@ -84,6 +84,10 @@ struct EngineOptions {
     bool verbose = false;
 
     CoremlOptions coreml;
+    // Development override (audio8-cli --coreml-ignore-prebuilt): plan the
+    // codec as if no prebuilt sidecar sat next to the decoder GGUF, so fit
+    // and synthesis measure the generated route on a bundle that ships one.
+    bool coreml_ignore_prebuilt = false;
     // Match the workload and margin used by fit_params when setting a budget.
     int fit_prompt_tokens = 128;
     float fit_reference_seconds = 10.0f;

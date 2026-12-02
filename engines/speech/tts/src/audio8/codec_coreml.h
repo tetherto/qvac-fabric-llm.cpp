@@ -51,13 +51,16 @@ class codec_coreml {
                                                 const std::string & path,
                                                 const codec_source & source,
                                                 const CoremlOptions & options,
-                                                codec_budget budget);
+                                                codec_budget budget,
+                                                bool ignore_prebuilt = false);
     // A build without Core ML: no route, the policy kept for strict calls
     // and status.
     static std::shared_ptr<codec_coreml> unbuilt(const CoremlOptions & options);
     ~codec_coreml();
 
-    codec_coreml_call acquire(const std::atomic<bool> * cancel) const;
+    // `frames` sizes the bounded wait: a warm-hinted load is waited on only
+    // while it ends before the call's estimated ggml synthesis time would.
+    codec_coreml_call acquire(int frames, const std::atomic<bool> * cancel) const;
     std::string status() const;
     std::string construction_json() const;
     std::string prewarm(CoremlOptions::Prewarm scope, bool wait,
@@ -71,18 +74,25 @@ class codec_coreml {
     std::unique_ptr<Impl> impl_;
 };
 
+// The bounded-wait deadline of one acquisition, from the ggml synthesis time
+// of `frames` (never below a small floor).
+int64_t codec_acquire_budget_ms(int frames);
+
 void validate_codec_coreml_options(const CoremlOptions & options);
 uint64_t codec_fit_capacity(const CoremlOptions & options, uint64_t free_bytes);
 
 #ifdef TTS_CPP_USE_COREML
 bool codec_needs_budget_projection(const std::string & path,
-                                   const CoremlOptions & options);
+                                   const CoremlOptions & options,
+                                   bool ignore_prebuilt = false);
 uint64_t prebuilt_codec_ane_reserve(const std::string & path);
 #endif
 
 // True when the route plans the adjacent prebuilt sidecar, whose resident
-// memory fit does not price. Always false without Core ML.
-bool codec_plans_prebuilt(const std::string & path, const CoremlOptions & options);
+// memory fit does not price. Always false without Core ML. `ignore_prebuilt`
+// (a development override) plans as if no sidecar sat next to the GGUF.
+bool codec_plans_prebuilt(const std::string & path, const CoremlOptions & options,
+                          bool ignore_prebuilt = false);
 
 #if defined(TTS_CPP_USE_COREML) && defined(QVAC_COREML_NS)
 // The codec LoadFn with its Core ML entry points injectable, so tests can
@@ -111,6 +121,7 @@ bool wait_codec_ready(const std::function<QVAC_COREML_NS::SlotState()> & state,
 FitCoreml fit_codec_coreml(const std::string & path,
                            const CoremlOptions & options, uint64_t ggml_bytes,
                            uint64_t free_bytes, int frames,
-                           const codec_model & model);
+                           const codec_model & model,
+                           bool ignore_prebuilt = false);
 
 } // namespace tts_cpp::audio8::detail
