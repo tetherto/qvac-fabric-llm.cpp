@@ -7,7 +7,7 @@
 
 #include "common.h"
 
-#include "../../src/llama-ext.h" // llama_arch_from_string
+#include "../../src/llama-ext.h" // llama_arch_from_string, llama_memory_gdn_deferred
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +26,11 @@ static bool gdn_deferred_requested(const llama_model * model) {
     const llm_arch arch = llama_arch_from_string(arch_name);
     const char * env = getenv("LLAMA_GDN_DEFERRED");
     return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) && env && atoi(env) != 0;
+}
+
+// the mode the context runs, after init may have turned a request off
+static bool gdn_deferred_active(llama_context * ctx) {
+    return llama_memory_gdn_deferred(llama_get_memory(ctx));
 }
 
 // roll back multiple sequences, then replay them in a single batch whose per-seq token count exceeds n_ubatch: each
@@ -574,13 +579,13 @@ struct case_multi_seq_cell_swap : ctx_test {
         // the logits of the last decode and the recurrent state of a seq. the logits of the generated test
         // models barely depend on the recurrent state, so the state is compared too
         struct seq_out {
-            std::vector<float>   logits;
-            std::vector<uint8_t> state;
+            std::vector<float> logits;
+            seq_state          state;
         };
 
         const auto capture = [&](llama_context * ctx, llama_seq_id seq, const float * logits) {
             seq_out res;
-            if (logits && get_seq_state(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, res.state)) {
+            if (logits && get_seq_state_split(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, res.state)) {
                 res.logits.assign(logits, logits + n_vocab);
             }
             return res;
@@ -601,9 +606,7 @@ struct case_multi_seq_cell_swap : ctx_test {
                 return case_result::fail(std::string(name) + ": decode of seq " + std::to_string(seq) + " failed");
             }
             const double nmse_logits = compare_logits(ref.logits.data(), got.logits.data(), n_vocab).nmse();
-            // compared as floats: the headers of the two states are the same
-            const double nmse_state = got.state.size() != ref.state.size() ? std::numeric_limits<double>::infinity() :
-                compare_logits((const float *) ref.state.data(), (const float *) got.state.data(), ref.state.size()/sizeof(float)).nmse();
+            const double nmse_state  = seq_state_nmse(ref.state, got.state);
             if (nmse_logits > nmse_eps || nmse_state > nmse_eps) {
                 TLOG_ERR("%s: %s: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
                 return case_result::fail(std::string(name) + ": seq " + std::to_string(seq) + " mismatch");
@@ -662,7 +665,7 @@ struct case_multi_seq_cell_swap : ctx_test {
 
             // the move applied the pending rollback of left, so no snapshot of an earlier state of left is left (the
             // deferred gdn commit keeps the rows it did not drop, so it can still roll back within them)
-            CTX_REQUIRE(!c.rollback || gdn_deferred_requested(mr.model) ||
+            CTX_REQUIRE(!c.rollback || gdn_deferred_active(ctx.get()) ||
                         !llama_memory_seq_rm(llama_get_memory(ctx.get()), left, n_prompt + n_keep - 1, -1),
                     std::string(c.name) + ": a second rollback was accepted after the move applied the first one");
 
@@ -775,17 +778,16 @@ struct case_multi_seq_swap_rollback : ctx_test {
                 logits_ref = ctx_ref ? decode_chunks(ctx_ref.get(), { { seq, range } }) : nullptr;
             }
 
-            std::vector<uint8_t> state;
-            std::vector<uint8_t> state_ref;
+            seq_state state;
+            seq_state state_ref;
             if (!logits || !logits_ref ||
-                !get_seq_state(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state) ||
-                !get_seq_state(ctx_ref.get(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state_ref)) {
+                !get_seq_state_split(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state) ||
+                !get_seq_state_split(ctx_ref.get(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state_ref)) {
                 return case_result::fail(std::string(name) + ": decode or state read of seq " + std::to_string(seq) + " failed");
             }
 
             const double nmse_logits = compare_logits(logits_ref, logits, n_vocab).nmse();
-            const double nmse_state  = state.size() != state_ref.size() ? std::numeric_limits<double>::infinity() :
-                compare_logits((const float *) state_ref.data(), (const float *) state.data(), state_ref.size()/sizeof(float)).nmse();
+            const double nmse_state  = seq_state_nmse(state_ref, state);
             if (nmse_logits > nmse_eps || nmse_state > nmse_eps) {
                 TLOG_ERR("%s: %s: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
                 return case_result::fail(std::string(name) + ": seq " + std::to_string(seq) + " mismatch");
@@ -863,8 +865,8 @@ struct case_multi_seq_swap_rollback : ctx_test {
             }
 
             // only left moved, so each copy holds its snapshots 1..rs_max: none of the neighbour, none in deferred mode
-            const bool rows_ok = gdn_deferred_requested(mr.model) ? rows.rows.empty() :
-                std::all_of(rows.rows.begin(), rows.rows.end(), [](int64_t n) { return n == n_draft - 1; });
+            const size_t n_left_copies = std::count(rows.rows.begin(), rows.rows.end(), (int64_t) n_draft - 1);
+            const bool   rows_ok = gdn_deferred_active(ctx.get()) ? rows.rows.empty() : n_left_copies == rows.rows.size();
             TLOG_INF("%s: %s: %zu snapshot copies\n", __func__, c.name, rows.rows.size());
             CTX_REQUIRE(rows_ok, std::string(c.name) + ": a snapshot copy holds other rows than the moved seq's");
 
@@ -1203,6 +1205,41 @@ struct case_rollback_graph_reuse : ctx_test {
     }
 };
 
+// with LLAMA_GDN_DEFERRED the other cases assert by the mode the context runs, so a device that turns the request off
+// would leave the deferred commit untested without a word: this case reports it
+struct case_gdn_deferred_mode : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    bool uses_fill() const override { return false; }
+
+    const char * name() const override { return "deferred-mode"; }
+
+    const char * description() const override {
+        return "a context runs the deferred gated delta net commit that LLAMA_GDN_DEFERRED requests";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!gdn_deferred_requested(mr.model)) {
+            return "LLAMA_GDN_DEFERRED is not set for an arch that implements it";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_rs_seq = 8;
+        llama_context_ptr ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx != nullptr, "failed to init context");
+
+        if (!gdn_deferred_active(ctx.get())) {
+            return case_result::skip("LLAMA_GDN_DEFERRED is ignored: init fell back to the snapshots on this device");
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1215,6 +1252,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_cell_swap>());
     cases.push_back(std::make_unique<case_multi_seq_swap_rollback>());
     cases.push_back(std::make_unique<case_multi_seq_ragged>());
+    cases.push_back(std::make_unique<case_gdn_deferred_mode>());
 
     return cases;
 }

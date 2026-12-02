@@ -1315,7 +1315,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // the conv state is the window of the conv input history
             for (size_t c = 0; c < s_cells.size(); ++c) {
                 const std::vector<float> conv_state = gdn_deferred_conv_state(il, s_cells[c], s_pending[c]);
-                io.write(conv_state.data(), r_size_row);
+                io.write_f32(conv_state.data(), r_size_row);
             }
         } else {
             // Write each logical cell row range. With pending recurrent rollback,
@@ -1391,7 +1391,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                     if (s_pending[c] == 0) {
                         io.write_tensor(s_l[il], s_cells[c] * s_size_row, s_size_row);
                     } else {
-                        io.write(s_replayed[il * s_cells.size() + c].data(), s_size_row);
+                        io.write_f32(s_replayed[il * s_cells.size() + c].data(), s_size_row);
                     }
                 }
                 continue;
