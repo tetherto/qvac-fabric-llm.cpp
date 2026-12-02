@@ -41,7 +41,7 @@ var<workgroup> q_shmem: array<Q_TYPE, Q_TILE * HEAD_DIM_QK>;
 var<workgroup> tile_visible_atomic: atomic<u32>;
 var<workgroup> tile_visible: u32;
 #endif
-var<workgroup> p_shmem: array<f16, Q_TILE * KV_TILE>;
+var<workgroup> p_shmem: array<SHMEM_TYPE, Q_TILE * KV_TILE>;
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
