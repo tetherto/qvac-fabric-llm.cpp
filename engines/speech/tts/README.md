@@ -202,8 +202,17 @@ its start. The step stays on `cpu_and_gpu` (an explicit `cpu_and_ane` is
 refused when options are resolved) and the decoder on `cpu_and_ane`. See
 [Pocket TTS generated sidecars](docs/pocket-tts.md#generated-sidecars-and-background-loading).
 
-CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
-CosyVoice3 or prebuilt Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
+Chatterbox's S3Gen encoder, CFM estimator and HiFT decoder (Turbo and
+Multilingual, every quantisation tier) are generated the same way from the
+S3Gen GGUF, on macOS 15.7 or later: five templates (`chatterbox-enc`,
+`chatterbox-cfm-b1` and `-b2`, `chatterbox-hift-w128` and
+`chatterbox-mtl-hift-w128`) with the exporter's seven encoder and CFM widths,
+one slot per width, all on `cpu_and_ane`. Every stage runs on ggml until its
+function is ready. See
+[Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars).
+
+CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled CosyVoice3 or prebuilt
+Chatterbox, Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
 A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory envelope,
 969 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
@@ -215,7 +224,11 @@ CI runner ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-s
 
 Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
 1137 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runner); see
-[Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading). `pocket-cli
+[Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading).
+Generated Chatterbox S3Gen sidecars are projected the same way: every stage's resident part (CFM
+three weight copies, seven with `prewarm: all`) plus the largest transient, 986 MiB for Turbo and
+1028 MiB for Multilingual on `cpu_and_ane` (1.25 times the largest values measured on an M2 and on
+the M4 Max CI runner); see [Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars). `pocket-cli
 --coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
 feedback on macOS 15 and 26; see [CosyVoice3 Core ML](docs/cosyvoice3.md#core-ml-sidecars).
