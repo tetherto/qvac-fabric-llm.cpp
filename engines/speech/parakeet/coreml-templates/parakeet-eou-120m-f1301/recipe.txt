@@ -1,0 +1,942 @@
+mlrecipe 1
+template parakeet-eou-120m-f1301
+spec_sha256 bb51878f4e6725a1913e9564ae974840b69720718816e28f56ef24fd4cc6d560
+weight_bin_size 239666048
+blobs 460
+source "encoder.subsampling.conv0.weight" f32,f16,bf16 [256,1,3,3]
+source "encoder.subsampling.conv0.bias" f32 [256]
+source "encoder.subsampling.conv1_dw.weight" f32,f16,bf16 [256,1,3,3]
+source "encoder.subsampling.conv1_dw.bias" f32 [256]
+source "encoder.subsampling.conv1_pw.weight" f32,f16,bf16 [256,256,1,1]
+source "encoder.subsampling.conv1_pw.bias" f32 [256]
+source "encoder.subsampling.conv2_dw.weight" f32,f16,bf16 [256,1,3,3]
+source "encoder.subsampling.conv2_dw.bias" f32 [256]
+source "encoder.subsampling.conv2_pw.weight" f32,f16,bf16 [256,256,1,1]
+source "encoder.subsampling.conv2_pw.bias" f32 [256]
+source "encoder.subsampling.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,4352]
+source "encoder.subsampling.out.bias" f32 [512]
+source "encoder.blk.0.norm_ff1.weight" f32 [512]
+source "encoder.blk.0.norm_ff1.bias" f32 [512]
+source "encoder.blk.0.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.0.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.0.norm_attn.weight" f32 [512]
+source "encoder.blk.0.norm_attn.bias" f32 [512]
+source "encoder.blk.0.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.0.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.0.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.0.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.0.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.0.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.0.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.0.norm_conv.weight" f32 [512]
+source "encoder.blk.0.norm_conv.bias" f32 [512]
+source "encoder.blk.0.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.0.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.0.conv.norm.weight" f32 [512]
+source "encoder.blk.0.conv.norm.bias" f32 [512]
+source "encoder.blk.0.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.0.norm_ff2.weight" f32 [512]
+source "encoder.blk.0.norm_ff2.bias" f32 [512]
+source "encoder.blk.0.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.0.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.0.norm_out.weight" f32 [512]
+source "encoder.blk.0.norm_out.bias" f32 [512]
+source "encoder.blk.1.norm_ff1.weight" f32 [512]
+source "encoder.blk.1.norm_ff1.bias" f32 [512]
+source "encoder.blk.1.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.1.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.1.norm_attn.weight" f32 [512]
+source "encoder.blk.1.norm_attn.bias" f32 [512]
+source "encoder.blk.1.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.1.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.1.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.1.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.1.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.1.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.1.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.1.norm_conv.weight" f32 [512]
+source "encoder.blk.1.norm_conv.bias" f32 [512]
+source "encoder.blk.1.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.1.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.1.conv.norm.weight" f32 [512]
+source "encoder.blk.1.conv.norm.bias" f32 [512]
+source "encoder.blk.1.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.1.norm_ff2.weight" f32 [512]
+source "encoder.blk.1.norm_ff2.bias" f32 [512]
+source "encoder.blk.1.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.1.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.1.norm_out.weight" f32 [512]
+source "encoder.blk.1.norm_out.bias" f32 [512]
+source "encoder.blk.2.norm_ff1.weight" f32 [512]
+source "encoder.blk.2.norm_ff1.bias" f32 [512]
+source "encoder.blk.2.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.2.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.2.norm_attn.weight" f32 [512]
+source "encoder.blk.2.norm_attn.bias" f32 [512]
+source "encoder.blk.2.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.2.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.2.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.2.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.2.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.2.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.2.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.2.norm_conv.weight" f32 [512]
+source "encoder.blk.2.norm_conv.bias" f32 [512]
+source "encoder.blk.2.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.2.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.2.conv.norm.weight" f32 [512]
+source "encoder.blk.2.conv.norm.bias" f32 [512]
+source "encoder.blk.2.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.2.norm_ff2.weight" f32 [512]
+source "encoder.blk.2.norm_ff2.bias" f32 [512]
+source "encoder.blk.2.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.2.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.2.norm_out.weight" f32 [512]
+source "encoder.blk.2.norm_out.bias" f32 [512]
+source "encoder.blk.3.norm_ff1.weight" f32 [512]
+source "encoder.blk.3.norm_ff1.bias" f32 [512]
+source "encoder.blk.3.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.3.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.3.norm_attn.weight" f32 [512]
+source "encoder.blk.3.norm_attn.bias" f32 [512]
+source "encoder.blk.3.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.3.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.3.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.3.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.3.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.3.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.3.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.3.norm_conv.weight" f32 [512]
+source "encoder.blk.3.norm_conv.bias" f32 [512]
+source "encoder.blk.3.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.3.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.3.conv.norm.weight" f32 [512]
+source "encoder.blk.3.conv.norm.bias" f32 [512]
+source "encoder.blk.3.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.3.norm_ff2.weight" f32 [512]
+source "encoder.blk.3.norm_ff2.bias" f32 [512]
+source "encoder.blk.3.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.3.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.3.norm_out.weight" f32 [512]
+source "encoder.blk.3.norm_out.bias" f32 [512]
+source "encoder.blk.4.norm_ff1.weight" f32 [512]
+source "encoder.blk.4.norm_ff1.bias" f32 [512]
+source "encoder.blk.4.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.4.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.4.norm_attn.weight" f32 [512]
+source "encoder.blk.4.norm_attn.bias" f32 [512]
+source "encoder.blk.4.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.4.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.4.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.4.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.4.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.4.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.4.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.4.norm_conv.weight" f32 [512]
+source "encoder.blk.4.norm_conv.bias" f32 [512]
+source "encoder.blk.4.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.4.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.4.conv.norm.weight" f32 [512]
+source "encoder.blk.4.conv.norm.bias" f32 [512]
+source "encoder.blk.4.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.4.norm_ff2.weight" f32 [512]
+source "encoder.blk.4.norm_ff2.bias" f32 [512]
+source "encoder.blk.4.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.4.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.4.norm_out.weight" f32 [512]
+source "encoder.blk.4.norm_out.bias" f32 [512]
+source "encoder.blk.5.norm_ff1.weight" f32 [512]
+source "encoder.blk.5.norm_ff1.bias" f32 [512]
+source "encoder.blk.5.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.5.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.5.norm_attn.weight" f32 [512]
+source "encoder.blk.5.norm_attn.bias" f32 [512]
+source "encoder.blk.5.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.5.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.5.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.5.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.5.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.5.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.5.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.5.norm_conv.weight" f32 [512]
+source "encoder.blk.5.norm_conv.bias" f32 [512]
+source "encoder.blk.5.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.5.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.5.conv.norm.weight" f32 [512]
+source "encoder.blk.5.conv.norm.bias" f32 [512]
+source "encoder.blk.5.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.5.norm_ff2.weight" f32 [512]
+source "encoder.blk.5.norm_ff2.bias" f32 [512]
+source "encoder.blk.5.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.5.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.5.norm_out.weight" f32 [512]
+source "encoder.blk.5.norm_out.bias" f32 [512]
+source "encoder.blk.6.norm_ff1.weight" f32 [512]
+source "encoder.blk.6.norm_ff1.bias" f32 [512]
+source "encoder.blk.6.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.6.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.6.norm_attn.weight" f32 [512]
+source "encoder.blk.6.norm_attn.bias" f32 [512]
+source "encoder.blk.6.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.6.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.6.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.6.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.6.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.6.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.6.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.6.norm_conv.weight" f32 [512]
+source "encoder.blk.6.norm_conv.bias" f32 [512]
+source "encoder.blk.6.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.6.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.6.conv.norm.weight" f32 [512]
+source "encoder.blk.6.conv.norm.bias" f32 [512]
+source "encoder.blk.6.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.6.norm_ff2.weight" f32 [512]
+source "encoder.blk.6.norm_ff2.bias" f32 [512]
+source "encoder.blk.6.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.6.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.6.norm_out.weight" f32 [512]
+source "encoder.blk.6.norm_out.bias" f32 [512]
+source "encoder.blk.7.norm_ff1.weight" f32 [512]
+source "encoder.blk.7.norm_ff1.bias" f32 [512]
+source "encoder.blk.7.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.7.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.7.norm_attn.weight" f32 [512]
+source "encoder.blk.7.norm_attn.bias" f32 [512]
+source "encoder.blk.7.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.7.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.7.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.7.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.7.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.7.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.7.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.7.norm_conv.weight" f32 [512]
+source "encoder.blk.7.norm_conv.bias" f32 [512]
+source "encoder.blk.7.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.7.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.7.conv.norm.weight" f32 [512]
+source "encoder.blk.7.conv.norm.bias" f32 [512]
+source "encoder.blk.7.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.7.norm_ff2.weight" f32 [512]
+source "encoder.blk.7.norm_ff2.bias" f32 [512]
+source "encoder.blk.7.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.7.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.7.norm_out.weight" f32 [512]
+source "encoder.blk.7.norm_out.bias" f32 [512]
+source "encoder.blk.8.norm_ff1.weight" f32 [512]
+source "encoder.blk.8.norm_ff1.bias" f32 [512]
+source "encoder.blk.8.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.8.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.8.norm_attn.weight" f32 [512]
+source "encoder.blk.8.norm_attn.bias" f32 [512]
+source "encoder.blk.8.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.8.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.8.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.8.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.8.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.8.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.8.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.8.norm_conv.weight" f32 [512]
+source "encoder.blk.8.norm_conv.bias" f32 [512]
+source "encoder.blk.8.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.8.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.8.conv.norm.weight" f32 [512]
+source "encoder.blk.8.conv.norm.bias" f32 [512]
+source "encoder.blk.8.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.8.norm_ff2.weight" f32 [512]
+source "encoder.blk.8.norm_ff2.bias" f32 [512]
+source "encoder.blk.8.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.8.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.8.norm_out.weight" f32 [512]
+source "encoder.blk.8.norm_out.bias" f32 [512]
+source "encoder.blk.9.norm_ff1.weight" f32 [512]
+source "encoder.blk.9.norm_ff1.bias" f32 [512]
+source "encoder.blk.9.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.9.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.9.norm_attn.weight" f32 [512]
+source "encoder.blk.9.norm_attn.bias" f32 [512]
+source "encoder.blk.9.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.9.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.9.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.9.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.9.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.9.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.9.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.9.norm_conv.weight" f32 [512]
+source "encoder.blk.9.norm_conv.bias" f32 [512]
+source "encoder.blk.9.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.9.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.9.conv.norm.weight" f32 [512]
+source "encoder.blk.9.conv.norm.bias" f32 [512]
+source "encoder.blk.9.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.9.norm_ff2.weight" f32 [512]
+source "encoder.blk.9.norm_ff2.bias" f32 [512]
+source "encoder.blk.9.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.9.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.9.norm_out.weight" f32 [512]
+source "encoder.blk.9.norm_out.bias" f32 [512]
+source "encoder.blk.10.norm_ff1.weight" f32 [512]
+source "encoder.blk.10.norm_ff1.bias" f32 [512]
+source "encoder.blk.10.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.10.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.10.norm_attn.weight" f32 [512]
+source "encoder.blk.10.norm_attn.bias" f32 [512]
+source "encoder.blk.10.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.10.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.10.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.10.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.10.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.10.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.10.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.10.norm_conv.weight" f32 [512]
+source "encoder.blk.10.norm_conv.bias" f32 [512]
+source "encoder.blk.10.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.10.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.10.conv.norm.weight" f32 [512]
+source "encoder.blk.10.conv.norm.bias" f32 [512]
+source "encoder.blk.10.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.10.norm_ff2.weight" f32 [512]
+source "encoder.blk.10.norm_ff2.bias" f32 [512]
+source "encoder.blk.10.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.10.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.10.norm_out.weight" f32 [512]
+source "encoder.blk.10.norm_out.bias" f32 [512]
+source "encoder.blk.11.norm_ff1.weight" f32 [512]
+source "encoder.blk.11.norm_ff1.bias" f32 [512]
+source "encoder.blk.11.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.11.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.11.norm_attn.weight" f32 [512]
+source "encoder.blk.11.norm_attn.bias" f32 [512]
+source "encoder.blk.11.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.11.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.11.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.11.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.11.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.11.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.11.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.11.norm_conv.weight" f32 [512]
+source "encoder.blk.11.norm_conv.bias" f32 [512]
+source "encoder.blk.11.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.11.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.11.conv.norm.weight" f32 [512]
+source "encoder.blk.11.conv.norm.bias" f32 [512]
+source "encoder.blk.11.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.11.norm_ff2.weight" f32 [512]
+source "encoder.blk.11.norm_ff2.bias" f32 [512]
+source "encoder.blk.11.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.11.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.11.norm_out.weight" f32 [512]
+source "encoder.blk.11.norm_out.bias" f32 [512]
+source "encoder.blk.12.norm_ff1.weight" f32 [512]
+source "encoder.blk.12.norm_ff1.bias" f32 [512]
+source "encoder.blk.12.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.12.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.12.norm_attn.weight" f32 [512]
+source "encoder.blk.12.norm_attn.bias" f32 [512]
+source "encoder.blk.12.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.12.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.12.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.12.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.12.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.12.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.12.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.12.norm_conv.weight" f32 [512]
+source "encoder.blk.12.norm_conv.bias" f32 [512]
+source "encoder.blk.12.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.12.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.12.conv.norm.weight" f32 [512]
+source "encoder.blk.12.conv.norm.bias" f32 [512]
+source "encoder.blk.12.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.12.norm_ff2.weight" f32 [512]
+source "encoder.blk.12.norm_ff2.bias" f32 [512]
+source "encoder.blk.12.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.12.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.12.norm_out.weight" f32 [512]
+source "encoder.blk.12.norm_out.bias" f32 [512]
+source "encoder.blk.13.norm_ff1.weight" f32 [512]
+source "encoder.blk.13.norm_ff1.bias" f32 [512]
+source "encoder.blk.13.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.13.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.13.norm_attn.weight" f32 [512]
+source "encoder.blk.13.norm_attn.bias" f32 [512]
+source "encoder.blk.13.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.13.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.13.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.13.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.13.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.13.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.13.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.13.norm_conv.weight" f32 [512]
+source "encoder.blk.13.norm_conv.bias" f32 [512]
+source "encoder.blk.13.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.13.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.13.conv.norm.weight" f32 [512]
+source "encoder.blk.13.conv.norm.bias" f32 [512]
+source "encoder.blk.13.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.13.norm_ff2.weight" f32 [512]
+source "encoder.blk.13.norm_ff2.bias" f32 [512]
+source "encoder.blk.13.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.13.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.13.norm_out.weight" f32 [512]
+source "encoder.blk.13.norm_out.bias" f32 [512]
+source "encoder.blk.14.norm_ff1.weight" f32 [512]
+source "encoder.blk.14.norm_ff1.bias" f32 [512]
+source "encoder.blk.14.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.14.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.14.norm_attn.weight" f32 [512]
+source "encoder.blk.14.norm_attn.bias" f32 [512]
+source "encoder.blk.14.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.14.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.14.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.14.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.14.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.14.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.14.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.14.norm_conv.weight" f32 [512]
+source "encoder.blk.14.norm_conv.bias" f32 [512]
+source "encoder.blk.14.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.14.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.14.conv.norm.weight" f32 [512]
+source "encoder.blk.14.conv.norm.bias" f32 [512]
+source "encoder.blk.14.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.14.norm_ff2.weight" f32 [512]
+source "encoder.blk.14.norm_ff2.bias" f32 [512]
+source "encoder.blk.14.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.14.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.14.norm_out.weight" f32 [512]
+source "encoder.blk.14.norm_out.bias" f32 [512]
+source "encoder.blk.15.norm_ff1.weight" f32 [512]
+source "encoder.blk.15.norm_ff1.bias" f32 [512]
+source "encoder.blk.15.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.15.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.15.norm_attn.weight" f32 [512]
+source "encoder.blk.15.norm_attn.bias" f32 [512]
+source "encoder.blk.15.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.15.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.15.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.15.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.15.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.15.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.15.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.15.norm_conv.weight" f32 [512]
+source "encoder.blk.15.norm_conv.bias" f32 [512]
+source "encoder.blk.15.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.15.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.15.conv.norm.weight" f32 [512]
+source "encoder.blk.15.conv.norm.bias" f32 [512]
+source "encoder.blk.15.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.15.norm_ff2.weight" f32 [512]
+source "encoder.blk.15.norm_ff2.bias" f32 [512]
+source "encoder.blk.15.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.15.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.15.norm_out.weight" f32 [512]
+source "encoder.blk.15.norm_out.bias" f32 [512]
+source "encoder.blk.16.norm_ff1.weight" f32 [512]
+source "encoder.blk.16.norm_ff1.bias" f32 [512]
+source "encoder.blk.16.ff1.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.16.ff1.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.16.norm_attn.weight" f32 [512]
+source "encoder.blk.16.norm_attn.bias" f32 [512]
+source "encoder.blk.16.attn.q.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.16.attn.k.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.16.attn.v.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.16.attn.pos.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.16.attn.pos_bias_u" f32 [8,64]
+source "encoder.blk.16.attn.pos_bias_v" f32 [8,64]
+source "encoder.blk.16.attn.out.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.16.norm_conv.weight" f32 [512]
+source "encoder.blk.16.norm_conv.bias" f32 [512]
+source "encoder.blk.16.conv.pw1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [1024,512]
+source "encoder.blk.16.conv.dw.weight" f32,f16,bf16 [512,1,9]
+source "encoder.blk.16.conv.norm.weight" f32 [512]
+source "encoder.blk.16.conv.norm.bias" f32 [512]
+source "encoder.blk.16.conv.pw2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,512]
+source "encoder.blk.16.norm_ff2.weight" f32 [512]
+source "encoder.blk.16.norm_ff2.bias" f32 [512]
+source "encoder.blk.16.ff2.linear1.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [2048,512]
+source "encoder.blk.16.ff2.linear2.weight" f32,f16,bf16,q8_0,q4_0,q4_1,q5_0,q5_1,q2_k,q3_k,q4_k,q5_k,q6_k,iq3_xxs,iq3_s,iq2_s,iq4_nl,iq4_xs [512,2048]
+source "encoder.blk.16.norm_out.weight" f32 [512]
+source "encoder.blk.16.norm_out.bias" f32 [512]
+blob 64 fp16 2304 f16(t("encoder.subsampling.conv0.weight"))
+blob 4736 fp16 256 f16(t("encoder.subsampling.conv0.bias"))
+blob 5312 fp16 2304 f16(t("encoder.subsampling.conv1_dw.weight"))
+blob 9984 fp16 256 f16(t("encoder.subsampling.conv1_dw.bias"))
+blob 10560 fp16 65536 f16(t("encoder.subsampling.conv1_pw.weight"))
+blob 141696 fp16 256 f16(t("encoder.subsampling.conv1_pw.bias"))
+blob 142272 fp16 2304 f16(t("encoder.subsampling.conv2_dw.weight"))
+blob 146944 fp16 256 f16(t("encoder.subsampling.conv2_dw.bias"))
+blob 147520 fp16 65536 f16(t("encoder.subsampling.conv2_pw.weight"))
+blob 278656 fp16 256 f16(t("encoder.subsampling.conv2_pw.bias"))
+blob 279232 fp16 2228224 f16(t("encoder.subsampling.out.weight"))
+blob 4735744 fp16 512 f16(t("encoder.subsampling.out.bias"))
+blob 4736832 fp16 5119488 f16(zeros([5119488]))
+# 0, 1, 2, ... as f32: a doubling concatenation (the recipe has no range op)
+let ar1 = zeros([1])
+let ar2 = concat(0, ar1, add(ar1, 1))
+let ar4 = concat(0, ar2, add(ar2, 2))
+let ar8 = concat(0, ar4, add(ar4, 4))
+let ar16 = concat(0, ar8, add(ar8, 8))
+let ar32 = concat(0, ar16, add(ar16, 16))
+let ar64 = concat(0, ar32, add(ar32, 32))
+let ar128 = concat(0, ar64, add(ar64, 64))
+let ar256 = concat(0, ar128, add(ar128, 128))
+let ar512 = concat(0, ar256, add(ar256, 256))
+let ar1024 = concat(0, ar512, add(ar512, 512))
+let ar2048 = concat(0, ar1024, add(ar1024, 1024))
+let ar4096 = concat(0, ar2048, add(ar2048, 2048))
+let ar8192 = concat(0, ar4096, add(ar4096, 4096))
+let ar16384 = concat(0, ar8192, add(ar8192, 8192))
+# the relative positional table (pos_emb_max_len 5000): sin and cos of position x frequency,
+# positions 4999 .. -4999, frequencies exp(2i x -ln(10000)/d_model), all in f32 as the exporter
+let pe_pos = reshape(add(neg(slice(ar16384, 0, 0, 9999)), 4999), [9999, 1])
+let pe_freq = reshape(exp(mul(slice(ar16384, 0, 0, 512, 2), -0.017988946039015984)), [1, 256])
+let pe_arg = mul(pe_pos, pe_freq)
+blob 14975872 fp16 2559744 f16(reshape(sin(pe_arg), [2559744]))
+blob 20095424 fp16 2559744 f16(reshape(cos(pe_arg), [2559744]))
+# the chunked attention mask of the traced window (weight-independent): a literal
+blob 25214976 fp32 26896 f32(lit("att_mask"))
+blob 25322624 fp16 512 f16(t("encoder.blk.0.norm_ff1.weight"))
+blob 25323712 fp16 512 f16(t("encoder.blk.0.norm_ff1.bias"))
+blob 25324800 fp16 1048576 f16(t("encoder.blk.0.ff1.linear1.weight"))
+blob 27422016 fp16 2048 f16(zeros([2048]))
+blob 27426176 fp16 1048576 f16(t("encoder.blk.0.ff1.linear2.weight"))
+blob 29523392 fp16 512 f16(zeros([512]))
+blob 29524480 fp16 512 f16(t("encoder.blk.0.norm_attn.weight"))
+blob 29525568 fp16 512 f16(t("encoder.blk.0.norm_attn.bias"))
+blob 29526656 fp16 262144 f16(t("encoder.blk.0.attn.q.weight"))
+blob 30051008 fp16 262144 f16(t("encoder.blk.0.attn.k.weight"))
+blob 30575360 fp16 262144 f16(t("encoder.blk.0.attn.v.weight"))
+blob 31099712 fp16 262144 f16(t("encoder.blk.0.attn.pos.weight"))
+blob 31624064 fp16 512 f16(t("encoder.blk.0.attn.pos_bias_u"))
+blob 31625152 fp16 512 f16(t("encoder.blk.0.attn.pos_bias_v"))
+blob 31626240 fp16 262144 f16(t("encoder.blk.0.attn.out.weight"))
+blob 32150592 fp16 512 f16(t("encoder.blk.0.norm_conv.weight"))
+blob 32151680 fp16 512 f16(t("encoder.blk.0.norm_conv.bias"))
+blob 32152768 fp16 524288 f16(t("encoder.blk.0.conv.pw1.weight"))
+blob 33201408 fp16 4608 f16(t("encoder.blk.0.conv.dw.weight"))
+blob 33210688 fp16 512 f16(t("encoder.blk.0.conv.norm.weight"))
+blob 33211776 fp16 512 f16(t("encoder.blk.0.conv.norm.bias"))
+blob 33212864 fp16 262144 f16(t("encoder.blk.0.conv.pw2.weight"))
+blob 33737216 fp16 512 f16(t("encoder.blk.0.norm_ff2.weight"))
+blob 33738304 fp16 512 f16(t("encoder.blk.0.norm_ff2.bias"))
+blob 33739392 fp16 1048576 f16(t("encoder.blk.0.ff2.linear1.weight"))
+blob 35836608 fp16 1048576 f16(t("encoder.blk.0.ff2.linear2.weight"))
+blob 37933824 fp16 512 f16(t("encoder.blk.0.norm_out.weight"))
+blob 37934912 fp16 512 f16(t("encoder.blk.0.norm_out.bias"))
+blob 37936000 fp16 512 f16(t("encoder.blk.1.norm_ff1.weight"))
+blob 37937088 fp16 512 f16(t("encoder.blk.1.norm_ff1.bias"))
+blob 37938176 fp16 1048576 f16(t("encoder.blk.1.ff1.linear1.weight"))
+blob 40035392 fp16 1048576 f16(t("encoder.blk.1.ff1.linear2.weight"))
+blob 42132608 fp16 512 f16(t("encoder.blk.1.norm_attn.weight"))
+blob 42133696 fp16 512 f16(t("encoder.blk.1.norm_attn.bias"))
+blob 42134784 fp16 262144 f16(t("encoder.blk.1.attn.q.weight"))
+blob 42659136 fp16 262144 f16(t("encoder.blk.1.attn.k.weight"))
+blob 43183488 fp16 262144 f16(t("encoder.blk.1.attn.v.weight"))
+blob 43707840 fp16 262144 f16(t("encoder.blk.1.attn.pos.weight"))
+blob 44232192 fp16 512 f16(t("encoder.blk.1.attn.pos_bias_u"))
+blob 44233280 fp16 512 f16(t("encoder.blk.1.attn.pos_bias_v"))
+blob 44234368 fp16 262144 f16(t("encoder.blk.1.attn.out.weight"))
+blob 44758720 fp16 512 f16(t("encoder.blk.1.norm_conv.weight"))
+blob 44759808 fp16 512 f16(t("encoder.blk.1.norm_conv.bias"))
+blob 44760896 fp16 524288 f16(t("encoder.blk.1.conv.pw1.weight"))
+blob 45809536 fp16 4608 f16(t("encoder.blk.1.conv.dw.weight"))
+blob 45818816 fp16 512 f16(t("encoder.blk.1.conv.norm.weight"))
+blob 45819904 fp16 512 f16(t("encoder.blk.1.conv.norm.bias"))
+blob 45820992 fp16 262144 f16(t("encoder.blk.1.conv.pw2.weight"))
+blob 46345344 fp16 512 f16(t("encoder.blk.1.norm_ff2.weight"))
+blob 46346432 fp16 512 f16(t("encoder.blk.1.norm_ff2.bias"))
+blob 46347520 fp16 1048576 f16(t("encoder.blk.1.ff2.linear1.weight"))
+blob 48444736 fp16 1048576 f16(t("encoder.blk.1.ff2.linear2.weight"))
+blob 50541952 fp16 512 f16(t("encoder.blk.1.norm_out.weight"))
+blob 50543040 fp16 512 f16(t("encoder.blk.1.norm_out.bias"))
+blob 50544128 fp16 512 f16(t("encoder.blk.2.norm_ff1.weight"))
+blob 50545216 fp16 512 f16(t("encoder.blk.2.norm_ff1.bias"))
+blob 50546304 fp16 1048576 f16(t("encoder.blk.2.ff1.linear1.weight"))
+blob 52643520 fp16 1048576 f16(t("encoder.blk.2.ff1.linear2.weight"))
+blob 54740736 fp16 512 f16(t("encoder.blk.2.norm_attn.weight"))
+blob 54741824 fp16 512 f16(t("encoder.blk.2.norm_attn.bias"))
+blob 54742912 fp16 262144 f16(t("encoder.blk.2.attn.q.weight"))
+blob 55267264 fp16 262144 f16(t("encoder.blk.2.attn.k.weight"))
+blob 55791616 fp16 262144 f16(t("encoder.blk.2.attn.v.weight"))
+blob 56315968 fp16 262144 f16(t("encoder.blk.2.attn.pos.weight"))
+blob 56840320 fp16 512 f16(t("encoder.blk.2.attn.pos_bias_u"))
+blob 56841408 fp16 512 f16(t("encoder.blk.2.attn.pos_bias_v"))
+blob 56842496 fp16 262144 f16(t("encoder.blk.2.attn.out.weight"))
+blob 57366848 fp16 512 f16(t("encoder.blk.2.norm_conv.weight"))
+blob 57367936 fp16 512 f16(t("encoder.blk.2.norm_conv.bias"))
+blob 57369024 fp16 524288 f16(t("encoder.blk.2.conv.pw1.weight"))
+blob 58417664 fp16 4608 f16(t("encoder.blk.2.conv.dw.weight"))
+blob 58426944 fp16 512 f16(t("encoder.blk.2.conv.norm.weight"))
+blob 58428032 fp16 512 f16(t("encoder.blk.2.conv.norm.bias"))
+blob 58429120 fp16 262144 f16(t("encoder.blk.2.conv.pw2.weight"))
+blob 58953472 fp16 512 f16(t("encoder.blk.2.norm_ff2.weight"))
+blob 58954560 fp16 512 f16(t("encoder.blk.2.norm_ff2.bias"))
+blob 58955648 fp16 1048576 f16(t("encoder.blk.2.ff2.linear1.weight"))
+blob 61052864 fp16 1048576 f16(t("encoder.blk.2.ff2.linear2.weight"))
+blob 63150080 fp16 512 f16(t("encoder.blk.2.norm_out.weight"))
+blob 63151168 fp16 512 f16(t("encoder.blk.2.norm_out.bias"))
+blob 63152256 fp16 512 f16(t("encoder.blk.3.norm_ff1.weight"))
+blob 63153344 fp16 512 f16(t("encoder.blk.3.norm_ff1.bias"))
+blob 63154432 fp16 1048576 f16(t("encoder.blk.3.ff1.linear1.weight"))
+blob 65251648 fp16 1048576 f16(t("encoder.blk.3.ff1.linear2.weight"))
+blob 67348864 fp16 512 f16(t("encoder.blk.3.norm_attn.weight"))
+blob 67349952 fp16 512 f16(t("encoder.blk.3.norm_attn.bias"))
+blob 67351040 fp16 262144 f16(t("encoder.blk.3.attn.q.weight"))
+blob 67875392 fp16 262144 f16(t("encoder.blk.3.attn.k.weight"))
+blob 68399744 fp16 262144 f16(t("encoder.blk.3.attn.v.weight"))
+blob 68924096 fp16 262144 f16(t("encoder.blk.3.attn.pos.weight"))
+blob 69448448 fp16 512 f16(t("encoder.blk.3.attn.pos_bias_u"))
+blob 69449536 fp16 512 f16(t("encoder.blk.3.attn.pos_bias_v"))
+blob 69450624 fp16 262144 f16(t("encoder.blk.3.attn.out.weight"))
+blob 69974976 fp16 512 f16(t("encoder.blk.3.norm_conv.weight"))
+blob 69976064 fp16 512 f16(t("encoder.blk.3.norm_conv.bias"))
+blob 69977152 fp16 524288 f16(t("encoder.blk.3.conv.pw1.weight"))
+blob 71025792 fp16 4608 f16(t("encoder.blk.3.conv.dw.weight"))
+blob 71035072 fp16 512 f16(t("encoder.blk.3.conv.norm.weight"))
+blob 71036160 fp16 512 f16(t("encoder.blk.3.conv.norm.bias"))
+blob 71037248 fp16 262144 f16(t("encoder.blk.3.conv.pw2.weight"))
+blob 71561600 fp16 512 f16(t("encoder.blk.3.norm_ff2.weight"))
+blob 71562688 fp16 512 f16(t("encoder.blk.3.norm_ff2.bias"))
+blob 71563776 fp16 1048576 f16(t("encoder.blk.3.ff2.linear1.weight"))
+blob 73660992 fp16 1048576 f16(t("encoder.blk.3.ff2.linear2.weight"))
+blob 75758208 fp16 512 f16(t("encoder.blk.3.norm_out.weight"))
+blob 75759296 fp16 512 f16(t("encoder.blk.3.norm_out.bias"))
+blob 75760384 fp16 512 f16(t("encoder.blk.4.norm_ff1.weight"))
+blob 75761472 fp16 512 f16(t("encoder.blk.4.norm_ff1.bias"))
+blob 75762560 fp16 1048576 f16(t("encoder.blk.4.ff1.linear1.weight"))
+blob 77859776 fp16 1048576 f16(t("encoder.blk.4.ff1.linear2.weight"))
+blob 79956992 fp16 512 f16(t("encoder.blk.4.norm_attn.weight"))
+blob 79958080 fp16 512 f16(t("encoder.blk.4.norm_attn.bias"))
+blob 79959168 fp16 262144 f16(t("encoder.blk.4.attn.q.weight"))
+blob 80483520 fp16 262144 f16(t("encoder.blk.4.attn.k.weight"))
+blob 81007872 fp16 262144 f16(t("encoder.blk.4.attn.v.weight"))
+blob 81532224 fp16 262144 f16(t("encoder.blk.4.attn.pos.weight"))
+blob 82056576 fp16 512 f16(t("encoder.blk.4.attn.pos_bias_u"))
+blob 82057664 fp16 512 f16(t("encoder.blk.4.attn.pos_bias_v"))
+blob 82058752 fp16 262144 f16(t("encoder.blk.4.attn.out.weight"))
+blob 82583104 fp16 512 f16(t("encoder.blk.4.norm_conv.weight"))
+blob 82584192 fp16 512 f16(t("encoder.blk.4.norm_conv.bias"))
+blob 82585280 fp16 524288 f16(t("encoder.blk.4.conv.pw1.weight"))
+blob 83633920 fp16 4608 f16(t("encoder.blk.4.conv.dw.weight"))
+blob 83643200 fp16 512 f16(t("encoder.blk.4.conv.norm.weight"))
+blob 83644288 fp16 512 f16(t("encoder.blk.4.conv.norm.bias"))
+blob 83645376 fp16 262144 f16(t("encoder.blk.4.conv.pw2.weight"))
+blob 84169728 fp16 512 f16(t("encoder.blk.4.norm_ff2.weight"))
+blob 84170816 fp16 512 f16(t("encoder.blk.4.norm_ff2.bias"))
+blob 84171904 fp16 1048576 f16(t("encoder.blk.4.ff2.linear1.weight"))
+blob 86269120 fp16 1048576 f16(t("encoder.blk.4.ff2.linear2.weight"))
+blob 88366336 fp16 512 f16(t("encoder.blk.4.norm_out.weight"))
+blob 88367424 fp16 512 f16(t("encoder.blk.4.norm_out.bias"))
+blob 88368512 fp16 512 f16(t("encoder.blk.5.norm_ff1.weight"))
+blob 88369600 fp16 512 f16(t("encoder.blk.5.norm_ff1.bias"))
+blob 88370688 fp16 1048576 f16(t("encoder.blk.5.ff1.linear1.weight"))
+blob 90467904 fp16 1048576 f16(t("encoder.blk.5.ff1.linear2.weight"))
+blob 92565120 fp16 512 f16(t("encoder.blk.5.norm_attn.weight"))
+blob 92566208 fp16 512 f16(t("encoder.blk.5.norm_attn.bias"))
+blob 92567296 fp16 262144 f16(t("encoder.blk.5.attn.q.weight"))
+blob 93091648 fp16 262144 f16(t("encoder.blk.5.attn.k.weight"))
+blob 93616000 fp16 262144 f16(t("encoder.blk.5.attn.v.weight"))
+blob 94140352 fp16 262144 f16(t("encoder.blk.5.attn.pos.weight"))
+blob 94664704 fp16 512 f16(t("encoder.blk.5.attn.pos_bias_u"))
+blob 94665792 fp16 512 f16(t("encoder.blk.5.attn.pos_bias_v"))
+blob 94666880 fp16 262144 f16(t("encoder.blk.5.attn.out.weight"))
+blob 95191232 fp16 512 f16(t("encoder.blk.5.norm_conv.weight"))
+blob 95192320 fp16 512 f16(t("encoder.blk.5.norm_conv.bias"))
+blob 95193408 fp16 524288 f16(t("encoder.blk.5.conv.pw1.weight"))
+blob 96242048 fp16 4608 f16(t("encoder.blk.5.conv.dw.weight"))
+blob 96251328 fp16 512 f16(t("encoder.blk.5.conv.norm.weight"))
+blob 96252416 fp16 512 f16(t("encoder.blk.5.conv.norm.bias"))
+blob 96253504 fp16 262144 f16(t("encoder.blk.5.conv.pw2.weight"))
+blob 96777856 fp16 512 f16(t("encoder.blk.5.norm_ff2.weight"))
+blob 96778944 fp16 512 f16(t("encoder.blk.5.norm_ff2.bias"))
+blob 96780032 fp16 1048576 f16(t("encoder.blk.5.ff2.linear1.weight"))
+blob 98877248 fp16 1048576 f16(t("encoder.blk.5.ff2.linear2.weight"))
+blob 100974464 fp16 512 f16(t("encoder.blk.5.norm_out.weight"))
+blob 100975552 fp16 512 f16(t("encoder.blk.5.norm_out.bias"))
+blob 100976640 fp16 512 f16(t("encoder.blk.6.norm_ff1.weight"))
+blob 100977728 fp16 512 f16(t("encoder.blk.6.norm_ff1.bias"))
+blob 100978816 fp16 1048576 f16(t("encoder.blk.6.ff1.linear1.weight"))
+blob 103076032 fp16 1048576 f16(t("encoder.blk.6.ff1.linear2.weight"))
+blob 105173248 fp16 512 f16(t("encoder.blk.6.norm_attn.weight"))
+blob 105174336 fp16 512 f16(t("encoder.blk.6.norm_attn.bias"))
+blob 105175424 fp16 262144 f16(t("encoder.blk.6.attn.q.weight"))
+blob 105699776 fp16 262144 f16(t("encoder.blk.6.attn.k.weight"))
+blob 106224128 fp16 262144 f16(t("encoder.blk.6.attn.v.weight"))
+blob 106748480 fp16 262144 f16(t("encoder.blk.6.attn.pos.weight"))
+blob 107272832 fp16 512 f16(t("encoder.blk.6.attn.pos_bias_u"))
+blob 107273920 fp16 512 f16(t("encoder.blk.6.attn.pos_bias_v"))
+blob 107275008 fp16 262144 f16(t("encoder.blk.6.attn.out.weight"))
+blob 107799360 fp16 512 f16(t("encoder.blk.6.norm_conv.weight"))
+blob 107800448 fp16 512 f16(t("encoder.blk.6.norm_conv.bias"))
+blob 107801536 fp16 524288 f16(t("encoder.blk.6.conv.pw1.weight"))
+blob 108850176 fp16 4608 f16(t("encoder.blk.6.conv.dw.weight"))
+blob 108859456 fp16 512 f16(t("encoder.blk.6.conv.norm.weight"))
+blob 108860544 fp16 512 f16(t("encoder.blk.6.conv.norm.bias"))
+blob 108861632 fp16 262144 f16(t("encoder.blk.6.conv.pw2.weight"))
+blob 109385984 fp16 512 f16(t("encoder.blk.6.norm_ff2.weight"))
+blob 109387072 fp16 512 f16(t("encoder.blk.6.norm_ff2.bias"))
+blob 109388160 fp16 1048576 f16(t("encoder.blk.6.ff2.linear1.weight"))
+blob 111485376 fp16 1048576 f16(t("encoder.blk.6.ff2.linear2.weight"))
+blob 113582592 fp16 512 f16(t("encoder.blk.6.norm_out.weight"))
+blob 113583680 fp16 512 f16(t("encoder.blk.6.norm_out.bias"))
+blob 113584768 fp16 512 f16(t("encoder.blk.7.norm_ff1.weight"))
+blob 113585856 fp16 512 f16(t("encoder.blk.7.norm_ff1.bias"))
+blob 113586944 fp16 1048576 f16(t("encoder.blk.7.ff1.linear1.weight"))
+blob 115684160 fp16 1048576 f16(t("encoder.blk.7.ff1.linear2.weight"))
+blob 117781376 fp16 512 f16(t("encoder.blk.7.norm_attn.weight"))
+blob 117782464 fp16 512 f16(t("encoder.blk.7.norm_attn.bias"))
+blob 117783552 fp16 262144 f16(t("encoder.blk.7.attn.q.weight"))
+blob 118307904 fp16 262144 f16(t("encoder.blk.7.attn.k.weight"))
+blob 118832256 fp16 262144 f16(t("encoder.blk.7.attn.v.weight"))
+blob 119356608 fp16 262144 f16(t("encoder.blk.7.attn.pos.weight"))
+blob 119880960 fp16 512 f16(t("encoder.blk.7.attn.pos_bias_u"))
+blob 119882048 fp16 512 f16(t("encoder.blk.7.attn.pos_bias_v"))
+blob 119883136 fp16 262144 f16(t("encoder.blk.7.attn.out.weight"))
+blob 120407488 fp16 512 f16(t("encoder.blk.7.norm_conv.weight"))
+blob 120408576 fp16 512 f16(t("encoder.blk.7.norm_conv.bias"))
+blob 120409664 fp16 524288 f16(t("encoder.blk.7.conv.pw1.weight"))
+blob 121458304 fp16 4608 f16(t("encoder.blk.7.conv.dw.weight"))
+blob 121467584 fp16 512 f16(t("encoder.blk.7.conv.norm.weight"))
+blob 121468672 fp16 512 f16(t("encoder.blk.7.conv.norm.bias"))
+blob 121469760 fp16 262144 f16(t("encoder.blk.7.conv.pw2.weight"))
+blob 121994112 fp16 512 f16(t("encoder.blk.7.norm_ff2.weight"))
+blob 121995200 fp16 512 f16(t("encoder.blk.7.norm_ff2.bias"))
+blob 121996288 fp16 1048576 f16(t("encoder.blk.7.ff2.linear1.weight"))
+blob 124093504 fp16 1048576 f16(t("encoder.blk.7.ff2.linear2.weight"))
+blob 126190720 fp16 512 f16(t("encoder.blk.7.norm_out.weight"))
+blob 126191808 fp16 512 f16(t("encoder.blk.7.norm_out.bias"))
+blob 126192896 fp16 512 f16(t("encoder.blk.8.norm_ff1.weight"))
+blob 126193984 fp16 512 f16(t("encoder.blk.8.norm_ff1.bias"))
+blob 126195072 fp16 1048576 f16(t("encoder.blk.8.ff1.linear1.weight"))
+blob 128292288 fp16 1048576 f16(t("encoder.blk.8.ff1.linear2.weight"))
+blob 130389504 fp16 512 f16(t("encoder.blk.8.norm_attn.weight"))
+blob 130390592 fp16 512 f16(t("encoder.blk.8.norm_attn.bias"))
+blob 130391680 fp16 262144 f16(t("encoder.blk.8.attn.q.weight"))
+blob 130916032 fp16 262144 f16(t("encoder.blk.8.attn.k.weight"))
+blob 131440384 fp16 262144 f16(t("encoder.blk.8.attn.v.weight"))
+blob 131964736 fp16 262144 f16(t("encoder.blk.8.attn.pos.weight"))
+blob 132489088 fp16 512 f16(t("encoder.blk.8.attn.pos_bias_u"))
+blob 132490176 fp16 512 f16(t("encoder.blk.8.attn.pos_bias_v"))
+blob 132491264 fp16 262144 f16(t("encoder.blk.8.attn.out.weight"))
+blob 133015616 fp16 512 f16(t("encoder.blk.8.norm_conv.weight"))
+blob 133016704 fp16 512 f16(t("encoder.blk.8.norm_conv.bias"))
+blob 133017792 fp16 524288 f16(t("encoder.blk.8.conv.pw1.weight"))
+blob 134066432 fp16 4608 f16(t("encoder.blk.8.conv.dw.weight"))
+blob 134075712 fp16 512 f16(t("encoder.blk.8.conv.norm.weight"))
+blob 134076800 fp16 512 f16(t("encoder.blk.8.conv.norm.bias"))
+blob 134077888 fp16 262144 f16(t("encoder.blk.8.conv.pw2.weight"))
+blob 134602240 fp16 512 f16(t("encoder.blk.8.norm_ff2.weight"))
+blob 134603328 fp16 512 f16(t("encoder.blk.8.norm_ff2.bias"))
+blob 134604416 fp16 1048576 f16(t("encoder.blk.8.ff2.linear1.weight"))
+blob 136701632 fp16 1048576 f16(t("encoder.blk.8.ff2.linear2.weight"))
+blob 138798848 fp16 512 f16(t("encoder.blk.8.norm_out.weight"))
+blob 138799936 fp16 512 f16(t("encoder.blk.8.norm_out.bias"))
+blob 138801024 fp16 512 f16(t("encoder.blk.9.norm_ff1.weight"))
+blob 138802112 fp16 512 f16(t("encoder.blk.9.norm_ff1.bias"))
+blob 138803200 fp16 1048576 f16(t("encoder.blk.9.ff1.linear1.weight"))
+blob 140900416 fp16 1048576 f16(t("encoder.blk.9.ff1.linear2.weight"))
+blob 142997632 fp16 512 f16(t("encoder.blk.9.norm_attn.weight"))
+blob 142998720 fp16 512 f16(t("encoder.blk.9.norm_attn.bias"))
+blob 142999808 fp16 262144 f16(t("encoder.blk.9.attn.q.weight"))
+blob 143524160 fp16 262144 f16(t("encoder.blk.9.attn.k.weight"))
+blob 144048512 fp16 262144 f16(t("encoder.blk.9.attn.v.weight"))
+blob 144572864 fp16 262144 f16(t("encoder.blk.9.attn.pos.weight"))
+blob 145097216 fp16 512 f16(t("encoder.blk.9.attn.pos_bias_u"))
+blob 145098304 fp16 512 f16(t("encoder.blk.9.attn.pos_bias_v"))
+blob 145099392 fp16 262144 f16(t("encoder.blk.9.attn.out.weight"))
+blob 145623744 fp16 512 f16(t("encoder.blk.9.norm_conv.weight"))
+blob 145624832 fp16 512 f16(t("encoder.blk.9.norm_conv.bias"))
+blob 145625920 fp16 524288 f16(t("encoder.blk.9.conv.pw1.weight"))
+blob 146674560 fp16 4608 f16(t("encoder.blk.9.conv.dw.weight"))
+blob 146683840 fp16 512 f16(t("encoder.blk.9.conv.norm.weight"))
+blob 146684928 fp16 512 f16(t("encoder.blk.9.conv.norm.bias"))
+blob 146686016 fp16 262144 f16(t("encoder.blk.9.conv.pw2.weight"))
+blob 147210368 fp16 512 f16(t("encoder.blk.9.norm_ff2.weight"))
+blob 147211456 fp16 512 f16(t("encoder.blk.9.norm_ff2.bias"))
+blob 147212544 fp16 1048576 f16(t("encoder.blk.9.ff2.linear1.weight"))
+blob 149309760 fp16 1048576 f16(t("encoder.blk.9.ff2.linear2.weight"))
+blob 151406976 fp16 512 f16(t("encoder.blk.9.norm_out.weight"))
+blob 151408064 fp16 512 f16(t("encoder.blk.9.norm_out.bias"))
+blob 151409152 fp16 512 f16(t("encoder.blk.10.norm_ff1.weight"))
+blob 151410240 fp16 512 f16(t("encoder.blk.10.norm_ff1.bias"))
+blob 151411328 fp16 1048576 f16(t("encoder.blk.10.ff1.linear1.weight"))
+blob 153508544 fp16 1048576 f16(t("encoder.blk.10.ff1.linear2.weight"))
+blob 155605760 fp16 512 f16(t("encoder.blk.10.norm_attn.weight"))
+blob 155606848 fp16 512 f16(t("encoder.blk.10.norm_attn.bias"))
+blob 155607936 fp16 262144 f16(t("encoder.blk.10.attn.q.weight"))
+blob 156132288 fp16 262144 f16(t("encoder.blk.10.attn.k.weight"))
+blob 156656640 fp16 262144 f16(t("encoder.blk.10.attn.v.weight"))
+blob 157180992 fp16 262144 f16(t("encoder.blk.10.attn.pos.weight"))
+blob 157705344 fp16 512 f16(t("encoder.blk.10.attn.pos_bias_u"))
+blob 157706432 fp16 512 f16(t("encoder.blk.10.attn.pos_bias_v"))
+blob 157707520 fp16 262144 f16(t("encoder.blk.10.attn.out.weight"))
+blob 158231872 fp16 512 f16(t("encoder.blk.10.norm_conv.weight"))
+blob 158232960 fp16 512 f16(t("encoder.blk.10.norm_conv.bias"))
+blob 158234048 fp16 524288 f16(t("encoder.blk.10.conv.pw1.weight"))
+blob 159282688 fp16 4608 f16(t("encoder.blk.10.conv.dw.weight"))
+blob 159291968 fp16 512 f16(t("encoder.blk.10.conv.norm.weight"))
+blob 159293056 fp16 512 f16(t("encoder.blk.10.conv.norm.bias"))
+blob 159294144 fp16 262144 f16(t("encoder.blk.10.conv.pw2.weight"))
+blob 159818496 fp16 512 f16(t("encoder.blk.10.norm_ff2.weight"))
+blob 159819584 fp16 512 f16(t("encoder.blk.10.norm_ff2.bias"))
+blob 159820672 fp16 1048576 f16(t("encoder.blk.10.ff2.linear1.weight"))
+blob 161917888 fp16 1048576 f16(t("encoder.blk.10.ff2.linear2.weight"))
+blob 164015104 fp16 512 f16(t("encoder.blk.10.norm_out.weight"))
+blob 164016192 fp16 512 f16(t("encoder.blk.10.norm_out.bias"))
+blob 164017280 fp16 512 f16(t("encoder.blk.11.norm_ff1.weight"))
+blob 164018368 fp16 512 f16(t("encoder.blk.11.norm_ff1.bias"))
+blob 164019456 fp16 1048576 f16(t("encoder.blk.11.ff1.linear1.weight"))
+blob 166116672 fp16 1048576 f16(t("encoder.blk.11.ff1.linear2.weight"))
+blob 168213888 fp16 512 f16(t("encoder.blk.11.norm_attn.weight"))
+blob 168214976 fp16 512 f16(t("encoder.blk.11.norm_attn.bias"))
+blob 168216064 fp16 262144 f16(t("encoder.blk.11.attn.q.weight"))
+blob 168740416 fp16 262144 f16(t("encoder.blk.11.attn.k.weight"))
+blob 169264768 fp16 262144 f16(t("encoder.blk.11.attn.v.weight"))
+blob 169789120 fp16 262144 f16(t("encoder.blk.11.attn.pos.weight"))
+blob 170313472 fp16 512 f16(t("encoder.blk.11.attn.pos_bias_u"))
+blob 170314560 fp16 512 f16(t("encoder.blk.11.attn.pos_bias_v"))
+blob 170315648 fp16 262144 f16(t("encoder.blk.11.attn.out.weight"))
+blob 170840000 fp16 512 f16(t("encoder.blk.11.norm_conv.weight"))
+blob 170841088 fp16 512 f16(t("encoder.blk.11.norm_conv.bias"))
+blob 170842176 fp16 524288 f16(t("encoder.blk.11.conv.pw1.weight"))
+blob 171890816 fp16 4608 f16(t("encoder.blk.11.conv.dw.weight"))
+blob 171900096 fp16 512 f16(t("encoder.blk.11.conv.norm.weight"))
+blob 171901184 fp16 512 f16(t("encoder.blk.11.conv.norm.bias"))
+blob 171902272 fp16 262144 f16(t("encoder.blk.11.conv.pw2.weight"))
+blob 172426624 fp16 512 f16(t("encoder.blk.11.norm_ff2.weight"))
+blob 172427712 fp16 512 f16(t("encoder.blk.11.norm_ff2.bias"))
+blob 172428800 fp16 1048576 f16(t("encoder.blk.11.ff2.linear1.weight"))
+blob 174526016 fp16 1048576 f16(t("encoder.blk.11.ff2.linear2.weight"))
+blob 176623232 fp16 512 f16(t("encoder.blk.11.norm_out.weight"))
+blob 176624320 fp16 512 f16(t("encoder.blk.11.norm_out.bias"))
+blob 176625408 fp16 512 f16(t("encoder.blk.12.norm_ff1.weight"))
+blob 176626496 fp16 512 f16(t("encoder.blk.12.norm_ff1.bias"))
+blob 176627584 fp16 1048576 f16(t("encoder.blk.12.ff1.linear1.weight"))
+blob 178724800 fp16 1048576 f16(t("encoder.blk.12.ff1.linear2.weight"))
+blob 180822016 fp16 512 f16(t("encoder.blk.12.norm_attn.weight"))
+blob 180823104 fp16 512 f16(t("encoder.blk.12.norm_attn.bias"))
+blob 180824192 fp16 262144 f16(t("encoder.blk.12.attn.q.weight"))
+blob 181348544 fp16 262144 f16(t("encoder.blk.12.attn.k.weight"))
+blob 181872896 fp16 262144 f16(t("encoder.blk.12.attn.v.weight"))
+blob 182397248 fp16 262144 f16(t("encoder.blk.12.attn.pos.weight"))
+blob 182921600 fp16 512 f16(t("encoder.blk.12.attn.pos_bias_u"))
+blob 182922688 fp16 512 f16(t("encoder.blk.12.attn.pos_bias_v"))
+blob 182923776 fp16 262144 f16(t("encoder.blk.12.attn.out.weight"))
+blob 183448128 fp16 512 f16(t("encoder.blk.12.norm_conv.weight"))
+blob 183449216 fp16 512 f16(t("encoder.blk.12.norm_conv.bias"))
+blob 183450304 fp16 524288 f16(t("encoder.blk.12.conv.pw1.weight"))
+blob 184498944 fp16 4608 f16(t("encoder.blk.12.conv.dw.weight"))
+blob 184508224 fp16 512 f16(t("encoder.blk.12.conv.norm.weight"))
+blob 184509312 fp16 512 f16(t("encoder.blk.12.conv.norm.bias"))
+blob 184510400 fp16 262144 f16(t("encoder.blk.12.conv.pw2.weight"))
+blob 185034752 fp16 512 f16(t("encoder.blk.12.norm_ff2.weight"))
+blob 185035840 fp16 512 f16(t("encoder.blk.12.norm_ff2.bias"))
+blob 185036928 fp16 1048576 f16(t("encoder.blk.12.ff2.linear1.weight"))
+blob 187134144 fp16 1048576 f16(t("encoder.blk.12.ff2.linear2.weight"))
+blob 189231360 fp16 512 f16(t("encoder.blk.12.norm_out.weight"))
+blob 189232448 fp16 512 f16(t("encoder.blk.12.norm_out.bias"))
+blob 189233536 fp16 512 f16(t("encoder.blk.13.norm_ff1.weight"))
+blob 189234624 fp16 512 f16(t("encoder.blk.13.norm_ff1.bias"))
+blob 189235712 fp16 1048576 f16(t("encoder.blk.13.ff1.linear1.weight"))
+blob 191332928 fp16 1048576 f16(t("encoder.blk.13.ff1.linear2.weight"))
+blob 193430144 fp16 512 f16(t("encoder.blk.13.norm_attn.weight"))
+blob 193431232 fp16 512 f16(t("encoder.blk.13.norm_attn.bias"))
+blob 193432320 fp16 262144 f16(t("encoder.blk.13.attn.q.weight"))
+blob 193956672 fp16 262144 f16(t("encoder.blk.13.attn.k.weight"))
+blob 194481024 fp16 262144 f16(t("encoder.blk.13.attn.v.weight"))
+blob 195005376 fp16 262144 f16(t("encoder.blk.13.attn.pos.weight"))
+blob 195529728 fp16 512 f16(t("encoder.blk.13.attn.pos_bias_u"))
+blob 195530816 fp16 512 f16(t("encoder.blk.13.attn.pos_bias_v"))
+blob 195531904 fp16 262144 f16(t("encoder.blk.13.attn.out.weight"))
+blob 196056256 fp16 512 f16(t("encoder.blk.13.norm_conv.weight"))
+blob 196057344 fp16 512 f16(t("encoder.blk.13.norm_conv.bias"))
+blob 196058432 fp16 524288 f16(t("encoder.blk.13.conv.pw1.weight"))
+blob 197107072 fp16 4608 f16(t("encoder.blk.13.conv.dw.weight"))
+blob 197116352 fp16 512 f16(t("encoder.blk.13.conv.norm.weight"))
+blob 197117440 fp16 512 f16(t("encoder.blk.13.conv.norm.bias"))
+blob 197118528 fp16 262144 f16(t("encoder.blk.13.conv.pw2.weight"))
+blob 197642880 fp16 512 f16(t("encoder.blk.13.norm_ff2.weight"))
+blob 197643968 fp16 512 f16(t("encoder.blk.13.norm_ff2.bias"))
+blob 197645056 fp16 1048576 f16(t("encoder.blk.13.ff2.linear1.weight"))
+blob 199742272 fp16 1048576 f16(t("encoder.blk.13.ff2.linear2.weight"))
+blob 201839488 fp16 512 f16(t("encoder.blk.13.norm_out.weight"))
+blob 201840576 fp16 512 f16(t("encoder.blk.13.norm_out.bias"))
+blob 201841664 fp16 512 f16(t("encoder.blk.14.norm_ff1.weight"))
+blob 201842752 fp16 512 f16(t("encoder.blk.14.norm_ff1.bias"))
+blob 201843840 fp16 1048576 f16(t("encoder.blk.14.ff1.linear1.weight"))
+blob 203941056 fp16 1048576 f16(t("encoder.blk.14.ff1.linear2.weight"))
+blob 206038272 fp16 512 f16(t("encoder.blk.14.norm_attn.weight"))
+blob 206039360 fp16 512 f16(t("encoder.blk.14.norm_attn.bias"))
+blob 206040448 fp16 262144 f16(t("encoder.blk.14.attn.q.weight"))
+blob 206564800 fp16 262144 f16(t("encoder.blk.14.attn.k.weight"))
+blob 207089152 fp16 262144 f16(t("encoder.blk.14.attn.v.weight"))
+blob 207613504 fp16 262144 f16(t("encoder.blk.14.attn.pos.weight"))
+blob 208137856 fp16 512 f16(t("encoder.blk.14.attn.pos_bias_u"))
+blob 208138944 fp16 512 f16(t("encoder.blk.14.attn.pos_bias_v"))
+blob 208140032 fp16 262144 f16(t("encoder.blk.14.attn.out.weight"))
+blob 208664384 fp16 512 f16(t("encoder.blk.14.norm_conv.weight"))
+blob 208665472 fp16 512 f16(t("encoder.blk.14.norm_conv.bias"))
+blob 208666560 fp16 524288 f16(t("encoder.blk.14.conv.pw1.weight"))
+blob 209715200 fp16 4608 f16(t("encoder.blk.14.conv.dw.weight"))
+blob 209724480 fp16 512 f16(t("encoder.blk.14.conv.norm.weight"))
+blob 209725568 fp16 512 f16(t("encoder.blk.14.conv.norm.bias"))
+blob 209726656 fp16 262144 f16(t("encoder.blk.14.conv.pw2.weight"))
+blob 210251008 fp16 512 f16(t("encoder.blk.14.norm_ff2.weight"))
+blob 210252096 fp16 512 f16(t("encoder.blk.14.norm_ff2.bias"))
+blob 210253184 fp16 1048576 f16(t("encoder.blk.14.ff2.linear1.weight"))
+blob 212350400 fp16 1048576 f16(t("encoder.blk.14.ff2.linear2.weight"))
+blob 214447616 fp16 512 f16(t("encoder.blk.14.norm_out.weight"))
+blob 214448704 fp16 512 f16(t("encoder.blk.14.norm_out.bias"))
+blob 214449792 fp16 512 f16(t("encoder.blk.15.norm_ff1.weight"))
+blob 214450880 fp16 512 f16(t("encoder.blk.15.norm_ff1.bias"))
+blob 214451968 fp16 1048576 f16(t("encoder.blk.15.ff1.linear1.weight"))
+blob 216549184 fp16 1048576 f16(t("encoder.blk.15.ff1.linear2.weight"))
+blob 218646400 fp16 512 f16(t("encoder.blk.15.norm_attn.weight"))
+blob 218647488 fp16 512 f16(t("encoder.blk.15.norm_attn.bias"))
+blob 218648576 fp16 262144 f16(t("encoder.blk.15.attn.q.weight"))
+blob 219172928 fp16 262144 f16(t("encoder.blk.15.attn.k.weight"))
+blob 219697280 fp16 262144 f16(t("encoder.blk.15.attn.v.weight"))
+blob 220221632 fp16 262144 f16(t("encoder.blk.15.attn.pos.weight"))
+blob 220745984 fp16 512 f16(t("encoder.blk.15.attn.pos_bias_u"))
+blob 220747072 fp16 512 f16(t("encoder.blk.15.attn.pos_bias_v"))
+blob 220748160 fp16 262144 f16(t("encoder.blk.15.attn.out.weight"))
+blob 221272512 fp16 512 f16(t("encoder.blk.15.norm_conv.weight"))
+blob 221273600 fp16 512 f16(t("encoder.blk.15.norm_conv.bias"))
+blob 221274688 fp16 524288 f16(t("encoder.blk.15.conv.pw1.weight"))
+blob 222323328 fp16 4608 f16(t("encoder.blk.15.conv.dw.weight"))
+blob 222332608 fp16 512 f16(t("encoder.blk.15.conv.norm.weight"))
+blob 222333696 fp16 512 f16(t("encoder.blk.15.conv.norm.bias"))
+blob 222334784 fp16 262144 f16(t("encoder.blk.15.conv.pw2.weight"))
+blob 222859136 fp16 512 f16(t("encoder.blk.15.norm_ff2.weight"))
+blob 222860224 fp16 512 f16(t("encoder.blk.15.norm_ff2.bias"))
+blob 222861312 fp16 1048576 f16(t("encoder.blk.15.ff2.linear1.weight"))
+blob 224958528 fp16 1048576 f16(t("encoder.blk.15.ff2.linear2.weight"))
+blob 227055744 fp16 512 f16(t("encoder.blk.15.norm_out.weight"))
+blob 227056832 fp16 512 f16(t("encoder.blk.15.norm_out.bias"))
+blob 227057920 fp16 512 f16(t("encoder.blk.16.norm_ff1.weight"))
+blob 227059008 fp16 512 f16(t("encoder.blk.16.norm_ff1.bias"))
+blob 227060096 fp16 1048576 f16(t("encoder.blk.16.ff1.linear1.weight"))
+blob 229157312 fp16 1048576 f16(t("encoder.blk.16.ff1.linear2.weight"))
+blob 231254528 fp16 512 f16(t("encoder.blk.16.norm_attn.weight"))
+blob 231255616 fp16 512 f16(t("encoder.blk.16.norm_attn.bias"))
+blob 231256704 fp16 262144 f16(t("encoder.blk.16.attn.q.weight"))
+blob 231781056 fp16 262144 f16(t("encoder.blk.16.attn.k.weight"))
+blob 232305408 fp16 262144 f16(t("encoder.blk.16.attn.v.weight"))
+blob 232829760 fp16 262144 f16(t("encoder.blk.16.attn.pos.weight"))
+blob 233354112 fp16 512 f16(t("encoder.blk.16.attn.pos_bias_u"))
+blob 233355200 fp16 512 f16(t("encoder.blk.16.attn.pos_bias_v"))
+blob 233356288 fp16 262144 f16(t("encoder.blk.16.attn.out.weight"))
+blob 233880640 fp16 512 f16(t("encoder.blk.16.norm_conv.weight"))
+blob 233881728 fp16 512 f16(t("encoder.blk.16.norm_conv.bias"))
+blob 233882816 fp16 524288 f16(t("encoder.blk.16.conv.pw1.weight"))
+blob 234931456 fp16 4608 f16(t("encoder.blk.16.conv.dw.weight"))
+blob 234940736 fp16 512 f16(t("encoder.blk.16.conv.norm.weight"))
+blob 234941824 fp16 512 f16(t("encoder.blk.16.conv.norm.bias"))
+blob 234942912 fp16 262144 f16(t("encoder.blk.16.conv.pw2.weight"))
+blob 235467264 fp16 512 f16(t("encoder.blk.16.norm_ff2.weight"))
+blob 235468352 fp16 512 f16(t("encoder.blk.16.norm_ff2.bias"))
+blob 235469440 fp16 1048576 f16(t("encoder.blk.16.ff2.linear1.weight"))
+blob 237566656 fp16 1048576 f16(t("encoder.blk.16.ff2.linear2.weight"))
+blob 239663872 fp16 512 f16(t("encoder.blk.16.norm_out.weight"))
+blob 239664960 fp16 512 f16(t("encoder.blk.16.norm_out.bias"))
+end

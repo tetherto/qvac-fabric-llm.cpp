@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "id": "parakeet-eou-120m-f1301",
+  "family": "parakeet-eou",
+  "stage": "encoder",
+  "exporter": {
+    "path": "parakeet/scripts/export-encoder-coreml.py",
+    "sha256": "98f973547f3189476daa4cf5cb45eb25239b89c4b3fdbe8b875058f0854e42d5",
+    "args": [
+      "--gguf",
+      "{gguf}",
+      "--n-mel-frames",
+      "1301",
+      "--precision",
+      "fp16",
+      "--out",
+      "{out}/encoder.mlpackage"
+    ]
+  },
+  "min_os": {
+    "macos": "15.0"
+  },
+  "multifunction_ane": false,
+  "default_compute_units": "all",
+  "export_kind": "parakeet-encoder-exact",
+  "pad_safe": false,
+  "match": {
+    "architecture": "parakeet-ctc",
+    "metadata": {
+      "parakeet.model.type": "eou",
+      "parakeet.encoder.d_model": 512,
+      "parakeet.encoder.n_layers": 17,
+      "parakeet.encoder.n_heads": 8,
+      "parakeet.encoder.ff_dim": 2048,
+      "parakeet.encoder.conv_kernel": 9,
+      "parakeet.encoder.subsampling_factor": 8,
+      "parakeet.encoder.subsampling_conv_channels": 256,
+      "parakeet.encoder.subsampling_freq_bins": 17,
+      "parakeet.encoder.xscaling": false,
+      "parakeet.encoder.use_bias": false,
+      "parakeet.encoder.pos_emb_max_len": 5000,
+      "parakeet.encoder.conv_norm_type": "layer_norm",
+      "parakeet.encoder.causal_downsampling": true,
+      "parakeet.encoder.att_context_style": "chunked_limited",
+      "parakeet.encoder.att_context_size_left": 70,
+      "parakeet.encoder.att_context_size_right": 1,
+      "parakeet.preproc.n_mels": 128,
+      "parakeet.encoder.conv_context_size": "causal"
+    }
+  },
+  "literals": [
+    {
+      "id": "att_mask",
+      "dtype": "fp32",
+      "shape": [
+        1,
+        1,
+        164,
+        164
+      ],
+      "exporter_blob": 25214976,
+      "offset": 0
+    }
+  ],
+  "toolchain": {
+    "coremltools": "9.0",
+    "torch": "2.7.0",
+    "numpy": "1.26.4"
+  },
+  "functions": [
+    {
+      "name": "main",
+      "inputs": [
+        {
+          "name": "mel",
+          "dtype": "fp16",
+          "shape": [
+            128,
+            1301
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "encoder_out",
+          "dtype": "fp16",
+          "shape": [
+            164,
+            512
+          ]
+        }
+      ]
+    }
+  ],
+  "stateful": false,
+  "weight_bin_size": 239666048,
+  "patches": [],
+  "shareable": true,
+  "state_bytes": 0,
+  "expected_warm_load_ms": {
+    "main": 0
+  },
+  "memory": {
+    "runtime_weight_bytes": 239666048,
+    "workspace_bytes": 0,
+    "compile_peak_bytes": null,
+    "ane_compile_reserve_bytes": null,
+    "load_peak_bytes": {
+      "cpu_and_ane": null,
+      "all": null,
+      "cpu_and_gpu": null,
+      "cpu_only": null
+    },
+    "margin": 1.25,
+    "coreml_bound": "conservative",
+    "validated_for": []
+  },
+  "prefer_ggml_on": [],
+  "provided": [],
+  "generation_peak_bytes": 30889016
+}
