@@ -121,6 +121,10 @@ struct SidecarRequest {
     bool minimal = false;       // part of the minimal (construction) set
     // Route generate: the stage's template as probed against the GGUF (null:
     // prebuilt only) and the GGUF's stat tuple, taken when the model loaded.
+    // With a prebuilt bundle present, a matched template whose memory was
+    // validated for the resolved units also sets the bundle's cold-compile
+    // admission reserve: the larger of its measured reserve and the bundle's
+    // default (1.6 x weights/weight.bin).
     const pcm::generation::Candidate * generated = nullptr;
     pcm::SourceStat source;
 };

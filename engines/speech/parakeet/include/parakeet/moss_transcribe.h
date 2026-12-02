@@ -94,6 +94,14 @@ public:
     // (< 0: no limit). True when the sidecar reached ready, and at once when
     // there is nothing to prepare.
     bool coreml_wait(int64_t timeout_ms = -1);
+    // Requests the encoder sidecar as a prewarm group (it is both the minimal
+    // set and every sidecar, so every scope but none requests it) and, with
+    // `wait`, blocks until it is ready or has failed. Returns the group result
+    // as JSON (the sidecar's final state). With nothing to prepare (no
+    // sidecar, Core ML off, or a build without Core ML) the group succeeds at
+    // once with nothing_to_prepare = true. Use it after construction with
+    // prewarm = none to load the encoder before the first transcription.
+    std::string coreml_prewarm(CoremlOptions::Prewarm scope, bool wait);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

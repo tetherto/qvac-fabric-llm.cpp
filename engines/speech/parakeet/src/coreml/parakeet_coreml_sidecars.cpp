@@ -147,6 +147,17 @@ CoremlSidecars::~CoremlSidecars() = default;
 
 namespace {
 
+// A prebuilt bundle of a model whose template matched it compiles the same
+// network, so a cold load of it takes the compiler reserve measured for the
+// template when its units were validated (the larger of the two reserves is
+// kept); 0 otherwise.
+uint64_t measured_prebuilt_reserve(const SidecarRequest & request, pcm::ComputeUnits units) {
+    if (request.generated == nullptr || !request.generated->matched) return 0;
+    const std::vector<pcm::ComputeUnits> & validated = request.generated->memory.validated_units;
+    if (std::find(validated.begin(), validated.end(), units) == validated.end()) return 0;
+    return pcm::generation::ane_compile_reserve_bytes(request.generated->memory, units);
+}
+
 pcm::PlanInput plan_input(const SidecarRequest & request, const pcm::Resolved & resolved, const pcm::Manager & m) {
     pcm::PlanInput in;
     in.coreml_built = true;
@@ -193,6 +204,10 @@ std::shared_ptr<pcm::Slot> CoremlSidecars::add(const SidecarRequest & request, c
         spec.artifact_path = canonical_bundle_path(request.path);
         spec.ane_compile_reserve_bytes =
             plan.route == pcm::Route::prebuilt ? ane_compile_reserve_bytes(spec.artifact_path, in.units) : 0;
+        if (plan.route == pcm::Route::prebuilt) {
+            spec.ane_compile_reserve_bytes =
+                std::max(spec.ane_compile_reserve_bytes, measured_prebuilt_reserve(request, in.units));
+        }
     }
     if (request.generated != nullptr && !request.present) {
         const bool unvalidated = plan.route == pcm::Route::none && plan.reason == pcm::kUnvalidatedUnits;

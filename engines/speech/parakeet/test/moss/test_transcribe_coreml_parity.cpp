@@ -1,4 +1,7 @@
-// The prebuilt Core ML encoder sidecar on the device: a GGUF with its
+// First, on a tiny model (every Core ML build): fit's charge for an adjacent
+// sidecar and its verdicts at a memory budget, an unknown compute_units, and
+// coreml_prewarm after an empty construction group.
+// Then the prebuilt Core ML encoder sidecar on the device: a GGUF with its
 // -encoder.mlmodelc beside it (MOSS_TRANSCRIBE_COREML_MODEL), loaded through
 // the engine's runtime path. Window parity against the ggml encoder, a
 // transcription on the sidecar against the ggml one, use = require without a
@@ -49,6 +52,10 @@ void check(bool condition, const std::string & label) {
     }
 }
 
+bool contains(const std::string & text, const std::string & needle) {
+    return text.find(needle) != std::string::npos;
+}
+
 void set_env(const char * name, const char * value) {
 #ifdef _WIN32
     _putenv_s(name, value);
@@ -91,9 +98,13 @@ parakeet::moss::TranscribeOptions engine_options(const std::string & model_path)
 }
 
 void check_window(TranscribeModel & model, const parakeet::EncoderRoute & route, const std::vector<float> & audio,
-                  size_t samples, const std::string & label) {
+                  size_t samples, const std::string & label, int expected_tokens = 0) {
     const WindowParity parity = compare_window(model, route, audio, samples);
     check(parity.predicted, label + ": the sidecar predicts");
+    if (expected_tokens > 0) {
+        check(parity.tokens == expected_tokens,
+              label + ": compares all " + std::to_string(expected_tokens) + " tokens of the window");
+    }
     std::printf("%s: %d tokens, cosine %.6f, worst token %.6f\n", label.c_str(), parity.tokens, parity.whole,
                 parity.worst);
     check(parity.whole >= WINDOW_COSINE, label + ": embeddings match the ggml encoder");
@@ -110,7 +121,10 @@ void test_windows(const std::string & model_path, const std::vector<float> & aud
         return;
     }
     const auto & audio_config = model.config().audio;
-    check_window(model, route, audio, (size_t) audio_config.chunk_samples, "first window");
+    // A whole window: the sample is repeated to 30 s, so all 375 tokens are
+    // compared and none is padding.
+    check_window(model, route, repeated_to(audio, (size_t) audio_config.chunk_samples),
+                 (size_t) audio_config.chunk_samples, "first window", window_tokens(model.config()));
     check_window(model, route, audio, (size_t) (SHORT_WINDOW_SECONDS * audio_config.sample_rate),
                  "zero-padded window");
 }
@@ -213,6 +227,12 @@ void test_fit_sidecar_route() {
               plain.ggml_required_bytes > 0 && plain.ggml_only_fits == plain.fits,
           "disabled Core ML keeps the ggml fit verdict");
     clear_env(COREML_DISABLE_ENV);
+    auto misspelled = options;
+    misspelled.coreml.compute_units = "cpu_and_nae";
+    const auto refused_units = parakeet::moss::fit_params(misspelled, {}, 0.02, 0);
+    check(refused_units.status == parakeet::FitStatus::Error && refused_units.reason == "invalid-arguments" &&
+              contains(refused_units.report, "compute_units"),
+          "fit reports an unknown compute_units as invalid-arguments, naming the field");
     std::filesystem::create_directory(std::filesystem::path(sidecar) / "weights");
     {
         std::FILE * file = std::fopen((std::filesystem::path(sidecar) / "weights" / "weight.bin").string().c_str(), "wb");
@@ -262,6 +282,32 @@ void test_fit_sidecar_route() {
           "oversized metadata falls back to configuration-derived Core ML I/O");
     std::filesystem::remove(metadata_path);
 #endif
+    // A memory budget replaces the device's free memory in both verdicts. At
+    // the Core ML-inclusive total both pass; one byte under, ggml alone fits
+    // and the engine would run on it (memory-degrade), so the effective
+    // verdict is ggml's; under the ggml-only total nothing fits.
+    const uint64_t inclusive = routed.ggml_required_bytes + routed.coreml.bytes;
+    auto budgeted_options = options;
+    budgeted_options.coreml.memory_budget_bytes = (int64_t) inclusive;
+    const auto at_budget = parakeet::moss::fit_params(budgeted_options, {}, 0.02, 0);
+    check(at_budget.device_free_bytes == inclusive && at_budget.fits && at_budget.coreml.fits &&
+              at_budget.ggml_only_fits && at_budget.coreml.disabled_reason.empty() &&
+              at_budget.coreml.bytes == routed.coreml.bytes && at_budget.host_bytes == routed.host_bytes,
+          "a budget of the Core ML-inclusive total: both verdicts pass and Core ML stays on");
+    budgeted_options.coreml.memory_budget_bytes = (int64_t) inclusive - 1;
+    const auto degraded = parakeet::moss::fit_params(budgeted_options, {}, 0.02, 0);
+    check(degraded.device_free_bytes == inclusive - 1 && degraded.ggml_only_fits && !degraded.coreml.fits &&
+              degraded.coreml.disabled_reason == "memory" && degraded.coreml.bytes == routed.coreml.bytes,
+          "one byte under it: ggml-only passes, the Core ML verdict fails, Core ML is off for memory");
+    check(degraded.fits && degraded.status == parakeet::FitStatus::Success &&
+              degraded.host_bytes == routed.host_bytes - routed.coreml.bytes &&
+              degraded.report.find("core ml: memory") != std::string::npos,
+          "and the effective verdict is the ggml fallback, with no Core ML charge in host memory");
+    budgeted_options.coreml.memory_budget_bytes = (int64_t) routed.ggml_required_bytes - 1;
+    const auto refused = parakeet::moss::fit_params(budgeted_options, {}, 0.02, 0);
+    check(!refused.fits && !refused.ggml_only_fits && !refused.coreml.fits &&
+              refused.coreml.disabled_reason.empty() && refused.status == parakeet::FitStatus::Failure,
+          "under the ggml-only total nothing fits and Core ML is not degraded");
     auto tight = routed;
     tight.device_free_bytes = routed.ggml_required_bytes + routed.coreml.bytes / 2;
     finish_coreml_fit(tight, plain.host_bytes, 0);
@@ -281,6 +327,42 @@ void test_fit_sidecar_route() {
     std::filesystem::remove(model_path);
 }
 
+// prewarm = none issues an empty construction group; coreml_prewarm then
+// requests the encoder (the minimal set) as its own group. The tiny model's
+// bundle is a directory that is not a model, so the group finishes with the
+// encoder failed: it was requested and loaded, not skipped.
+void test_prewarm_after_empty_construction() {
+    const auto model_path = moss_transcribe_fixtures::write_transcribe_model("moss-coreml-prewarm", 26493);
+    const auto sidecar = transcribe_encoder_sidecar_path(model_path.string());
+    std::filesystem::create_directories(sidecar);
+    parakeet::moss::TranscribeOptions options;
+    options.model_path = model_path.string();
+    options.n_threads = 1;
+    options.coreml.prewarm = parakeet::CoremlOptions::Prewarm::none;
+    {
+        parakeet::moss::TranscribeEngine engine(options);
+        const std::string construction = engine.coreml_construction_json();
+        check(contains(construction, "\"nothing_to_prepare\":true") && contains(construction, "\"slots\":[]") &&
+                  engine.coreml_wait(0),
+              "prewarm = none: the construction group is empty and finished");
+        check(!contains(engine.coreml_status_json(), "\"state\":\"failed"),
+              "prewarm = none: the encoder is not loaded at construction");
+        const std::string none = engine.coreml_prewarm(parakeet::CoremlOptions::Prewarm::none, true);
+        check(contains(none, "\"group\":\"prewarm\"") && contains(none, "\"nothing_to_prepare\":true"),
+              "a prewarm group of scope none requests nothing");
+        const std::string group = engine.coreml_prewarm(parakeet::CoremlOptions::Prewarm::minimal, true);
+        std::printf("prewarm group: %s\n", group.c_str());
+        check(contains(group, "\"group\":\"prewarm\"") && contains(group, "\"nothing_to_prepare\":false") &&
+                  contains(group, "\"stage\":\"encoder\"") && contains(group, "\"state\":\"failed") &&
+                  contains(group, "\"success\":false"),
+              "coreml_prewarm(minimal, wait) requests the encoder and waits for its result");
+        check(contains(engine.coreml_status_json(), "\"state\":\"failed"),
+              "the status reports the encoder the prewarm group loaded");
+    }
+    std::filesystem::remove_all(sidecar);
+    std::filesystem::remove(model_path);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -289,6 +371,7 @@ int main(int argc, char ** argv) {
     return SKIP;
 #endif
     test_fit_sidecar_route();
+    test_prewarm_after_empty_construction();
     if (failures) return 1;
     const char * model_path = std::getenv(MODEL_ENV);
     if (!model_path || argc < 2) {

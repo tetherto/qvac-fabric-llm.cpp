@@ -314,6 +314,15 @@ def validate(m: dict, repo: Path = REPO, models: Path | None = None, check_model
         if sents and len({len(s) for s in sents}) < 2:
             errors.append("workloads.length-sweep sentences need distinct lengths")
 
+    mt = wl.get("moss-transcribe")
+    if mt is not None:
+        # parakeet/scripts/bench-moss-transcribe-coreml.py's workload.
+        _check_file(errors, "workloads.moss-transcribe.model", mt.get("model"), repo, models, check_models)
+        _check_file(errors, "workloads.moss-transcribe.audio", mt.get("audio"), repo, models, check_models)
+        runs = mt.get("runs", {})
+        if not all(isinstance(runs.get(k), int) and runs[k] >= 1 for k in ("metal", "cold_generate")):
+            errors.append("workloads.moss-transcribe.runs needs metal and cold_generate run counts")
+
     q = m.get("quality_sets", {})
     if not q.get("wer"):
         errors.append("quality_sets.wer must list at least one set")
