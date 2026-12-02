@@ -204,7 +204,10 @@ refused when options are resolved) and the decoder on `cpu_and_ane`. See
 
 Audio8 uses the same background loader and holds the selected codec backend
 for the entire synthesis or stream. Its embedded 64-frame generation template
-requires a validated compute-unit policy. See the
+is validated for `compute_units = all` (measured on an M2 and on the M4 Max CI
+runners); fit adds its envelope for a generated codec. `audio8-cli
+--coreml-ignore-prebuilt` measures the generated route on a decoder that ships
+a prebuilt sidecar, and `--coreml-status-json` writes the per-stage timings. See the
 [Audio8 codec options and status](docs/audio8.md#generated-sidecar-and-background-loading).
 
 The [MOSS-Speech speech tokenizer and the MOSS-SoundEffect VAE](docs/moss.md#moss-on-device-generation)

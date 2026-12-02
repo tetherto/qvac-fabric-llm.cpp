@@ -492,7 +492,7 @@ bool decode_codes(codec_model & model, const int32_t * codes, int n_frames,
 
     codec_coreml_call acquired;
     if (!taps && !call && model.coreml) {
-        acquired = model.coreml->acquire(acquisition_cancel);
+        acquired = model.coreml->acquire(n_frames, acquisition_cancel);
         if (acquisition_cancel &&
             acquisition_cancel->load(std::memory_order_relaxed)) {
             if (error)

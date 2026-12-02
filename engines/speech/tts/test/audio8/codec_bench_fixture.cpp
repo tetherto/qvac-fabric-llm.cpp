@@ -3,6 +3,7 @@
 #include "audio8/internal.h"
 #include "audio8/window_stream.h"
 #include "gguf.h"
+#include "json.hpp"
 #include "tiny_lm.h"
 #include "tts-cpp/audio8/engine.h"
 #include "tts-cpp/audio8/fit.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -295,6 +297,101 @@ static void check_streaming_decoder(const fs::path & root) {
     fs::remove(path);
 }
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+// A codec with no Core ML route keeps the resolved policy: a required call
+// fails instead of serving ggml, status uses the shared schema, and a
+// nonempty preparation scope lists the skipped codec. The kill switch still
+// lets a required call run on ggml.
+static void check_policy_without_route(const std::string & lm_path,
+                                       const std::string & codec_path) {
+    using namespace tts_cpp;
+    audio8::EngineOptions options;
+    options.lm_gguf_path = lm_path;
+    options.codec_decoder_gguf_path = codec_path;
+    options.backend = "cpu";
+    options.n_threads = 1;
+    options.max_frames = 3;
+    options.greedy = true;
+    options.coreml.use = CoremlOptions::Use::require;
+    options.coreml.generate = CoremlOptions::Generate::never;
+    set_env("AUDIO8_COREML_DISABLE", nullptr);
+    set_env("AUDIO8_COREML_STRICT", nullptr);
+    {
+        audio8::Engine engine(options);
+        bool refused = false;
+        try {
+            engine.synthesize("a");
+        } catch (const std::runtime_error & error) {
+            refused = std::string(error.what()).find(
+                          "required codec sidecar unavailable") !=
+                      std::string::npos;
+        }
+        require(refused, "a required call without a Core ML route ran on ggml");
+
+        const auto status = nlohmann::json::parse(engine.coreml_status());
+        require(status.value("schema", 0) == 1 &&
+                    status.value("engine", "") == "audio8" &&
+                    status["stages"].size() == 1,
+                "status without a Core ML route: " + status.dump());
+        const auto & stage = status["stages"][0];
+        require(stage.value("stage", "") == "codec_synthesis" &&
+                    stage.value("route", "") == "none" &&
+                    stage.value("label", "") == "ggml",
+                "codec stage without a Core ML route: " + stage.dump());
+#ifdef AUDIO8_FIXTURE_COREML_BUILT
+        const bool built = AUDIO8_FIXTURE_COREML_BUILT != 0;
+#else
+        const bool built = true;
+#endif
+        if (!built) {
+            require(stage.value("state", "") == "unsupported(build)" &&
+                        status["generation"].value("reason", "") == "build" &&
+                        !status["generation"].value("supported", true),
+                    "a build without Core ML reported " + status.dump());
+        }
+
+        const auto construction =
+            nlohmann::json::parse(engine.coreml_construction_json());
+        require(construction.value("success", false) &&
+                    construction.value("nothing_to_prepare", false) &&
+                    construction["slots"].empty() &&
+                    construction["skipped_route_none"].size() == 1 &&
+                    construction["skipped_route_none"][0].value("stage", "") ==
+                        "codec_synthesis",
+                "construction group without a Core ML route: " +
+                    construction.dump());
+        const auto all = nlohmann::json::parse(
+            engine.coreml_prewarm(CoremlOptions::Prewarm::all, true));
+        require(all.value("group", "") == "prewarm" &&
+                    all.value("success", false) &&
+                    all["skipped_route_none"].size() == 1,
+                "prewarm all without a Core ML route: " + all.dump());
+        const auto none = nlohmann::json::parse(
+            engine.coreml_prewarm(CoremlOptions::Prewarm::none, true));
+        require(none.value("success", false) &&
+                    none.value("nothing_to_prepare", false) &&
+                    none["skipped_route_none"].empty(),
+                "an empty prewarm group listed a stage: " + none.dump());
+    }
+    set_env("AUDIO8_COREML_DISABLE", "1");
+    {
+        audio8::Engine engine(options);
+        const auto result = engine.synthesize("a");
+        set_env("AUDIO8_COREML_DISABLE", nullptr);
+        require(result.frames > 0 && result.codec_synthesis_backend == "ggml",
+                "the kill switch did not override a required codec");
+    }
+    set_env("AUDIO8_COREML_DISABLE", nullptr);
+}
+
 static void check_utf8_paths(const fs::path & root, const fs::path & decoder) {
     using namespace tts_cpp;
     const auto dir = root / fs::u8path(u8"\u97f3\u58f0-\u00e9");
@@ -348,6 +445,7 @@ static void check_utf8_paths(const fs::path & root, const fs::path & decoder) {
                     static_cast<size_t>(result.frames) * header.hp.frame_size &&
                 result.codec_synthesis_backend == "ggml",
             "budgeted Core ML-off synthesis failed through UTF-8 paths");
+    check_policy_without_route(lm_path, codec_path.u8string());
 }
 
 int main(int argc, char ** argv) {

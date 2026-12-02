@@ -25,6 +25,9 @@ on:
       - 'engines/speech/*/scripts/export-*-coreml.py'
       - 'engines/speech/*/scripts/**/export-*-coreml.py'
       - 'engines/speech/parakeet/scripts/requirements-coreml.txt'
+      - 'engines/speech/tts/scripts/audio8_reference.py'
+      - 'engines/speech/tts/test/audio8/check_codec_q8_twin.py'
+      - 'engines/speech/tts/test/audio8/decoder-reference-gguf.json'
       - '.github/workflows/speech-coreml-templates-ci.yml'
   pull_request:
     paths:
@@ -33,6 +36,9 @@ on:
       - 'engines/speech/*/scripts/export-*-coreml.py'
       - 'engines/speech/*/scripts/**/export-*-coreml.py'
       - 'engines/speech/parakeet/scripts/requirements-coreml.txt'
+      - 'engines/speech/tts/scripts/audio8_reference.py'
+      - 'engines/speech/tts/test/audio8/check_codec_q8_twin.py'
+      - 'engines/speech/tts/test/audio8/decoder-reference-gguf.json'
       - '.github/workflows/speech-coreml-templates-ci.yml'
   workflow_dispatch:
 
@@ -157,6 +163,15 @@ jobs:
           .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
             --template-dir parakeet/coreml-templates/sortformer-diar-f410 \
             --quant-types q8_0,q4_0 --json template-gates-sortformer.json
+
+      # The Audio8 codec template on a decoder laid out like the Q8_0 storage
+      # tier: the post-transformer's matrices in q8_0, the synthesis inputs at
+      # the converter's f16/f32 (twin from the whole decoder's manifest).
+      - name: Audio8 codec template, decoder in the Q8_0 tier
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B tts/test/audio8/check_codec_q8_twin.py --tool "$QVAC_COREML_TOOL"
 
       - name: Generator tripwire (golden.txt)
         run: python3 -B coreml/python/golden.py check --tool "$QVAC_COREML_TOOL"
