@@ -5488,6 +5488,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                ++cuda_ctx->moe_weighted_reduction_count;
                 return match.node_count - 1;
             }
         }
@@ -8955,6 +8956,11 @@ static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
     return ctx->mlp_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_moe_weighted_reduction_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->moe_weighted_reduction_count;
+}
+
 static uint64_t ggml_backend_cuda_depth_mix_fusion_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->depth_mix_fusion_count;
@@ -9011,6 +9017,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_fattn_compact_count") == 0) {
         return (void *)ggml_backend_cuda_fattn_compact_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_weighted_reduction_count") == 0) {
+        return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_moe_weighted_reduction_count;
     }
     if (strcmp(name, "ggml_backend_cuda_depth_mix_fusion_count") == 0) {
         return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_depth_mix_fusion_count;

@@ -13922,13 +13922,24 @@ struct test_moe_reduce : public test_case {
     const bool unaligned_experts;
     const bool with_expert_scale;
     const bool interleaved_views_adds;
+    const bool handwritten; // CUDA must run its weighted reduction kernel, also when generated kernels replace nodes
+    mutable bool has_reduction_counter = false;
 
     test_moe_reduce(
             int64_t n_embd, int64_t n_expert_used, int64_t n_tokens,
-            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false) :
+            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false,
+            bool handwritten = false) :
         n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens),
         unaligned_experts(unaligned_experts), with_expert_scale(with_expert_scale),
-        interleaved_views_adds(interleaved_views_adds) {}
+        interleaved_views_adds(interleaved_views_adds), handwritten(handwritten) {}
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_moe_weighted_reduction_count");
+        has_reduction_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return handwritten && has_reduction_counter; }
 
     std::string vars() override {
         return VARS_TO_STR6(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds);
@@ -16174,15 +16185,23 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
 };
 
 // the indexed bias over a sliding window on a ring of K/V cells, as Inkling 2's SWA layers prefill a long prompt:
-// query j sees the n_window cells before its own, and the cells wrap around the K/V view (CUDA compacts the view)
+// query j sees the n_window cells before its own, and the cells wrap around the K/V view. CUDA compacts the view when the
+// caller gives the window (n_kv_max) and the compact scratch is smaller than the mask per head of the whole view.
 struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_indexed_bias {
     const int64_t n_window;
+    const bool    compacts;       // CUDA is expected to take the compact path
+    const int64_t first_bin;      // 1 leaves bin 0 unused and fills it with +inf: a padded slot must not read it
     mutable bool has_compact_counter = false;
 
-    test_flash_attn_ext_indexed_bias_window(int64_t kv, int64_t nb, int64_t n_window)
-        : test_flash_attn_ext_indexed_bias(128, 2, 3, kv, nb, 1, n_window + 1, false, true, GGML_TYPE_F16), n_window(n_window) {}
+    test_flash_attn_ext_indexed_bias_window(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_window,
+                                            bool hinted = true, bool compacts = true, bool unused_inf_bin = false)
+        : test_flash_attn_ext_indexed_bias(hs, nh, gqa, kv, nb, 1, n_window + (unused_inf_bin ? 2 : 1), false, true, GGML_TYPE_F16, false,
+                                           hinted ? n_window : 0),
+          n_window(n_window), compacts(compacts), first_bin(unused_inf_bin ? 1 : 0) {}
 
-    std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",n_window=" + std::to_string(n_window); }
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + ",n_window=" + std::to_string(n_window) + ",first_bin=" + std::to_string(first_bin);
+    }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_compact_count");
@@ -16190,26 +16209,37 @@ struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_inde
         return counter != nullptr ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return has_compact_counter; }
+    bool expect_fusion() override { return has_compact_counter && compacts; }
+
+    bool expect_no_fusion() override { return has_compact_counter && !compacts; }
 
     // the cell of position p, with the first query at three quarters of the ring
     int64_t cell_of(int64_t p) const { return (p + 3*kv/4) % kv; }
 
     void fill_window(std::vector<ggml_fp16_t> & mask, std::vector<int32_t> & idx) const {
         for (int64_t j = 0; j < nb; ++j) {
-            for (int64_t d = 0; d < n_window && d <= j + n_window; ++d) {
+            for (int64_t d = 0; d < n_window; ++d) {
                 const int64_t cell = cell_of(j + n_window - d);
                 mask[j*kv + cell] = ggml_fp32_to_fp16(0.0f);
-                idx[j*kv + cell]  = (int32_t) d;
+                idx[j*kv + cell]  = (int32_t) (d + first_bin);
             }
         }
+    }
+
+    void fill_unused_bin(ggml_tensor * table) const {
+        std::vector<float> values(ggml_nelements(table));
+        ggml_backend_tensor_get(table, values.data(), 0, ggml_nbytes(table));
+        for (size_t row = 0; row < values.size(); row += n_bins) {
+            values[row] = INFINITY;
+        }
+        ggml_backend_tensor_set(table, values.data(), 0, ggml_nbytes(table));
     }
 
     void initialize_tensors(ggml_context * ctx) override {
         test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
 
         std::vector<ggml_fp16_t> mask(kv*nb, ggml_fp32_to_fp16(-INFINITY));
-        std::vector<int32_t>     idx(kv*nb, (int32_t) n_window);
+        std::vector<int32_t>     idx(kv*nb, (int32_t) (n_window + first_bin));
         fill_window(mask, idx);
 
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -16217,6 +16247,8 @@ struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_inde
                 ggml_backend_tensor_set(t, mask.data(), 0, mask.size()*sizeof(ggml_fp16_t));
             } else if (strcmp(t->name, "indices") == 0) {
                 ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "table") == 0 && first_bin > 0) {
+                fill_unused_bin(t);
             }
         }
     }
@@ -22187,8 +22219,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     // a sliding window that wraps around the K/V view, with a window of whole chunks and one that is not
-    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(4096, 1024, 512));
-    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(3072,  768, 300));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 4096, 1024, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 3072,  768, 300));
+    // an unused bias bin of +inf: the padded slots of the compact view stay masked
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 3072,  768, 300, true, true, true));
+    // without the window hint a layer is dense for the backend: no scan of the mask, no compaction
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 4096, 1024, 512, false, false));
+    // wide heads without grouped queries: the K and V copies per chunk would take more scratch than the dense mask
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(256, 6, 1, 2048,  512, 768, true, false));
     // the table as Inkling 2 builds it: a SUB of the per-query sink value
     for (bool kv_rows : {false, true}) {
         for (int64_t nb : {1, 7, 65}) {
@@ -22712,6 +22750,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
+    // Inkling 2 Mini's shape: the handwritten reduction owns these nodes, not the generated kernels
+    test_cases.emplace_back(new test_moe_reduce(2304, 8, 512, false, true, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2304, 8, 512, false, false, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));

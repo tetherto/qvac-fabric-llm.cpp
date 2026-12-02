@@ -167,7 +167,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
-        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+        !ggml_flash_attn_ext_has_indexed_bias(dst) && mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
 #endif // !defined(GGML_USE_MUSA)
@@ -945,6 +945,13 @@ static __global__ void k_fattn_compact_gather(
     }
 }
 
+// a padded slot is masked for every head, whatever the bias table holds
+static __device__ __forceinline__ void fattn_compact_mask_slot_off(half * slot, const int n_cap, const int n_head) {
+    for (int h = 0; h < n_head; ++h) {
+        slot[(int64_t) h*FATTN_COMPACT_CHUNK*n_cap] = __float2half(-INFINITY);
+    }
+}
+
 // dst[chunk][h][q][i] = mask[q][k] + table[q][h][indices[q][k]] for k = lists[chunk][i], -inf for a padded slot
 // one block per query
 static __global__ void k_fattn_compact_bias_mask(
@@ -962,27 +969,46 @@ static __global__ void k_fattn_compact_bias_mask(
     half *          d    = dst     + ((int64_t) chunk*n_head*FATTN_COMPACT_CHUNK + q_loc)*n_cap;
 
     for (int i = threadIdx.x; i < n_cap; i += blockDim.x) {
-        const int   k  = list[i];
-        const float mk = k < 0 ? -INFINITY : __half2float(m[k]);
-        const int   b  = k < 0 ? 0 : min(max(idx[k], 0), n_bins - 1);
+        const int k = list[i];
+        if (k < 0) {
+            fattn_compact_mask_slot_off(d + i, n_cap, n_head);
+            continue;
+        }
+        const float mk = __half2float(m[k]);
+        const int   b  = min(max(idx[k], 0), n_bins - 1);
         for (int h = 0; h < n_head; ++h) {
             d[(int64_t) h*FATTN_COMPACT_CHUNK*n_cap + i] = __float2half(mk + t[h*s_t1 + b]);
         }
     }
 }
 
+// the scan reads counts back to the host, which a stream cannot do while it is captured
 static bool fattn_compact_is_capturing(cudaStream_t stream) {
+#ifdef USE_CUDA_GRAPH
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
     return status != cudaStreamCaptureStatusNone;
+#else
+    GGML_UNUSED(stream);
+    return false;
+#endif // USE_CUDA_GRAPH
+}
+
+// the caller's bound on the cells one query can see (ggml_flash_attn_ext_set_n_kv_max), 0 for a dense layer
+static bool fattn_compact_has_window(const ggml_tensor * dst, const int64_t n_kv) {
+    const int64_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    return n_kv_max > 0 && FATTN_COMPACT_MIN_GAIN*n_kv_max <= n_kv;
 }
 
 static bool fattn_compact_f16_rows(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F16 && t->nb[0] == sizeof(half) && t->ne[3] == 1;
 }
 
-// one sequence of many queries in whole chunks, F16 K/V rows
+// one sequence of many queries in whole chunks, F16 K/V rows, a window given by the caller; tuned on NVIDIA only
 static bool fattn_compact_applies(const ggml_tensor * dst, cudaStream_t stream) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) || !fattn_compact_has_window(dst, dst->src[1]->ne[1])) {
+        return false;
+    }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
@@ -995,6 +1021,15 @@ static bool fattn_compact_applies(const ggml_tensor * dst, cudaStream_t stream) 
            Q->ne[1] % FATTN_COMPACT_CHUNK == 0 && mask->ne[1] >= Q->ne[1] && K->ne[1] == mask->ne[0] && K->ne[1] == V->ne[1] &&
            K->ne[1] >= FATTN_COMPACT_MIN_GAIN*FATTN_COMPACT_CHUNK && fattn_compact_f16_rows(K) && fattn_compact_f16_rows(V) &&
            !fattn_compact_is_capturing(stream);
+}
+
+// scratch of the compact path (mask, K and V per chunk, flags and lists) against the mask per head of the dense path
+static bool fattn_compact_saves_scratch(const fattn_compact_shape & shape, const int64_t n_cap) {
+    const int64_t mask_dense   = (int64_t) shape.n_head*shape.n_q*shape.n_kv*sizeof(half);
+    const int64_t mask_compact = (int64_t) shape.n_head*shape.n_q*n_cap*sizeof(half);
+    const int64_t kv_compact   = (int64_t) shape.n_chunks*shape.n_head_kv*n_cap*(shape.n_embd_head_k + shape.n_embd_head_v)*sizeof(half);
+    const int64_t bookkeeping  = (int64_t) shape.n_chunks*(shape.n_kv + n_cap + 1)*sizeof(int32_t);
+    return mask_compact + kv_compact + bookkeeping <= mask_dense;
 }
 
 static int fattn_compact_max_count(const int32_t * counts_dev, const int n_chunks, cudaStream_t stream) {
@@ -1016,7 +1051,7 @@ static int fattn_compact_scan(
     CUDA_CHECK(cudaGetLastError());
 
     const int64_t n_cap = GGML_PAD(std::max(fattn_compact_max_count(counts, shape.n_chunks, stream), 1), FATTN_KQ_STRIDE);
-    return FATTN_COMPACT_MIN_GAIN*n_cap <= shape.n_kv ? (int) n_cap : 0;
+    return FATTN_COMPACT_MIN_GAIN*n_cap <= shape.n_kv && fattn_compact_saves_scratch(shape, n_cap) ? (int) n_cap : 0;
 }
 
 static void fattn_compact_gather(
