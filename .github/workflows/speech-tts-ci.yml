@@ -622,6 +622,121 @@ jobs:
           ./build/test-chatterbox-coreml --streaming-fixture
           ./build/test-chatterbox-coreml --stages-fixture
 
+      # Chatterbox Multilingual S3Gen q8_0 for the generated-sidecar checks
+      # (its CFM template carries the guidance pair in its batch and its HiFT
+      # the Multilingual variant name), converted from the pinned Hugging Face
+      # revision. Cache key: revision + script hashes.
+      - name: Cache Chatterbox Multilingual S3Gen fixture
+        if: runner.os == 'macOS'
+        id: chatterbox-mtl-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/chatterbox-mtl-fixture
+          key: chatterbox-mtl-s3gen-${{ runner.os }}-${{ runner.arch }}-5bb1f6ee-${{ hashFiles('engines/speech/tts/scripts/convert-s3gen-to-gguf.py', 'engines/speech/parakeet/scripts/requirements-coreml.txt') }}
+
+      - name: Build Chatterbox Multilingual S3Gen fixture
+        if: runner.os == 'macOS' && steps.chatterbox-mtl-cache.outputs.cache-hit != 'true'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          rev=5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18
+          hf=chatterbox-mtl-checkpoint
+          mkdir -p "$hf" chatterbox-mtl-fixture
+          for f in s3gen.pt conds.pt; do
+            curl -sSfL --retry 3 -o "$hf/$f" "https://huggingface.co/ResembleAI/chatterbox/resolve/$rev/$f"
+          done
+          echo "9b9ff07e60b20c136e2b1b3d7563a24604e8d2c4c267888d1ee929dd0151d2a3  $hf/s3gen.pt" | shasum -a 256 -c -
+          echo "6552d70568833628ba019c6b03459e77fe71ca197d5c560cef9411bee9d87f4e  $hf/conds.pt" | shasum -a 256 -c -
+          coreml_python="$(command -v python3.11 || command -v python3)"
+          "$coreml_python" -m venv .venv-chatterbox-mtl
+          py=.venv-chatterbox-mtl/bin/python
+          "$py" -m pip install -r parakeet/scripts/requirements-coreml.txt \
+            'safetensors==0.8.0' 'huggingface_hub==1.31.0' 'librosa==0.10.2.post1' 'numba==0.68.1'
+          "$py" tts/scripts/convert-s3gen-to-gguf.py --variant mtl --ckpt-dir "$hf" --quant q8_0 \
+            --out chatterbox-mtl-fixture/chatterbox-s3gen-mtl-q8_0.gguf
+          rm -rf "$hf"
+
+      # The generated Chatterbox S3Gen sidecars on the staged Turbo and
+      # Multilingual q8_0 GGUFs:
+      # - the real-weights gate: the C++ generator on each GGUF equals the
+      #   unchanged exporter run on its f32 copy (every blob byte for byte
+      #   but the encoder's relative-position projections, within one fp16
+      #   ulp), and the specs match;
+      # - every encoder, CFM and HiFT function generated from the GGUF alone
+      #   into an empty cache, compiled and loaded on the device (the time
+      #   until all 15 are ready is printed), then each stage's parity
+      #   against ggml on the generated sidecars: encoder mu cosine > 0.9999,
+      #   CFM mel > 0.999, HiFT waveform > 0.995, all three mel > 0.999.
+      # The binaries run directly; a skip (77) fails the step.
+      - name: Test (Core ML Chatterbox generated sidecars, staged Turbo and Multilingual)
+        id: chatterbox-generated
+        if: runner.os == 'macOS'
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          sw_vers
+          py=.venv-chatterbox-coreml/bin/python
+          if [ ! -x "$py" ]; then
+            coreml_python="$(command -v python3.11 || command -v python3)"
+            "$coreml_python" -m venv .venv-chatterbox-coreml
+            .venv-chatterbox-coreml/bin/python -m pip install -r parakeet/scripts/requirements-coreml.txt
+          fi
+          turbo=chatterbox-turbo-fixture/chatterbox-s3gen-q8_0.gguf
+          mtl=chatterbox-mtl-fixture/chatterbox-s3gen-mtl-q8_0.gguf
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real --gguf "$turbo" \
+            --template-dir tts/coreml-templates/chatterbox-enc --template-dir tts/coreml-templates/chatterbox-cfm-b1 \
+            --template-dir tts/coreml-templates/chatterbox-hift-w128
+          "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real --gguf "$mtl" \
+            --template-dir tts/coreml-templates/chatterbox-enc --template-dir tts/coreml-templates/chatterbox-cfm-b2 \
+            --template-dir tts/coreml-templates/chatterbox-mtl-hift-w128
+          for gguf in "$turbo" "$mtl"; do
+            ./build/test-chatterbox-coreml-generated --generated "$gguf"
+          done
+
+      # The memory validation behind the Chatterbox templates' memory
+      # constants, on this runner's chip, every stage on cpu_and_ane: S3Gen
+      # calls keep running on ggml while the encoder, CFM and HiFT sidecars
+      # are generated, compiled, loaded and warmed in the background (one
+      # Core ML job at a time), then on Core ML. For each staged GGUF, two
+      # runs whose calls need three widths per stage (the resident cap) plus
+      # HiFT, and one with prewarm all (all 15 functions), each from a
+      # re-signed copy of the test and an empty cache, so every Neural Engine
+      # load is cold. Each run prints its per-stage table and a `memory
+      # report:` line, and fails unless 1.25 x each phase it measured (each
+      # stage's prepare and load and warm-up, the steady state, the
+      # ANECompilerService size while a stage loads) fits the template
+      # constant that charges it, and the whole run fits the envelope: the
+      # constants are 1.25 x the largest value of every run on every
+      # validated host, so a run that sets a new maximum fails until they are
+      # recomputed (docs/chatterbox.md). Runs whenever the generated-sidecar
+      # step ran, so a parity failure does not hide it.
+      - name: Memory schedule (generated Chatterbox stages, overlapped, this runner)
+        if: >-
+          !cancelled() && runner.os == 'macOS' &&
+          (steps.chatterbox-generated.outcome == 'success' || steps.chatterbox-generated.outcome == 'failure')
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.memsize
+          rm -rf chatterbox-memory
+          mkdir -p chatterbox-memory
+          status=0
+          for gguf in chatterbox-turbo-fixture/chatterbox-s3gen-q8_0.gguf \
+                      chatterbox-mtl-fixture/chatterbox-s3gen-mtl-q8_0.gguf; do
+            for prewarm in predicted predicted all; do
+              id="qvac-memory-$(uuidgen)"
+              cp build/test-chatterbox-coreml-generated "chatterbox-memory/$id"
+              codesign -s - -f -i "$id" "chatterbox-memory/$id"
+              "chatterbox-memory/$id" --memory-schedule "$PWD/chatterbox-memory/cache" "$gguf" \
+                --prewarm "$prewarm" || status=1
+              rm -rf "chatterbox-memory/cache" "chatterbox-memory/$id" "$HOME/Library/Caches/$id"
+            done
+          done
+          rm -rf chatterbox-memory
+          exit "$status"
+
       # Pocket Core ML FlowLM step and Mimi decoder, all on random weights (no
       # download): frame-by-frame decoding through the stateful step against a
       # full causal forward, ggml's RoPE, the decoder's phase-form convolutions
