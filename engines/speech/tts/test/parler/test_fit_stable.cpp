@@ -87,7 +87,7 @@ using qvac_coreml_fit_stable::write_hints;
 // overlapped generated-schedule run on the validated hosts, rounded up to
 // 1 MiB, so the envelope's own margin is 1.0 (template.json memory.measured).
 // The M4 Max CI maxima were 445.0 MiB for prepare, 328.3 MiB for load and
-// warm-up, 328.5 MiB for the resident part and 1116.4 MiB for the compiler's
+// warm-up, 328.5 MiB for the resident part and 1148.1 MiB for the compiler's
 // absolute size during loading. The compiler reserve gates admission
 // separately from the fit envelope.
 constexpr uint64_t MIB = 1ull << 20;
@@ -97,7 +97,7 @@ constexpr uint64_t DAC_PREPARE = 557 * MIB;                    // generation_pea
 constexpr uint64_t DAC_LOAD = 411 * MIB;                       // load_peak_bytes.all
 constexpr uint64_t DAC_RESIDENT = 411 * MIB;                   // runtime weights + 2 x I/O + workspace
 constexpr uint64_t DAC_WORKSPACE = DAC_RESIDENT - DAC_WEIGHTS - DAC_IO;
-constexpr uint64_t DAC_ANE_RESERVE = 1396 * MIB;               // ane_compile_reserve_bytes
+constexpr uint64_t DAC_ANE_RESERVE = 1436 * MIB;               // ane_compile_reserve_bytes
 constexpr uint64_t DAC_ENVELOPE = DAC_RESIDENT + DAC_PREPARE;  // margin 1.0: 968 MiB
 
 void template_charges(const parler_dac_route & r) {

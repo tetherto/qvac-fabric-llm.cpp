@@ -337,9 +337,9 @@ it.
 Each run prints a per-phase table and a one-line JSON report. Each constant
 is 1.25 times the largest value measured over every run on every validated
 host, rounded up to 1 MiB (`memory.measured` in `template.json`), and the
-envelope applies no further margin. Figures in MiB, over 103 run reports:
+envelope applies no further margin. Figures in MiB, over 118 run reports:
 
-| Phase | M2, macOS 27.2.1 (37 runs) | M4 Max, macOS 26.7.2 (CI, 66 runs) | Charged |
+| Phase | M2, macOS 27.2.1 (37 runs) | M4 Max, macOS 26.7.2 (CI, 81 runs) | Charged |
 |---|--:|--:|--:|
 | prepare: generation and compile | 435.6-442.0 | 268.6-445.0 | 557 (1.25 x 445.0): `compile_peak_bytes` 333 on top of `generation_peak_bytes` 216 + 8 |
 | load and warm-up | 16.3-25.2 | 148.5-328.3 (warm-up 134.4-308.2) | 411 (1.25 x 328.3): `load_peak_bytes.all` |
@@ -347,7 +347,7 @@ envelope applies no further margin. Figures in MiB, over 103 run reports:
 | whole run, over the warm ggml baseline | 453.0-466.3 | 577.7-762.1 | 968.6: the envelope, with the quantizer copy 0.6 |
 | `ANECompilerService` before the load | 2.9-393.8 (24 runs, one clean) | 123.3-485.8 (36 runs, none clean) | |
 | `ANECompilerService` growth during the load | 104.3-330.0 (24 runs) | 0.8-3.1 (36 runs) | reported |
-| `ANECompilerService` size while loading | 332.9-518.7 | 124.7-1116.4 | 1,396 (1.25 x 1116.4): `ane_compile_reserve_bytes` |
+| `ANECompilerService` size while loading | 332.9-518.7 | 124.7-1148.1 | 1,436 (1.25 x 1148.1): `ane_compile_reserve_bytes` |
 
 The runs without a figure in a row predate its measurement. The M4 Max
 figures come from four CI runners of the same model, whose load and warm-up
@@ -366,7 +366,8 @@ ranged from about 150 MiB in some jobs to 326 MiB in others.
   the output stage on the Neural Engine, so `ANECompilerService` barely
   can reuse hundreds of MiB held by earlier compiles. In the stacked CI
   runs it reached 1116.4 MiB with a 531.2 MiB baseline while other Core ML
-  workflows were running on the same host. The reserve includes that
+  workflows were running on the same host, and 1148.1 MiB on the shared
+  runners that also serve this repository's other Core ML jobs. The reserve includes that
   observed peak. The first prediction adds 134-308
   MiB, which stays resident: the prediction workspace. The whole schedule
   takes 3.5 s there, so the process still holds the generation's memory
