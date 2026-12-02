@@ -1091,6 +1091,19 @@ typedef struct {
     int64_t ne; // T * C, kept 64-bit so a 2^31-element activation does not wrap
 } ggml_metal_kargs_snake;
 
+// the DFlash2 drafter's dynamic short conv of kernel 2 over the tokens of each block (see build_dflash2_conv)
+typedef struct {
+    int32_t  ne0;    // channels
+    int32_t  ne1;    // tokens
+    int32_t  block;  // tokens per block: the first token of a block has no previous token
+    int32_t  gs;     // channels per coefficient group
+    uint64_t nbx1;   // x: bytes between tokens
+    uint64_t nbc1;   // coefficients: bytes between the two taps
+    uint64_t nbc2;   // coefficients: bytes between tokens
+    uint64_t nbb1;   // base weights: bytes between the two taps
+    uint64_t nbd1;   // dst: bytes between tokens
+} ggml_metal_kargs_dflash2_conv;
+
 typedef struct {
     int32_t  IC;
     int32_t  IH;

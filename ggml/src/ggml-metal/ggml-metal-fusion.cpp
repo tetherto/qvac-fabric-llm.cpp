@@ -2966,6 +2966,126 @@ static bool ggml_metal_fusion_check_loop_ctrl(
     return ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 1);
 }
 
+// the DFlash2 drafter's dynamic short conv of kernel 2 as build_dflash2_conv builds it, from the REPEAT of the tokens'
+// coefficients: the tap weights (coefficients + base weights), each token times tap 0, the previous token of its block
+// (a PAD of the tokens shifted by one) times tap 1, and their sum. one kernel replaces six dependent ones
+static const std::vector<ggml_op> ops_dflash2_conv = {
+    GGML_OP_REPEAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_RESHAPE,
+    GGML_OP_VIEW,   GGML_OP_PAD,  GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ADD,
+};
+
+// every node of the raw span but the last is a graph output of none and has no reader outside the span. the views in
+// the span may view tensors from before it (the conv input), so ggml_can_fuse_subgraph_ext does not apply
+static bool ggml_metal_fusion_span_closed(const ggml_cgraph * gf, const int * raw_idxs, int n) {
+    for (int i = 0; i + 1 < n; ++i) {
+        const ggml_tensor * node = gf->nodes[raw_idxs[i]];
+        if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+        int uses = 0;
+        for (int j = i + 1; j < n; ++j) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                uses += gf->nodes[raw_idxs[j]]->src[s] == node;
+            }
+        }
+        if (uses != ggml_node_get_use_count(gf, raw_idxs[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_metal_fusion_check_dflash2_conv(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+        int                            idx,
+        ggml_metal_fusion_mode         mode) {
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * rep  = nodes[0];
+    const ggml_tensor * wall = nodes[1];
+    const ggml_tensor * mul0 = nodes[2];
+    const ggml_tensor * pad  = nodes[3];
+    const ggml_tensor * mul1 = nodes[4];
+    const ggml_tensor * out  = nodes[5];
+
+    for (const ggml_tensor * t : { rep, wall, mul0, pad, mul1, out }) {
+        if (t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+
+    // the tap weights [gs, ng, 2, T]: the token's coefficient of each group, repeated over the group, plus the base weights
+    const int64_t gs = rep->ne[0];
+    const int64_t ng = rep->ne[1];
+    const int64_t T  = rep->ne[3];
+    const int64_t H  = gs*ng;
+    if (rep->ne[2] != 2 || gs % 4 != 0) {
+        return false;
+    }
+    const ggml_tensor * coef = rep->src[0];
+    if (coef->type != GGML_TYPE_F32 || coef->ne[0] != 1 || coef->ne[1] != ng || coef->ne[2] != 2 || coef->ne[3] != T ||
+            coef->nb[1] != sizeof(float)) {
+        return false;
+    }
+    const ggml_tensor * base = wall->src[1];
+    if (wall->src[0] != rep || !ggml_are_same_shape(wall, rep) || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base) ||
+            base->ne[0] != gs || base->ne[1] != ng || base->ne[2] != 2 || base->ne[3] != 1) {
+        return false;
+    }
+
+    // tap 0 times the tokens, tap 1 times the tokens shifted by one in their block
+    const ggml_tensor * w0 = mul0->src[1];
+    const ggml_tensor * w1 = mul1->src[1];
+    for (const ggml_tensor * w : { w0, w1 }) {
+        if (w->op != GGML_OP_VIEW || w->view_src != wall || w->ne[0] != gs || w->ne[1] != ng || w->ne[2] != 1 || w->ne[3] != T ||
+                w->nb[1] != wall->nb[1] || w->nb[3] != wall->nb[3]) {
+            return false;
+        }
+    }
+    if (w0->view_offs != 0 || w1->view_offs != wall->nb[2]) {
+        return false;
+    }
+
+    const ggml_tensor * x = mul0->src[0];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != gs || x->ne[1] != ng || x->ne[2] != 1 || x->ne[3] != T) {
+        return false;
+    }
+
+    // the PAD prepends one zero token to each block of the tokens without their last one
+    const int64_t bs = pad->ne[1];
+    const ggml_tensor * prev = pad->src[0];
+    if (pad->ne[0] != H || bs < 2 || bs*pad->ne[2] != T || pad->ne[3] != 1 ||
+            ggml_get_op_params_i32(pad, 2) != 1 || ggml_get_op_params_i32(pad, 8) != 0) {
+        return false;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (i != 2 && ggml_get_op_params_i32(pad, i) != 0) {
+            return false;
+        }
+    }
+    const ggml_tensor * x_base = x->view_src ? x->view_src : x;
+    if (prev->type != GGML_TYPE_F32 || prev->view_src != x_base || prev->view_offs != x->view_offs ||
+            prev->ne[0] != H || prev->ne[1] != bs - 1 || prev->ne[2] != pad->ne[2] ||
+            prev->nb[1] != H*sizeof(float) || prev->nb[2] != bs*H*sizeof(float)) {
+        return false;
+    }
+    if (mul1->src[0]->view_src != pad || !ggml_are_same_shape(mul1->src[0], x)) {
+        return false;
+    }
+
+    if (out->src[0]->view_src != mul0 || out->src[1]->view_src != mul1 || out->ne[0] != H || out->ne[1] != T ||
+            !ggml_is_contiguous(out)) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    const int raw_count = ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs);
+    return raw_count != 0 && ggml_metal_fusion_span_closed(gf, raw_idxs, raw_count);
+}
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -3073,6 +3193,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_VIEW), {}, true, ggml_metal_fusion_check_depth_mix },
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_PERMUTE), {}, true, ggml_metal_fusion_check_depth_mix },
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_NONE), {}, true, ggml_metal_fusion_check_depth_mix },
+    { GGML_METAL_FUSION_DFLASH2_CONV,    ops_dflash2_conv,          {},     true,  ggml_metal_fusion_check_dflash2_conv },
     { GGML_METAL_FUSION_LOOP_CTRL,       ops_loop_ctrl,             {},     true,  ggml_metal_fusion_check_loop_ctrl },
 };
 

@@ -580,6 +580,40 @@ typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
 
+// DFlash2 drafter dynamic short conv of kernel 2, per block of tokens (build_dflash2_conv): for channel c of token t,
+//   dst = (coef[t][0][c/gs] + base[0][c]) * x[t][c] + (coef[t][1][c/gs] + base[1][c]) * x[t-1][c]
+// where the second term is zero for the first token of a block. one thread per 4 channels of a token
+kernel void kernel_dflash2_conv_f32(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const char * x,
+        device const char * coef,
+        device const char * base,
+        device       char * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    const int t  = tgpig.y;
+    const int c4 = tgpig.x*ntg.x + tpitg.x;
+    if (4*c4 >= args.ne0) {
+        return;
+    }
+
+    const int g = (4*c4)/args.gs;
+
+    device const float * ct = (device const float *) (coef + (uint64_t) t*args.nbc2);
+    const float4 w0 = ct[g] + ((device const float4 *) base)[c4];
+    const float4 x0 = ((device const float4 *) (x + (uint64_t) t*args.nbx1))[c4];
+
+    float4 r = x0*w0;
+    if (t % args.block != 0) {
+        const float4 w1 = ((device const float *) ((device const char *) ct + args.nbc1))[g] + ((device const float4 *) (base + args.nbb1))[c4];
+        const float4 x1 = ((device const float4 *) (x + (uint64_t) (t - 1)*args.nbx1))[c4];
+        r = r + x1*w1;
+    }
+
+    ((device float4 *) (dst + (uint64_t) t*args.nbd1))[c4] = r;
+}
+
 template <typename T>
 kernel void kernel_snake(
         constant ggml_metal_kargs_snake & args,
