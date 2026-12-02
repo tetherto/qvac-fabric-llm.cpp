@@ -15,7 +15,7 @@ usage: weekly.sh [--quick] [--families a,b] [--backends a,b] [--no-update] [--no
   --quick       run the QUICK_FAMILIES subset with one timed iteration per family
   --families    comma-separated family names from families.json (default: all)
   --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS)
-  --no-update   keep the current engine and ggml checkouts
+  --no-update   keep the current source checkout
   --no-mail     write the report but do not e-mail it
   --label NAME  suffix for the run directory (runs/<date>-NAME)
 USAGE
