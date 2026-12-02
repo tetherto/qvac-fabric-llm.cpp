@@ -1,8 +1,10 @@
 // Memory validation of the generated Core ML diarizers (Nemotron 3
-// Diarization, Sortformer v2.1) under overlapped schedules: diarizer passes,
+// Diarization, Sortformer v2.1) and generated encoders (EOU at its stream
+// window) under overlapped schedules: diarizer passes,
 // one pass size per capacity of the model's templates (the clip alone for
 // the smallest capacity, then the clip after cache rows that fill each larger
-// capacity exactly), run in a loop while the runtime
+// capacity exactly), or encoder passes over one window (the clip's mel
+// frames tiled to the template's capacity), run in a loop while the runtime
 // prepares (generates and compiles), loads and warms the capacities in the
 // background (prewarm = all, wait = none). A sampler thread reads this
 // process's phys_footprint every 2 ms and the slots' states every 10 ms; a
@@ -98,8 +100,9 @@ bool ane_compiler_rss(uint64_t & total) {
     return pclose(f) == 0 && any;
 }
 
-// stage -> state, from the status JSON (stage objects start at "artifact_key").
-std::map<std::string, std::string> stage_states(const std::string & status) {
+// stage -> state, from the status JSON (stage objects start at "artifact_key"):
+// the diarizer stages, or the encoder stage alone when `encoder` is set.
+std::map<std::string, std::string> stage_states(const std::string & status, bool encoder) {
     std::map<std::string, std::string> out;
     const std::string start = "{\"artifact_key\"";
     auto value = [](const std::string & s, const char * key) {
@@ -114,7 +117,7 @@ std::map<std::string, std::string> stage_states(const std::string & status) {
         const std::string obj = status.substr(at, next == std::string::npos ? std::string::npos : next - at);
         at = next;
         const std::string stage = value(obj, "stage");
-        if (stage.rfind("diarizer-", 0) == 0) out[stage] = value(obj, "state");
+        if (encoder ? stage == "encoder" : stage.rfind("diarizer-", 0) == 0) out[stage] = value(obj, "state");
     }
     return out;
 }
@@ -205,27 +208,49 @@ bool load_model(const std::string & gguf, const parakeet::CoremlOptions & option
     return status == 0;
 }
 
+// True when the model's generated stage is its encoder (an encoder
+// template), not a set of diarizers.
+bool encoder_mode(const parakeet::ParakeetCtcModel & model) {
+    return model.model_type == parakeet::ParakeetModelType::EOU;
+}
+
 // The capacities of the model's embedded diarizer templates, ascending:
 // Nemotron 3 Diarization's three, or the Sortformer v2.1 AOSC variant's one.
+// For an encoder template, its one window in mel frames: EOU's default
+// stream window, 1 + (10 s left context + 1 s chunk + 2 s lookahead) / 10 ms.
 std::vector<int> template_capacities(const parakeet::ParakeetCtcModel & model) {
     if (model.model_type == parakeet::ParakeetModelType::NEMOTRON_DIARIZATION) return {358, 745, 1125};
     if (model.model_type == parakeet::ParakeetModelType::SORTFORMER &&
         model.model_variant == "sortformer-streaming-v2.1-aosc") {
         return {410};
     }
+    if (model.model_type == parakeet::ParakeetModelType::EOU) return {1301};
     return {};
 }
 
 // The clip's encoder frames and the rows a pass feeds the diarizer.
 struct Clip {
-    int frames = 0;              // encoder frames of the clip alone
+    int frames = 0;              // encoder frames of the clip alone (mel frames of the window for an encoder)
     int width = 0;               // encoder width
     std::vector<float> cache;    // Nemotron: speaker cache rows (filled to the largest capacity)
     std::vector<float> rows;     // Sortformer: the clip's pre-encode rows, tiled to the largest capacity
+    std::vector<float> window;   // encoder: the clip's mel frames, tiled to the window
 };
 
 bool prepare_clip(parakeet::ParakeetCtcModel & model, const std::vector<float> & mel, int mel_frames,
                   int largest, Clip & clip) {
+    if (encoder_mode(model)) {
+        const int n_mels = model.mel_cfg.n_mels;
+        if (mel_frames <= 0) return false;
+        clip.frames = largest;
+        clip.width = n_mels;
+        clip.window.resize(static_cast<size_t>(largest) * n_mels);
+        for (int t = 0; t < largest; ++t) {
+            std::copy_n(mel.begin() + static_cast<size_t>(t % mel_frames) * n_mels, n_mels,
+                        clip.window.begin() + static_cast<size_t>(t) * n_mels);
+        }
+        return true;
+    }
     if (model.model_type == parakeet::ParakeetModelType::NEMOTRON_DIARIZATION) {
         clip.frames = parakeet::nemotron_diarization_encoder_frames(model, mel_frames);
         clip.width = model.nemotron_diarization_cfg.encoder_width;
@@ -249,10 +274,18 @@ bool prepare_clip(parakeet::ParakeetCtcModel & model, const std::vector<float> &
 // One diarizer pass of `frames` encoder frames: on the covering capacity
 // when it is ready, on ggml otherwise. Nemotron runs the clip after
 // frames - clip.frames cache rows; Sortformer the first `frames` rows, as an
-// AOSC step does (a sidecar, else the ggml encoder and speaker head).
+// AOSC step does (a sidecar, else the ggml encoder and speaker head). An
+// encoder pass is one window through the route a stream window acquires.
 // Returns 0 and sets *coreml, or the failing status.
 int run_pass(parakeet::ParakeetCtcModel & model, const std::vector<float> & mel, int mel_frames, const Clip & clip,
              int frames, bool * coreml) {
+    if (encoder_mode(model)) {
+        const parakeet::EncoderRoute route = parakeet::acquire_encoder_route(model);
+        parakeet::EncoderOutputs out;
+        const int rc = parakeet::run_encoder(model, clip.window.data(), frames, clip.width, out, route, -1, false);
+        *coreml = out.used_coreml;
+        return rc;
+    }
     if (model.model_type == parakeet::ParakeetModelType::NEMOTRON_DIARIZATION) {
         const int cache_rows = frames - clip.frames;
         parakeet::NemotronDiarizationChunk chunk;
@@ -329,6 +362,7 @@ int main(int argc, char ** argv) {
     std::atomic<uint64_t> sampler_errors{0};
     parakeet::ParakeetCtcModel model;
     std::atomic<bool> loaded{false};
+    std::atomic<bool> encoder{false};
 
     std::thread sampler([&] {
         int tick = 0;
@@ -341,7 +375,7 @@ int main(int argc, char ** argv) {
             }
             std::map<std::string, std::string> st;
             const bool poll = !ggml_only && loaded.load() && tick % 5 == 0;
-            if (poll) st = stage_states(parakeet::model_coreml_status_json(model));
+            if (poll) st = stage_states(parakeet::model_coreml_status_json(model), encoder.load());
             {
                 std::lock_guard<std::mutex> lock(mu);
                 samples.push_back(s);
@@ -377,6 +411,7 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "cannot load %s\n", gguf.c_str());
         return 2;
     }
+    encoder.store(encoder_mode(model));
     loaded.store(true);
     const double t_loaded = now_s();
 
@@ -395,7 +430,7 @@ int main(int argc, char ** argv) {
     Clip clip;
     if (capacities.empty() || !prepare_clip(model, mel, mel_frames, capacities.back(), clip)) {
         finish();
-        std::fprintf(stderr, "%s has no diarizer template, or its clip could not be prepared\n", gguf.c_str());
+        std::fprintf(stderr, "%s has no diarizer or encoder template, or its clip could not be prepared\n", gguf.c_str());
         return 2;
     }
     if (clip.frames > capacities.front()) {
@@ -423,7 +458,7 @@ int main(int argc, char ** argv) {
         const double pass_t0 = now_s();
         if (run_pass(model, mel, mel_frames, clip, size, &used_coreml) != 0) {
             finish();
-            std::fprintf(stderr, "a diarizer pass failed\n");
+            std::fprintf(stderr, "a %s pass failed\n", encoder ? "encoder" : "diarizer");
             return 2;
         }
         intervals.push_back(PassInterval{pass_t0, now_s(), used_coreml});
@@ -435,14 +470,18 @@ int main(int argc, char ** argv) {
             if (passes >= ggml_passes) break;
             continue;
         }
-        const std::map<std::string, std::string> st = stage_states(parakeet::model_coreml_status_json(model));
+        const std::map<std::string, std::string> st =
+            stage_states(parakeet::model_coreml_status_json(model), encoder.load());
         const bool all_ready = st.size() == capacities.size() &&
                                std::all_of(st.begin(), st.end(), [](const auto & kv) {
                                    return kv.second == "ready";
                                });
         if (all_ready && t_all_ready < 0) t_all_ready = now_s();
         if (all_ready && !used_coreml) ++ggml_after_ready;
-        if (all_ready && used_coreml) ++coreml_by_capacity[parakeet::model_coreml_call_stats(model).capacity];
+        // The encoder has one capacity; a diarizer pass reports the one that served it.
+        if (all_ready && used_coreml) {
+            ++coreml_by_capacity[encoder ? capacities.front() : parakeet::model_coreml_call_stats(model).capacity];
+        }
         const bool enough = all_ready && std::all_of(capacities.begin(), capacities.end(), [&](int k) {
             return coreml_by_capacity[k] >= passes_after_ready;
         });

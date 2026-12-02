@@ -2,7 +2,7 @@
 """Checks overlapped memory schedules against the templates' memory envelope.
 
 Reads the JSON reports of diarizer-coreml-memory (one per run,
-generated schedule) and the templates they exercised, prints one table row per
+generated schedule of diarizers or of an encoder) and the templates they exercised, prints one table row per
 run plus the maxima over the runs, and fails when a measurement exceeds what
 the envelope charges.
 
@@ -103,6 +103,18 @@ def charged(template, units):
     resident = (int(m.get("runtime_weight_bytes") or weights) + 2 * io_bytes(t) + int(t.get("state_bytes", 0))
                 + int(m.get("workspace_bytes") or 0))
     return prepare, int(load), reserve, resident
+
+
+def capacity_of(stage, template):
+    """The capacity key coreml_passes_by_capacity counts a stage's passes
+    under: a diarizer stage's frame suffix (diarizer-745), else the frames of
+    the template's first input (an encoder's window)."""
+    suffix = stage.rsplit("-", 1)[-1]
+    if suffix.isdigit():
+        return suffix
+    inputs = (template.get("functions") or [{}])[0].get("inputs") or [{}]
+    shape = inputs[0].get("shape") or [0]
+    return str(int(shape[-1]))
 
 
 def mib(v):
@@ -214,7 +226,7 @@ def check_run(path, r, templates):
             failures.append(f"{path}: {stage} has a compile segment without a generate before it")
         if states.get(stage) != "ready":
             failures.append(f"{path}: {stage} ended the run {states.get(stage)}, not ready")
-        frames = stage.rsplit("-", 1)[-1]
+        frames = capacity_of(stage, template)
         if by_capacity is not None and int(by_capacity.get(frames, 0)) <= 0:
             failures.append(f"{path}: {stage} served no Core ML pass after every capacity was ready")
         margin = margin_of(template)

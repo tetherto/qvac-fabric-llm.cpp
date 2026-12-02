@@ -348,6 +348,19 @@ class CheckerTest(unittest.TestCase):
         del r["coreml_passes_by_capacity"]
         self.assertFails(r, "no coreml_passes_by_capacity")
 
+    def test_an_encoder_stage_counts_passes_by_its_input_frames(self):
+        # An encoder template has one stage, "encoder", whose capacity is the
+        # frames of its first input (here 256, from template()).
+        self.templates = [template("encoder")]
+        r = run_report()
+        r["segments"] = [dict(s, stage="encoder") for s in r["segments"] if s["stage"] == "diarizer-358"]
+        r["status"]["stages"] = [{"stage": "encoder", "compute_units": "cpu_and_ane", "state": "ready"}]
+        r["coreml_passes_by_capacity"] = {"256": 3}
+        rc, out = self.check(r)
+        self.assertEqual(rc, 0, out)
+        r["coreml_passes_by_capacity"] = {"358": 3}
+        self.assertFails(r, "encoder served no Core ML pass after every capacity was ready")
+
     def test_a_compile_without_a_generate_before_it_fails(self):
         r = run_report()
         # A compile of 358 before its generate (a +512 MiB peak the prepare would not see).
