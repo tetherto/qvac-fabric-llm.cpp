@@ -14,6 +14,7 @@
 #include <cstdio>
 #endif
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace parakeet::moss::detail {
@@ -162,6 +163,7 @@ std::string TranscribeCoremlEncoder::construction_json() const { return impl_->s
 bool TranscribeCoremlEncoder::wait(int64_t timeout_ms) {
     return impl_->sidecars.wait_construction(timeout_ms, impl_->cancel);
 }
+
 #else
 namespace {
 
@@ -171,15 +173,35 @@ std::string empty_construction_json() {
            "\"success\":true}";
 }
 
+// use = require as the options resolve it: MOSS_COREML_DISABLE first, then
+// the explicit field, then MOSS_COREML_STRICT.
+bool requires_coreml(const CoremlOptions & options) {
+    if (std::getenv(COREML_DISABLE_ENV) != nullptr) return false;
+    if (options.use != CoremlOptions::Use::unset) return options.use == CoremlOptions::Use::require;
+    return std::getenv(COREML_STRICT_ENV) != nullptr;
+}
+
 } // namespace
 
-struct TranscribeCoremlEncoder::Impl {};
+// No Core ML in this build: every window runs on ggml, and under use = require
+// (MOSS_COREML_STRICT) the first window that asks for the encoder fails, as
+// an encoder that cannot serve it does in a Core ML build.
+struct TranscribeCoremlEncoder::Impl {
+    bool strict = false;
+};
 
-TranscribeCoremlEncoder::TranscribeCoremlEncoder(const std::string &, const CoremlOptions &, bool) {}
+TranscribeCoremlEncoder::TranscribeCoremlEncoder(const std::string &, const CoremlOptions & options, bool)
+    : impl_(new Impl{requires_coreml(options)}) {}
 
 void TranscribeCoremlEncoder::attach(const TranscribeConfig &, const std::atomic<bool> *) {}
 
-EncoderRoute TranscribeCoremlEncoder::acquire() { return EncoderRoute::ggml(); }
+EncoderRoute TranscribeCoremlEncoder::acquire() {
+    if (impl_->strict) {
+        fail(std::string("the Core ML encoder is required (use = require, ") + COREML_STRICT_ENV +
+             ") but this build has no Core ML");
+    }
+    return EncoderRoute::ggml();
+}
 
 bool TranscribeCoremlEncoder::ready() const { return false; }
 
