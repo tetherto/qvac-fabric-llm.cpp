@@ -14,6 +14,7 @@
 #include <cstdio>
 #endif
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace parakeet::moss::detail {
@@ -162,32 +163,58 @@ std::string TranscribeCoremlEncoder::construction_json() const { return impl_->s
 bool TranscribeCoremlEncoder::wait(int64_t timeout_ms) {
     return impl_->sidecars.wait_construction(timeout_ms, impl_->cancel);
 }
+
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm scope, bool wait) {
+    return pcm::to_json(impl_->sidecars.prewarm(scope, wait, impl_->cancel));
+}
 #else
 namespace {
 
 // A group with nothing to prepare: finished and successful at once.
-std::string empty_construction_json() {
-    return "{\"group\":\"construction\",\"nothing_to_prepare\":true,\"skipped_route_none\":[],\"slots\":[],"
-           "\"success\":true}";
+std::string empty_group_json(const char * group) {
+    return std::string("{\"group\":\"") + group +
+           "\",\"nothing_to_prepare\":true,\"skipped_route_none\":[],\"slots\":[],\"success\":true}";
+}
+
+// use = require as the options resolve it: MOSS_COREML_DISABLE first, then
+// the explicit field, then MOSS_COREML_STRICT.
+bool requires_coreml(const CoremlOptions & options) {
+    if (std::getenv(COREML_DISABLE_ENV) != nullptr) return false;
+    if (options.use != CoremlOptions::Use::unset) return options.use == CoremlOptions::Use::require;
+    return std::getenv(COREML_STRICT_ENV) != nullptr;
 }
 
 } // namespace
 
-struct TranscribeCoremlEncoder::Impl {};
+// No Core ML in this build: every window runs on ggml, and under use = require
+// (MOSS_COREML_STRICT) the first window that asks for the encoder fails, as
+// an encoder that cannot serve it does in a Core ML build.
+struct TranscribeCoremlEncoder::Impl {
+    bool strict = false;
+};
 
-TranscribeCoremlEncoder::TranscribeCoremlEncoder(const std::string &, const CoremlOptions &, bool) {}
+TranscribeCoremlEncoder::TranscribeCoremlEncoder(const std::string &, const CoremlOptions & options, bool)
+    : impl_(new Impl{requires_coreml(options)}) {}
 
 void TranscribeCoremlEncoder::attach(const TranscribeConfig &, const std::atomic<bool> *) {}
 
-EncoderRoute TranscribeCoremlEncoder::acquire() { return EncoderRoute::ggml(); }
+EncoderRoute TranscribeCoremlEncoder::acquire() {
+    if (impl_->strict) {
+        fail(std::string("the Core ML encoder is required (use = require, ") + COREML_STRICT_ENV +
+             ") but this build has no Core ML");
+    }
+    return EncoderRoute::ggml();
+}
 
 bool TranscribeCoremlEncoder::ready() const { return false; }
 
 std::string TranscribeCoremlEncoder::status_json() const { return "{}"; }
 
-std::string TranscribeCoremlEncoder::construction_json() const { return empty_construction_json(); }
+std::string TranscribeCoremlEncoder::construction_json() const { return empty_group_json("construction"); }
 
 bool TranscribeCoremlEncoder::wait(int64_t) { return true; }
+
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm, bool) { return empty_group_json("prewarm"); }
 #endif
 
 // Drops the slot; never waits for a load in flight.

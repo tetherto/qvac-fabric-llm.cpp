@@ -1,10 +1,13 @@
 #pragma once
 
 #include "moss/backend_request.h"
+#include "moss/coreml_generation.h"
 #include "moss/coreml_sidecar.h"
 #include "tts-cpp/coreml_options.h"
 
+#include <atomic>
 #include <cstddef>
+#include <optional>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -51,11 +54,21 @@ std::unique_ptr<SpeechTokenizerSidecar> open_speech_tokenizer_sidecar(const std:
                                                                       const SpeechVqConfig & config,
                                                                       const CoremlPolicy & policy);
 
+// The compute headroom SpeechEngine keeps for a turn beside its weights
+// (KV cache and the prefill and step graphs).
+inline constexpr uint64_t SPEECH_COREML_TURN_HEADROOM_BYTES = 2048ull * 1024 * 1024;
+
+// The speech engine's ggml projection for a Core ML memory budget: its GGUF
+// weights plus the turn headroom. SpeechEngine has no fit estimator, so a
+// budget (CoremlOptions::memory_budget_bytes) is assessed against this.
+uint64_t speech_ggml_projection(const std::vector<std::string> & gguf_paths);
+
 class SpeechTokenizer {
 public:
     SpeechTokenizer(const std::string & codec_path, const BackendRequest & backend, int n_threads,
                     AttentionLayout attention = AttentionLayout::Automatic,
-                    const CoremlOptions & coreml = {});
+                    const CoremlOptions & coreml = {},
+                    std::optional<uint64_t> coreml_ggml_bytes = std::nullopt);
     ~SpeechTokenizer();
     SpeechTokenizer(const SpeechTokenizer &) = delete;
     SpeechTokenizer & operator=(const SpeechTokenizer &) = delete;
@@ -67,11 +80,20 @@ public:
     std::vector<int32_t> encode_segment(const float * samples, size_t count);
     std::vector<int32_t> encode(const std::vector<float> & pcm_16k, const std::function<bool()> & stop = {});
 
+    // Replaces the Core ML stage with a sidecar that is ready until a failed
+    // prediction retires it (tests and tools), or with any stage.
     void attach_sidecar(std::unique_ptr<SpeechTokenizerSidecar> sidecar, bool strict);
+    void attach_stage(std::shared_ptr<CoremlStage> stage);
     bool on_coreml() const;
-    std::string coreml_status_json() const;
+    CoremlStage & coreml() const;
+    // The engine's cancel flag: it ends a full segment's Core ML wait, and
+    // that segment then yields no codes.
+    void set_cancel(const std::atomic<bool> * cancel);
     void begin_run();
     std::string run_backend() const;
+    // Since begin_run(), some full segment ran on ggml only because the
+    // Core ML stage was not ready yet.
+    bool run_pending() const;
 
 private:
     struct Impl;

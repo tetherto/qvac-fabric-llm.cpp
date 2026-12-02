@@ -204,7 +204,10 @@ refused when options are resolved) and the decoder on `cpu_and_ane`. See
 
 Audio8 uses the same background loader and holds the selected codec backend
 for the entire synthesis or stream. Its embedded 64-frame generation template
-requires a validated compute-unit policy. See the
+is validated for `compute_units = all` (measured on an M2 and on the M4 Max CI
+runners); fit adds its envelope for a generated codec. `audio8-cli
+--coreml-ignore-prebuilt` measures the generated route on a decoder that ships
+a prebuilt sidecar, and `--coreml-status-json` writes the per-stage timings. See the
 [Audio8 codec options and status](docs/audio8.md#generated-sidecar-and-background-loading).
 
 The [MOSS-Speech speech tokenizer and the MOSS-SoundEffect VAE](docs/moss.md#moss-on-device-generation)
@@ -212,8 +215,14 @@ are generated the same way (`SpeechOptions::coreml`, `SoundEffectOptions::coreml
 with a cache directory): with no bundle next to the GGUF, the engine builds
 the sidecar from an embedded template, compiles it for the GPU
 (`cpu_and_gpu`) and loads it in the background, and the stage runs on ggml
-until it is ready. SoundEffect `fit_params` adds the VAE's measured Core ML
-envelope and drops Core ML near a memory budget.
+until it is ready. A compiled bundle next to the GGUF loads the same way, in
+the background. Each result's `coreml_pending` says when a stage ran on ggml
+only because its model was not ready yet, and both engines expose
+`coreml_status()`, `coreml_prewarm()` and `coreml_wait()`. SoundEffect
+`fit_params` adds the VAE's measured Core ML envelope and drops Core ML near a
+memory budget. `moss-cli` keeps the generated models under
+`~/Library/Application Support/qvac-speech/coreml` unless
+`QVAC_COREML_CACHE_DIR` is set.
 
 CosyVoice3's flow front-end, F0 predictor and HiFT decoder can be generated
 on the device the same way (`EngineOptions::coreml`, macOS 15 or later); each

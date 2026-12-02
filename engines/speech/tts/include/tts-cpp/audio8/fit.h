@@ -82,6 +82,8 @@ struct FitOptions {
 
     // Same Core ML route policy as EngineOptions::coreml.
     CoremlOptions coreml;
+    // Same development override as EngineOptions::coreml_ignore_prebuilt.
+    bool coreml_ignore_prebuilt = false;
 };
 
 // Project the model set + workload in `opts` against the device memory

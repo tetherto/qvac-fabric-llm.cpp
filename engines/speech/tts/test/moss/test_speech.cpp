@@ -8,7 +8,11 @@
 #include "moss/speech_request.h"
 #include "moss/speech_tokenizer.h"
 
+#include "../test_env_portable.h"
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -17,6 +21,7 @@
 #include <new>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace moss_speech_fixtures;
@@ -764,6 +769,146 @@ void test_tokenizer_sidecar_strict() {
     std::filesystem::remove(path);
 }
 
+// A Core ML stage under test control: ready (with a model), not ready yet
+// (pending), or without any route; optionally blocking in acquire until the
+// caller's cancel flag is set.
+class ScriptedStage final : public CoremlStage {
+public:
+    std::shared_ptr<StageModel> model;
+    bool pending = false;
+    bool strict_ = false;
+    bool routed_ = true;
+    bool block_until_cancel = false;
+    std::atomic<bool> in_acquire{false};
+    int acquires = 0;
+
+    StageCall acquire(const std::atomic<bool> * cancel) override {
+        ++acquires;
+        if (block_until_cancel) {
+            in_acquire = true;
+            while (!(cancel && cancel->load())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return {};
+        }
+        StageCall call;
+        call.model = model;
+        call.pending = !model && pending;
+        return call;
+    }
+    bool strict() const override { return strict_; }
+    bool routed() const override { return routed_; }
+    bool ready() const override { return model != nullptr; }
+    std::string state() const override { return model ? "ready" : "queued"; }
+    std::string status() const override { return "{}"; }
+    std::string construction_json() const override { return "{}"; }
+    std::string prewarm(tts_cpp::CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> &) override {
+        return "{}";
+    }
+    bool wait(int64_t, const std::atomic<uint64_t> *) const override { return ready(); }
+};
+
+// A stage model that answers with the planted pooled states.
+class PlantedModel final : public StageModel {
+public:
+    explicit PlantedModel(std::unique_ptr<SpeechTokenizerSidecar> sidecar) : sidecar_(std::move(sidecar)) {}
+    int window() const override { return VQ_CHUNK / VQ_HOP; }
+    bool predict(const std::vector<float> & input, std::vector<float> & output) override {
+        return sidecar_->pooled_states(input, output);
+    }
+    const char * label() const override { return FAKE_SIDECAR_LABEL; }
+    void retire() override {}
+
+private:
+    std::unique_ptr<SpeechTokenizerSidecar> sidecar_;
+};
+
+// A full segment acquires the stage once, before any of its work; a partial
+// one never does. A run reports coreml_pending when some full segment ran on
+// ggml only because the stage was not ready yet.
+void test_tokenizer_stage_acquisition() {
+    const auto path = write_vq("speech-vq-stage", WEIGHT_SEED);
+    SpeechTokenizer reference(path.string(), {}, 1);
+    SpeechTokenizer tokenizer(path.string(), {}, 1);
+    auto stage = std::make_shared<ScriptedStage>();
+    stage->pending = true;
+    tokenizer.attach_stage(stage);
+    const std::vector<float> audio = random_signal(VQ_CHUNK + VQ_CHUNK / 2, AUDIO_SEED);
+    tokenizer.begin_run();
+    check(tokenizer.encode(audio) == reference.encode(audio) && stage->acquires == 1,
+          "a pending stage runs the full segment on ggml after one acquisition");
+    check(tokenizer.run_pending() && tokenizer.run_backend() == GGML_STAGE_BACKEND,
+          "the run reports coreml_pending on ggml");
+
+    int calls = 0;
+    std::vector<float> seen;
+    stage->model = std::make_shared<PlantedModel>(planted_sidecar(path, NEVER_FAIL, &calls, &seen));
+    tokenizer.begin_run();
+    tokenizer.encode(std::vector<float>(audio.begin(), audio.begin() + VQ_CHUNK));
+    check(!tokenizer.run_pending() && calls == 1 && tokenizer.run_backend() == FAKE_SIDECAR_LABEL,
+          "a ready stage serves the next full segment and clears coreml_pending");
+
+    stage->model.reset();
+    stage->pending = false;
+    stage->routed_ = false;
+    tokenizer.begin_run();
+    tokenizer.encode(std::vector<float>(audio.begin(), audio.begin() + VQ_CHUNK));
+    check(!tokenizer.run_pending() && tokenizer.run_backend() == GGML_STAGE_BACKEND,
+          "a stage with no route is not pending");
+    std::filesystem::remove(path);
+}
+
+// The engine's cancel flag ends a full segment's Core ML wait, and that
+// segment then yields no codes.
+void test_tokenizer_cancel_during_acquisition() {
+    const auto path = write_vq("speech-vq-cancel", WEIGHT_SEED);
+    SpeechTokenizer tokenizer(path.string(), {}, 1);
+    auto stage = std::make_shared<ScriptedStage>();
+    stage->block_until_cancel = true;
+    stage->strict_ = true;
+    tokenizer.attach_stage(stage);
+    std::atomic<bool> cancel{false};
+    tokenizer.set_cancel(&cancel);
+    const std::vector<float> audio = random_signal(VQ_CHUNK, AUDIO_SEED);
+    std::thread canceller([&] {
+        while (!stage->in_acquire) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        cancel = true;
+    });
+    std::vector<int32_t> codes = {1};
+    bool threw = false;
+    try {
+        codes = tokenizer.encode_segment(audio.data(), audio.size());
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    canceller.join();
+    check(!threw && codes.empty(), "a cancel during the acquisition ends the segment with no codes, strict included");
+    std::filesystem::remove(path);
+}
+
+// MOSS_COREML_DISABLE wins over use = require: the effective policy is off, so
+// a full segment runs on ggml instead of failing as strict.
+void test_tokenizer_kill_switch_beats_require() {
+    const auto path = write_vq("speech-vq-kill", WEIGHT_SEED);
+    tts_cpp::CoremlOptions required;
+    required.use = tts_cpp::CoremlOptions::Use::require;
+    const std::vector<float> audio = random_signal(VQ_CHUNK, AUDIO_SEED);
+    setenv(COREML_DISABLE_ENV, "1", 1);
+    {
+        SpeechTokenizer tokenizer(path.string(), {}, 1, AttentionLayout::Automatic, required);
+        bool ok = true;
+        try {
+            tokenizer.encode(audio);
+        } catch (const std::exception &) {
+            ok = false;
+        }
+        check(ok && !tokenizer.coreml().strict(), "MOSS_COREML_DISABLE turns use = require off");
+    }
+    unsetenv(COREML_DISABLE_ENV);
+    SpeechTokenizer strict(path.string(), {}, 1, AttentionLayout::Automatic, required);
+    expect_failure([&] { strict.encode(audio); }, COREML_STRICT_ENV,
+                   "use = require without a Core ML route fails a full segment");
+    std::filesystem::remove(path);
+}
+
 tts_cpp::moss::SpeechRequest valid_request() {
     tts_cpp::moss::SpeechRequest request;
     request.messages.push_back({tts_cpp::moss::SpeechRole::User, {}, std::vector<float>(1600, 0.1f), 16000});
@@ -874,6 +1019,9 @@ int main() {
         test_tokenizer_partial_segments_stay_on_ggml();
         test_tokenizer_sidecar_fallback();
         test_tokenizer_sidecar_strict();
+        test_tokenizer_stage_acquisition();
+        test_tokenizer_cancel_during_acquisition();
+        test_tokenizer_kill_switch_beats_require();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "unexpected: %s\n", e.what());
         return 1;

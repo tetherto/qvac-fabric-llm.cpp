@@ -56,6 +56,9 @@ struct SpeechResult {
     double generate_ms = 0;
     double decode_ms = 0;
     std::string tokenizer_backend;
+    // Some full 30 s segment was tokenized on ggml only because the
+    // tokenizer's Core ML model was not ready yet.
+    bool coreml_pending = false;
 };
 
 using SpeechProgress = std::function<bool(int generated_tokens, int max_new_tokens)>;
@@ -71,8 +74,21 @@ public:
     int sample_rate() const noexcept;
     float tokens_per_second() const noexcept;
     const char * backend_name() const noexcept;
+    // The tokenizer's Core ML model is ready now; SpeechResult reports what a
+    // response actually used.
     bool tokenizer_on_coreml() const noexcept;
-    std::string tokenizer_coreml_status_json() const;
+    // Core ML status JSON (schema 1) of the speech tokenizer, "{}" without
+    // Core ML.
+    std::string coreml_status() const;
+    // The construction request group's result JSON (coreml.prewarm and
+    // coreml.wait = construct).
+    std::string coreml_construction_json() const;
+    // Requests the tokenizer's Core ML model (scope none requests nothing);
+    // with `wait`, waits until the group finishes or cancel() is called.
+    std::string coreml_prewarm(CoremlOptions::Prewarm scope, bool wait);
+    // Polls with 0, or waits for ready (true), a terminal, idle or deferred
+    // state, the timeout (< 0: none) or a later cancel().
+    bool coreml_wait(int64_t timeout_ms = -1) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

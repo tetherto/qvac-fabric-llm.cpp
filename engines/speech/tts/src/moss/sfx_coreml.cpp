@@ -73,12 +73,12 @@ private:
     int window_;
 };
 
-class GeneratedSfxVae final : public SfxVaeSidecar {
+class StageSfxVae final : public SfxVaeSidecar {
   public:
-    explicit GeneratedSfxVae(std::unique_ptr<GeneratedModel> model)
+    explicit StageSfxVae(std::shared_ptr<StageModel> model)
         : model_(std::move(model)) {}
 
-    int window() const override { return GENERATED_VAE_WINDOW; }
+    int window() const override { return model_->window(); }
     const char * label() const override { return model_->label(); }
 
     bool decode(const std::vector<float> & latents,
@@ -90,7 +90,7 @@ class GeneratedSfxVae final : public SfxVaeSidecar {
     }
 
   private:
-    std::unique_ptr<GeneratedModel> model_;
+    std::shared_ptr<StageModel> model_;
 };
 
 std::vector<CoremlTensor> dit_inputs(const SfxConfig & config) {
@@ -154,12 +154,8 @@ std::unique_ptr<SfxVaeSidecar> open_sfx_vae_sidecar(const std::string & model_pa
     return std::make_unique<CoremlSfxVae>(std::move(model), std::move(input), std::move(output), window);
 }
 
-std::unique_ptr<SfxVaeSidecar>
-acquire_sfx_vae_sidecar(MossCoremlGeneration & generation,
-                        const std::atomic<bool> * cancel) {
-    auto model = generation.acquire(cancel);
-    return model ? std::make_unique<GeneratedSfxVae>(std::move(model))
-                 : nullptr;
+std::unique_ptr<SfxVaeSidecar> sfx_vae_sidecar(std::shared_ptr<StageModel> model) {
+    return model ? std::make_unique<StageSfxVae>(std::move(model)) : nullptr;
 }
 
 SfxDitRunner::SfxDitRunner(SfxModel & model, int frames, std::unique_ptr<SfxDitSidecar> & sidecar, bool strict,

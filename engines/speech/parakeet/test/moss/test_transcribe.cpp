@@ -959,6 +959,55 @@ void test_engine_reports_ggml_encoder() {
     std::filesystem::remove(path);
 }
 
+void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void clear_env(const char * name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
+// use = require (MOSS_COREML_STRICT, or the explicit field) fails the first
+// window when no Core ML encoder can serve it: the tiny model has none, and
+// this build may have no Core ML at all. MOSS_COREML_DISABLE overrides it.
+void test_engine_strict_without_encoder() {
+    const auto path = write_transcribe_model("transcribe-encoder-strict", WEIGHT_SEED);
+    const std::vector<float> audio = random_signal(CHUNK_SAMPLES, AUDIO_SEED);
+    parakeet::moss::TranscribeRequest request;
+    request.max_new_tokens = 1;
+    set_env(COREML_STRICT_ENV, "1");
+    {
+        parakeet::moss::TranscribeEngine engine(tiny_options(path));
+        expect_failure([&] { engine.transcribe(audio.data(), audio.size(), SAMPLE_RATE, request); }, "encoder",
+                       "MOSS_COREML_STRICT fails the first window without a Core ML encoder");
+    }
+    set_env(COREML_DISABLE_ENV, "1");
+    {
+        parakeet::moss::TranscribeEngine engine(tiny_options(path));
+        check(engine.transcribe(audio.data(), audio.size(), SAMPLE_RATE, request).encoder_backend ==
+                  GGML_ENCODER_BACKEND,
+              "MOSS_COREML_DISABLE overrides MOSS_COREML_STRICT: the window runs on ggml");
+    }
+    clear_env(COREML_DISABLE_ENV);
+    clear_env(COREML_STRICT_ENV);
+    auto required = tiny_options(path);
+    required.coreml.use = parakeet::CoremlOptions::Use::require;
+    {
+        parakeet::moss::TranscribeEngine engine(required);
+        expect_failure([&] { engine.transcribe(audio.data(), audio.size(), SAMPLE_RATE, request); }, "encoder",
+                       "use = require fails the first window without a Core ML encoder");
+    }
+    std::filesystem::remove(path);
+}
+
 double relative_l2(const std::vector<float> & reference, const std::vector<float> & value) {
     if (reference.size() != value.size() || reference.empty()) {
         return INFINITY;
@@ -1403,6 +1452,7 @@ int main() {
         test_coreml_encoder_fallback();
         test_coreml_encoder_strict();
         test_engine_reports_ggml_encoder();
+        test_engine_strict_without_encoder();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "unexpected: %s\n", e.what());
         return 1;

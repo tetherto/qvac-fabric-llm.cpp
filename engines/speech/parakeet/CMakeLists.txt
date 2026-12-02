@@ -1763,7 +1763,8 @@ if (PARAKEET_BUILD_TESTS)
             ${PARAKEET_MOSS_TEST_SOURCES} src/coreml/parakeet_coreml_shape.cpp ${PARAKEET_COREML_OBJC_SOURCES})
         target_link_libraries(test-moss-transcribe-coreml-generated PRIVATE ggml parakeet-backend-defs
             ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
-        target_include_directories(test-moss-transcribe-coreml-generated PRIVATE src include ggml/include)
+        target_include_directories(test-moss-transcribe-coreml-generated PRIVATE src include ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
         target_compile_definitions(test-moss-transcribe-coreml-generated PRIVATE PARAKEET_USE_COREML)
         parakeet_apply_backend_defs(test-moss-transcribe-coreml-generated)
         parakeet_apply_ccache(test-moss-transcribe-coreml-generated)

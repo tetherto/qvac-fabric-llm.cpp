@@ -94,6 +94,23 @@ inline std::vector<float> read_wav(const std::string & path) {
     return pcm;
 }
 
+// `audio` repeated from its start until it holds `samples` samples, so a clip
+// shorter than one window still fills a whole one (every token of the
+// window is then compared, none of them padding).
+inline std::vector<float> repeated_to(const std::vector<float> & audio, size_t samples) {
+    std::vector<float> out;
+    out.reserve(samples);
+    while (!audio.empty() && out.size() < samples) {
+        out.insert(out.end(), audio.begin(), audio.begin() + (std::ptrdiff_t) std::min(audio.size(), samples - out.size()));
+    }
+    return out;
+}
+
+// The adaptor tokens one full window holds.
+inline int window_tokens(const TranscribeConfig & config) {
+    return config.encoder.n_ctx / config.merge_size;
+}
+
 // One window's embeddings on the route against the ggml encoder's.
 struct WindowParity {
     bool predicted = false;

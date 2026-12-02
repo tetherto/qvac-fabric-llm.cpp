@@ -56,6 +56,10 @@ public:
     std::string status_json() const;
     std::string construction_json() const;
     bool wait(int64_t timeout_ms);
+    // Issues a prewarm group for `scope` (the encoder is the minimal set and
+    // the whole set) and, with `wait`, blocks until it finished. Returns the
+    // group result as JSON.
+    std::string prewarm(CoremlOptions::Prewarm scope, bool wait);
 
 private:
     struct Impl;
