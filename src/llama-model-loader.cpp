@@ -714,6 +714,8 @@ llama_model_loader::llama_model_loader(
                     }
                     fclose(f);
                 }
+                // same line as SplitLoad::load logs for buffer loads
+                LLAMA_LOG_INFO("loading split-file %s\n", fname_split);
                 ctx = nullptr; // still owned by contexts, not set by gguf on failure
                 struct gguf_init_params split_params = {
                     /*.no_alloc = */ true,
