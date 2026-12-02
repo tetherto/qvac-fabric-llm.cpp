@@ -507,9 +507,11 @@ if (TTS_CPP_BUILD_LIBRARY)
         message(STATUS "tts-cpp: Core ML sidecars enabled (TTS_CPP_USE_COREML): Audio8 codec, Supertonic encoder/vector/vocoder, Chatterbox S3Gen stages, Pocket FlowLM step and Mimi decoder, CosyVoice3 stages, Parler DAC/optional decoder, MOSS stages, LavaSR denoiser/enhancer")
     endif()
     # Shared Core ML runtime (coreml): compiled into libtts-cpp under its
-    # own namespace when TTS_CPP_COREML is on. Parler's DAC and Supertonic's
-    # vocoder load through it and, with TTS_CPP_COREML_GENERATE (macOS default),
-    # are generated from the GGUF with the embedded templates below.
+    # own namespace when TTS_CPP_COREML is on. Parler's DAC, Supertonic's
+    # vocoder, Pocket's step and Mimi decoder and Chatterbox's S3Gen encoder,
+    # CFM estimator and HiFT decoder load through it and, with
+    # TTS_CPP_COREML_GENERATE (macOS default), are generated from the GGUF
+    # with the embedded templates below.
     include(${CMAKE_CURRENT_SOURCE_DIR}/../coreml/qvac_coreml.cmake)
     qvac_coreml_add_to(tts-cpp NAMESPACE tts_cpp_coreml PREFIX TTS_CPP ENABLE ${TTS_CPP_COREML}
         TEMPLATES "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parler-dac-w128"
@@ -517,7 +519,13 @@ if (TTS_CPP_BUILD_LIBRARY)
                   "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-pw2d-w64"
                   "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-step-c1024"
                   "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/pocket-mimi"
-        PROVIDED "${CMAKE_CURRENT_SOURCE_DIR}/coreml-provided/pocket.cpp")
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-enc"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-cfm-b1"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-cfm-b2"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-hift-w128"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/chatterbox-mtl-hift-w128"
+        PROVIDED "${CMAKE_CURRENT_SOURCE_DIR}/coreml-provided/pocket.cpp"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/coreml-provided/chatterbox.cpp")
     target_link_libraries(tts-cpp PUBLIC ggml)
     find_package(Threads REQUIRED)
     target_link_libraries(tts-cpp PRIVATE Threads::Threads)
@@ -1618,6 +1626,43 @@ if (TTS_CPP_BUILD_TESTS)
     set_tests_properties(test-chatterbox-coreml-stages test-chatterbox-coreml-shapes test-chatterbox-coreml-pending
         test-chatterbox-coreml-engine test-chatterbox-coreml-engine-slow-load test-chatterbox-coreml-streaming
         PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Chatterbox S3Gen sidecars generated from the GGUF. The unit run checks
+    # that fit's route and envelope never depend on the cache (on twins of
+    # each template's reference manifest, written by qvac-coreml-tool); the
+    # device runs (--generated, --memory-schedule) take a real S3Gen GGUF.
+    add_executable(test-chatterbox-coreml-generated test/test_chatterbox_coreml_generated.cpp)
+    target_link_libraries(test-chatterbox-coreml-generated PRIVATE tts-cpp)
+    target_include_directories(test-chatterbox-coreml-generated PRIVATE src include)
+    if (TTS_CPP_COREML)
+        # The hint cases write records where the runtime looks for them (the
+        # runtime's hint-path helper, same namespace); the memory schedule
+        # uses the shared probes.
+        get_target_property(_tcb_coreml_ns tts-cpp QVAC_COREML_NS)
+        target_compile_definitions(test-chatterbox-coreml-generated PRIVATE TTS_CPP_USE_COREML
+                                   QVAC_COREML_NS=${_tcb_coreml_ns})
+        target_include_directories(test-chatterbox-coreml-generated PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+    endif()
+    tts_cpp_apply_ccache(test-chatterbox-coreml-generated)
+    if (TARGET qvac-coreml-tool)
+        set(_chatterbox_twins "")
+        foreach (_cbt chatterbox-enc chatterbox-cfm-b1 chatterbox-cfm-b2 chatterbox-hift-w128 chatterbox-mtl-hift-w128)
+            set(_cbt_gguf "${CMAKE_CURRENT_BINARY_DIR}/${_cbt}-twin.gguf")
+            add_test(NAME test-chatterbox-coreml-generated-twin-${_cbt}
+                     COMMAND qvac-coreml-tool twin
+                             --manifest "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/${_cbt}/reference-gguf.json"
+                             --seed 1 --types f16 -o "${_cbt_gguf}")
+            set_tests_properties(test-chatterbox-coreml-generated-twin-${_cbt}
+                                 PROPERTIES LABELS "unit" FIXTURES_SETUP chatterbox-twins)
+            list(APPEND _chatterbox_twins --twin "${_cbt_gguf}")
+        endforeach()
+        add_test(NAME test-chatterbox-coreml-generated COMMAND test-chatterbox-coreml-generated ${_chatterbox_twins})
+        set_tests_properties(test-chatterbox-coreml-generated PROPERTIES LABELS "unit"
+                             FIXTURES_REQUIRED chatterbox-twins)
+        tts_cpp_set_test_runtime_environment(test-chatterbox-coreml-generated)
+    endif()
 
     add_executable(test-cosyvoice-load test/test_cosyvoice_load.cpp ${_tcb_cosy_core_srcs})
     target_link_libraries(test-cosyvoice-load PRIVATE ggml)

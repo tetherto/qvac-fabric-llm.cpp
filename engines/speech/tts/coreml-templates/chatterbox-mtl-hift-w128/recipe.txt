@@ -1,0 +1,917 @@
+mlrecipe 1
+template chatterbox-mtl-hift-w128
+spec_sha256 ff935cb58564cb251d445fd7f060048d1548df7e90ebdb68a7fbc4431605ca35
+weight_bin_size 35484004
+blobs 520
+
+# Chatterbox S3Gen HiFT decoder, one 128-frame window (tts/scripts/export-chatterbox-coreml.py
+# --stage hift --window 128, fp16), up to conv_post. Every HiFT tensor is F32 in every quantization
+# tier. Per Snake the exporter writes the scale alpha / pi, computed in f64 from the f64 alpha and
+# cast to f32, and the four sin^2 polynomial coefficients inv * c_k, where
+# inv = clip(1 / (f64(alpha) + 1e-9), +-6e4) is computed in f64 and cast to f32 (highest power
+# first). Each transposed convolution (stride s, K taps) is written in its causal phase form
+# [s*OC, IC, M], M = ceil(K / s): out[r*OC+o, i, M-1-m] = w[i, o, r + m*s], zero where r + m*s >= K
+# (take index -1). Dilated and blocked convolutions reuse the kernel bytes unchanged.
+source "hift/conv_pre/weight" f32,f16 [512,80,7]
+source "hift/conv_pre/bias" f32,f16 [512]
+source "hift/ups/0/weight" f32,f16 [512,256,16]
+source "hift/ups/1/weight" f32,f16 [256,128,11]
+source "hift/ups/2/weight" f32,f16 [128,64,7]
+source "hift/ups/0/bias" f32,f16 [256]
+source "hift/source_downs/0/weight" f32,f16 [256,18,30]
+source "hift/source_downs/0/bias" f32,f16 [256]
+source "hift/source_resblocks/0/activations1/0/alpha" f32,f16 [256]
+source "hift/source_resblocks/0/convs1/0/weight" f32,f16 [256,256,7]
+source "hift/source_resblocks/0/convs1/0/bias" f32,f16 [256]
+source "hift/source_resblocks/0/activations2/0/alpha" f32,f16 [256]
+source "hift/source_resblocks/0/convs2/0/weight" f32,f16 [256,256,7]
+source "hift/source_resblocks/0/convs2/0/bias" f32,f16 [256]
+source "hift/source_resblocks/0/activations1/1/alpha" f32,f16 [256]
+source "hift/source_resblocks/0/convs1/1/weight" f32,f16 [256,256,7]
+source "hift/source_resblocks/0/convs1/1/bias" f32,f16 [256]
+source "hift/source_resblocks/0/activations2/1/alpha" f32,f16 [256]
+source "hift/source_resblocks/0/convs2/1/weight" f32,f16 [256,256,7]
+source "hift/source_resblocks/0/convs2/1/bias" f32,f16 [256]
+source "hift/source_resblocks/0/activations1/2/alpha" f32,f16 [256]
+source "hift/source_resblocks/0/convs1/2/weight" f32,f16 [256,256,7]
+source "hift/source_resblocks/0/convs1/2/bias" f32,f16 [256]
+source "hift/source_resblocks/0/activations2/2/alpha" f32,f16 [256]
+source "hift/source_resblocks/0/convs2/2/weight" f32,f16 [256,256,7]
+source "hift/source_resblocks/0/convs2/2/bias" f32,f16 [256]
+source "hift/resblocks/0/activations1/0/alpha" f32,f16 [256]
+source "hift/resblocks/0/convs1/0/weight" f32,f16 [256,256,3]
+source "hift/resblocks/0/convs1/0/bias" f32,f16 [256]
+source "hift/resblocks/0/activations2/0/alpha" f32,f16 [256]
+source "hift/resblocks/0/convs2/0/weight" f32,f16 [256,256,3]
+source "hift/resblocks/0/convs2/0/bias" f32,f16 [256]
+source "hift/resblocks/0/activations1/1/alpha" f32,f16 [256]
+source "hift/resblocks/0/convs1/1/weight" f32,f16 [256,256,3]
+source "hift/resblocks/0/convs1/1/bias" f32,f16 [256]
+source "hift/resblocks/0/activations2/1/alpha" f32,f16 [256]
+source "hift/resblocks/0/convs2/1/weight" f32,f16 [256,256,3]
+source "hift/resblocks/0/convs2/1/bias" f32,f16 [256]
+source "hift/resblocks/0/activations1/2/alpha" f32,f16 [256]
+source "hift/resblocks/0/convs1/2/weight" f32,f16 [256,256,3]
+source "hift/resblocks/0/convs1/2/bias" f32,f16 [256]
+source "hift/resblocks/0/activations2/2/alpha" f32,f16 [256]
+source "hift/resblocks/0/convs2/2/weight" f32,f16 [256,256,3]
+source "hift/resblocks/0/convs2/2/bias" f32,f16 [256]
+source "hift/resblocks/1/activations1/0/alpha" f32,f16 [256]
+source "hift/resblocks/1/convs1/0/weight" f32,f16 [256,256,7]
+source "hift/resblocks/1/convs1/0/bias" f32,f16 [256]
+source "hift/resblocks/1/activations2/0/alpha" f32,f16 [256]
+source "hift/resblocks/1/convs2/0/weight" f32,f16 [256,256,7]
+source "hift/resblocks/1/convs2/0/bias" f32,f16 [256]
+source "hift/resblocks/1/activations1/1/alpha" f32,f16 [256]
+source "hift/resblocks/1/convs1/1/weight" f32,f16 [256,256,7]
+source "hift/resblocks/1/convs1/1/bias" f32,f16 [256]
+source "hift/resblocks/1/activations2/1/alpha" f32,f16 [256]
+source "hift/resblocks/1/convs2/1/weight" f32,f16 [256,256,7]
+source "hift/resblocks/1/convs2/1/bias" f32,f16 [256]
+source "hift/resblocks/1/activations1/2/alpha" f32,f16 [256]
+source "hift/resblocks/1/convs1/2/weight" f32,f16 [256,256,7]
+source "hift/resblocks/1/convs1/2/bias" f32,f16 [256]
+source "hift/resblocks/1/activations2/2/alpha" f32,f16 [256]
+source "hift/resblocks/1/convs2/2/weight" f32,f16 [256,256,7]
+source "hift/resblocks/1/convs2/2/bias" f32,f16 [256]
+source "hift/resblocks/2/activations1/0/alpha" f32,f16 [256]
+source "hift/resblocks/2/convs1/0/weight" f32,f16 [256,256,11]
+source "hift/resblocks/2/convs1/0/bias" f32,f16 [256]
+source "hift/resblocks/2/activations2/0/alpha" f32,f16 [256]
+source "hift/resblocks/2/convs2/0/weight" f32,f16 [256,256,11]
+source "hift/resblocks/2/convs2/0/bias" f32,f16 [256]
+source "hift/resblocks/2/activations1/1/alpha" f32,f16 [256]
+source "hift/resblocks/2/convs1/1/weight" f32,f16 [256,256,11]
+source "hift/resblocks/2/convs1/1/bias" f32,f16 [256]
+source "hift/resblocks/2/activations2/1/alpha" f32,f16 [256]
+source "hift/resblocks/2/convs2/1/weight" f32,f16 [256,256,11]
+source "hift/resblocks/2/convs2/1/bias" f32,f16 [256]
+source "hift/resblocks/2/activations1/2/alpha" f32,f16 [256]
+source "hift/resblocks/2/convs1/2/weight" f32,f16 [256,256,11]
+source "hift/resblocks/2/convs1/2/bias" f32,f16 [256]
+source "hift/resblocks/2/activations2/2/alpha" f32,f16 [256]
+source "hift/resblocks/2/convs2/2/weight" f32,f16 [256,256,11]
+source "hift/resblocks/2/convs2/2/bias" f32,f16 [256]
+source "hift/ups/1/bias" f32,f16 [128]
+source "hift/source_downs/1/weight" f32,f16 [128,18,6]
+source "hift/source_downs/1/bias" f32,f16 [128]
+source "hift/source_resblocks/1/activations1/0/alpha" f32,f16 [128]
+source "hift/source_resblocks/1/convs1/0/weight" f32,f16 [128,128,7]
+source "hift/source_resblocks/1/convs1/0/bias" f32,f16 [128]
+source "hift/source_resblocks/1/activations2/0/alpha" f32,f16 [128]
+source "hift/source_resblocks/1/convs2/0/weight" f32,f16 [128,128,7]
+source "hift/source_resblocks/1/convs2/0/bias" f32,f16 [128]
+source "hift/source_resblocks/1/activations1/1/alpha" f32,f16 [128]
+source "hift/source_resblocks/1/convs1/1/weight" f32,f16 [128,128,7]
+source "hift/source_resblocks/1/convs1/1/bias" f32,f16 [128]
+source "hift/source_resblocks/1/activations2/1/alpha" f32,f16 [128]
+source "hift/source_resblocks/1/convs2/1/weight" f32,f16 [128,128,7]
+source "hift/source_resblocks/1/convs2/1/bias" f32,f16 [128]
+source "hift/source_resblocks/1/activations1/2/alpha" f32,f16 [128]
+source "hift/source_resblocks/1/convs1/2/weight" f32,f16 [128,128,7]
+source "hift/source_resblocks/1/convs1/2/bias" f32,f16 [128]
+source "hift/source_resblocks/1/activations2/2/alpha" f32,f16 [128]
+source "hift/source_resblocks/1/convs2/2/weight" f32,f16 [128,128,7]
+source "hift/source_resblocks/1/convs2/2/bias" f32,f16 [128]
+source "hift/resblocks/3/activations1/0/alpha" f32,f16 [128]
+source "hift/resblocks/3/convs1/0/weight" f32,f16 [128,128,3]
+source "hift/resblocks/3/convs1/0/bias" f32,f16 [128]
+source "hift/resblocks/3/activations2/0/alpha" f32,f16 [128]
+source "hift/resblocks/3/convs2/0/weight" f32,f16 [128,128,3]
+source "hift/resblocks/3/convs2/0/bias" f32,f16 [128]
+source "hift/resblocks/3/activations1/1/alpha" f32,f16 [128]
+source "hift/resblocks/3/convs1/1/weight" f32,f16 [128,128,3]
+source "hift/resblocks/3/convs1/1/bias" f32,f16 [128]
+source "hift/resblocks/3/activations2/1/alpha" f32,f16 [128]
+source "hift/resblocks/3/convs2/1/weight" f32,f16 [128,128,3]
+source "hift/resblocks/3/convs2/1/bias" f32,f16 [128]
+source "hift/resblocks/3/activations1/2/alpha" f32,f16 [128]
+source "hift/resblocks/3/convs1/2/weight" f32,f16 [128,128,3]
+source "hift/resblocks/3/convs1/2/bias" f32,f16 [128]
+source "hift/resblocks/3/activations2/2/alpha" f32,f16 [128]
+source "hift/resblocks/3/convs2/2/weight" f32,f16 [128,128,3]
+source "hift/resblocks/3/convs2/2/bias" f32,f16 [128]
+source "hift/resblocks/4/activations1/0/alpha" f32,f16 [128]
+source "hift/resblocks/4/convs1/0/weight" f32,f16 [128,128,7]
+source "hift/resblocks/4/convs1/0/bias" f32,f16 [128]
+source "hift/resblocks/4/activations2/0/alpha" f32,f16 [128]
+source "hift/resblocks/4/convs2/0/weight" f32,f16 [128,128,7]
+source "hift/resblocks/4/convs2/0/bias" f32,f16 [128]
+source "hift/resblocks/4/activations1/1/alpha" f32,f16 [128]
+source "hift/resblocks/4/convs1/1/weight" f32,f16 [128,128,7]
+source "hift/resblocks/4/convs1/1/bias" f32,f16 [128]
+source "hift/resblocks/4/activations2/1/alpha" f32,f16 [128]
+source "hift/resblocks/4/convs2/1/weight" f32,f16 [128,128,7]
+source "hift/resblocks/4/convs2/1/bias" f32,f16 [128]
+source "hift/resblocks/4/activations1/2/alpha" f32,f16 [128]
+source "hift/resblocks/4/convs1/2/weight" f32,f16 [128,128,7]
+source "hift/resblocks/4/convs1/2/bias" f32,f16 [128]
+source "hift/resblocks/4/activations2/2/alpha" f32,f16 [128]
+source "hift/resblocks/4/convs2/2/weight" f32,f16 [128,128,7]
+source "hift/resblocks/4/convs2/2/bias" f32,f16 [128]
+source "hift/resblocks/5/activations1/0/alpha" f32,f16 [128]
+source "hift/resblocks/5/convs1/0/weight" f32,f16 [128,128,11]
+source "hift/resblocks/5/convs1/0/bias" f32,f16 [128]
+source "hift/resblocks/5/activations2/0/alpha" f32,f16 [128]
+source "hift/resblocks/5/convs2/0/weight" f32,f16 [128,128,11]
+source "hift/resblocks/5/convs2/0/bias" f32,f16 [128]
+source "hift/resblocks/5/activations1/1/alpha" f32,f16 [128]
+source "hift/resblocks/5/convs1/1/weight" f32,f16 [128,128,11]
+source "hift/resblocks/5/convs1/1/bias" f32,f16 [128]
+source "hift/resblocks/5/activations2/1/alpha" f32,f16 [128]
+source "hift/resblocks/5/convs2/1/weight" f32,f16 [128,128,11]
+source "hift/resblocks/5/convs2/1/bias" f32,f16 [128]
+source "hift/resblocks/5/activations1/2/alpha" f32,f16 [128]
+source "hift/resblocks/5/convs1/2/weight" f32,f16 [128,128,11]
+source "hift/resblocks/5/convs1/2/bias" f32,f16 [128]
+source "hift/resblocks/5/activations2/2/alpha" f32,f16 [128]
+source "hift/resblocks/5/convs2/2/weight" f32,f16 [128,128,11]
+source "hift/resblocks/5/convs2/2/bias" f32,f16 [128]
+source "hift/ups/2/bias" f32,f16 [64]
+source "hift/source_downs/2/weight" f32,f16 [64,18,1]
+source "hift/source_downs/2/bias" f32,f16 [64]
+source "hift/source_resblocks/2/activations1/0/alpha" f32,f16 [64]
+source "hift/source_resblocks/2/convs1/0/weight" f32,f16 [64,64,11]
+source "hift/source_resblocks/2/convs1/0/bias" f32,f16 [64]
+source "hift/source_resblocks/2/activations2/0/alpha" f32,f16 [64]
+source "hift/source_resblocks/2/convs2/0/weight" f32,f16 [64,64,11]
+source "hift/source_resblocks/2/convs2/0/bias" f32,f16 [64]
+source "hift/source_resblocks/2/activations1/1/alpha" f32,f16 [64]
+source "hift/source_resblocks/2/convs1/1/weight" f32,f16 [64,64,11]
+source "hift/source_resblocks/2/convs1/1/bias" f32,f16 [64]
+source "hift/source_resblocks/2/activations2/1/alpha" f32,f16 [64]
+source "hift/source_resblocks/2/convs2/1/weight" f32,f16 [64,64,11]
+source "hift/source_resblocks/2/convs2/1/bias" f32,f16 [64]
+source "hift/source_resblocks/2/activations1/2/alpha" f32,f16 [64]
+source "hift/source_resblocks/2/convs1/2/weight" f32,f16 [64,64,11]
+source "hift/source_resblocks/2/convs1/2/bias" f32,f16 [64]
+source "hift/source_resblocks/2/activations2/2/alpha" f32,f16 [64]
+source "hift/source_resblocks/2/convs2/2/weight" f32,f16 [64,64,11]
+source "hift/source_resblocks/2/convs2/2/bias" f32,f16 [64]
+source "hift/resblocks/6/activations1/0/alpha" f32,f16 [64]
+source "hift/resblocks/6/convs1/0/weight" f32,f16 [64,64,3]
+source "hift/resblocks/6/convs1/0/bias" f32,f16 [64]
+source "hift/resblocks/6/activations2/0/alpha" f32,f16 [64]
+source "hift/resblocks/6/convs2/0/weight" f32,f16 [64,64,3]
+source "hift/resblocks/6/convs2/0/bias" f32,f16 [64]
+source "hift/resblocks/6/activations1/1/alpha" f32,f16 [64]
+source "hift/resblocks/6/convs1/1/weight" f32,f16 [64,64,3]
+source "hift/resblocks/6/convs1/1/bias" f32,f16 [64]
+source "hift/resblocks/6/activations2/1/alpha" f32,f16 [64]
+source "hift/resblocks/6/convs2/1/weight" f32,f16 [64,64,3]
+source "hift/resblocks/6/convs2/1/bias" f32,f16 [64]
+source "hift/resblocks/6/activations1/2/alpha" f32,f16 [64]
+source "hift/resblocks/6/convs1/2/weight" f32,f16 [64,64,3]
+source "hift/resblocks/6/convs1/2/bias" f32,f16 [64]
+source "hift/resblocks/6/activations2/2/alpha" f32,f16 [64]
+source "hift/resblocks/6/convs2/2/weight" f32,f16 [64,64,3]
+source "hift/resblocks/6/convs2/2/bias" f32,f16 [64]
+source "hift/resblocks/7/activations1/0/alpha" f32,f16 [64]
+source "hift/resblocks/7/convs1/0/weight" f32,f16 [64,64,7]
+source "hift/resblocks/7/convs1/0/bias" f32,f16 [64]
+source "hift/resblocks/7/activations2/0/alpha" f32,f16 [64]
+source "hift/resblocks/7/convs2/0/weight" f32,f16 [64,64,7]
+source "hift/resblocks/7/convs2/0/bias" f32,f16 [64]
+source "hift/resblocks/7/activations1/1/alpha" f32,f16 [64]
+source "hift/resblocks/7/convs1/1/weight" f32,f16 [64,64,7]
+source "hift/resblocks/7/convs1/1/bias" f32,f16 [64]
+source "hift/resblocks/7/activations2/1/alpha" f32,f16 [64]
+source "hift/resblocks/7/convs2/1/weight" f32,f16 [64,64,7]
+source "hift/resblocks/7/convs2/1/bias" f32,f16 [64]
+source "hift/resblocks/7/activations1/2/alpha" f32,f16 [64]
+source "hift/resblocks/7/convs1/2/weight" f32,f16 [64,64,7]
+source "hift/resblocks/7/convs1/2/bias" f32,f16 [64]
+source "hift/resblocks/7/activations2/2/alpha" f32,f16 [64]
+source "hift/resblocks/7/convs2/2/weight" f32,f16 [64,64,7]
+source "hift/resblocks/7/convs2/2/bias" f32,f16 [64]
+source "hift/resblocks/8/activations1/0/alpha" f32,f16 [64]
+source "hift/resblocks/8/convs1/0/weight" f32,f16 [64,64,11]
+source "hift/resblocks/8/convs1/0/bias" f32,f16 [64]
+source "hift/resblocks/8/activations2/0/alpha" f32,f16 [64]
+source "hift/resblocks/8/convs2/0/weight" f32,f16 [64,64,11]
+source "hift/resblocks/8/convs2/0/bias" f32,f16 [64]
+source "hift/resblocks/8/activations1/1/alpha" f32,f16 [64]
+source "hift/resblocks/8/convs1/1/weight" f32,f16 [64,64,11]
+source "hift/resblocks/8/convs1/1/bias" f32,f16 [64]
+source "hift/resblocks/8/activations2/1/alpha" f32,f16 [64]
+source "hift/resblocks/8/convs2/1/weight" f32,f16 [64,64,11]
+source "hift/resblocks/8/convs2/1/bias" f32,f16 [64]
+source "hift/resblocks/8/activations1/2/alpha" f32,f16 [64]
+source "hift/resblocks/8/convs1/2/weight" f32,f16 [64,64,11]
+source "hift/resblocks/8/convs1/2/bias" f32,f16 [64]
+source "hift/resblocks/8/activations2/2/alpha" f32,f16 [64]
+source "hift/resblocks/8/convs2/2/weight" f32,f16 [64,64,11]
+source "hift/resblocks/8/convs2/2/bias" f32,f16 [64]
+source "hift/conv_post/weight" f32,f16 [18,64,7]
+source "hift/conv_post/bias" f32,f16 [18]
+blob 64 fp16 286720 f16(t("hift/conv_pre/weight"))
+blob 573568 fp16 512 f16(t("hift/conv_pre/bias"))
+let up_0_w = t("hift/ups/0/weight")
+blob 574656 fp16 2097152 f16(reshape(permute(reshape(take(up_0_w, 2, [8,0,9,1,10,2,11,3,12,4,13,5,14,6,15,7]), [512,256,8,2]),
+  [2,1,0,3]), [2048,512,2]))
+blob 4769024 fp16 256 f16(t("hift/ups/0/bias"))
+blob 4769600 fp16 138240 f16(t("hift/source_downs/0/weight"))
+blob 5046144 fp16 256 f16(t("hift/source_downs/0/bias"))
+let source_resblocks_0_activations1_0 = t("hift/source_resblocks/0/activations1/0/alpha")
+let source_resblocks_0_activations1_0_inv = clip(recip(add(f64(source_resblocks_0_activations1_0), 1e-9)), -60000, 60000)
+blob 5046720 fp16 256 f16(f32(div(f64(source_resblocks_0_activations1_0), 3.141592653589793)))
+blob 5047296 fp16 256 f16(f32(mul(source_resblocks_0_activations1_0_inv, -23.29808439)))
+blob 5047872 fp16 256 f16(f32(mul(source_resblocks_0_activations1_0_inv, 41.426299)))
+blob 5048448 fp16 256 f16(f32(mul(source_resblocks_0_activations1_0_inv, -32.37042703)))
+blob 5049024 fp16 256 f16(f32(mul(source_resblocks_0_activations1_0_inv, 9.8672466)))
+blob 5049600 fp16 458752 f16(t("hift/source_resblocks/0/convs1/0/weight"))
+blob 5967168 fp16 256 f16(t("hift/source_resblocks/0/convs1/0/bias"))
+let source_resblocks_0_activations2_0 = t("hift/source_resblocks/0/activations2/0/alpha")
+let source_resblocks_0_activations2_0_inv = clip(recip(add(f64(source_resblocks_0_activations2_0), 1e-9)), -60000, 60000)
+blob 5967744 fp16 256 f16(f32(div(f64(source_resblocks_0_activations2_0), 3.141592653589793)))
+blob 5968320 fp16 256 f16(f32(mul(source_resblocks_0_activations2_0_inv, -23.29808439)))
+blob 5968896 fp16 256 f16(f32(mul(source_resblocks_0_activations2_0_inv, 41.426299)))
+blob 5969472 fp16 256 f16(f32(mul(source_resblocks_0_activations2_0_inv, -32.37042703)))
+blob 5970048 fp16 256 f16(f32(mul(source_resblocks_0_activations2_0_inv, 9.8672466)))
+blob 5970624 fp16 458752 f16(t("hift/source_resblocks/0/convs2/0/weight"))
+blob 6888192 fp16 256 f16(t("hift/source_resblocks/0/convs2/0/bias"))
+let source_resblocks_0_activations1_1 = t("hift/source_resblocks/0/activations1/1/alpha")
+let source_resblocks_0_activations1_1_inv = clip(recip(add(f64(source_resblocks_0_activations1_1), 1e-9)), -60000, 60000)
+blob 6888768 fp16 256 f16(f32(div(f64(source_resblocks_0_activations1_1), 3.141592653589793)))
+blob 6889344 fp16 256 f16(f32(mul(source_resblocks_0_activations1_1_inv, -23.29808439)))
+blob 6889920 fp16 256 f16(f32(mul(source_resblocks_0_activations1_1_inv, 41.426299)))
+blob 6890496 fp16 256 f16(f32(mul(source_resblocks_0_activations1_1_inv, -32.37042703)))
+blob 6891072 fp16 256 f16(f32(mul(source_resblocks_0_activations1_1_inv, 9.8672466)))
+blob 6891648 fp16 458752 f16(t("hift/source_resblocks/0/convs1/1/weight"))
+blob 7809216 fp16 256 f16(t("hift/source_resblocks/0/convs1/1/bias"))
+let source_resblocks_0_activations2_1 = t("hift/source_resblocks/0/activations2/1/alpha")
+let source_resblocks_0_activations2_1_inv = clip(recip(add(f64(source_resblocks_0_activations2_1), 1e-9)), -60000, 60000)
+blob 7809792 fp16 256 f16(f32(div(f64(source_resblocks_0_activations2_1), 3.141592653589793)))
+blob 7810368 fp16 256 f16(f32(mul(source_resblocks_0_activations2_1_inv, -23.29808439)))
+blob 7810944 fp16 256 f16(f32(mul(source_resblocks_0_activations2_1_inv, 41.426299)))
+blob 7811520 fp16 256 f16(f32(mul(source_resblocks_0_activations2_1_inv, -32.37042703)))
+blob 7812096 fp16 256 f16(f32(mul(source_resblocks_0_activations2_1_inv, 9.8672466)))
+blob 7812672 fp16 458752 f16(t("hift/source_resblocks/0/convs2/1/weight"))
+blob 8730240 fp16 256 f16(t("hift/source_resblocks/0/convs2/1/bias"))
+let source_resblocks_0_activations1_2 = t("hift/source_resblocks/0/activations1/2/alpha")
+let source_resblocks_0_activations1_2_inv = clip(recip(add(f64(source_resblocks_0_activations1_2), 1e-9)), -60000, 60000)
+blob 8730816 fp16 256 f16(f32(div(f64(source_resblocks_0_activations1_2), 3.141592653589793)))
+blob 8731392 fp16 256 f16(f32(mul(source_resblocks_0_activations1_2_inv, -23.29808439)))
+blob 8731968 fp16 256 f16(f32(mul(source_resblocks_0_activations1_2_inv, 41.426299)))
+blob 8732544 fp16 256 f16(f32(mul(source_resblocks_0_activations1_2_inv, -32.37042703)))
+blob 8733120 fp16 256 f16(f32(mul(source_resblocks_0_activations1_2_inv, 9.8672466)))
+blob 8733696 fp16 458752 f16(t("hift/source_resblocks/0/convs1/2/weight"))
+blob 9651264 fp16 256 f16(t("hift/source_resblocks/0/convs1/2/bias"))
+let source_resblocks_0_activations2_2 = t("hift/source_resblocks/0/activations2/2/alpha")
+let source_resblocks_0_activations2_2_inv = clip(recip(add(f64(source_resblocks_0_activations2_2), 1e-9)), -60000, 60000)
+blob 9651840 fp16 256 f16(f32(div(f64(source_resblocks_0_activations2_2), 3.141592653589793)))
+blob 9652416 fp16 256 f16(f32(mul(source_resblocks_0_activations2_2_inv, -23.29808439)))
+blob 9652992 fp16 256 f16(f32(mul(source_resblocks_0_activations2_2_inv, 41.426299)))
+blob 9653568 fp16 256 f16(f32(mul(source_resblocks_0_activations2_2_inv, -32.37042703)))
+blob 9654144 fp16 256 f16(f32(mul(source_resblocks_0_activations2_2_inv, 9.8672466)))
+blob 9654720 fp16 458752 f16(t("hift/source_resblocks/0/convs2/2/weight"))
+blob 10572288 fp16 256 f16(t("hift/source_resblocks/0/convs2/2/bias"))
+let resblocks_0_activations1_0 = t("hift/resblocks/0/activations1/0/alpha")
+let resblocks_0_activations1_0_inv = clip(recip(add(f64(resblocks_0_activations1_0), 1e-9)), -60000, 60000)
+blob 10572864 fp16 256 f16(f32(div(f64(resblocks_0_activations1_0), 3.141592653589793)))
+blob 10573440 fp16 256 f16(f32(mul(resblocks_0_activations1_0_inv, -23.29808439)))
+blob 10574016 fp16 256 f16(f32(mul(resblocks_0_activations1_0_inv, 41.426299)))
+blob 10574592 fp16 256 f16(f32(mul(resblocks_0_activations1_0_inv, -32.37042703)))
+blob 10575168 fp16 256 f16(f32(mul(resblocks_0_activations1_0_inv, 9.8672466)))
+blob 10575744 fp16 196608 f16(t("hift/resblocks/0/convs1/0/weight"))
+blob 10969024 fp16 256 f16(t("hift/resblocks/0/convs1/0/bias"))
+let resblocks_0_activations2_0 = t("hift/resblocks/0/activations2/0/alpha")
+let resblocks_0_activations2_0_inv = clip(recip(add(f64(resblocks_0_activations2_0), 1e-9)), -60000, 60000)
+blob 10969600 fp16 256 f16(f32(div(f64(resblocks_0_activations2_0), 3.141592653589793)))
+blob 10970176 fp16 256 f16(f32(mul(resblocks_0_activations2_0_inv, -23.29808439)))
+blob 10970752 fp16 256 f16(f32(mul(resblocks_0_activations2_0_inv, 41.426299)))
+blob 10971328 fp16 256 f16(f32(mul(resblocks_0_activations2_0_inv, -32.37042703)))
+blob 10971904 fp16 256 f16(f32(mul(resblocks_0_activations2_0_inv, 9.8672466)))
+blob 10972480 fp16 196608 f16(t("hift/resblocks/0/convs2/0/weight"))
+blob 11365760 fp16 256 f16(t("hift/resblocks/0/convs2/0/bias"))
+let resblocks_0_activations1_1 = t("hift/resblocks/0/activations1/1/alpha")
+let resblocks_0_activations1_1_inv = clip(recip(add(f64(resblocks_0_activations1_1), 1e-9)), -60000, 60000)
+blob 11366336 fp16 256 f16(f32(div(f64(resblocks_0_activations1_1), 3.141592653589793)))
+blob 11366912 fp16 256 f16(f32(mul(resblocks_0_activations1_1_inv, -23.29808439)))
+blob 11367488 fp16 256 f16(f32(mul(resblocks_0_activations1_1_inv, 41.426299)))
+blob 11368064 fp16 256 f16(f32(mul(resblocks_0_activations1_1_inv, -32.37042703)))
+blob 11368640 fp16 256 f16(f32(mul(resblocks_0_activations1_1_inv, 9.8672466)))
+blob 11369216 fp16 196608 f16(t("hift/resblocks/0/convs1/1/weight"))
+blob 11762496 fp16 256 f16(t("hift/resblocks/0/convs1/1/bias"))
+let resblocks_0_activations2_1 = t("hift/resblocks/0/activations2/1/alpha")
+let resblocks_0_activations2_1_inv = clip(recip(add(f64(resblocks_0_activations2_1), 1e-9)), -60000, 60000)
+blob 11763072 fp16 256 f16(f32(div(f64(resblocks_0_activations2_1), 3.141592653589793)))
+blob 11763648 fp16 256 f16(f32(mul(resblocks_0_activations2_1_inv, -23.29808439)))
+blob 11764224 fp16 256 f16(f32(mul(resblocks_0_activations2_1_inv, 41.426299)))
+blob 11764800 fp16 256 f16(f32(mul(resblocks_0_activations2_1_inv, -32.37042703)))
+blob 11765376 fp16 256 f16(f32(mul(resblocks_0_activations2_1_inv, 9.8672466)))
+blob 11765952 fp16 196608 f16(t("hift/resblocks/0/convs2/1/weight"))
+blob 12159232 fp16 256 f16(t("hift/resblocks/0/convs2/1/bias"))
+let resblocks_0_activations1_2 = t("hift/resblocks/0/activations1/2/alpha")
+let resblocks_0_activations1_2_inv = clip(recip(add(f64(resblocks_0_activations1_2), 1e-9)), -60000, 60000)
+blob 12159808 fp16 256 f16(f32(div(f64(resblocks_0_activations1_2), 3.141592653589793)))
+blob 12160384 fp16 256 f16(f32(mul(resblocks_0_activations1_2_inv, -23.29808439)))
+blob 12160960 fp16 256 f16(f32(mul(resblocks_0_activations1_2_inv, 41.426299)))
+blob 12161536 fp16 256 f16(f32(mul(resblocks_0_activations1_2_inv, -32.37042703)))
+blob 12162112 fp16 256 f16(f32(mul(resblocks_0_activations1_2_inv, 9.8672466)))
+blob 12162688 fp16 196608 f16(t("hift/resblocks/0/convs1/2/weight"))
+blob 12555968 fp16 256 f16(t("hift/resblocks/0/convs1/2/bias"))
+let resblocks_0_activations2_2 = t("hift/resblocks/0/activations2/2/alpha")
+let resblocks_0_activations2_2_inv = clip(recip(add(f64(resblocks_0_activations2_2), 1e-9)), -60000, 60000)
+blob 12556544 fp16 256 f16(f32(div(f64(resblocks_0_activations2_2), 3.141592653589793)))
+blob 12557120 fp16 256 f16(f32(mul(resblocks_0_activations2_2_inv, -23.29808439)))
+blob 12557696 fp16 256 f16(f32(mul(resblocks_0_activations2_2_inv, 41.426299)))
+blob 12558272 fp16 256 f16(f32(mul(resblocks_0_activations2_2_inv, -32.37042703)))
+blob 12558848 fp16 256 f16(f32(mul(resblocks_0_activations2_2_inv, 9.8672466)))
+blob 12559424 fp16 196608 f16(t("hift/resblocks/0/convs2/2/weight"))
+blob 12952704 fp16 256 f16(t("hift/resblocks/0/convs2/2/bias"))
+let resblocks_1_activations1_0 = t("hift/resblocks/1/activations1/0/alpha")
+let resblocks_1_activations1_0_inv = clip(recip(add(f64(resblocks_1_activations1_0), 1e-9)), -60000, 60000)
+blob 12953280 fp16 256 f16(f32(div(f64(resblocks_1_activations1_0), 3.141592653589793)))
+blob 12953856 fp16 256 f16(f32(mul(resblocks_1_activations1_0_inv, -23.29808439)))
+blob 12954432 fp16 256 f16(f32(mul(resblocks_1_activations1_0_inv, 41.426299)))
+blob 12955008 fp16 256 f16(f32(mul(resblocks_1_activations1_0_inv, -32.37042703)))
+blob 12955584 fp16 256 f16(f32(mul(resblocks_1_activations1_0_inv, 9.8672466)))
+blob 12956160 fp16 458752 f16(t("hift/resblocks/1/convs1/0/weight"))
+blob 13873728 fp16 256 f16(t("hift/resblocks/1/convs1/0/bias"))
+let resblocks_1_activations2_0 = t("hift/resblocks/1/activations2/0/alpha")
+let resblocks_1_activations2_0_inv = clip(recip(add(f64(resblocks_1_activations2_0), 1e-9)), -60000, 60000)
+blob 13874304 fp16 256 f16(f32(div(f64(resblocks_1_activations2_0), 3.141592653589793)))
+blob 13874880 fp16 256 f16(f32(mul(resblocks_1_activations2_0_inv, -23.29808439)))
+blob 13875456 fp16 256 f16(f32(mul(resblocks_1_activations2_0_inv, 41.426299)))
+blob 13876032 fp16 256 f16(f32(mul(resblocks_1_activations2_0_inv, -32.37042703)))
+blob 13876608 fp16 256 f16(f32(mul(resblocks_1_activations2_0_inv, 9.8672466)))
+blob 13877184 fp16 458752 f16(t("hift/resblocks/1/convs2/0/weight"))
+blob 14794752 fp16 256 f16(t("hift/resblocks/1/convs2/0/bias"))
+let resblocks_1_activations1_1 = t("hift/resblocks/1/activations1/1/alpha")
+let resblocks_1_activations1_1_inv = clip(recip(add(f64(resblocks_1_activations1_1), 1e-9)), -60000, 60000)
+blob 14795328 fp16 256 f16(f32(div(f64(resblocks_1_activations1_1), 3.141592653589793)))
+blob 14795904 fp16 256 f16(f32(mul(resblocks_1_activations1_1_inv, -23.29808439)))
+blob 14796480 fp16 256 f16(f32(mul(resblocks_1_activations1_1_inv, 41.426299)))
+blob 14797056 fp16 256 f16(f32(mul(resblocks_1_activations1_1_inv, -32.37042703)))
+blob 14797632 fp16 256 f16(f32(mul(resblocks_1_activations1_1_inv, 9.8672466)))
+blob 14798208 fp16 458752 f16(t("hift/resblocks/1/convs1/1/weight"))
+blob 15715776 fp16 256 f16(t("hift/resblocks/1/convs1/1/bias"))
+let resblocks_1_activations2_1 = t("hift/resblocks/1/activations2/1/alpha")
+let resblocks_1_activations2_1_inv = clip(recip(add(f64(resblocks_1_activations2_1), 1e-9)), -60000, 60000)
+blob 15716352 fp16 256 f16(f32(div(f64(resblocks_1_activations2_1), 3.141592653589793)))
+blob 15716928 fp16 256 f16(f32(mul(resblocks_1_activations2_1_inv, -23.29808439)))
+blob 15717504 fp16 256 f16(f32(mul(resblocks_1_activations2_1_inv, 41.426299)))
+blob 15718080 fp16 256 f16(f32(mul(resblocks_1_activations2_1_inv, -32.37042703)))
+blob 15718656 fp16 256 f16(f32(mul(resblocks_1_activations2_1_inv, 9.8672466)))
+blob 15719232 fp16 458752 f16(t("hift/resblocks/1/convs2/1/weight"))
+blob 16636800 fp16 256 f16(t("hift/resblocks/1/convs2/1/bias"))
+let resblocks_1_activations1_2 = t("hift/resblocks/1/activations1/2/alpha")
+let resblocks_1_activations1_2_inv = clip(recip(add(f64(resblocks_1_activations1_2), 1e-9)), -60000, 60000)
+blob 16637376 fp16 256 f16(f32(div(f64(resblocks_1_activations1_2), 3.141592653589793)))
+blob 16637952 fp16 256 f16(f32(mul(resblocks_1_activations1_2_inv, -23.29808439)))
+blob 16638528 fp16 256 f16(f32(mul(resblocks_1_activations1_2_inv, 41.426299)))
+blob 16639104 fp16 256 f16(f32(mul(resblocks_1_activations1_2_inv, -32.37042703)))
+blob 16639680 fp16 256 f16(f32(mul(resblocks_1_activations1_2_inv, 9.8672466)))
+blob 16640256 fp16 458752 f16(t("hift/resblocks/1/convs1/2/weight"))
+blob 17557824 fp16 256 f16(t("hift/resblocks/1/convs1/2/bias"))
+let resblocks_1_activations2_2 = t("hift/resblocks/1/activations2/2/alpha")
+let resblocks_1_activations2_2_inv = clip(recip(add(f64(resblocks_1_activations2_2), 1e-9)), -60000, 60000)
+blob 17558400 fp16 256 f16(f32(div(f64(resblocks_1_activations2_2), 3.141592653589793)))
+blob 17558976 fp16 256 f16(f32(mul(resblocks_1_activations2_2_inv, -23.29808439)))
+blob 17559552 fp16 256 f16(f32(mul(resblocks_1_activations2_2_inv, 41.426299)))
+blob 17560128 fp16 256 f16(f32(mul(resblocks_1_activations2_2_inv, -32.37042703)))
+blob 17560704 fp16 256 f16(f32(mul(resblocks_1_activations2_2_inv, 9.8672466)))
+blob 17561280 fp16 458752 f16(t("hift/resblocks/1/convs2/2/weight"))
+blob 18478848 fp16 256 f16(t("hift/resblocks/1/convs2/2/bias"))
+let resblocks_2_activations1_0 = t("hift/resblocks/2/activations1/0/alpha")
+let resblocks_2_activations1_0_inv = clip(recip(add(f64(resblocks_2_activations1_0), 1e-9)), -60000, 60000)
+blob 18479424 fp16 256 f16(f32(div(f64(resblocks_2_activations1_0), 3.141592653589793)))
+blob 18480000 fp16 256 f16(f32(mul(resblocks_2_activations1_0_inv, -23.29808439)))
+blob 18480576 fp16 256 f16(f32(mul(resblocks_2_activations1_0_inv, 41.426299)))
+blob 18481152 fp16 256 f16(f32(mul(resblocks_2_activations1_0_inv, -32.37042703)))
+blob 18481728 fp16 256 f16(f32(mul(resblocks_2_activations1_0_inv, 9.8672466)))
+blob 18482304 fp16 720896 f16(t("hift/resblocks/2/convs1/0/weight"))
+blob 19924160 fp16 256 f16(t("hift/resblocks/2/convs1/0/bias"))
+let resblocks_2_activations2_0 = t("hift/resblocks/2/activations2/0/alpha")
+let resblocks_2_activations2_0_inv = clip(recip(add(f64(resblocks_2_activations2_0), 1e-9)), -60000, 60000)
+blob 19924736 fp16 256 f16(f32(div(f64(resblocks_2_activations2_0), 3.141592653589793)))
+blob 19925312 fp16 256 f16(f32(mul(resblocks_2_activations2_0_inv, -23.29808439)))
+blob 19925888 fp16 256 f16(f32(mul(resblocks_2_activations2_0_inv, 41.426299)))
+blob 19926464 fp16 256 f16(f32(mul(resblocks_2_activations2_0_inv, -32.37042703)))
+blob 19927040 fp16 256 f16(f32(mul(resblocks_2_activations2_0_inv, 9.8672466)))
+blob 19927616 fp16 720896 f16(t("hift/resblocks/2/convs2/0/weight"))
+blob 21369472 fp16 256 f16(t("hift/resblocks/2/convs2/0/bias"))
+let resblocks_2_activations1_1 = t("hift/resblocks/2/activations1/1/alpha")
+let resblocks_2_activations1_1_inv = clip(recip(add(f64(resblocks_2_activations1_1), 1e-9)), -60000, 60000)
+blob 21370048 fp16 256 f16(f32(div(f64(resblocks_2_activations1_1), 3.141592653589793)))
+blob 21370624 fp16 256 f16(f32(mul(resblocks_2_activations1_1_inv, -23.29808439)))
+blob 21371200 fp16 256 f16(f32(mul(resblocks_2_activations1_1_inv, 41.426299)))
+blob 21371776 fp16 256 f16(f32(mul(resblocks_2_activations1_1_inv, -32.37042703)))
+blob 21372352 fp16 256 f16(f32(mul(resblocks_2_activations1_1_inv, 9.8672466)))
+blob 21372928 fp16 720896 f16(t("hift/resblocks/2/convs1/1/weight"))
+blob 22814784 fp16 256 f16(t("hift/resblocks/2/convs1/1/bias"))
+let resblocks_2_activations2_1 = t("hift/resblocks/2/activations2/1/alpha")
+let resblocks_2_activations2_1_inv = clip(recip(add(f64(resblocks_2_activations2_1), 1e-9)), -60000, 60000)
+blob 22815360 fp16 256 f16(f32(div(f64(resblocks_2_activations2_1), 3.141592653589793)))
+blob 22815936 fp16 256 f16(f32(mul(resblocks_2_activations2_1_inv, -23.29808439)))
+blob 22816512 fp16 256 f16(f32(mul(resblocks_2_activations2_1_inv, 41.426299)))
+blob 22817088 fp16 256 f16(f32(mul(resblocks_2_activations2_1_inv, -32.37042703)))
+blob 22817664 fp16 256 f16(f32(mul(resblocks_2_activations2_1_inv, 9.8672466)))
+blob 22818240 fp16 720896 f16(t("hift/resblocks/2/convs2/1/weight"))
+blob 24260096 fp16 256 f16(t("hift/resblocks/2/convs2/1/bias"))
+let resblocks_2_activations1_2 = t("hift/resblocks/2/activations1/2/alpha")
+let resblocks_2_activations1_2_inv = clip(recip(add(f64(resblocks_2_activations1_2), 1e-9)), -60000, 60000)
+blob 24260672 fp16 256 f16(f32(div(f64(resblocks_2_activations1_2), 3.141592653589793)))
+blob 24261248 fp16 256 f16(f32(mul(resblocks_2_activations1_2_inv, -23.29808439)))
+blob 24261824 fp16 256 f16(f32(mul(resblocks_2_activations1_2_inv, 41.426299)))
+blob 24262400 fp16 256 f16(f32(mul(resblocks_2_activations1_2_inv, -32.37042703)))
+blob 24262976 fp16 256 f16(f32(mul(resblocks_2_activations1_2_inv, 9.8672466)))
+blob 24263552 fp16 720896 f16(t("hift/resblocks/2/convs1/2/weight"))
+blob 25705408 fp16 256 f16(t("hift/resblocks/2/convs1/2/bias"))
+let resblocks_2_activations2_2 = t("hift/resblocks/2/activations2/2/alpha")
+let resblocks_2_activations2_2_inv = clip(recip(add(f64(resblocks_2_activations2_2), 1e-9)), -60000, 60000)
+blob 25705984 fp16 256 f16(f32(div(f64(resblocks_2_activations2_2), 3.141592653589793)))
+blob 25706560 fp16 256 f16(f32(mul(resblocks_2_activations2_2_inv, -23.29808439)))
+blob 25707136 fp16 256 f16(f32(mul(resblocks_2_activations2_2_inv, 41.426299)))
+blob 25707712 fp16 256 f16(f32(mul(resblocks_2_activations2_2_inv, -32.37042703)))
+blob 25708288 fp16 256 f16(f32(mul(resblocks_2_activations2_2_inv, 9.8672466)))
+blob 25708864 fp16 720896 f16(t("hift/resblocks/2/convs2/2/weight"))
+blob 27150720 fp16 256 f16(t("hift/resblocks/2/convs2/2/bias"))
+let up_1_w = t("hift/ups/1/weight")
+blob 27151296 fp16 491520 f16(reshape(permute(reshape(take(up_1_w, 2, [10,5,0,-1,6,1,-1,7,2,-1,8,3,-1,9,4]), [256,128,5,3]),
+  [2,1,0,3]), [640,256,3]))
+blob 28134400 fp16 128 f16(t("hift/ups/1/bias"))
+blob 28134720 fp16 13824 f16(t("hift/source_downs/1/weight"))
+blob 28162432 fp16 128 f16(t("hift/source_downs/1/bias"))
+let source_resblocks_1_activations1_0 = t("hift/source_resblocks/1/activations1/0/alpha")
+let source_resblocks_1_activations1_0_inv = clip(recip(add(f64(source_resblocks_1_activations1_0), 1e-9)), -60000, 60000)
+blob 28162752 fp16 128 f16(f32(div(f64(source_resblocks_1_activations1_0), 3.141592653589793)))
+blob 28163072 fp16 128 f16(f32(mul(source_resblocks_1_activations1_0_inv, -23.29808439)))
+blob 28163392 fp16 128 f16(f32(mul(source_resblocks_1_activations1_0_inv, 41.426299)))
+blob 28163712 fp16 128 f16(f32(mul(source_resblocks_1_activations1_0_inv, -32.37042703)))
+blob 28164032 fp16 128 f16(f32(mul(source_resblocks_1_activations1_0_inv, 9.8672466)))
+blob 28164352 fp16 114688 f16(t("hift/source_resblocks/1/convs1/0/weight"))
+blob 28393792 fp16 128 f16(t("hift/source_resblocks/1/convs1/0/bias"))
+let source_resblocks_1_activations2_0 = t("hift/source_resblocks/1/activations2/0/alpha")
+let source_resblocks_1_activations2_0_inv = clip(recip(add(f64(source_resblocks_1_activations2_0), 1e-9)), -60000, 60000)
+blob 28394112 fp16 128 f16(f32(div(f64(source_resblocks_1_activations2_0), 3.141592653589793)))
+blob 28394432 fp16 128 f16(f32(mul(source_resblocks_1_activations2_0_inv, -23.29808439)))
+blob 28394752 fp16 128 f16(f32(mul(source_resblocks_1_activations2_0_inv, 41.426299)))
+blob 28395072 fp16 128 f16(f32(mul(source_resblocks_1_activations2_0_inv, -32.37042703)))
+blob 28395392 fp16 128 f16(f32(mul(source_resblocks_1_activations2_0_inv, 9.8672466)))
+blob 28395712 fp16 114688 f16(t("hift/source_resblocks/1/convs2/0/weight"))
+blob 28625152 fp16 128 f16(t("hift/source_resblocks/1/convs2/0/bias"))
+let source_resblocks_1_activations1_1 = t("hift/source_resblocks/1/activations1/1/alpha")
+let source_resblocks_1_activations1_1_inv = clip(recip(add(f64(source_resblocks_1_activations1_1), 1e-9)), -60000, 60000)
+blob 28625472 fp16 128 f16(f32(div(f64(source_resblocks_1_activations1_1), 3.141592653589793)))
+blob 28625792 fp16 128 f16(f32(mul(source_resblocks_1_activations1_1_inv, -23.29808439)))
+blob 28626112 fp16 128 f16(f32(mul(source_resblocks_1_activations1_1_inv, 41.426299)))
+blob 28626432 fp16 128 f16(f32(mul(source_resblocks_1_activations1_1_inv, -32.37042703)))
+blob 28626752 fp16 128 f16(f32(mul(source_resblocks_1_activations1_1_inv, 9.8672466)))
+blob 28627072 fp16 114688 f16(t("hift/source_resblocks/1/convs1/1/weight"))
+blob 28856512 fp16 128 f16(t("hift/source_resblocks/1/convs1/1/bias"))
+let source_resblocks_1_activations2_1 = t("hift/source_resblocks/1/activations2/1/alpha")
+let source_resblocks_1_activations2_1_inv = clip(recip(add(f64(source_resblocks_1_activations2_1), 1e-9)), -60000, 60000)
+blob 28856832 fp16 128 f16(f32(div(f64(source_resblocks_1_activations2_1), 3.141592653589793)))
+blob 28857152 fp16 128 f16(f32(mul(source_resblocks_1_activations2_1_inv, -23.29808439)))
+blob 28857472 fp16 128 f16(f32(mul(source_resblocks_1_activations2_1_inv, 41.426299)))
+blob 28857792 fp16 128 f16(f32(mul(source_resblocks_1_activations2_1_inv, -32.37042703)))
+blob 28858112 fp16 128 f16(f32(mul(source_resblocks_1_activations2_1_inv, 9.8672466)))
+blob 28858432 fp16 114688 f16(t("hift/source_resblocks/1/convs2/1/weight"))
+blob 29087872 fp16 128 f16(t("hift/source_resblocks/1/convs2/1/bias"))
+let source_resblocks_1_activations1_2 = t("hift/source_resblocks/1/activations1/2/alpha")
+let source_resblocks_1_activations1_2_inv = clip(recip(add(f64(source_resblocks_1_activations1_2), 1e-9)), -60000, 60000)
+blob 29088192 fp16 128 f16(f32(div(f64(source_resblocks_1_activations1_2), 3.141592653589793)))
+blob 29088512 fp16 128 f16(f32(mul(source_resblocks_1_activations1_2_inv, -23.29808439)))
+blob 29088832 fp16 128 f16(f32(mul(source_resblocks_1_activations1_2_inv, 41.426299)))
+blob 29089152 fp16 128 f16(f32(mul(source_resblocks_1_activations1_2_inv, -32.37042703)))
+blob 29089472 fp16 128 f16(f32(mul(source_resblocks_1_activations1_2_inv, 9.8672466)))
+blob 29089792 fp16 114688 f16(t("hift/source_resblocks/1/convs1/2/weight"))
+blob 29319232 fp16 128 f16(t("hift/source_resblocks/1/convs1/2/bias"))
+let source_resblocks_1_activations2_2 = t("hift/source_resblocks/1/activations2/2/alpha")
+let source_resblocks_1_activations2_2_inv = clip(recip(add(f64(source_resblocks_1_activations2_2), 1e-9)), -60000, 60000)
+blob 29319552 fp16 128 f16(f32(div(f64(source_resblocks_1_activations2_2), 3.141592653589793)))
+blob 29319872 fp16 128 f16(f32(mul(source_resblocks_1_activations2_2_inv, -23.29808439)))
+blob 29320192 fp16 128 f16(f32(mul(source_resblocks_1_activations2_2_inv, 41.426299)))
+blob 29320512 fp16 128 f16(f32(mul(source_resblocks_1_activations2_2_inv, -32.37042703)))
+blob 29320832 fp16 128 f16(f32(mul(source_resblocks_1_activations2_2_inv, 9.8672466)))
+blob 29321152 fp16 114688 f16(t("hift/source_resblocks/1/convs2/2/weight"))
+blob 29550592 fp16 128 f16(t("hift/source_resblocks/1/convs2/2/bias"))
+let resblocks_3_activations1_0 = t("hift/resblocks/3/activations1/0/alpha")
+let resblocks_3_activations1_0_inv = clip(recip(add(f64(resblocks_3_activations1_0), 1e-9)), -60000, 60000)
+blob 29550912 fp16 128 f16(f32(div(f64(resblocks_3_activations1_0), 3.141592653589793)))
+blob 29551232 fp16 128 f16(f32(mul(resblocks_3_activations1_0_inv, -23.29808439)))
+blob 29551552 fp16 128 f16(f32(mul(resblocks_3_activations1_0_inv, 41.426299)))
+blob 29551872 fp16 128 f16(f32(mul(resblocks_3_activations1_0_inv, -32.37042703)))
+blob 29552192 fp16 128 f16(f32(mul(resblocks_3_activations1_0_inv, 9.8672466)))
+blob 29552512 fp16 49152 f16(t("hift/resblocks/3/convs1/0/weight"))
+blob 29650880 fp16 128 f16(t("hift/resblocks/3/convs1/0/bias"))
+let resblocks_3_activations2_0 = t("hift/resblocks/3/activations2/0/alpha")
+let resblocks_3_activations2_0_inv = clip(recip(add(f64(resblocks_3_activations2_0), 1e-9)), -60000, 60000)
+blob 29651200 fp16 128 f16(f32(div(f64(resblocks_3_activations2_0), 3.141592653589793)))
+blob 29651520 fp16 128 f16(f32(mul(resblocks_3_activations2_0_inv, -23.29808439)))
+blob 29651840 fp16 128 f16(f32(mul(resblocks_3_activations2_0_inv, 41.426299)))
+blob 29652160 fp16 128 f16(f32(mul(resblocks_3_activations2_0_inv, -32.37042703)))
+blob 29652480 fp16 128 f16(f32(mul(resblocks_3_activations2_0_inv, 9.8672466)))
+blob 29652800 fp16 49152 f16(t("hift/resblocks/3/convs2/0/weight"))
+blob 29751168 fp16 128 f16(t("hift/resblocks/3/convs2/0/bias"))
+let resblocks_3_activations1_1 = t("hift/resblocks/3/activations1/1/alpha")
+let resblocks_3_activations1_1_inv = clip(recip(add(f64(resblocks_3_activations1_1), 1e-9)), -60000, 60000)
+blob 29751488 fp16 128 f16(f32(div(f64(resblocks_3_activations1_1), 3.141592653589793)))
+blob 29751808 fp16 128 f16(f32(mul(resblocks_3_activations1_1_inv, -23.29808439)))
+blob 29752128 fp16 128 f16(f32(mul(resblocks_3_activations1_1_inv, 41.426299)))
+blob 29752448 fp16 128 f16(f32(mul(resblocks_3_activations1_1_inv, -32.37042703)))
+blob 29752768 fp16 128 f16(f32(mul(resblocks_3_activations1_1_inv, 9.8672466)))
+blob 29753088 fp16 49152 f16(t("hift/resblocks/3/convs1/1/weight"))
+blob 29851456 fp16 128 f16(t("hift/resblocks/3/convs1/1/bias"))
+let resblocks_3_activations2_1 = t("hift/resblocks/3/activations2/1/alpha")
+let resblocks_3_activations2_1_inv = clip(recip(add(f64(resblocks_3_activations2_1), 1e-9)), -60000, 60000)
+blob 29851776 fp16 128 f16(f32(div(f64(resblocks_3_activations2_1), 3.141592653589793)))
+blob 29852096 fp16 128 f16(f32(mul(resblocks_3_activations2_1_inv, -23.29808439)))
+blob 29852416 fp16 128 f16(f32(mul(resblocks_3_activations2_1_inv, 41.426299)))
+blob 29852736 fp16 128 f16(f32(mul(resblocks_3_activations2_1_inv, -32.37042703)))
+blob 29853056 fp16 128 f16(f32(mul(resblocks_3_activations2_1_inv, 9.8672466)))
+blob 29853376 fp16 49152 f16(t("hift/resblocks/3/convs2/1/weight"))
+blob 29951744 fp16 128 f16(t("hift/resblocks/3/convs2/1/bias"))
+let resblocks_3_activations1_2 = t("hift/resblocks/3/activations1/2/alpha")
+let resblocks_3_activations1_2_inv = clip(recip(add(f64(resblocks_3_activations1_2), 1e-9)), -60000, 60000)
+blob 29952064 fp16 128 f16(f32(div(f64(resblocks_3_activations1_2), 3.141592653589793)))
+blob 29952384 fp16 128 f16(f32(mul(resblocks_3_activations1_2_inv, -23.29808439)))
+blob 29952704 fp16 128 f16(f32(mul(resblocks_3_activations1_2_inv, 41.426299)))
+blob 29953024 fp16 128 f16(f32(mul(resblocks_3_activations1_2_inv, -32.37042703)))
+blob 29953344 fp16 128 f16(f32(mul(resblocks_3_activations1_2_inv, 9.8672466)))
+blob 29953664 fp16 49152 f16(t("hift/resblocks/3/convs1/2/weight"))
+blob 30052032 fp16 128 f16(t("hift/resblocks/3/convs1/2/bias"))
+let resblocks_3_activations2_2 = t("hift/resblocks/3/activations2/2/alpha")
+let resblocks_3_activations2_2_inv = clip(recip(add(f64(resblocks_3_activations2_2), 1e-9)), -60000, 60000)
+blob 30052352 fp16 128 f16(f32(div(f64(resblocks_3_activations2_2), 3.141592653589793)))
+blob 30052672 fp16 128 f16(f32(mul(resblocks_3_activations2_2_inv, -23.29808439)))
+blob 30052992 fp16 128 f16(f32(mul(resblocks_3_activations2_2_inv, 41.426299)))
+blob 30053312 fp16 128 f16(f32(mul(resblocks_3_activations2_2_inv, -32.37042703)))
+blob 30053632 fp16 128 f16(f32(mul(resblocks_3_activations2_2_inv, 9.8672466)))
+blob 30053952 fp16 49152 f16(t("hift/resblocks/3/convs2/2/weight"))
+blob 30152320 fp16 128 f16(t("hift/resblocks/3/convs2/2/bias"))
+let resblocks_4_activations1_0 = t("hift/resblocks/4/activations1/0/alpha")
+let resblocks_4_activations1_0_inv = clip(recip(add(f64(resblocks_4_activations1_0), 1e-9)), -60000, 60000)
+blob 30152640 fp16 128 f16(f32(div(f64(resblocks_4_activations1_0), 3.141592653589793)))
+blob 30152960 fp16 128 f16(f32(mul(resblocks_4_activations1_0_inv, -23.29808439)))
+blob 30153280 fp16 128 f16(f32(mul(resblocks_4_activations1_0_inv, 41.426299)))
+blob 30153600 fp16 128 f16(f32(mul(resblocks_4_activations1_0_inv, -32.37042703)))
+blob 30153920 fp16 128 f16(f32(mul(resblocks_4_activations1_0_inv, 9.8672466)))
+blob 30154240 fp16 114688 f16(t("hift/resblocks/4/convs1/0/weight"))
+blob 30383680 fp16 128 f16(t("hift/resblocks/4/convs1/0/bias"))
+let resblocks_4_activations2_0 = t("hift/resblocks/4/activations2/0/alpha")
+let resblocks_4_activations2_0_inv = clip(recip(add(f64(resblocks_4_activations2_0), 1e-9)), -60000, 60000)
+blob 30384000 fp16 128 f16(f32(div(f64(resblocks_4_activations2_0), 3.141592653589793)))
+blob 30384320 fp16 128 f16(f32(mul(resblocks_4_activations2_0_inv, -23.29808439)))
+blob 30384640 fp16 128 f16(f32(mul(resblocks_4_activations2_0_inv, 41.426299)))
+blob 30384960 fp16 128 f16(f32(mul(resblocks_4_activations2_0_inv, -32.37042703)))
+blob 30385280 fp16 128 f16(f32(mul(resblocks_4_activations2_0_inv, 9.8672466)))
+blob 30385600 fp16 114688 f16(t("hift/resblocks/4/convs2/0/weight"))
+blob 30615040 fp16 128 f16(t("hift/resblocks/4/convs2/0/bias"))
+let resblocks_4_activations1_1 = t("hift/resblocks/4/activations1/1/alpha")
+let resblocks_4_activations1_1_inv = clip(recip(add(f64(resblocks_4_activations1_1), 1e-9)), -60000, 60000)
+blob 30615360 fp16 128 f16(f32(div(f64(resblocks_4_activations1_1), 3.141592653589793)))
+blob 30615680 fp16 128 f16(f32(mul(resblocks_4_activations1_1_inv, -23.29808439)))
+blob 30616000 fp16 128 f16(f32(mul(resblocks_4_activations1_1_inv, 41.426299)))
+blob 30616320 fp16 128 f16(f32(mul(resblocks_4_activations1_1_inv, -32.37042703)))
+blob 30616640 fp16 128 f16(f32(mul(resblocks_4_activations1_1_inv, 9.8672466)))
+blob 30616960 fp16 114688 f16(t("hift/resblocks/4/convs1/1/weight"))
+blob 30846400 fp16 128 f16(t("hift/resblocks/4/convs1/1/bias"))
+let resblocks_4_activations2_1 = t("hift/resblocks/4/activations2/1/alpha")
+let resblocks_4_activations2_1_inv = clip(recip(add(f64(resblocks_4_activations2_1), 1e-9)), -60000, 60000)
+blob 30846720 fp16 128 f16(f32(div(f64(resblocks_4_activations2_1), 3.141592653589793)))
+blob 30847040 fp16 128 f16(f32(mul(resblocks_4_activations2_1_inv, -23.29808439)))
+blob 30847360 fp16 128 f16(f32(mul(resblocks_4_activations2_1_inv, 41.426299)))
+blob 30847680 fp16 128 f16(f32(mul(resblocks_4_activations2_1_inv, -32.37042703)))
+blob 30848000 fp16 128 f16(f32(mul(resblocks_4_activations2_1_inv, 9.8672466)))
+blob 30848320 fp16 114688 f16(t("hift/resblocks/4/convs2/1/weight"))
+blob 31077760 fp16 128 f16(t("hift/resblocks/4/convs2/1/bias"))
+let resblocks_4_activations1_2 = t("hift/resblocks/4/activations1/2/alpha")
+let resblocks_4_activations1_2_inv = clip(recip(add(f64(resblocks_4_activations1_2), 1e-9)), -60000, 60000)
+blob 31078080 fp16 128 f16(f32(div(f64(resblocks_4_activations1_2), 3.141592653589793)))
+blob 31078400 fp16 128 f16(f32(mul(resblocks_4_activations1_2_inv, -23.29808439)))
+blob 31078720 fp16 128 f16(f32(mul(resblocks_4_activations1_2_inv, 41.426299)))
+blob 31079040 fp16 128 f16(f32(mul(resblocks_4_activations1_2_inv, -32.37042703)))
+blob 31079360 fp16 128 f16(f32(mul(resblocks_4_activations1_2_inv, 9.8672466)))
+blob 31079680 fp16 114688 f16(t("hift/resblocks/4/convs1/2/weight"))
+blob 31309120 fp16 128 f16(t("hift/resblocks/4/convs1/2/bias"))
+let resblocks_4_activations2_2 = t("hift/resblocks/4/activations2/2/alpha")
+let resblocks_4_activations2_2_inv = clip(recip(add(f64(resblocks_4_activations2_2), 1e-9)), -60000, 60000)
+blob 31309440 fp16 128 f16(f32(div(f64(resblocks_4_activations2_2), 3.141592653589793)))
+blob 31309760 fp16 128 f16(f32(mul(resblocks_4_activations2_2_inv, -23.29808439)))
+blob 31310080 fp16 128 f16(f32(mul(resblocks_4_activations2_2_inv, 41.426299)))
+blob 31310400 fp16 128 f16(f32(mul(resblocks_4_activations2_2_inv, -32.37042703)))
+blob 31310720 fp16 128 f16(f32(mul(resblocks_4_activations2_2_inv, 9.8672466)))
+blob 31311040 fp16 114688 f16(t("hift/resblocks/4/convs2/2/weight"))
+blob 31540480 fp16 128 f16(t("hift/resblocks/4/convs2/2/bias"))
+let resblocks_5_activations1_0 = t("hift/resblocks/5/activations1/0/alpha")
+let resblocks_5_activations1_0_inv = clip(recip(add(f64(resblocks_5_activations1_0), 1e-9)), -60000, 60000)
+blob 31540800 fp16 128 f16(f32(div(f64(resblocks_5_activations1_0), 3.141592653589793)))
+blob 31541120 fp16 128 f16(f32(mul(resblocks_5_activations1_0_inv, -23.29808439)))
+blob 31541440 fp16 128 f16(f32(mul(resblocks_5_activations1_0_inv, 41.426299)))
+blob 31541760 fp16 128 f16(f32(mul(resblocks_5_activations1_0_inv, -32.37042703)))
+blob 31542080 fp16 128 f16(f32(mul(resblocks_5_activations1_0_inv, 9.8672466)))
+blob 31542400 fp16 180224 f16(t("hift/resblocks/5/convs1/0/weight"))
+blob 31902912 fp16 128 f16(t("hift/resblocks/5/convs1/0/bias"))
+let resblocks_5_activations2_0 = t("hift/resblocks/5/activations2/0/alpha")
+let resblocks_5_activations2_0_inv = clip(recip(add(f64(resblocks_5_activations2_0), 1e-9)), -60000, 60000)
+blob 31903232 fp16 128 f16(f32(div(f64(resblocks_5_activations2_0), 3.141592653589793)))
+blob 31903552 fp16 128 f16(f32(mul(resblocks_5_activations2_0_inv, -23.29808439)))
+blob 31903872 fp16 128 f16(f32(mul(resblocks_5_activations2_0_inv, 41.426299)))
+blob 31904192 fp16 128 f16(f32(mul(resblocks_5_activations2_0_inv, -32.37042703)))
+blob 31904512 fp16 128 f16(f32(mul(resblocks_5_activations2_0_inv, 9.8672466)))
+blob 31904832 fp16 180224 f16(t("hift/resblocks/5/convs2/0/weight"))
+blob 32265344 fp16 128 f16(t("hift/resblocks/5/convs2/0/bias"))
+let resblocks_5_activations1_1 = t("hift/resblocks/5/activations1/1/alpha")
+let resblocks_5_activations1_1_inv = clip(recip(add(f64(resblocks_5_activations1_1), 1e-9)), -60000, 60000)
+blob 32265664 fp16 128 f16(f32(div(f64(resblocks_5_activations1_1), 3.141592653589793)))
+blob 32265984 fp16 128 f16(f32(mul(resblocks_5_activations1_1_inv, -23.29808439)))
+blob 32266304 fp16 128 f16(f32(mul(resblocks_5_activations1_1_inv, 41.426299)))
+blob 32266624 fp16 128 f16(f32(mul(resblocks_5_activations1_1_inv, -32.37042703)))
+blob 32266944 fp16 128 f16(f32(mul(resblocks_5_activations1_1_inv, 9.8672466)))
+blob 32267264 fp16 180224 f16(t("hift/resblocks/5/convs1/1/weight"))
+blob 32627776 fp16 128 f16(t("hift/resblocks/5/convs1/1/bias"))
+let resblocks_5_activations2_1 = t("hift/resblocks/5/activations2/1/alpha")
+let resblocks_5_activations2_1_inv = clip(recip(add(f64(resblocks_5_activations2_1), 1e-9)), -60000, 60000)
+blob 32628096 fp16 128 f16(f32(div(f64(resblocks_5_activations2_1), 3.141592653589793)))
+blob 32628416 fp16 128 f16(f32(mul(resblocks_5_activations2_1_inv, -23.29808439)))
+blob 32628736 fp16 128 f16(f32(mul(resblocks_5_activations2_1_inv, 41.426299)))
+blob 32629056 fp16 128 f16(f32(mul(resblocks_5_activations2_1_inv, -32.37042703)))
+blob 32629376 fp16 128 f16(f32(mul(resblocks_5_activations2_1_inv, 9.8672466)))
+blob 32629696 fp16 180224 f16(t("hift/resblocks/5/convs2/1/weight"))
+blob 32990208 fp16 128 f16(t("hift/resblocks/5/convs2/1/bias"))
+let resblocks_5_activations1_2 = t("hift/resblocks/5/activations1/2/alpha")
+let resblocks_5_activations1_2_inv = clip(recip(add(f64(resblocks_5_activations1_2), 1e-9)), -60000, 60000)
+blob 32990528 fp16 128 f16(f32(div(f64(resblocks_5_activations1_2), 3.141592653589793)))
+blob 32990848 fp16 128 f16(f32(mul(resblocks_5_activations1_2_inv, -23.29808439)))
+blob 32991168 fp16 128 f16(f32(mul(resblocks_5_activations1_2_inv, 41.426299)))
+blob 32991488 fp16 128 f16(f32(mul(resblocks_5_activations1_2_inv, -32.37042703)))
+blob 32991808 fp16 128 f16(f32(mul(resblocks_5_activations1_2_inv, 9.8672466)))
+blob 32992128 fp16 180224 f16(t("hift/resblocks/5/convs1/2/weight"))
+blob 33352640 fp16 128 f16(t("hift/resblocks/5/convs1/2/bias"))
+let resblocks_5_activations2_2 = t("hift/resblocks/5/activations2/2/alpha")
+let resblocks_5_activations2_2_inv = clip(recip(add(f64(resblocks_5_activations2_2), 1e-9)), -60000, 60000)
+blob 33352960 fp16 128 f16(f32(div(f64(resblocks_5_activations2_2), 3.141592653589793)))
+blob 33353280 fp16 128 f16(f32(mul(resblocks_5_activations2_2_inv, -23.29808439)))
+blob 33353600 fp16 128 f16(f32(mul(resblocks_5_activations2_2_inv, 41.426299)))
+blob 33353920 fp16 128 f16(f32(mul(resblocks_5_activations2_2_inv, -32.37042703)))
+blob 33354240 fp16 128 f16(f32(mul(resblocks_5_activations2_2_inv, 9.8672466)))
+blob 33354560 fp16 180224 f16(t("hift/resblocks/5/convs2/2/weight"))
+blob 33715072 fp16 128 f16(t("hift/resblocks/5/convs2/2/bias"))
+let up_2_w = t("hift/ups/2/weight")
+blob 33715392 fp16 73728 f16(reshape(permute(reshape(take(up_2_w, 2, [6,3,0,-1,4,1,-1,5,2]), [128,64,3,3]),
+  [2,1,0,3]), [192,128,3]))
+blob 33862912 fp16 64 f16(t("hift/ups/2/bias"))
+blob 33863104 fp16 1152 f16(t("hift/source_downs/2/weight"))
+blob 33865472 fp16 64 f16(t("hift/source_downs/2/bias"))
+let source_resblocks_2_activations1_0 = t("hift/source_resblocks/2/activations1/0/alpha")
+let source_resblocks_2_activations1_0_inv = clip(recip(add(f64(source_resblocks_2_activations1_0), 1e-9)), -60000, 60000)
+blob 33865664 fp16 64 f16(f32(div(f64(source_resblocks_2_activations1_0), 3.141592653589793)))
+blob 33865856 fp16 64 f16(f32(mul(source_resblocks_2_activations1_0_inv, -23.29808439)))
+blob 33866048 fp16 64 f16(f32(mul(source_resblocks_2_activations1_0_inv, 41.426299)))
+blob 33866240 fp16 64 f16(f32(mul(source_resblocks_2_activations1_0_inv, -32.37042703)))
+blob 33866432 fp16 64 f16(f32(mul(source_resblocks_2_activations1_0_inv, 9.8672466)))
+blob 33866624 fp16 45056 f16(t("hift/source_resblocks/2/convs1/0/weight"))
+blob 33956800 fp16 64 f16(t("hift/source_resblocks/2/convs1/0/bias"))
+let source_resblocks_2_activations2_0 = t("hift/source_resblocks/2/activations2/0/alpha")
+let source_resblocks_2_activations2_0_inv = clip(recip(add(f64(source_resblocks_2_activations2_0), 1e-9)), -60000, 60000)
+blob 33956992 fp16 64 f16(f32(div(f64(source_resblocks_2_activations2_0), 3.141592653589793)))
+blob 33957184 fp16 64 f16(f32(mul(source_resblocks_2_activations2_0_inv, -23.29808439)))
+blob 33957376 fp16 64 f16(f32(mul(source_resblocks_2_activations2_0_inv, 41.426299)))
+blob 33957568 fp16 64 f16(f32(mul(source_resblocks_2_activations2_0_inv, -32.37042703)))
+blob 33957760 fp16 64 f16(f32(mul(source_resblocks_2_activations2_0_inv, 9.8672466)))
+blob 33957952 fp16 45056 f16(t("hift/source_resblocks/2/convs2/0/weight"))
+blob 34048128 fp16 64 f16(t("hift/source_resblocks/2/convs2/0/bias"))
+let source_resblocks_2_activations1_1 = t("hift/source_resblocks/2/activations1/1/alpha")
+let source_resblocks_2_activations1_1_inv = clip(recip(add(f64(source_resblocks_2_activations1_1), 1e-9)), -60000, 60000)
+blob 34048320 fp16 64 f16(f32(div(f64(source_resblocks_2_activations1_1), 3.141592653589793)))
+blob 34048512 fp16 64 f16(f32(mul(source_resblocks_2_activations1_1_inv, -23.29808439)))
+blob 34048704 fp16 64 f16(f32(mul(source_resblocks_2_activations1_1_inv, 41.426299)))
+blob 34048896 fp16 64 f16(f32(mul(source_resblocks_2_activations1_1_inv, -32.37042703)))
+blob 34049088 fp16 64 f16(f32(mul(source_resblocks_2_activations1_1_inv, 9.8672466)))
+blob 34049280 fp16 45056 f16(t("hift/source_resblocks/2/convs1/1/weight"))
+blob 34139456 fp16 64 f16(t("hift/source_resblocks/2/convs1/1/bias"))
+let source_resblocks_2_activations2_1 = t("hift/source_resblocks/2/activations2/1/alpha")
+let source_resblocks_2_activations2_1_inv = clip(recip(add(f64(source_resblocks_2_activations2_1), 1e-9)), -60000, 60000)
+blob 34139648 fp16 64 f16(f32(div(f64(source_resblocks_2_activations2_1), 3.141592653589793)))
+blob 34139840 fp16 64 f16(f32(mul(source_resblocks_2_activations2_1_inv, -23.29808439)))
+blob 34140032 fp16 64 f16(f32(mul(source_resblocks_2_activations2_1_inv, 41.426299)))
+blob 34140224 fp16 64 f16(f32(mul(source_resblocks_2_activations2_1_inv, -32.37042703)))
+blob 34140416 fp16 64 f16(f32(mul(source_resblocks_2_activations2_1_inv, 9.8672466)))
+blob 34140608 fp16 45056 f16(t("hift/source_resblocks/2/convs2/1/weight"))
+blob 34230784 fp16 64 f16(t("hift/source_resblocks/2/convs2/1/bias"))
+let source_resblocks_2_activations1_2 = t("hift/source_resblocks/2/activations1/2/alpha")
+let source_resblocks_2_activations1_2_inv = clip(recip(add(f64(source_resblocks_2_activations1_2), 1e-9)), -60000, 60000)
+blob 34230976 fp16 64 f16(f32(div(f64(source_resblocks_2_activations1_2), 3.141592653589793)))
+blob 34231168 fp16 64 f16(f32(mul(source_resblocks_2_activations1_2_inv, -23.29808439)))
+blob 34231360 fp16 64 f16(f32(mul(source_resblocks_2_activations1_2_inv, 41.426299)))
+blob 34231552 fp16 64 f16(f32(mul(source_resblocks_2_activations1_2_inv, -32.37042703)))
+blob 34231744 fp16 64 f16(f32(mul(source_resblocks_2_activations1_2_inv, 9.8672466)))
+blob 34231936 fp16 45056 f16(t("hift/source_resblocks/2/convs1/2/weight"))
+blob 34322112 fp16 64 f16(t("hift/source_resblocks/2/convs1/2/bias"))
+let source_resblocks_2_activations2_2 = t("hift/source_resblocks/2/activations2/2/alpha")
+let source_resblocks_2_activations2_2_inv = clip(recip(add(f64(source_resblocks_2_activations2_2), 1e-9)), -60000, 60000)
+blob 34322304 fp16 64 f16(f32(div(f64(source_resblocks_2_activations2_2), 3.141592653589793)))
+blob 34322496 fp16 64 f16(f32(mul(source_resblocks_2_activations2_2_inv, -23.29808439)))
+blob 34322688 fp16 64 f16(f32(mul(source_resblocks_2_activations2_2_inv, 41.426299)))
+blob 34322880 fp16 64 f16(f32(mul(source_resblocks_2_activations2_2_inv, -32.37042703)))
+blob 34323072 fp16 64 f16(f32(mul(source_resblocks_2_activations2_2_inv, 9.8672466)))
+blob 34323264 fp16 45056 f16(t("hift/source_resblocks/2/convs2/2/weight"))
+blob 34413440 fp16 64 f16(t("hift/source_resblocks/2/convs2/2/bias"))
+let resblocks_6_activations1_0 = t("hift/resblocks/6/activations1/0/alpha")
+let resblocks_6_activations1_0_inv = clip(recip(add(f64(resblocks_6_activations1_0), 1e-9)), -60000, 60000)
+blob 34413632 fp16 64 f16(f32(div(f64(resblocks_6_activations1_0), 3.141592653589793)))
+blob 34413824 fp16 64 f16(f32(mul(resblocks_6_activations1_0_inv, -23.29808439)))
+blob 34414016 fp16 64 f16(f32(mul(resblocks_6_activations1_0_inv, 41.426299)))
+blob 34414208 fp16 64 f16(f32(mul(resblocks_6_activations1_0_inv, -32.37042703)))
+blob 34414400 fp16 64 f16(f32(mul(resblocks_6_activations1_0_inv, 9.8672466)))
+blob 34414592 fp16 12288 f16(t("hift/resblocks/6/convs1/0/weight"))
+blob 34439232 fp16 64 f16(t("hift/resblocks/6/convs1/0/bias"))
+let resblocks_6_activations2_0 = t("hift/resblocks/6/activations2/0/alpha")
+let resblocks_6_activations2_0_inv = clip(recip(add(f64(resblocks_6_activations2_0), 1e-9)), -60000, 60000)
+blob 34439424 fp16 64 f16(f32(div(f64(resblocks_6_activations2_0), 3.141592653589793)))
+blob 34439616 fp16 64 f16(f32(mul(resblocks_6_activations2_0_inv, -23.29808439)))
+blob 34439808 fp16 64 f16(f32(mul(resblocks_6_activations2_0_inv, 41.426299)))
+blob 34440000 fp16 64 f16(f32(mul(resblocks_6_activations2_0_inv, -32.37042703)))
+blob 34440192 fp16 64 f16(f32(mul(resblocks_6_activations2_0_inv, 9.8672466)))
+blob 34440384 fp16 12288 f16(t("hift/resblocks/6/convs2/0/weight"))
+blob 34465024 fp16 64 f16(t("hift/resblocks/6/convs2/0/bias"))
+let resblocks_6_activations1_1 = t("hift/resblocks/6/activations1/1/alpha")
+let resblocks_6_activations1_1_inv = clip(recip(add(f64(resblocks_6_activations1_1), 1e-9)), -60000, 60000)
+blob 34465216 fp16 64 f16(f32(div(f64(resblocks_6_activations1_1), 3.141592653589793)))
+blob 34465408 fp16 64 f16(f32(mul(resblocks_6_activations1_1_inv, -23.29808439)))
+blob 34465600 fp16 64 f16(f32(mul(resblocks_6_activations1_1_inv, 41.426299)))
+blob 34465792 fp16 64 f16(f32(mul(resblocks_6_activations1_1_inv, -32.37042703)))
+blob 34465984 fp16 64 f16(f32(mul(resblocks_6_activations1_1_inv, 9.8672466)))
+blob 34466176 fp16 12288 f16(t("hift/resblocks/6/convs1/1/weight"))
+blob 34490816 fp16 64 f16(t("hift/resblocks/6/convs1/1/bias"))
+let resblocks_6_activations2_1 = t("hift/resblocks/6/activations2/1/alpha")
+let resblocks_6_activations2_1_inv = clip(recip(add(f64(resblocks_6_activations2_1), 1e-9)), -60000, 60000)
+blob 34491008 fp16 64 f16(f32(div(f64(resblocks_6_activations2_1), 3.141592653589793)))
+blob 34491200 fp16 64 f16(f32(mul(resblocks_6_activations2_1_inv, -23.29808439)))
+blob 34491392 fp16 64 f16(f32(mul(resblocks_6_activations2_1_inv, 41.426299)))
+blob 34491584 fp16 64 f16(f32(mul(resblocks_6_activations2_1_inv, -32.37042703)))
+blob 34491776 fp16 64 f16(f32(mul(resblocks_6_activations2_1_inv, 9.8672466)))
+blob 34491968 fp16 12288 f16(t("hift/resblocks/6/convs2/1/weight"))
+blob 34516608 fp16 64 f16(t("hift/resblocks/6/convs2/1/bias"))
+let resblocks_6_activations1_2 = t("hift/resblocks/6/activations1/2/alpha")
+let resblocks_6_activations1_2_inv = clip(recip(add(f64(resblocks_6_activations1_2), 1e-9)), -60000, 60000)
+blob 34516800 fp16 64 f16(f32(div(f64(resblocks_6_activations1_2), 3.141592653589793)))
+blob 34516992 fp16 64 f16(f32(mul(resblocks_6_activations1_2_inv, -23.29808439)))
+blob 34517184 fp16 64 f16(f32(mul(resblocks_6_activations1_2_inv, 41.426299)))
+blob 34517376 fp16 64 f16(f32(mul(resblocks_6_activations1_2_inv, -32.37042703)))
+blob 34517568 fp16 64 f16(f32(mul(resblocks_6_activations1_2_inv, 9.8672466)))
+blob 34517760 fp16 12288 f16(t("hift/resblocks/6/convs1/2/weight"))
+blob 34542400 fp16 64 f16(t("hift/resblocks/6/convs1/2/bias"))
+let resblocks_6_activations2_2 = t("hift/resblocks/6/activations2/2/alpha")
+let resblocks_6_activations2_2_inv = clip(recip(add(f64(resblocks_6_activations2_2), 1e-9)), -60000, 60000)
+blob 34542592 fp16 64 f16(f32(div(f64(resblocks_6_activations2_2), 3.141592653589793)))
+blob 34542784 fp16 64 f16(f32(mul(resblocks_6_activations2_2_inv, -23.29808439)))
+blob 34542976 fp16 64 f16(f32(mul(resblocks_6_activations2_2_inv, 41.426299)))
+blob 34543168 fp16 64 f16(f32(mul(resblocks_6_activations2_2_inv, -32.37042703)))
+blob 34543360 fp16 64 f16(f32(mul(resblocks_6_activations2_2_inv, 9.8672466)))
+blob 34543552 fp16 12288 f16(t("hift/resblocks/6/convs2/2/weight"))
+blob 34568192 fp16 64 f16(t("hift/resblocks/6/convs2/2/bias"))
+let resblocks_7_activations1_0 = t("hift/resblocks/7/activations1/0/alpha")
+let resblocks_7_activations1_0_inv = clip(recip(add(f64(resblocks_7_activations1_0), 1e-9)), -60000, 60000)
+blob 34568384 fp16 64 f16(f32(div(f64(resblocks_7_activations1_0), 3.141592653589793)))
+blob 34568576 fp16 64 f16(f32(mul(resblocks_7_activations1_0_inv, -23.29808439)))
+blob 34568768 fp16 64 f16(f32(mul(resblocks_7_activations1_0_inv, 41.426299)))
+blob 34568960 fp16 64 f16(f32(mul(resblocks_7_activations1_0_inv, -32.37042703)))
+blob 34569152 fp16 64 f16(f32(mul(resblocks_7_activations1_0_inv, 9.8672466)))
+blob 34569344 fp16 28672 f16(t("hift/resblocks/7/convs1/0/weight"))
+blob 34626752 fp16 64 f16(t("hift/resblocks/7/convs1/0/bias"))
+let resblocks_7_activations2_0 = t("hift/resblocks/7/activations2/0/alpha")
+let resblocks_7_activations2_0_inv = clip(recip(add(f64(resblocks_7_activations2_0), 1e-9)), -60000, 60000)
+blob 34626944 fp16 64 f16(f32(div(f64(resblocks_7_activations2_0), 3.141592653589793)))
+blob 34627136 fp16 64 f16(f32(mul(resblocks_7_activations2_0_inv, -23.29808439)))
+blob 34627328 fp16 64 f16(f32(mul(resblocks_7_activations2_0_inv, 41.426299)))
+blob 34627520 fp16 64 f16(f32(mul(resblocks_7_activations2_0_inv, -32.37042703)))
+blob 34627712 fp16 64 f16(f32(mul(resblocks_7_activations2_0_inv, 9.8672466)))
+blob 34627904 fp16 28672 f16(t("hift/resblocks/7/convs2/0/weight"))
+blob 34685312 fp16 64 f16(t("hift/resblocks/7/convs2/0/bias"))
+let resblocks_7_activations1_1 = t("hift/resblocks/7/activations1/1/alpha")
+let resblocks_7_activations1_1_inv = clip(recip(add(f64(resblocks_7_activations1_1), 1e-9)), -60000, 60000)
+blob 34685504 fp16 64 f16(f32(div(f64(resblocks_7_activations1_1), 3.141592653589793)))
+blob 34685696 fp16 64 f16(f32(mul(resblocks_7_activations1_1_inv, -23.29808439)))
+blob 34685888 fp16 64 f16(f32(mul(resblocks_7_activations1_1_inv, 41.426299)))
+blob 34686080 fp16 64 f16(f32(mul(resblocks_7_activations1_1_inv, -32.37042703)))
+blob 34686272 fp16 64 f16(f32(mul(resblocks_7_activations1_1_inv, 9.8672466)))
+blob 34686464 fp16 28672 f16(t("hift/resblocks/7/convs1/1/weight"))
+blob 34743872 fp16 64 f16(t("hift/resblocks/7/convs1/1/bias"))
+let resblocks_7_activations2_1 = t("hift/resblocks/7/activations2/1/alpha")
+let resblocks_7_activations2_1_inv = clip(recip(add(f64(resblocks_7_activations2_1), 1e-9)), -60000, 60000)
+blob 34744064 fp16 64 f16(f32(div(f64(resblocks_7_activations2_1), 3.141592653589793)))
+blob 34744256 fp16 64 f16(f32(mul(resblocks_7_activations2_1_inv, -23.29808439)))
+blob 34744448 fp16 64 f16(f32(mul(resblocks_7_activations2_1_inv, 41.426299)))
+blob 34744640 fp16 64 f16(f32(mul(resblocks_7_activations2_1_inv, -32.37042703)))
+blob 34744832 fp16 64 f16(f32(mul(resblocks_7_activations2_1_inv, 9.8672466)))
+blob 34745024 fp16 28672 f16(t("hift/resblocks/7/convs2/1/weight"))
+blob 34802432 fp16 64 f16(t("hift/resblocks/7/convs2/1/bias"))
+let resblocks_7_activations1_2 = t("hift/resblocks/7/activations1/2/alpha")
+let resblocks_7_activations1_2_inv = clip(recip(add(f64(resblocks_7_activations1_2), 1e-9)), -60000, 60000)
+blob 34802624 fp16 64 f16(f32(div(f64(resblocks_7_activations1_2), 3.141592653589793)))
+blob 34802816 fp16 64 f16(f32(mul(resblocks_7_activations1_2_inv, -23.29808439)))
+blob 34803008 fp16 64 f16(f32(mul(resblocks_7_activations1_2_inv, 41.426299)))
+blob 34803200 fp16 64 f16(f32(mul(resblocks_7_activations1_2_inv, -32.37042703)))
+blob 34803392 fp16 64 f16(f32(mul(resblocks_7_activations1_2_inv, 9.8672466)))
+blob 34803584 fp16 28672 f16(t("hift/resblocks/7/convs1/2/weight"))
+blob 34860992 fp16 64 f16(t("hift/resblocks/7/convs1/2/bias"))
+let resblocks_7_activations2_2 = t("hift/resblocks/7/activations2/2/alpha")
+let resblocks_7_activations2_2_inv = clip(recip(add(f64(resblocks_7_activations2_2), 1e-9)), -60000, 60000)
+blob 34861184 fp16 64 f16(f32(div(f64(resblocks_7_activations2_2), 3.141592653589793)))
+blob 34861376 fp16 64 f16(f32(mul(resblocks_7_activations2_2_inv, -23.29808439)))
+blob 34861568 fp16 64 f16(f32(mul(resblocks_7_activations2_2_inv, 41.426299)))
+blob 34861760 fp16 64 f16(f32(mul(resblocks_7_activations2_2_inv, -32.37042703)))
+blob 34861952 fp16 64 f16(f32(mul(resblocks_7_activations2_2_inv, 9.8672466)))
+blob 34862144 fp16 28672 f16(t("hift/resblocks/7/convs2/2/weight"))
+blob 34919552 fp16 64 f16(t("hift/resblocks/7/convs2/2/bias"))
+let resblocks_8_activations1_0 = t("hift/resblocks/8/activations1/0/alpha")
+let resblocks_8_activations1_0_inv = clip(recip(add(f64(resblocks_8_activations1_0), 1e-9)), -60000, 60000)
+blob 34919744 fp16 64 f16(f32(div(f64(resblocks_8_activations1_0), 3.141592653589793)))
+blob 34919936 fp16 64 f16(f32(mul(resblocks_8_activations1_0_inv, -23.29808439)))
+blob 34920128 fp16 64 f16(f32(mul(resblocks_8_activations1_0_inv, 41.426299)))
+blob 34920320 fp16 64 f16(f32(mul(resblocks_8_activations1_0_inv, -32.37042703)))
+blob 34920512 fp16 64 f16(f32(mul(resblocks_8_activations1_0_inv, 9.8672466)))
+blob 34920704 fp16 45056 f16(t("hift/resblocks/8/convs1/0/weight"))
+blob 35010880 fp16 64 f16(t("hift/resblocks/8/convs1/0/bias"))
+let resblocks_8_activations2_0 = t("hift/resblocks/8/activations2/0/alpha")
+let resblocks_8_activations2_0_inv = clip(recip(add(f64(resblocks_8_activations2_0), 1e-9)), -60000, 60000)
+blob 35011072 fp16 64 f16(f32(div(f64(resblocks_8_activations2_0), 3.141592653589793)))
+blob 35011264 fp16 64 f16(f32(mul(resblocks_8_activations2_0_inv, -23.29808439)))
+blob 35011456 fp16 64 f16(f32(mul(resblocks_8_activations2_0_inv, 41.426299)))
+blob 35011648 fp16 64 f16(f32(mul(resblocks_8_activations2_0_inv, -32.37042703)))
+blob 35011840 fp16 64 f16(f32(mul(resblocks_8_activations2_0_inv, 9.8672466)))
+blob 35012032 fp16 45056 f16(t("hift/resblocks/8/convs2/0/weight"))
+blob 35102208 fp16 64 f16(t("hift/resblocks/8/convs2/0/bias"))
+let resblocks_8_activations1_1 = t("hift/resblocks/8/activations1/1/alpha")
+let resblocks_8_activations1_1_inv = clip(recip(add(f64(resblocks_8_activations1_1), 1e-9)), -60000, 60000)
+blob 35102400 fp16 64 f16(f32(div(f64(resblocks_8_activations1_1), 3.141592653589793)))
+blob 35102592 fp16 64 f16(f32(mul(resblocks_8_activations1_1_inv, -23.29808439)))
+blob 35102784 fp16 64 f16(f32(mul(resblocks_8_activations1_1_inv, 41.426299)))
+blob 35102976 fp16 64 f16(f32(mul(resblocks_8_activations1_1_inv, -32.37042703)))
+blob 35103168 fp16 64 f16(f32(mul(resblocks_8_activations1_1_inv, 9.8672466)))
+blob 35103360 fp16 45056 f16(t("hift/resblocks/8/convs1/1/weight"))
+blob 35193536 fp16 64 f16(t("hift/resblocks/8/convs1/1/bias"))
+let resblocks_8_activations2_1 = t("hift/resblocks/8/activations2/1/alpha")
+let resblocks_8_activations2_1_inv = clip(recip(add(f64(resblocks_8_activations2_1), 1e-9)), -60000, 60000)
+blob 35193728 fp16 64 f16(f32(div(f64(resblocks_8_activations2_1), 3.141592653589793)))
+blob 35193920 fp16 64 f16(f32(mul(resblocks_8_activations2_1_inv, -23.29808439)))
+blob 35194112 fp16 64 f16(f32(mul(resblocks_8_activations2_1_inv, 41.426299)))
+blob 35194304 fp16 64 f16(f32(mul(resblocks_8_activations2_1_inv, -32.37042703)))
+blob 35194496 fp16 64 f16(f32(mul(resblocks_8_activations2_1_inv, 9.8672466)))
+blob 35194688 fp16 45056 f16(t("hift/resblocks/8/convs2/1/weight"))
+blob 35284864 fp16 64 f16(t("hift/resblocks/8/convs2/1/bias"))
+let resblocks_8_activations1_2 = t("hift/resblocks/8/activations1/2/alpha")
+let resblocks_8_activations1_2_inv = clip(recip(add(f64(resblocks_8_activations1_2), 1e-9)), -60000, 60000)
+blob 35285056 fp16 64 f16(f32(div(f64(resblocks_8_activations1_2), 3.141592653589793)))
+blob 35285248 fp16 64 f16(f32(mul(resblocks_8_activations1_2_inv, -23.29808439)))
+blob 35285440 fp16 64 f16(f32(mul(resblocks_8_activations1_2_inv, 41.426299)))
+blob 35285632 fp16 64 f16(f32(mul(resblocks_8_activations1_2_inv, -32.37042703)))
+blob 35285824 fp16 64 f16(f32(mul(resblocks_8_activations1_2_inv, 9.8672466)))
+blob 35286016 fp16 45056 f16(t("hift/resblocks/8/convs1/2/weight"))
+blob 35376192 fp16 64 f16(t("hift/resblocks/8/convs1/2/bias"))
+let resblocks_8_activations2_2 = t("hift/resblocks/8/activations2/2/alpha")
+let resblocks_8_activations2_2_inv = clip(recip(add(f64(resblocks_8_activations2_2), 1e-9)), -60000, 60000)
+blob 35376384 fp16 64 f16(f32(div(f64(resblocks_8_activations2_2), 3.141592653589793)))
+blob 35376576 fp16 64 f16(f32(mul(resblocks_8_activations2_2_inv, -23.29808439)))
+blob 35376768 fp16 64 f16(f32(mul(resblocks_8_activations2_2_inv, 41.426299)))
+blob 35376960 fp16 64 f16(f32(mul(resblocks_8_activations2_2_inv, -32.37042703)))
+blob 35377152 fp16 64 f16(f32(mul(resblocks_8_activations2_2_inv, 9.8672466)))
+blob 35377344 fp16 45056 f16(t("hift/resblocks/8/convs2/2/weight"))
+blob 35467520 fp16 64 f16(t("hift/resblocks/8/convs2/2/bias"))
+blob 35467712 fp16 8064 f16(t("hift/conv_post/weight"))
+blob 35483904 fp16 18 f16(t("hift/conv_post/bias"))
+end
