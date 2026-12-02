@@ -16184,6 +16184,70 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
     }
 };
 
+// the indexed bias for a causal batch of one sequence, as a full-attention layer prefills a prompt: the first queries
+// see a shorter prefix of the K/V view than the last ones (CUDA runs the queries in segments over their prefixes)
+struct test_flash_attn_ext_indexed_bias_prefix : public test_flash_attn_ext_indexed_bias {
+    mutable bool has_prefix_counter = false;
+
+    test_flash_attn_ext_indexed_bias_prefix(int64_t kv, int64_t nb)
+        : test_flash_attn_ext_indexed_bias(128, 2, 3, kv, nb, 1, 33, false, true, GGML_TYPE_F16, true) {}
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",prefix=1"; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_prefix_count");
+        has_prefix_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_prefix_counter; }
+};
+
+// the bias table of Inkling 2's attention: MUL_MAT of the padded bias bins with the per-query rows, then the SUB of
+// one sink value per head and query (CUDA writes it in one kernel)
+struct test_bias_table : public test_case {
+    const int64_t n_rel;
+    const int64_t n_bins;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    mutable bool has_fusion_counter = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "BIAS_TABLE";
+    }
+
+    std::string vars() override { return VARS_TO_STR4(n_rel, n_bins, n_head, n_tokens); }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bias_table_fusion_count");
+        has_fusion_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    // the kernel keeps up to 32 rows per bin and 1024 values per query
+    bool expect_fusion() override { return has_fusion_counter && n_rel <= 32 && n_rel*n_head <= 1024; }
+
+    test_bias_table(int64_t n_rel, int64_t n_bins, int64_t n_head, int64_t n_tokens)
+        : n_rel(n_rel), n_bins(n_bins), n_head(n_head), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * bins = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rel, n_bins - 1);
+        ggml_set_name(bins, "bins");
+        ggml_tensor * rows = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel, n_head, n_tokens);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * sinks = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_head, n_tokens);
+        ggml_set_name(sinks, "sinks");
+
+        ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, bins, 0, 1, 0, 0), rows);
+        ggml_tensor * out   = ggml_scale(ctx, ggml_sub(ctx, table, sinks), 0.5f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the indexed bias over a sliding window on a ring of K/V cells, as Inkling 2's SWA layers prefill a long prompt:
 // query j sees the n_window cells before its own, and the cells wrap around the K/V view. CUDA compacts the view when the
 // caller gives the window (n_kv_max) and the compact scratch is smaller than the mask per head of the whole view.
@@ -16526,7 +16590,10 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
         GGML_ASSERT(!self || oob == bias_oob::none);
     }
 
-    bool compares_bits() const { return self || oob != bias_oob::none; }
+    // CUDA writes the folded table in its own kernel, which rounds unlike the MUL_MAT of the unfolded one
+    mutable bool table_fused = false;
+
+    bool compares_bits() const { return !table_fused && (self || oob != bias_oob::none); }
 
     bool skip_backend(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
@@ -16553,6 +16620,7 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
 
     // keep counts both the folds and the fallbacks, so a skipped MUL_MAT of either kind fails it
     uint64_t fusion_count(ggml_backend_t backend) override {
+        table_fused = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bias_table_fusion_count") != nullptr;
         const char * supported_name = mr ? "ggml_backend_vk_fa_mr_bias_supported" : "ggml_backend_vk_fa_bias_fold_supported";
         const bias_fold_route r = route();
         const char * name = r == bias_fold_route::fallback ? "ggml_backend_vk_fa_bias_fold_fallback_count" :
@@ -22218,6 +22286,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, true, 0, true));
         }
     }
+    // a causal batch in two and in three segments
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_prefix(4096, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_prefix(4096, 3072));
+    // Inkling 2 Mini's bias table for one token and for a batch, a narrow one, and one with too many rows for the kernel
+    test_cases.emplace_back(new test_bias_table(16, 1025, 24, 1));
+    test_cases.emplace_back(new test_bias_table(16, 1025, 24, 300));
+    test_cases.emplace_back(new test_bias_table(5, 33, 3, 7));
+    test_cases.emplace_back(new test_bias_table(48, 65, 4, 7));
     // a sliding window that wraps around the K/V view, with a window of whole chunks and one that is not
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 4096, 1024, 512));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 3072,  768, 300));
