@@ -6662,9 +6662,13 @@ struct test_depth_mix : public test_case {
     mutable bool has_fusion_counter = false;
     mutable bool supported = false;
     mutable bool metal = false;
+    mutable bool cuda = false;
 
     // the Metal kernel takes float4 channels and up to 8 states and 4 queries
     bool metal_fuses() const { return n_embd % 4 == 0 && n_states <= 8 && n_queries <= 4 && layout != depth_mix_layout::cont_reshape; }
+
+    // the CUDA kernel takes up to 16 states and 4 queries, also as the last node
+    bool cuda_fuses() const { return n_states <= 16 && n_queries <= 4 && layout != depth_mix_layout::cont_reshape; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6684,15 +6688,20 @@ struct test_depth_mix : public test_case {
     uint64_t fusion_count(ggml_backend_t backend) override {
         auto metal_counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_metal_depth_mix_fusion_count");
         metal = metal_counter != nullptr;
+        auto cuda_counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_depth_mix_fusion_count");
+        cuda = cuda_counter != nullptr;
+        if (cuda) {
+            return cuda_counter(backend);
+        }
         const uint64_t count = backend_fusion_count(backend, "ggml_backend_vk_depth_mix_fusion_count",
                                                     "ggml_backend_vk_depth_mix_supported", has_fusion_counter, supported);
         return has_fusion_counter ? count : metal ? metal_counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return metal ? metal_fuses() : fuses && has_fusion_counter && supported; }
+    bool expect_fusion() override { return cuda ? cuda_fuses() : metal ? metal_fuses() : fuses && has_fusion_counter && supported; }
 
     // a device the mix does not run on (its norm would sum unlike RMS_NORM there) keeps the nodes separate
-    bool expect_no_fusion() override { return metal ? !metal_fuses() : (!fuses || !supported) && has_fusion_counter; }
+    bool expect_no_fusion() override { return cuda ? !cuda_fuses() : metal ? !metal_fuses() : (!fuses || !supported) && has_fusion_counter; }
 
     test_depth_mix(int64_t n_embd, int64_t n_states, int64_t n_queries, int64_t n_tokens, bool tail = true, bool fuses = true,
                    depth_mix_head head = depth_mix_head::states, bool view_cont = false, depth_mix_shared shared = depth_mix_shared::none,
@@ -16164,6 +16173,55 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
     }
 };
 
+// the indexed bias over a sliding window on a ring of K/V cells, as Inkling 2's SWA layers prefill a long prompt:
+// query j sees the n_window cells before its own, and the cells wrap around the K/V view (CUDA compacts the view)
+struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_indexed_bias {
+    const int64_t n_window;
+    mutable bool has_compact_counter = false;
+
+    test_flash_attn_ext_indexed_bias_window(int64_t kv, int64_t nb, int64_t n_window)
+        : test_flash_attn_ext_indexed_bias(128, 2, 3, kv, nb, 1, n_window + 1, false, true, GGML_TYPE_F16), n_window(n_window) {}
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",n_window=" + std::to_string(n_window); }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_compact_count");
+        has_compact_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_compact_counter; }
+
+    // the cell of position p, with the first query at three quarters of the ring
+    int64_t cell_of(int64_t p) const { return (p + 3*kv/4) % kv; }
+
+    void fill_window(std::vector<ggml_fp16_t> & mask, std::vector<int32_t> & idx) const {
+        for (int64_t j = 0; j < nb; ++j) {
+            for (int64_t d = 0; d < n_window && d <= j + n_window; ++d) {
+                const int64_t cell = cell_of(j + n_window - d);
+                mask[j*kv + cell] = ggml_fp32_to_fp16(0.0f);
+                idx[j*kv + cell]  = (int32_t) d;
+            }
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
+
+        std::vector<ggml_fp16_t> mask(kv*nb, ggml_fp32_to_fp16(-INFINITY));
+        std::vector<int32_t>     idx(kv*nb, (int32_t) n_window);
+        fill_window(mask, idx);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                ggml_backend_tensor_set(t, mask.data(), 0, mask.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "indices") == 0) {
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // Inkling 2's per-query sink values rewritten between the SUB and the attention, which must read the SUB's values: the
 // SUB stays a separate pass
 struct test_flash_attn_ext_indexed_bias_overwrite : public test_flash_attn_ext_indexed_bias {
@@ -22128,6 +22186,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, true, 0, true));
         }
     }
+    // a sliding window that wraps around the K/V view, with a window of whole chunks and one that is not
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(4096, 1024, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(3072,  768, 300));
     // the table as Inkling 2 builds it: a SUB of the per-query sink value
     for (bool kv_rows : {false, true}) {
         for (int64_t nb : {1, 7, 65}) {
