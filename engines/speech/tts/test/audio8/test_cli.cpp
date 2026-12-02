@@ -139,6 +139,43 @@ bool check_malformed() {
     return true;
 }
 
+// The Core ML policy flags the benchmark protocol drives: the generated
+// route on a bundle with a prebuilt (--coreml-ignore-prebuilt) and the status
+// with its per-stage timings (--coreml-status-json).
+bool check_coreml_flags() {
+    options opts;
+    if (!parse({"--coreml-ignore-prebuilt", "--coreml-status-json", "status.json",
+                "--coreml-cache-dir", "cache", "--coreml-units", "cpu_and_ane",
+                "--coreml-wait", "construct", "--coreml-prewarm", "all",
+                "--coreml-require", "--seed", "3"},
+               opts)) {
+        return fail("coreml", "the Core ML flags were rejected");
+    }
+    if (!opts.coreml_ignore_prebuilt || !opts.coreml_require || opts.seed != 3) {
+        return fail("coreml", "a Core ML switch was not set or consumed the next flag");
+    }
+    if (opts.coreml_status_json != "status.json" || opts.coreml_cache_dir != "cache" ||
+        opts.coreml_units != "cpu_and_ane" || opts.coreml_wait != "construct" ||
+        opts.coreml_prewarm != "all") {
+        return fail("coreml", "a Core ML value did not land in the options");
+    }
+    options defaulted;
+    if (!parse({}, defaulted) || defaulted.coreml_ignore_prebuilt ||
+        defaulted.coreml_require || !defaulted.coreml_status_json.empty()) {
+        return fail("coreml", "a Core ML override is on by default");
+    }
+    if (!rejects({"--coreml-units", "ane"}) || !rejects({"--coreml-wait", "later"}) ||
+        !rejects({"--coreml-prewarm", "some"})) {
+        return fail("coreml", "an invalid Core ML value parsed");
+    }
+    if (!rejects({"--coreml-status-json", "dec.gguf"}) ||
+        !rejects({"--out", "s.json", "--coreml-status-json", "s.json"})) {
+        return fail("coreml", "the status file may replace an input or an output");
+    }
+    std::printf("coreml: PASS\n");
+    return true;
+}
+
 std::vector<std::string> read_lines(const std::string & path) {
     std::vector<std::string> lines;
     std::ifstream file(path);
@@ -174,6 +211,7 @@ int main(int argc, char ** argv) {
     ok &= check_backend_flag();
     ok &= check_dump_codes_flag();
     ok &= check_malformed();
+    ok &= check_coreml_flags();
     ok &= check_dump_codes_format(codes_path);
 
     std::remove(codes_path.c_str());

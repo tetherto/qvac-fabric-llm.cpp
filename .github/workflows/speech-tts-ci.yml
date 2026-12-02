@@ -1263,31 +1263,32 @@ jobs:
           ln -s "$prebuilt" "$gguf"
           ./build/test-audio8-codec-coreml-parity --unvalidated "$gguf" "$tmp/cache"
 
-          # Exercise the generated route through a dev-only template copy.
-          # The production unit allowlist is populated from validated memory
-          # measurements. This fixture grants admission solely for the test.
-          "$py" - "$template" "$tmp/templates/audio8-codec-w64" <<'PY'
-          import json
-          import shutil
-          import sys
-          from pathlib import Path
-          target = Path(sys.argv[2])
-          shutil.copytree(sys.argv[1], target)
-          path = target / "template.json"
-          data = json.loads(path.read_text())
-          data["memory"]["validated_for"] = [
-              {"units": "all", "os": "test fixture", "chip": "test fixture"}
-          ]
-          path.write_text(json.dumps(data))
-          PY
-          host=$(scripts/coreml/fresh-host.sh new build/test-audio8-codec-coreml-parity |
-            "$py" -c 'import json, sys; print(json.load(sys.stdin)["binary"])')
-          QVAC_COREML_TEMPLATE_DIR="$tmp/templates" \
-            "$host" --generated "$gguf" "$tmp/cache"
+          # The shipped template, as embedded: its memory envelope is
+          # validated for `all` on the M2 and these M4 Max runners.
+          fresh() {
+            scripts/coreml/fresh-host.sh new build/test-audio8-codec-coreml-parity |
+              "$py" -c 'import json, sys; print(json.load(sys.stdin)["binary"])'
+          }
+          host=$(fresh)
+          "$host" --generated "$gguf" "$tmp/cache"
           scripts/coreml/fresh-host.sh cleanup "$host"
-          host=$(scripts/coreml/fresh-host.sh new build/test-audio8-codec-coreml-parity |
-            "$py" -c 'import json, sys; print(json.load(sys.stdin)["binary"])')
+          host=$(fresh)
           "$host" --prebuilt-overlap "$prebuilt"
+          scripts/coreml/fresh-host.sh cleanup "$host"
+
+          # The memory schedule that qualifies the template's constants, on a
+          # fresh identity and an empty cache each run. Every run reports
+          # (`memory report: {json}`) before the step fails on any of them, so
+          # a new maximum is visible from one job.
+          status=0
+          for run in 1 2 3; do
+            host=$(fresh)
+            "$host" --memory-schedule "$gguf" "$tmp/schedule-$run" || status=1
+            scripts/coreml/fresh-host.sh cleanup "$host"
+            host=
+            rm -rf "$tmp/schedule-$run"
+          done
+          exit "$status"
 
       # Synthesis benchmark, ggml Metal vs the Core ML sidecar on the runner;
       # the markdown table lands in the job summary. The binary fails on

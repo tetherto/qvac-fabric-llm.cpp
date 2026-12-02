@@ -7,7 +7,7 @@
   "export_kind": "audio8-codec-synthesis-v1",
   "exporter": {
     "path": "tts/scripts/export-audio8-codec-coreml.py",
-    "sha256": "21f43b543a7383064e19125f6056e7fd580311315c737375f5742032cde8641b",
+    "sha256": "931055edc11abb6872d71a6abddfd4b5fc0e026724574cbbc7a68eb64c99f60f",
     "args": [
       "--gguf",
       "{gguf}",
@@ -29,11 +29,36 @@
     "main": 0
   },
   "memory": {
+    "runtime_weight_bytes": 161254656,
+    "workspace_bytes": 0,
+    "compile_peak_bytes": 293601280,
+    "ane_compile_reserve_bytes": 1243611136,
     "load_peak_bytes": {
-      "all": 536870912
+      "cpu_and_ane": null,
+      "all": 804257792,
+      "cpu_and_gpu": null,
+      "cpu_only": null
     },
-    "margin": 1.25,
-    "validated_for": []
+    "margin": 1.0,
+    "coreml_bound": "measured",
+    "validated_for": [
+      {
+        "units": "all",
+        "os": "27.2.1",
+        "chip": "M2"
+      },
+      {
+        "units": "all",
+        "os": "26.7.2",
+        "chip": "M4 Max"
+      }
+    ],
+    "measured": {
+      "margin": 1.25,
+      "runs": 6,
+      "resident_bytes": 162041088,
+      "basis": "Provisional: prepare from six overlapped generated-schedule runs on the M2 (macOS 27.2.1); load_peak_bytes.all and ane_compile_reserve_bytes from the earlier M4 Max whole-run increment and ANECompilerService size, until the M4 Max CI schedule reports are folded in."
+    }
   },
   "patches": [
     {

@@ -158,7 +158,8 @@ FitResult fit_params(const FitOptions & opts) {
         }
     }
 
-    if (detail::codec_plans_prebuilt(opts.codec_decoder_gguf_path, opts.coreml)) {
+    if (detail::codec_plans_prebuilt(opts.codec_decoder_gguf_path, opts.coreml,
+                                     opts.coreml_ignore_prebuilt)) {
         r.reason = "coreml-memory-estimate-unavailable";
         r.report = "Core ML codec memory cannot be projected by the ggml fit estimator.\n";
         return r;
@@ -403,7 +404,8 @@ FitResult fit_params(const FitOptions & opts) {
     }
     r.coreml = detail::fit_codec_coreml(
         opts.codec_decoder_gguf_path, opts.coreml, required,
-        r.device_free_bytes, codec_frames, m.decoder);
+        r.device_free_bytes, codec_frames, m.decoder,
+        opts.coreml_ignore_prebuilt);
     if (r.coreml.disabled_reason != "memory") {
         required = sat_add(required, r.coreml.bytes);
     }
