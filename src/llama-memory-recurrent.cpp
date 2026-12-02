@@ -835,8 +835,11 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             auto & dst_cell = cells[dst_id];
             auto & src_cell = cells[src_id];
 
+            // the rollback bound moves too: the cell moved out lands among the extra cells, which build_rs gives
+            // their rollback snapshots along with their state
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
+            std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -872,6 +875,14 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
             cell.seq_id.insert(seq_id);
             cells[seq_id].tail = cell_id;
+        }
+    }
+
+    // the gather applies the pending rollback of an extra cell (see s_copy), so its snapshots no longer end at its state
+    for (int32_t i = min + n_seqs; i <= max; ++i) {
+        auto & cell = cells[i];
+        if (!cell.is_empty() && rs_idx[*cell.seq_id.begin()] != 0) {
+            cell.rs_max = 0;
         }
     }
 
@@ -1304,7 +1315,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // the conv state is the window of the conv input history
             for (size_t c = 0; c < s_cells.size(); ++c) {
                 const std::vector<float> conv_state = gdn_deferred_conv_state(il, s_cells[c], s_pending[c]);
-                io.write(conv_state.data(), r_size_row);
+                io.write_f32(conv_state.data(), r_size_row);
             }
         } else {
             // Write each logical cell row range. With pending recurrent rollback,
@@ -1380,7 +1391,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                     if (s_pending[c] == 0) {
                         io.write_tensor(s_l[il], s_cells[c] * s_size_row, s_size_row);
                     } else {
-                        io.write(s_replayed[il * s_cells.size() + c].data(), s_size_row);
+                        io.write_f32(s_replayed[il * s_cells.size() + c].data(), s_size_row);
                     }
                 }
                 continue;
@@ -1852,6 +1863,50 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         }
     }
     return src;
+}
+
+uint32_t llama_memory_recurrent_context::get_n_planes() const {
+    return mem->n_rs_seq > 0 && !mem->gdn_deferred ? 1 + mem->n_rs_seq : 1;
+}
+
+uint32_t llama_memory_recurrent_context::n_moved_snapshots(uint32_t i) const {
+    const uint32_t row  = mem->head + i;
+    const auto &   cell = mem->cells[row];
+
+    return !cell.is_empty() && cell.src0 != (int32_t) row ? cell.rs_max : 0;
+}
+
+uint32_t llama_memory_recurrent_context::get_n_snapshot_rows(uint32_t n_seqs) const {
+    if (get_n_planes() == 1) {
+        return 0;
+    }
+    if (is_full) {
+        return (get_n_planes() - 1) * (get_n_rs() - n_seqs);
+    }
+
+    uint32_t n = 0;
+    for (uint32_t i = n_seqs; i < get_n_rs(); ++i) {
+        n += n_moved_snapshots(i);
+    }
+    return n;
+}
+
+uint32_t llama_memory_recurrent_context::set_input_cell_snapshot_rows(uint32_t i, int32_t * src, int32_t * dst) const {
+    const uint32_t row = mem->head + i;
+    const uint32_t n   = n_moved_snapshots(i);
+
+    for (uint32_t k = 1; k <= n; ++k) {
+        src[k - 1] = (int32_t) (k * mem->size) + mem->cells[row].src0;
+        dst[k - 1] = (int32_t) (k * mem->size + row);
+    }
+    return n;
+}
+
+void llama_memory_recurrent_context::set_input_snapshot_rows(uint32_t n_seqs, int32_t * src, int32_t * dst) const {
+    uint32_t j = 0;
+    for (uint32_t i = n_seqs; i < get_n_rs(); ++i) {
+        j += set_input_cell_snapshot_rows(i, src + j, dst + j);
+    }
 }
 
 void llama_memory_recurrent_context::get_moved_range(uint32_t n_seqs, uint32_t & i0, uint32_t & i1) const {

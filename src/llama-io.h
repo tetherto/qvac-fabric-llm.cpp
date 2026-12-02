@@ -14,6 +14,9 @@ public:
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
+    // F32 tensor rows computed on the host; writers that only keep bytes treat them as write()
+    virtual void write_f32(const float * src, size_t size) { write(src, size); }
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
