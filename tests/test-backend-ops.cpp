@@ -8939,8 +8939,10 @@ struct test_mul_mat_fp8_bf16_shared : public test_case {
         ggml_set_name(wb, "wb");
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(s, "s");
 
-        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, w8, x), ggml_mul_mat(ctx, wb, x));
+        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat_ext(ctx, w8, x, s, nullptr), ggml_mul_mat(ctx, wb, x));
         ggml_set_name(out, "out");
         return out;
     }
