@@ -1,5 +1,6 @@
 // First, on a tiny model (every Core ML build): fit's charge for an adjacent
-// sidecar and its verdicts at a memory budget, and an unknown compute_units.
+// sidecar and its verdicts at a memory budget, an unknown compute_units, and
+// coreml_prewarm after an empty construction group.
 // Then the prebuilt Core ML encoder sidecar on the device: a GGUF with its
 // -encoder.mlmodelc beside it (MOSS_TRANSCRIBE_COREML_MODEL), loaded through
 // the engine's runtime path. Window parity against the ggml encoder, a
@@ -319,6 +320,42 @@ void test_fit_sidecar_route() {
     std::filesystem::remove(model_path);
 }
 
+// prewarm = none issues an empty construction group; coreml_prewarm then
+// requests the encoder (the minimal set) as its own group. The tiny model's
+// bundle is a directory that is not a model, so the group finishes with the
+// encoder failed: it was requested and loaded, not skipped.
+void test_prewarm_after_empty_construction() {
+    const auto model_path = moss_transcribe_fixtures::write_transcribe_model("moss-coreml-prewarm", 26493);
+    const auto sidecar = transcribe_encoder_sidecar_path(model_path.string());
+    std::filesystem::create_directories(sidecar);
+    parakeet::moss::TranscribeOptions options;
+    options.model_path = model_path.string();
+    options.n_threads = 1;
+    options.coreml.prewarm = parakeet::CoremlOptions::Prewarm::none;
+    {
+        parakeet::moss::TranscribeEngine engine(options);
+        const std::string construction = engine.coreml_construction_json();
+        check(contains(construction, "\"nothing_to_prepare\":true") && contains(construction, "\"slots\":[]") &&
+                  engine.coreml_wait(0),
+              "prewarm = none: the construction group is empty and finished");
+        check(!contains(engine.coreml_status_json(), "\"state\":\"failed"),
+              "prewarm = none: the encoder is not loaded at construction");
+        const std::string none = engine.coreml_prewarm(parakeet::CoremlOptions::Prewarm::none, true);
+        check(contains(none, "\"group\":\"prewarm\"") && contains(none, "\"nothing_to_prepare\":true"),
+              "a prewarm group of scope none requests nothing");
+        const std::string group = engine.coreml_prewarm(parakeet::CoremlOptions::Prewarm::minimal, true);
+        std::printf("prewarm group: %s\n", group.c_str());
+        check(contains(group, "\"group\":\"prewarm\"") && contains(group, "\"nothing_to_prepare\":false") &&
+                  contains(group, "\"stage\":\"encoder\"") && contains(group, "\"state\":\"failed") &&
+                  contains(group, "\"success\":false"),
+              "coreml_prewarm(minimal, wait) requests the encoder and waits for its result");
+        check(contains(engine.coreml_status_json(), "\"state\":\"failed"),
+              "the status reports the encoder the prewarm group loaded");
+    }
+    std::filesystem::remove_all(sidecar);
+    std::filesystem::remove(model_path);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -327,6 +364,7 @@ int main(int argc, char ** argv) {
     return SKIP;
 #endif
     test_fit_sidecar_route();
+    test_prewarm_after_empty_construction();
     if (failures) return 1;
     const char * model_path = std::getenv(MODEL_ENV);
     if (!model_path || argc < 2) {

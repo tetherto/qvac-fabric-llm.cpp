@@ -268,4 +268,8 @@ bool TranscribeEngine::coreml_wait(int64_t timeout_ms) {
     return impl_->coreml->wait(timeout_ms);
 }
 
+std::string TranscribeEngine::coreml_prewarm(CoremlOptions::Prewarm scope, bool wait) {
+    return impl_->coreml->prewarm(scope, wait);
+}
+
 } // namespace parakeet::moss

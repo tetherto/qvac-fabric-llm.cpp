@@ -164,13 +164,16 @@ bool TranscribeCoremlEncoder::wait(int64_t timeout_ms) {
     return impl_->sidecars.wait_construction(timeout_ms, impl_->cancel);
 }
 
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm scope, bool wait) {
+    return pcm::to_json(impl_->sidecars.prewarm(scope, wait, impl_->cancel));
+}
 #else
 namespace {
 
 // A group with nothing to prepare: finished and successful at once.
-std::string empty_construction_json() {
-    return "{\"group\":\"construction\",\"nothing_to_prepare\":true,\"skipped_route_none\":[],\"slots\":[],"
-           "\"success\":true}";
+std::string empty_group_json(const char * group) {
+    return std::string("{\"group\":\"") + group +
+           "\",\"nothing_to_prepare\":true,\"skipped_route_none\":[],\"slots\":[],\"success\":true}";
 }
 
 // use = require as the options resolve it: MOSS_COREML_DISABLE first, then
@@ -207,9 +210,11 @@ bool TranscribeCoremlEncoder::ready() const { return false; }
 
 std::string TranscribeCoremlEncoder::status_json() const { return "{}"; }
 
-std::string TranscribeCoremlEncoder::construction_json() const { return empty_construction_json(); }
+std::string TranscribeCoremlEncoder::construction_json() const { return empty_group_json("construction"); }
 
 bool TranscribeCoremlEncoder::wait(int64_t) { return true; }
+
+std::string TranscribeCoremlEncoder::prewarm(CoremlOptions::Prewarm, bool) { return empty_group_json("prewarm"); }
 #endif
 
 // Drops the slot; never waits for a load in flight.
