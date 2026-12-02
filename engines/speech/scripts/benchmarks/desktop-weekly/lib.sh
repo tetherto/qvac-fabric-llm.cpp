@@ -18,9 +18,9 @@ readonly GPU_SAMPLE_MS=250
 readonly HOST_LOAD_WINDOW_SECONDS=1
 readonly GPU_LEASE_TOOL="gpu-run"
 readonly LEASED_GPU_INDEX=0
-readonly ENGINE_GGML_PIN_FILE="tts/scripts/setup-ggml.sh"
 readonly DEFAULT_ENGINE_REPO="https://github.com/tetherto/qvac-fabric-llm.cpp.git"
-readonly DEFAULT_ENGINE_BRANCH="temp-12032"
+readonly DEFAULT_ENGINE_BRANCH="temp-12429"
+readonly IN_TREE_GGML_SUBDIR="ggml"
 readonly DEFAULT_ENGINE_SUBDIR="engines/speech"
 readonly HOST_LOAD_SUFFIX=".load.json"
 readonly MEMORY_SAMPLE_SECONDS=0.25
@@ -49,7 +49,7 @@ load_config() {
   ENGINE_REPO="${ENGINE_REPO:-$DEFAULT_ENGINE_REPO}"
   ENGINE_BRANCH="${ENGINE_BRANCH:-$DEFAULT_ENGINE_BRANCH}"
   ENGINE_SUBDIR="${ENGINE_SUBDIR-$DEFAULT_ENGINE_SUBDIR}"
-  GGML_REPO="${GGML_REPO:-https://github.com/tetherto/qvac-fabric-llm.cpp.git}"
+  GGML_REPO="${GGML_REPO:-$DEFAULT_ENGINE_REPO}"
   GGML_BRANCH="${GGML_BRANCH:-}"
   BACKENDS="${BACKENDS:-auto}"
   CUDA_ARCH="${CUDA_ARCH:-120a-real}"
@@ -68,7 +68,7 @@ load_config() {
   RUNS_DIR="$BENCH_HOME/runs"
   ENGINE_CHECKOUT="$SRC_DIR/speech"
   ENGINE_SRC="$ENGINE_CHECKOUT${ENGINE_SUBDIR:+/$ENGINE_SUBDIR}"
-  GGML_SRC="$SRC_DIR/ggml"
+  GGML_SRC="$(ggml_source_dir)"
   REGISTRY_CLIENT_DIR="$BENCH_HOME/registry-client"
   MODELS_VENV="$BENCH_HOME/venv"
   adopt_gpu_lease
@@ -299,27 +299,35 @@ engine_source_present() {
   return 1
 }
 
-engine_ggml_pin() {
-  sed -n 's/^GGML_REF="\([0-9a-f]\{40\}\)".*/\1/p' "$ENGINE_SRC/$ENGINE_GGML_PIN_FILE" 2>/dev/null | head -n 1
+ggml_is_overridden() { [ -n "${GGML_PIN:-}" ] || [ -n "${GGML_BRANCH:-}" ]; }
+
+ggml_source_dir() {
+  if ggml_is_overridden; then echo "$SRC_DIR/ggml"; else echo "$ENGINE_CHECKOUT"; fi
 }
 
-ggml_ref() {
-  if [ -n "${GGML_PIN:-}" ]; then echo "$GGML_PIN"
-  elif [ -n "$GGML_BRANCH" ]; then echo "$GGML_BRANCH"
-  else engine_ggml_pin; fi
-}
+ggml_ref() { echo "${GGML_PIN:-${GGML_BRANCH:-}}"; }
 
 ggml_ref_source() {
   if [ -n "${GGML_PIN:-}" ]; then echo "GGML_PIN"
-  elif [ -n "$GGML_BRANCH" ]; then echo "branch $GGML_BRANCH"
-  else echo "the engine's pin in $ENGINE_GGML_PIN_FILE"; fi
+  elif [ -n "${GGML_BRANCH:-}" ]; then echo "branch $GGML_BRANCH"
+  else echo "the engine checkout's own $IN_TREE_GGML_SUBDIR/"; fi
+}
+
+ggml_pin_repo() { if ggml_is_overridden; then echo "$GGML_REPO"; else echo "$ENGINE_REPO"; fi; }
+
+ggml_pin_branch() { if ggml_is_overridden; then echo "${GGML_BRANCH:-}"; else echo "$ENGINE_BRANCH"; fi; }
+
+ggml_pin_ref() { if ggml_is_overridden; then echo "${GGML_PIN:-}"; else echo "${ENGINE_PIN:-}"; fi; }
+
+in_tree_ggml_present() {
+  if [ -f "$ENGINE_CHECKOUT/$IN_TREE_GGML_SUBDIR/CMakeLists.txt" ]; then return 0; fi
+  log "no ggml at $ENGINE_CHECKOUT/$IN_TREE_GGML_SUBDIR: $ENGINE_REPO carries no $IN_TREE_GGML_SUBDIR/ tree at ${ENGINE_PIN:-$ENGINE_BRANCH}; set GGML_PIN or GGML_BRANCH to build another one"
+  return 1
 }
 
 update_ggml() {
-  local ref
-  ref="$(ggml_ref)"
-  if [ -z "$ref" ]; then log "no ggml commit: $ENGINE_GGML_PIN_FILE of the engine has no GGML_REF and neither GGML_PIN nor GGML_BRANCH is set"; return 1; fi
-  update_repo "$GGML_REPO" "" "$GGML_SRC" "$ref"
+  if ggml_is_overridden; then update_repo "$GGML_REPO" "" "$GGML_SRC" "$(ggml_ref)"; return; fi
+  in_tree_ggml_present
 }
 
 ggml_cmake_source() {

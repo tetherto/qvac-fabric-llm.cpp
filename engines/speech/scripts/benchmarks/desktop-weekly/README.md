@@ -1,7 +1,7 @@
 # Weekly desktop benchmark on the shared Tailscale machines
 
 `weekly.sh` benchmarks the speech engines every Sunday evening on the team's shared machines, without any
-developer laptop in the loop: cron on each machine builds the current engine head, with the ggml commit that head pins (the ggml of qvac-fabric-llm.cpp), for every backend the
+developer laptop in the loop: cron on each machine checks out the branch head of qvac-fabric-llm.cpp and builds its speech engines (`engines/speech`) with the `ggml/` of that same commit, for every backend the
 machine has, provisions the pinned models, runs the matrix in `families.json` through
 `scripts/benchmarks/run-family.sh`, and writes a Markdown report with the numbers, the memory peaks, the exact
 machine and toolchain versions and the sha256 of every model file. The results everyone reads are the
@@ -133,8 +133,9 @@ Everything lives under `BENCH_HOME` (`~/speech-bench` by default):
 ```
 tools/                 this directory, copied by install.sh
 config.env             per-machine settings (see config.example.env)
-src/speech, src/ggml   shallow checkouts of the engine and ggml branches; the engine sources are src/speech/engines/speech
-builds/<backend>/      ggml, ggml-install and speech build trees, plus BUILT with the commit pair they came from
+src/speech             shallow checkout of qvac-fabric-llm.cpp: the engine sources are src/speech/engines/speech, ggml is src/speech/ggml
+src/ggml               only with GGML_PIN or GGML_BRANCH: the checkout of that other ggml
+builds/<backend>/      ggml, ggml-install and speech build trees, plus BUILT with the commits they came from
 registry-client/       the npm registry client, private to this account
 venv/                  python venv with gguf and numpy for the requantized cut, private to this account
 models/store/          one copy of every model file, with .sha256 and .source sidecars

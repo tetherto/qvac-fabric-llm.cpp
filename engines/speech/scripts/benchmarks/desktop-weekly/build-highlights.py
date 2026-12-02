@@ -21,7 +21,7 @@ PERCENT = 100.0
 MS_PER_S = 1000.0
 TASK_CLASSES = {"ASR": "t-asr", "TTS": "t-tts", "TTS cloning": "t-tts", "Music": "t-music"}
 TASK_SHORT = {"ASR": "ASR", "TTS": "TTS", "TTS cloning": "Voice cloning", "Music": "Music"}
-SET_SOURCES = {views.WEEKLY: "the Sunday weekly run of the engine master", views.REPORT: "the comparison report of 2026-11-04 (its own builds and inputs)",
+SET_SOURCES = {views.WEEKLY: "the Sunday weekly run of the engine branch head", views.REPORT: "the comparison report of 2026-11-04 (its own builds and inputs)",
                views.CAMPAIGN: "the dated comparison campaign"}
 RTF_KEY = "RTF (real-time factor), lower is better:"
 RTF_TEXT = "processing time divided by the duration of the audio. RTF 0.01 means one second of audio takes 10 ms."

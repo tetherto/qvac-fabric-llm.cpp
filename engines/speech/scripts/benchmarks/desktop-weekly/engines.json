@@ -15,7 +15,7 @@
       "engine": "qvac-fabric-speech.cpp",
       "role": "QVAC engine",
       "ggml": "ggml-based",
-      "details": "Weekly rows from the Sunday run of the engine master and ggml speech heads on every shared machine; campaign rows from the dated comparison at the build the campaign measured.",
+      "details": "Weekly rows from the Sunday run of the speech engines of qvac-fabric-llm.cpp (engines/speech) with the ggml of the same commit on every shared machine; campaign rows from the dated comparison at the build the campaign measured.",
       "source": "scripts/benchmarks/desktop-weekly (weekly.sh) and comparisons.json"
     },
     {
