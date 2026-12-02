@@ -126,6 +126,10 @@ struct llama_memory_tensors_writer : public llama_io_write_i {
         size += n;
     }
 
+    void visit_tensor(ggml_tensor * tensor) override {
+        tensors.insert(tensor);
+    }
+
     size_t n_bytes() override {
         return size;
     }

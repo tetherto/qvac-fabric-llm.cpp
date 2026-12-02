@@ -303,7 +303,8 @@ bool corrupt_state(std::vector<uint8_t> & data) {
 
 // the recurrent state tensors: the conv and ssm rows of llama_memory_recurrent and the DeepSeek V4 compressor state
 static bool is_state_tensor(const ggml_tensor * tensor) {
-    static const std::regex re_state("^cache_(r|s|ple_r)_l[0-9]+$|_state_");
+    // qvac: h and d are the conv history and the pending records of the deferred gated delta net commit
+    static const std::regex re_state("^cache_(r|s|h|d|ple_r)_l[0-9]+$|_state_");
 
     return std::regex_search(tensor->name, re_state);
 }
