@@ -939,6 +939,30 @@ private:
             for (double & v : acc->g) v = std::sqrt(v);
             return cast(acc, x->dt);
         }
+        if (op == "matmul") {
+            // [M,K]·[K,N]: each output sums its K products in f64, k ascending,
+            // and the sum is rounded once to the promoted dtype.
+            V a = eval(*e.args[0]);
+            V b = eval(*e.args[1]);
+            const DType dt = (a->dt == DType::f64 || b->dt == DType::f64) ? DType::f64 : DType::f32;
+            const size_t m = static_cast<size_t>(a->shape[0]);
+            const size_t k = static_cast<size_t>(a->shape[1]);
+            const size_t n = static_cast<size_t>(b->shape[1]);
+            a = cast(a, DType::f64);
+            b = cast(b, DType::f64);
+            V acc = fresh();
+            acc->alloc(DType::f64, e.shape);
+            for (size_t i = 0; i < m; ++i) {
+                double * row = acc->g.data() + i * n;  // zero-initialised by alloc
+                const double * ai = a->g.data() + i * k;
+                for (size_t kk = 0; kk < k; ++kk) {
+                    const double x = ai[kk];
+                    const double * bk = b->g.data() + kk * n;
+                    for (size_t j = 0; j < n; ++j) row[j] += x * bk[j];
+                }
+            }
+            return cast(acc, dt);
+        }
         throw EvalError(Error::deterministic("recipe: op " + op + "() cannot be evaluated"));
     }
 
