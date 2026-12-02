@@ -18,6 +18,9 @@ public:
     // (the deferred gated delta net state is replayed on the host), so llama_memory_get_tensors still finds it
     virtual void visit_tensor(ggml_tensor * /* tensor */) {}
 
+    // F32 tensor rows computed on the host; writers that only keep bytes treat them as write()
+    virtual void write_f32(const float * src, size_t size) { write(src, size); }
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
