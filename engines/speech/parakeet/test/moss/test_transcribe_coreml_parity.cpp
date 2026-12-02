@@ -1,4 +1,6 @@
-// The prebuilt Core ML encoder sidecar on the device: a GGUF with its
+// First, on a tiny model (every Core ML build): fit's charge for an adjacent
+// sidecar and its verdicts at a memory budget, and an unknown compute_units.
+// Then the prebuilt Core ML encoder sidecar on the device: a GGUF with its
 // -encoder.mlmodelc beside it (MOSS_TRANSCRIBE_COREML_MODEL), loaded through
 // the engine's runtime path. Window parity against the ggml encoder, a
 // transcription on the sidecar against the ggml one, use = require without a
@@ -47,6 +49,10 @@ void check(bool condition, const std::string & label) {
     if (!condition) {
         failures++;
     }
+}
+
+bool contains(const std::string & text, const std::string & needle) {
+    return text.find(needle) != std::string::npos;
 }
 
 void set_env(const char * name, const char * value) {
@@ -213,6 +219,12 @@ void test_fit_sidecar_route() {
               plain.ggml_required_bytes > 0 && plain.ggml_only_fits == plain.fits,
           "disabled Core ML keeps the ggml fit verdict");
     clear_env(COREML_DISABLE_ENV);
+    auto misspelled = options;
+    misspelled.coreml.compute_units = "cpu_and_nae";
+    const auto refused_units = parakeet::moss::fit_params(misspelled, {}, 0.02, 0);
+    check(refused_units.status == parakeet::FitStatus::Error && refused_units.reason == "invalid-arguments" &&
+              contains(refused_units.report, "compute_units"),
+          "fit reports an unknown compute_units as invalid-arguments, naming the field");
     std::filesystem::create_directory(std::filesystem::path(sidecar) / "weights");
     {
         std::FILE * file = std::fopen((std::filesystem::path(sidecar) / "weights" / "weight.bin").string().c_str(), "wb");
@@ -262,6 +274,32 @@ void test_fit_sidecar_route() {
           "oversized metadata falls back to configuration-derived Core ML I/O");
     std::filesystem::remove(metadata_path);
 #endif
+    // A memory budget replaces the device's free memory in both verdicts. At
+    // the Core ML-inclusive total both pass; one byte under, ggml alone fits
+    // and the engine would run on it (memory-degrade), so the effective
+    // verdict is ggml's; under the ggml-only total nothing fits.
+    const uint64_t inclusive = routed.ggml_required_bytes + routed.coreml.bytes;
+    auto budgeted_options = options;
+    budgeted_options.coreml.memory_budget_bytes = (int64_t) inclusive;
+    const auto at_budget = parakeet::moss::fit_params(budgeted_options, {}, 0.02, 0);
+    check(at_budget.device_free_bytes == inclusive && at_budget.fits && at_budget.coreml.fits &&
+              at_budget.ggml_only_fits && at_budget.coreml.disabled_reason.empty() &&
+              at_budget.coreml.bytes == routed.coreml.bytes && at_budget.host_bytes == routed.host_bytes,
+          "a budget of the Core ML-inclusive total: both verdicts pass and Core ML stays on");
+    budgeted_options.coreml.memory_budget_bytes = (int64_t) inclusive - 1;
+    const auto degraded = parakeet::moss::fit_params(budgeted_options, {}, 0.02, 0);
+    check(degraded.device_free_bytes == inclusive - 1 && degraded.ggml_only_fits && !degraded.coreml.fits &&
+              degraded.coreml.disabled_reason == "memory" && degraded.coreml.bytes == routed.coreml.bytes,
+          "one byte under it: ggml-only passes, the Core ML verdict fails, Core ML is off for memory");
+    check(degraded.fits && degraded.status == parakeet::FitStatus::Success &&
+              degraded.host_bytes == routed.host_bytes - routed.coreml.bytes &&
+              degraded.report.find("core ml: memory") != std::string::npos,
+          "and the effective verdict is the ggml fallback, with no Core ML charge in host memory");
+    budgeted_options.coreml.memory_budget_bytes = (int64_t) routed.ggml_required_bytes - 1;
+    const auto refused = parakeet::moss::fit_params(budgeted_options, {}, 0.02, 0);
+    check(!refused.fits && !refused.ggml_only_fits && !refused.coreml.fits &&
+              refused.coreml.disabled_reason.empty() && refused.status == parakeet::FitStatus::Failure,
+          "under the ggml-only total nothing fits and Core ML is not degraded");
     auto tight = routed;
     tight.device_free_bytes = routed.ggml_required_bytes + routed.coreml.bytes / 2;
     finish_coreml_fit(tight, plain.host_bytes, 0);

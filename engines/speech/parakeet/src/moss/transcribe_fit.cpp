@@ -16,6 +16,7 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 
 namespace parakeet::moss {
 namespace {
@@ -231,7 +232,8 @@ void detail::finish_transcribe_fit(FitResult &result, uint64_t margin) {
   result.report = report.str();
 }
 
-void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uint64_t margin) {
+void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uint64_t margin,
+                               bool memory_degrade) {
     detail::finish_transcribe_fit(result, margin);
     result.ggml_required_bytes = sat_add(result.device.total_bytes, margin);
     if (result.device_shares_host_memory) {
@@ -240,6 +242,18 @@ void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uin
     result.ggml_only_fits = result.ggml_required_bytes != std::numeric_limits<uint64_t>::max() &&
         result.ggml_required_bytes <= result.device_free_bytes;
     result.coreml.fits = result.fits;
+    if (memory_degrade && !result.coreml.fits && result.ggml_only_fits && result.coreml.bytes > 0) {
+        // Memory-degrade: against this budget the engine resolves Core ML off
+        // ("memory") and runs on ggml, so the effective verdict is the ggml
+        // one and host memory holds no Core ML charge. coreml.bytes keeps the
+        // charge that did not fit.
+        const uint64_t charge = result.coreml.bytes;
+        result.host_bytes = ggml_host_bytes;
+        result.coreml.bytes = 0;
+        detail::finish_transcribe_fit(result, margin);
+        result.coreml.bytes = charge;
+        result.coreml.disabled_reason = "memory";
+    }
     result.report += "core ml: " +
         (result.coreml.disabled_reason.empty() ? std::string("enabled") : result.coreml.disabled_reason) +
         ", encoder " + result.coreml.encoder_route +
@@ -256,6 +270,17 @@ FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest 
         result.reason = "invalid-arguments";
         return result;
     }
+#ifdef PARAKEET_USE_COREML
+    // Core ML options the engine would refuse (an unknown compute_units, a
+    // negative budget or wait) are the caller's to correct, not the model's.
+    try {
+        (void) resolve_parakeet_coreml(options.coreml, detail::TRANSCRIBE_COREML_ENV_PREFIX);
+    } catch (const std::invalid_argument & error) {
+        result.reason = "invalid-arguments";
+        result.report = error.what();
+        return result;
+    }
+#endif
     if (!options.backends_dir.empty()) ::parakeet::set_backends_directory(options.backends_dir);
     try {
         detail::TranscribeModel model(options.model_path, options.use_gpu, options.n_threads, options.backend, true);
@@ -272,10 +297,16 @@ FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest 
         }
         result = model.measure_weights();
         result.model_type = "moss-transcribe";
+        // A budget the host assessed fit with replaces the device's free
+        // memory reading in both verdicts, as the engine's memory-degrade
+        // compares against it.
+        const bool budgeted = options.coreml.memory_budget_bytes.has_value() &&
+            *options.coreml.memory_budget_bytes >= 0;
+        if (budgeted) result.device_free_bytes = (uint64_t) *options.coreml.memory_budget_bytes;
         measure_workload(result, model, tokenizer, workload);
         const uint64_t ggml_host_bytes = result.host_bytes;
         if (!apply_coreml(result, options, model)) return result;
-        detail::finish_coreml_fit(result, ggml_host_bytes, margin_bytes);
+        detail::finish_coreml_fit(result, ggml_host_bytes, margin_bytes, budgeted);
     } catch (const std::exception & error) {
         const std::string message = error.what();
         result.reason = message.find("no compute backend") != std::string::npos ? "no-backend-device"
