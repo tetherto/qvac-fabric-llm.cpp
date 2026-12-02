@@ -988,12 +988,13 @@ passes on the same host:
 | Host | Runs | Peak increment | Largest prepare | Largest load and warm | Largest resident step | Steady growth | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 18 | 64.7-138.0 MiB | 64.8-86.1 MiB | 12.7-96.7 MiB | 6.6-108.8 MiB | 30.6-138.0 MiB | 280.0-557.1 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 106 | 61.3-134.3 MiB | 62.7-88.3 MiB | 14.8-99.7 MiB | 15.4-108.2 MiB | 23.7-134.3 MiB | 156.8-641.5 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 250 | 55.4-151.6 MiB | 61.1-88.3 MiB | 12.9-112.5 MiB | 15.4-123.6 MiB | 23.7-151.6 MiB | 143.1-737.9 MiB |
 
 The ranges are over runs, each run's largest value. The M4 Max row is every
-CI run of the current tool (53 jobs, two runs each). Steady growth comes from
-the runs that recorded the settled footprint (14 on the M2, all 106 on the M4
-Max).
+CI run of the current tool (250 runs). Steady growth comes from the runs that
+recorded the settled footprint (14 on the M2, all 250 on the M4 Max). One M4
+Max run started on a warm compiler and measured no compile, so the compiler's
+growth range leaves it out.
 The earlier runs recorded the footprint when each load started, which gives
 the resident steps of the first two capacities, and the compiler's growth is
 taken from its smallest size during their prepares, which all come before the
@@ -1005,26 +1006,26 @@ on both hosts, rounded up to 1 MiB (`memory.measured` in `template.json`):
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
 | prepare: `generation_peak_bytes` (9 MiB) + 8 MiB + `compile_peak_bytes` | 88.3 MiB (M4 Max) | 111 MiB |
-| `load_peak_bytes.cpu_and_ane` | 99.7 MiB (M4 Max) | 125 MiB |
-| resident part per capacity: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.8 MiB (M2) | 137 MiB |
-| `ane_compile_reserve_bytes` | 641.5 MiB (M4 Max) | 802 MiB |
+| `load_peak_bytes.cpu_and_ane` | 112.5 MiB (M4 Max) | 141 MiB |
+| resident part per capacity: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 123.6 MiB (M4 Max) | 155 MiB |
+| `ane_compile_reserve_bytes` | 737.9 MiB (M4 Max) | 923 MiB |
 
 The first prepare and load of a process pay Core ML's start-up whichever
 capacity they are for, so every template records the same values. On
 `cpu_and_ane` the resident part holds no copy of the fp16 weights: the Neural
 Engine keeps them outside the process, so a loaded capacity costs the process
 tens of MiB, not its 191 MiB `weight.bin`. A load's increment is usually
-released when the capacity is ready, but in 7 of 18 runs on the M2 and 3 of
-106 on the M4 Max one load grew the footprint by 59-100 MiB a few seconds in,
+released when the capacity is ready, but in 7 of 18 runs on the M2 and 14 of
+250 on the M4 Max one load grew the footprint by 59-113 MiB a few seconds in,
 and most of that stayed.
 Because the next load starts as soon as a capacity is ready, a step also takes
-in the start of the next load, so the largest step (108.8 MiB) is an upper
+in the start of the next load, so the largest step (123.6 MiB) is an upper
 bound for one capacity; the steady growth of all three stayed within
-138.0 MiB. For `prewarm = all`, fit charges 3 x 137 + 125 = 536 MiB, against
-a largest measured peak increment of 138.0 MiB. The compiler is checked on its
+151.6 MiB. For `prewarm = all`, fit charges 3 x 155 + 141 = 606 MiB, against
+a largest measured peak increment of 151.6 MiB. The compiler is checked on its
 growth because a shared runner's `ANECompilerService` holds whatever earlier jobs
-left it; its largest growth (641.5 MiB) came on the M4 Max from a service
-holding about 4 MiB, a clean start. The reserve only gates cold loads at run time (they wait for that much
+left it; its largest growth (737.9 MiB) came on the M4 Max on top of about
+646 MiB that earlier jobs had left it. The reserve only gates cold loads at run time (they wait for that much
 available memory); it is not part of the fit charge.
 
 On the pinned diarization set (`abcba`, `abcdba`, 250 ms collar) the
@@ -1046,18 +1047,17 @@ ggml-only run of the same passes:
 | Host | Runs | Peak increment | Prepare | Load and warm | Resident step | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 22 | 62.5-108.9 MiB | 72.8-82.5 MiB | 36.5-90.3 MiB | 0.0-108.9 MiB | 252.1-674.2 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 106 | 49.7-105.0 MiB | 63.1-101.4 MiB | 31.0-92.2 MiB | 0.0-105.0 MiB | 139.5-621.3 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 248 | 49.7-106.8 MiB | 63.1-101.4 MiB | 31.0-93.2 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
 
-The M4 Max row is every CI run of the current tool (53 jobs, two runs each).
-Each constant is 1.25 times the largest value over the 128 runs, rounded up
-to 1 MiB:
+The M4 Max row is every CI run of the current tool (248 runs). Each constant
+is 1.25 times the largest value over the 270 runs, rounded up to 1 MiB:
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
 | prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 101.4 MiB (M4 Max) | 127 MiB |
-| `load_peak_bytes.cpu_and_ane` | 92.2 MiB (M4 Max) | 116 MiB |
+| `load_peak_bytes.cpu_and_ane` | 93.2 MiB (M4 Max) | 117 MiB |
 | resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 137 MiB |
-| `ane_compile_reserve_bytes` | 674.2 MiB (M2) | 843 MiB |
+| `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1237 MiB |
 
 The largest preparation increment, 106,365,336 bytes, came from a
 [2026-11-23 CI run](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/45190140829).
@@ -1066,9 +1066,9 @@ margin are unchanged.
 
 Fit charges the capacity 137 + 127 = 264 MiB, against a largest measured
 peak increment of 108.9 MiB. As with Nemotron, a load sometimes stays mostly
-resident: in 3 of 22 runs on the M2 and 2 of 106 on the M4 Max the load grew
-the footprint by 83-92 MiB and the step to the settled footprint was
-98-109 MiB. The
+resident: in 3 of 22 runs on the M2 and 10 of 248 on the M4 Max the load
+grew the footprint by 83-93 MiB and the step to the settled footprint was
+96-109 MiB. The
 schedule checker accepts only runs from the current tool, which report no
 sampler errors, a compile segment, an `ANECompilerService` sample during the
 load and the passes that overlapped the background work. Runs recorded before
@@ -1076,9 +1076,9 @@ those fields existed count only towards the maxima.
 `diarizer-coreml-memory` labels the compiler's size before the load as a
 clean (at most 32 MiB), dirty or unknown baseline, because a service that
 already holds memory grows less than a clean one would. Every run here
-started from a dirty baseline (61-632 MiB held), and the largest growth came
-from the smallest baseline (61.5 MiB, on the M2), so a clean host may grow
-somewhat more.
+started from a dirty baseline (61-821 MiB held). The largest growth, 988.8 MiB,
+came on the M4 Max from a service already holding 402 MiB, so a clean host may
+grow somewhat more.
 
 On the pinned diarization set (AOSC streaming, 250 ms collar) the generated
 diarizer produces the same segments as the exporter's bundle, so generation
