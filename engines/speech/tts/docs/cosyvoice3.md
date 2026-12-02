@@ -183,7 +183,9 @@ time): 410.0 MiB under `cpu_and_ane`. With `coreml.memory_budget_bytes`,
 a budget only the ggml projection fits reports `coreml.disabled_reason`
 `"memory"` and the ggml verdict, and an Engine given the same budget and
 fit workload (`fit_text_tokens`, `fit_speech_tokens`, `fit_margin_bytes`)
-runs the three stages on ggml. Prebuilt sidecars keep the `Error` above.
+runs the three stages on ggml. The budget is inclusive: a budget equal to the
+Core ML-inclusive requirement keeps the stages, one byte less drops them.
+Prebuilt sidecars keep the `Error` above.
 
 The memory constants come from `test-cosyvoice-coreml --memory-schedule DIR
 CACHE`: ggml F0 calls run while the three sidecars are generated, compiled,
@@ -204,7 +206,7 @@ The resident parts (weights, twice the I/O, and 161.5 MiB of prediction
 workspace held by the HiFT stage) total 255.0 MiB, 1.25 times the largest
 steady state with the three stages ready (203.8 MiB over the warm ggml
 baseline), and the envelope is 411.0 MiB (430,964,736 bytes). Measured on
-an M2 (macOS 27.2.1, seven runs) and an M4 Max (macOS 26.7.2, fifteen CI runs).
+an M2 (macOS 27.2.1, seven runs) and an M4 Max (macOS 26.7.2, eighteen CI runs).
 
 The process keeps part of what the three generations allocated (about
 65 MiB on an M2) while the stages run, so the resident parts cover the
@@ -225,10 +227,47 @@ instance adopts the artifacts from the cache. CI stages the f32 GGUFs from
 the pinned checkpoint, seeds the voice and the tokens
 (`test/prepare_cosyvoice_generated_fixture.py`), runs the real-weights
 template gate, these gates, three memory schedules on its M4 Max and
-`test-cosyvoice-fit-stable` on the populated cache. The unit tests check that
+`test-cosyvoice-fit-stable --fit` on the populated cache, with a tiny LM
+written by `test/prepare_cosyvoice_coreml_fixture.py`: `fit_params` must
+succeed on the generated route with the same verdict in every cache state,
+and fit and an Engine made with a budget at, and one byte under, the Core
+ML-inclusive requirement must keep and drop the stages alike. The template
+CI also builds flow and HiFT twins laid out like the converters' Q8_0, Q4_0
+and F16 tiers at production geometry
+(`test/check_cosyvoice_tier_twins.py`, from the whole flow's manifest
+`test/cosyvoice3-flow-reference-gguf.json`) and requires the generator on
+each to equal the exporter on its dequantised copy. The unit tests check that
 a failed prediction retires the stage and the unit is redone on ggml (bit for
 bit, `test-cosyvoice-coreml-f0-redo`), and that the routes and the envelope do
 not depend on the cache (`test-cosyvoice-fit-stable`, on template twins).
+
+A build without Core ML has no sidecars: `coreml_status()` reports
+generation unsupported (`"build"`) and every stage `unsupported(build)`, the
+construction and prewarm groups have nothing to prepare (success), and
+`coreml.use = require` (or `COSYVOICE_COREML_STRICT`) fails each synthesis
+instead of running it on ggml, unless `COSYVOICE_COREML_DISABLE` is set.
+`coreml_wait()` and a waited `coreml_prewarm()` return as soon as `cancel()`
+is called, even when the last stage becomes ready in the same instant (the
+prewarm then reports `success: false`).
+
+**Benchmark.** `scripts/bench-cosyvoice3-coreml.py` runs the load-time
+benchmark configurations (Metal, cold prebuilt, cold generated, time to
+ready, cached startup and warm) through `cosyvoice-bench` on the pinned
+`cosyvoice3` workload of `scripts/coreml/bench-manifest.json`: the f32 flow
+and HiFT GGUFs, the seeded voice and speech tokens (`--tokens-in`, so the
+first call is the flow and the vocoder), seed 42. Cold runs use a fresh
+codesign identity each (`scripts/coreml/fresh-host.sh`); a stage disabled for
+memory fails the run. It writes `results.jsonl` and `summary.json` with the
+first-call ratio against Metal (at most 1.05) and the warm front-end, F0 and
+HiFT decode time of the generated sidecars against the exporter's (within
+5 %):
+
+```bash
+python3 test/prepare_cosyvoice_generated_fixture.py --out cosyvoice3-fixture
+python3 scripts/bench-cosyvoice3-coreml.py --bench build/cosyvoice-bench \
+    --model-dir cosyvoice3-gguf --llm cosyvoice3-gguf/cosyvoice3-llm-q8_0.gguf \
+    --fixture cosyvoice3-fixture --prebuilt cosyvoice3-sidecars --out bench-cosyvoice3
+```
 
 `test-cosyvoice-coreml-routing` runs the actual `cosyvoice_llm_generate`
 path against a tiny exported LM: Core ML selection, repeated generation

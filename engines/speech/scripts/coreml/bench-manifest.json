@@ -134,6 +134,18 @@
       "use_gpu": true,
       "runs": {"metal": 10, "cold_generate": 10},
       "warm_reference": "The exporter's fp16 bundle of the same GGUF (parakeet/scripts/export-moss-transcribe-encoder-coreml.py --gguf <model> --compile-dir <dir>), beside a link to the GGUF."
+    },
+    "cosyvoice3": {
+      "description": "CosyVoice3 front-end, F0 and HiFT first-call and warm benchmarks (tts/scripts/bench-cosyvoice3-coreml.py through cosyvoice-bench): the F32 flow and HiFT GGUFs, the seeded voice and 200 speech tokens of tts/test/prepare_cosyvoice_generated_fixture.py (pinned with --tokens-in, so the LM is resolved but never run and the first call is the flow and the vocoder: 520 mel frames through the front-end, 400 through F0 and HiFT), seed 42, ggml on Metal.",
+      "tier": "f32",
+      "flow": {"root": "models", "path": "cosyvoice3/gguf/cosyvoice3-flow-f32.gguf", "sha256": "8cebfc7ed6dcb275c6787bc9fea33114e5a70f9a769eaa8a7e3981c71d72dfb6", "bytes": 1333852224},
+      "hift": {"root": "models", "path": "cosyvoice3/gguf/cosyvoice3-hift-f32.gguf", "sha256": "0b244901847385662e60baf25817afa0e7293f41d63637e45bbc3b56a9e37bd8", "bytes": 83087520},
+      "llm": {"root": "models", "path": "cosyvoice3/gguf/cosyvoice3-llm-q8_0.gguf", "sha256": "a1a4b925359719fae8e3ff021014dc917b999ba6a1b4b1376caef6be959e8b02", "bytes": 973490560},
+      "fixture": {"script": "tts/test/prepare_cosyvoice_generated_fixture.py", "voice_sha256": "32978e142abd4cf4adb7cff240645df0248e4ecce072b4bc453274883c6f689b", "tokens_sha256": "c3c31470e84d40adc1fe3b8e3357c7b481e618d95467fbf69ae0561a0dbbe178"},
+      "text": "The quick brown fox jumps over the lazy dog.",
+      "seed": 42,
+      "runs": {"metal": 10, "cold_prebuilt": 10, "cold_generate": 10, "time_to_ready": 5, "cached_startup": 5, "warm": 5},
+      "warm_reference": "The exporter's sidecars of the same GGUFs (tts/scripts/export-cosyvoice3-coreml.py --stage flow-frontend --frames 1024, --stage hift-f0 --frames 512 and --stage hift --frames 512, each with --compile), copied next to links to the GGUFs."
     }
   },
   "quality_sets": {

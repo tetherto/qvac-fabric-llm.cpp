@@ -114,6 +114,12 @@ class ManifestTest(unittest.TestCase):
             ("moss runs", lambda m: m["workloads"]["moss-transcribe"]["runs"].pop("metal"), "moss-transcribe.runs"),
             ("moss audio", lambda m: m["workloads"]["moss-transcribe"]["audio"].update(sha256="0" * 64),
              "moss-transcribe.audio"),
+            ("cosyvoice runs", lambda m: m["workloads"]["cosyvoice3"]["runs"].pop("warm"), "cosyvoice3.runs"),
+            ("cosyvoice fixture", lambda m: m["workloads"]["cosyvoice3"]["fixture"].update(script="missing.py"),
+             "cosyvoice3.fixture.script"),
+            ("cosyvoice voice", lambda m: m["workloads"]["cosyvoice3"]["fixture"].update(voice_sha256="x"),
+             "cosyvoice3.fixture.voice_sha256"),
+            ("cosyvoice flow", lambda m: m["workloads"]["cosyvoice3"]["flow"].pop("sha256"), "cosyvoice3.flow"),
         ]
         for name, mutate, needle in cases:
             with self.subTest(name):
@@ -135,6 +141,11 @@ class ManifestTest(unittest.TestCase):
             (root / moss["path"]).parent.mkdir(parents=True, exist_ok=True)
             (root / moss["path"]).write_bytes(b"moss")
             moss.update(sha256=hashlib.sha256(b"moss").hexdigest(), bytes=4)
+            for key in ("flow", "hift", "llm"):
+                e = m["workloads"]["cosyvoice3"][key]
+                (root / e["path"]).parent.mkdir(parents=True, exist_ok=True)
+                (root / e["path"]).write_bytes(key.encode())
+                e.update(sha256=hashlib.sha256(key.encode()).hexdigest(), bytes=len(key))
             self.assertEqual(blt.validate(m, models=root, check_models=True), [])
             # Not checked unless asked.
             self.assertEqual(blt.validate(m, models=root / "missing"), [])
