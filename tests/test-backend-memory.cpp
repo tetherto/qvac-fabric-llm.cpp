@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr size_t  GRAPH_NODES       = 32768;
+constexpr size_t  GRAPH_NODES       = 4096;  // Whisper graph capacity
 constexpr size_t  SPLIT_INPUTS      = 30;
 constexpr size_t  COPY_NODES        = 4;
 constexpr int64_t WIDTH             = 128;
@@ -59,26 +59,32 @@ struct Probe {
     ~Probe() { ggml_free(ctx); }
 };
 
-size_t scheduler_minimum() {
-    return GRAPH_NODES * SPLIT_INPUTS * COPY_NODES * sizeof(ggml_tensor) +
-           (GRAPH_NODES + GRAPH_NODES * SPLIT_INPUTS * COPY_NODES) * sizeof(int) * COPY_NODES +
+size_t scheduler_minimum(size_t splits) {
+    return splits * SPLIT_INPUTS * COPY_NODES * sizeof(ggml_tensor) +
+           (GRAPH_NODES + splits * SPLIT_INPUTS * COPY_NODES) * sizeof(int) * COPY_NODES +
            ggml_graph_overhead_custom(GRAPH_NODES, false);
 }
 
 void check_host(ggml_backend_t cpu) {
     auto *     sched = ggml_backend_sched_new(&cpu, nullptr, 1, GRAPH_NODES, false, false);
     const auto empty = ggml_backend_sched_get_host_size(sched);
-    check(empty >= scheduler_minimum(), "scheduler host query omits allocated descriptor storage");
-    check(empty > (size_t(1) << 30), "scheduler host storage incorrectly fits within 1 GiB");
+    check(empty >= scheduler_minimum(1), "scheduler host query omits allocated descriptor storage");
+    check(empty < (size_t(1) << 20), "single-backend scheduler exceeds 1 MiB at Whisper graph capacity");
     check(ggml_backend_get_work_size(cpu) == 0, "host query allocated CPU scratch");
     Probe  probe;
     size_t sizes[1] = { 0 };
     check(ggml_backend_sched_reserve_size(sched, probe.graph, sizes), "size-only reservation failed");
+    check(ggml_backend_sched_get_n_splits(sched) == 1, "single-backend graph should have one split");
     const auto measured = ggml_backend_sched_get_host_size(sched);
     check(measured > empty, "host query omits graph allocator metadata");
     check(ggml_backend_sched_get_buffer_size(sched, cpu) == 0, "size-only reservation allocated tensor buffers");
     ggml_backend_sched_reset(sched);
     check(ggml_backend_sched_get_host_size(sched) == measured, "reset lost retained host allocations");
+    ggml_backend_sched_free(sched);
+
+    sched = ggml_backend_sched_new(&cpu, nullptr, 1, GRAPH_NODES, true, false);
+    check(ggml_backend_sched_get_host_size(sched) >= scheduler_minimum(GRAPH_NODES),
+          "parallel scheduler host query omits descriptor storage");
     ggml_backend_sched_free(sched);
 }
 

@@ -2206,7 +2206,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_backend_ids = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies      = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
 
-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
+    // A single serial backend needs no copy nodes. Graph optimizers can add allocation nodes.
+    const bool single_split = n_backends == 1 && !parallel && backends[0]->iface.graph_optimize == NULL;
+    const size_t ggml_sched_max_splits = single_split ? 1 : graph_size;
     const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*4;
     sched->backend_ids_capacity = nodes_size;
     sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
