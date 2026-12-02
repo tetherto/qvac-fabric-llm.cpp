@@ -5,7 +5,7 @@
   "stage": "encoder",
   "exporter": {
     "path": "parakeet/scripts/export-moss-transcribe-encoder-coreml.py",
-    "sha256": "2a24376952048f7be8fa1c63973488147afd99e56384a401b0439ca6d1bc7e6c",
+    "sha256": "13f9de8c182b9e9fc59bd256c2e8b3f33b3b19798a4b6121f729d89d66514c3d",
     "args": [
       "--gguf",
       "{gguf}",
