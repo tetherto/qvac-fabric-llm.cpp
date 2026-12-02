@@ -1,7 +1,12 @@
 #include "moss/coreml_generation.h"
 
+#include "fit_util.h"
+
 #include <algorithm>
+#include <atomic>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 #ifdef TTS_CPP_USE_COREML
 #include "coreml_sidecar_path.h"
@@ -9,23 +14,25 @@
 #include "qvac_coreml/generation.h"
 #include "qvac_coreml/manager.h"
 #include "qvac_coreml/status.h"
+
+#include <sys/stat.h>
+
+#include <chrono>
+#include <cstdio>
+#include <thread>
 #endif
 
 namespace tts_cpp::moss::detail {
 namespace {
+
+std::atomic<CoremlStageFactory> stage_factory{nullptr};
 
 const char * stage_name(GeneratedStage stage) {
     return stage == GeneratedStage::speech_tokenizer ? "speech-tokenizer"
                                                      : "sfx-vae";
 }
 
-CoremlPolicy legacy_policy(const CoremlOptions & options) {
-    CoremlPolicy policy = read_coreml_policy();
-    if (options.use != CoremlOptions::Use::unset) {
-        policy.strict = options.use == CoremlOptions::Use::require;
-        policy.disabled =
-            policy.disabled || options.use == CoremlOptions::Use::off;
-    }
+void validate_options(const CoremlOptions & options) {
     if (options.compute_units) {
         const std::string & units = *options.compute_units;
         if (units != "all" && units != "cpu_and_ane" &&
@@ -34,15 +41,21 @@ CoremlPolicy legacy_policy(const CoremlOptions & options) {
                 "moss: invalid Core ML compute_units: " + units);
         }
     }
-    policy.units = options.compute_units.value_or(requested_coreml_units());
-    return policy;
 }
 
 #ifdef TTS_CPP_USE_COREML
 namespace cm = QVAC_COREML_NS;
 
-constexpr int GEOMETRY_SIZE = 6;
+constexpr const char * ENGINE = "moss";
+constexpr int TOKENIZER_GEOMETRY = 4;
+constexpr int VAE_GEOMETRY = 3;
 constexpr int RANK = 3;
+constexpr double PREBUILT_ANE_RESERVE_FACTOR = 1.6;
+constexpr uint64_t PREBUILT_UNKNOWN_WEIGHT_RESERVE = 512ULL << 20;
+// A cold load never blocks the default acquisition; a warm hint may wait
+// this long. wait=call and use=require block through the slot policy.
+constexpr auto WARM_WAIT_BUDGET = std::chrono::milliseconds(20);
+constexpr auto WAIT_POLL = std::chrono::milliseconds(20);
 
 std::string prebuilt_path(GeneratedStage stage, const std::string & gguf) {
     return stage == GeneratedStage::speech_tokenizer
@@ -50,7 +63,14 @@ std::string prebuilt_path(GeneratedStage stage, const std::string & gguf) {
                : sfx_vae_sidecar_path(gguf);
 }
 
+const char * template_id(GeneratedStage stage) {
+    return stage == GeneratedStage::speech_tokenizer
+               ? "moss-speech-tokenizer-30s"
+               : "moss-sfx-vae-w320";
+}
+
 cm::Resolved resolve(const CoremlOptions & options) {
+    validate_options(options);
     cm::Options runtime;
     runtime.use = static_cast<cm::Use>(options.use);
     runtime.generate = static_cast<cm::Generate>(options.generate);
@@ -63,46 +83,53 @@ cm::Resolved resolve(const CoremlOptions & options) {
     return cm::resolve_coreml(runtime, "MOSS");
 }
 
-const char * template_id(GeneratedStage stage) {
-    return stage == GeneratedStage::speech_tokenizer
-               ? "moss-speech-tokenizer-30s"
-               : "moss-sfx-vae-w320";
-}
-
 struct StagePlan {
     cm::Plan plan;
-    cm::generation::Candidate candidate;
+    std::optional<cm::generation::Candidate> candidate;
     cm::ComputeUnits units = cm::ComputeUnits::cpu_and_gpu;
+    std::string prebuilt;
 
     uint64_t envelope() const {
         return plan.route == cm::Route::generate
-                   ? cm::generation::envelope_bytes(candidate.memory, units)
+                   ? cm::generation::envelope_bytes(candidate->memory, units)
                    : 0;
     }
 };
 
 StagePlan plan_stage(GeneratedStage stage, const std::string & gguf,
-                     const cm::Resolved & options) {
+                     const cm::Resolved & options, bool source_changed = false) {
     StagePlan out;
+    out.prebuilt = prebuilt_path(stage, gguf);
     cm::PlanInput in;
     const auto manager = cm::Manager::instance();
     in.coreml_built = true;
     in.generation_built = cm::generation::built();
     in.prebuilt_present =
-        ::tts_cpp::detail::coreml_sidecar_exists(prebuilt_path(stage, gguf));
+        ::tts_cpp::detail::coreml_sidecar_exists(out.prebuilt);
     in.platform = manager->platform();
     in.os = manager->os_version();
-    if (in.generation_built && !in.prebuilt_present && options.enabled() &&
-        options.generate != cm::Generate::never && !options.cache_dir.empty()) {
-        out.candidate = std::move(
-            cm::generation::probe({template_id(stage)}, gguf, options).front());
+    // Probe whatever the generate and cache settings, so plan() names the
+    // setting that keeps generation off.
+    if (in.generation_built && !in.prebuilt_present && options.enabled()) {
+        auto candidates =
+            cm::generation::probe({template_id(stage)}, gguf, options);
+        if (!candidates.empty()) out.candidate = std::move(candidates.front());
     }
-    in.template_available = out.candidate.available;
-    in.template_matched = out.candidate.matched;
-    in.validated_units = out.candidate.memory.validated_units;
+    const auto & candidate = out.candidate;
+    in.template_available = candidate && candidate->available;
+    // A changed source fails in prepare even if its new header would not
+    // match; the policy gates still apply.
+    in.template_matched =
+        in.template_available && (candidate->matched || source_changed);
+    if (in.template_available)
+        in.validated_units = candidate->memory.validated_units;
     out.units = options.units_or(cm::ComputeUnits::cpu_and_gpu);
     in.units = out.units;
     out.plan = cm::plan(in, options);
+    if (out.plan.none_state == cm::SlotState::no_template && candidate &&
+        !candidate->reason.empty()) {
+        out.plan.reason += ": " + candidate->reason;
+    }
     return out;
 }
 
@@ -110,52 +137,69 @@ struct Model {
     std::unique_ptr<CoremlModel> coreml;
     CoremlTensor input;
     CoremlTensor output;
+    int window = 0;
 
     bool predict(const std::vector<float> & data, std::vector<float> & result) {
         if (data.size() != (size_t) tensor_elements(input)) return false;
-        result.resize((size_t) tensor_elements(output));
+        result.assign((size_t) tensor_elements(output), 0.0f);
         return coreml->predict({input}, {data.data()}, {output},
                                {result.data()});
     }
 };
 
+// The tensors one stage's bundle must declare, or an empty message.
+std::string bind_tensors(Model & model, const cm::LoadRequest & request) {
+    const auto & g = request.geometry;
+    if (request.stage == stage_name(GeneratedStage::speech_tokenizer)) {
+        if (g.size() != TOKENIZER_GEOMETRY) return "invalid tokenizer geometry";
+        model.input = {"mel", {1, g[0], g[1]}};
+        model.output = {"states", {1, g[2], g[3]}};
+        model.window = (int) g[1];
+    } else {
+        if (g.size() != VAE_GEOMETRY) return "invalid VAE geometry";
+        const std::vector<int64_t> latents = model.coreml->dims("latents");
+        if (latents.size() != RANK || latents[0] != 1 || latents[1] != g[0] ||
+            latents[2] < 1 || latents[2] > g[2]) {
+            return "the VAE bundle declares unexpected latents";
+        }
+        if (request.tmpl != nullptr && latents[2] != GENERATED_VAE_WINDOW)
+            return "unexpected generated VAE window";
+        model.window = (int) latents[2];
+        model.input = {"latents", latents};
+        model.output = {"pcm", {1, 1, latents[2] * g[1]}};
+    }
+    if (model.coreml->stateful() || !model.coreml->declares(model.input) ||
+        !model.coreml->declares(model.output)) {
+        return "the bundle has unexpected features";
+    }
+    return {};
+}
+
 cm::LoadResult load_model(const cm::LoadRequest & request) {
     cm::LoadResult result;
-    if (request.geometry.size() != GEOMETRY_SIZE) {
-        result.error =
-            cm::Error::deterministic("moss: invalid generated model geometry");
-        return result;
-    }
-
-    auto model = std::make_shared<Model>();
-    const bool tokenizer =
-        request.stage == stage_name(GeneratedStage::speech_tokenizer);
-    const auto & dims = request.geometry;
-    model->input = {tokenizer ? "mel" : "latents",
-                    {dims.begin(), dims.begin() + RANK}};
-    model->output = {tokenizer ? "states" : "pcm",
-                     {dims.begin() + RANK, dims.end()}};
     if (!cm::generation::begin_load(request, result)) return result;
+    auto model = std::make_shared<Model>();
     try {
         model->coreml =
             CoremlModel::open(request.artifact_path,
                               {false, false, cm::to_string(request.units)});
         if (!model->coreml) {
             result.error = cm::Error::transient(
-                "moss: could not load generated Core ML model");
-        } else if (model->coreml->stateful() ||
-                   !model->coreml->declares(model->input) ||
-                   !model->coreml->declares(model->output)) {
-            result.error = cm::Error::deterministic(
-                "moss: generated Core ML model has unexpected features");
+                "moss: could not load Core ML model " + request.artifact_path);
         } else {
-            result.model = model;
+            const std::string problem = bind_tensors(*model, request);
+            if (problem.empty()) {
+                result.model = model;
+            } else {
+                result.error = cm::Error::deterministic("moss: " + problem);
+            }
         }
     } catch (...) {
         model.reset();
         cm::generation::end_load(request, result);
         throw;
     }
+    // The model is released before end_load closes the cache lease.
     if (!result.model) model.reset();
     cm::generation::end_load(request, result);
     return result;
@@ -165,14 +209,26 @@ cm::Error warm_model(void * loaded, const cm::LoadRequest &) {
     auto & model = *static_cast<Model *>(loaded);
     if (!model.coreml->warm()) {
         return cm::Error::transient(
-            "moss: generated Core ML warm-up prediction failed");
+            "moss: Core ML warm-up prediction failed");
     }
     return {};
 }
 
-class HeldModel final : public GeneratedModel {
+uint64_t prebuilt_ane_reserve(const std::string & path) {
+    struct stat weights{};
+    if (stat((path + "/weights/weight.bin").c_str(), &weights) != 0 ||
+        !S_ISREG(weights.st_mode) || weights.st_size <= 0) {
+        // Keep cold ANE admission in effect without a usable weight size.
+        return PREBUILT_UNKNOWN_WEIGHT_RESERVE;
+    }
+    return fitutil::sat_u64_from_double(PREBUILT_ANE_RESERVE_FACTOR *
+                                        weights.st_size);
+}
+
+class HeldModel final : public StageModel {
 public:
     explicit HeldModel(cm::Handle handle) : handle_(std::move(handle)) {}
+    int window() const override { return handle_->as<Model>()->window; }
     bool predict(const std::vector<float> & input,
                  std::vector<float> & output) override {
         auto lock = handle_->lock_for_prediction();
@@ -180,182 +236,309 @@ public:
     }
     const char * label() const override { return handle_->label(); }
     void retire() override {
-        handle_->retire("moss: generated Core ML prediction failed");
+        handle_->retire("moss: Core ML prediction failed");
     }
 
 private:
     cm::Handle handle_;
 };
 
-bool fits_with_envelope(uint64_t ggml_bytes, uint64_t budget,
-                        uint64_t envelope) {
-    return ggml_bytes <= budget && envelope <= budget - ggml_bytes;
-}
+class RuntimeStage final : public CoremlStage {
+public:
+    cm::Resolved options;
+    std::shared_ptr<cm::Manager> manager;
+    std::shared_ptr<cm::Slot> slot;
+    cm::SlotStatus unavailable;
+    std::shared_ptr<cm::Group> construction;
+
+    std::shared_ptr<cm::Group> group(cm::GroupKind kind, cm::Prewarm scope,
+                                     bool waited) const {
+        std::vector<cm::GroupRequest> requests;
+        std::vector<cm::SlotStatus> skipped;
+        if (scope != cm::Prewarm::none) {
+            if (slot) {
+                requests.push_back({slot, kind == cm::GroupKind::construction
+                                              ? cm::Priority::minimal
+                                              : cm::Priority::prewarm});
+            } else {
+                skipped.push_back(unavailable);
+            }
+        }
+        return manager->issue_group(kind, requests, waited, std::move(skipped));
+    }
+
+    StageCall acquire(const std::atomic<bool> * cancel) override {
+        StageCall call;
+        if (!slot || (cancel && cancel->load())) return call;
+        try {
+            auto got = slot->acquire(cm::Demand::now,
+                                     cm::Clock::now() + WARM_WAIT_BUDGET, cancel);
+            call.pending = got.pending;
+            if (got.model)
+                call.model = std::make_shared<HeldModel>(std::move(got.model));
+        } catch (const cm::CoremlError &) {
+            // Strict: the caller fails the unit with its stage's message.
+        }
+        return call;
+    }
+
+    bool strict() const override { return options.strict(); }
+    bool routed() const override { return slot != nullptr; }
+    bool ready() const override {
+        return slot && slot->state() == cm::SlotState::ready;
+    }
+
+    std::string state() const override {
+        if (slot) return cm::to_string(slot->state());
+        return cm::state_label(unavailable.state, unavailable.reason);
+    }
+
+    std::string status() const override {
+        cm::GenerationStatus generation;
+        generation.supported =
+            cm::generation::built() &&
+            manager->platform() == cm::Platform::macos &&
+            cm::os_at_least(manager->os_version(), 15, 0);
+        if (!generation.supported) {
+            generation.reason = cm::generation::built() ? "os" : "build";
+        } else if (unavailable.reason == cm::kUnvalidatedUnits) {
+            generation.reason = unavailable.reason;
+        }
+        if (slot) {
+            return cm::to_json(manager->status(ENGINE, options.cache_dir,
+                                               {slot}, generation));
+        }
+        cm::EngineStatus status;
+        status.engine = ENGINE;
+        status.cache_dir = options.cache_dir;
+        status.generation = generation;
+        status.stages.push_back(unavailable);
+        return cm::to_json(status);
+    }
+
+    std::string construction_json() const override {
+        return cm::to_json(construction->result());
+    }
+
+    std::string prewarm(CoremlOptions::Prewarm scope, bool wait,
+                        const std::atomic<uint64_t> & cancels) override {
+        const auto since = cancels.load(std::memory_order_relaxed);
+        const auto issued = group(cm::GroupKind::prewarm,
+                                  static_cast<cm::Prewarm>(scope), wait);
+        if (!wait) return cm::to_json(issued->result());
+        return cm::to_json(issued->wait(std::nullopt, cancels, since));
+    }
+
+    bool wait(int64_t timeout_ms,
+              const std::atomic<uint64_t> * cancels) const override {
+        if (!slot) return false;
+        const auto start = cm::Clock::now();
+        const auto since =
+            cancels ? cancels->load(std::memory_order_relaxed) : 0;
+        for (;;) {
+            const auto st = slot->state();
+            if (st == cm::SlotState::ready) return true;
+            if (cm::is_terminal(st) || st == cm::SlotState::idle ||
+                st == cm::SlotState::deferred_memory)
+                return false;
+            if (cancels && cancels->load(std::memory_order_relaxed) != since)
+                return false;
+            if (timeout_ms >= 0 &&
+                cm::Clock::now() - start >= std::chrono::milliseconds(timeout_ms))
+                return false;
+            std::this_thread::sleep_for(WAIT_POLL);
+        }
+    }
+};
+#else
+// Without Core ML every unit runs on ggml; a strict policy (the
+// environment's or use=require, unless disabled) still refuses it.
+class GgmlStage final : public CoremlStage {
+public:
+    bool strict_ = false;
+    StageCall acquire(const std::atomic<bool> *) override { return {}; }
+    bool strict() const override { return strict_; }
+    bool routed() const override { return false; }
+    bool ready() const override { return false; }
+    std::string state() const override { return "unsupported(build)"; }
+    std::string status() const override { return "{}"; }
+    std::string construction_json() const override {
+        return R"({"group":"construction","success":true,"nothing_to_prepare":true,"slots":[],"skipped_route_none":[]})";
+    }
+    std::string prewarm(CoremlOptions::Prewarm, bool,
+                        const std::atomic<uint64_t> &) override {
+        return R"({"group":"prewarm","success":true,"nothing_to_prepare":true,"slots":[],"skipped_route_none":[]})";
+    }
+    bool wait(int64_t, const std::atomic<uint64_t> *) const override {
+        return false;
+    }
+};
 #endif
 
 } // namespace
 
-struct MossCoremlGeneration::Impl {
-    GeneratedStage stage;
-    CoremlPolicy legacy;
+struct GgufSample::Impl {
 #ifdef TTS_CPP_USE_COREML
-    std::string gguf;
-    cm::Resolved options;
-    StagePlan route;
-    cm::SourceStat before_load;
-    bool have_source = false;
-    std::shared_ptr<cm::Slot> slot;
+    cm::SourceStat stat;
 #endif
+    bool ok = false;
 };
 
-MossCoremlGeneration::MossCoremlGeneration(GeneratedStage stage,
-                                           const std::string & gguf,
-                                           const CoremlOptions & options)
-    : impl_(new Impl) {
-    impl_->stage = stage;
-    impl_->legacy = legacy_policy(options);
+GgufSample::GgufSample(const std::string & gguf) {
+    auto sample = std::make_shared<Impl>();
 #ifdef TTS_CPP_USE_COREML
-    impl_->gguf = gguf;
-    impl_->options = resolve(options);
-    impl_->route = plan_stage(stage, gguf, impl_->options);
-    if (can_generate())
-        impl_->have_source =
-            cm::generation::source_stat(gguf, impl_->before_load);
+    sample->ok = cm::generation::source_stat(gguf, sample->stat);
 #else
     (void) gguf;
 #endif
+    impl = std::move(sample);
 }
 
-MossCoremlGeneration::~MossCoremlGeneration() = default;
-
-CoremlPolicy MossCoremlGeneration::prebuilt_policy() const {
-    return impl_->legacy;
+bool budget_keeps_coreml(uint64_t ggml_bytes, uint64_t envelope_bytes,
+                         uint64_t budget_bytes) {
+    return ggml_bytes <= budget_bytes &&
+           envelope_bytes <= budget_bytes - ggml_bytes;
 }
 
-bool MossCoremlGeneration::can_generate() const {
+void set_coreml_stage_factory_for_test(CoremlStageFactory factory) {
+    stage_factory.store(factory);
+}
+
+std::shared_ptr<CoremlStage>
+make_coreml_stage(GeneratedStage stage, const std::string & gguf,
+                  const GgufSample & before, const CoremlOptions & options,
+                  const std::vector<int64_t> & geometry,
+                  std::optional<uint64_t> ggml_bytes) {
+    if (const auto factory = stage_factory.load()) return factory(stage, options);
 #ifdef TTS_CPP_USE_COREML
-    return impl_->route.plan.route == cm::Route::generate;
-#else
-    return false;
-#endif
-}
+    auto out = std::make_shared<RuntimeStage>();
+    out->options = resolve(options);
+    for (const auto & warning : out->options.warnings)
+        std::fprintf(stderr, "[moss] %s\n", warning.c_str());
+    out->manager = cm::Manager::instance();
 
-void MossCoremlGeneration::start(const std::vector<int64_t> & input,
-                                 const std::vector<int64_t> & output,
-                                 std::optional<uint64_t> ggml_bytes) {
-#ifdef TTS_CPP_USE_COREML
-    if (!can_generate()) return;
-    auto & p = *impl_;
-    if (::tts_cpp::detail::coreml_sidecar_exists(
-            prebuilt_path(p.stage, p.gguf))) {
-        p.route.plan = {cm::Route::prebuilt, cm::SlotState::unsupported, {}};
-        return;
-    }
-    const auto budget = p.options.memory_budget_bytes;
-    if (budget &&
-        (!ggml_bytes || !fits_with_envelope(*ggml_bytes, (uint64_t) *budget,
-                                            p.route.envelope()))) {
-        // Memory-degrade resolves use=off for this stage, so a strict policy
-        // never turns the ggml route into a refusal.
-        p.route.plan = {cm::Route::none, cm::SlotState::disabled, "memory"};
-        p.legacy.strict = false;
-        return;
-    }
-    cm::SourceStat after_load;
-    const bool have_after = cm::generation::source_stat(p.gguf, after_load);
+    cm::SourceStat after;
+    const bool have_after = cm::generation::source_stat(gguf, after);
     const auto source = cm::generation::loaded_source(
-        p.before_load, p.have_source, after_load, have_after, p.gguf);
-    cm::SlotSpec spec;
-    spec.engine = "moss";
-    spec.stage = stage_name(p.stage);
-    spec.units = p.route.units;
-    spec.route = cm::Route::generate;
-    spec.tmpl = p.route.candidate.tmpl;
-    spec.prepare =
-        cm::generation::prepare_request(p.route.candidate, source, p.options);
-    spec.prepare_fn = cm::generation::prepare;
-    spec.load_fn = load_model;
-    if (spec.units == cm::ComputeUnits::cpu_and_gpu) spec.warm_fn = warm_model;
-    spec.geometry = input;
-    spec.geometry.insert(spec.geometry.end(), output.begin(), output.end());
-    spec.ane_compile_reserve_bytes = cm::generation::ane_compile_reserve_bytes(
-        p.route.candidate.memory, spec.units);
-    const auto manager = cm::Manager::instance();
-    p.slot =
-        manager->make_slot(std::move(spec), cm::SlotPolicy::from(p.options));
-    if (p.options.prewarm != cm::Prewarm::none) {
-        const bool wait = p.options.wait == cm::Wait::construct;
-        auto group =
-            manager->issue_group(cm::GroupKind::construction,
-                                 {{p.slot, cm::Priority::minimal}}, wait);
-        if (wait) group->wait();
-    }
-#else
-    (void) input;
-    (void) output;
-    (void) ggml_bytes;
-#endif
-}
-
-std::unique_ptr<GeneratedModel>
-MossCoremlGeneration::acquire(const std::atomic<bool> * cancel) {
-#ifdef TTS_CPP_USE_COREML
-    if (impl_->slot) {
-        try {
-            auto got =
-                impl_->slot->acquire(cm::Demand::now, std::nullopt, cancel);
-            if (got.model)
-                return std::make_unique<HeldModel>(std::move(got.model));
-        } catch (const cm::CoremlError &) {
-            // The caller keeps its existing stage-specific strict error.
+        before.impl->stat, before.impl->ok, after, have_after, gguf);
+    auto planned = plan_stage(stage, gguf, out->options, source.changed);
+    if (planned.plan.route == cm::Route::generate &&
+        out->options.memory_budget_bytes) {
+        const auto budget = (uint64_t) *out->options.memory_budget_bytes;
+        if (!ggml_bytes) {
+            planned.plan = {cm::Route::none, cm::SlotState::unsupported,
+                            "unprojected_budget"};
+        } else if (!budget_keeps_coreml(*ggml_bytes, planned.envelope(),
+                                        budget)) {
+            // Memory-degrade resolves use=off for this stage, so strictness
+            // never turns the ggml route into a refusal.
+            out->options.use = cm::Use::off;
+            out->options.disabled_reason = "memory";
+            planned.plan = {cm::Route::none, cm::SlotState::disabled, "memory"};
         }
     }
+
+    if (planned.plan.route == cm::Route::none) {
+        auto & u = out->unavailable;
+        u.stage = stage_name(stage);
+        u.function = "main";
+        u.state = planned.plan.none_state;
+        u.reason = planned.plan.reason;
+        u.compute_units = cm::to_string(planned.units);
+        u.label = "ggml";
+    } else {
+        cm::SlotSpec spec;
+        spec.engine = ENGINE;
+        spec.stage = stage_name(stage);
+        spec.units = planned.units;
+        spec.route = planned.plan.route;
+        spec.load_fn = load_model;
+        // A GPU's first prediction compiles its kernels, so warm it in the
+        // background rather than in the first unit.
+        if (spec.units == cm::ComputeUnits::cpu_and_gpu ||
+            spec.units == cm::ComputeUnits::all)
+            spec.warm_fn = warm_model;
+        spec.geometry = geometry;
+        if (spec.route == cm::Route::prebuilt) {
+            spec.artifact_path = planned.prebuilt;
+            if (cm::units_include_ane(spec.units))
+                spec.ane_compile_reserve_bytes =
+                    prebuilt_ane_reserve(spec.artifact_path);
+        } else {
+            const auto & candidate = *planned.candidate;
+            spec.tmpl = candidate.tmpl;
+            spec.prepare = cm::generation::prepare_request(candidate, source,
+                                                           out->options);
+            spec.prepare_fn = cm::generation::prepare;
+            spec.ane_compile_reserve_bytes =
+                cm::generation::ane_compile_reserve_bytes(candidate.memory,
+                                                          spec.units);
+        }
+        out->slot = out->manager->make_slot(
+            std::move(spec), cm::SlotPolicy::from(out->options));
+    }
+
+    const bool waited = out->options.wait == cm::Wait::construct;
+    out->construction =
+        out->group(cm::GroupKind::construction, out->options.prewarm, waited);
+    if (waited) {
+        std::optional<cm::Clock::duration> timeout;
+        if (out->options.strict() && out->options.strict_wait_ms)
+            timeout = std::chrono::milliseconds(*out->options.strict_wait_ms);
+        if (!out->construction->wait(timeout).success &&
+            out->options.strict() && out->slot) {
+            const auto status = out->slot->status();
+            throw std::runtime_error(
+                std::string("moss: required Core ML ") + stage_name(stage) +
+                " unavailable after construction (" +
+                cm::state_label(status.state, status.reason) +
+                "): " + status.error);
+        }
+    }
+    return out;
 #else
-    (void) cancel;
+    (void) stage;
+    (void) gguf;
+    (void) before;
+    (void) geometry;
+    (void) ggml_bytes;
+    validate_options(options);
+    CoremlPolicy policy = read_coreml_policy();
+    if (options.use != CoremlOptions::Use::unset) {
+        policy.strict = options.use == CoremlOptions::Use::require;
+        policy.disabled =
+            policy.disabled || options.use == CoremlOptions::Use::off;
+    }
+    auto out = std::make_shared<GgmlStage>();
+    out->strict_ = policy.strict && !policy.disabled;
+    return out;
 #endif
-    return nullptr;
 }
 
-bool MossCoremlGeneration::ready() const {
+bool stage_needs_budget(GeneratedStage stage, const std::string & gguf,
+                        const CoremlOptions & options) {
 #ifdef TTS_CPP_USE_COREML
-    return impl_->slot && impl_->slot->state() == cm::SlotState::ready;
+    if (!options.memory_budget_bytes) return false;
+    return plan_stage(stage, gguf, resolve(options)).plan.route ==
+           cm::Route::generate;
 #else
+    (void) stage;
+    (void) gguf;
+    (void) options;
     return false;
 #endif
 }
 
-std::string MossCoremlGeneration::state() const {
+bool stage_plans_prebuilt(GeneratedStage stage, const std::string & gguf,
+                          const CoremlOptions & options) {
 #ifdef TTS_CPP_USE_COREML
-    return impl_->slot ? cm::to_string(impl_->slot->state()) : "idle";
+    return plan_stage(stage, gguf, resolve(options)).plan.route ==
+           cm::Route::prebuilt;
 #else
-    return "idle";
-#endif
-}
-
-std::string MossCoremlGeneration::status_json(bool prebuilt_ready) const {
-#ifdef TTS_CPP_USE_COREML
-    const auto & p = *impl_;
-    if (p.slot) return cm::to_json(p.slot->status());
-    cm::SlotStatus status;
-    status.stage = stage_name(p.stage);
-    status.function = "main";
-    status.compute_units = p.legacy.units;
-    status.state = p.route.plan.none_state;
-    status.reason = p.route.plan.reason;
-    status.label = "ggml";
-    if (p.route.plan.route == cm::Route::prebuilt) {
-        status.route = cm::StatusRoute::prebuilt;
-        status.state =
-            prebuilt_ready ? cm::SlotState::ready : cm::SlotState::failed;
-        status.reason = prebuilt_ready ? "" : "no usable prebuilt sidecar";
-        if (prebuilt_ready) status.label = cm::label_for(p.route.units);
-    }
-    return cm::to_json(status);
-#else
-    (void) prebuilt_ready;
-    return std::string("{\"stage\":\"") + stage_name(impl_->stage) +
-           "\",\"state\":\"unsupported\",\"reason\":\"build\",\"route\":"
-           "\"none\",\"label\":\"ggml\"}";
+    (void) stage;
+    (void) gguf;
+    (void) options;
+    return false;
 #endif
 }
 
@@ -369,15 +552,17 @@ GeneratedRoute plan_generated_route(GeneratedStage stage,
     out.template_id = template_id(stage);
     out.route = cm::to_string(planned.plan.route);
     out.compute_units = cm::to_string(planned.units);
-    const auto & validated = planned.candidate.memory.validated_units;
-    out.validated = std::find(validated.begin(), validated.end(),
-                              planned.units) != validated.end();
+    if (planned.candidate) {
+        const auto & validated = planned.candidate->memory.validated_units;
+        out.validated = std::find(validated.begin(), validated.end(),
+                                  planned.units) != validated.end();
+    }
     if (planned.plan.route == cm::Route::none) {
         out.state =
             cm::state_label(planned.plan.none_state, planned.plan.reason);
     }
     if (planned.plan.route == cm::Route::generate) {
-        const auto & m = planned.candidate.memory;
+        const auto & m = planned.candidate->memory;
         out.envelope_bytes = planned.envelope();
         out.resident_bytes = cm::generation::resident_bytes(m);
         out.workspace_bytes = m.workspace_bytes;
@@ -390,7 +575,7 @@ GeneratedRoute plan_generated_route(GeneratedStage stage,
 #else
     (void) stage;
     (void) gguf;
-    (void) options;
+    validate_options(options);
     out.route = "none";
     out.state = "unsupported(build)";
 #endif
@@ -398,34 +583,39 @@ GeneratedRoute plan_generated_route(GeneratedStage stage,
 }
 
 FitCoreml sfx_vae_coreml_fit(const std::string & gguf,
-                             const CoremlOptions & options, uint64_t ggml_bytes,
-                             uint64_t budget, bool ggml_fits) {
+                             const CoremlOptions & options,
+                             uint64_t request_bytes, uint64_t free_bytes,
+                             uint64_t worst_case_bytes) {
     FitCoreml result;
-    result.ggml_only_fits = ggml_fits;
-    result.fits = ggml_fits;
+    uint64_t capacity = free_bytes;
+    if (options.memory_budget_bytes)
+        capacity = std::min(capacity, (uint64_t) *options.memory_budget_bytes);
+    const bool projected =
+        request_bytes != std::numeric_limits<uint64_t>::max();
+    result.ggml_only_fits = projected && request_bytes <= capacity;
+    result.fits = result.ggml_only_fits;
 #ifdef TTS_CPP_USE_COREML
     const auto resolved = resolve(options);
     const auto planned = plan_stage(GeneratedStage::sfx_vae, gguf, resolved);
     result.route = cm::to_string(planned.plan.route);
+    if (!resolved.enabled()) result.disabled_reason = resolved.disabled_reason;
     if (planned.plan.route == cm::Route::generate) {
         result.bytes = planned.envelope();
         result.validated = true;
-        result.fits =
-            ggml_fits && fits_with_envelope(ggml_bytes, budget, result.bytes);
-        if (resolved.memory_budget_bytes) {
-            const uint64_t cap =
-                std::min(budget, (uint64_t) *resolved.memory_budget_bytes);
-            if (ggml_bytes <= cap &&
-                !fits_with_envelope(ggml_bytes, cap, result.bytes)) {
-                result.disabled_reason = "memory";
-            }
+        result.fits = projected &&
+                      budget_keeps_coreml(request_bytes, result.bytes, capacity);
+        // The engine decides from the budget and the worst-case projection
+        // alone (make_coreml_stage), so fit decides the same way.
+        if (resolved.memory_budget_bytes &&
+            !budget_keeps_coreml(worst_case_bytes, result.bytes,
+                                 (uint64_t) *resolved.memory_budget_bytes)) {
+            result.disabled_reason = "memory";
         }
     }
 #else
     (void) gguf;
-    (void) options;
-    (void) ggml_bytes;
-    (void) budget;
+    (void) worst_case_bytes;
+    validate_options(options);
 #endif
     return result;
 }

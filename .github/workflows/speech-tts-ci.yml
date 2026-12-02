@@ -998,8 +998,9 @@ jobs:
       #   compiled, loaded and warmed on the GPU (cpu_and_gpu), then parity
       #   against ggml on the same weights: tokenizer codes on one full
       #   segment agree at >= 0.95, the VAE waveform at cosine >= 0.999; the
-      #   routes, status, strict mode, the cached second slot, fit's
-      #   envelope and near-budget memory-degrade.
+      #   routes, status, coreml_pending while a model generates, strict
+      #   mode, the cached second slot, an adjacent bundle's background load
+      #   and fallback, fit's envelope and memory-degrade for both stages.
       # --require-coreml fails the step if a Core ML gate would skip. The
       # cache stays for the fit step below.
       - name: Test (Core ML MOSS generated tokenizer and VAE, staged GGUFs)
@@ -1023,8 +1024,9 @@ jobs:
 
       # The memory validation behind the MOSS templates' memory constants on
       # this runner's chip: ggml calls run while each stage's sidecar is
-      # generated, compiled, loaded and warmed in the background, three
-      # times, each from a re-signed copy of the test and an empty cache.
+      # generated, compiled, loaded and warmed in the background, and again
+      # while a copy of that sidecar next to the GGUF is loaded and warmed,
+      # three times, each from a re-signed copy of the test and an empty cache.
       # Each run prints its per-phase table and fails unless 1.25 x each
       # phase it measured (the prepare, the load and warm-up, the steady
       # state) fits the template constant that charges it, and the whole run

@@ -37,6 +37,9 @@ struct SoundEffectResult {
     double decode_ms = 0;
     std::string dit_backend;
     std::string vae_backend;
+    // The VAE decoded on ggml only because its Core ML model was not ready
+    // when the request started.
+    bool coreml_pending = false;
 };
 
 using SoundEffectProgress = std::function<bool(int step, int total)>;
@@ -53,8 +56,20 @@ public:
     float max_seconds() const noexcept;
     const char * backend_name() const noexcept;
     bool dit_on_coreml() const noexcept;
+    // The VAE's Core ML model is ready now; SoundEffectResult reports the
+    // route a request actually used.
     bool vae_on_coreml() const noexcept;
-    std::string vae_coreml_status_json() const;
+    // Core ML status JSON (schema 1) of the VAE stage, "{}" without Core ML.
+    std::string coreml_status() const;
+    // The construction request group's result JSON (coreml.prewarm and
+    // coreml.wait = construct).
+    std::string coreml_construction_json() const;
+    // Requests the VAE's Core ML model (scope none requests nothing); with
+    // `wait`, waits until the group finishes or cancel() is called.
+    std::string coreml_prewarm(CoremlOptions::Prewarm scope, bool wait);
+    // Polls with 0, or waits for ready (true), a terminal, idle or deferred
+    // state, the timeout (< 0: none) or a later cancel().
+    bool coreml_wait(int64_t timeout_ms = -1) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
