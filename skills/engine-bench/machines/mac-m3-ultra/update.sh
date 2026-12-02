@@ -1,9 +1,9 @@
 #!/bin/bash
 # usage: update.sh <run dir>
 # Brings every engine to its latest version: llama.cpp master and qvac-fabric's temp branch with its Core ML FFN
-# sidecar (rebuilt when their head moves), mlx-lm, mlx and Uzu's Python package from PyPI, oMLX, SGLang, Splash and
-# TensorFold from their latest GitHub releases. Each new version is installed into its own folder and only becomes
-# current once it installs and passes a quick check, so a failed update keeps the previous install. Writes
+# sidecar (rebuilt when their head moves), mlx-lm, mlx, Uzu's and MTPLX's Python packages from PyPI, oMLX, SGLang,
+# Splash and TensorFold from their latest GitHub releases. Each new version is installed into its own folder and only
+# becomes current once it installs and passes a quick check, so a failed update keeps the previous install. Writes
 # engines.env (paths, versions, qvac-fabric's server flags) and <run dir>/updates.txt.
 set -u
 RUN=$1; W=${BENCH_DIR:-$HOME/bench-weekly}
@@ -136,7 +136,19 @@ update_tensorfold() {
   TF_BIN=$d/tensorfold-$ver-macos-arm64/bin/tensorfold-native; TF_VER=$ver
 }
 
-for e in llama fabric mlx omlx sglang splash uzu tensorfold; do
+update_mtplx() {
+  # MTPLX (native MTP speculative decoding on MLX) from PyPI, since 2026-11-25
+  local ver d
+  ver=$(pypi_latest mtplx) || return 1
+  [ "${MTPLX_VER:-}" = "$ver" ] && [ -x "${MTPLX_BIN:-}" ] && { note "MTPLX: unchanged, $ver"; return 0; }
+  d=$W/venvs/mtplx-$ver; rm -rf $d
+  { uv venv -q -p 3.12 $d && uv pip install --python $d/bin/python "mtplx==$ver"; } > $RUN/logs/install-mtplx.log 2>&1 || return 1
+  [ "$($d/bin/mtplx --version 2>/dev/null | awk '{print $2}')" = "$ver" ] || return 1
+  note "MTPLX: ${MTPLX_VER:-none} -> $ver"
+  MTPLX_BIN=$d/bin/mtplx; MTPLX_VER=$ver
+}
+
+for e in llama fabric mlx omlx sglang splash uzu tensorfold mtplx; do
   update_$e || { note "$e: update FAILED, keeping the previous install"; ERR=1; }
 done
 
@@ -158,6 +170,8 @@ UZU_PY='${UZU_PY:-}'
 UZU_VER='${UZU_VER:-}'
 TF_BIN='${TF_BIN:-}'
 TF_VER='${TF_VER:-}'
+MTPLX_BIN='${MTPLX_BIN:-}'
+MTPLX_VER='${MTPLX_VER:-}'
 EOF
 mv $W/engines.env.new $W/engines.env
 
@@ -171,5 +185,7 @@ prune() { # <dir> <glob prefix> <current path>
 }
 prune $W/bin llama- "$UP_BIN"; prune $W/bin fabric- "$FAB_BIN"; prune $W/venvs mlx-lm- "$(dirname "$(dirname "${MLX_PY:-x/x/x}")")"
 prune $W/engines omlx- "${OMLX_DIR:-}"; prune $W/engines sglang- "${SGL_DIR:-}"; prune $W/engines splash- "${SPLASH_DIR:-}"
-prune $W/venvs uzu- "$(dirname "$(dirname "${UZU_PY:-x/x/x}")")"; prune $W/engines tensorfold- "${TF_BIN:-}"
+prune $W/venvs uzu- "$(dirname "$(dirname "${UZU_PY:-x/x/x}")")"
+prune $W/engines tensorfold- "${TF_BIN:-}"
+prune $W/venvs mtplx- "$(dirname "$(dirname "${MTPLX_BIN:-x/x/x}")")"
 exit $ERR

@@ -9,6 +9,13 @@ set -u
 RUN=$1; shift; W=${BENCH_DIR:-$HOME/bench-weekly}
 ROCM=/opt/rocm-7.2.4; DEPS=$W/deps/root
 export PATH=$HOME/.local/bin:$ROCM/bin:/usr/local/bin:/usr/bin:/bin
+# gufo >= 0.34 builds a Rust core: user-space rustup toolchain under deps/rust (the box has no system cargo)
+export CARGO_HOME=$W/deps/rust/cargo RUSTUP_HOME=$W/deps/rust/rustup; PATH=$CARGO_HOME/bin:$PATH
+# and links libopus: headers + opus.pc from the extracted libopus-dev in deps/root, libopus.so -> the system runtime
+export PKG_CONFIG_PATH=$DEPS/usr/lib/x86_64-linux-gnu/pkgconfig
+# The quick checks list GPU devices, which needs a gpu-run lease on a box with a GPU lock (weekly.sh holds one); by
+# hand run  gpu-run -n 1 --wait -- ~/bench-weekly/update.sh <run dir> [engine ...]
+[ -n "${GPU_RUN_LEASE:-}" ] || ! command -v gpu-run > /dev/null || echo "warning: no gpu-run lease, the device checks will fail" >&2
 mkdir -p $W/src $W/bin $W/engines $RUN/logs
 UPD=$RUN/updates.txt; touch $UPD
 [ -f $W/engines.env ] && source $W/engines.env
@@ -83,11 +90,12 @@ update_gufo() {
   if [ ! -x $d/build/release/gufo ]; then
     rm -rf $d
     git clone -q --depth 1 --branch $tag https://github.com/gufo-org/gufo.git $d || return 1
+    # only the qwen extension (Qwen3.8-27B + DFlash2): the others need ffmpeg dev libs the box lacks (0.34+)
     # ICU headers come from the extracted libicu-dev; point its .so links at the system's runtime libraries
     for icu in $DEPS/usr/lib/x86_64-linux-gnu/libicu*.so; do
       ln -sf /usr/lib/x86_64-linux-gnu/$(basename $(readlink -f $icu)) $icu 2>/dev/null
     done
-    ( cd $d && cmake --preset release -DCMAKE_PREFIX_PATH="$ROCM;$DEPS$ROCM" -DICU_ROOT=$DEPS/usr \
+    ( cd $d && cmake --preset release -DGUFO_EXTENSIONS=qwen -DCMAKE_PREFIX_PATH="$ROCM;$DEPS$ROCM" -DICU_ROOT=$DEPS/usr \
           -DCMAKE_LIBRARY_PATH=$DEPS/usr/lib/x86_64-linux-gnu -DCMAKE_HIP_COMPILER=$ROCM/lib/llvm/bin/clang++ \
           -DGUFO_RELEASE_VERSION=$ver -DGUFO_REVISION=$(git -C $d rev-parse --short=9 HEAD) \
           -DCMAKE_HIP_FLAGS="-I$DEPS$ROCM/include" -DCMAKE_CXX_FLAGS="-I$DEPS$ROCM/include" \

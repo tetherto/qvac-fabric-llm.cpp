@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: run_engine.sh <run dir> <engine up|fab|vllm|sglang> <mode ar|mtp|dflash2> <label> <job args...> [:: <label> <job args...>]...
+# usage: run_engine.sh <run dir> <engine up|fab|vllm|sglang|tf> <mode ar|mtp|dflash2> <label> <job args...> [:: <label> <job args...>]...
 #   env PROFILE=standard|heavy (server sizing), NP/CTX (llama.cpp slots and context, override the profile's),
 #   DEPTHS="1024 4096 ..." (reference style: one depth sweep as the only job)
 # Starts the engine's OpenAI-compatible server from the paths in engines.env, sends one unmeasured warm-up request,
@@ -10,7 +10,7 @@
 # Server sizing:
 #   standard: llama.cpp -np 1 -c 16384 for --mode spec, -np 32 -kvu -c 65536 for --mode conc, -np 1 -c 40960 for a
 #             depth sweep; vLLM and SGLang 32 running requests (SGLang DFlash2: 8, env SGL_MAXREQ), 40960-token
-#             context.
+#             context; TensorFold 16 streams of 16384 tokens, one of 40960 for a depth sweep.
 #   heavy:    tuned for throughput. llama.cpp -np 64 -kvu -c 262144 (DFlash2: -np 32 -c 131072); vLLM 64 sequences, CUDA graphs captured up to 512
 #             tokens (64 sequences x 8 with DFlash2), 8192 batched tokens, 131072 context; SGLang 64 running requests,
 #             decode CUDA graphs up to 64, 8192-token prefill chunks, 131072 context (env SGL_MAXREQ lowers the 64).
@@ -24,7 +24,8 @@ set -u
 RUN=$1; ENG=$2; MODE=$3; TAG=$4; shift 3
 W=${BENCH_DIR:-$HOME/bench-weekly}; PORT=8098
 export PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
-source $W/engines.env
+# ENGINES_ENV: another engines.env, f.ex. for an A/B of one setting
+source ${ENGINES_ENV:-$W/engines.env}
 M=${MODELS_DIR:-$HOME/models/qwen38-27b}
 GGUF=$M/gguf/Qwen3.8-27B-NVFP4-modelopt.gguf
 DGGUF=$M/dflash2-gguf/Qwen3.8-27B-DFlash2-Q8_0.gguf
@@ -41,10 +42,13 @@ check() { local tag=$1 log=$2 off=$3 rc=$4 step=$5; shift 5
   python3 $W/client_check.py $RUN/errors.jsonl $log $off $rc $tag "$step" engine=$ENG mode=$MODE srvlog=$LOG "$@"; }
 case $ENG in
   up|fab)
-    BIN=$UP_BIN; [ $ENG = fab ] && BIN=$FAB_BIN
+    BIN=$UP_BIN; G=$GGUF; XA=(); XE=()
+    # qvac-fabric runs with the settings update.sh found its tree supports (engines.env): GGUF, extra server arguments,
+    # draft-length policy for MTP/DFlash2, environment
+    if [ $ENG = fab ]; then BIN=$FAB_BIN; G=${FAB_GGUF:-$GGUF}; XA=(${FAB_ARGS:-}); XE=(${FAB_ENV:-}); fi
     # -cram 0: no host-RAM prompt cache (or idle-slot save/clear); -ctxcp 0: no context checkpoints, which would also
     # split prompt batches. On from 2026-10-24; MTP/DFlash2 keep their own rollback state.
-    CMD=($BIN/llama-server -m $GGUF -ngl 99 -fa on --host 127.0.0.1 --port $PORT --no-cache-prompt --no-webui -cram 0 -ctxcp 0)
+    CMD=($BIN/llama-server -m $G -ngl 99 -fa on --host 127.0.0.1 --port $PORT --no-cache-prompt --no-webui -cram 0 -ctxcp 0)
     # heavy DFlash2: speculation keeps a rollback copy of each slot's 151 MB recurrent state per draft position (8 for
     # DFlash2), about 77 GB at 64 slots, which ran the Spark out of memory on 2026-10-21; 32 slots cover its C <= 32
     if [ $PROFILE = heavy ] && [ $MODE = dflash2 ]; then SIZE=(-np ${NP:-32} -kvu -c ${CTX:-131072})
@@ -53,12 +57,13 @@ case $ENG in
     elif [ $MULTI = 1 ]; then SIZE=(-np 32 -kvu -c 65536)
     elif [ $DEPTHJOB = 1 ]; then SIZE=(-np 1 -c 40960)
     else SIZE=(-np 1 -c 16384); fi
-    CMD+=("${SIZE[@]}")
+    CMD+=("${SIZE[@]}" ${XA[@]+"${XA[@]}"})
     case $MODE in
       mtp) CMD+=(--spec-type draft-mtp --spec-draft-n-max 3) ;;
       dflash2) CMD+=(-md $DGGUF -ngld 99 --spec-type draft-dflash --spec-draft-n-max 7) ;;
     esac
-    ENVS=(); [ $ENG = fab ] && ENVS=(LLAMA_GDN_DEFERRED=${FAB_DEFERRED:-1}) ;;
+    [ $ENG = fab ] && [ $MODE != ar ] && CMD+=(${FAB_SPEC_ARGS:-})
+    ENVS=(); [ $ENG = fab ] && ENVS=(LLAMA_GDN_DEFERRED=${FAB_DEFERRED:-1} ${XE[@]+"${XE[@]}"}) ;;
   vllm)
     CMD=($(dirname $VLLM_PY)/vllm serve $HF --served-model-name q27 --host 127.0.0.1 --port $PORT --language-model-only
          --no-enable-prefix-caching --gpu-memory-utilization 0.45)
@@ -86,9 +91,20 @@ case $ENG in
       dflash2) CMD+=(--speculative-algorithm DFLASH --speculative-draft-model-path $DHF --speculative-dflash-block-size 8) ;;
     esac
     ENVS=(MAX_JOBS=4); METRICS=1 ;;
+  tf)
+    # TensorFold's native CUDA engine on the ModelOpt NVFP4 checkpoint and DFlash2 drafter vLLM and SGLang load (it takes
+    # the drafter at 4 bits on CUDA). Greedy, thinking off, no retained-prefix cache (the others run without prefix
+    # caching). Without speculation --no-drafts also stops its prompt-copy drafts; with DFlash2 they stay on beside the
+    # drafter, as TensorFold runs it. No MTP mode: on CUDA the 27B drafts with DFlash2 or not at all.
+    case $MODE in ar) D=(--no-drafts) ;; dflash2) D=(--drafter $DHF) ;; *) echo "tf: no $MODE mode"; exit 1 ;; esac
+    if [ $DEPTHJOB = 1 ]; then SIZE=(--parallel ${NP:-1} --context ${CTX:-40960})
+    else SIZE=(--parallel ${NP:-16} --context ${CTX:-16384}); fi
+    CMD=($TF_BIN serve $HF --host 127.0.0.1 --port $PORT --name q27 "${SIZE[@]}" --no-thinking --prompt-cache-gib 0
+         --temperature 0 "${D[@]}")
+    ENVS=() ;;
   *) echo "unknown engine $ENG"; exit 1 ;;
 esac
-MODEL_ARG=(); [ $ENG = vllm -o $ENG = sglang ] && MODEL_ARG=(--model q27)
+MODEL_ARG=(); [ $ENG = vllm -o $ENG = sglang -o $ENG = tf ] && MODEL_ARG=(--model q27)
 { printf '%s ' "${ENVS[@]}"; printf '%q ' "${CMD[@]}"; echo; } > $RUN/logs/$TAG.cmd
 # own process group, so the whole server tree (vLLM's engine core, SGLang's scheduler) stops together
 start_server() {
@@ -186,6 +202,6 @@ for i in $(seq 1 60); do kill -0 $SPID 2>/dev/null || break; sleep 1; done
 kill -KILL -- -$SPID 2>/dev/null; wait $SPID 2>/dev/null
 # our own leftovers only (pkill without root cannot touch other users' processes); the brackets keep the patterns
 # from matching a shell whose command line merely mentions them
-pkill -u $(id -u) -f "llama-server .*--port $PORT|vllm serve[ ]|sglang[.]launch_server|sglang::[a-z]" 2>/dev/null
+pkill -u $(id -u) -f "llama-server .*--port $PORT|vllm serve[ ]|sglang[.]launch_server|sglang::[a-z]|tensorfold-native[ ]serve" 2>/dev/null
 for i in $(seq 1 60); do curl -s -m 2 http://127.0.0.1:$PORT/ >/dev/null 2>&1 || break; sleep 1; done
 sleep 5

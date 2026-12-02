@@ -6,7 +6,7 @@
 #   env DEPTHS="1024 4096 ...": instead of one client call, one request per prompt length (depth sweep: prefill t/s
 #   = prompt tokens / time to first token, decode t/s at that depth), all from one server start
 #   env TF_HF_HOME: the Hugging Face cache with TensorFold's weights (default /Users/Shared/huggingface)
-#   engine: up | fab | mlx | sglang | omlx | splash | uzu | tf      mode: ar | mtp | dflash2
+#   engine: up | fab | mlx | sglang | omlx | splash | uzu | tf | mtplx      mode: ar | mtp | dflash2
 # Starts the engine's OpenAI-compatible server in that speculative mode from the paths in engines.env, sends one
 # unmeasured warm-up request, runs bench_client.py against it, appends the results to <run dir>/results.jsonl
 # (summarize.py reads engine and mode back from labels <kind>-<engine>-<mode>) and stops the server.
@@ -23,8 +23,14 @@ Q0=$MODELS/gguf/Qwen3.8-27B-Q4_0-pure.gguf
 QD=$MODELS/gguf/Qwen3.8-27B-DFlash2-Q4_0.gguf
 X=$MODELS/mlx/Qwen3.8-27B-4bit
 XD=$MODELS/hf/Qwen3.8-27B-DFlash2
-# Uzu: Mirai's 4-bit Qwen3.8-27B-M in its own format, from a folder without speculator/ (Uzu loads a drafter iff it exists)
-UA=$MODELS/uzu/Qwen3.8-27B-M-nospec
+# Uzu: Mirai's 4-bit Qwen3.8-27B-M (its own format); the DFlash2 drafter lives in speculator/, and the -nospec folder
+# holds APFS clones of the same files without it. Revision 51a4664b (2026-11-19) since 2026-11-25: Uzu 0.7.3 cannot read
+# the 10-28 files ("data did not match any variant of untagged enum AnyModelConfig")
+U=$MODELS/uzu/Qwen3.8-27B-M-r51a4
+UA=$MODELS/uzu/Qwen3.8-27B-M-r51a4-nospec
+# MTPLX: Youssofal's Bare Speed pack, flat MLX 4-bit g64 (the other MLX engines' quantization; its own shards, vision
+# tower in a separate file) with the model's MTP head (mtp.safetensors), revision b59d7002
+MP=$MODELS/mtplx/Qwen3.8-27B-MTPLX-Bare-Speed
 LOG=$RUN/logs/$TAG.srv.log
 MODEL_ARG=()
 # CHAT=(--chat) for servers that only have /v1/chat/completions
@@ -84,14 +90,25 @@ from install.local import prepare_local_model
 print(prepare_local_model('$X', draft='$XD', language_only=True))" 2> $RUN/logs/$TAG.prepare.err | tail -1)
     [ -d "$SM" ] || { echo "splash prepare failed: $TAG"; tail -3 $RUN/logs/$TAG.prepare.err
       check $RUN/logs/$TAG.prepare.err 0 1 "server start" "error=splash prepare failed: $(tail -1 $RUN/logs/$TAG.prepare.err | cut -c1-200)"; exit 1; }
+    # SPLASH_CONC: requests Splash runs at once (--max-concurrent-requests: default 4, maximum 8; weekly.sh step 2 asks
+    # for 8 since 2026-11-28). Releases without the option (1.7.0 and older) keep their own count, so it is passed only
+    # when the installed release has it
+    SC=(); [ -n "${SPLASH_CONC:-}" ] && grep -q -- '"--max-concurrent-requests"' $SPLASH_DIR/server/serve_options.py 2>/dev/null \
+      && SC=(--max-concurrent-requests $SPLASH_CONC)
     ( cd $SPLASH_DIR && PYTHONPATH=$SPLASH_DIR exec python/bin/python3 -P -m server.server "$SM" --model mlx-community/Qwen3.8-27B-4bit \
-        --binary $SPLASH_DIR/engine/splash --port $PORT --kv-format bf16 --max-cache-disk 0 --idle-release off --no-webui ) > $LOG 2>&1 &
+        --binary $SPLASH_DIR/engine/splash --port $PORT --kv-format bf16 --max-cache-disk 0 --idle-release off --no-webui \
+        ${SC[@]+"${SC[@]}"} ) > $LOG 2>&1 &
     MODEL_ARG=(--model mlx-community/Qwen3.8-27B-4bit) ;;
   uzu)
-    # uzu_server.py: one chat session behind a lock (requests queue), reset on every request. No speculation: Mirai's
-    # drafter only has tree shapes for M5/M6 chips, so the engine leaves it off on the M3 Ultra
-    [ $MODE = ar ] || unsupported
-    $UZU_PY $W/uzu_server.py --model $UA --port $PORT > $LOG 2>&1 &
+    # uzu_server.py: the CLI server's behaviour on Mirai's Python package (the CLI needs a macOS keychain to start, see
+    # its docstring); one chat session behind a lock, so concurrent requests queue, reset on every request. No
+    # speculation: Mirai's drafter (speculator/ in $U) only has tree shapes for M5/M6 chips, so the engine leaves it off
+    # on the M3 Ultra, and a copied M5 Ultra shape crashes the drafter's load (0.6.13: "Weaver MLP does not support
+    # input Hadamard factors"). The ar folder has no speculator/ at all.
+    # Revision 51a4664b's speculator/shapes.json has a "default" shape besides M5/M6: dflash2 serves the folder with the
+    # drafter (tried 2026-11-25)
+    case $MODE in ar) UM=$UA ;; dflash2) UM=$U ;; *) unsupported ;; esac
+    $UZU_PY $W/uzu_server.py --model $UM --port $PORT > $LOG 2>&1 &
     CHAT=(--chat) ;;
   tf)
     # TensorFold on its own MLX 4-bit build with the z-lab DFlash2 drafter, from a shared Hugging Face cache. ar turns
@@ -101,6 +118,15 @@ print(prepare_local_model('$X', draft='$XD', language_only=True))" 2> $RUN/logs/
     HF_HOME=${TF_HF_HOME:-/Users/Shared/huggingface} $TF_BIN serve TensorFold/Qwen3.8-27B-MLX-4bit --port $PORT --name q27 \
         --parallel ${NP:-16} --context ${CTX:-16384} --no-thinking --no-update-check --prompt-cache-gib 0 --temperature 0 \
         "${D[@]}" > $LOG 2>&1 &
+    MODEL_ARG=(--model q27) ;;
+  mtplx)
+    # MTPLX (since 2026-11-28): ar = --no-mtp, mtp = its native MTP with the pack's own head; no DFlash2. Its default
+    # scheduler serves one request at a time and queues the rest. In the 2026-11-25 smoke --scheduler-mode ar_batch queued
+    # the same way, and mtp_batch is refused ("serves the Qwen 3.6 35B-A3B packs only, and this model is qwen3_5"), so
+    # concurrent levels queue like Uzu's. --ssd-session-cache off: no prompt cache kept between requests
+    case $MODE in ar) G=(--no-mtp) ;; mtp) G=(--mtp) ;; *) unsupported ;; esac
+    $MTPLX_BIN serve --model $MP --port $PORT --no-auth --yes --model-id q27 --ssd-session-cache off --no-stats-footer \
+        ${MTPLX_EXTRA:-} "${G[@]}" > $LOG 2>&1 &
     MODEL_ARG=(--model q27) ;;
   *) echo "unknown engine $ENG"; exit 1 ;;
 esac
@@ -150,6 +176,6 @@ else
 fi
 kill $SPID 2>/dev/null; wait $SPID 2>/dev/null
 # oMLX renames its process to omlx-server, so match both names
-pkill -f "sglang.launch_server|omlx serve|omlx-server|mlx_lm.server|splash-[0-9.]+-arm64-macos26/|$W/uzu_server.py|$W/engines/tensorfold-.*serve" 2>/dev/null
-pkill -f "llama-server .*--port $PORT" 2>/dev/null
+pkill -f "sglang.launch_server|omlx serve|omlx-server|mlx_lm.server|splash-[0-9.]+-arm64-macos26/|$W/uzu_server.py|$W/engines/tensorfold-.*serve|$W/venvs/mtplx-[0-9.]+/bin/mtplx serve" 2>/dev/null
+pkill -f "llama-server(-coreml)? .*--port $PORT" 2>/dev/null
 sleep 6

@@ -18,6 +18,17 @@ rm -f $RUN/DONE $RUN/FAILED
 
 fail() { echo "FAILED: $1"; echo "$1" > $RUN/FAILED; python3 $W/summarize.py $RUN --status failed --reason "$1"; exit 1; }
 
+# A box with a GPU lock (gpu-run; qvac-dev-strix-0 since 2026-11-13) leaves /dev/kfd and /dev/dri/renderD128 to root
+# outside a gpu-run lease: without one, Vulkan silently falls back to the CPU and ROCm finds no device (the 2026-11-14
+# run). Re-run this script under a lease, waiting up to 6 hours for the GPU; update.sh and every server inherit it.
+if [ -z "${GPU_RUN_LEASE:-}" ] && command -v gpu-run > /dev/null; then
+  echo "taking a gpu-run lease $(date)"
+  gpu-run -n 1 --timeout 21600 -- /bin/bash "$0" "$@"
+  rc=$?
+  case $rc in 2|75|127) [ -e $RUN/DONE ] || [ -e $RUN/FAILED ] || fail "no gpu-run lease (gpu-run exit $rc)" ;; esac
+  exit $rc
+fi
+
 # wait for the GPU lock, for other inference processes (any user) and for an idle GPU, at most 6 hours.
 # Never kills anything that is not ours.
 LOCK=${GPU_LOCK:-/tmp/gpu-bench.lock}
@@ -43,6 +54,9 @@ fi
 [ -f $W/engines.env ] || fail "no engines.env; run update.sh once by hand"
 cp $W/engines.env $RUN/engines.env; cp $W/matrix.conf $W/engine-opts.conf $W/backends.conf $RUN/
 source $W/engines.env; source $W/matrix.conf
+# never benchmark on a CPU fallback: the Vulkan build must see the Strix Halo GPU
+$UP_VULKAN_BIN/llama-server --list-devices > $RUN/logs/devices-check.txt 2>&1
+grep -qiE "gfx1151|8060S|RADV" $RUN/logs/devices-check.txt || fail "no GPU visible to Vulkan (see logs/devices-check.txt)"
 
 M=${MODELS_DIR:-$HOME/models/qwen38-27b}/Qwen3.8-27B-UD-Q4_K_XL.gguf
 for f in $M ${MODELS_DIR:-$HOME/models/qwen38-27b}/Qwen3.8-27B-DFlash2-Q4_K_M.gguf ; do

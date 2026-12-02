@@ -17,40 +17,101 @@
 #   weekly.sh --cron     as cron calls it: the Sparks run on UTC and cron fires at 02:00 and 03:00 UTC on Saturday;
 #                        only the call that is 04:00 Saturday in Zurich goes on (CEST or CET)
 #   weekly.sh --quick    pipeline test: no updates, 128-token outputs, one rep, C = 1,4
+#   weekly.sh --dry-run  lease check (~3 min): takes both nodes' GPUs like a real run, shows the GPU each node sees and
+#                        runs a tiny llama-bench through both rpc-servers; no updates, no results, no summary.json
+#                        (runs/<date>-dryrun)
+# GPUs: both Sparks run gpu-lock since 2026-11-13 (admin-installed; gpu-run, gpu-status): a GPU is usable only under a
+# lease, a GPU not leased to this user is invisible to CUDA and nvidia-smi. The run waits until gpu-busy.sh finds both
+# nodes free, then runs again as the inner run (BENCH_INNER=1) under `gpu-run` (this node's lease: every process of the
+# run carries it), and the inner run leases the second node's GPU through gpu-hold.sh over ssh for as long as it lives. A
+# lease not granted within 10 minutes (exit 75) sends it back to waiting; the 6-hour limit covers both.
 set -u
 W=${BENCH_DIR:-$HOME/bench-pair}
 source $W/pair.conf
 export PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
-if [ "${1:-}" = "--cron" ]; then
+# cron sets no USER (runs of 2026-10-31 and 11-07 died on it)
+export USER=${USER:-$(id -un)}
+ARG=${1:-}
+if [ "$ARG" = "--cron" ]; then
   [ "$(TZ=Europe/Zurich date +%u%H)" = "604" ] || exit 0
+  ARG=""
 fi
-QUICK=0; [ "${1:-}" = "--quick" ] && QUICK=1
-DATE=$(TZ=Europe/Zurich date +%F); [ $QUICK = 1 ] && DATE="$DATE-quick"
-RUN=$W/runs/$DATE; mkdir -p $RUN/logs
+QUICK=0; [ "$ARG" = "--quick" ] && QUICK=1
+DRY=0; [ "$ARG" = "--dry-run" ] && DRY=1
+DATE=$(TZ=Europe/Zurich date +%F); [ $QUICK = 1 ] && DATE="$DATE-quick"; [ $DRY = 1 ] && DATE="$DATE-dryrun"
+RUN=${BENCH_RUN:-$W/runs/$DATE}; mkdir -p $RUN/logs
 exec >> $RUN/weekly.log 2>&1
-echo "start $(date)"
 rm -f $RUN/DONE $RUN/FAILED
 
-fail() { echo "FAILED: $1"; echo "$1" > $RUN/FAILED; python3 $W/summarize.py $RUN --status failed --reason "$1"; exit 1; }
+# a dry run leaves no summary.json (history.py reads every runs/*/summary.json)
+fail() { echo "FAILED: $1"; echo "$1" > $RUN/FAILED; [ $DRY = 1 ] || python3 $W/summarize.py $RUN --status failed --reason "$1"; exit 1; }
 
-# wait for the GPU lock and for other GPU work on either node (any user), at most 6 hours; never touch other users'
-# processes
 LOCK=${GPU_LOCK:-/tmp/gpu-bench.lock}
-gpu_busy() { $W/gpu-busy.sh $LOCK ${EXTRA_LOCKS:-} || peer "$W/gpu-busy.sh $LOCK ${EXTRA_LOCKS:-}"; }
-deadline=$(( $(date +%s) + 6 * 3600 ))
-while gpu_busy; do
-  [ $(date +%s) -gt $deadline ] && fail "GPU busy for 6 hours (lock: $(cat $LOCK 2>/dev/null; peer cat $LOCK 2>/dev/null))"
-  sleep 60
-done
-# cron sets no USER, and set -u would stop the run here
-MSG="${USER:-$(id -un)} 2x Spark weekly bench ($([ $QUICK = 1 ] && echo quick || echo full)) since $(date +%H:%M) $(date +%Z)"
+if [ -z "${BENCH_INNER:-}${GPU_RUN_LEASE:-}" ]; then
+  echo "start $(date)"
+  # wait for the bench lock and for other GPU work on either node (any user, gpu-lock leases included), at most 6
+  # hours; never touch other users' processes
+  gpu_busy() { $W/gpu-busy.sh $LOCK ${EXTRA_LOCKS:-} || peer "$W/gpu-busy.sh $LOCK ${EXTRA_LOCKS:-}"; }
+  busy_info() {
+    echo "head: $(cat $LOCK ${EXTRA_LOCKS:-} 2>/dev/null) $(gpu-status 2>&1 | tr -s ' ' | tr '\n' ' ')"
+    echo "second node: $(peer "cat $LOCK ${EXTRA_LOCKS:-} 2>/dev/null; /usr/local/bin/gpu-status" 2>/dev/null | grep -v '^\[gpu-lock\]' | tr -s ' ' | tr '\n' ' ')"
+  }
+  deadline=$(( $(date +%s) + 6 * 3600 ))
+  while :; do
+    while gpu_busy; do
+      [ $(date +%s) -gt $deadline ] && fail "GPU busy for 6 hours ($(busy_info | tr '\n' ' '))"
+      sleep 60
+    done
+    echo "both nodes free $(date), taking the GPU leases"
+    if [ -x /usr/local/bin/gpu-run ]; then
+      BENCH_RUN=$RUN BENCH_INNER=1 gpu-run -n 1 --timeout 600 -- /bin/bash $W/weekly.sh $ARG
+    else
+      BENCH_RUN=$RUN BENCH_INNER=1 /bin/bash $W/weekly.sh $ARG
+    fi
+    rc=$?
+    [ $rc = 0 ] && exit 0
+    if [ $rc != 75 ]; then
+      [ -e $RUN/FAILED ] || fail "run ended with exit code $rc before it finished (see weekly.log)"
+      exit $rc
+    fi
+    [ $(date +%s) -gt $deadline ] && fail "no GPU lease on both nodes within 6 hours ($(busy_info | tr '\n' ' '))"
+    echo "no GPU lease on both nodes within 10 minutes $(date), waiting again"
+    sleep 60
+  done
+fi
+
+# the inner run: this node's lease came from gpu-run (CUDA_VISIBLE_DEVICES and GPU_RUN_LEASE in every process here)
+echo "head GPU lease ${GPU_RUN_LEASE:-none (no gpu-lock)} GPU ${GPU_RUN_GPUS:-?} $(date)"
+# the second node's lease: gpu-hold.sh under gpu-run there. Its ssh connection reads from a loop that ends when this
+# script ends, so the holder gets EOF and the lease ends with the run even if this script is killed; the EXIT trap ends
+# it at once.
+HOLD=""; HOLD_LOG=$RUN/logs/peer-lease.log
+trap '[ -n "$HOLD" ] && kill $HOLD 2>/dev/null' EXIT
+if peer "test -x /usr/local/bin/gpu-run" 2>/dev/null; then
+  ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=60 $PEER_SSH "/usr/local/bin/gpu-run -n 1 --timeout 600 -- $W/gpu-hold.sh" \
+    < <(while kill -0 $$ 2>/dev/null; do sleep 10; done) > $HOLD_LOG 2>&1 &
+  HOLD=$!
+  for i in $(seq 1 132); do
+    grep -q '^held ' $HOLD_LOG && break
+    kill -0 $HOLD 2>/dev/null || break
+    sleep 5
+  done
+  if ! grep -q '^held ' $HOLD_LOG; then
+    grep -v '^\[gpu-lock\]' $HOLD_LOG
+    echo "second node: no GPU lease within 10 minutes $(date)"
+    exit 75
+  fi
+  echo "second node GPU lease: $(grep -m1 '^held ' $HOLD_LOG)"
+fi
+MSG="$USER 2x Spark weekly bench ($([ $DRY = 1 ] && echo dry-run || { [ $QUICK = 1 ] && echo quick || echo full; })) since $(date +%H:%M) $(date +%Z)"
 echo "$MSG" > $LOCK; peer "echo '$MSG' > $LOCK"
-trap 'rm -f $LOCK; peer rm -f $LOCK; $W/rpc.sh stop' EXIT
+# the rpc-servers stop before the peer's lease goes
+trap 'rm -f $LOCK; peer rm -f $LOCK; $W/rpc.sh stop; [ -n "$HOLD" ] && kill $HOLD 2>/dev/null' EXIT
 echo "lock taken $(date)"
 # stop our own engines if the head node runs out of memory (it runs the servers and the client)
 $W/memguard.sh $$ $RUN/weekly.log &
 
-if [ $QUICK = 0 ]; then
+if [ $QUICK = 0 ] && [ $DRY = 0 ]; then
   $W/update.sh $RUN || echo "update.sh reported errors, see updates.txt"
 fi
 [ -f $W/engines.env ] || fail "no engines.env; run update.sh once by hand"
@@ -63,6 +124,20 @@ GGUF=$MD/gguf/Qwen3.8-27B-NVFP4-modelopt.gguf
 for f in $GGUF $MD/dflash2-gguf/Qwen3.8-27B-DFlash2-Q8_0.gguf $MD/nvfp4-hf/config.json $MD/dflash2-hf/config.json; do
   [ -e "$f" ] || fail "missing model file $f"
 done
+
+# --dry-run: the GPU each node sees under the leases, then a tiny llama-bench through both rpc-servers (CUDA0 each)
+if [ $DRY = 1 ]; then
+  echo "== dry run: head $(GPU_LOCK_QUIET=1 nvidia-smi -L 2>&1)"
+  echo "== dry run: second node $(peer 'GPU_LOCK_QUIET=1 nvidia-smi -L' 2>&1 | grep -v '^\[gpu-lock\]')"
+  $W/rpc.sh start $UP_BIN $RUN/logs/dry || echo "rpc-servers did not start"
+  $UP_BIN/llama-bench -m $GGUF --rpc $SELF:$RPC_PORT,$PEER:$RPC_PORT -dev RPC0/RPC1 -sm tensor -fa 1 -p 64 -n 16 -r 1 \
+    -o md 2> $RUN/logs/dry-bench.err || echo "llama-bench failed, see logs/dry-bench.err"
+  $W/rpc.sh stop
+  echo "== dry run: head rpc-server: $(grep -h -E 'CUDA0|CUDA devices' $RUN/logs/dry.rpc0.log | tr -s ' ' | tr '\n' ' ')"
+  echo "== dry run: second node rpc-server: $(peer "grep -h -E 'CUDA0|CUDA devices' $RUN/logs/dry.rpc1.log" 2>/dev/null | tr -s ' ' | tr '\n' ' ')"
+  echo "end $(date)"
+  exit 0
+fi
 
 # The matrix follows the single Spark's standard profile, held near two hours: one request on four prompts, concurrency
 # without speculation at 1, 4 and 16 requests, speculation under concurrency at 4 (and 8 while the run is under

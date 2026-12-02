@@ -76,9 +76,13 @@ def sh(cmd):
 
 def hardware():
     # Linux and nvidia-smi instead of system_profiler; the bench runs on one GPU of the box (BENCH_GPU, default 7)
-    gpu_i = os.environ.get("BENCH_GPU", "7")
-    gpu = sh(f"nvidia-smi -i {gpu_i} --query-gpu=name,driver_version,power.limit,memory.total --format=csv,noheader").split(", ")
-    count = len(sh("nvidia-smi -L").splitlines())
+    # Under a GPU lock only the leased GPU is visible (nvidia-smi numbers it 0): query it by UUID (BENCH_GPU_ID), show
+    # its host index (GPU_RUN_GPUS), and count the box's GPUs from gpu-status, which lists all of them.
+    gpu_i = os.environ.get("GPU_RUN_GPUS") or os.environ.get("BENCH_GPU", "7")
+    gpu_q = os.environ.get("BENCH_GPU_ID") or gpu_i
+    gpu = sh(f"nvidia-smi -i {gpu_q} --query-gpu=name,driver_version,power.limit,memory.total --format=csv,noheader").split(", ")
+    count = len([line for line in sh("gpu-status").splitlines() if line.strip().startswith("GPU ")]) \
+        or len(sh("nvidia-smi -L").splitlines())
     cuda = re.search(r"CUDA Version: ([0-9.]+)", sh("nvidia-smi"))
     osr = re.search(r'PRETTY_NAME="([^"]+)"', open("/etc/os-release").read())
     name = gpu[0] if gpu and gpu[0] else None

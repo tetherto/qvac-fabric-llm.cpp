@@ -23,7 +23,9 @@ RUN=$1; ENG=$2; MODE=$3; TAG=$4; shift 3
 # an uncommon port: other users of the box run their own servers
 W=${BENCH_DIR:-$HOME/bench-weekly}; PORT=${BENCH_PORT:-18098}
 export PATH=$HOME/.local/bin:$W/venvs/tools/bin:/usr/local/bin:/usr/bin:/bin
-export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=${BENCH_GPU:-7}
+# inside a gpu-run lease BENCH_GPU_ID is the leased GPU's UUID (weekly.sh sets it); by hand run under gpu-run -g 7
+export BENCH_GPU_ID=${BENCH_GPU_ID:-${CUDA_VISIBLE_DEVICES:-${BENCH_GPU:-7}}}
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$BENCH_GPU_ID
 source ${ENGINES_ENV:-$W/engines.env}
 M=${MODELS_DIR:-$HOME/models/qwen38-27b}
 GGUF=$M/gguf/Qwen3.8-27B-Q8_0.gguf
@@ -193,7 +195,7 @@ pkill -u $(id -u) -f "llama-server .*--port $PORT|vllm serve[ ]|sglang[.]launch_
 for i in $(seq 1 60); do curl -s -m 2 http://127.0.0.1:$PORT/ >/dev/null 2>&1 || break; sleep 1; done
 # wait until the GPU's memory is back, so the next engine's memory profiling starts from an empty GPU
 for i in $(seq 1 60); do
-  [ "$(nvidia-smi -i ${BENCH_GPU:-7} --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')" -lt 1024 ] 2>/dev/null && break
+  [ "$(nvidia-smi -i $BENCH_GPU_ID --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')" -lt 1024 ] 2>/dev/null && break
   sleep 2
 done
 sleep 3

@@ -7,7 +7,8 @@ One section per run: hardware, versions, weights provenance, problems (status, m
 output checks, notes), one-sequence prefill and decode (llama-bench, or llama-server timings where `single` rows say
 "tool": "llama-server"), one request per speculative mode, concurrency with and without speculation, long-prompt
 concurrency, and prefill and decode by depth, each per profile. Any machine id and engine key works; names come from
-the run's `versions`. With --previous, each run is compared with the previous run of the same machine:
+the run's `versions`. Runs of another model (the Flash-Next bench's summaries carry a "model" key) say so in their
+section title. With --previous, each run is compared with the previous run of the same machine and model:
 every metric that moved by more than the threshold is listed with its job's start time, and whether the engine's
 version changed. Drops that cluster in one time window, or hit engines whose version did not change, usually mean
 another user loaded the shared machine: re-run those jobs before trusting them.
@@ -117,7 +118,8 @@ def profiles(rows):
 def section(run):
     s, out = run.s, []
     hw = s.get("hardware", {})
-    out += [f"## {s.get('machine')} - {s.get('date')} ({s.get('status')})", ""]
+    model = f" / {s['model']}" if s.get("model") else ""
+    out += [f"## {s.get('machine')}{model} - {s.get('date')} ({s.get('status')})", ""]
     out += [f"- **Hardware:** {hw.get('chip', '?')}; {hw.get('gpu', '?')}; {hw.get('memory_gb', '?')} GB; {hw.get('os', '?')}"]
     if hw.get("nodes") or hw.get("link"):
         nodes = hw.get("nodes")
@@ -285,20 +287,23 @@ def main():
     ap.add_argument("-o", "--out")
     a = ap.parse_args()
     runs = [Run(load(p)) for p in a.runs]
+    def key(r):  # the 27B summaries have no "model" key
+        return (r.s.get("machine"), r.s.get("model", "Qwen3.8-27B"))
     prev = {}
     for p in a.previous:
         r = Run(load(p))
-        if r.s.get("machine") not in prev or r.s.get("date", "") > prev[r.s["machine"]].s.get("date", ""):
-            prev[r.s["machine"]] = r
-    out = ["# Qwen3.8-27B engine benchmark report", "",
+        if key(r) not in prev or r.s.get("date", "") > prev[key(r)].s.get("date", ""):
+            prev[key(r)] = r
+    models = sorted({key(r)[1] for r in runs})
+    out = [f"# {', '.join(models)} engine benchmark report", "",
            "Totals and per-request rates are measured by bench_client.py through each engine's OpenAI-compatible server "
            "(greedy, prefix caching off). Prefill t/s by depth is prompt tokens / time to first token. One-sequence "
            "tables come from llama-bench or from llama-server's own timings, as their titles say. Numbers from "
            "different machines use different weights formats (see Versions) and are not directly comparable.", ""]
     for run in runs:
         out += section(run)
-        if run.s.get("machine") in prev:
-            out += compare(run, prev[run.s["machine"]], a.threshold)
+        if key(run) in prev:
+            out += compare(run, prev[key(run)], a.threshold)
     text = "\n".join(out).rstrip() + "\n"
     if a.out:
         with open(a.out, "w") as f:

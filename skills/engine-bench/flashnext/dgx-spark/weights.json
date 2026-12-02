@@ -1,0 +1,22 @@
+{
+ "machine": "dgx-spark",
+ "model": "Qwen3.8-Flash-Next",
+ "engines": {
+  "up": {"name": "llama.cpp master", "weights": "UD-IQ4_XS GGUF (unsloth)",
+         "draft": {"mtp": "MTP head Q8_0 GGUF (unsloth)", "dflash2": "DFlash2 Q8_0 GGUF (incoai)"}},
+  "fab": {"name": "qvac-fabric newest temp branch", "weights": "UD-IQ4_XS GGUF (unsloth)",
+          "draft": {"mtp": "MTP head Q8_0 GGUF (unsloth)", "dflash2": "DFlash2 Q8_0 GGUF (incoai)"}},
+  "sglang": {"name": "SGLang", "weights": "NVFP4 ModelOpt, n-gram table file-mapped",
+             "draft": {"mtp": "model MTP head", "dflash2": "DFlash2 bf16 (incoai)"}},
+  "tf": {"name": "TensorFold", "weights": "NVFP4 ModelOpt, bf16 activations",
+         "draft": {"mtp": "model MTP head, chain of up to 6"}}
+ },
+ "provenance": {
+  "gguf": "unsloth/Qwen3.8-Flash-Next-GGUF @ f5d175de, UD-IQ4_XS (4 shards, 87.2 GiB)",
+  "mtp_gguf": "unsloth/Qwen3.8-Flash-Next-GGUF @ f5d175de, MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+  "draft_gguf": "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF @ 4f5a39be, Q8_0",
+  "hf": "nvidia/Qwen3.8-Flash-Next-NVFP4 @ fc694b54 (NVFP4 routed experts, BF16 attention/DeltaNet/shared experts, FP8 n-gram table, MTP head; 123.6 GiB)",
+  "draft_hf": "incoai/Qwen3.8-Flash-Next-DFlash2 @ a22a1744, bf16",
+  "not_run": "vLLM: keeps the 48 GiB n-gram table in pinned memory, which on a GB10 is the same 121 GiB; it runs on the Spark pair"
+ }
+}

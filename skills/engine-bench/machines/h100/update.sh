@@ -10,7 +10,9 @@ set -u
 RUN=$1; shift; W=${BENCH_DIR:-$HOME/bench-weekly}
 ENGINES=${*:-llama fabric vllm sglang}
 export PATH=$HOME/.local/bin:$W/venvs/tools/bin:/usr/local/bin:/usr/bin:/bin
-export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=${BENCH_GPU:-7}
+# with a GPU lock the checks need a gpu-run lease (weekly.sh holds one; by hand: gpu-run -g 7 --wait -- ./update.sh ...)
+export BENCH_GPU_ID=${BENCH_GPU_ID:-${CUDA_VISIBLE_DEVICES:-${BENCH_GPU:-7}}}
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$BENCH_GPU_ID
 CUDA=/usr/local/cuda-12.8
 mkdir -p $W/src $W/bin $W/venvs $RUN/logs
 UPD=$RUN/updates.txt; touch $UPD

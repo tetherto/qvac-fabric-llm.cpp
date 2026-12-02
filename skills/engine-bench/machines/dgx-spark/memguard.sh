@@ -10,7 +10,7 @@ while kill -0 $FOLLOW 2>/dev/null; do
   if [ "$avail" -lt $LIMIT_KB ]; then
     echo "$(date) memguard: MemAvailable $((avail / 1024)) MiB, stopping own engines and compiles" >> $LOG
     # the bracket keeps these patterns from matching this script's own command line
-    for p in $(pgrep -u $(id -u) -f "sglang[.]launch_server|vllm serve[ ]|llama-server[ ]"); do
+    for p in $(pgrep -u $(id -u) -f "sglang[.]launch_server|vllm serve[ ]|llama-server[ ]|tensorfold-native[ ]serve"); do
       g=$(ps -o pgid= -p $p | tr -d ' ')
       [ -n "$g" ] && [ "$g" != "$OWN_PGID" ] && kill -KILL -- -$g 2>/dev/null
       kill -KILL $p 2>/dev/null

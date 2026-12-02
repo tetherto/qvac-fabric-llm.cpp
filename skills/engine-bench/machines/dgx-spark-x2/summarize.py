@@ -82,7 +82,8 @@ def hardware():
     cuda = re.search(r"CUDA Version: ([0-9.]+)", sh("nvidia-smi"))
     mem = re.search(r"MemTotal:\s+(\d+) kB", open("/proc/meminfo").read())
     osr = re.search(r'PRETTY_NAME="([^"]+)"', open("/etc/os-release").read())
-    name = gpu[0] if gpu and gpu[0] else None
+    # gpu-lock (2026-11-13): without a lease nvidia-smi sees no GPU and prints "No devices were found"
+    name = gpu[0] if gpu and gpu[0] and "No devices" not in gpu[0] else None
     n = 1 + (1 if peer_gpu else 0)
     return {
         "chip": f"{n}x {name} (Grace Blackwell)" if name else None,

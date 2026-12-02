@@ -1,15 +1,16 @@
 #!/bin/bash
-# usage: update.sh <run dir> [engine ...]     engines: llama fabric vllm sglang (default: all)
-# Brings every engine to its latest version: llama.cpp master and the qvac-fabric PR stack branch (rebuilt for CUDA
-# sm_121a when their head moves), vLLM and SGLang from their latest PyPI releases. Each new version is installed into
-# its own folder and only becomes current once it installs and passes a quick check, so a failed update keeps the
-# previous install. Writes engines.env (paths and versions) and <run dir>/updates.txt.
+# usage: update.sh <run dir> [engine ...]     engines: llama fabric vllm sglang tensorfold (default: all)
+# Brings every engine to its latest version: llama.cpp master and the newest qvac-fabric temp branch (rebuilt for CUDA
+# sm_121a when their head moves), vLLM and SGLang from their latest PyPI releases, TensorFold from its latest GitHub
+# release. Each new version is installed into its own folder and only becomes current once it installs and passes a
+# quick check, so a failed update keeps the previous install. Writes engines.env (paths and versions) and
+# <run dir>/updates.txt.
 set -u
 RUN=$1; shift; W=${BENCH_DIR:-$HOME/bench-weekly}
-ENGINES=${*:-llama fabric vllm sglang}
+ENGINES=${*:-llama fabric vllm sglang tensorfold}
 export PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 CUDA=/usr/local/cuda-13.0
-mkdir -p $W/src $W/bin $W/venvs $RUN/logs
+mkdir -p $W/src $W/bin $W/venvs $W/engines $RUN/logs
 UPD=$RUN/updates.txt; touch $UPD
 [ -f $W/engines.env ] && source $W/engines.env
 ERR=0
@@ -35,10 +36,37 @@ cutlass_src() { # <src>
   echo $d
 }
 
+# the newest qvac-fabric temp branch: of the temp-<number> branches (not the temp-<n>.<m> release branches) that carry
+# the fabric stack (--spec-draft-n-auto in common/arg.cpp; a bare upstream snapshot such as temp-12032 before its rebase
+# PR lands does not), the one whose head commit is the most recent. FAB_BRANCH forces a branch.
+FAB_REPO=tetherto/qvac-fabric-llm.cpp
+latest_temp_branch() {
+  local b d best="" best_d=""
+  for b in $(git ls-remote --heads https://github.com/$FAB_REPO.git 'temp-*' | sed -n 's#.*refs/heads/\(temp-[0-9][0-9]*\)$#\1#p'); do
+    d=$(curl -sSf -m 30 https://api.github.com/repos/$FAB_REPO/commits/$b \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"]["committer"]["date"])') || continue
+    curl -sf -m 120 https://raw.githubusercontent.com/$FAB_REPO/$b/common/arg.cpp 2> /dev/null | grep -q -- '--spec-draft-n-auto' || continue
+    [[ "$d" > "$best_d" ]] && { best=$b; best_d=$d; }
+  done
+  [ -n "$best" ] && echo $best
+}
+
+# how run_engine.sh runs qvac-fabric, from what its tree supports (written to engines.env): the FP8 GGUF (FP8 E4M3
+# attention for cuBLASLt instead of Q8_0), FP8 flash attention, 1024-token ubatches, and the per-step draft length
+# for MTP and DFlash2
+FAB_FP8_GGUF=${MODELS_DIR:-$HOME/models/qwen38-27b}/gguf/Qwen3.8-27B-NVFP4-fp8-r11739.gguf
+fabric_settings() { # <src>
+  FAB_GGUF=""; FAB_ARGS="-ub 1024"; FAB_SPEC_ARGS=""; FAB_ENV=""
+  grep -q -- '--spec-draft-n-auto' $1/common/arg.cpp && FAB_SPEC_ARGS="--spec-draft-n-auto"
+  grep -q 'GGML_CUDA_FA_F8' $1/ggml/src/ggml-cuda/fattn-mma-f8.cu 2>/dev/null && FAB_ENV="GGML_CUDA_FA_F8=1"
+  grep -q 'F8_E4M3' $1/ggml/include/ggml.h && [ -f $FAB_FP8_GGUF ] && FAB_GGUF=$FAB_FP8_GGUF
+  return 0
+}
+
 # llama.cpp-style tree: fetch the branch head, build static llama-server/llama-bench for CUDA, copy them to bin/<name>-<sha>
 # usage: build_llama <name> <url> <branch>; on success sets NEW_BIN and NEW_VER
 build_llama() {
-  local name=$1 url=$2 br=$3 src=$W/src/$1 sha day dst cutlass extra=() suffix=""
+  local name=$1 url=$2 br=$3 src=$W/src/$1 sha day dst cutlass extra=() suffix="" feat=""
   if [ ! -d $src/.git ]; then
     git clone -q --depth 1 --branch $br $url $src || return 1
   else
@@ -48,8 +76,12 @@ build_llama() {
   if [ $name = fabric ]; then
     extra=(-DGGML_CUDA_CUTLASS=OFF)
     if fabric_cutlass_ready $src; then
-      extra=(-DGGML_CUDA_CUTLASS=ON); suffix=-cutlass
+      extra=(-DGGML_CUDA_CUTLASS=ON); suffix=-cutlass; feat=CUTLASS
       cutlass=$(cutlass_src $src) && extra+=(-DFETCHCONTENT_SOURCE_DIR_CUTLASS=$cutlass)
+    fi
+    # NVRTC elementwise fusion where the tree has it (+19% prefill on the GB10, 2026-10-27)
+    if grep -q 'GGML_CUDA_NVRTC_FUSION' $src/ggml/CMakeLists.txt; then
+      extra+=(-DGGML_CUDA_NVRTC_FUSION=ON); suffix+=-nvrtc; feat="${feat:+$feat + }NVRTC"
     fi
   fi
   dst=$W/bin/$name-$sha$suffix
@@ -63,7 +95,7 @@ build_llama() {
   fi
   $dst/llama-server --version > /dev/null 2>&1 || return 1
   $dst/llama-server --list-devices 2>&1 | grep -q "CUDA0" || { echo "$name: no CUDA device"; return 1; }
-  NEW_BIN=$dst; NEW_VER="$br @ $sha ($day)${suffix:+, CUTLASS}"
+  NEW_BIN=$dst; NEW_VER="$br @ $sha ($day)${feat:+, $feat}"
 }
 
 update_llama() {
@@ -73,9 +105,15 @@ update_llama() {
 }
 
 update_fabric() {
-  build_llama fabric https://github.com/tetherto/qvac-fabric-llm.cpp.git temp-11259 || return 1
+  # when GitHub cannot be asked, stay on the branch of the current install
+  local br=${FAB_BRANCH:-$(latest_temp_branch)}
+  [ -n "$br" ] || br=${FAB_VER%% @*}
+  [ -n "$br" ] || return 1
+  build_llama fabric https://github.com/$FAB_REPO.git $br || return 1
   [ "${FAB_VER:-}" != "$NEW_VER" ] && note "qvac-fabric: ${FAB_VER:-none} -> $NEW_VER" || note "qvac-fabric: unchanged, $NEW_VER"
   FAB_BIN=$NEW_BIN; FAB_VER=$NEW_VER
+  fabric_settings $W/src/fabric
+  note "qvac-fabric settings: GGUF $(basename ${FAB_GGUF:-default}), args '$FAB_ARGS', spec '$FAB_SPEC_ARGS', env '$FAB_ENV'"
 }
 
 # usage: pip_engine <label> <pypi name> <pip spec suffix> <import check>; sets NEW_PY and NEW_VER
@@ -105,6 +143,24 @@ update_sglang() {
   SGL_PY=$NEW_PY; SGL_VER=$NEW_VER
 }
 
+# TensorFold: the newest GitHub release's linux-aarch64 archive (its native CUDA engine, CUDA 13 kernels), unpacked into
+# engines/tensorfold-<version> and checked against the release's sha256 and the binary's --version
+update_tensorfold() {
+  local tag ver p a u d
+  tag=$(curl -sSf -m 30 https://api.github.com/repos/ashhart/TensorFold/releases/latest \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])') || return 1
+  ver=${tag#v}
+  [ "${TF_VER:-}" = "$ver" ] && [ -x "${TF_BIN:-}" ] && { note "TensorFold: unchanged, $ver"; return 0; }
+  p=tensorfold-$ver-linux-aarch64; a=$p.tar.gz; u=https://github.com/ashhart/TensorFold/releases/download/$tag
+  d=$W/engines/tensorfold-$ver; rm -rf $d; mkdir -p $d
+  curl -sSfL -m 900 -o $d/$a $u/$a && curl -sSfL -m 60 -o $d/$a.sha256 $u/$a.sha256 || return 1
+  [ "$(sha256sum $d/$a | cut -d' ' -f1)" = "$(cut -d' ' -f1 $d/$a.sha256)" ] || { echo "TensorFold: checksum mismatch"; return 1; }
+  tar -xzf $d/$a -C $d && rm -f $d/$a || return 1
+  $d/$p/bin/tensorfold-native --version 2>/dev/null | grep -qF "$ver" || return 1
+  note "TensorFold: ${TF_VER:-none} -> $ver"
+  TF_BIN=$d/$p/bin/tensorfold-native; TF_VER=$ver
+}
+
 for e in $ENGINES; do
   update_$e || { note "$e: update FAILED, keeping the previous install"; ERR=1; }
 done
@@ -114,10 +170,16 @@ UP_BIN='${UP_BIN:-}'
 UP_VER='${UP_VER:-}'
 FAB_BIN='${FAB_BIN:-}'
 FAB_VER='${FAB_VER:-}'
+FAB_GGUF='${FAB_GGUF:-}'
+FAB_ARGS='${FAB_ARGS:-}'
+FAB_SPEC_ARGS='${FAB_SPEC_ARGS:-}'
+FAB_ENV='${FAB_ENV:-}'
 VLLM_PY='${VLLM_PY:-}'
 VLLM_VER='${VLLM_VER:-}'
 SGL_PY='${SGL_PY:-}'
 SGL_VER='${SGL_VER:-}'
+TF_BIN='${TF_BIN:-}'
+TF_VER='${TF_VER:-}'
 EOF
 mv $W/engines.env.new $W/engines.env
 
@@ -131,4 +193,5 @@ prune() { # <dir> <glob prefix> <current path>
 }
 prune $W/bin llama- "${UP_BIN:-}"; prune $W/bin fabric- "${FAB_BIN:-}"
 prune $W/venvs vllm- "${VLLM_PY:-}"; prune $W/venvs sglang- "${SGL_PY:-}"
+prune $W/engines tensorfold- "${TF_BIN:-}"
 exit $ERR

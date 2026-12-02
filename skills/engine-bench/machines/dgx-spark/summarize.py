@@ -28,19 +28,25 @@ from collections import defaultdict
 MACHINE = "dgx-spark"
 GGUF_W = "NVFP4 GGUF via convert_hf_to_gguf from the ModelOpt checkpoint (attention Q8_0)"
 NAMES = {"up": "llama.cpp master", "fab": "qvac-fabric PR stack", "fab0": "qvac-fabric PR stack, deferred off",
-         "vllm": "vLLM", "sglang": "SGLang"}
-BACKEND = {"up": "cuda", "fab": "cuda", "fab0": "cuda", "vllm": "cuda", "sglang": "cuda"}
-WEIGHTS = {"up": GGUF_W, "fab": GGUF_W, "fab0": GGUF_W, "vllm": "NVFP4 ModelOpt", "sglang": "NVFP4 ModelOpt"}
+         "vllm": "vLLM", "sglang": "SGLang", "tf": "TensorFold"}
+BACKEND = {"up": "cuda", "fab": "cuda", "fab0": "cuda", "vllm": "cuda", "sglang": "cuda", "tf": "cuda"}
+WEIGHTS = {"up": GGUF_W, "fab": GGUF_W, "fab0": GGUF_W, "vllm": "NVFP4 ModelOpt", "sglang": "NVFP4 ModelOpt",
+           "tf": "NVFP4 ModelOpt, bf16 activations"}
+FP8_W = "NVFP4 + FP8 GGUF via qvac-fabric convert_hf_to_gguf --outtype auto from the ModelOpt checkpoint (attention FP8 E4M3)"
+FP8_MTP = "GGUF MTP layer (BF16)"
 DRAFT = {**{(e, "mtp"): "GGUF MTP layer (Q8_0)" for e in ("up", "fab", "fab0")},
          **{(e, "dflash2"): "DFlash2 Q8_0 GGUF" for e in ("up", "fab", "fab0")},
          **{(e, "mtp"): "model MTP head (bf16)" for e in ("vllm", "sglang")},
-         **{(e, "dflash2"): "DFlash2 bf16" for e in ("vllm", "sglang")}}
+         **{(e, "dflash2"): "DFlash2 bf16" for e in ("vllm", "sglang")},
+         ("tf", "dflash2"): "DFlash2 trees, 4-bit at load, + prompt-copy drafts"}
 # the standard matrix weekly.sh runs: (kind, engine, mode); the heavy profile is on demand and never counts as missing
 EXPECTED = [("spec", e, m) for e in ("up", "fab", "vllm", "sglang") for m in ("ar", "mtp", "dflash2")] \
     + [("spec", "fab0", "mtp"), ("spec", "fab0", "dflash2")] \
     + [("conc", e, "ar") for e in ("up", "fab", "vllm", "sglang")] \
     + [("concspec", e, m) for e in ("up", "fab", "vllm", "sglang") for m in ("mtp", "dflash2")] \
-    + [("depth", e, "ar") for e in ("up", "fab", "vllm", "sglang")]
+    + [("depth", e, "ar") for e in ("up", "fab", "vllm", "sglang")] \
+    + [("spec", "tf", "ar"), ("spec", "tf", "dflash2"), ("conc", "tf", "ar"), ("concspec", "tf", "dflash2"),
+       ("depth", "tf", "ar")]  # TensorFold from 2026-11-21: no MTP mode on CUDA
 DRAFT_LEN = {"mtp": 3, "dflash2": 7}  # Spark: tokens drafted per verify step, for SGLang's acceptance
 AR_OF = {"fab0": "fab"}  # Spark: the run without speculation a speculative run must reproduce
 PROMPTS = ["code", "rewrite", "story", "explain"]
@@ -78,7 +84,8 @@ def hardware():
     cuda = re.search(r"CUDA Version: ([0-9.]+)", sh("nvidia-smi"))
     mem = re.search(r"MemTotal:\s+(\d+) kB", open("/proc/meminfo").read())
     osr = re.search(r'PRETTY_NAME="([^"]+)"', open("/etc/os-release").read())
-    name = gpu[0] if gpu and gpu[0] else None
+    # gpu-lock (2026-11-13): without a lease nvidia-smi sees no GPU and prints "No devices were found"
+    name = gpu[0] if gpu and gpu[0] and "No devices" not in gpu[0] else None
     return {
         "chip": f"{name} (Grace Blackwell)" if name else None,
         "gpu": ", ".join(x for x in (name, f"driver {gpu[1]}" if len(gpu) > 1 else None, f"CUDA {cuda.group(1)}" if cuda else None) if x),
@@ -88,7 +95,7 @@ def hardware():
     }
 
 
-def versions(run):
+def read_env(run):
     env = {}
     path = os.path.join(run, "engines.env")
     if os.path.exists(path):
@@ -96,8 +103,23 @@ def versions(run):
             m = re.match(r"""(\w+)=['"](.*)['"]$""", line.strip())
             if m:
                 env[m.group(1)] = m.group(2)
-    keys = {"up": "UP_VER", "fab": "FAB_VER", "fab0": "FAB_VER", "vllm": "VLLM_VER", "sglang": "SGL_VER"}
-    return [{"engine": e, "name": NAMES[e], "version": env.get(k), "backend": BACKEND[e], "weights": WEIGHTS[e]} for e, k in keys.items()]
+    return env
+
+
+def fabric_weights(env):
+    """Spark: qvac-fabric runs its own GGUF when engines.env names one (FAB_GGUF; the FP8 GGUF from 2026-11-18)."""
+    if "fp8" in os.path.basename(env.get("FAB_GGUF", "")):
+        for e in ("fab", "fab0"):
+            WEIGHTS[e] = FP8_W
+            DRAFT[(e, "mtp")] = FP8_MTP
+
+
+def versions(run):
+    env = read_env(run)
+    keys = {"up": "UP_VER", "fab": "FAB_VER", "fab0": "FAB_VER", "vllm": "VLLM_VER", "sglang": "SGL_VER", "tf": "TF_VER"}
+    # TensorFold only in runs that installed it (engines.env TF_VER, from 2026-11-21)
+    return [{"engine": e, "name": NAMES[e], "version": env.get(k), "backend": BACKEND[e], "weights": WEIGHTS[e]}
+            for e, k in keys.items() if e != "tf" or env.get(k)]
 
 
 def main():
@@ -107,6 +129,9 @@ def main():
     ap.add_argument("--reason", default=None)
     a = ap.parse_args()
     run = a.run.rstrip("/")
+    env = read_env(run)
+    fabric_weights(env)
+    expected = [x for x in EXPECTED if x[1] != "tf" or env.get("TF_VER")]
 
     single = []
     for e in ("up", "fab"):
@@ -188,7 +213,10 @@ def main():
     for (e, m, prof) in sorted(texts):
         if m != "ar":
             compare((e, m, prof), (AR_OF.get(e, e), "ar", prof))
-    for x, y in (("fab", "up"), ("sglang", "vllm"), ("vllm", "up")):
+    for x, y in (("fab", "up"), ("sglang", "vllm"), ("vllm", "up"), ("tf", "vllm")):
+        # qvac-fabric and llama.cpp agree only on the same GGUF
+        if (x, y) == ("fab", "up") and WEIGHTS["fab"] != WEIGHTS["up"]:
+            continue
         compare((x, "ar", "standard"), (y, "ar", "standard"))
     concspec_acc = {}
     for lab in sorted({lab for lab in stats if lab.startswith("concspec-")}):
@@ -197,7 +225,7 @@ def main():
             concspec_acc[f"{k[1]}/{k[2]}" + ("" if len(k) < 4 else f"/{k[3]}")] = counters_acc(k[1], k[2], lab)
 
     status = a.status
-    missing = [f"{k}:{e}/{m}" for k, e, m in EXPECTED if (k, e, m) not in seen]
+    missing = [f"{k}:{e}/{m}" for k, e, m in expected if (k, e, m) not in seen]
     errors = read_jsonl(os.path.join(run, "errors.jsonl"))
     if status == "ok" and (missing or any(x.get("step") != "warm-up" for x in errors)):
         status = "partial"
