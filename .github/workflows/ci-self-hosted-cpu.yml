@@ -69,21 +69,23 @@ jobs:
     env:
       TEST_ARG_HARDWARE_CONCURRENCY: 8
       TEST_ARG_PARALLEL_WORKERS: 4
+      RECLAIM_IMAGE: busybox:1.37
     runs-on: qvac-ubuntu2204-x64
     timeout-minutes: 180
 
     steps:
-      # checkout fails with EACCES when it cannot remove a leftover like .ccache/0 (PR 671).
-      # Make our own files writable, and print anything owned by another user.
-      - name: Make the workspace removable
+      # MUSA, on a branch that does not hand the workspace back, leaves root-owned files here.
+      # Checkout cannot delete those. A root container gives them back to the runner user.
+      - name: Reclaim workspace
         shell: bash
         run: |
-          chmod -R u+rwX . 2>/dev/null || true
-          other=$(find . -mindepth 1 ! -user "$(id -u)" -print -quit 2>/dev/null || true)
-          if [ -n "$other" ]; then
-            echo "::warning::$PWD on $RUNNER_NAME holds entries of another user; checkout fails if it cannot remove them"
-            find . -mindepth 1 ! -user "$(id -u)" -printf '%u:%g %m %p\n' 2>/dev/null | head -n 20 || true
+          foreign=$(find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print -quit 2>/dev/null || true)
+          if [ -z "$foreign" ]; then
+            exit 0
           fi
+          echo "::warning title=Workspace reclaimed::$foreign is not owned by the runner's user"
+          docker run --rm -v "$GITHUB_WORKSPACE:/workspace" "$RECLAIM_IMAGE" chown -R "$(id -u):$(id -g)" /workspace ||
+            echo "::warning title=Workspace not reclaimed::docker could not restore the ownership, the checkout may fail"
 
       - name: Clone
         id: checkout
