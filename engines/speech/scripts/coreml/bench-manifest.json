@@ -122,6 +122,18 @@
       ],
       "voice": "built-in",
       "seed": 42
+    },
+    "moss-transcribe": {
+      "description": "MOSS-Transcribe-Diarize batch transcription for the encoder's first-call and warm benchmarks (parakeet/scripts/bench-moss-transcribe-coreml.py): the q8_0 tier, one 27.3 s sample (one 30 s encoder window, zero-padded), the default request, ggml on Metal.",
+      "tier": "q8_0",
+      "model": {"root": "models", "path": "moss-transcribe/moss-transcribe-diarize-q8_0.gguf", "sha256": "c55e9e912a5e934f7fb9dc74e0d8b0e495c5fe6737bcffe0f325759417c4432c", "bytes": 980100416},
+      "audio": {"root": "repo", "path": "parakeet/test/samples/diarization-sample-16k.wav", "sha256": "e63748b6523823c4cf4ab1b79358698a3e7e07c26b8716ff8b6f11b727b53ce3", "bytes": 873828},
+      "window_seconds": 30,
+      "request": {"prompt": "", "hotwords": [], "max_new_tokens": 0},
+      "threads": 8,
+      "use_gpu": true,
+      "runs": {"metal": 10, "cold_generate": 10},
+      "warm_reference": "The exporter's fp16 bundle of the same GGUF (parakeet/scripts/export-moss-transcribe-encoder-coreml.py --gguf <model> --compile-dir <dir>), beside a link to the GGUF."
     }
   },
   "quality_sets": {
