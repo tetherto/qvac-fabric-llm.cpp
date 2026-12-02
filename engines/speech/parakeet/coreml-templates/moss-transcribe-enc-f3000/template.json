@@ -3,6 +3,7 @@
   "id": "moss-transcribe-enc-f3000",
   "family": "moss-transcribe",
   "stage": "encoder",
+  "report_quant_types": "q8_0,q5_0",
   "exporter": {
     "path": "parakeet/scripts/export-moss-transcribe-encoder-coreml.py",
     "sha256": "2a24376952048f7be8fa1c63973488147afd99e56384a401b0439ca6d1bc7e6c",
