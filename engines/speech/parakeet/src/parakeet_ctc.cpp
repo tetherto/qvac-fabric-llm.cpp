@@ -6037,9 +6037,19 @@ int run_encoder(ParakeetCtcModel   & model,
     // rest of the unit run on ggml with the plan already chosen. A pass over
     // only the first layers (a tap) never goes to the sidecar.
     const bool partial_layers = max_layers >= 0 && max_layers < model.encoder_cfg.n_layers;
+    // An EOU stream window is a whole number of hops, so the mel
+    // preprocessor masks its last frame to zero (NeMo's seq_len is
+    // n_samples / hop, one short of the frame count). With causal
+    // downsampling that frame changes no encoder frame count and both
+    // backends read it as zeros, so the window is a full exact-shape call
+    // for the Core ML encoder, not a padded one.
+    const bool coreml_all_valid = all_valid ||
+        (model.model_type == ParakeetModelType::EOU && model.encoder_cfg.causal_downsampling &&
+         coreml_encoder_out_frames(model.encoder_cfg, mel_valid) ==
+             coreml_encoder_out_frames(model.encoder_cfg, n_mel_frames));
     const EncoderEligibility eligibility = partial_layers
         ? EncoderEligibility::ggml
-        : coreml_encoder_eligibility(model, route, n_mel_frames, all_valid,
+        : coreml_encoder_eligibility(model, route, n_mel_frames, coreml_all_valid,
                                      capture_intermediates, allow_coreml_padded);
     bool used_coreml = false;
     int coreml_rc = 0;
