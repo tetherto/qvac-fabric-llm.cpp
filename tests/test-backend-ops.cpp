@@ -10003,8 +10003,9 @@ struct test_mul_mat_prec_f32 : public test_mul_mat {
         return strcmp(name, "WebGPU") == 0 ? 5e-4 : max_nmse_err();
     }
 
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+    // test_mul_mat builds through the two-context overload, so a one-context override never runs
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
         GGML_ASSERT(ggml_prec_set_acc(out, GGML_PREC_F32));
         GGML_ASSERT(ggml_prec_set_src(out, GGML_PREC_F32, 1));
         return out;
