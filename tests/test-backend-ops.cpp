@@ -6768,6 +6768,75 @@ struct test_loop_ctrl_wide_rank : public test_loop_ctrl {
     bool expect_no_fusion() override { return false; }
 };
 
+// the DFlash2 drafter's dynamic short conv as build_dflash2_conv builds it (kernel 2): per token, coefficients of groups
+// of gs channels plus base weights give two taps, applied to the token and to the previous token of its block. Metal fuses
+// it into one kernel (DFLASH2_CONV)
+struct test_dflash2_conv : public test_case {
+    const int64_t H, gs, block, n_blocks;
+    const int     side;
+    mutable bool has_metal_fusion_label = false;
+
+    static constexpr const char * metal_fusion_label = "REPEAT+ADD+MUL+PAD+MUL+ADD";
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DFLASH2_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(H, gs, block, n_blocks, side);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t label_count = backend_fusion_label_count(backend, metal_fusion_label);
+        has_metal_fusion_label = label_count >= 0;
+        return has_metal_fusion_label ? (uint64_t) label_count : 0;
+    }
+
+    bool expect_fusion() override { return has_metal_fusion_label; }
+
+    test_dflash2_conv(int64_t H, int64_t gs, int64_t block, int64_t n_blocks, int side)
+        : H(H), gs(gs), block(block), n_blocks(n_blocks), side(side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t K        = 2;
+        const int64_t n_groups = H/gs;
+        const int64_t T        = block*n_blocks;
+
+        ggml_tensor * hidden  = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T), 1.0f);
+        ggml_tensor * dynamic = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_groups*K*2, T), 1.0f);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, K, 2);
+        ggml_set_name(hidden, "hidden");
+        ggml_set_name(base, "base");
+
+        ggml_tensor * blocks = ggml_reshape_3d(ctx, hidden, H, block, n_blocks);
+        ggml_tensor * coeffs = ggml_reshape_4d(ctx, dynamic, n_groups, K, 2, T);
+        ggml_tensor * coeffs_side = ggml_view_4d(ctx, coeffs, 1, n_groups, K, T,
+                coeffs->nb[0], coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+        ggml_tensor * coeff_all = ggml_repeat_4d(ctx, coeffs_side, gs, n_groups, K, T);
+        ggml_tensor * base_side = ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, H * K, side * base->nb[2]), gs, n_groups, K, 1);
+        ggml_tensor * weight_all = ggml_add(ctx, coeff_all, base_side);
+
+        ggml_tensor * result = nullptr;
+        for (int64_t tap = 0; tap < std::min(K, block); ++tap) {
+            ggml_tensor * values = blocks;
+            if (tap > 0) {
+                ggml_tensor * previous = ggml_view_3d(ctx, blocks, H, block - tap, n_blocks, blocks->nb[1], blocks->nb[2], 0);
+                values = ggml_pad_ext(ctx, previous, 0, 0, tap, 0, 0, 0, 0, 0);
+            }
+            values = ggml_reshape_4d(ctx, values, gs, n_groups, 1, T);
+            ggml_tensor * weight = ggml_view_4d(ctx, weight_all, gs, n_groups, 1, T,
+                    weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2]);
+            ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, values, weight), H, T);
+            result = result ? ggml_add(ctx, result, term) : term;
+        }
+        ggml_set_name(result, "out");
+        return result;
+    }
+};
+
 // BF16-exact buffer weights rewritten by an asynchronous write between two computes, as when an engine swaps weights in:
 // after the write completes, the backend must compute with the new values (Vulkan keeps no BF16 copy of the old ones)
 struct test_loop_ctrl_rewrite : public test_loop_ctrl {
@@ -19366,6 +19435,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_loop_ctrl_forget_f32());
+    // the Inkling 2 Mini drafter (2304 channels, groups of 16, blocks of 8 tokens), the Qwen4-35B-A3B drafter (2048
+    // channels), one and three or four blocks, and a narrow width
+    for (int side : { 0, 1 }) {
+        test_cases.emplace_back(new test_dflash2_conv(2304, 16, 8, 1, side));
+        test_cases.emplace_back(new test_dflash2_conv(2304, 16, 8, 3, side));
+        test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 1, side));
+        test_cases.emplace_back(new test_dflash2_conv(2048, 16, 8, 4, side));
+        test_cases.emplace_back(new test_dflash2_conv(64, 16, 5, 2, side));
+    }
 
     // Inkling 2's width, a narrow one and an odd one
     for (int64_t n_embd : { 2304, 64, 300 }) {

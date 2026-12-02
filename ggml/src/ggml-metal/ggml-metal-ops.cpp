@@ -1209,6 +1209,50 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// the DFlash2 drafter's dynamic short conv (see GGML_METAL_FUSION_DFLASH2_CONV)
+static int ggml_metal_op_dflash2_conv(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * rep  = ctx->node(idx);
+    const ggml_tensor * wall = ctx->node(idx + 1);
+    const ggml_tensor * mul0 = ctx->node(idx + 2);
+    const ggml_tensor * pad  = ctx->node(idx + 3);
+    const ggml_tensor * out  = ctx->node(idx + n_fuse - 1);
+
+    const ggml_tensor * coef = rep->src[0];
+    const ggml_tensor * base = wall->src[1];
+    const ggml_tensor * x    = mul0->src[0];
+
+    ggml_metal_kargs_dflash2_conv args = {
+        /*.ne0   =*/ (int32_t) out->ne[0],
+        /*.ne1   =*/ (int32_t) out->ne[1],
+        /*.block =*/ (int32_t) pad->ne[1],
+        /*.gs    =*/ (int32_t) rep->ne[0],
+        /*.nbx1  =*/ x->nb[3],
+        /*.nbc1  =*/ coef->nb[2],
+        /*.nbc2  =*/ coef->nb[3],
+        /*.nbb1  =*/ base->nb[2],
+        /*.nbd1  =*/ out->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_dflash2_conv(lib);
+
+    const int n4  = args.ne0/4;
+    const int nth = std::min(256, (n4 + 31)/32*32);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),    1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(coef), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(base), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out),  4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n4 + nth - 1)/nth, args.ne1, 1, nth, 1, 1);
+
+    return n_fuse;
+}
+
 int ggml_metal_op_repeat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -1219,6 +1263,11 @@ int ggml_metal_op_repeat(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
 
             return ggml_metal_op_depth_mix(ctx, idx, n);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DFLASH2_CONV) {
+            ctx->count_fusions(fusion);
+
+            return ggml_metal_op_dflash2_conv(ctx, idx, n);
         }
     }
 
