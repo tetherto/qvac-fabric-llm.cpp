@@ -429,6 +429,10 @@ bool codec_coreml::wait(int64_t timeout_ms,
                             timeout_ms, cancels);
 }
 
+const char * codec_coreml::slot_state() const {
+    return impl_->slot ? pcm::to_string(impl_->slot->state()) : "none";
+}
+
 bool wait_codec_ready(const std::function<pcm::SlotState()> & state,
                       int64_t timeout_ms,
                       const std::atomic<uint64_t> * cancels) {
@@ -613,6 +617,7 @@ std::string codec_coreml::prewarm(CoremlOptions::Prewarm scope, bool,
 bool codec_coreml::wait(int64_t, const std::atomic<uint64_t> *) const {
     return false;
 }
+const char * codec_coreml::slot_state() const { return "none"; }
 
 bool codec_plans_prebuilt(const std::string &, const CoremlOptions &, bool) {
     return false;

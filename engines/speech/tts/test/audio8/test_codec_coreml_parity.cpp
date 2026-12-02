@@ -38,6 +38,7 @@ int main() {
 #include "test_env_portable.h"
 #include "tiny_lm.h"
 #include "memory_probe.h"
+#include "memory_schedule.h"
 #include "nlohmann/json.hpp"
 #include "qvac_coreml/generation.h"
 #include "qvac_coreml/manager.h"
@@ -51,6 +52,7 @@ int main() {
 #include <memory>
 #include <thread>
 
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 
 using namespace tts_cpp::audio8::detail;
@@ -832,6 +834,7 @@ struct memory_trace {
     uint64_t ready = 0;
     int prepare_overlap = 0;
     int load_overlap = 0;
+    int ready_samples = 0;
     int missing = 0;
     std::vector<qvac_coreml_memory::AneSample> compiler;
 };
@@ -958,6 +961,8 @@ bool check_overlap(owned_codec & codec, bool generated, uint64_t budget,
                 if (inference.load())
                     ++trace.load_overlap;
             } else if (state == "ready") {
+                // The footprint can settle below the baseline once ready.
+                ++trace.ready_samples;
                 trace.ready = std::max(trace.ready, delta);
             }
             if (++tick % 4 == 0 && state != "ready") {
@@ -1008,7 +1013,7 @@ bool check_overlap(owned_codec & codec, bool generated, uint64_t budget,
     expect(ready, "cold generation did not produce both pending ggml and ready "
                   "Core ML calls");
     expect(trace.missing == 0 && (!generated || trace.prepare_overlap > 0) &&
-               trace.load_overlap > 0 && trace.ready > 0,
+               trace.load_overlap > 0 && trace.ready_samples > 0,
            "memory trace missed preparation or load overlapped with inference");
     const bool sampled = compiler.has_before && compiler.loading_samples >= 2 &&
                          compiler.failed_samples == 0;
@@ -1027,12 +1032,6 @@ bool check_overlap(owned_codec & codec, bool generated, uint64_t budget,
     if (generated)
         expect(trace.whole <= budget,
                "overlapped footprint exceeded the fit envelope");
-    const char * require_clean = std::getenv("AUDIO8_REQUIRE_CLEAN_MEMORY");
-    if (require_clean && std::string(require_clean) == "1") {
-        expect(clean_sample, "clean ANE compiler growth could not be measured");
-        expect(reserve_covers_peak,
-               "ANE compiler peak plus margin exceeded its reserve");
-    }
     std::printf(
         "audio8 memory bytes: baseline=%llu prepare=%llu load=%llu ready=%llu "
         "peak=%llu "
@@ -1094,8 +1093,9 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
     if (!cold.coreml.bytes)
         return;
 
-    // This fixture uses 64-frame windows and a 25% template margin. A
-    // shorter workload drops one queued input and one retained PCM window.
+    // This fixture uses 64-frame windows. A shorter workload drops one
+    // queued input and one retained PCM window, charged at the template's
+    // margin (1.0 once its constants carry the measured margin).
     constexpr uint64_t window = 64;
     const int step = static_cast<int>(window) -
                      synthesis_context_frames(ggml.model);
@@ -1104,8 +1104,12 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
                                    ggml.model.hp.frame_size);
     const auto shorter = fit_codec_coreml(
         gguf, options, 0, UINT64_MAX, LONG_FRAMES - step, ggml.model);
-    expect(shorter.route == "generate" &&
-               cold.coreml.bytes == shorter.bytes + window_bytes * 5 / 4,
+    const double margin = candidates.front().memory.margin;
+    const auto margined = static_cast<uint64_t>(
+        std::ceil(static_cast<double>(window_bytes) * margin));
+    const uint64_t added = cold.coreml.bytes - shorter.bytes;
+    expect(shorter.route == "generate" && added + 1 >= margined &&
+               added <= margined + 1,
            "generated stream buffers did not receive the template margin");
 
     auto near = workload;
@@ -1151,7 +1155,10 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
     }
 
     {
-        const auto dir = fs::path(lm).parent_path() / "budget-route-change";
+        // Per process: TMPDIR is shared by every job on a CI runner.
+        const auto dir = fs::path(lm).parent_path() /
+                         ("budget-route-change-" + test_process_tag());
+        fs::remove_all(dir);
         fs::create_directories(dir);
         const auto local = dir / "codec.gguf";
         fs::create_symlink(fs::absolute(gguf), local);
@@ -1173,6 +1180,7 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
             expect(status.at("state") == "unsupported(unprojected_budget)",
                    "a budgeted route changed to generation without a projection");
         }
+        fs::remove_all(dir);
     }
 
     owned_codec generated;
@@ -1247,7 +1255,9 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
         // The development override plans as if the adjacent prebuilt were
         // absent: fit prices the generated route and construction adopts the
         // cached artifact instead of loading the (empty) prebuilt.
-        const auto dir = fs::path(lm).parent_path() / "ignore-prebuilt";
+        const auto dir = fs::path(lm).parent_path() /
+                         ("ignore-prebuilt-" + test_process_tag());
+        fs::remove_all(dir);
         fs::create_directories(dir);
         const auto local = dir / "codec.gguf";
         fs::create_symlink(fs::absolute(gguf), local);
@@ -1267,6 +1277,7 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
         auto engine_opts = engine_options(lm, local.string());
         engine_opts.coreml = options;
         engine_opts.coreml.wait = CoremlOptions::Wait::construct;
+        engine_opts.coreml.prewarm = CoremlOptions::Prewarm::all;
         engine_opts.coreml_ignore_prebuilt = true;
         Engine engine(engine_opts);
         const auto status = stage(engine.coreml_status());
@@ -1278,6 +1289,266 @@ void check_generated(const std::string & gguf, const fs::path & cache) {
     check_fit_stable(workload, cold, cache);
     check_source_changes(gguf, cache / "source-changes", options);
     fs::remove(lm);
+}
+
+double mib(uint64_t bytes) { return bytes / 1048576.0; }
+
+std::string cpu_brand() {
+    char brand[256] = {};
+    size_t size = sizeof(brand);
+    return sysctlbyname("machdep.cpu.brand_string", brand, &size, nullptr, 0) == 0
+               ? std::string(brand)
+               : "unknown";
+}
+
+std::string os_version() {
+    char version[64] = {};
+    size_t size = sizeof(version);
+    return sysctlbyname("kern.osproductversion", version, &size, nullptr, 0) == 0
+               ? std::string(version)
+               : "unknown";
+}
+
+// The overlapped memory schedule that qualifies the template's memory
+// constants (coreml/test/memory_schedule.h): with the shipped template and an
+// empty cache, 200-frame ggml Metal syntheses run on this thread while the
+// codec sidecar is generated, compiled, loaded and warmed in the background,
+// until six calls have run on Core ML, half of them streamed through the
+// window stream (the stream buffers fit charges). One sampler reads the
+// footprint and the slot's state every millisecond; another reads
+// ANECompilerService every 20 ms, each query bracketed by two reads of the
+// slot state. 1.25 x every phase's measurement must stay within the template
+// constant that charges it: the prepare, load and compiler constants, the
+// resident part (with the stream buffers) against the steady state, and the
+// whole run against the fit charge. A failed probe or call fails the run.
+void memory_schedule(const std::string & gguf, const fs::path & cache) {
+    using namespace qvac_coreml_memory;
+    expect(!fs::exists(coreml_codec_sidecar_path(gguf)),
+           "the memory schedule needs a decoder with no adjacent sidecar");
+    fs::remove_all(cache);
+    fs::create_directories(cache);
+    if (g_failures)
+        return;
+    const std::string chip = cpu_brand();
+    CoremlOptions options;
+    options.cache_dir = cache.string();
+    options.prewarm = CoremlOptions::Prewarm::none;
+    options.wait = CoremlOptions::Wait::none;
+    const auto candidates = pcm::generation::probe(
+        {"audio8-codec-w64"}, gguf, pcm::resolve_coreml({}, "AUDIO8"));
+    if (candidates.empty() || !candidates.front().matched) {
+        fail("memory schedule: the decoder did not match the Audio8 template");
+        return;
+    }
+    const auto & memory = candidates.front().memory;
+    expect(memory.margin == 1.0,
+           "memory schedule: a measured template carries its margin in its "
+           "constants (memory.margin 1.0)");
+
+    owned_codec ggml_only;
+    CoremlOptions off;
+    off.use = CoremlOptions::Use::off;
+    if (!load(gguf, ggml_only, off))
+        return;
+    const std::string lm = write_matching_tiny_lm(ggml_only.model.hp);
+    const auto fit = fit_params(fit_options(lm, gguf, options));
+    fs::remove(lm);
+    if (fit.coreml.route != "generate" || !fit.coreml.validated ||
+        fit.coreml.bytes == 0) {
+        fail("memory schedule: fit did not price the generated route: " +
+             fit.report);
+        return;
+    }
+    const auto units = pcm::ComputeUnits::all;
+    const uint64_t transient = pcm::generation::transient_bytes(memory, units);
+    mem_charges c;
+    c.prepare = pcm::generation::prepare_peak_bytes(memory);
+    c.load = pcm::generation::load_peak_bytes(memory, units);
+    // The fit charge is the resident part (with the stream buffers) plus one
+    // transient; the margin is already in the constants.
+    c.resident = fit.coreml.bytes > transient ? fit.coreml.bytes - transient : 0;
+    c.ane_reserve = pcm::generation::ane_compile_reserve_bytes(memory, units);
+    c.envelope = fit.coreml.bytes;
+
+    owned_codec codec;
+    std::string error;
+    if (!load_codec(gguf, 99, "auto", codec.model, &error, options)) {
+        fail("memory schedule: load: " + error);
+        return;
+    }
+    if (!tts_cpp::detail::backend_is_metal(codec.model.backend)) {
+        fail("memory schedule: the decoder did not select Metal");
+        return;
+    }
+    const auto rows = make_codes(codec.model.hp, LONG_FRAMES, 0x5eedu);
+    const auto frames =
+        frame_major(rows, codec.model.hp.num_codebooks, LONG_FRAMES);
+    std::vector<float> pcm;
+    decode_timing timing;
+    const codec_coreml_call ggml_call;
+    for (int i = 0; i < 2; ++i) {  // warm the ggml arena
+        if (!decode(codec.model, rows, LONG_FRAMES, nullptr, pcm, timing, error,
+                    &ggml_call)) {
+            fail("memory schedule: the ggml warm-up failed: " + error);
+            return;
+        }
+    }
+    uint64_t base = 0;
+    const bool base_ok = phys_footprint(base);
+    size_t footprint_failures = 0;
+    std::atomic<bool> stop{false};
+    const auto slot_phase = [&] {
+        return mem_phase_of(codec.model.coreml->slot_state());
+    };
+    std::vector<mem_sample> samples;
+    samples.reserve(1 << 18);
+    std::thread sampler([&] {
+        while (!stop.load()) {
+            const mem_phase phase = slot_phase();
+            uint64_t fp = 0;
+            if (phys_footprint(fp))
+                samples.push_back({fp, phase});
+            else
+                ++footprint_failures;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    std::vector<AneSample> ane_samples;
+    size_t ane_crossing = 0;
+    std::thread ane_sampler([&] {
+        while (!stop.load()) {
+            const mem_phase before = slot_phase();
+            uint64_t rss = 0;
+            const bool ok = ane_compiler_rss(rss);
+            if (const auto loading = ane_query_loading(before, slot_phase()))
+                ane_samples.push_back({rss, *loading, ok});
+            else
+                ++ane_crossing;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
+
+    int ggml_calls = 0, coreml_calls = 0, streamed_calls = 0, bad_calls = 0;
+    const std::string coreml_label = "coreml-all";
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::minutes(5)) {
+            const auto call = codec.model.coreml->acquire(0, nullptr);
+            if (!call.model && !call.pending) {
+                fail("memory schedule: the slot ended without a sidecar: " +
+                     codec.model.coreml->status());
+                ++bad_calls;
+                break;
+            }
+            bool ok = false;
+            std::string backend;
+            if (call.model && coreml_calls % 2 == 1) {
+                const auto stream = open_synthesis_stream(
+                    codec.model, call, frames, N_THREADS, nullptr);
+                ok = stream && stream_frames(*stream, LONG_FRAMES, error) &&
+                     finish_synthesis_stream(codec.model, call, *stream,
+                                             rows.data(), LONG_FRAMES,
+                                             N_THREADS, nullptr, pcm, &error,
+                                             &timing);
+                ok = ok && timing.streamed_windows > 0;
+                if (ok)
+                    ++streamed_calls;
+            } else {
+                ok = decode(codec.model, rows, LONG_FRAMES, nullptr, pcm,
+                            timing, error, &call);
+            }
+            backend = timing.synthesis_backend;
+            const auto k =
+                classify_call(ok, backend, "ggml", call.model ? coreml_label : "");
+            if (k == schedule_call::bad ||
+                (call.model && k != schedule_call::coreml)) {
+                ++bad_calls;
+                fail("memory schedule: every overlapped call succeeds on its "
+                     "acquired backend (" +
+                     (ok ? backend : "failed: " + error) + ")");
+                break;
+            }
+            if (k == schedule_call::ggml)
+                ++ggml_calls;
+            else if (++coreml_calls >= 6)
+                break;
+        }
+    } catch (const std::exception & e) {
+        ++bad_calls;
+        fail(std::string("memory schedule: ") + e.what());
+    }
+    const double secs = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    stop.store(true);
+    sampler.join();
+    ane_sampler.join();
+    std::fprintf(stderr, "  status: %s\n", codec.model.coreml->status().c_str());
+
+    const mem_breakdown b = mem_breakdown_of(samples, base);
+    const AneGrowth ane = ane_compiler_growth(ane_samples);
+    const AneBaseline baseline = ane_compiler_baseline(ane);
+    uint64_t ane_peak = 0;
+    for (const auto & a : ane_samples)
+        ane_peak = std::max(ane_peak, a.rss);
+    std::fprintf(
+        stderr,
+        "  memory (MiB; each phase over the footprint just before it began, "
+        "steady over the footprint just before the load, whole run over the "
+        "warm ggml baseline %.1f; a phase needs x%.2f its measurement):\n"
+        "    prepare    %7.1f  needs %7.1f  charged %7.1f  (generate %.1f, "
+        "compile %.1f)\n"
+        "    load+warm  %7.1f  needs %7.1f  charged %7.1f  (load %.1f, warm-up "
+        "%.1f)\n"
+        "    steady     %7.1f  needs %7.1f  charged %7.1f  (over the baseline "
+        "%.1f)\n"
+        "    whole run  %7.1f  needs %7.1f  charged %7.1f  (the fit charge)\n"
+        "    ANECompilerService size while loading and warming %.1f, needs "
+        "%.1f, reserve %.1f (growth %.1f, %s baseline; whole run %.1f)\n",
+        mib(base), MEASURED_MARGIN, mib(b.prepare),
+        MEASURED_MARGIN * mib(b.prepare), mib(c.prepare), mib(b.generate),
+        mib(b.compile), mib(b.load_warm), MEASURED_MARGIN * mib(b.load_warm),
+        mib(c.load), mib(b.load), mib(b.warm), mib(b.steady),
+        MEASURED_MARGIN * mib(b.steady), mib(c.resident),
+        mib(b.steady_over_base), mib(b.total), mib(b.total), mib(c.envelope),
+        mib(ane.peak), MEASURED_MARGIN * mib(ane.peak), mib(c.ane_reserve),
+        mib(ane.growth), ane_baseline_name(baseline), mib(ane_peak));
+    std::fprintf(
+        stderr,
+        "  memory report: {\"chip\":\"%s\",\"os\":\"%s\",\"template\":\"audio8-"
+        "codec-w64\",\"units\":\"all\",\"base\":%llu,\"prepare\":%llu,"
+        "\"generate\":%llu,\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,"
+        "\"warm\":%llu,\"steady\":%llu,\"steady_over_base\":%llu,\"total\":%llu,"
+        "\"ane_compiler_load_peak\":%llu,\"ane_compiler_before_load\":%llu,"
+        "\"ane_compiler_growth\":%llu,\"ane_compiler_peak\":%llu,"
+        "\"ane_compiler_baseline\":\"%s\",\"samples\":%zu,"
+        "\"ane_compiler_loading_samples\":%zu,\"ane_compiler_crossing\":%zu,"
+        "\"ggml_calls\":%d,\"coreml_calls\":%d,\"streamed_calls\":%d}\n",
+        chip.c_str(), os_version().c_str(), trace_cast(base),
+        trace_cast(b.prepare), trace_cast(b.generate), trace_cast(b.compile),
+        trace_cast(b.load_warm), trace_cast(b.load), trace_cast(b.warm),
+        trace_cast(b.steady), trace_cast(b.steady_over_base),
+        trace_cast(b.total), trace_cast(ane.peak), trace_cast(ane.before),
+        trace_cast(ane.growth), trace_cast(ane_peak),
+        ane_baseline_name(baseline), samples.size(), ane.loading_samples,
+        ane_crossing, ggml_calls, coreml_calls, streamed_calls);
+    std::vector<std::string> failures =
+        probe_failures(base_ok, footprint_failures, true, ane);
+    for (const std::string & f : mem_failures(b, ane.peak, c))
+        failures.push_back(f);
+    for (const std::string & f : failures)
+        fail("memory schedule: " + f);
+    std::fprintf(stderr,
+                 "[coreml-parity] overlapped schedule: %d ggml + %d Core ML "
+                 "calls (%d streamed) in %.1f s; footprint base %.1f MiB, "
+                 "peak +%.1f MiB (fit charge %.1f MiB)\n",
+                 ggml_calls, coreml_calls, streamed_calls, secs, mib(base),
+                 mib(b.total), mib(c.envelope));
+    expect(coreml_calls >= 6 && streamed_calls >= 3 && ggml_calls >= 1 &&
+               bad_calls == 0,
+           "memory schedule: " + std::to_string(ggml_calls) + " ggml, " +
+               std::to_string(coreml_calls) + " Core ML (" +
+               std::to_string(streamed_calls) + " streamed) calls");
 }
 
 void check_prebuilt_overlap(const std::string & gguf) {
@@ -1300,20 +1571,30 @@ void check_prebuilt_overlap(const std::string & gguf) {
     }
 }
 
+// The shipped template validates its memory envelope for `all` only. A
+// policy outside that allowlist (cpu_and_ane) must never generate: fit,
+// status and calls stay on ggml, and require fails.
 void check_unvalidated(const std::string & gguf, const std::string & cache) {
     CoremlOptions options;
     options.cache_dir = cache;
+    options.compute_units = "cpu_and_ane";
     const auto candidates = pcm::generation::probe(
         {"audio8-codec-w64"}, gguf, pcm::resolve_coreml({}, "AUDIO8"));
-    expect(candidates.size() == 1 && candidates.front().matched &&
-               candidates.front().memory.validated_units.empty(),
-           "the shipped Audio8 template gained a generation allowlist");
+    const bool all_only =
+        candidates.size() == 1 && candidates.front().matched &&
+        candidates.front().memory.validated_units ==
+            std::vector<pcm::ComputeUnits>(
+                candidates.front().memory.validated_units.size(),
+                pcm::ComputeUnits::all) &&
+        !candidates.front().memory.validated_units.empty();
+    expect(all_only, "the shipped Audio8 template must validate exactly the "
+                     "`all` policy");
     owned_codec codec;
     if (!load(gguf, codec, options))
         return;
     const auto status = stage(codec.model.coreml->status());
     expect(status.at("state") == "unsupported(unvalidated_units)" &&
-               status.at("compute_units") == "all",
+               status.at("compute_units") == "cpu_and_ane",
            "unvalidated generation should be suppressed: " + status.dump());
     const auto call = codec.model.coreml->acquire(0, nullptr);
     expect(!call.model && !call.pending && !call.strict,
@@ -1527,7 +1808,9 @@ int main(int argc, char ** argv) {
             if (mode == "--warm-hint-prime" || mode == "--warm-hint-child")
                 return warm_hint_child(argv[2], argv[3],
                                        mode == "--warm-hint-prime");
-            if (mode == "--generated")
+            if (mode == "--memory-schedule")
+                memory_schedule(argv[2], argv[3]);
+            else if (mode == "--generated")
                 check_generated(argv[2], argv[3]);
             else if (mode == "--unvalidated")
                 check_unvalidated(argv[2], argv[3]);

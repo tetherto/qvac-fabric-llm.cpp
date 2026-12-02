@@ -67,6 +67,9 @@ class codec_coreml {
                         const std::atomic<uint64_t> & cancels) const;
     bool wait(int64_t timeout_ms,
               const std::atomic<uint64_t> * cancels = nullptr) const;
+    // The codec slot's state name ("generating", "loading", "ready", ...)
+    // without building the status JSON; "none" with no slot.
+    const char * slot_state() const;
 
   private:
     struct Impl;

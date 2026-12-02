@@ -706,12 +706,14 @@ it fails the call. A failed sidecar is retired.
 `TTS_CPP_COREML_GENERATE=ON` embeds the 64-frame Audio8 codec template on
 macOS. Generation needs macOS 15 or later, a matching decoder GGUF, a supported
 cache filesystem, a cache directory and a validated compute-unit policy. An
-adjacent compiled sidecar takes precedence. The embedded Audio8 template's
-production allowlist is currently empty while its memory envelope is being
-qualified. Prebuilt sidecars continue to load with their existing OS support.
-CI exercises cold generation with a development template copy on the pinned
-decoder checkpoint and checks the generated program and weights against the
-exporter.
+adjacent compiled sidecar takes precedence. The embedded template's memory
+envelope is validated for `compute_units = all` on an Apple M2 (macOS 27.2.1)
+and the M4 Max CI runners (macOS 26.7.2); any other compute-unit policy
+reports `unsupported(unvalidated_units)` and stays on ggml. Prebuilt sidecars
+continue to load with their existing OS support. CI generates from the
+embedded template on the pinned decoder checkpoint, checks the generated
+program and weights against the exporter (also on a decoder in the Q8_0
+storage tier) and runs the memory schedule below.
 
 Set `EngineOptions::coreml.cache_dir` or `QVAC_COREML_CACHE_DIR` to select the
 cache. On macOS, `audio8-cli` defaults to
@@ -787,10 +789,24 @@ the pinned decoder, with cosine floors of 0.999 against ggml and 0.99999 for
 streamed versus after-generation synthesis. The generated fixture also
 checks pending and ready routes, cache and hint fit stability, near-budget
 degradation and overlapped memory sampling. Both overlap tests record the
-Metal device, compiler baseline, peak and reserve comparison. Run the two
-overlap modes with `AUDIO8_REQUIRE_CLEAN_MEMORY=1` on an isolated host to
-require measurable growth from a clean compiler baseline and a peak that
-fits its reserve with 25% margin. `bench-audio8-codec-coreml` prints
+Metal device, compiler baseline, peak and reserve comparison.
+
+`test-audio8-codec-coreml-parity --memory-schedule DECODER CACHE` qualifies
+the template's memory constants. With the embedded template and an empty
+cache, 200-frame ggml Metal syntheses run while the sidecar is generated,
+compiled, loaded and warmed in the background, until six calls (three of them
+streamed) have run on Core ML. It samples the process footprint every
+millisecond and ANECompilerService every 20 ms, prints one
+`memory report: {json}` line, and fails unless 1.25 times each phase stays
+within the constant that charges it: the prepare charge
+(`generation_peak_bytes` + 8 MiB + `compile_peak_bytes`), `load_peak_bytes.all`,
+the resident part with the stream buffers against the steady state,
+`ane_compile_reserve_bytes` against ANECompilerService's absolute size while
+loading, and the whole run against the fit charge. Each constant is 1.25
+times the largest value measured over every run on the validated hosts,
+rounded up to 1 MiB, so `memory.margin` is 1.0 (`memory.measured` records the
+runs and their basis). CI runs it three times on fresh identities; a run that
+records a new maximum fails until the constant is raised. `bench-audio8-codec-coreml` prints
 the existing warm prebuilt comparison against ggml GPU synthesis using
 deterministic 10 s and 24 s code sequences, with a parity assertion for
 each row.
