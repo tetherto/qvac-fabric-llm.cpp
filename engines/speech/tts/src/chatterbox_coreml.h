@@ -282,8 +282,16 @@ public:
     // (none), the minimal set (minimal, predicted: HiFT plus the encoder and
     // CFM widths with a warm hint on this host, at most the three most recent
     // per stage) or every function (all). With wait = construct, blocks until
-    // the group finished.
-    void start_construction(const std::atomic<bool> * cancel = nullptr);
+    // the group finished, unless `defer_wait` is set: a generated stage
+    // prepares only from the S3Gen weights this process has loaded, so a
+    // caller that loads them after issuing the group (tts-cli) defers the
+    // wait to wait_construction(), called once the weights are loaded.
+    void start_construction(const std::atomic<bool> * cancel = nullptr, bool defer_wait = false);
+    // With wait = construct, blocks until the construction group finished;
+    // otherwise (or before start_construction()) returns at once.
+    void wait_construction(const std::atomic<bool> * cancel = nullptr);
+    // The resolved options wait for the construction group (wait = construct).
+    bool waits_at_construction() const;
     // The construction group's result (JSON): its slots' final states,
     // success and nothing_to_prepare, failed when a present sidecar lists no
     // usable function. Also the "construction" member of status_json().

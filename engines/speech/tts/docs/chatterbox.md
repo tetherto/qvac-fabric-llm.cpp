@@ -245,8 +245,9 @@ Neither construction nor synthesis waits for a load by default.
   hinted load that runs past 1.5x its usual time marks the hint stale for 24
   hours, so a cold compile is never waited on twice. `construct` makes the
   constructor wait for its construction group (`{prewarm: all, wait:
-  construct}` loads all 15 functions first); `call` makes every call wait for
-  its functions when none loaded covers it. `Engine::coreml_wait()`,
+  construct}` loads all 15 functions first; `tts-cli` waits once its S3Gen
+  weights are loaded, since a generated stage prepares from them); `call`
+  makes every call wait for its functions when none loaded covers it. `Engine::coreml_wait()`,
   `coreml_prewarm()`, `coreml_construction()` and `coreml_status()`
   (`--coreml-status-json PATH`; `-` is stdout, refused with `--out -`, and a
   path naming the `--out` file is refused) expose the same; the status

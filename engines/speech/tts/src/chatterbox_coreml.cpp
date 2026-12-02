@@ -1250,7 +1250,7 @@ bool s3gen_sidecars::strict() const { return p_->resolved.strict(); }
 std::vector<int> s3gen_sidecars::buckets(s3gen_stage stage) const { return p_->stages[(int) stage].widths; }
 bool s3gen_sidecars::has(s3gen_stage stage) const { return !p_->stages[(int) stage].slots.empty(); }
 
-void s3gen_sidecars::start_construction(const std::atomic<bool> * cancel) {
+void s3gen_sidecars::start_construction(const std::atomic<bool> * cancel, bool defer_wait) {
     const auto scope = map_enum<pcm::Prewarm, CoremlOptions::Prewarm>(p_->resolved.prewarm);
     const auto requests = p_->group(scope, pcm::GroupKind::construction);
     const bool waited = p_->resolved.wait == pcm::Wait::construct;
@@ -1259,7 +1259,27 @@ void s3gen_sidecars::start_construction(const std::atomic<bool> * cancel) {
         std::lock_guard<std::mutex> lock(p_->mu);
         p_->construction = group;
     }
-    if (waited) group->wait(std::nullopt, cancel);
+    if (!defer_wait) {
+        wait_construction(cancel);
+    }
+}
+
+bool s3gen_sidecars::waits_at_construction() const {
+    return p_->resolved.wait == pcm::Wait::construct;
+}
+
+void s3gen_sidecars::wait_construction(const std::atomic<bool> * cancel) {
+    if (!waits_at_construction()) {
+        return;
+    }
+    std::shared_ptr<pcm::Group> group;
+    {
+        std::lock_guard<std::mutex> lock(p_->mu);
+        group = p_->construction;
+    }
+    if (group) {
+        group->wait(std::nullopt, cancel);
+    }
 }
 
 std::string s3gen_sidecars::construction_json() const { return p_->construction_json(); }
@@ -1447,7 +1467,9 @@ const s3gen_gguf_facts & s3gen_sidecars::facts() const { return p_->facts; }
 bool s3gen_sidecars::strict() const { return false; }
 std::vector<int> s3gen_sidecars::buckets(s3gen_stage) const { return {}; }
 bool s3gen_sidecars::has(s3gen_stage) const { return false; }
-void s3gen_sidecars::start_construction(const std::atomic<bool> *) {}
+void s3gen_sidecars::start_construction(const std::atomic<bool> *, bool) {}
+void s3gen_sidecars::wait_construction(const std::atomic<bool> *) {}
+bool s3gen_sidecars::waits_at_construction() const { return false; }
 std::string s3gen_sidecars::construction_json() const { return "{}"; }
 void s3gen_sidecars::predict(const std::vector<s3gen_call_shape> &) {}
 void s3gen_sidecars::end_call() {}

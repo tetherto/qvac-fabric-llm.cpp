@@ -1294,14 +1294,18 @@ int tts_cpp_cli_main(int argc, char ** argv) {
         // Chatterbox S3Gen Core ML sidecars: the slots and their construction
         // group (HiFT plus the widths this host loaded most recently, by
         // default), loading in the background from here on. Every S3Gen call
-        // below resolves the same options to the same slots.
+        // below resolves the same options to the same slots. With
+        // --coreml-wait construct the wait comes after the S3Gen weights are
+        // loaded (below): a generated stage prepares only from them.
         apply_cli_coreml_defaults(params.coreml);
         tts_cpp::chatterbox::detail::coreml_test().load_delay_ms = params.coreml_slow_load_ms;
         tts_cpp::chatterbox::detail::coreml_test().fail_stage = params.coreml_fail_stage;
         std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> coreml_sidecars;
         if (!params.s3gen_gguf.empty()) {
             coreml_sidecars = tts_cpp::chatterbox::detail::s3gen_sidecars::get(params.s3gen_gguf, params.coreml);
-            if (coreml_sidecars) coreml_sidecars->start_construction();
+            if (coreml_sidecars) {
+                coreml_sidecars->start_construction(nullptr, /*defer_wait=*/true);
+            }
         }
         const coreml_status_on_exit coreml_status_guard{coreml_sidecars, params.coreml_status_json, params.out_wav};
 
@@ -1490,6 +1494,12 @@ int tts_cpp_cli_main(int argc, char ** argv) {
                                                 backend = params.backend]() {
                 s3gen_preload(path, ngpu, backend);
             });
+        }
+        if (coreml_sidecars && coreml_sidecars->waits_at_construction()) {
+            if (s3gen_preload_thread.joinable()) {
+                s3gen_preload_thread.join();
+            }
+            coreml_sidecars->wait_construction();
         }
 
         // Voice-profile override on the T3 side.  We resolve two tensors

@@ -667,7 +667,8 @@ jobs:
       #   into an empty cache, compiled and loaded on the device (the time
       #   until all 15 are ready is printed), then each stage's parity
       #   against ggml on the generated sidecars: encoder mu cosine > 0.9999,
-      #   CFM mel > 0.999, HiFT waveform > 0.995, all three mel > 0.999.
+      #   CFM mel > 0.999, HiFT waveform > 0.995, all three mel > 0.999;
+      # - tts-cli with --coreml-wait construct on the generated route.
       # The binaries run directly; a skip (77) fails the step.
       - name: Test (Core ML Chatterbox generated sidecars, staged Turbo and Multilingual)
         id: chatterbox-generated
@@ -694,6 +695,31 @@ jobs:
           for gguf in "$turbo" "$mtl"; do
             ./build/test-chatterbox-coreml-generated --generated "$gguf"
           done
+          # tts-cli with --coreml-wait construct on the generated route (the
+          # Turbo GGUFs alone in a directory, an empty cache, HiFT in the
+          # construction group): the group must succeed with HiFT generated
+          # and ready, within a bound (it waits after the CLI has loaded the
+          # S3Gen weights the generation reads).
+          cli=chatterbox-cli-generated
+          rm -rf "$cli" && mkdir -p "$cli/g"
+          ln -s "$PWD/$turbo" "$cli/g/chatterbox-s3gen-q8_0.gguf"
+          perl -e 'alarm shift; exec @ARGV' 900 ./build/tts-cli \
+            --model chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf \
+            --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --n-gpu-layers 99 --seed 42 \
+            --text "The morning train arrived beside the quiet river." --out "$cli/out.wav" \
+            --coreml-cache-dir "$cli/cache" --coreml-prewarm minimal --coreml-wait construct \
+            --coreml-status-json "$cli/status.json"
+          python3 - "$cli/status.json" <<'PY'
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          c = s["construction"]
+          hift = [e for e in s["stages"] if e["stage"] == "hift"]
+          print("construction:", c["success"], [(e["route"], e["state"]) for e in hift])
+          ok = c["success"] and not c["nothing_to_prepare"] and hift
+          ok = ok and all(e["route"] == "generated" and e["state"] == "ready" for e in hift)
+          sys.exit(0 if ok else 1)
+          PY
+          rm -rf "$cli"
 
       # The memory validation behind the Chatterbox templates' memory
       # constants, on this runner's chip, every stage on cpu_and_ane: S3Gen
