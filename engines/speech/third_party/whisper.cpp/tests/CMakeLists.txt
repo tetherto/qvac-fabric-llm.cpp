@@ -125,6 +125,8 @@ set(FIT_CLI_TEST test-whisper-fit-cli)
 add_executable(${FIT_CLI_TEST} ${FIT_CLI_TEST}.cpp)
 target_include_directories(${FIT_CLI_TEST} PRIVATE ../include ../examples)
 target_link_libraries(${FIT_CLI_TEST} PRIVATE whisper)
+target_compile_definitions(${FIT_CLI_TEST} PRIVATE
+    WHISPER_FIT_TEST_VAD_MODEL="${PROJECT_SOURCE_DIR}/models/for-tests-silero-v6.2.0-ggml.bin")
 add_test(NAME ${FIT_CLI_TEST} COMMAND ${FIT_CLI_TEST})
 set_tests_properties(${FIT_CLI_TEST} PROPERTIES LABELS "unit;gh")
 
