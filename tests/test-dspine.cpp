@@ -1,4 +1,5 @@
 // checks DSpine draft loading, the packed candidate lattice of the code bridge against a host reference, and the setup checks
+#include "common.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -593,28 +594,20 @@ static bool check_blocks(const host_draft & d, const float * lattice, int32_t n_
     return true;
 }
 
-static void add_block(llama_batch & batch, int32_t b, int32_t n_rows) {
+static void add_block(common_batch & batch, int32_t b, int32_t n_rows) {
     for (int32_t t = 0; t < n_rows; ++t) {
-        const int32_t i = b * n_rows + t;
-        batch.token[i] = t == 0 ? ANCHORS[b] : (llama_token) MASK_ID;
-        batch.pos[i] = t;
-        batch.n_seq_id[i] = 1;
-        batch.seq_id[i][0] = b;
-        batch.logits[i] = false;
+        batch.add(t == 0 ? ANCHORS[b] : (llama_token) MASK_ID, t, b, false);
     }
 }
 
 // one [anchor, mask...] block per sequence in a single decode, as the DFlash drafter submits them
 static bool decode_blocks(llama_context * ctx, int32_t n_blocks, int32_t n_rows) {
     llama_memory_clear(llama_get_memory(ctx), true);
-    llama_batch batch = llama_batch_init(n_blocks * n_rows, 0, 1);
-    batch.n_tokens = n_blocks * n_rows;
+    common_batch batch(ctx);
     for (int32_t b = 0; b < n_blocks; ++b) {
         add_block(batch, b, n_rows);
     }
-    const bool decoded = llama_decode(ctx, batch) == 0;
-    llama_batch_free(batch);
-    return decoded;
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
 }
 
 static llama_context_params block_context_params(int32_t n_ubatch, llama_context * ctx_other) {
