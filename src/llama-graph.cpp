@@ -467,6 +467,12 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+// the length of s_copy: the source of each of the n_rs states, then of the rollback snapshots that the extra states
+// moved out by the ubatch take along (see build_rs)
+static int64_t llm_graph_rs_n_copy(const llama_memory_recurrent_context * mctx, uint32_t n_seqs) {
+    return (int64_t) mctx->get_n_rs() + mctx->get_n_snapshot_rows(n_seqs);
+}
+
 // fills the recurrent state copy indices of a ubatch
 static void llm_graph_set_input_rs(llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
@@ -499,6 +505,12 @@ static void llm_graph_set_input_rs(llm_graph_input_rs * inp, const llama_memory_
                 data[i] = src;
             }
         }
+
+        GGML_ASSERT(ggml_nelements(inp->s_copy) == llm_graph_rs_n_copy(mctx, ubatch->n_seqs));
+        if (inp->s_snap_dst && inp->s_snap_dst->buffer) {
+            GGML_ASSERT(data && ggml_backend_buffer_is_host(inp->s_snap_dst->buffer));
+            mctx->set_input_snapshot_rows(ubatch->n_seqs, data + n_rs, (int32_t *) inp->s_snap_dst->data);
+        }
     }
 }
 
@@ -523,7 +535,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     bool res = true;
 
-    res &= s_copy->ne[0] == mctx->get_n_rs();
+    res &= s_copy->ne[0] == llm_graph_rs_n_copy(mctx, params.ubatch.n_seqs);
 
     res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
 
@@ -1239,7 +1251,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
@@ -1277,7 +1289,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
@@ -1341,7 +1353,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
@@ -1419,7 +1431,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
@@ -4129,11 +4141,15 @@ ggml_tensor * llm_graph_context::build_rs(
            uint32_t   rs_head,
            uint32_t   rs_size,
             int32_t   rs_zero,
+        ggml_tensor * snap_dst,
         const llm_graph_get_rows_fn & get_state_rows,
                bool   in_place) const {
 
     GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+
+    // the rollback snapshots that a cell moved out by the ubatch takes along (see find_slot), as rows of states
+    const int64_t n_snap = snap_dst ? snap_dst->ne[0] : 0;
 
     // Clear a single state which will then be copied to the other cleared states.
     // Note that this is a no-op when the view is zero-sized.
@@ -4142,19 +4158,31 @@ ggml_tensor * llm_graph_context::build_rs(
 
     // copy states
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
-    // one gather of the states i0..n_rs (ubatch states then extra states), sized by n_rs so the reserve covers every split
-    // {state_size, rs_size} -> {state_size, n_rs - i0}
-    const int64_t i0 = n_rs - state_copy->ne[0];
+    // one gather of the states i0..n_rs (ubatch states then extra states), then of the snapshots of the moved extra
+    // states, sized by n_rs so the reserve covers every split. one gather reads every source before the ubatch writes
+    // {state_size, rs_size} -> {state_size, n_rs - i0 + n_snap}
+    const int64_t i0 = n_rs + n_snap - state_copy->ne[0];
 
     ggml_tensor * states_all = ggml_get_rows(ctx0, states, state_copy);
+
+    const auto copy_snapshots = [&]() {
+        if (n_snap == 0) {
+            return;
+        }
+        ggml_tensor * snaps = ggml_view_2d(ctx0, states_all, state_size, n_snap, states_all->nb[1], (n_rs - i0)*states_all->nb[1]);
+        ggml_tensor * cur   = ggml_set_rows(ctx0, states, snaps, snap_dst);
+        ggml_set_name(cur, "rs_snapshots");
+        ggml_build_forward_expand(gf, cur);
+    };
 
     if (in_place) {
         // the gather starts at the first state of the ubatch that is not in its own cell yet (at the extra states when
         // every state is in place): copy them all to their cells, then the ubatch reads its states from the cache
         ggml_build_forward_expand(gf,
             ggml_cpy(ctx0,
-                states_all,
+                n_snap > 0 ? ggml_view_2d(ctx0, states_all, state_size, n_rs - i0, states_all->nb[1], 0) : states_all,
                 ggml_view_2d(ctx0, s, state_size, n_rs - i0, s->nb[1], (rs_head + i0)*s->nb[1])));
+        copy_snapshots();
 
         return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]);
     }
@@ -4170,6 +4198,7 @@ ggml_tensor * llm_graph_context::build_rs(
         ggml_cpy(ctx0,
             states_extra,
             ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
+    copy_snapshots();
 
     return output_states;
 }
@@ -4184,17 +4213,26 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     const int64_t n_rs   = mctx_cur->get_n_rs();
     const int64_t n_seqs = ubatch.n_seqs;
 
-    inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+    // the gathers of build_rs end with the snapshot sources of the moved extra states
+    const int64_t n_copy = llm_graph_rs_n_copy(mctx_cur, n_seqs);
+
+    inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_copy);
     ggml_set_input(inp->s_copy);
     ggml_set_name(inp->s_copy, "rs_s_copy");
 
+    if (n_copy > n_rs) {
+        inp->s_snap_dst = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_copy - n_rs);
+        ggml_set_input(inp->s_snap_dst);
+        ggml_set_name(inp->s_snap_dst, "rs_snap_dst");
+    }
+
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
-    inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
+    inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_copy - 1, inp->s_copy->nb[0]);
 
     mctx_cur->get_moved_range(n_seqs, inp->mv0, inp->mv1);
 
     const int64_t i0 = inp->mv1 > inp->mv0 ? inp->mv0 : n_seqs;
-    inp->s_copy_moved = ggml_view_1d(ctx0, inp->s_copy, n_rs - i0, i0 * inp->s_copy->nb[0]);
+    inp->s_copy_moved = ggml_view_1d(ctx0, inp->s_copy, n_copy - i0, i0 * inp->s_copy->nb[0]);
 
     if (mctx_cur->get_gdn_deferred()) {
         inp->s_copy_base = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
@@ -4241,6 +4279,8 @@ ggml_tensor * llm_graph_context::build_rs(
     const auto * kv_state = inp->mctx;
 
     GGML_ASSERT(!in_place || !get_state_rows);
+    // the snapshot rows of s_copy and s_snap_dst address the planes of the cache states
+    GGML_ASSERT(s->ne[1] == (int64_t) kv_state->get_size() * kv_state->get_n_planes());
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
@@ -4249,7 +4289,7 @@ ggml_tensor * llm_graph_context::build_rs(
 
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
-                    get_state_rows, in_place);
+                    inp->s_snap_dst, get_state_rows, in_place);
 }
 
 void llm_graph_context::build_conv_state_store(

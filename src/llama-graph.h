@@ -290,13 +290,18 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * s_copy;  // I32 [n_rs]
+    // I32 [n_rs + n_snap]: the source of each state, then of the n_snap rollback snapshots that the extra states moved
+    // out by the ubatch take along (see build_rs)
+    ggml_tensor * s_copy;
 
     // views of s_copy, computed once per graph
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main;  // I32 [n_seqs]
-    ggml_tensor * s_copy_tail;  // I32 [n_rs - 1]
-    ggml_tensor * s_copy_moved; // I32 [n_rs - i0], see build_rs with in_place (a view of s_copy_base when deferred)
+    ggml_tensor * s_copy_tail;  // I32 [n_copy - 1], n_copy = the length of s_copy
+    ggml_tensor * s_copy_moved; // I32 [n_copy - i0], see build_rs with in_place (a view of s_copy_base when deferred)
+
+    // I32 [n_snap], the state rows those snapshots land in, null when n_snap is 0
+    ggml_tensor * s_snap_dst = nullptr;
 
     // deferred gated delta net commit (see llama_memory_recurrent::gdn_deferred), else null:
     // the ssm base states always live in plane 0, so they get their own copy indices
@@ -1492,6 +1497,7 @@ struct llm_graph_context {
                uint32_t   rs_head,
                uint32_t   rs_size,
                 int32_t   rs_zero,
+            ggml_tensor * snap_dst,
             const llm_graph_get_rows_fn & get_state_rows = nullptr,
                    bool   in_place = false) const;
 

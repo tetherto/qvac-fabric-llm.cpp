@@ -396,7 +396,7 @@ llama_test(
     NAME test-llama-context-gdn-deferred
     LABEL "main behavior backend"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred"
-    ARGS --models "${MODEL_DIR}" -t 4 --test "rollback|replay|shared|swap"
+    ARGS --models "${MODEL_DIR}" -t 4 --test "rollback|replay|shared|swap|swap-rollback|deferred-mode"
 )
 set_tests_properties(test-llama-context-gdn-deferred PROPERTIES
     FIXTURES_REQUIRED generate-models
