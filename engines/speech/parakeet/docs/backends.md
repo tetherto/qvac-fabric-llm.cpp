@@ -618,6 +618,48 @@ then local to each overlapping window. The stitched result should therefore be
 treated as close to, rather than bit-identical with, a single full-length encode;
 validate accuracy on representative long recordings before production use.
 
+### Generated encoders
+
+With no `<model>-encoder.mlmodelc` beside the GGUF, the encoder slot of an
+offline CTC, RNN-T or TDT model, or of an EOU model, probes the library's
+encoder templates against the GGUF. A matching template gives the slot route
+`generate`: the runtime writes the bundle's weights from the GGUF's tensors
+(dequantised by ggml, cast to fp16), compiles it on the device and publishes
+it in `cache_dir`, in the background, as for the
+[generated diarizers](#generated-diarizers). A GGUF that no template matches
+reports `no_template`; a bundle beside the GGUF always wins. `parakeet-fit-params`
+charges a generated encoder its template's memory envelope in the Core
+ML-inclusive verdict and reports `encoder_route: "generate"`; the route never
+reads the cache, so fit is the same before and after generation.
+
+The library embeds one encoder template, `parakeet-eou-120m-f1301`, made from
+`export-encoder-coreml.py --n-mel-frames 1301 --precision fp16` (the EOU
+exact-shape export, without palettization):
+
+- its capacity is the default EOU stream window, 10 s left context, 1 s chunk
+  and 2 s lookahead, 208000 samples, so 1 + 208000 / 160 = 1301 mel frames;
+  every steady-state streaming window has exactly that shape, and EOU never
+  pads, so other lengths run on ggml;
+- most weights are the GGUF tensor cast to fp16; the compiler folded the
+  feed-forward and attention zero biases (`zeros`);
+- the relative positional table over `pos_emb_max_len` (sin and cos of
+  position x frequency, 9999 x 256 each) is computed by the recipe (`sin`,
+  `cos`, `exp`), and the chunked attention mask of the window is a literal;
+- matrices may be f32, f16, bf16, the legacy and K-quant block types, or the
+  IQ types `iq3_xxs`, `iq3_s`, `iq2_s`, `iq4_nl`, `iq4_xs`; norms are f32.
+
+Its default compute units are `all`: on an M2 (macOS 27.2.1) the exporter's
+fp16 bundle predicts one window in 25 ms warm with `all` (the Neural Engine
+plus a few GPU operations), 39 ms with `cpu_and_gpu`, and 91 ms with
+`cpu_and_ne`, where the attention-mask additions and casts fall back to the
+CPU in every layer. The template is not yet memory-validated
+(`memory.validated_for` is empty), so the slot reports
+`unsupported(unvalidated_units)` and the encoder stays on ggml until it is.
+
+A registry or hand-exported EOU bundle beside the GGUF outranks generation.
+The `jfk.wav` export example above makes a 1101-frame bundle, which serves no
+default streaming window; remove it to use the generated encoder.
+
 ## Neural Engine fixed-window encoder and TDT decoder sidecars
 
 Full TranscribePsy EU additionally needs separate English/adapted encoders and a

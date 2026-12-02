@@ -294,6 +294,7 @@ these templates in the library:
 | `nemotron-diar-f745` | Nemotron 3 Diarization diarizer | 745 |
 | `nemotron-diar-f1125` | Nemotron 3 Diarization diarizer | 1125 |
 | `sortformer-diar-f410` | Sortformer v2.1 (`sortformer-streaming-v2.1-aosc`) diarizer | 410 |
+| `parakeet-eou-120m-f1301` | Parakeet Realtime EOU 120M encoder | 1301 |
 
 When a capacity has no adjacent bundle, the engine generates it from the GGUF
 alone: it writes the package's weights from the GGUF's tensors (dequantised by
@@ -342,6 +343,18 @@ any adjacent prebuilt bundles on the way); see
 The generated Sortformer v2.1 capacity's measured envelope is 259 MiB: 137 MiB
 resident plus a 122 MiB preparation allowance. Its stage constants retain the
 25% measurement margin, including the latest M4 Max CI runs.
+
+The EOU encoder template's capacity is the window of a default EOU stream
+(10 s left context, 1 s chunk, 2 s lookahead: 1301 mel frames), so every
+steady-state streaming window runs on it; EOU uses only exact-shape calls on
+Core ML. A bundle beside the GGUF still wins by precedence, so remove a
+manually placed `<model>-encoder.mlmodelc` exported at another shape (for
+example the 1101-frame one from the `jfk.wav` export example) to use the
+generated encoder. The template is not yet memory-validated (its
+`memory.validated_for` is empty), so a library that embeds it reports the
+encoder as `unsupported(unvalidated_units)` and keeps the encoder on ggml
+until its memory validation lands. See
+[docs/backends.md](docs/backends.md#generated-encoders).
 
 ## Backend selection
 
