@@ -3745,7 +3745,7 @@ static void ggml_hexagon_count_session(htp_memory_count & host, htp_memory_count
     host.array(batch.h_bufs.capacity(), sizeof(htp_buf_desc));
     host.array(batch.h_tens.capacity(), sizeof(htp_tensor));
     host.array(batch.h_ops.capacity(), sizeof(htp_op_desc));
-    htp_runtime_count_hash(host, batch.t_map);
+    host.array(batch.t_map.slots.capacity(), sizeof(batch.t_map.slots[0]));
 
     const auto & queue = *sess.op_queue;
     host.add(sizeof(queue));
