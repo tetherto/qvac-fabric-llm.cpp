@@ -143,12 +143,12 @@
     "main": 0
   },
   "memory": {
-    "runtime_weight_bytes": 124637912,
+    "runtime_weight_bytes": 143512280,
     "workspace_bytes": 0,
     "compile_peak_bytes": 98566144,
-    "ane_compile_reserve_bytes": 840957952,
+    "ane_compile_reserve_bytes": 967835648,
     "load_peak_bytes": {
-      "cpu_and_ane": 131072000,
+      "cpu_and_ane": 147849216,
       "all": null,
       "cpu_and_gpu": null,
       "cpu_only": null
@@ -169,8 +169,8 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 124,
-      "resident_bytes": 143654912,
+      "runs": 268,
+      "resident_bytes": 162529280,
       "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of a capacity's generation to the end of its compile; load_peak_bytes.cpu_and_ane the load and warm increment; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with workspace_bytes 0) the step in the process's settled footprint when a capacity becomes ready, which on cpu_and_ane holds no copy of the fp16 weights (the Neural Engine keeps them outside the process); and ane_compile_reserve_bytes ANECompilerService's growth during the loads over its size before them"
     }
   },
