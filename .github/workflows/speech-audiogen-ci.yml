@@ -342,7 +342,7 @@ jobs:
             --template-dir audiogen/coreml-templates/acestep-vae-t64 --gguf coreml-fixture/vae-BF16.gguf
           rm -rf acestep-vae-gen
           mkdir -p acestep-vae-gen/models
-          ln -s "$GITHUB_WORKSPACE/coreml-fixture/vae-BF16.gguf" acestep-vae-gen/models/vae-BF16.gguf
+          ln -s "$GITHUB_WORKSPACE/engines/speech/coreml-fixture/vae-BF16.gguf" acestep-vae-gen/models/vae-BF16.gguf
           AUDIOGEN_TEST_MODELS_DIR="$PWD/acestep-vae-gen/models" \
             ./build/test-vae-coreml-parity --cache-dir "$PWD/acestep-vae-gen/cache"
           rm -rf acestep-vae-gen
@@ -410,7 +410,7 @@ jobs:
           rm -rf acestep-vae-memory
           mkdir -p acestep-vae-memory/models
           # No prebuilt sidecar next to this GGUF: the generated route.
-          ln -s "$GITHUB_WORKSPACE/coreml-fixture/vae-BF16.gguf" acestep-vae-memory/models/vae-BF16.gguf
+          ln -s "$GITHUB_WORKSPACE/engines/speech/coreml-fixture/vae-BF16.gguf" acestep-vae-memory/models/vae-BF16.gguf
           status=0
           for run in early:1 early:2 early:3 late:1 late:2; do
             kind="${run%%:*}"
