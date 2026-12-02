@@ -139,8 +139,19 @@ double code_agreement(const std::vector<int32_t> & a, const std::vector<int32_t>
     return (double) same / (double) a.size();
 }
 
-nlohmann::json status_of(const MossCoremlGeneration & generation) {
-    return nlohmann::json::parse(generation.status_json(false));
+// The one stage entry of a stage's schema-1 status object.
+nlohmann::json status_of(const CoremlStage & stage) {
+    const auto j = nlohmann::json::parse(stage.status());
+    return j.contains("stages") && !j["stages"].empty() ? j["stages"][0] : nlohmann::json::object();
+}
+
+std::vector<int64_t> tokenizer_geometry(const SpeechVqConfig & config) {
+    const SpeechSegmentCapacity capacity = speech_segment_capacity(config);
+    return {config.n_mels, capacity.mel_frames, capacity.tokens, config.n_embd};
+}
+
+std::vector<int64_t> vae_geometry(const SfxConfig & config) {
+    return {config.vae.latent_dim, config.vae.hop_length(), config.latent_frames()};
 }
 
 // Whether `stage` generates from `gguf` under cpu_and_gpu. A route that does
@@ -169,17 +180,72 @@ void check_unvalidated_units(GeneratedStage stage, const std::string & gguf, con
     auto options = generated_options(cache);
     options.compute_units = "cpu_and_ane";
     const auto route = plan_generated_route(stage, gguf, options);
-    MossCoremlGeneration generation(stage, gguf, options);
-    check(route.route == "none" && route.state == "unsupported(unvalidated_units)" && !generation.can_generate() &&
-              status_of(generation)["state"] == "unsupported(unvalidated_units)",
+    const auto made = make_coreml_stage(stage, gguf, GgufSample(gguf), options, {}, std::nullopt);
+    check(route.route == "none" && route.state == "unsupported(unvalidated_units)" && !made->routed() &&
+              status_of(*made)["state"] == "unsupported(unvalidated_units)",
           std::string(name) + ": cpu_and_ane is not validated, so it stays on ggml (" + route.state + ")");
 }
 
-void check_ready(const MossCoremlGeneration & generation, const char * route, const std::string & name) {
-    const auto json = status_of(generation);
+void check_ready(const CoremlStage & stage, const char * route, const std::string & name) {
+    const auto json = status_of(stage);
     check(json["state"] == "ready" && json["route"] == route && json["label"] == GPU_LABEL,
           name + ": slot ready via " + route + " (" + json.dump() + ")");
     check(json["timings_ms"]["warm"].get<double>() > 0.0, name + ": the GPU slot ran its warm-up prediction");
+}
+
+// An adjacent bundle (here the generated artifact copied next to a link to
+// the GGUF) is the prebuilt route: nothing loads it at construction; the
+// first unit's demand loads and warms it in the background, and a bundle
+// that cannot load leaves the stage on ggml.
+void check_adjacent_bundle(GeneratedStage stage, const std::string & gguf, const std::string & artifact,
+                           const std::vector<int64_t> & geometry, const fs::path & root, const char * name) {
+    const auto sidecar = [stage](const fs::path & model) {
+        return fs::path(stage == GeneratedStage::speech_tokenizer ? speech_tokenizer_sidecar_path(model.string())
+                                                                  : sfx_vae_sidecar_path(model.string()));
+    };
+    const fs::path dir = root / "adjacent";
+    fs::create_directories(dir);
+    const fs::path model = dir / fs::path(gguf).filename();
+    fs::create_symlink(fs::absolute(gguf), model);
+    fs::copy(artifact, sidecar(model), fs::copy_options::recursive);
+    auto options = generated_options(root / "adjacent-cache");
+    options.prewarm = CoremlOptions::Prewarm::none;
+    options.wait = CoremlOptions::Wait::none;
+    check(plan_generated_route(stage, model.string(), options).route == "prebuilt",
+          std::string(name) + ": an adjacent bundle plans the prebuilt route");
+    const auto made = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
+                                        std::nullopt);
+    const auto idle = status_of(*made);
+    check(idle["state"] == "idle" && idle["route"] == "prebuilt",
+          std::string(name) + ": construction does not load the adjacent bundle (" + idle.dump() + ")");
+    const StageCall first = made->acquire(nullptr);
+    check(first.model || first.pending, std::string(name) + ": the first unit demands the adjacent bundle");
+    check(made->wait(-1, nullptr), std::string(name) + ": the adjacent bundle becomes ready in the background");
+    check_ready(*made, "prebuilt", std::string(name) + " adjacent");
+    const StageCall warm = made->acquire(nullptr);
+    check(warm.model && !warm.pending && warm.model->label() == std::string(GPU_LABEL),
+          std::string(name) + ": a unit after the load runs on the adjacent bundle");
+
+    const fs::path broken_dir = root / "adjacent-broken";
+    fs::create_directories(broken_dir);
+    const fs::path broken = broken_dir / fs::path(gguf).filename();
+    fs::create_symlink(fs::absolute(gguf), broken);
+    fs::create_directories(sidecar(broken));
+    std::ofstream(sidecar(broken) / "coremldata.bin") << "not a model";
+    auto call = options;
+    call.wait = CoremlOptions::Wait::call;
+    const auto failing = make_coreml_stage(stage, broken.string(), GgufSample(broken.string()), call, geometry,
+                                           std::nullopt);
+    bool threw = false;
+    StageCall none;
+    try {
+        none = failing->acquire(nullptr);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    check(!threw && !none.model && status_of(*failing)["state"] == "failed",
+          std::string(name) + ": a bundle that cannot load leaves the stage on ggml (" +
+              status_of(*failing).dump() + ")");
 }
 
 // ---- speech tokenizer ------------------------------------------------------
@@ -188,13 +254,16 @@ void run_tokenizer(const std::string & gguf, const std::vector<float> & audio, c
     check_unvalidated_units(GeneratedStage::speech_tokenizer, gguf, cache / "unvalidated", "tokenizer");
     auto options = generated_options(cache / "generated");
     options.prewarm = CoremlOptions::Prewarm::none;
-    options.wait = CoremlOptions::Wait::call;
+    options.wait = CoremlOptions::Wait::none;
     SpeechTokenizer generated(gguf, backend(), THREADS, AttentionLayout::Automatic, options);
     auto off = options;
     off.use = CoremlOptions::Use::off;
     SpeechTokenizer ggml(gguf, backend(), THREADS, AttentionLayout::Automatic, off);
-    check(!generated.on_coreml() && nlohmann::json::parse(generated.coreml_status_json())["state"] == "idle",
+    check(!generated.on_coreml() && status_of(generated.coreml())["state"] == "idle",
           "tokenizer: an unrequested generated tokenizer stays idle");
+    const auto construction = nlohmann::json::parse(generated.coreml().construction_json());
+    check(construction["group"] == "construction" && construction["nothing_to_prepare"] == true,
+          "tokenizer: prewarm none issues an empty construction group");
 
     // A partial segment never demands the generated model (prewarm none:
     // nothing else would start it).
@@ -202,34 +271,42 @@ void run_tokenizer(const std::string & gguf, const std::vector<float> & audio, c
     const auto partial = looped(audio, segment - 1);
     generated.begin_run();
     check(generated.encode(partial) == ggml.encode(partial) && generated.run_backend() == GGML_STAGE_BACKEND &&
-              nlohmann::json::parse(generated.coreml_status_json())["state"] == "idle",
+              !generated.run_pending() && status_of(generated.coreml())["state"] == "idle",
           "tokenizer: a partial segment is bit-equal to ggml and leaves generation idle");
 
-    // One full segment waits for the generated model (wait=call) and runs on it.
+    // The first full segment demands the model and, with wait none, runs on
+    // ggml while it generates.
     const auto full = looped(audio, segment);
+    const auto reference = ggml.encode(full);
+    generated.begin_run();
+    check(generated.encode(full) == reference && generated.run_backend() == GGML_STAGE_BACKEND &&
+              generated.run_pending(),
+          "tokenizer: a full segment while its model generates runs on ggml with coreml_pending");
+    check(generated.coreml().wait(-1, nullptr), "tokenizer: the demanded model becomes ready");
+    check_ready(generated.coreml(), "generated", "tokenizer");
+
     generated.begin_run();
     const auto codes = generated.encode(full);
-    const double agreement = code_agreement(codes, ggml.encode(full));
+    const double agreement = code_agreement(codes, reference);
     std::printf("tokenizer: %zu codes, agreement %.4f with ggml on %s\n", codes.size(), agreement,
                 generated.run_backend().c_str());
-    check(generated.run_backend() == GPU_LABEL, "tokenizer: the full segment ran on the generated model");
+    check(generated.run_backend() == GPU_LABEL && !generated.run_pending(),
+          "tokenizer: the next full segment runs on the generated model, not pending");
     check(agreement >= CODE_AGREEMENT, "tokenizer: generated codes agree with ggml (>= 0.95)");
-    const auto status = nlohmann::json::parse(generated.coreml_status_json());
-    check(status["state"] == "ready" && status["route"] == "generated" && status["label"] == GPU_LABEL &&
-              status["timings_ms"]["warm"].get<double>() > 0.0,
-          "tokenizer: slot ready via generated after its warm-up prediction (" + status.dump() + ")");
+    check(!ggml.run_pending(), "tokenizer: Core ML off is never pending");
 
-    // A second tokenizer on the same cache adopts the artifact.
-    SpeechTokenizer cached(gguf, backend(), THREADS, AttentionLayout::Automatic, options);
+    // A second tokenizer on the same cache adopts the artifact (wait = call).
+    auto call = options;
+    call.wait = CoremlOptions::Wait::call;
+    SpeechTokenizer cached(gguf, backend(), THREADS, AttentionLayout::Automatic, call);
     cached.begin_run();
     cached.encode(full);
-    check(cached.run_backend() == GPU_LABEL &&
-              nlohmann::json::parse(cached.coreml_status_json())["route"] == "cached",
+    check(cached.run_backend() == GPU_LABEL && status_of(cached.coreml())["route"] == "cached",
           "tokenizer: a second tokenizer reuses the cached artifact");
 
     // Strict: a partial segment is not a failure while the generated route
     // exists; it never runs on that model.
-    auto strict = options;
+    auto strict = call;
     strict.use = CoremlOptions::Use::require;
     bool threw = false;
     try {
@@ -242,12 +319,21 @@ void run_tokenizer(const std::string & gguf, const std::vector<float> & audio, c
     }
     check(!threw, "tokenizer: strict mode runs a partial segment on ggml");
 
-    // SpeechEngine has no tokenizer fit estimate, so a memory budget
-    // suppresses generation (and its strictness) rather than charge an
-    // envelope nothing assessed.
-    auto budget = strict;
-    budget.memory_budget_bytes = int64_t(1) << 40;
-    SpeechTokenizer limited(gguf, backend(), THREADS, AttentionLayout::Automatic, budget);
+    // A memory budget is assessed against the speech ggml projection plus the
+    // tokenizer's envelope: a roomy one keeps generation (and strictness), one
+    // that only the projection fits resolves use = off.
+    const auto route = plan_generated_route(GeneratedStage::speech_tokenizer, gguf, options);
+    auto roomy = strict;
+    roomy.memory_budget_bytes = int64_t(1) << 40;
+    SpeechTokenizer kept(gguf, backend(), THREADS, AttentionLayout::Automatic, roomy);
+    kept.begin_run();
+    kept.encode(full);
+    check(kept.run_backend() == GPU_LABEL && kept.coreml().strict(),
+          "tokenizer: a roomy memory budget keeps the generated tokenizer, strict included (" +
+              kept.run_backend() + ", " + status_of(kept.coreml()).dump() + ")");
+    auto near = strict;
+    near.memory_budget_bytes = (int64_t) (speech_ggml_projection({gguf}) + route.envelope_bytes / 2);
+    SpeechTokenizer limited(gguf, backend(), THREADS, AttentionLayout::Automatic, near);
     limited.begin_run();
     bool limited_ok = true;
     try {
@@ -255,20 +341,17 @@ void run_tokenizer(const std::string & gguf, const std::vector<float> & audio, c
     } catch (const std::exception &) {
         limited_ok = false;
     }
-    check(limited_ok && limited.run_backend() == GGML_STAGE_BACKEND &&
-              nlohmann::json::parse(limited.coreml_status_json())["state"] == "disabled",
-          "tokenizer: a memory budget keeps the tokenizer on ggml, strict included (" +
-              std::string(limited_ok ? "" : "threw, ") + limited.run_backend() + ", " + limited.coreml_status_json() +
-              ")");
+    check(limited_ok && limited.run_backend() == GGML_STAGE_BACKEND && !limited.coreml().strict() &&
+              status_of(limited.coreml())["state"] == "disabled",
+          "tokenizer: near the budget the tokenizer degrades to ggml, strict dropped (" +
+              std::string(limited_ok ? "" : "threw, ") + limited.run_backend() + ", " +
+              status_of(limited.coreml()).dump() + ")");
+
+    check_adjacent_bundle(GeneratedStage::speech_tokenizer, gguf, status_of(generated.coreml())["path"],
+                          tokenizer_geometry(generated.config()), cache, "tokenizer");
 }
 
 // ---- SoundEffect VAE -------------------------------------------------------
-
-std::vector<int64_t> vae_input(const SfxConfig & config) { return {1, config.vae.latent_dim, GENERATED_VAE_WINDOW}; }
-
-std::vector<int64_t> vae_output(const SfxConfig & config) {
-    return {1, 1, (int64_t) config.vae.hop_length() * GENERATED_VAE_WINDOW};
-}
 
 void stale_hints(const fs::path & cache) {
     for (const auto & entry : fs::directory_iterator(cache / "qvac-coreml-v1" / "hints")) {
@@ -279,15 +362,52 @@ void stale_hints(const fs::path & cache) {
     }
 }
 
+// Fit (from the request's projection, the free memory and the worst-case
+// projection the engine assesses its budget against) and construction (from
+// that worst case) decide memory-degrade the same way for each budget.
+void check_vae_budgets(const std::string & gguf, const SfxConfig & config, const CoremlOptions & options,
+                       uint64_t envelope) {
+    constexpr uint64_t REQUEST_BYTES = 48ull << 20;
+    constexpr uint64_t WORST_CASE_BYTES = 64ull << 20;
+    constexpr uint64_t FREE_BYTES = 4ull << 30;
+    struct Case {
+        const char * name;
+        uint64_t budget;
+        bool coreml_fits, ggml_fits, degraded;
+    };
+    const Case cases[] = {
+        {"a roomy budget", FREE_BYTES, true, true, false},
+        {"a budget only ggml fits", WORST_CASE_BYTES + envelope / 2, false, true, true},
+        {"a budget equal to the ggml projection", WORST_CASE_BYTES, false, true, true},
+        {"a budget below the ggml projection", REQUEST_BYTES / 2, false, false, true},
+    };
+    for (const Case & c : cases) {
+        auto budget = options;
+        budget.use = CoremlOptions::Use::require;
+        budget.memory_budget_bytes = (int64_t) c.budget;
+        const auto fit = sfx_vae_coreml_fit(gguf, budget, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES);
+        const auto made = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), budget,
+                                            vae_geometry(config), WORST_CASE_BYTES);
+        const std::string state = status_of(*made)["state"];
+        check(fit.fits == c.coreml_fits && fit.ggml_only_fits == c.ggml_fits &&
+                  (fit.disabled_reason == "memory") == c.degraded,
+              std::string("VAE: ") + c.name + ": fit verdicts (coreml " + (fit.fits ? "fits" : "no") + ", ggml " +
+                  (fit.ggml_only_fits ? "fits" : "no") + ", disabled '" + fit.disabled_reason + "')");
+        check(made->routed() != c.degraded && made->strict() != c.degraded && (state == "disabled") == c.degraded,
+              std::string("VAE: ") + c.name + ": construction " + (c.degraded ? "drops" : "keeps") +
+                  " Core ML and strictness as fit says (" + state + ")");
+    }
+}
+
 void run_vae(const std::string & gguf, const fs::path & cache_root) {
     check_unvalidated_units(GeneratedStage::sfx_vae, gguf, cache_root / "unvalidated", "VAE");
     const fs::path cache = cache_root / "generated";
     auto options = generated_options(cache);
     options.prewarm = CoremlOptions::Prewarm::none;
-    options.wait = CoremlOptions::Wait::call;
+    options.wait = CoremlOptions::Wait::none;
     constexpr uint64_t GGML_BYTES = 64ull << 20;
-    constexpr uint64_t FIT_BUDGET = 4ull << 30;
-    const auto before = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FIT_BUDGET, true);
+    constexpr uint64_t FREE_BYTES = 4ull << 30;
+    const auto before = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FREE_BYTES, GGML_BYTES);
     const auto route = plan_generated_route(GeneratedStage::sfx_vae, gguf, options);
     check(before.route == "generate" && before.bytes == route.envelope_bytes && before.validated && before.fits,
           "VAE: fit charges the template envelope (" + std::to_string(before.bytes) + " bytes)");
@@ -295,12 +415,18 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
     const SfxLayout layout{TablePlacement::Device, AttentionLayout::Automatic, WeightPacking::Plain};
     SfxModel model(gguf, backend(), THREADS, false, layout);
     const auto & config = model.config();
-    MossCoremlGeneration generation(GeneratedStage::sfx_vae, gguf, options);
-    generation.start(vae_input(config), vae_output(config));
-    auto sidecar = acquire_sfx_vae_sidecar(generation, nullptr);
-    check(sidecar != nullptr, "VAE: a request acquires its generated decoder");
-    check_ready(generation, "generated", "VAE");
-    if (sidecar) {
+    const auto stage = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), options,
+                                         vae_geometry(config), std::nullopt);
+    // A request while its model generates runs on ggml, pending.
+    const StageCall cold = stage->acquire(nullptr);
+    check(!cold.model && cold.pending, "VAE: a request while its model generates runs on ggml with coreml_pending");
+    check(stage->wait(-1, nullptr), "VAE: the demanded model becomes ready");
+    check_ready(*stage, "generated", "VAE");
+    const StageCall call = stage->acquire(nullptr);
+    check(call.model && !call.pending && call.model->window() == GENERATED_VAE_WINDOW,
+          "VAE: the next request acquires its generated decoder");
+    if (call.model) {
+        auto sidecar = sfx_vae_sidecar(call.model);
         const int frames = config.latent_frames();
         const auto latents = gaussian_noise((size_t) frames * config.vae.latent_dim, NOISE_SEED);
         const auto reference =
@@ -314,32 +440,23 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
         check(c >= VAE_COSINE, "VAE: the generated waveform matches ggml (>= 0.999)");
     }
 
-    const auto after = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FIT_BUDGET, true);
+    const auto after = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FREE_BYTES, GGML_BYTES);
     check(after.route == before.route && after.bytes == before.bytes && after.fits == before.fits,
           "VAE: fit is the same with the populated cache and its hint");
-    MossCoremlGeneration cached(GeneratedStage::sfx_vae, gguf, options);
-    cached.start(vae_input(config), vae_output(config));
-    check(cached.acquire() != nullptr && status_of(cached)["route"] == "cached",
+    auto wait_call = options;
+    wait_call.wait = CoremlOptions::Wait::call;
+    const auto cached = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), wait_call,
+                                          vae_geometry(config), std::nullopt);
+    check(cached->acquire(nullptr).model != nullptr && status_of(*cached)["route"] == "cached",
           "VAE: a second slot reuses the cached artifact");
     stale_hints(cache);
-    const auto stale = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FIT_BUDGET, true);
+    const auto stale = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FREE_BYTES, GGML_BYTES);
     check(stale.route == before.route && stale.bytes == before.bytes && stale.fits == before.fits,
           "VAE: fit is the same with a stale hint");
 
-    // Near the budget the Core ML-inclusive verdict fails while ggml alone
-    // fits: fit keeps the ggml verdict and construction resolves use=off,
-    // even with the artifact cached.
-    auto near = options;
-    near.memory_budget_bytes = (int64_t) (GGML_BYTES + before.bytes / 2);
-    near.use = CoremlOptions::Use::require;
-    const auto degraded = sfx_vae_coreml_fit(gguf, near, GGML_BYTES, FIT_BUDGET, true);
-    check(degraded.disabled_reason == "memory" && degraded.ggml_only_fits && degraded.route == "generate",
-          "VAE: near the budget fit reports memory-degrade with the ggml verdict");
-    MossCoremlGeneration limited(GeneratedStage::sfx_vae, gguf, near);
-    limited.start(vae_input(config), vae_output(config), GGML_BYTES);
-    check(!limited.can_generate() && limited.acquire() == nullptr && status_of(limited)["state"] == "disabled" &&
-              !limited.prebuilt_policy().strict,
-          "VAE: near the budget construction drops Core ML (and strict) even with the artifact cached");
+    check_vae_budgets(gguf, config, wait_call, before.bytes);
+    check_adjacent_bundle(GeneratedStage::sfx_vae, gguf, status_of(*stage)["path"], vae_geometry(config),
+                          cache_root, "VAE");
 }
 
 // ---- memory schedule -------------------------------------------------------
@@ -351,29 +468,33 @@ struct ScheduleCall {
 
 // The overlapped memory schedule of one stage: ggml calls on this thread
 // while the stage's sidecar is generated, compiled, loaded and warmed in the
-// background into a fresh cache, until SCHEDULE_COREML_CALLS calls have run on
-// Core ML. One sampler thread reads the footprint and the slot state every
-// millisecond. The units (cpu_and_gpu) do not include the Neural Engine, so
-// there is no compiler reserve to check. 1.25 x every phase's measurement
-// must stay within the template constant that charges it, and a failed probe
-// or a call that failed or ran on another backend fails the run.
-// `coreml_call` acquires the stage's model from the slot and runs one call on
-// it, or returns no call while the slot is not ready.
+// background into a fresh cache (or, for an adjacent bundle, loaded and
+// warmed), until SCHEDULE_COREML_CALLS calls have run on Core ML. One sampler
+// thread reads the footprint and the slot state every millisecond. The units
+// (cpu_and_gpu) do not include the Neural Engine, so there is no compiler
+// reserve to check. 1.25 x every phase's measurement must stay within the
+// template constant that charges it, and a failed probe or a call that failed
+// or ran on another backend fails the run. `coreml_call` runs one unit on the
+// model a stage acquisition returned.
 template <class GgmlCall, class CoremlCall>
-void memory_schedule(const char * name, GeneratedStage stage, const std::string & gguf, const fs::path & cache,
-                     const std::vector<int64_t> & input, const std::vector<int64_t> & output, GgmlCall ggml_call,
+void memory_schedule(const char * name, GeneratedStage stage, const std::string & gguf, const std::string & model,
+                     const fs::path & cache, const std::vector<int64_t> & geometry, GgmlCall ggml_call,
                      CoremlCall coreml_call) {
     using namespace qvac_coreml_memory;
+    const bool prebuilt = model != gguf;
     const std::string chip = cpu_brand();
-    std::printf("%s: memory schedule (cache %s, host %s)\n", name, cache.c_str(), chip.c_str());
+    std::printf("%s: memory schedule (%s, cache %s, host %s)\n", name, prebuilt ? "adjacent bundle" : "generated",
+                cache.string().c_str(), chip.c_str());
     auto options = generated_options(cache);
     // Create the slot without queueing it. The first acquire starts work
-    // after the sampler can safely read the slot.
+    // after the sampler is running.
     options.prewarm = CoremlOptions::Prewarm::none;
     options.wait = CoremlOptions::Wait::none;
-    const auto route = plan_generated_route(stage, gguf, options);
-    if (route.route != "generate") {
-        check(false, std::string(name) + ": memory schedule: route " + route.route + " (" + route.state + ")");
+    // The charges are the template's, whichever route loads the model.
+    const auto route = plan_generated_route(stage, gguf, generated_options(cache.parent_path() / "plan"));
+    const auto planned = plan_generated_route(stage, model, options).route;
+    if (route.route != "generate" || planned != (prebuilt ? "prebuilt" : "generate")) {
+        check(false, std::string(name) + ": memory schedule: route " + planned + " (" + route.state + ")");
         return;
     }
     for (int i = 0; i < 2; ++i) {  // warm the ggml arena
@@ -384,8 +505,9 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
             return;
         }
     }
-    MossCoremlGeneration generation(stage, gguf, options);
-    generation.start(input, output);
+    // The stage and its slot exist before the sampler starts reading them.
+    const std::shared_ptr<CoremlStage> coreml =
+        make_coreml_stage(stage, model, GgufSample(model), options, geometry, std::nullopt);
 
     uint64_t base = 0;
     const bool base_ok = phys_footprint(base);
@@ -398,7 +520,7 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
         std::atomic<bool> stop{false};
         std::thread sampler([&] {
             while (!stop.load()) {
-                const mem_phase phase = mem_phase_of(generation.state());
+                const mem_phase phase = mem_phase_of(coreml->state());
                 uint64_t fp = 0;
                 if (phys_footprint(fp)) {
                     samples.push_back({fp, phase});
@@ -408,6 +530,7 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         });
+        // Joins the sampler however this scope ends, a thrown call included.
         struct StopSampler {
             std::atomic<bool> & stop;
             std::thread & sampler;
@@ -417,8 +540,8 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
             }
         } stop_sampler{stop, sampler};
         while (std::chrono::steady_clock::now() - t0 < SCHEDULE_LIMIT) {
-            const std::optional<ScheduleCall> on_coreml = coreml_call(generation);
-            const ScheduleCall call = on_coreml ? *on_coreml : ggml_call();
+            const StageCall acquired = coreml->acquire(nullptr);
+            const ScheduleCall call = acquired.model ? coreml_call(*acquired.model) : ggml_call();
             const schedule_call k = classify_call(call.ok, call.backend, GGML_STAGE_BACKEND, GPU_LABEL);
             if (k == schedule_call::bad) {
                 ++bad_calls;
@@ -434,7 +557,7 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
         }
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("  status: %s\n", generation.status_json(false).c_str());
+    std::printf("  status: %s\n", coreml->status().c_str());
 
     const mem_breakdown b = mem_breakdown_of(samples, base);
     const mem_charges c{route.prepare_peak_bytes, route.load_peak_bytes, route.resident_bytes,
@@ -454,16 +577,24 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
                 mib(b.load), mib(b.warm), mib(b.steady), MEASURED_MARGIN * mib(b.steady), mib(c.resident),
                 mib(workspace), mib(route.workspace_bytes), mib(b.steady_over_base), mib(b.total), mib(b.total),
                 mib(c.envelope));
-    std::printf("  memory report: {\"chip\":\"%s\",\"template\":\"%s\",\"units\":\"%s\",\"base\":%llu,"
-                "\"prepare\":%llu,\"generate\":%llu,\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,\"warm\":%llu,"
-                "\"steady\":%llu,\"steady_over_base\":%llu,\"workspace\":%llu,\"total\":%llu,\"samples\":%zu}\n",
-                chip.c_str(), route.template_id.c_str(), route.compute_units.c_str(), (unsigned long long) base,
-                (unsigned long long) b.prepare, (unsigned long long) b.generate, (unsigned long long) b.compile,
-                (unsigned long long) b.load_warm, (unsigned long long) b.load, (unsigned long long) b.warm,
-                (unsigned long long) b.steady, (unsigned long long) b.steady_over_base,
-                (unsigned long long) workspace, (unsigned long long) b.total, samples.size());
+    std::printf("  memory report: {\"chip\":\"%s\",\"template\":\"%s\",\"route\":\"%s\",\"units\":\"%s\","
+                "\"base\":%llu,\"prepare\":%llu,\"generate\":%llu,\"compile\":%llu,\"load_warm\":%llu,\"load\":%llu,"
+                "\"warm\":%llu,\"steady\":%llu,\"steady_over_base\":%llu,\"workspace\":%llu,\"total\":%llu,"
+                "\"samples\":%zu}\n",
+                chip.c_str(), route.template_id.c_str(), prebuilt ? "prebuilt" : "generate",
+                route.compute_units.c_str(), (unsigned long long) base, (unsigned long long) b.prepare,
+                (unsigned long long) b.generate, (unsigned long long) b.compile, (unsigned long long) b.load_warm,
+                (unsigned long long) b.load, (unsigned long long) b.warm, (unsigned long long) b.steady,
+                (unsigned long long) b.steady_over_base, (unsigned long long) workspace, (unsigned long long) b.total,
+                samples.size());
     std::vector<std::string> problems = probe_failures(base_ok, footprint_failures, false, AneGrowth{});
-    for (const std::string & f : mem_failures(b, 0, c)) problems.push_back(f);
+    for (const std::string & f : mem_failures(b, 0, c)) {
+        // An adjacent bundle is loaded, never generated or compiled.
+        if (prebuilt && (f.find("slot generating") != std::string::npos ||
+                         f.find("slot compiling") != std::string::npos))
+            continue;
+        problems.push_back(f);
+    }
     for (const std::string & f : problems) check(false, std::string(name) + ": memory schedule: " + f);
     std::printf("%s: overlapped schedule: %d ggml + %d Core ML calls in %.1f s; footprint base %.1f MiB, peak +%.1f "
                 "MiB (envelope %.1f MiB, units %s)\n",
@@ -472,6 +603,25 @@ void memory_schedule(const char * name, GeneratedStage stage, const std::string 
     check(coreml_calls >= SCHEDULE_COREML_CALLS && ggml_calls >= 1 && bad_calls == 0,
           std::string(name) + ": memory schedule: " + std::to_string(ggml_calls) + " ggml and " +
               std::to_string(coreml_calls) + " Core ML calls");
+}
+
+// A link to `gguf` with the artifact the generated schedule left in `cache`
+// next to it: the adjacent-bundle route.
+std::string adjacent_copy(GeneratedStage stage, const std::string & gguf, const fs::path & cache,
+                          const fs::path & dir) {
+    std::string artifact;
+    for (const auto & e : fs::directory_iterator(cache / "qvac-coreml-v1" / "artifacts")) {
+        if (fs::is_directory(e.path() / "model.mlmodelc")) artifact = (e.path() / "model.mlmodelc").string();
+    }
+    if (artifact.empty()) throw std::runtime_error("no generated artifact under " + cache.string());
+    fs::create_directories(dir);
+    const fs::path model = dir / fs::path(gguf).filename();
+    fs::create_symlink(fs::absolute(gguf), model);
+    fs::copy(artifact,
+             stage == GeneratedStage::speech_tokenizer ? speech_tokenizer_sidecar_path(model.string())
+                                                       : sfx_vae_sidecar_path(model.string()),
+             fs::copy_options::recursive);
+    return model.string();
 }
 
 void schedule_tokenizer(const std::string & gguf, const fs::path & cache) {
@@ -484,19 +634,20 @@ void schedule_tokenizer(const std::string & gguf, const fs::path & cache) {
     for (size_t i = 0; i < audio.size(); ++i) audio[i] = 0.1f * std::sin(0.05f * (float) i);
     std::vector<float> mel((size_t) config.n_mels * capacity.mel_frames, 0.0f);
     std::vector<float> states;
-    memory_schedule(
-        "tokenizer", GeneratedStage::speech_tokenizer, gguf, cache, {1, config.n_mels, capacity.mel_frames},
-        {1, capacity.tokens, config.n_embd},
-        [&] {
-            ggml.begin_run();
-            const bool ok = !ggml.encode(audio).empty();
-            return ScheduleCall{ok, ggml.run_backend()};
-        },
-        [&](MossCoremlGeneration & generation) -> std::optional<ScheduleCall> {
-            auto model = generation.acquire();
-            if (!model) return std::nullopt;
-            return ScheduleCall{model->predict(mel, states), model->label()};
-        });
+    const auto ggml_call = [&] {
+        ggml.begin_run();
+        const bool ok = !ggml.encode(audio).empty();
+        return ScheduleCall{ok, ggml.run_backend()};
+    };
+    const auto coreml_call = [&](StageModel & model) {
+        return ScheduleCall{model.predict(mel, states), model.label()};
+    };
+    memory_schedule("tokenizer", GeneratedStage::speech_tokenizer, gguf, gguf, cache / "generated",
+                    tokenizer_geometry(config), ggml_call, coreml_call);
+    const std::string adjacent =
+        adjacent_copy(GeneratedStage::speech_tokenizer, gguf, cache / "generated", cache / "adjacent");
+    memory_schedule("tokenizer", GeneratedStage::speech_tokenizer, gguf, adjacent, cache / "adjacent-cache",
+                    tokenizer_geometry(config), ggml_call, coreml_call);
 }
 
 void schedule_vae(const std::string & gguf, const fs::path & cache) {
@@ -512,15 +663,27 @@ void schedule_vae(const std::string & gguf, const fs::path & cache) {
         return ScheduleCall{!pcm.empty(), backends.summary()};
     };
     std::unique_ptr<SfxVaeSidecar> none;
-    memory_schedule(
-        "VAE", GeneratedStage::sfx_vae, gguf, cache, vae_input(config), vae_output(config),
-        [&] { return decode(none); },
-        [&](MossCoremlGeneration & generation) -> std::optional<ScheduleCall> {
-            // One request holds one model for its whole decode, as the engine does.
-            auto sidecar = acquire_sfx_vae_sidecar(generation, nullptr);
-            if (!sidecar) return std::nullopt;
-            return decode(sidecar);
-        });
+    const auto ggml_call = [&] { return decode(none); };
+    // One request holds one model for its whole decode, as the engine does.
+    const auto coreml_call = [&](StageModel & held) {
+        struct Borrowed final : StageModel {
+            StageModel & m;
+            explicit Borrowed(StageModel & model) : m(model) {}
+            int window() const override { return m.window(); }
+            bool predict(const std::vector<float> & in, std::vector<float> & out) override {
+                return m.predict(in, out);
+            }
+            const char * label() const override { return m.label(); }
+            void retire() override { m.retire(); }
+        };
+        auto sidecar = sfx_vae_sidecar(std::make_shared<Borrowed>(held));
+        return decode(sidecar);
+    };
+    memory_schedule("VAE", GeneratedStage::sfx_vae, gguf, gguf, cache / "generated", vae_geometry(config),
+                    ggml_call, coreml_call);
+    const std::string adjacent = adjacent_copy(GeneratedStage::sfx_vae, gguf, cache / "generated", cache / "adjacent");
+    memory_schedule("VAE", GeneratedStage::sfx_vae, gguf, adjacent, cache / "adjacent-cache", vae_geometry(config),
+                    ggml_call, coreml_call);
 }
 
 }  // namespace
@@ -561,7 +724,7 @@ int main(int argc, char ** argv) {
     const fs::path root = cache_dir.empty() ? fs::path(memory_dir) : fs::path(cache_dir);
     std::error_code ec;
     if (fs::exists(root) && !fs::is_empty(root, ec)) {
-        std::fprintf(stderr, "%s must be empty: every stage is generated into a fresh cache\n", root.c_str());
+        std::fprintf(stderr, "%s must be empty: every stage is generated into a fresh cache\n", root.string().c_str());
         return 2;
     }
     bool ran = false;

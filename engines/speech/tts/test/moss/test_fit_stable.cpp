@@ -79,7 +79,7 @@ std::string describe_fit(const std::string & gguf, tts_cpp::CoremlOptions option
     std::string out;
     for (const bool tight : {false, true}) {
         if (tight) options.memory_budget_bytes = (int64_t) GGML_BYTES;
-        const tts_cpp::FitCoreml f = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FREE_BYTES, true);
+        const tts_cpp::FitCoreml f = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FREE_BYTES, GGML_BYTES);
         out += f.route + "|" + std::to_string(f.bytes) + "|" + (f.fits ? "fits" : "no") + "|" +
                (f.ggml_only_fits ? "ggml-fits" : "ggml-no") + "|" + (f.validated ? "validated" : "unvalidated") +
                "|" + f.disabled_reason + ";";

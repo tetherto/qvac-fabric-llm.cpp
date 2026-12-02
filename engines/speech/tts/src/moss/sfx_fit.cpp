@@ -24,11 +24,16 @@ constexpr int GUIDED_LATENT_BUFFERS = 4;
 constexpr int UNGUIDED_LATENT_BUFFERS = 2;
 constexpr int PROMPT_CONTEXTS = 2;
 
-bool uses_coreml(const SoundEffectOptions & options) {
+// A prebuilt sidecar the engine will load, whose memory fit does not price:
+// the DiT's (outside the shared runtime, so only the environment's kill
+// switch turns it off) or the VAE's, decided from its planned route.
+bool uses_unpriced_coreml(const SoundEffectOptions & options) {
 #ifdef TTS_CPP_USE_COREML
-    if (detail::read_coreml_policy().disabled) return false;
-    return std::filesystem::is_directory(detail::sfx_dit_sidecar_path(options.model_path)) ||
-           std::filesystem::is_directory(detail::sfx_vae_sidecar_path(options.model_path));
+    if (detail::stage_plans_prebuilt(detail::GeneratedStage::sfx_vae, options.model_path, options.coreml)) {
+        return true;
+    }
+    return !detail::read_coreml_policy().disabled &&
+           std::filesystem::is_directory(detail::sfx_dit_sidecar_path(options.model_path));
 #else
     (void) options;
     return false;
@@ -118,15 +123,28 @@ uint64_t ggml_required(FitResult & result, uint64_t margin_bytes) {
     return required;
 }
 
+// The request-independent projection the engine assesses a memory budget
+// against: the longest, guided request at the step limit with the full text
+// context, and no margin.
+uint64_t worst_case_required(detail::SfxModel & model) {
+    detail::ResolvedRequest worst_case;
+    worst_case.tenths = (int)(model.config().max_seconds * TENTHS_PER_SECOND);
+    worst_case.steps = detail::SFX_MAX_STEPS;
+    worst_case.guidance = 4.0f;
+    auto result = model.measure_weights();
+    measure_workload(result, model, worst_case, true);
+    return ggml_required(result, 0);
+}
+
 void finish(FitResult & result, uint64_t margin_bytes,
-            const SoundEffectOptions & options) {
+            const SoundEffectOptions & options, uint64_t worst_case_bytes) {
     const uint64_t required = ggml_required(result, margin_bytes);
-    const bool ggml_fits = required != std::numeric_limits<uint64_t>::max() &&
-                           required <= result.device_free_bytes;
     result.coreml =
         detail::sfx_vae_coreml_fit(options.model_path, options.coreml, required,
-                                   result.device_free_bytes, ggml_fits);
-    result.fits = result.coreml.fits || !result.coreml.disabled_reason.empty();
+                                   result.device_free_bytes, worst_case_bytes);
+    // With Core ML on, the inclusive verdict is the one the engine runs into.
+    result.fits = result.coreml.disabled_reason.empty() ? result.coreml.fits
+                                                        : result.coreml.ggml_only_fits;
     result.status = result.fits ? FitStatus::Success : FitStatus::Failure;
     result.reason = result.fits ? "fits" : "does-not-fit";
     std::ostringstream report;
@@ -143,13 +161,7 @@ void finish(FitResult & result, uint64_t margin_bytes,
 uint64_t detail::sfx_ggml_budget_baseline(const SoundEffectOptions & options) {
     detail::SfxModel model(options.model_path, detail::backend_request(options),
                            options.n_threads, true);
-    detail::ResolvedRequest worst_case;
-    worst_case.tenths = (int)(model.config().max_seconds * TENTHS_PER_SECOND);
-    worst_case.steps = detail::SFX_MAX_STEPS;
-    worst_case.guidance = 4.0f;
-    auto result = model.measure_weights();
-    measure_workload(result, model, worst_case, true);
-    return ggml_required(result, 0);
+    return worst_case_required(model);
 }
 
 FitResult fit_params(const SoundEffectOptions & options, const SoundEffectRequest & request,
@@ -174,15 +186,19 @@ FitResult fit_params(const SoundEffectOptions & options, const SoundEffectReques
             result.report = error.what();
             return result;
         }
-        if (uses_coreml(options)) {
+        if (uses_unpriced_coreml(options)) {
             result.reason = "coreml-memory-estimate-unavailable";
             result.report = "Core ML model memory cannot be projected by the ggml fit estimator.\n";
             return result;
         }
+        const uint64_t worst_case =
+            detail::stage_needs_budget(detail::GeneratedStage::sfx_vae, options.model_path, options.coreml)
+                ? worst_case_required(model)
+                : 0;
         result = model.measure_weights();
         result.model_variant = "moss-sfx";
         measure_workload(result, model, resolved);
-        finish(result, margin_bytes, options);
+        finish(result, margin_bytes, options, worst_case);
     } catch (const std::exception & error) {
         const std::string message = error.what();
         result.reason = message.find("no compute backend") != std::string::npos ? "no-backend-device"

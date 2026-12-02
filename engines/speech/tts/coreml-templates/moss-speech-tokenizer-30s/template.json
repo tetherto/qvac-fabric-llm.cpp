@@ -4,7 +4,7 @@
   "export_kind": "moss-speech-tokenizer-fp16",
   "exporter": {
     "path": "tts/scripts/export-moss-speech-tokenizer-coreml.py",
-    "sha256": "9e366b78f807e3ab6b062d1933ac270e5228b274005f1099e4b9541f733e695d",
+    "sha256": "595059d86aef4cbc55724604623525de6cd0dcc7142a3c2f2a53cd8d5a5e1561",
     "args": [
       "--gguf",
       "{gguf}",

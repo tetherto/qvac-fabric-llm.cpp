@@ -142,10 +142,10 @@ struct SpeechCodec::Impl {
         }
     }
 
-    void load(const CoremlOptions & coreml) {
+    void load(const CoremlOptions & coreml, std::optional<uint64_t> coreml_ggml_bytes) {
         read_assets();
         tokenizer = std::make_unique<SpeechTokenizer>(
-            path, request, n_threads, AttentionLayout::Automatic, coreml);
+            path, request, n_threads, AttentionLayout::Automatic, coreml, coreml_ggml_bytes);
         if (!campplus_load(path, speaker)) {
             fail("the codec GGUF carries no CAM++ speaker encoder");
         }
@@ -305,13 +305,14 @@ struct SpeechCodec::Impl {
 
 SpeechCodec::SpeechCodec(const std::string & codec_path,
                          const BackendRequest & backend, int n_threads,
-                         const CoremlOptions & coreml)
+                         const CoremlOptions & coreml,
+                         std::optional<uint64_t> coreml_ggml_bytes)
     : impl_(new Impl) {
     impl_->path = codec_path;
     impl_->request = backend;
     impl_->decoder_gpu = decoder_uses_gpu(backend);
     impl_->n_threads = n_threads;
-    impl_->load(coreml);
+    impl_->load(coreml, coreml_ggml_bytes);
 }
 
 SpeechCodec::~SpeechCodec() = default;

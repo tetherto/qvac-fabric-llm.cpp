@@ -4,7 +4,7 @@
   "export_kind": "moss-sfx-vae-fp16",
   "exporter": {
     "path": "tts/scripts/export-moss-sfx-coreml.py",
-    "sha256": "22558583a9e6b2f48fe0a120f42480f0f953db1d8c73371d4303b34f4f266612",
+    "sha256": "2fd14e0ff97cc2692b69034b907ef5b144105e1332f9d1404671c4cf3afb52f8",
     "args": [
       "--gguf",
       "{gguf}",
