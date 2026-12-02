@@ -2658,6 +2658,13 @@ if (TTS_CPP_BUILD_TESTS)
         add_executable(audio8-codec-bench-fixture test/audio8/codec_bench_fixture.cpp)
         target_link_libraries(audio8-codec-bench-fixture PRIVATE tts-cpp ggml)
         target_include_directories(audio8-codec-bench-fixture PRIVATE src)
+        if (TTS_CPP_COREML)
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=1)
+        else()
+            target_compile_definitions(audio8-codec-bench-fixture PRIVATE
+                                       AUDIO8_FIXTURE_COREML_BUILT=0)
+        endif()
         tts_cpp_apply_ccache(audio8-codec-bench-fixture)
         add_test(NAME test-audio8-codec-bench-runner
                  COMMAND "${Python3_EXECUTABLE}"
@@ -2795,7 +2802,13 @@ if (TTS_CPP_BUILD_TESTS)
         target_compile_definitions(test-audio8-codec-coreml-parity PRIVATE TTS_CPP_USE_COREML
             QVAC_COREML_NS=${_tcb_coreml_ns})
         target_include_directories(test-audio8-codec-coreml-parity PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include")
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/src")
+        # Hermetic: a fake model and cache entry, no fixtures or device.
+        add_test(NAME test-audio8-codec-coreml-hermetic
+                 COMMAND test-audio8-codec-coreml-parity --hermetic)
+        set_tests_properties(test-audio8-codec-coreml-hermetic PROPERTIES
+                             LABELS "unit")
     endif()
     target_include_directories(test-audio8-codec-coreml-parity PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test"
