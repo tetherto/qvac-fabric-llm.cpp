@@ -196,7 +196,7 @@ listed in each template's `memory.validated_for`. They are, under `cpu_and_ane`:
 
 | Stage | Template | `weight.bin` | Prepare (largest measured) | Load and warm-up | Compiler reserve (stage’s measured peak) |
 |---|---|---|---|---|---|
-| Flow front-end | `cosyvoice3-frontend-f1024` | 2.1 MiB fp16 | 16.0 MiB (12.7) | 3.0 MiB (2.1) | 968 MiB (773.6, M4 Max) |
+| Flow front-end | `cosyvoice3-frontend-f1024` | 2.1 MiB fp16 | 16.0 MiB (12.7) | 4.0 MiB (2.5) | 968 MiB (773.6, M4 Max) |
 | F0 predictor | `cosyvoice3-hift-f0-m512` | 6.6 MiB | 12.5 MiB (8.5) | 9.0 MiB (7.1) | 968 MiB (573.5, M4 Max) |
 | HiFT decoder | `cosyvoice3-hift-m512` | 66.6 MiB fp32 | 59.0 MiB (46.9) | 156.0 MiB (124.5) | 968 MiB (573.5, M4 Max) |
 

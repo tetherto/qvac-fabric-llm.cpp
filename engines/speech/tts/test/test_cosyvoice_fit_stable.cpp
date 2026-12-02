@@ -80,8 +80,8 @@ constexpr const char * TEMPLATE_IDS[COSYVOICE_STAGE_COUNT] = {
 //             three cover 1.25 x the steady state over the warm ggml baseline
 //             (203.8 MiB, M2);
 //   prepare   generation_peak_bytes + 8 MiB + compile_peak_bytes (largest
-//             prepares 11.5, 7.8 and 45.8 MiB, M2);
-//   load      load_peak_bytes.cpu_and_ane (2.1 and 6.8 MiB on M2, 124.5 MiB on M4 Max);
+//             prepares 12.7, 8.5 and 46.9 MiB, M4 Max);
+//   load      load_peak_bytes.cpu_and_ane (largest loads 2.5, 7.1 and 124.5 MiB, M4 Max);
 //   reserve   ane_compile_reserve_bytes, shared across stages. The absolute
 //             compiler peak during any stage load was 773.6 MiB on M4 Max.
 // The envelope is the resident parts summed plus the largest one-off charge
@@ -91,7 +91,7 @@ struct stage_charges {
 };
 constexpr uint64_t ANE_COMPILER_RESERVE = 968 * (1ull << 20);
 [[maybe_unused]] constexpr stage_charges CHARGES[COSYVOICE_STAGE_COUNT] = {
-    {2896032, 16777216, 3145728, ANE_COMPILER_RESERVE},
+    {2896032, 16777216, 4194304, ANE_COMPILER_RESERVE},
     {7287552, 13107200, 9437184, ANE_COMPILER_RESERVE},
     {257203296, 61865984, 163577856, ANE_COMPILER_RESERVE},
 };
