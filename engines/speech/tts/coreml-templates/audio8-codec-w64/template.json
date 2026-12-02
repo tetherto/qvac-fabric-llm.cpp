@@ -7,7 +7,7 @@
   "export_kind": "audio8-codec-synthesis-v1",
   "exporter": {
     "path": "tts/scripts/export-audio8-codec-coreml.py",
-    "sha256": "21f43b543a7383064e19125f6056e7fd580311315c737375f5742032cde8641b",
+    "sha256": "931055edc11abb6872d71a6abddfd4b5fc0e026724574cbbc7a68eb64c99f60f",
     "args": [
       "--gguf",
       "{gguf}",
