@@ -2064,6 +2064,59 @@ void case_transcribe_encoder() {
               ane.charge.transient == weight_file * 5 / 4,
           "a prebuilt bundle is charged the all-units load transient whatever the units");
     opts.compute_units.reset();
+
+    // Admission of a cold load of the prebuilt bundle: with the template
+    // matched and validated for the units, the compiler reserve is the
+    // template's measured one when it is the larger; otherwise the bundle's
+    // default (1.6 x its weight file). At a memory reading between the two
+    // the measured reserve defers the load and the default admits it.
+    {
+        const uint64_t default_reserve = static_cast<uint64_t>(1.6 * static_cast<double>(weight_file));
+        const uint64_t measured = 1ull << 20;
+        pcm::Config between = fast_config();
+        between.platform = pcm::Platform::macos;
+        between.os = pcm::OsVersion{15, 7, 0};
+        between.available_memory = [] { return uint64_t(256) << 10; };  // 256 KiB: between the two reserves
+        auto gated = pcm::Manager::create(between);
+        pcm::generation::Candidate validated = templated;
+        validated.memory.ane_compile_reserve_bytes = measured;
+        validated.memory.validated_units = {pcm::ComputeUnits::all};
+        pcm::generation::Candidate other_units = validated;
+        other_units.memory.validated_units = {pcm::ComputeUnits::cpu_and_gpu};
+        pcm::generation::Candidate smaller = validated;
+        smaller.memory.ane_compile_reserve_bytes = 1024;
+        auto reserve_of = [&](const pcm::generation::Candidate * c) {
+            CoremlSidecars s(opts, gated, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+            return s.add(moss::transcribe_encoder_request(gguf.string(), window, c, &fake_load, {}))
+                ->spec()
+                .ane_compile_reserve_bytes;
+        };
+        CHECK(reserve_of(nullptr) == default_reserve, "a bundle with no template keeps the default reserve");
+        CHECK(reserve_of(&validated) == measured,
+              "a bundle whose template matched and was validated for the units takes the measured reserve");
+        CHECK(reserve_of(&other_units) == default_reserve,
+              "units the template was not validated for keep the default reserve");
+        CHECK(reserve_of(&smaller) == default_reserve, "the larger of the two reserves is kept");
+
+        CoremlOptions load = opts;
+        load.wait = CoremlOptions::Wait::none;
+        CoremlSidecars deferred(load, gated, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        auto held = deferred.add(moss::transcribe_encoder_request(gguf.string(), window, &validated, &fake_load, {}));
+        deferred.start();
+        // Its own manager: the same bundle in one manager would share the model.
+        CoremlSidecars admitted(load, pcm::Manager::create(between), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        auto loaded = admitted.add(moss::transcribe_encoder_request(gguf.string(), window, nullptr, &fake_load, {}));
+        admitted.start();
+        bool settled = false;
+        for (int i = 0; i < 400 && !settled; ++i) {
+            settled = held->state() == pcm::SlotState::deferred_memory && loaded->state() == pcm::SlotState::ready;
+            if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(held->state() == pcm::SlotState::deferred_memory,
+              "between the reserves, the measured reserve defers the cold load of the bundle");
+        CHECK(loaded->state() == pcm::SlotState::ready, "and the default reserve alone admits it");
+    }
+
     fs::remove(bundle / "weights" / "weight.bin");
     const moss::TranscribeEncoderFit unweighted = moss::transcribe_encoder_fit(sidecars, gguf.string(), window, parameters);
     CHECK(unweighted.route == pcm::Route::prebuilt && unweighted.weight_file_bytes == 0,
