@@ -35,7 +35,6 @@
       "parakeet.encoder.conv_kernel": 9,
       "parakeet.encoder.subsampling_factor": 8,
       "parakeet.encoder.subsampling_conv_channels": 256,
-      "parakeet.encoder.subsampling_freq_bins": 17,
       "parakeet.encoder.xscaling": false,
       "parakeet.encoder.use_bias": false,
       "parakeet.encoder.pos_emb_max_len": 5000,
@@ -113,7 +112,13 @@
     },
     "margin": 1.25,
     "coreml_bound": "conservative",
-    "validated_for": []
+    "validated_for": [
+      {
+        "units": "all",
+        "os": "27.2.1",
+        "chip": "M2"
+      }
+    ]
   },
   "prefer_ggml_on": [],
   "provided": [],

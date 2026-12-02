@@ -639,7 +639,11 @@ exact-shape export, without palettization):
 - its capacity is the default EOU stream window, 10 s left context, 1 s chunk
   and 2 s lookahead, 208000 samples, so 1 + 208000 / 160 = 1301 mel frames;
   every steady-state streaming window has exactly that shape, and EOU never
-  pads, so other lengths run on ggml;
+  pads, so other lengths (a batch call, the first windows of a stream before
+  the left context fills, the final flush) run on ggml. The preprocessor
+  masks a window's last mel frame to zero (NeMo's length is 208000 / 160 =
+  1300 frames); with causal downsampling that frame changes no encoder frame
+  count, so the window still runs on Core ML as a full exact-shape call;
 - most weights are the GGUF tensor cast to fp16; the compiler folded the
   feed-forward and attention zero biases (`zeros`);
 - the relative positional table over `pos_emb_max_len` (sin and cos of
@@ -652,9 +656,29 @@ Its default compute units are `all`: on an M2 (macOS 27.2.1) the exporter's
 fp16 bundle predicts one window in 25 ms warm with `all` (the Neural Engine
 plus a few GPU operations), 39 ms with `cpu_and_gpu`, and 91 ms with
 `cpu_and_ne`, where the attention-mask additions and casts fall back to the
-CPU in every layer. The template is not yet memory-validated
-(`memory.validated_for` is empty), so the slot reports
-`unsupported(unvalidated_units)` and the encoder stays on ggml until it is.
+CPU in every layer.
+
+Its memory envelope is validated for `all` (`memory.validated_for`); other
+compute units report `unsupported(unvalidated_units)` and keep the encoder on
+ggml. The constants are the runtime's conservative defaults (load 1.0x and
+compile 0.5x `weight.bin`, compiler reserve 1.6x), and the overlapped schedule
+(`diarizer-coreml-memory` on the EOU GGUF: encoder passes over one window
+while the encoder is generated, compiled, loaded and warmed in the background)
+stays within them on every validated host:
+
+| Host | Runs | Prepare (MiB, charged 151.7) | Load + warm (MiB, charged 228.6) | Resident step (MiB, charged 229.5) | ANECompilerService growth (MiB, reserve 365.7) | Peak increment (MiB, fit 572.6) |
+|---|---:|---:|---:|---:|---:|---:|
+| Apple M2, macOS 27.2.1 | 3 | 67.9 | 77.3 | 63.0 | 215.6 | 77.0 |
+
+The CI macOS runner runs the same schedule on every change and fails when a
+measurement times 1.25 exceeds a constant.
+
+`test-parakeet-coreml-stream-window-gate` streams a 160 s clip at the default
+options and checks that every full window ran on the generated encoder, with
+the tokens of a ggml stream and an end-of-utterance boundary count within one
+of its own (ggml alone differs by one boundary on that clip between the q8_0
+and f16 GGUFs). On the M2 the generated encoder ran all 148 full windows with
+the ggml tokens from both GGUFs.
 
 A registry or hand-exported EOU bundle beside the GGUF outranks generation.
 The `jfk.wav` export example above makes a 1101-frame bundle, which serves no

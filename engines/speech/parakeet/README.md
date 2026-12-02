@@ -350,10 +350,9 @@ steady-state streaming window runs on it; EOU uses only exact-shape calls on
 Core ML. A bundle beside the GGUF still wins by precedence, so remove a
 manually placed `<model>-encoder.mlmodelc` exported at another shape (for
 example the 1101-frame one from the `jfk.wav` export example) to use the
-generated encoder. The template is not yet memory-validated (its
-`memory.validated_for` is empty), so a library that embeds it reports the
-encoder as `unsupported(unvalidated_units)` and keeps the encoder on ggml
-until its memory validation lands. See
+generated encoder. Its memory envelope is validated for the default `all`
+compute units; other units report `unsupported(unvalidated_units)` and keep
+the encoder on ggml. See
 [docs/backends.md](docs/backends.md#generated-encoders).
 
 ## Backend selection
