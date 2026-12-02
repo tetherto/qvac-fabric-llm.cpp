@@ -98,9 +98,13 @@ parakeet::moss::TranscribeOptions engine_options(const std::string & model_path)
 }
 
 void check_window(TranscribeModel & model, const parakeet::EncoderRoute & route, const std::vector<float> & audio,
-                  size_t samples, const std::string & label) {
+                  size_t samples, const std::string & label, int expected_tokens = 0) {
     const WindowParity parity = compare_window(model, route, audio, samples);
     check(parity.predicted, label + ": the sidecar predicts");
+    if (expected_tokens > 0) {
+        check(parity.tokens == expected_tokens,
+              label + ": compares all " + std::to_string(expected_tokens) + " tokens of the window");
+    }
     std::printf("%s: %d tokens, cosine %.6f, worst token %.6f\n", label.c_str(), parity.tokens, parity.whole,
                 parity.worst);
     check(parity.whole >= WINDOW_COSINE, label + ": embeddings match the ggml encoder");
@@ -117,7 +121,10 @@ void test_windows(const std::string & model_path, const std::vector<float> & aud
         return;
     }
     const auto & audio_config = model.config().audio;
-    check_window(model, route, audio, (size_t) audio_config.chunk_samples, "first window");
+    // A whole window: the sample is repeated to 30 s, so all 375 tokens are
+    // compared and none is padding.
+    check_window(model, route, repeated_to(audio, (size_t) audio_config.chunk_samples),
+                 (size_t) audio_config.chunk_samples, "first window", window_tokens(model.config()));
     check_window(model, route, audio, (size_t) (SHORT_WINDOW_SECONDS * audio_config.sample_rate),
                  "zero-padded window");
 }
