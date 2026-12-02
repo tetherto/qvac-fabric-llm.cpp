@@ -1076,20 +1076,31 @@ template [[host_name("kernel_mul_mm_id_tq2_0_f16")]]   kernel mul_mm_id kernel_m
 // see has_tensor_mmid). a K step is one block of 32, whose values kb + e and 16 + kb + e a lane decodes for its 4 rows.
 // the simdgroups of a threadgroup split the blocks and sum their parts at the end
 
-// iq4_nl: the values kb + e and 16 + kb + e are the low and high nibbles of quant byte kb + e, one read of a byte-pair table
+// iq4_nl: the values kb + e and 16 + kb + e are the low and high nibbles of quant byte kb + e, one read of a byte-pair table.
+// load reads the bytes of a lane (the scale and quant bytes kb .. kb + 3), decode turns them into values
 struct mmid_mm_iq4_nl {
     enum { block_bytes = 18 };
     enum { lut = 1 };
 
-    static void decode(device const uchar * blk, short kb, threadgroup const half2 * tab, thread half4 & lo, thread half4 & hi) {
-        const half   d  = *((device const half   *) (blk));
-        const ushort q0 = *((device const ushort *) (blk + 2 + kb));
-        const ushort q1 = *((device const ushort *) (blk + 4 + kb));
+    struct raw {
+        half   d;
+        ushort q0;
+        ushort q1;
+    };
 
-        const half2 v0 = d*tab[q0 & 0xFF];
-        const half2 v1 = d*tab[q0 >> 8];
-        const half2 v2 = d*tab[q1 & 0xFF];
-        const half2 v3 = d*tab[q1 >> 8];
+    static raw load(device const uchar * blk, short kb) {
+        raw r;
+        r.d  = *((device const half   *) (blk));
+        r.q0 = *((device const ushort *) (blk + 2 + kb));
+        r.q1 = *((device const ushort *) (blk + 4 + kb));
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, thread half4 & lo, thread half4 & hi) {
+        const half2 v0 = r.d*tab[r.q0 & 0xFF];
+        const half2 v1 = r.d*tab[r.q0 >> 8];
+        const half2 v2 = r.d*tab[r.q1 & 0xFF];
+        const half2 v3 = r.d*tab[r.q1 >> 8];
 
         lo = half4(v0.x, v1.x, v2.x, v3.x);
         hi = half4(v0.y, v1.y, v2.y, v3.y);
@@ -1169,11 +1180,30 @@ kernel void kernel_mul_mm_id_grp(
 
     const int n_blk = args.ne00/NK;
 
+    // the weight bytes of the next block of the simdgroup are loaded while the current block is decoded and multiplied
+    typename Q::raw w[4];
+    if (sgitg < n_blk) {
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            w[t] = Q::load(x[t] + Q::block_bytes*sgitg, kb);
+        }
+    }
+
     for (int ib = sgitg; ib < n_blk; ib += nsg) {
+        typename Q::raw wc[4];
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            wc[t] = w[t];
+        }
+
+        if (ib + nsg < n_blk) {
+            FOR_UNROLL (short t = 0; t < 4; ++t) {
+                w[t] = Q::load(x[t] + Q::block_bytes*(ib + nsg), kb);
+            }
+        }
+
         FOR_UNROLL (short t = 0; t < 4; ++t) {
             half4 lo;
             half4 hi;
-            Q::decode(x[t] + Q::block_bytes*ib, kb, tab, lo, hi);
+            Q::decode(wc[t], tab, lo, hi);
 
             FOR_UNROLL (short e = 0; e < 4; ++e) {
                 cR[     4*t + e] = lo[e];
