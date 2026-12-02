@@ -1360,6 +1360,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
         if (gdn_deferred && h_l[il] != nullptr) {
             // the conv state is the window of the conv input history
+            io.visit_tensor(h_l[il]);
             for (size_t c = 0; c < s_cells.size(); ++c) {
                 const std::vector<float> conv_state = gdn_deferred_conv_state(il, s_cells[c], s_pending[c]);
                 io.write(conv_state.data(), r_size_row);
@@ -1433,7 +1434,12 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             io.write(&s_size_row, sizeof(s_size_row));
 
             if (gdn_deferred) {
-                // the logical state is the base brought up to date with the pending recorded rows
+                // the logical state is the base brought up to date with the pending recorded rows.
+                // both are state whether or not rows are pending, so they are visited either way
+                io.visit_tensor(s_l[il]);
+                if (d_l[il] != nullptr) {
+                    io.visit_tensor(d_l[il]);
+                }
                 for (size_t c = 0; c < s_cells.size(); ++c) {
                     if (s_pending[c] == 0) {
                         io.write_tensor(s_l[il], s_cells[c] * s_size_row, s_size_row);

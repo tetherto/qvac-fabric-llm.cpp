@@ -14,6 +14,10 @@ public:
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
+    // qvac: a tensor whose data reaches the stream through a host copy instead of write_tensor
+    // (the deferred gated delta net state is replayed on the host), so llama_memory_get_tensors still finds it
+    virtual void visit_tensor(ggml_tensor * /* tensor */) {}
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
