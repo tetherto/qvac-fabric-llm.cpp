@@ -660,6 +660,12 @@ struct case_multi_seq_cell_swap : ctx_test {
                 return res;
             }
 
+            // the move applied the pending rollback of left, so no snapshot of an earlier state of left is left (the
+            // deferred gdn commit keeps the rows it did not drop, so it can still roll back within them)
+            CTX_REQUIRE(!c.rollback || gdn_deferred_requested(mr.model) ||
+                        !llama_memory_seq_rm(llama_get_memory(ctx.get()), left, n_prompt + n_keep - 1, -1),
+                    std::string(c.name) + ": a second rollback was accepted after the move applied the first one");
+
             const llama_pos pos = chunks_left.back().second;
             chunks_left.push_back({ pos, pos + 1 });
             logits = decode_seqs(ctx.get(), { left }, pos, pos + 1);
@@ -667,6 +673,175 @@ struct case_multi_seq_cell_swap : ctx_test {
             if (res.status != test_status::PASS) {
                 return res;
             }
+        }
+
+        return ran ? case_result::pass() : case_result::skip("n_rs_seq is too small");
+    }
+};
+
+// one batch holds a draft of seq left and one token of seqs a and b: the split emits left alone first, then the
+// ubatch {a, b} moves left out of the cell between them. left must still roll back to its own snapshot, whatever
+// rollback bound the cell it lands in held for b (0 after b's prompt, 2 after a 3-token step of b).
+struct case_multi_seq_swap_rollback : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "swap-rollback"; }
+
+    const char * description() const override {
+        return "roll back a seq that a later ubatch of the same batch moved, against a reference context";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (arch_reserves_single_seq(mr.model)) {
+            return "its reserve uses n_seqs = 1";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos n_prompt = 16;
+        constexpr llama_pos n_draft  = 3;
+        constexpr llama_pos n_keep   = 1;
+        constexpr llama_pos n_step_b = 3; // b's step before the batch, so that its cell can roll back 2 tokens
+        constexpr double    nmse_eps = 1e-4; // see case_multi_seq_split_replay
+
+        // see case_multi_seq_cell_swap for the realloc check
+        const auto make_ctx_seqs = [&](bool unified) {
+            ctx_opts opts;
+            opts.n_ctx         = 256;
+            opts.n_batch       = 64;
+            opts.n_ubatch      = 64;
+            opts.n_seq_max     = 3;
+            opts.n_rs_seq      = 8;
+            opts.kv_unified    = unified ? 1 : 0;
+            opts.realloc_check = false;
+            return mr.ctx(opts);
+        };
+
+        using pos_range  = std::pair<llama_pos, llama_pos>;
+        using chunk_list = std::vector<std::pair<llama_seq_id, pos_range>>;
+
+        // decodes each chunk {seq, [p0, p1)} in one batch, in order, and returns the logits of the last token
+        const auto decode_chunks = [&](llama_context * ctx, const chunk_list & chunks) -> const float * {
+            common_batch batch(ctx);
+            for (const auto & [s, range] : chunks) {
+                for (llama_pos pos = range.first; pos < range.second; ++pos) {
+                    batch.add(gen_token(n_vocab, s, pos), pos, s, pos + 1 == range.second);
+                }
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return nullptr;
+            }
+            return llama_get_logits_ith(ctx, -1);
+        };
+
+        // the logits barely depend on the recurrent state of the generated models, so the state is compared too
+        const auto check = [&](const char * name, llama_context * ctx, llama_seq_id seq, const float * logits,
+                const std::vector<pos_range> & history, bool unified) -> case_result {
+            llama_context_ptr ctx_ref = make_ctx_seqs(unified);
+            const float * logits_ref = nullptr;
+            for (const auto & range : history) {
+                logits_ref = ctx_ref ? decode_chunks(ctx_ref.get(), { { seq, range } }) : nullptr;
+            }
+
+            std::vector<uint8_t> state;
+            std::vector<uint8_t> state_ref;
+            if (!logits || !logits_ref ||
+                !get_seq_state(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state) ||
+                !get_seq_state(ctx_ref.get(), seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state_ref)) {
+                return case_result::fail(std::string(name) + ": decode or state read of seq " + std::to_string(seq) + " failed");
+            }
+
+            const double nmse_logits = compare_logits(logits_ref, logits, n_vocab).nmse();
+            const double nmse_state  = state.size() != state_ref.size() ? std::numeric_limits<double>::infinity() :
+                compare_logits((const float *) state_ref.data(), (const float *) state.data(), state_ref.size()/sizeof(float)).nmse();
+            if (nmse_logits > nmse_eps || nmse_state > nmse_eps) {
+                TLOG_ERR("%s: %s: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
+                return case_result::fail(std::string(name) + ": seq " + std::to_string(seq) + " mismatch");
+            }
+            TLOG_INF("%s: %s: seq %d matched (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
+            return case_result::pass();
+        };
+
+        struct rollback_case {
+            const char * name;
+            bool         unified;
+            llama_seq_id order[3]; // the seqs take their cells in this order, left between a and b
+            llama_seq_id a;
+            llama_seq_id b;        // the cell of b receives left
+            bool         b_step;   // b decodes a short step first, so its cell keeps a nonzero rollback bound
+        };
+
+        // without a unified cache the split takes increasing seq ids, so a and b are 0 and 1 there
+        const rollback_case cases[] = {
+            { "unified refused", true,  { 0, 1, 2 }, 0, 2, false },
+            { "split refused",   false, { 0, 2, 1 }, 0, 1, false },
+            { "unified stale",   true,  { 0, 1, 2 }, 0, 2, true  },
+            { "split stale",     false, { 0, 2, 1 }, 0, 1, true  },
+        };
+
+        bool ran = false;
+
+        const auto run_case = [&](const rollback_case & c) -> case_result {
+            llama_context_ptr ctx = make_ctx_seqs(c.unified);
+            if (!ctx) {
+                return case_result::fail(std::string(c.name) + ": failed to init context");
+            }
+            if (llama_n_rs_seq(ctx.get()) < (uint32_t) n_draft) {
+                return case_result::pass();
+            }
+            ran = true;
+
+            const llama_seq_id left = 3 - c.a - c.b;
+
+            bool ok = true;
+            for (llama_seq_id s : c.order) {
+                ok = ok && decode_chunks(ctx.get(), { { s, { 0, n_prompt } } }) != nullptr;
+            }
+
+            std::vector<pos_range> history_b = { { 0, n_prompt } };
+            if (c.b_step) {
+                ok = ok && decode_chunks(ctx.get(), { { c.b, { n_prompt, n_prompt + n_step_b } } }) != nullptr;
+                history_b.push_back({ n_prompt, n_prompt + n_step_b });
+            }
+            CTX_REQUIRE(ok, std::string(c.name) + ": prompt decode failed");
+
+            const llama_pos pos_b = history_b.back().second;
+            history_b.push_back({ pos_b, pos_b + 1 });
+
+            // b comes last, so the logits of the batch are b's
+            const float * logits = decode_chunks(ctx.get(), {
+                { left, { n_prompt, n_prompt + n_draft } },
+                { c.a,  { n_prompt, n_prompt + 1 } },
+                { c.b,  { pos_b, pos_b + 1 } },
+            });
+            case_result res = check(c.name, ctx.get(), c.b, logits, history_b, c.unified);
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), left, n_prompt + n_keep, -1),
+                    std::string(c.name) + ": the rollback of the moved seq was refused");
+
+            logits = decode_chunks(ctx.get(), { { left, { n_prompt + n_keep, n_prompt + n_keep + 1 } } });
+            return check(c.name, ctx.get(), left, logits,
+                    { { 0, n_prompt }, { n_prompt, n_prompt + n_keep }, { n_prompt + n_keep, n_prompt + n_keep + 1 } }, c.unified);
+        };
+
+        // every sub-case runs, so a failure names all the layouts it breaks
+        std::string failed;
+        for (const auto & c : cases) {
+            const case_result res = run_case(c);
+            if (res.status != test_status::PASS) {
+                TLOG_ERR("%s: %s\n", __func__, res.reason.c_str());
+                failed += (failed.empty() ? "" : "; ") + res.reason;
+            }
+        }
+        if (!failed.empty()) {
+            return case_result::fail(failed);
         }
 
         return ran ? case_result::pass() : case_result::skip("n_rs_seq is too small");
@@ -990,6 +1165,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
     cases.push_back(std::make_unique<case_multi_seq_cell_swap>());
+    cases.push_back(std::make_unique<case_multi_seq_swap_rollback>());
     cases.push_back(std::make_unique<case_multi_seq_ragged>());
 
     return cases;

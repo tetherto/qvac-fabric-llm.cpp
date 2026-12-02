@@ -835,8 +835,11 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             auto & dst_cell = cells[dst_id];
             auto & src_cell = cells[src_id];
 
+            // the rollback bound moves too: the cell moved out lands among the extra cells, which build_rs gives
+            // their rollback snapshots along with their state
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
+            std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -872,6 +875,14 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
             cell.seq_id.insert(seq_id);
             cells[seq_id].tail = cell_id;
+        }
+    }
+
+    // the gather applies the pending rollback of an extra cell (see s_copy), so its snapshots no longer end at its state
+    for (int32_t i = min + n_seqs; i <= max; ++i) {
+        auto & cell = cells[i];
+        if (!cell.is_empty() && rs_idx[*cell.seq_id.begin()] != 0) {
+            cell.rs_max = 0;
         }
     }
 
@@ -1852,6 +1863,14 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         }
     }
     return src;
+}
+
+uint32_t llama_memory_recurrent_context::get_n_planes() const {
+    return mem->n_rs_seq > 0 && !mem->gdn_deferred ? 1 + mem->n_rs_seq : 1;
+}
+
+int32_t llama_memory_recurrent_context::s_copy_snapshot(int i, uint32_t k) const {
+    return (int32_t) (k * mem->size) + mem->cells[i + mem->head].src0;
 }
 
 void llama_memory_recurrent_context::get_moved_range(uint32_t n_seqs, uint32_t & i0, uint32_t & i1) const {

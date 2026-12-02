@@ -236,6 +236,12 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // planes of size rows in the r and s states: 1 + n_rs_seq with rollback snapshots, else 1
+    uint32_t get_n_planes() const;
+
+    // the row of rollback snapshot k (1 <= k < get_n_planes()) of the source of state i
+    int32_t s_copy_snapshot(int i, uint32_t k) const;
+
     // rows [i0, i1) of the ubatch whose state is not in its own cell yet (s_copy(i) != head + i, with the deferred gdn
     // commit the base state), empty when every state is in place. unlike s_copy, it leaves a pending rollback index
     // in place. the full (reserve) context reports every row, so the reserved graph sizes the buffers for all of them
