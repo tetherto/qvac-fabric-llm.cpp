@@ -1663,8 +1663,8 @@ void ggml_compute_forward_farthest_point_sample(
     for (int64_t batch = params->ith; batch < src->ne[2]; batch += params->nth) {
         const float * points = static_cast<const float *>(src->data) + batch * n * 3;
         int32_t * indices = static_cast<int32_t *>(dst->data) + batch * samples;
-        float nearest[1024];
-        bool eligible[1024];
+        float nearest[GGML_FPS_MAX_POINTS];
+        bool eligible[GGML_FPS_MAX_POINTS];
         for (int point = 0; point < n; ++point) {
             const float * xyz = points + point * 3;
             eligible[point] = xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2] > minimum;

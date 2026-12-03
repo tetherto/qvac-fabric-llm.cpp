@@ -1,6 +1,12 @@
 #version 450
 
-#include "generic_head.glsl"
+layout(push_constant) uniform parameter {
+    uint points;
+    uint samples;
+    float min_norm_sq;
+    uint src_offset;
+    uint dst_offset;
+} p;
 
 #define GROUP_SIZE 128
 layout(local_size_x = GROUP_SIZE) in;
@@ -15,18 +21,18 @@ shared uint best_rank[GROUP_SIZE];
 shared uint selected;
 
 void main() {
-    const uint n = p.KX;
-    const uint samples = p.KY;
+    const uint n = p.points;
+    const uint samples = p.samples;
     const uint tid = gl_LocalInvocationID.x;
     const uint batch = gl_WorkGroupID.x;
-    const uint input_base = batch * n * 3;
-    const uint output_base = batch * samples;
+    const uint input_base = p.src_offset + batch * n * 3;
+    const uint output_base = p.dst_offset + batch * samples;
     const uint lanes = min(512u, 1u << findMSB(n));
 
     for (uint i = tid; i < n; i += GROUP_SIZE) {
         const uint base = input_base + i * 3;
         const vec3 xyz = vec3(points[base], points[base + 1], points[base + 2]);
-        nearest[i] = dot(xyz, xyz) > p.param1 ? 1.0e10 : -1.0;
+        nearest[i] = dot(xyz, xyz) > p.min_norm_sq ? 1.0e10 : -1.0;
     }
     if (tid == 0) {
         selected = 0;

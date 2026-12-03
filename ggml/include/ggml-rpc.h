@@ -44,8 +44,8 @@ extern "C" {
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
-// The appended farthest-point sampler is local-only. Keep the 121 wire limit
-// and reject newer op ids before decoding a remote tensor.
+// IDs at or above 131 are local-only. Reject them before decoding a remote
+// tensor so appending a local op preserves RPC protocol major 121.
 #define GGML_RPC_OP_COUNT          131
 
 // Any change to the wire ids needs a major bump.

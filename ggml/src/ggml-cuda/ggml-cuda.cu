@@ -8834,8 +8834,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return true;
         case GGML_OP_ARGMAX:
         case GGML_OP_COUNT_EQUAL:
-        case GGML_OP_FARTHEST_POINT_SAMPLE:
             return true;
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
+            return ggml_fps_supported(op);
         case GGML_OP_COUNT_EQUAL_MASKED:
             {
                 // Reject anything the kernel cannot index so it falls back to the CPU

@@ -1,9 +1,10 @@
 #include "farthest-point-sample.cuh"
+#include "ggml-impl.h"
 
 namespace {
 
 constexpr int block_size = 256;
-constexpr int max_points = 1024;
+constexpr int max_points = GGML_FPS_MAX_POINTS;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static __device__ __forceinline__ void reduce_best(float & distance, int & point, int & rank) {

@@ -1006,9 +1006,10 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
-    // Sample one point cloud per batch in contiguous F32 [3, points, batch].
+    // Sample a contiguous F32 [3, points, batch] cloud of up to 1024 finite XYZ points per batch.
     // Returns I32 [samples, batch] indices and starts from point zero.
     // Subsequent candidates must have squared norm greater than min_norm_sq.
+    // Floating-point rounding can change the selected index on near-ties across backends.
     GGML_API struct ggml_tensor * ggml_farthest_point_sample(
         struct ggml_context * ctx,
         struct ggml_tensor  * points,

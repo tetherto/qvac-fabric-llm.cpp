@@ -216,6 +216,14 @@ struct vk_op_push_constants {
     float param4;
 };
 
+struct vk_op_fps_push_constants {
+    uint32_t points;
+    uint32_t samples;
+    float min_norm_sq;
+    uint32_t src_offset;
+    uint32_t dst_offset;
+};
+
 struct vk_op_fwht_push_constants {
     uint32_t n_rows;
     uint32_t n_blk;
@@ -1346,6 +1354,14 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.d_offset = d_offset;
 
     GGML_UNUSED(src0);
+    GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_fps_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.src_offset = get_misalign_bytes(ctx, src0) / sizeof(float);
+    p.dst_offset = get_misalign_bytes(ctx, dst) / sizeof(int32_t);
+    GGML_UNUSED(src1);
     GGML_UNUSED(src2);
     GGML_UNUSED(src3);
 }

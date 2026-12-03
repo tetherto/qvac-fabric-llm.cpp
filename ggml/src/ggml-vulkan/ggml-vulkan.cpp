@@ -5419,7 +5419,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_farthest_point_sample_f32, "farthest_point_sample_f32",
         farthest_point_sample_f32_len, farthest_point_sample_f32_data, "main", 2,
-        sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
+        sizeof(vk_op_fps_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
@@ -19258,9 +19258,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_FARTHEST_POINT_SAMPLE:
-        ggml_vk_op_f32<vk_op_push_constants>(
+        ggml_vk_op_f32<vk_op_fps_push_constants>(
             ctx, compute_ctx, src0, nullptr, nullptr, nullptr, node, GGML_OP_FARTHEST_POINT_SAMPLE,
-            {uint32_t(src0->ne[1]), uint32_t(node->ne[0]), ggml_get_op_params_f32(node, 0), 0.0f, 0.0f, 0.0f});
+            {uint32_t(src0->ne[1]), uint32_t(node->ne[0]), ggml_get_op_params_f32(node, 0), 0, 0});
         break;
     case GGML_OP_ARGMAX:
         ggml_vk_argmax(ctx, compute_ctx, src0, node);
@@ -25794,6 +25794,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 return true;
             }
         case GGML_OP_FARTHEST_POINT_SAMPLE:
+            return ggml_fps_supported(op) &&
+                op->src[0]->ne[2] <= device->properties.limits.maxComputeWorkGroupCount[0];
         case GGML_OP_ARGMAX:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS:

@@ -2706,10 +2706,7 @@ struct ggml_tensor * ggml_farthest_point_sample(
         struct ggml_tensor  * points,
         int32_t               samples,
         float                 min_norm_sq) {
-    GGML_ASSERT(points->type == GGML_TYPE_F32 && ggml_is_contiguous(points));
-    GGML_ASSERT(points->ne[0] == 3 && points->ne[1] > 0 && points->ne[1] <= 1024);
-    GGML_ASSERT(points->ne[2] > 0 && points->ne[2] <= 65535 && points->ne[3] == 1);
-    GGML_ASSERT(samples > 0 && samples <= points->ne[1]);
+    GGML_ASSERT(ggml_fps_valid_input(points, samples));
     GGML_ASSERT(isfinite(min_norm_sq) && min_norm_sq >= 0.0f);
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, samples, points->ne[2]);
