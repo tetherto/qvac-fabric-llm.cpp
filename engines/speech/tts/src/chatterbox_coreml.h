@@ -66,6 +66,11 @@ constexpr int HIFT_STFT_BINS = 18;
 // no call holds and the current call does not predict is released first.
 constexpr size_t COREML_RESIDENT_CAP = 3;
 
+// Every Chatterbox template is a multi-function Neural Engine program
+// (multifunction_ane): its stages generate from macOS 15.7.
+constexpr int COREML_GENERATION_MIN_MACOS_MAJOR = 15;
+constexpr int COREML_GENERATION_MIN_MACOS_MINOR = 7;
+
 // s3gen_synthesize_to_wav's return code when a Core ML stage failed on a
 // plan marked with defer_coreml_failures(): nothing was produced, the failing
 // function is retired, and the caller renders the call again on its own
@@ -284,13 +289,18 @@ public:
     std::vector<int> buckets(s3gen_stage stage) const;
     // A slot exists for the stage (its sidecar is present and listed).
     bool has(s3gen_stage stage) const;
-    // Some stage is generated from the S3Gen weights. Such a set is bound to
-    // this process's latest S3Gen load through its GGUF path: made before
-    // that load it generates nothing (make it again once the weights are
-    // loaded), after a failed load its generated stages fail at once, and
-    // get() drops it when the path is loaded again from other weights.
+    // Some stage is generated from the S3Gen weights. A set that generates,
+    // or whose stages matched the GGUF's contents against their templates
+    // (a refused match included), is planned from one snapshot of this
+    // process's latest S3Gen load through its GGUF path and bound to it: the
+    // templates are matched against, and generated from, the file that load
+    // streamed (a symlink retargeted since keeps it); made before any load
+    // it generates nothing (make it again once the weights are loaded); after
+    // a failed load its generated stages fail at once; and get() plans it
+    // again when the path is loaded again from other weights.
     bool generates() const;
-    // generates() and made before any S3Gen load through its path.
+    // Bound to the S3Gen load (above) and made before any load through its
+    // path.
     bool needs_loaded_weights() const;
 
     // Issues the construction group for the resolved prewarm scope: nothing
@@ -366,6 +376,13 @@ struct plan_stage_view {
 };
 
 plan_stage_view plan_view(const S3genCoremlPlan & plan, s3gen_stage stage);
+// A generated stage's model was made from the S3Gen weights its set was
+// bound to. Before a call runs, the synthesis checks them against the
+// process's latest S3Gen load through `s3gen_gguf` (the model it renders
+// with): when the path was loaded since from other weights (an Engine whose
+// GGUF was replaced while another Engine held the S3Gen cache), the plan
+// drops its generated stages and they run on ggml. Prebuilt stages stay.
+void plan_bind_to_load(const S3genCoremlPlan & plan, const std::string & s3gen_gguf);
 // A plan without Core ML models: every stage of the call runs on ggml and
 // the call acquires nothing itself. An Engine whose options left Core ML off
 // at construction passes it, so its calls never fall back to a plan of their
@@ -452,6 +469,13 @@ struct coreml_test_hooks {
     // 1: the next sidecar function load fails as the framework reports an
     // interrupted XPC connection (a resource failure), once.
     std::atomic<int64_t> fail_load_xpc{0};
+    // While true, every sidecar function load returns a placeholder model
+    // without Core ML and its warm-up does nothing (tests that need a ready
+    // slot on a hermetic artifact; never predict with it).
+    std::atomic<bool> placeholder_models{false};
+    // The host's macOS version as major * 10000 + minor * 100 + patch, for
+    // planning and the status (0: the real one).
+    std::atomic<int> os_override{0};
     // Development (--coreml-ignore-prebuilt): every stage plans as if no
     // prebuilt sidecar sat next to the S3Gen GGUF, in fit and in synthesis
     // alike, so a benchmark measures the generated route beside the

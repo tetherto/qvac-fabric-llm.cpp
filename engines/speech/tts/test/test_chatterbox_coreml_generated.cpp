@@ -431,24 +431,15 @@ void os_floor(const std::string & twin) {
     }
 }
 
-// The encoder's program bakes in the GGUF's layer-norm epsilon, so the
-// template matches only the reference value: the same twin with another
-// epsilon is no_template.
-void epsilon_match(const std::string & twin) {
-    if (!pcm::generation::built()) return;
-    temp_dir scratch("eps");
-    const pcm::Resolved r = resolved_for(scratch.path / "cache");
-    bool encoder = false;
-    for (const auto & c : pcm::generation::probe({"chatterbox-enc"}, twin, r)) encoder = encoder || c.matched;
-    if (!encoder) return;
-    const fs::path changed = scratch.path / "eps.gguf";
-    fs::copy_file(twin, changed);
+// The encoder twin's copy at `out` with another layer-norm epsilon (0.01):
+// the same geometry, which the encoder template does not match.
+void write_epsilon_twin(const std::string & twin, const fs::path & out) {
+    const std::string key = "s3gen.layer_norm_eps";
     std::string bytes;
     {
-        std::ifstream in(changed, std::ios::binary);
+        std::ifstream in(twin, std::ios::binary);
         bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
-    const std::string key = "s3gen.layer_norm_eps";
     const size_t at = bytes.find(key);
     require(at != std::string::npos, "the twin records " + key);
     uint32_t type = 0;
@@ -456,7 +447,42 @@ void epsilon_match(const std::string & twin) {
     require(type == 6, key + " is a float32");  // GGUF_TYPE_FLOAT32
     const float eps = 0.01f;
     std::memcpy(&bytes[at + key.size() + 4], &eps, 4);
-    std::ofstream(changed, std::ios::binary | std::ios::trunc) << bytes;
+    std::ofstream(out, std::ios::binary | std::ios::trunc) << bytes;
+}
+
+bool encoder_twin(const std::string & twin, const pcm::Resolved & r) {
+    bool encoder = false;
+    for (const auto & c : pcm::generation::probe({"chatterbox-enc"}, twin, r)) encoder = encoder || c.matched;
+    return encoder;
+}
+
+// The status entry of `stage` in a set's status ("" when it lists none).
+std::string stage_state(const Json & status, const std::string & stage) {
+    for (const Json & st : status.at("stages")) {
+        if (st.at("stage").get<std::string>() == stage) {
+            return st.at("route").get<std::string>() + "/" + st.at("state").get<std::string>();
+        }
+    }
+    return {};
+}
+
+// A generated stage's slot in the status: idle until requested (no route
+// yet), then generated or cached.
+bool generating(const std::string & state) {
+    return state == "none/idle" || state.rfind("generated/", 0) == 0 || state.rfind("cached/", 0) == 0;
+}
+
+// The encoder's program bakes in the GGUF's layer-norm epsilon, so the
+// template matches only the reference value: the same twin with another
+// epsilon is no_template.
+void epsilon_match(const std::string & twin) {
+    if (!pcm::generation::built()) return;
+    temp_dir scratch("eps");
+    const pcm::Resolved r = resolved_for(scratch.path / "cache");
+    if (!encoder_twin(twin, r)) return;
+    const fs::path changed = scratch.path / "eps.gguf";
+    write_epsilon_twin(twin, changed);
+    const std::string key = "s3gen.layer_norm_eps";
     bool matched = true;
     std::string reason;
     for (const auto & c : pcm::generation::probe({"chatterbox-enc"}, changed.string(), r)) {
@@ -465,6 +491,74 @@ void epsilon_match(const std::string & twin) {
     }
     check(!matched && reason.find(key) != std::string::npos,
           "an encoder GGUF with another layer-norm epsilon does not match: " + reason);
+}
+
+// A shared set planned from a GGUF whose template match was refused is bound
+// to that load too: once the path is loaded again from a GGUF the template
+// matches (the same pathname, replaced), get() plans it again and the
+// encoder generates.
+void refused_match_replanned(const std::string & twin) {
+    if (!pcm::generation::built() || !pcm::os_at_least(pcm::Manager::instance()->os_version(), 15, 7)) return;
+    temp_dir scratch("refused");
+    const pcm::Resolved r = resolved_for(scratch.path / "cache");
+    if (!encoder_twin(twin, r)) return;
+    std::fprintf(stderr, "refused match, then a matching GGUF: %s\n", twin.c_str());
+    const fs::path path = scratch.path / "s3gen.gguf";
+    write_epsilon_twin(twin, path);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    mark_loaded(path.string());
+    auto refused = cb::s3gen_sidecars::get(path.string(), o);
+    require(refused != nullptr, "a set reports the refused encoder");
+    check(!refused->generates() && stage_state(Json::parse(refused->status_json()), "encoder") == "none/no_template",
+          "the changed-epsilon load: the encoder is no_template");
+    const fs::path matching = scratch.path / "matching.gguf";
+    fs::copy_file(twin, matching);
+    fs::rename(matching, path);
+    mark_loaded(path.string());
+    auto replanned = cb::s3gen_sidecars::get(path.string(), o);
+    check(replanned && replanned != refused && replanned->generates(),
+          "after the path was loaded from a matching GGUF, get() plans again and the encoder generates");
+    refused.reset();
+    replanned.reset();
+    cb::s3gen_sidecars::release_all();
+}
+
+// The templates are matched against the file the S3Gen load streamed, not
+// what the caller's pathname names now: loaded through a symlink to the
+// matching twin and then retargeted to the changed-epsilon one, a new set
+// still generates the encoder (and the other way round it refuses it).
+void loaded_file_matched(const std::string & twin) {
+    if (!pcm::generation::built() || !pcm::os_at_least(pcm::Manager::instance()->os_version(), 15, 7)) return;
+    temp_dir scratch("snapshot");
+    const pcm::Resolved r = resolved_for(scratch.path / "cache");
+    if (!encoder_twin(twin, r)) return;
+    std::fprintf(stderr, "template match on the loaded file: %s\n", twin.c_str());
+    const fs::path good = scratch.path / "good.gguf", eps = scratch.path / "eps.gguf",
+                   link = scratch.path / "link.gguf";
+    fs::copy_file(twin, good);
+    write_epsilon_twin(twin, eps);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    for (const bool matching_loaded : {true, false}) {
+        fs::remove(link);
+        fs::create_symlink(matching_loaded ? good : eps, link);
+        mark_loaded(link.string());
+        fs::remove(link);
+        fs::create_symlink(matching_loaded ? eps : good, link);  // retargeted after the load
+        auto set = cb::s3gen_sidecars::create(link.string(), o);
+        require(set != nullptr, "a set through the retargeted link");
+        const std::string encoder = stage_state(Json::parse(set->status_json()), "encoder");
+        if (matching_loaded) {
+            check(set->generates() && generating(encoder),
+                  "loaded the matching twin, retargeted to the changed epsilon: the encoder generates (" + encoder +
+                      ")");
+        } else {
+            check(!set->generates() && encoder == "none/no_template",
+                  "loaded the changed epsilon, retargeted to the matching twin: the encoder is no_template (" +
+                      encoder + ")");
+        }
+    }
 }
 
 // A generated CFM stage's resident charge holds, once, the rollback copy of
@@ -499,6 +593,20 @@ std::string hift_twin(const std::vector<std::string> & twins) {
     for (const std::string & t : twins) {
         for (const auto & c : cb::coreml_stage_charges(t, o)) {
             if (c.stage == (int) cb::s3gen_stage::hift && c.route == "generate") return t;
+        }
+    }
+    return {};
+}
+
+// The twin whose encoder generates on this host, or "".
+std::string encoder_twin_of(const std::vector<std::string> & twins) {
+    if (!pcm::generation::built() || !pcm::os_at_least(pcm::Manager::instance()->os_version(), 15, 7)) return {};
+    temp_dir scratch("pick-enc");
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    for (const std::string & t : twins) {
+        for (const auto & c : cb::coreml_stage_charges(t, o)) {
+            if (c.stage == (int) cb::s3gen_stage::encoder && c.route == "generate") return t;
         }
     }
     return {};
@@ -605,6 +713,206 @@ void rebound_on_replacement(const std::string & twin) {
     cb::s3gen_sidecars::release_all();
 }
 
+// The template id the twin's `stage` generates from on this host, or "".
+std::string generated_template(const std::string & twin, cb::s3gen_stage stage, const fs::path & cache) {
+    CoremlOptions o;
+    o.cache_dir = cache.string();
+    for (const auto & c : cb::coreml_stage_charges(twin, o)) {
+        if (c.stage == (int) stage && c.route == "generate") return c.template_id;
+    }
+    return {};
+}
+
+// A generated stage serves only the S3Gen weights its set was made from.
+// Engine A's set acquires its HiFT on the weights A loaded; Engine B then
+// loads another GGUF (the S3Gen cache holds one model); A's file is
+// atomically replaced with other weights of the same geometry, and A's next
+// call reloads it before rendering on the plan it acquired. The synthesis
+// check (plan_bind_to_load) then runs that stage on ggml; on the weights it
+// was made from the plan keeps its model.
+void plan_bound_to_weights(const std::string & twin) {
+    std::fprintf(stderr, "plan bound to the rendered weights: %s\n", twin.c_str());
+    temp_dir scratch("weights");
+    const fs::path a = scratch.path / "a" / "s3gen.gguf", b = scratch.path / "b" / "s3gen.gguf";
+    fs::create_directories(a.parent_path());
+    fs::create_directories(b.parent_path());
+    fs::copy_file(twin, a);
+    fs::copy_file(twin, b);
+    const fs::path cache = scratch.path / "cache";
+    const std::optional<primed> p = prime_cache(a.string(), generated_template(twin, cb::s3gen_stage::hift, cache), cache);
+    require(p.has_value(), "a published HiFT artifact");
+    mark_loaded(a.string());  // Engine A's load
+    cb::coreml_test().placeholder_models = true;
+    auto engine_a = cb::s3gen_sidecars::create(a.string(), construct_all(cache));
+    require(engine_a != nullptr && engine_a->has(cb::s3gen_stage::hift), "Engine A's set with a generated HiFT");
+    engine_a->start_construction();
+    const auto plan = engine_a->acquire(cb::s3gen_call_shape{10, 20}, std::chrono::steady_clock::now());
+    require(plan && cb::plan_view(*plan, cb::s3gen_stage::hift).model, "Engine A's plan holds its ready HiFT");
+    cb::plan_bind_to_load(*plan, a.string());
+    check(cb::plan_view(*plan, cb::s3gen_stage::hift).model,
+          "on the weights it was made from, the plan keeps its generated HiFT");
+    mark_loaded(b.string());  // Engine B's load evicts A's model
+    const fs::path other = scratch.path / "other.gguf";
+    fs::copy_file(twin, other);
+    {
+        std::fstream f(other, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(-64, std::ios::end);
+        const char bytes[4] = {0x11, 0x22, 0x33, 0x44};
+        f.write(bytes, sizeof(bytes));
+    }
+    fs::rename(other, a);
+    mark_loaded(a.string());  // A's next call reloads its path: other weights
+    cb::plan_bind_to_load(*plan, a.string());
+    const cb::plan_stage_view hift = cb::plan_view(*plan, cb::s3gen_stage::hift);
+    check(!hift.model && hift.label == cb::GGML_STAGE_BACKEND,
+          "after A's path was reloaded from other weights, the plan runs its generated HiFT on ggml");
+    engine_a.reset();
+    cb::coreml_test().placeholder_models = false;
+}
+
+// The status entry of one function, or null.
+Json slot_entry(const Json & status, const std::string & stage, const std::string & function) {
+    for (const Json & st : status.at("stages")) {
+        if (st.at("stage") == stage && st.at("function") == function) return st;
+    }
+    return nullptr;
+}
+
+// A generated slot's first demand takes the artifact the cache already holds
+// before it requests a load, so the bounded wait reads its warm hint at
+// once, also while another load holds the loader (a request queued behind
+// it would not adopt): an encoder width demanded with prewarm none, HiFT in
+// the minimal construction group, and HiFT demanded with prewarm none.
+void first_demand_adopts(const std::string & enc_twin, const std::string & hift_twin) {
+    std::fprintf(stderr, "first demand adopts the cached artifact: %s, %s\n", enc_twin.c_str(), hift_twin.c_str());
+    temp_dir scratch("adopt");
+    const fs::path cache = scratch.path / "cache";
+    const std::string enc_id = generated_template(enc_twin, cb::s3gen_stage::encoder, cache);
+    const std::string hift_id = generated_template(hift_twin, cb::s3gen_stage::hift, cache);
+    const std::optional<primed> enc = prime_cache(enc_twin, enc_id, cache);
+    const std::optional<primed> hift = prime_cache(hift_twin, hift_id, cache);
+    require(enc && enc->functions.size() >= 2 && hift, "published encoder and HiFT artifacts");
+    write_runtime_hint(cache, *enc, enc->functions[1], cb::COREML_DEFAULT_UNITS, false, 10);
+    write_runtime_hint(cache, *hift, "main", cb::COREML_DEFAULT_UNITS, false, 10);
+    mark_loaded(enc_twin);
+    mark_loaded(hift_twin);
+    CoremlOptions none;
+    none.cache_dir = cache.string();
+    none.prewarm = CoremlOptions::Prewarm::none;
+    CoremlOptions minimal = none;
+    minimal.prewarm = CoremlOptions::Prewarm::minimal;
+
+    auto & hooks = cb::coreml_test();
+    hooks.clear_loads();
+    hooks.tracing = true;
+    hooks.hold_loads = true;
+    auto encoder = cb::s3gen_sidecars::create(enc_twin, none);
+    require(encoder != nullptr, "an encoder set");
+    const std::vector<int> widths = encoder->buckets(cb::s3gen_stage::encoder);
+    require(widths.size() >= 2, "encoder widths");
+    // The narrowest width's load starts and is held: the loader is busy.
+    encoder->acquire(cb::s3gen_call_shape{1, 2}, std::chrono::steady_clock::now());
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (hooks.loads().empty() && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    require(!hooks.loads().empty(), "a held encoder load");
+    const auto soon = [] { return std::chrono::steady_clock::now() + std::chrono::milliseconds(200); };
+    auto adopted = [](const Json & e) { return e.is_object() && !e.at("path").is_null() && !e.at("hint").is_null(); };
+
+    encoder->acquire(cb::s3gen_call_shape{widths[0] + 1, 2}, soon());
+    const Json width = slot_entry(Json::parse(encoder->status_json()), "encoder", enc->functions[1]);
+    check(adopted(width), "prewarm none: the first demand of a cached encoder width reads its artifact and hint: " +
+                              width.dump());
+
+    auto hift_minimal = cb::s3gen_sidecars::create(hift_twin, minimal);
+    require(hift_minimal != nullptr, "a HiFT set");
+    hift_minimal->start_construction();
+    const Json in_group = slot_entry(Json::parse(hift_minimal->status_json()), "hift", "main");
+    check(adopted(in_group), "prewarm minimal: HiFT's construction request reads its artifact and hint: " +
+                                 in_group.dump());
+
+    auto hift_none = cb::s3gen_sidecars::create(hift_twin, none);
+    require(hift_none != nullptr, "a HiFT set");
+    hift_none->acquire(cb::s3gen_call_shape{10, 20}, soon());
+    const Json demanded = slot_entry(Json::parse(hift_none->status_json()), "hift", "main");
+    check(adopted(demanded), "prewarm none: HiFT's first demand reads its artifact and hint: " + demanded.dump());
+
+    hooks.hold_loads = false;
+    hooks.tracing = false;
+    hooks.clear_loads();
+    encoder.reset();
+    hift_minimal.reset();
+    hift_none.reset();
+}
+
+// The public status of a matched twin follows the Chatterbox generation
+// floor, macOS 15.7: on 15.6 generation is unsupported (os) and so is every
+// matched stage; on 15.7 it is supported and the stage generates.
+void status_os_floor(const std::string & twin) {
+    if (!pcm::generation::built()) return;
+    temp_dir scratch("osstatus");
+    const fs::path cache = scratch.path / "cache";
+    std::string stage;
+    for (int s = 0; s < cb::S3GEN_STAGES && stage.empty(); ++s) {
+        if (!generated_template(twin, (cb::s3gen_stage) s, cache).empty()) stage = cb::to_string((cb::s3gen_stage) s);
+    }
+    if (stage.empty()) return;  // nothing generates on this host
+    std::fprintf(stderr, "status at the OS floor: %s (%s)\n", twin.c_str(), stage.c_str());
+    mark_loaded(twin);
+    CoremlOptions o;
+    o.cache_dir = cache.string();
+    for (const int os : {150600, 150700}) {
+        cb::coreml_test().os_override = os;
+        auto set = cb::s3gen_sidecars::create(twin, o);
+        const Json status = set ? Json::parse(set->status_json()) : Json::object();
+        cb::coreml_test().os_override = 0;
+        require(set != nullptr, "a set on the matched twin");
+        const Json & g = status.at("generation");
+        const std::string state = stage_state(status, stage);
+        if (os == 150600) {
+            check(g.at("supported") == false && g.at("reason") == "os" && state == "none/unsupported(os)",
+                  "macOS 15.6: generation.supported false, reason os, " + stage + " " + state);
+        } else {
+            check(g.at("supported") == true && g.at("reason").is_null() && generating(state),
+                  "macOS 15.7: generation.supported true, reason null, " + stage + " " + state);
+        }
+    }
+}
+
+// chatterbox-fit-params --json on an assessment that ends in an error (an
+// adjacent prebuilt sidecar, whose memory is not priced, and a missing T3):
+// status 2, coreml-memory-estimate-unavailable, and both component verdicts
+// null, never an affirmative default.
+void fit_json_error_unassessed(const std::string & twin) {
+    temp_dir scratch("fitjson");
+    const fs::path gguf = scratch.path / "chatterbox-s3gen-q8_0.gguf";
+    fs::copy_file(twin, gguf);
+    fs::create_directories(scratch.path / "chatterbox-s3gen-hift.mlmodelc");
+    const std::string t3 = (scratch.path / "missing-t3.gguf").string(), s3gen = gguf.string(),
+                      cache = (scratch.path / "cache").string(), out = (scratch.path / "fit.json").string();
+    std::vector<std::string> args = {"chatterbox-fit-params", "--t3", t3, "--s3gen", s3gen, "--json",
+                                     "--coreml-cache-dir", cache};
+    std::vector<char *> argv;
+    for (auto & a : args) argv.push_back(a.data());
+    std::fflush(stdout);
+    const int saved = ::dup(1);
+    const int fd = ::open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    require(saved >= 0 && fd >= 0, "redirect stdout");
+    ::dup2(fd, 1);
+    ::close(fd);
+    const int rc = chatterbox_fit_cli_main((int) argv.size(), argv.data());
+    std::fflush(stdout);
+    ::dup2(saved, 1);
+    ::close(saved);
+    std::ifstream in(out);
+    const Json j = Json::parse(in, nullptr, false);
+    const bool ok = !j.is_discarded() && rc == 2 && j.at("status") == 2 && j.at("fits") == false &&
+                    j.at("reason") == "coreml-memory-estimate-unavailable" && j.at("coreml").at("route") == "prebuilt" &&
+                    j.at("coreml").at("fits").is_null() && j.at("ggmlOnly").at("fits").is_null();
+    check(ok, "fit JSON on an error: status 2 and both component verdicts null: " + (j.is_discarded() ? "?" : j.dump()));
+}
+
 // A resource failure of a load (the framework's interrupted XPC connection)
 // is transient: the published artifact stays where it is (no quarantine) and
 // the cache still finds it.
@@ -701,10 +1009,18 @@ int hermetic(const std::vector<std::string> & twins) {
     for (const std::string & t : twins) os_floor(t);
     for (const std::string & t : twins) cfm_rollback_charge(t);
     for (const std::string & t : twins) epsilon_match(t);
+    for (const std::string & t : twins) refused_match_replanned(t);
+    for (const std::string & t : twins) loaded_file_matched(t);
+    if (!twins.empty()) {
+        status_os_floor(twins.front());
+        fit_json_error_unassessed(twins.front());
+    }
     if (const std::string h = hift_twin(twins); !h.empty()) {
         bound_to_load(h);
         rebound_on_replacement(h);
+        plan_bound_to_weights(h);
         resource_failure_keeps_artifact(h);
+        if (const std::string e = encoder_twin_of(twins); !e.empty()) first_demand_adopts(e, h);
     }
 #endif
     if (g_failures) {

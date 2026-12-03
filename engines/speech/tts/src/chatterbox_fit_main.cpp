@@ -78,12 +78,15 @@ void print_json(const tts_cpp::FitResult & r, uint64_t margin_bytes) {
     std::printf("  \"deviceProjectedBytes\": %" PRIu64 ",\n", r.device.total_bytes);
     std::printf("  \"hostBytes\": %" PRIu64 ",\n", r.host_bytes);
     std::printf("  \"marginBytes\": %" PRIu64 ",\n", margin_bytes);
-    // The Core ML-inclusive verdict and today's ggml-only one.
+    // The Core ML-inclusive verdict and today's ggml-only one. An error
+    // (status 2) assessed neither: both are null, never a default.
+    const bool assessed = r.status != tts_cpp::FitStatus::Error;
+    auto verdict = [&](bool v) { return assessed ? b(v) : "null"; };
     std::printf("  \"coreml\": {\"route\": \"%s\", \"fits\": %s, \"bytes\": %" PRIu64
                 ", \"validated\": %s, \"disabledReason\": %s},\n",
-                json_escape(r.coreml.route).c_str(), b(r.coreml.fits), r.coreml.bytes, b(r.coreml.validated),
+                json_escape(r.coreml.route).c_str(), verdict(r.coreml.fits), r.coreml.bytes, b(r.coreml.validated),
                 r.coreml.disabled_reason.empty() ? "null" : ("\"" + json_escape(r.coreml.disabled_reason) + "\"").c_str());
-    std::printf("  \"ggmlOnly\": {\"fits\": %s}\n", b(r.coreml.ggml_only_fits));
+    std::printf("  \"ggmlOnly\": {\"fits\": %s}\n", verdict(r.coreml.ggml_only_fits));
     std::printf("}\n");
 }
 

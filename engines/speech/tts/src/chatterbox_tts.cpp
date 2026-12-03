@@ -2890,6 +2890,9 @@ static int s3gen_synthesize_impl(
             opts, speech_tokens,
             std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget));
     }
+    // A plan acquired before this call's model was (re)loaded may hold
+    // generated stages made from weights the path no longer holds.
+    if (plan) coreml::plan_bind_to_load(*plan, gguf_path);
     const bool coreml_strict = plan && coreml::plan_strict(*plan);
     auto stage_label = [&](coreml::s3gen_stage stage, bool served) {
         return served ? coreml::plan_view(*plan, stage).label : std::string(coreml::GGML_STAGE_BACKEND);
