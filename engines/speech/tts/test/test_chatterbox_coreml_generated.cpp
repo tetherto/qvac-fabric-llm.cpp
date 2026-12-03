@@ -60,8 +60,10 @@
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
