@@ -210,6 +210,64 @@ static void test_compact_override_rollback() {
     }
 }
 
+static void test_host_weights_evictable() {
+    struct evictable_case {
+        const char *   label;
+        llama_load_mode load_mode;
+        bool           mmap_supported;
+        bool           shares_host;
+        bool           evictable;
+    };
+    const evictable_case cases[] = {
+        {"mmap",                              LLAMA_LOAD_MODE_MMAP,       true,  false, true },
+        {"auto maps the file",                LLAMA_LOAD_MODE_AUTO,       true,  false, true },
+        {"auto without mmap support",         LLAMA_LOAD_MODE_AUTO,       false, false, false},
+        {"none",                              LLAMA_LOAD_MODE_NONE,       true,  false, false},
+        {"mlock",                             LLAMA_LOAD_MODE_MLOCK,      true,  false, false},
+        {"mmap with mlock",                   LLAMA_LOAD_MODE_MMAP_MLOCK, true,  false, false},
+        {"direct io",                         LLAMA_LOAD_MODE_DIRECT_IO,  true,  false, false},
+        {"mmap next to a shared device",      LLAMA_LOAD_MODE_MMAP,       true,  true,  false},
+        {"auto next to a shared device",      LLAMA_LOAD_MODE_AUTO,       true,  true,  false},
+    };
+    for (const auto & tc : cases) {
+        expect_i64(tc.label, common_fit_host_weights_evictable(tc.load_mode, tc.mmap_supported, tc.shares_host), tc.evictable);
+    }
+}
+
+static void test_host_model_resident() {
+    common_device_memory_data host_row = {};
+    host_row.model         = 1000;
+    host_row.model_copied  = 300;
+    host_row.model_wrapped = 200;
+
+    // no device: nothing shares host memory, so mapped weights stay evictable where the system can map the file
+    const std::vector<ggml_backend_dev_t> no_devices;
+    llama_model_params mparams = llama_model_default_params();
+
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    expect_i64("mapped weights are evictable, the copied ones resident",
+        common_fit_host_model_resident(mparams, no_devices, host_row), llama_supports_mmap() ? 300 : 800);
+
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    expect_i64("a load that reads the file keeps every weight but the ones a device wraps",
+        common_fit_host_model_resident(mparams, no_devices, host_row), 800);
+}
+
+static void test_mapped_views_overlap() {
+    constexpr size_t page       = 16384;
+    constexpr size_t max_buffer = 100 * page;
+    constexpr size_t max_tensor = 9 * page + 1; // padded to 10 pages, plus one page of slack: views overlap by 11 pages
+
+    expect_i64("weights within one view",
+        common_fit_mapped_views_overlap(100 * page, max_buffer, max_tensor, page), 0);
+    // views at 0 and 89 pages, the second ends at 150: 161 pages wrapped
+    expect_i64("two views overlap once",
+        common_fit_mapped_views_overlap(150 * page, max_buffer, max_tensor, page), 11 * page);
+    // views at 0, 89 and 178 pages, the third ends at 250: 272 pages wrapped
+    expect_i64("three views overlap twice",
+        common_fit_mapped_views_overlap(250 * page, max_buffer, max_tensor, page), 22 * page);
+}
+
 int main() {
     ggml_time_init();
     test_compact_override_rollback();
@@ -222,6 +280,9 @@ int main() {
     test_auto_cache_backends();
     test_automatic_acceleration();
     test_auto_cache_preserves_context_fitting();
+    test_host_weights_evictable();
+    test_host_model_resident();
+    test_mapped_views_overlap();
     // --- common_fit_shared_pool_deficit ---
 
     // nd == 1, discrete GPU: device demand never counts against the host pool.

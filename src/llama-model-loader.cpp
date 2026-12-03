@@ -1769,7 +1769,7 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
 }
 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
-    GGML_ASSERT(idx < mappings.size());
+    GGML_ASSERT(idx < files.size());
 
     // data of this context, and data of the other contexts that share the same file
     // a weight that is mapped in several contexts (e.g. the token embedding) is not foreign data
