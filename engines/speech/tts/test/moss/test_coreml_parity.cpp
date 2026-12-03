@@ -164,14 +164,35 @@ void check_partial_segment_on_ggml(SpeechTokenizer & coreml, SpeechTokenizer & g
     check(same && coreml.run_backend() == GGML_STAGE_BACKEND, "a partial segment stays on the ggml tokenizer");
 }
 
-void test_tokenizer_codes(const std::string & codec_path, const std::vector<float> & audio) {
-    set_env(COREML_STRICT_ENV);
+// Under the default policy construction only queues the staged bundle's
+// load: a full segment before it is ready runs on ggml and reports
+// coreml_pending, and the stage becomes ready in the background.
+void test_tokenizer_default_policy(const std::string & codec_path, const std::vector<float> & audio) {
     SpeechTokenizer coreml(codec_path, {"", use_gpu()}, PARITY_THREADS);
+    const std::vector<float> segment = looped(audio, (size_t) coreml.config().chunk_samples);
+    coreml.begin_run();
+    coreml.encode(segment);
+    const bool on_ggml = coreml.run_backend() == GGML_STAGE_BACKEND;
+    check(!on_ggml || coreml.run_pending(),
+          "a full segment before the staged tokenizer is ready runs on ggml with coreml_pending (" +
+              coreml.run_backend() + ")");
+    check(coreml.coreml().wait(-1, nullptr) && coreml.on_coreml(),
+          "the staged tokenizer becomes ready in the background");
+}
+
+void test_tokenizer_codes(const std::string & codec_path, const std::vector<float> & audio) {
+    // wait = construct: the constructor returns once the staged bundle is
+    // loaded, so the codes below compare the sidecar, not a pending fallback.
+    tts_cpp::CoremlOptions construct;
+    construct.wait = tts_cpp::CoremlOptions::Wait::construct;
+    set_env(COREML_STRICT_ENV);
+    SpeechTokenizer coreml(codec_path, {"", use_gpu()}, PARITY_THREADS, AttentionLayout::Automatic, construct);
     clear_env(COREML_STRICT_ENV);
     set_env(COREML_DISABLE_ENV);
     SpeechTokenizer ggml(codec_path, {"", use_gpu()}, PARITY_THREADS);
     clear_env(COREML_DISABLE_ENV);
-    check(coreml.on_coreml() && !ggml.on_coreml(), "the staged tokenizer sidecar attaches; MOSS_COREML_DISABLE skips it");
+    check(coreml.on_coreml() && !ggml.on_coreml(),
+          "the staged tokenizer sidecar is ready after a construction that waits for it; MOSS_COREML_DISABLE skips it");
     if (!coreml.on_coreml()) {
         return;
     }
@@ -217,6 +238,7 @@ bool run_speech_tokenizer(const std::vector<float> & audio) {
         std::printf("speech tokenizer: skipped (set %s)\n", SPEECH_CODEC_ENV);
         return false;
     }
+    test_tokenizer_default_policy(codec_path, audio);
     test_tokenizer_codes(codec_path, audio);
     test_tokenizer_strict_without_sidecar(codec_path, audio);
     test_tokenizer_invalid_sidecar(codec_path, audio);
@@ -274,10 +296,18 @@ void test_sfx_engine(const std::string & model_path) {
     options.model_path = model_path;
     options.n_threads = PARITY_THREADS;
     options.use_gpu = use_gpu();
+    {
+        // Under the default policy construction only queues the VAE's load.
+        tts_cpp::moss::SoundEffectEngine engine(options);
+        check(engine.coreml_wait(-1) && engine.vae_on_coreml(),
+              "the staged VAE sidecar becomes ready in the background after a default construction");
+    }
+    options.coreml.wait = tts_cpp::CoremlOptions::Wait::construct;
     set_env(COREML_STRICT_ENV);
     tts_cpp::moss::SoundEffectEngine engine(options);
     clear_env(COREML_STRICT_ENV);
-    check(engine.dit_on_coreml() && engine.vae_on_coreml(), "the engine attaches both SoundEffect sidecars");
+    check(engine.dit_on_coreml() && engine.vae_on_coreml(),
+          "the engine attaches both SoundEffect sidecars, the VAE ready after a construction that waits for it");
 }
 
 void test_sfx_invalid_sidecars(const std::string & model_path) {

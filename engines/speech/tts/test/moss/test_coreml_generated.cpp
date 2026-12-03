@@ -196,9 +196,13 @@ void check_ready(const CoremlStage & stage, const char * route, const std::strin
 // An adjacent bundle (here the generated artifact copied next to a link to
 // the GGUF) is the prebuilt route: nothing loads it at construction; the
 // first unit's demand loads and warms it in the background, and a bundle
-// that cannot load leaves the stage on ggml.
+// that cannot load leaves the stage on ggml. The first unit is not waited on
+// (no hint yet); once the load wrote its hint, a new stage's first unit waits
+// for the hinted load that ends within the unit's estimated ggml time, and a
+// zero estimate does not.
 void check_adjacent_bundle(GeneratedStage stage, const std::string & gguf, const std::string & artifact,
-                           const std::vector<int64_t> & geometry, const fs::path & root, const char * name) {
+                           const std::vector<int64_t> & geometry, const fs::path & root, const char * name,
+                           std::chrono::milliseconds estimate) {
     const auto sidecar = [stage](const fs::path & model) {
         return fs::path(stage == GeneratedStage::speech_tokenizer ? speech_tokenizer_sidecar_path(model.string())
                                                                   : sfx_vae_sidecar_path(model.string()));
@@ -213,18 +217,43 @@ void check_adjacent_bundle(GeneratedStage stage, const std::string & gguf, const
     options.wait = CoremlOptions::Wait::none;
     check(plan_generated_route(stage, model.string(), options).route == "prebuilt",
           std::string(name) + ": an adjacent bundle plans the prebuilt route");
-    const auto made = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
-                                        std::nullopt);
-    const auto idle = status_of(*made);
-    check(idle["state"] == "idle" && idle["route"] == "prebuilt",
-          std::string(name) + ": construction does not load the adjacent bundle (" + idle.dump() + ")");
-    const StageCall first = made->acquire(nullptr);
-    check(first.model || first.pending, std::string(name) + ": the first unit demands the adjacent bundle");
-    check(made->wait(-1, nullptr), std::string(name) + ": the adjacent bundle becomes ready in the background");
-    check_ready(*made, "prebuilt", std::string(name) + " adjacent");
-    const StageCall warm = made->acquire(nullptr);
-    check(warm.model && !warm.pending && warm.model->label() == std::string(GPU_LABEL),
-          std::string(name) + ": a unit after the load runs on the adjacent bundle");
+    {
+        const auto made = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
+                                            std::nullopt);
+        const auto idle = status_of(*made);
+        check(idle["state"] == "idle" && idle["route"] == "prebuilt",
+              std::string(name) + ": construction does not load the adjacent bundle (" + idle.dump() + ")");
+        StageCall first = made->acquire(nullptr, estimate);
+        check(!first.model && first.pending,
+              std::string(name) + ": the first unit demands the adjacent bundle and is not waited on without a hint");
+        first = {};
+        check(made->wait(-1, nullptr), std::string(name) + ": the adjacent bundle becomes ready in the background");
+        check_ready(*made, "prebuilt", std::string(name) + " adjacent");
+        const StageCall warm = made->acquire(nullptr);
+        check(warm.model && !warm.pending && warm.model->label() == std::string(GPU_LABEL),
+              std::string(name) + ": a unit after the load runs on the adjacent bundle");
+    }
+    {
+        const auto hinted = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
+                                              std::nullopt);
+        const auto start = std::chrono::steady_clock::now();
+        const StageCall waited = hinted->acquire(nullptr, estimate);
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::printf("%s: the hinted adjacent load was waited on for %.1f ms (estimate %lld ms)\n", name, ms,
+                    (long long) estimate.count());
+        check(waited.model && !waited.pending,
+              std::string(name) + ": a new stage's first unit waits for the hinted load within its ggml estimate (" +
+                  status_of(*hinted).dump() + ")");
+    }
+    {
+        const auto hinted = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
+                                              std::nullopt);
+        StageCall zero = hinted->acquire(nullptr, std::chrono::milliseconds(0));
+        check(!zero.model && zero.pending, std::string(name) + ": a zero estimate does not wait for the hinted load");
+        zero = {};
+        hinted->wait(-1, nullptr);
+    }
 
     const fs::path broken_dir = root / "adjacent-broken";
     fs::create_directories(broken_dir);
@@ -347,8 +376,10 @@ void run_tokenizer(const std::string & gguf, const std::vector<float> & audio, c
               std::string(limited_ok ? "" : "threw, ") + limited.run_backend() + ", " +
               status_of(limited.coreml()).dump() + ")");
 
+    // The tokenizer's own estimate is below its hinted load, so a generous
+    // one shows the wait.
     check_adjacent_bundle(GeneratedStage::speech_tokenizer, gguf, status_of(generated.coreml())["path"],
-                          tokenizer_geometry(generated.config()), cache, "tokenizer");
+                          tokenizer_geometry(generated.config()), cache, "tokenizer", std::chrono::seconds(60));
 }
 
 // ---- SoundEffect VAE -------------------------------------------------------
@@ -362,41 +393,97 @@ void stale_hints(const fs::path & cache) {
     }
 }
 
-// Fit (from the request's projection, the free memory and the worst-case
-// projection the engine assesses its budget against) and construction (from
-// that worst case) decide memory-degrade the same way for each budget.
+// Fit and construction reach the same memory-degrade decision from the same
+// inputs: the worst-case projection with the margin, against min(free memory,
+// budget). Under memory-degrade, fit reports the ggml-only verdict, so Core ML
+// never turns a request ggml serves into a refusal.
 void check_vae_budgets(const std::string & gguf, const SfxConfig & config, const CoremlOptions & options,
                        uint64_t envelope) {
     constexpr uint64_t REQUEST_BYTES = 48ull << 20;
     constexpr uint64_t WORST_CASE_BYTES = 64ull << 20;
+    constexpr uint64_t MARGIN_BYTES = 32ull << 20;
     constexpr uint64_t FREE_BYTES = 4ull << 30;
     struct Case {
         const char * name;
-        uint64_t budget;
-        bool coreml_fits, ggml_fits, degraded;
+        uint64_t budget, free, margin;
+        bool coreml_fits, ggml_fits, degraded, fits;
     };
     const Case cases[] = {
-        {"a roomy budget", FREE_BYTES, true, true, false},
-        {"a budget only ggml fits", WORST_CASE_BYTES + envelope / 2, false, true, true},
-        {"a budget equal to the ggml projection", WORST_CASE_BYTES, false, true, true},
-        {"a budget below the ggml projection", REQUEST_BYTES / 2, false, false, true},
+        {"a roomy budget", FREE_BYTES, FREE_BYTES, 0, true, true, false, true},
+        {"a budget only ggml fits", WORST_CASE_BYTES + envelope / 2, FREE_BYTES, 0, false, true, true, true},
+        {"a budget equal to the ggml projection", WORST_CASE_BYTES, FREE_BYTES, 0, false, true, true, true},
+        {"a budget below the ggml projection", REQUEST_BYTES / 2, FREE_BYTES, 0, false, false, true, false},
+        // The worst case fits with the envelope, the margin pushes it over.
+        {"a margin crossing the boundary", WORST_CASE_BYTES + envelope, FREE_BYTES, MARGIN_BYTES, false, true, true,
+         true},
+        {"free memory below the budget", FREE_BYTES, WORST_CASE_BYTES + envelope / 2, 0, false, true, true, true},
+        {"free memory below a budget that fits", FREE_BYTES, WORST_CASE_BYTES + envelope, 0, true, true, false, true},
     };
     for (const Case & c : cases) {
         auto budget = options;
         budget.use = CoremlOptions::Use::require;
         budget.memory_budget_bytes = (int64_t) c.budget;
-        const auto fit = sfx_vae_coreml_fit(gguf, budget, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES);
-        const auto made = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), budget,
-                                            vae_geometry(config), WORST_CASE_BYTES);
+        const uint64_t worst = WORST_CASE_BYTES + c.margin;
+        const auto fit = sfx_vae_coreml_fit(gguf, budget, REQUEST_BYTES + c.margin, c.free, worst);
+        const auto made =
+            make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), budget, vae_geometry(config), worst,
+                              c.free);
         const std::string state = status_of(*made)["state"];
+        const bool fits = fit.disabled_reason.empty() ? fit.fits : fit.ggml_only_fits;
         check(fit.fits == c.coreml_fits && fit.ggml_only_fits == c.ggml_fits &&
-                  (fit.disabled_reason == "memory") == c.degraded,
+                  (fit.disabled_reason == "memory") == c.degraded && fits == c.fits,
               std::string("VAE: ") + c.name + ": fit verdicts (coreml " + (fit.fits ? "fits" : "no") + ", ggml " +
                   (fit.ggml_only_fits ? "fits" : "no") + ", disabled '" + fit.disabled_reason + "')");
+        check(!(fit.ggml_only_fits && !fits), std::string("VAE: ") + c.name + ": fit never refuses what ggml serves");
         check(made->routed() != c.degraded && made->strict() != c.degraded && (state == "disabled") == c.degraded,
               std::string("VAE: ") + c.name + ": construction " + (c.degraded ? "drops" : "keeps") +
                   " Core ML and strictness as fit says (" + state + ")");
     }
+}
+
+// An adjacent copy of the validated generated VAE is priced by the
+// template's charges, in fit and construction alike: fit charges the same
+// envelope as the generated route, and near a budget both drop Core ML. A
+// bundle of another geometry (here a weight file of another size) is not
+// priced, so fit cannot project it.
+void check_adjacent_vae_pricing(const std::string & gguf, const std::string & artifact, const SfxConfig & config,
+                                const fs::path & root, uint64_t envelope) {
+    constexpr uint64_t REQUEST_BYTES = 48ull << 20;
+    constexpr uint64_t WORST_CASE_BYTES = 64ull << 20;
+    constexpr uint64_t FREE_BYTES = 4ull << 30;
+    const auto stage_at = [&](const char * name) {
+        const fs::path dir = root / name;
+        fs::create_directories(dir);
+        const fs::path model = dir / fs::path(gguf).filename();
+        fs::create_symlink(fs::absolute(gguf), model);
+        fs::copy(artifact, sfx_vae_sidecar_path(model.string()), fs::copy_options::recursive);
+        return model.string();
+    };
+    auto options = generated_options(root / "priced-cache");
+    options.prewarm = CoremlOptions::Prewarm::none;
+    options.wait = CoremlOptions::Wait::none;
+    const std::string priced = stage_at("priced");
+    const auto roomy = sfx_vae_coreml_fit(priced, options, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES);
+    check(roomy.route == "prebuilt" && roomy.validated && roomy.bytes == envelope && roomy.fits &&
+              !stage_plans_prebuilt(GeneratedStage::sfx_vae, priced, options),
+          "VAE: an adjacent copy of the validated generated model is priced by the template's envelope (" +
+              std::to_string(roomy.bytes) + " bytes)");
+    auto near = options;
+    near.memory_budget_bytes = (int64_t) (WORST_CASE_BYTES + envelope / 2);
+    const auto fit = sfx_vae_coreml_fit(priced, near, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES);
+    const auto made = make_coreml_stage(GeneratedStage::sfx_vae, priced, GgufSample(priced), near,
+                                        vae_geometry(config), WORST_CASE_BYTES, FREE_BYTES);
+    check(fit.disabled_reason == "memory" && fit.ggml_only_fits && !made->routed() &&
+              status_of(*made)["state"] == "disabled",
+          "VAE: near the budget, fit and construction drop the priced adjacent bundle (" + fit.disabled_reason +
+              ", " + status_of(*made).dump() + ")");
+
+    const std::string other = stage_at("unpriced");
+    const fs::path weights = fs::path(sfx_vae_sidecar_path(other)) / "weights" / "weight.bin";
+    fs::resize_file(weights, fs::file_size(weights) - 64);
+    check(stage_plans_prebuilt(GeneratedStage::sfx_vae, other, options) &&
+              sfx_vae_coreml_fit(other, options, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES).bytes == 0,
+          "VAE: an adjacent bundle of another geometry stays unpriced");
 }
 
 void run_vae(const std::string & gguf, const fs::path & cache_root) {
@@ -417,8 +504,9 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
     const auto & config = model.config();
     const auto stage = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), options,
                                          vae_geometry(config), std::nullopt);
-    // A request while its model generates runs on ggml, pending.
-    const StageCall cold = stage->acquire(nullptr);
+    // A request while its model generates runs on ggml, pending: a cold
+    // route is never waited on, whatever the estimate.
+    const StageCall cold = stage->acquire(nullptr, sfx_vae_acquire_budget(config.latent_frames()));
     check(!cold.model && cold.pending, "VAE: a request while its model generates runs on ggml with coreml_pending");
     check(stage->wait(-1, nullptr), "VAE: the demanded model becomes ready");
     check_ready(*stage, "generated", "VAE");
@@ -456,7 +544,8 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
 
     check_vae_budgets(gguf, config, wait_call, before.bytes);
     check_adjacent_bundle(GeneratedStage::sfx_vae, gguf, status_of(*stage)["path"], vae_geometry(config),
-                          cache_root, "VAE");
+                          cache_root, "VAE", sfx_vae_acquire_budget(config.latent_frames()));
+    check_adjacent_vae_pricing(gguf, status_of(*stage)["path"], config, cache_root, before.bytes);
 }
 
 // ---- memory schedule -------------------------------------------------------
@@ -464,6 +553,40 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
 struct ScheduleCall {
     bool ok = false;
     std::string backend;
+};
+
+// A model the measured slot acquired, lent to one unit of the production
+// path; the slot's handle keeps it alive.
+class BorrowedModel final : public StageModel {
+public:
+    explicit BorrowedModel(StageModel & model) : m_(model) {}
+    int window() const override { return m_.window(); }
+    bool predict(const std::vector<float> & in, std::vector<float> & out) override { return m_.predict(in, out); }
+    const char * label() const override { return m_.label(); }
+    void retire() override { m_.retire(); }
+
+private:
+    StageModel & m_;
+};
+
+// The stage a schedule's production tokenizer runs through: each unit gets
+// the model lent for it, or none (ggml).
+class LentStage final : public CoremlStage {
+public:
+    std::shared_ptr<StageModel> lent;
+    StageCall acquire(const std::atomic<bool> *, std::chrono::milliseconds) override {
+        StageCall call;
+        call.model = lent;
+        return call;
+    }
+    bool strict() const override { return false; }
+    bool routed() const override { return true; }
+    bool ready() const override { return lent != nullptr; }
+    std::string state() const override { return lent ? "ready" : "queued"; }
+    std::string status() const override { return "{}"; }
+    std::string construction_json() const override { return "{}"; }
+    std::string prewarm(CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> &) override { return "{}"; }
+    bool wait(int64_t, const std::atomic<uint64_t> *) const override { return ready(); }
 };
 
 // The overlapped memory schedule of one stage: ggml calls on this thread
@@ -624,23 +747,35 @@ std::string adjacent_copy(GeneratedStage stage, const std::string & gguf, const 
     return model.string();
 }
 
+// Both calls run the production full-segment path (log-mel, the encoder on
+// ggml or on the measured slot's model, then the ggml quantizer over the
+// pooled states), on one tokenizer, so the sampler sees the quantizer graph
+// and the mel and pooled buffers beside the resident Core ML model. A Core ML
+// call must report its backend and codes that agree with ggml.
 void schedule_tokenizer(const std::string & gguf, const fs::path & cache) {
     auto off = generated_options(cache);
     off.use = CoremlOptions::Use::off;
-    SpeechTokenizer ggml(gguf, backend(), THREADS, AttentionLayout::Automatic, off);
-    const auto & config = ggml.config();
-    const SpeechSegmentCapacity capacity = speech_segment_capacity(config);
+    SpeechTokenizer tokenizer(gguf, backend(), THREADS, AttentionLayout::Automatic, off);
+    auto lent = std::make_shared<LentStage>();
+    tokenizer.attach_stage(lent);
+    const auto & config = tokenizer.config();
     std::vector<float> audio((size_t) config.chunk_samples);
     for (size_t i = 0; i < audio.size(); ++i) audio[i] = 0.1f * std::sin(0.05f * (float) i);
-    std::vector<float> mel((size_t) config.n_mels * capacity.mel_frames, 0.0f);
-    std::vector<float> states;
+    tokenizer.begin_run();
+    const std::vector<int32_t> reference = tokenizer.encode(audio);
     const auto ggml_call = [&] {
-        ggml.begin_run();
-        const bool ok = !ggml.encode(audio).empty();
-        return ScheduleCall{ok, ggml.run_backend()};
+        lent->lent.reset();
+        tokenizer.begin_run();
+        const bool ok = tokenizer.encode(audio).size() == reference.size();
+        return ScheduleCall{ok, tokenizer.run_backend()};
     };
     const auto coreml_call = [&](StageModel & model) {
-        return ScheduleCall{model.predict(mel, states), model.label()};
+        lent->lent = std::make_shared<BorrowedModel>(model);
+        tokenizer.begin_run();
+        const std::vector<int32_t> codes = tokenizer.encode(audio);
+        lent->lent.reset();
+        const bool ok = codes.size() == reference.size() && code_agreement(codes, reference) >= CODE_AGREEMENT;
+        return ScheduleCall{ok, tokenizer.run_backend()};
     };
     memory_schedule("tokenizer", GeneratedStage::speech_tokenizer, gguf, gguf, cache / "generated",
                     tokenizer_geometry(config), ggml_call, coreml_call);
@@ -666,17 +801,7 @@ void schedule_vae(const std::string & gguf, const fs::path & cache) {
     const auto ggml_call = [&] { return decode(none); };
     // One request holds one model for its whole decode, as the engine does.
     const auto coreml_call = [&](StageModel & held) {
-        struct Borrowed final : StageModel {
-            StageModel & m;
-            explicit Borrowed(StageModel & model) : m(model) {}
-            int window() const override { return m.window(); }
-            bool predict(const std::vector<float> & in, std::vector<float> & out) override {
-                return m.predict(in, out);
-            }
-            const char * label() const override { return m.label(); }
-            void retire() override { m.retire(); }
-        };
-        auto sidecar = sfx_vae_sidecar(std::make_shared<Borrowed>(held));
+        auto sidecar = sfx_vae_sidecar(std::make_shared<BorrowedModel>(held));
         return decode(sidecar);
     };
     memory_schedule("VAE", GeneratedStage::sfx_vae, gguf, gguf, cache / "generated", vae_geometry(config),
