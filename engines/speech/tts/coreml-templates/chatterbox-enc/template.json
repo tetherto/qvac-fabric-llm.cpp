@@ -35,7 +35,8 @@
       "s3gen.encoder.head_dim": 64,
       "s3gen.encoder.ff_size": 2048,
       "s3gen.encoder.token_mel_ratio": 2,
-      "s3gen.encoder.pre_lookahead_len": 3
+      "s3gen.encoder.pre_lookahead_len": 3,
+      "s3gen.layer_norm_eps": 9.999999960041972e-13
     }
   },
   "provided": [

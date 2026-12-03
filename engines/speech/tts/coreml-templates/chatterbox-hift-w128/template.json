@@ -20,9 +20,9 @@
     "gguf_name": "chatterbox-s3gen.gguf"
   },
   "min_os": {
-    "macos": "15.0"
+    "macos": "15.7"
   },
-  "multifunction_ane": false,
+  "multifunction_ane": true,
   "default_compute_units": "cpu_and_ane",
   "shareable": true,
   "pad_safe": false,
