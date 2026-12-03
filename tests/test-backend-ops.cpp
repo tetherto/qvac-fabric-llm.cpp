@@ -16474,9 +16474,28 @@ struct test_flash_attn_ext_indexed_bias_clamp : public test_flash_attn_ext_index
     }
 };
 
-// the indexed bias against the dense fallback llama builds without it: the gathered bias plus the mask in F32, cast to
-// an F16 mask. Sums sit on f16 ties, at the ends of the f16 range and among the subnormals, so a bias that is not rounded
-// as the cast rounds changes the output bits.
+// keeps the -inf keys of a mask, 0 elsewhere
+static std::vector<ggml_fp16_t> mask_neg_inf_keys(const std::vector<ggml_fp16_t> & mask) {
+    const ggml_fp16_t zero    = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
+    std::vector<ggml_fp16_t> keys(mask.size());
+    for (size_t i = 0; i < mask.size(); ++i) {
+        keys[i] = ggml_fp16_to_fp32(mask[i]) == -INFINITY ? neg_inf : zero;
+    }
+    return keys;
+}
+
+static std::vector<int32_t> key_bias_indices(int64_t kv, int64_t n_queries) {
+    std::vector<int32_t> idx(kv*n_queries);
+    for (size_t i = 0; i < idx.size(); ++i) {
+        idx[i] = (int32_t) (i % (size_t) kv);
+    }
+    return idx;
+}
+
+// the indexed bias against the F16 mask the dense fallback builds (the gathered bias plus the mask in F32, cast to F16),
+// read back through a table of one bin per key so both attentions run the same kernel. Sums sit on f16 ties, at the ends
+// of the f16 range and among the subnormals, so a bias that is not rounded as the cast rounds changes the output bits.
 struct test_flash_attn_ext_indexed_bias_dense : public test_flash_attn_ext_indexed_bias_self {
     static constexpr int64_t large_query_stride = 3;
 
@@ -16495,7 +16514,14 @@ struct test_flash_attn_ext_indexed_bias_dense : public test_flash_attn_ext_index
         bias = ggml_reshape_4d(ctx, bias, n_head, kv, nb, n_stream);
         bias = ggml_cont(ctx, ggml_permute(ctx, bias, 2, 0, 1, 3));
         ggml_tensor * mask = ggml_add(ctx, bias, ggml_cast(ctx, candidate->src[3], GGML_TYPE_F32));
-        return attend(ctx, ggml_cast(ctx, mask, GGML_TYPE_F16), nullptr, nullptr);
+        ggml_tensor * mask_rounded = ggml_cast(ctx, ggml_cast(ctx, mask, GGML_TYPE_F16), GGML_TYPE_F32);
+        ggml_tensor * key_table = ggml_cont(ctx, ggml_permute(ctx, mask_rounded, 0, 2, 1, 3));
+        key_table = ggml_reshape_3d(ctx, key_table, kv, n_head, nb*n_stream);
+        ggml_tensor * key_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_set_name(key_mask, "m_neg_inf");
+        ggml_tensor * key_indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_set_name(key_indices, "indices_key");
+        return attend(ctx, key_mask, key_table, key_indices);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -16515,6 +16541,8 @@ struct test_flash_attn_ext_indexed_bias_dense : public test_flash_attn_ext_index
             h = ggml_fp32_to_fp16(mask_values[pick_mask(gen)]);
         }
         set_data(ctx, "m", mh.data());
+        set_data(ctx, "m_neg_inf", mask_neg_inf_keys(mh).data());
+        set_data(ctx, "indices_key", key_bias_indices(kv, nb*n_stream).data());
 
         ggml_tensor * table = ggml_get_tensor(ctx, "table");
         const size_t per_query = (size_t) (table->ne[0]*table->ne[1]);
@@ -22701,7 +22729,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_dense(2, 1, 768, nb, 2, 17));
     }
-    // Inkling 2 Mini's prefill shape, where the dense fallback's bytes match (a decode row runs another tile shape)
+    // Inkling 2 Mini's prefill shape
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_dense(8, 3, 1536, 512, 1, 1025));
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
