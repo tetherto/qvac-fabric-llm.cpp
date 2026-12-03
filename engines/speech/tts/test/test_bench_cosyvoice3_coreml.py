@@ -53,7 +53,8 @@ class Driver(unittest.TestCase):
             st, out = Path(d) / "s.json", Path(d) / "b.json"
             st.write_text(status_text)
             out.write_text(bench_json(labels, runs, work))
-            return bench.collect_row("t", 0, power, "load: 123.0 ms\n", "  1000  maximum resident set size\n",
+            return bench.collect_row("t", 0, power, "load: 123.0 ms\n", "  1000  maximum resident set size\n"
+                                     "  2000  peak memory footprint\n",
                                      out, st)
 
     def test_parses_the_nested_status(self):
@@ -63,6 +64,7 @@ class Driver(unittest.TestCase):
         self.assertEqual(r["timings_ms"]["hift"]["load"], 5)
         self.assertEqual(r["construction"], {"success": True, "nothing_to_prepare": False})
         self.assertEqual(r["construct_ms"], 123.0)
+        self.assertEqual((r["max_rss"], r["peak_footprint"]), (1000, 2000))
         self.assertEqual(r["labels"]["hift"], "coreml-ane")
         self.assertEqual(bench.row_errors("warm_generated", r, **bench.ARM_RULES["warm_generated"]), [])
 

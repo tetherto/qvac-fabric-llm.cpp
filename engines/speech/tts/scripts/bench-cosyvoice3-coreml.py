@@ -30,7 +30,8 @@ cache afterwards. Every run records the power source, its
 fails the run, so memory-degrade never makes a Core ML run measure ggml) and
 cosyvoice-bench's --json-out (per-stage times and the backend of each stage).
 The report gives first-call time (median and MAD), construction time, the
-three Core ML stages' times, max RSS and the cache's bytes on disk.
+three Core ML stages' times, peak memory footprint (phys_footprint), max RSS,
+the cache's bytes on disk and the bytes of the identity's e5rt bundle cache.
 Pass rules: the cold first-call median is at most 1.05 x Metal's, and the warm
 generated stages (front-end + F0 + HiFT decode) are within 5 % of the
 exporter's sidecars. A comparison the requested arms make that is missing
@@ -74,6 +75,7 @@ SIDECARS = ("cosyvoice3-flow-frontend.mlmodelc", "cosyvoice3-hift-f0.mlmodelc", 
 STAGES = ("flow_frontend", "hift_f0", "hift_decode")
 LOAD = re.compile(r"^load: ([\d.]+) ms", re.M)
 RSS = re.compile(r"^\s*(\d+)\s+maximum resident set size", re.M)
+FOOTPRINT = re.compile(r"^\s*(\d+)\s+peak memory footprint", re.M)
 
 
 def power_source():
@@ -96,10 +98,13 @@ def wait_compiler_idle(limit=5.0, settle=3, timeout=300):
 
 
 def fresh_identity(binary, hosts):
+    """A re-signed copy of `binary`: (its path, the cache directory its e5rt
+    bundles go to)."""
     env = dict(os.environ, QVAC_BENCH_HOSTS=str(hosts))
     out = subprocess.run([str(FRESH_HOST), "new", str(binary)], check=True, capture_output=True, text=True,
                          env=env).stdout
-    return json.loads(out)["binary"]
+    host = json.loads(out)
+    return host["binary"], host["cache"]
 
 
 def drop_identity(binary, hosts):
@@ -148,6 +153,8 @@ def collect_row(tag, rc, power, stdout, stderr, out_json, status_path):
         row["construct_ms"] = float(m.group(1))
     if m := RSS.search(stderr):
         row["max_rss"] = int(m.group(1))
+    if m := FOOTPRINT.search(stderr):
+        row["peak_footprint"] = int(m.group(1))
     if Path(out_json).is_file():
         try:
             b = json.loads(Path(out_json).read_text())
@@ -348,7 +355,7 @@ def main():
         n = small if arm == "time_to_ready" else a.runs
         for i in range(n):
             wait_compiler_idle()
-            binary = fresh_identity(a.bench, hosts)
+            binary, e5rt = fresh_identity(a.bench, hosts)
             cache = Path(tempfile.mkdtemp(prefix=f"cosyvoice3-{arm}-cache-", dir=out))
             extra = ["--coreml-cache-dir", str(cache)]
             mdir, scratch = plain, None
@@ -361,6 +368,7 @@ def main():
             try:
                 row = run_bench(binary, a, mdir, out, f"{arm}-{i}", extra)
                 row["cache_bytes"] = tree_bytes(cache)
+                row["e5rt_bytes"] = tree_bytes(e5rt)
                 record(arm, row)
             finally:
                 drop_identity(binary, hosts)
@@ -368,7 +376,7 @@ def main():
                 if scratch:
                     shutil.rmtree(scratch, ignore_errors=True)
     if "cached_startup" in arms or "warm" in arms:
-        binary = fresh_identity(a.bench, hosts)
+        binary, e5rt = fresh_identity(a.bench, hosts)
         cache = Path(tempfile.mkdtemp(prefix="cosyvoice3-primed-cache-", dir=out))
         pre = model_dir(a, out, "warm", prebuilt=True)
         try:
@@ -381,6 +389,7 @@ def main():
                     row = run_bench(binary, a, plain, out, f"cached-{i}",
                                     ["--coreml-cache-dir", str(cache), "--coreml-ignore-prebuilt"])
                     row["cache_bytes"] = tree_bytes(cache)
+                    row["e5rt_bytes"] = tree_bytes(e5rt)
                     record("cached_startup", row)
             if "warm" in arms:
                 for i in range(small):
@@ -399,7 +408,7 @@ def main():
 
     summary = {}
     keys = ("first_call_ms", "construct_ms", "coreml_stages_ms", *(f"{s}_ms" for s in STAGES), "max_rss",
-            "cache_bytes")
+            "peak_footprint", "cache_bytes", "e5rt_bytes")
     for arm in sorted({r["arm"] for r in rows}):
         sel = [r for r in rows if r["arm"] == arm]
         summary[arm] = {k: stats(sel, k) for k in keys}
