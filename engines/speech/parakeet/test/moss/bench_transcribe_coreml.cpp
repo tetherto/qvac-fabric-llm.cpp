@@ -16,7 +16,14 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <thread>
+#include <atomic>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/resource.h>
+#endif
 
 using namespace parakeet::moss::detail;
 
@@ -31,12 +38,25 @@ constexpr const char * MODEL_ENV = "MOSS_TRANSCRIBE_COREML_MODEL";
 // benchmarked on its generated encoder.
 constexpr const char * CACHE_ENV = "MOSS_TRANSCRIBE_COREML_CACHE_DIR";
 
-// First-call mode: "metal" (Core ML off) or "generate" (default options with
-// the empty cache in MOSS_TRANSCRIBE_COREML_CACHE_DIR). One process, one
-// engine, one transcription of the WAV with the default request; run each
-// in a fresh host identity (scripts/coreml/fresh-host.sh).
+// First-call mode, one process and one engine each, ggml on the explicit
+// Metal backend (construction fails when Metal cannot initialize, so no run
+// measures a CPU fallback); run each in a host identity from
+// scripts/coreml/fresh-host.sh:
+//   metal     Core ML off; one transcription.
+//   generate  default options with the empty cache directory in
+//             MOSS_TRANSCRIBE_COREML_CACHE_DIR; one transcription, then
+//             coreml_wait() and IN_MEMORY_RUNS more on the same engine.
+//   ready     wait = construct, prewarm = all into that empty cache: the
+//             construction group must report the encoder ready.
+//   prime     the same into a cache that may already hold the encoder, so the
+//             next processes of this identity start primed.
+//   cached    default options with the primed cache of this identity; one
+//             transcription.
 constexpr const char * FIRST_CALL_ENV = "MOSS_TRANSCRIBE_BENCH_FIRST_CALL";
+constexpr const char * GGML_BACKEND = "metal";
 constexpr double FIT_SECONDS = 30.0;
+constexpr int IN_MEMORY_RUNS = 5;
+constexpr int DEFERRED_POLL_MS = 20;
 
 double elapsed_ms(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -61,68 +81,171 @@ std::string json_escaped(const std::string & text) {
     return out;
 }
 
-// The full first call as an application sees it: the engine is constructed
-// with default options (wait = none, prewarm = predicted), then transcribes
-// the WAV once. Prints one JSON line: construction and first-call times, the
-// encoder backend of that call and whether the encoder was pending; for
-// "generate" also the time until the encoder is ready, the cache's size and
-// the status. Fails unless "metal" ran on ggml and "generate" planned the
-// generated route without memory-degrade, became ready and wrote its cache.
+// This process's physical footprint now and at its peak, and its maximum
+// resident set, in bytes.
+struct Footprint {
+    uint64_t now = 0;
+    uint64_t peak = 0;
+    uint64_t max_rss = 0;
+};
+
+Footprint footprint() {
+    Footprint f;
+#if defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &info, &count) == KERN_SUCCESS) {
+        f.now = info.phys_footprint;
+        f.peak = info.ledger_phys_footprint_peak;
+    }
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) f.max_rss = (uint64_t) usage.ru_maxrss;  // bytes on macOS
+#endif
+    return f;
+}
+
+// The longest time the encoder reported deferred(memory), sampled from its
+// status while the process runs.
+class DeferredSampler {
+public:
+    explicit DeferredSampler(const parakeet::moss::TranscribeEngine & engine)
+        : engine_(engine), thread_([this] { run(); }) {}
+    ~DeferredSampler() { stop(); }
+    double stop() {
+        if (thread_.joinable()) {
+            done_ = true;
+            thread_.join();
+        }
+        return max_ms_;
+    }
+
+private:
+    void run() {
+        while (!done_) {
+            const std::string status = engine_.coreml_status_json();
+            const size_t at = status.find("\"deferred_ms\":");
+            if (at != std::string::npos) max_ms_ = std::max(max_ms_, std::atof(status.c_str() + at + 14));
+            std::this_thread::sleep_for(std::chrono::milliseconds(DEFERRED_POLL_MS));
+        }
+    }
+    const parakeet::moss::TranscribeEngine & engine_;
+    std::atomic<bool> done_{false};
+    double max_ms_ = 0;
+    std::thread thread_;
+};
+
+std::string ms_list(const std::vector<double> & values) {
+    std::string out = "[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%s%.1f", i ? "," : "", values[i]);
+        out += buf;
+    }
+    return out + "]";
+}
+
+// One first call as an application sees it: construction, then the first
+// transcription of the WAV. Prints one JSON line: construction, first-call
+// and total times, the resolved ggml device, the encoder backend of that call
+// and whether the encoder was pending, the time the encoder spent deferred
+// for memory, the footprint, and for the Core ML modes the time until ready,
+// the cache's size, the in-memory times and the status. The fit check runs
+// after the measured call, so it never initializes a backend before the cold
+// start. Fails unless "metal" ran on ggml and every other mode planned the
+// generated route without memory-degrade and became ready.
 int first_call(const std::string & mode, const std::string & model_path, const std::vector<float> & audio) {
+    const bool metal = mode == "metal";
     const bool generate = mode == "generate";
-    if (!generate && mode != "metal") {
-        std::fprintf(stderr, "%s must be metal or generate\n", FIRST_CALL_ENV);
+    const bool construct_ready = mode == "ready" || mode == "prime";
+    const bool cached = mode == "cached";
+    if (!metal && !generate && !construct_ready && !cached) {
+        std::fprintf(stderr, "%s must be metal, generate, ready, prime or cached\n", FIRST_CALL_ENV);
         return 2;
     }
     parakeet::moss::TranscribeOptions options;
     options.model_path = model_path;
     options.n_threads = BENCH_THREADS;
     options.use_gpu = true;
+    options.backend = GGML_BACKEND;
     std::string cache;
-    if (generate) {
+    if (metal) {
+        options.coreml.use = parakeet::CoremlOptions::Use::off;
+    } else {
         const char * dir = std::getenv(CACHE_ENV);
         std::error_code ec;
-        if (dir == nullptr || (std::filesystem::exists(dir) && !std::filesystem::is_empty(dir, ec))) {
-            std::fprintf(stderr, "%s must name an empty directory\n", CACHE_ENV);
+        const bool empty = dir != nullptr && (!std::filesystem::exists(dir) || std::filesystem::is_empty(dir, ec));
+        if (dir == nullptr || ((generate || mode == "ready") && !empty) || (cached && empty)) {
+            std::fprintf(stderr, "%s must name an %s directory\n", CACHE_ENV, cached ? "primed" : "empty");
             return 2;
         }
         cache = dir;
         options.coreml.cache_dir = cache;
-    } else {
-        options.coreml.use = parakeet::CoremlOptions::Use::off;
-    }
-    const parakeet::FitResult fit = parakeet::moss::fit_params(options, {}, FIT_SECONDS, 0);
-    if (generate && (fit.coreml.encoder_route != "generate" || !fit.coreml.disabled_reason.empty())) {
-        std::fprintf(stderr, "fit does not plan the generated encoder (route %s, disabled '%s')\n",
-                     fit.coreml.encoder_route.c_str(), fit.coreml.disabled_reason.c_str());
-        return 1;
+        if (construct_ready) {
+            options.coreml.wait = parakeet::CoremlOptions::Wait::construct;
+            options.coreml.prewarm = parakeet::CoremlOptions::Prewarm::all;
+        }
     }
     const auto constructed = std::chrono::steady_clock::now();
     parakeet::moss::TranscribeEngine engine(options);
     const double construct_ms = elapsed_ms(constructed);
-    const auto first = std::chrono::steady_clock::now();
-    const parakeet::moss::TranscribeResult result = engine.transcribe(audio.data(), audio.size(), engine.sample_rate());
-    const double first_call_ms = elapsed_ms(first);
+    DeferredSampler deferred(engine);
+    const std::string device = engine.backend_name();
+    std::string construction = "{}";
+    double first_call_ms = 0;
     double ready_ms = -1;
     bool ready = false;
-    if (generate) {
-        ready = engine.coreml_wait(-1);
-        ready_ms = elapsed_ms(constructed);
+    std::vector<double> in_memory;
+    parakeet::moss::TranscribeResult result;
+    if (construct_ready) {
+        construction = engine.coreml_construction_json();
+        ready = engine.encoder_on_coreml();
+        ready_ms = construct_ms;
+    } else {
+        const auto first = std::chrono::steady_clock::now();
+        result = engine.transcribe(audio.data(), audio.size(), engine.sample_rate());
+        first_call_ms = elapsed_ms(first);
+        if (!metal) {
+            ready = engine.coreml_wait(-1);
+            ready_ms = elapsed_ms(constructed);
+        }
+        if (generate) {
+            for (int i = 0; i < IN_MEMORY_RUNS; ++i) {
+                const auto start = std::chrono::steady_clock::now();
+                const parakeet::moss::TranscribeResult again =
+                    engine.transcribe(audio.data(), audio.size(), engine.sample_rate());
+                in_memory.push_back(elapsed_ms(start));
+                if (again.encoder_backend.rfind("coreml", 0) != 0) ready = false;
+            }
+        }
     }
-    const std::string status = generate ? engine.coreml_status_json() : std::string("{}");
-    std::printf("{\"mode\":\"%s\",\"construct_ms\":%.1f,\"first_call_ms\":%.1f,\"total_ms\":%.1f,"
-                "\"encoder_backend\":\"%s\",\"coreml_pending\":%s,\"generated_tokens\":%d,\"ready_ms\":%.1f,"
-                "\"cache_bytes\":%llu,\"fit_coreml_bytes\":%llu,\"fit_disabled_reason\":\"%s\",\"status\":%s}\n",
-                mode.c_str(), construct_ms, first_call_ms, construct_ms + first_call_ms,
+    const double deferred_ms = deferred.stop();
+    const Footprint fp = footprint();
+    const std::string status = metal ? std::string("{}") : engine.coreml_status_json();
+    const parakeet::FitResult fit = parakeet::moss::fit_params(options, {}, FIT_SECONDS, 0);
+    std::printf("{\"mode\":\"%s\",\"ggml_device\":\"%s\",\"construct_ms\":%.1f,\"first_call_ms\":%.1f,"
+                "\"total_ms\":%.1f,\"encoder_backend\":\"%s\",\"coreml_pending\":%s,\"generated_tokens\":%d,"
+                "\"ready_ms\":%.1f,\"in_memory_ms\":%s,\"deferred_ms\":%.1f,\"phys_footprint\":%llu,"
+                "\"phys_footprint_peak\":%llu,\"max_rss\":%llu,\"cache_bytes\":%llu,\"fit_route\":\"%s\","
+                "\"fit_coreml_bytes\":%llu,\"fit_disabled_reason\":\"%s\",\"construction\":%s,\"status\":%s}\n",
+                mode.c_str(), json_escaped(device).c_str(), construct_ms, first_call_ms, construct_ms + first_call_ms,
                 json_escaped(result.encoder_backend).c_str(), result.coreml_pending ? "true" : "false",
-                result.generated_tokens, ready_ms, (unsigned long long) (generate ? directory_bytes(cache) : 0),
+                result.generated_tokens, ready_ms, ms_list(in_memory).c_str(), deferred_ms,
+                (unsigned long long) fp.now, (unsigned long long) fp.peak, (unsigned long long) fp.max_rss,
+                (unsigned long long) (metal ? 0 : directory_bytes(cache)), json_escaped(fit.coreml.encoder_route).c_str(),
                 (unsigned long long) fit.coreml.bytes, json_escaped(fit.coreml.disabled_reason).c_str(),
-                status.c_str());
-    if (!generate) return result.encoder_backend == "ggml" ? 0 : 1;
-    const bool generated = status.find("\"route\":\"generated\"") != std::string::npos;
-    if (!ready || !generated) {
-        std::fprintf(stderr, "the generated encoder did not become ready (ready %d, generated %d)\n", (int) ready,
-                     (int) generated);
+                construction.c_str(), status.c_str());
+    if (metal) return result.encoder_backend == "ggml" ? 0 : 1;
+    if (fit.coreml.encoder_route != "generate" || !fit.coreml.disabled_reason.empty()) {
+        std::fprintf(stderr, "fit does not plan the generated encoder (route %s, disabled '%s')\n",
+                     fit.coreml.encoder_route.c_str(), fit.coreml.disabled_reason.c_str());
+        return 1;
+    }
+    const bool generated = status.find("\"route\":\"generated\"") != std::string::npos ||
+                           status.find("\"route\":\"cached\"") != std::string::npos;
+    const bool group_ready = !construct_ready || construction.find("\"success\":true") != std::string::npos;
+    if (!ready || !generated || !group_ready) {
+        std::fprintf(stderr, "the generated encoder did not become ready (ready %d, generated %d, group %d)\n",
+                     (int) ready, (int) generated, (int) group_ready);
         return 1;
     }
     return 0;
@@ -160,7 +283,7 @@ std::vector<float> read_wav(const std::string & path) {
 } // namespace
 
 // Without MOSS_TRANSCRIBE_BENCH_FIRST_CALL: one warm 30 s window, ggml on the
-// GPU against the Core ML encoder (the adjacent bundle, or the encoder
+// explicit Metal backend against the Core ML encoder (the adjacent bundle, or the encoder
 // generated into MOSS_TRANSCRIBE_COREML_CACHE_DIR), median of 5 after a
 // warm-up, as a markdown row.
 int main(int argc, char ** argv) {
@@ -181,7 +304,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
-    TranscribeModel model(model_path, true, BENCH_THREADS);
+    TranscribeModel model(model_path, true, BENCH_THREADS, GGML_BACKEND);
     const TranscribeConfig & config = model.config();
     const char * cache_dir = std::getenv(CACHE_ENV);
     const auto sidecar = moss_transcribe_coreml::ready_encoder(model_path, config, cache_dir ? cache_dir : "");
@@ -200,9 +323,10 @@ int main(int argc, char ** argv) {
     });
     rows.resize(reference.size());
     const double agreement = predicted ? cosine(rows, reference) : 0.0;
-    std::printf("| stage | workload | ggml GPU | Core ML | speedup | agreement | placement |\n");
-    std::printf("|---|---|---:|---:|---:|---:|---|\n");
-    std::printf("| MOSS-Transcribe encoder | one 30 s window | %.1f ms | %.1f ms | %.2fx | %.6f | %s |\n", ggml_ms,
-                coreml_ms, ggml_ms / coreml_ms, agreement, route.coreml_label().c_str());
+    std::printf("| stage | workload | ggml device | ggml | Core ML | speedup | agreement | placement |\n");
+    std::printf("|---|---|---|---:|---:|---:|---:|---|\n");
+    std::printf("| MOSS-Transcribe encoder | one 30 s window | %s | %.1f ms | %.1f ms | %.2fx | %.6f | %s |\n",
+                model.backend_name(), ggml_ms, coreml_ms, ggml_ms / coreml_ms, agreement,
+                route.coreml_label().c_str());
     return agreement >= PARITY_COSINE ? 0 : 1;
 }
