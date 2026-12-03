@@ -2758,6 +2758,11 @@ static T backend_proc(ggml_backend_t backend, const char * name) {
     return (T) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), name);
 }
 
+static bool backend_is_cuda(ggml_backend_t backend) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    return strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+}
+
 // backend's count of a fusion, 0 without the counter; has_counter and supported say whether backend has the counter and
 // runs the fusion
 static uint64_t backend_fusion_count(ggml_backend_t backend, const char * counter_name, const char * supported_name,
@@ -16270,13 +16275,16 @@ struct test_flash_attn_ext_indexed_bias_kernel : public test_flash_attn_ext_inde
 };
 
 // The mask as a view that starts one element into a larger tensor: its row stride is one the kernel copies in aligned
-// pieces, its rows are not aligned. CUDA must not hand such a mask to the kernel that reads the bias.
+// pieces, its rows are not aligned. CUDA must not hand such a mask to the kernel that reads the bias. Other backends are
+// not asked: Vulkan binds a mask only at an offset of its buffer alignment.
 struct test_flash_attn_ext_indexed_bias_mask_view : public test_flash_attn_ext_indexed_bias_kernel {
     static constexpr int64_t mask_off = 1;
 
     test_flash_attn_ext_indexed_bias_mask_view() : test_flash_attn_ext_indexed_bias_kernel(128, 2, 3, 768, 65, 2, 17, false, false) {}
 
     std::string vars() override { return test_flash_attn_ext_indexed_bias_kernel::vars() + ",mask_off=" + std::to_string(mask_off); }
+
+    bool skip_backend(ggml_backend_t backend) override { return !backend_is_cuda(backend); }
 
     ggml_tensor * new_mask(ggml_context * ctx) override {
         const size_t ts = ggml_type_size(GGML_TYPE_F16);
@@ -16414,6 +16422,9 @@ struct test_flash_attn_ext_indexed_bias_window_scratch : public test_flash_attn_
     test_flash_attn_ext_indexed_bias_window_scratch() : test_flash_attn_ext_indexed_bias_window(128, 8, 3, 4096, 2048, 1600) {}
 
     std::string vars() override { return test_flash_attn_ext_indexed_bias_window::vars() + ",scratch=1"; }
+
+    // the choice between the compact path and the view is CUDA's, and the case is a large one
+    bool skip_backend(ggml_backend_t backend) override { return !backend_is_cuda(backend); }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_cuda_fattn_kernel_bias_supported");
@@ -16883,10 +16894,7 @@ struct test_flash_attn_ext_bias_fold_f32_table : public test_flash_attn_ext_bias
 
     std::string vars() override { return test_flash_attn_ext_bias_fold::vars() + ",f32_table=1"; }
 
-    bool skip_backend(ggml_backend_t backend) override {
-        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        return strcmp(ggml_backend_reg_name(reg), "CUDA") != 0;
-    }
+    bool skip_backend(ggml_backend_t backend) override { return !backend_is_cuda(backend); }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_bias_fold_count");
