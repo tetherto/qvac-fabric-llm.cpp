@@ -221,7 +221,7 @@ and the CI runners' Apple M4 Max (macOS 26.7.2, 18 runs), MiB:
 | HiFT prepare | 39.1–78.5 | 33.8–70.8 | 99 |
 | HiFT load + warm-up | 1.0–87.9 | 0.1–185.3 | 232 |
 | steady, every needed function ready | 0.0–211.4 | 0.0–388.3 | 630 / 646 (Turbo / Multilingual resident parts, CFM three weight copies) |
-| whole run | 282.4–488.6 | 312.7–549.0 | envelope 1054 / 1028 (1588 / 1562 with `prewarm: all`) |
+| whole run | 282.4–488.6 | 312.7–549.0 | envelope 1054 / 1029 (1588 / 1562 with `prewarm: all`; CFM includes its rollback copy) |
 | ANECompilerService while the encoder loads (absolute) | 625.5–848.9 | 255.1–858.8 | reserve 1074 |
 | ANECompilerService while CFM loads, Turbo / Multilingual | 702.0–867.9 / 633.4–1038.1 | 367.7–995.9 / 529.9–924.3 | reserve 1245 / 1298 |
 | ANECompilerService while HiFT loads | 303.8–796.9 | 260.6–885.2 | reserve 1107 |

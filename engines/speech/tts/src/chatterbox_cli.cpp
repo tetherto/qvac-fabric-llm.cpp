@@ -1213,7 +1213,8 @@ struct cli_coreml_set {
         for (size_t at = group.find("\"state\":", listed == std::string::npos ? group.size() : listed);
              at != std::string::npos; at = group.find("\"state\":", at + 1)) {
             ++slots;
-            ready += group.compare(at, 16, "\"state\":\"ready\"") == 0 ? 1 : 0;
+            static const std::string READY = "\"state\":\"ready\"";
+            ready += group.compare(at, READY.size(), READY) == 0 ? 1 : 0;
         }
         fprintf(stderr, "BENCH: COREML_CONSTRUCTION_MS=%.0f success=%d ready=%zu slots=%zu\n", ms,
                 group.find("\"success\":true") != std::string::npos ? 1 : 0, ready, slots);

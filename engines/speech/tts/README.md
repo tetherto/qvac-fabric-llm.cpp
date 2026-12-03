@@ -227,7 +227,7 @@ Generated Pocket TTS sidecars are projected the same way: both resident parts pl
 [Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading).
 Generated Chatterbox S3Gen sidecars are projected the same way: every stage's resident part (CFM
 three weight copies, seven with `prewarm: all`) plus the largest transient, 1054 MiB for Turbo and
-1028 MiB for Multilingual on `cpu_and_ane` (1.25 times the largest values measured on an M2 and on
+1029 MiB for Multilingual on `cpu_and_ane` (1.25 times the largest values measured on an M2 and on
 the M4 Max CI runner); see [Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars). `pocket-cli
 --coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
