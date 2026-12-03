@@ -10,6 +10,7 @@
 
 #include "coreml/parakeet_coreml_sidecars.h"
 #include "coreml_fit.h"
+#include "moss/transcribe_fit.h"
 
 #include <cstdint>
 #include <string>
@@ -116,5 +117,10 @@ using DeclaredIoBytesFn = uint64_t (*)(const char * bundle_path);
 TranscribeEncoderFit transcribe_encoder_fit(const CoremlSidecars & sidecars, const std::string & gguf_path,
                                             const TranscribeEncoderWindow & window, uint64_t encoder_parameters,
                                             DeclaredIoBytesFn declared_io_bytes = nullptr);
+
+// What fit_params charges for the encoder (apply_coreml_encoder): the route,
+// the charge with the margin (0 for a prebuilt bundle without a weight file,
+// which has no estimate), whether it is validated and why Core ML is off.
+CoremlEncoderProjection transcribe_encoder_projection(const TranscribeEncoderFit & fit);
 
 }  // namespace parakeet::moss::detail

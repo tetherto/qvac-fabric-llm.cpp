@@ -159,4 +159,17 @@ TranscribeEncoderFit transcribe_encoder_fit(const CoremlSidecars & sidecars, con
     return fit;
 }
 
+CoremlEncoderProjection transcribe_encoder_projection(const TranscribeEncoderFit & fit) {
+    CoremlEncoderProjection projection;
+    projection.disabled_reason = fit.enabled ? std::string() : fit.disabled_reason;
+    const bool prebuilt = fit.route == pcm::Route::prebuilt;
+    if (!prebuilt && fit.route != pcm::Route::generate) return projection;
+    projection.route = prebuilt ? "prebuilt" : "generate";
+    projection.bytes = prebuilt && fit.weight_file_bytes == 0
+                           ? 0
+                           : fitutil::sat_add(fit.charge.resident, fit.charge.transient);
+    projection.validated = fit.validated;
+    return projection;
+}
+
 }  // namespace parakeet::moss::detail

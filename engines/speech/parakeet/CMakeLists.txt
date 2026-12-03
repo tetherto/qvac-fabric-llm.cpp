@@ -248,6 +248,7 @@ set(PARAKEET_MOSS_SOURCES
     src/moss/transcribe_decoder.cpp
     src/moss/transcribe_text.cpp
     src/moss/transcribe_fit.cpp
+    src/moss/transcribe_fit_verdict.cpp
     src/moss/transcribe_engine.cpp
     src/moss/transcribe_cli.cpp
 )
@@ -648,6 +649,7 @@ if (PARAKEET_BUILD_TESTS)
         add_executable(test-parakeet-coreml-route
             test/test_coreml_route.cpp
             src/parakeet_coreml_path.cpp
+            src/moss/transcribe_fit_verdict.cpp
             ${PARAKEET_COREML_RUNTIME_GLUE_SOURCES})
         target_compile_definitions(test-parakeet-coreml-route PRIVATE QVAC_COREML_NS=qvac_coreml_test
             QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates"

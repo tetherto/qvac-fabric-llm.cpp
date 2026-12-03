@@ -1965,7 +1965,8 @@ void case_diarizer_loaded_source() {
 // for `all`, stands in for the real one. The fit charge is the template's
 // envelope with the margin applied once, and with no warm hint, with the
 // hint a completed load writes, and with that hint made stale, the route,
-// the validated charge and both verdicts at the same budgets are the same.
+// the validated charge and the verdicts fit_params' own calculation returns
+// at the same budgets are the same.
 void case_transcribe_encoder_generated() {
     namespace moss = parakeet::moss::detail;
     const fs::path dir = make_temp_dir("transcribe-generated");
@@ -2033,21 +2034,45 @@ void case_transcribe_encoder_generated() {
           "the generated charge is the template's envelope, the margin applied once");
     CHECK(no_hint.weight_file_bytes == 0, "the generated route reads no bundle's weight file");
 
-    // Both verdicts at the same budgets in every state: the ggml-only total
-    // plus the charge (both pass), and one byte under it (ggml-only passes,
-    // the Core ML-inclusive verdict fails).
-    const uint64_t ggml_required = 1ull << 30;
+    // The verdicts fit_params returns, through its own calculation
+    // (apply_coreml_encoder, then finish_coreml_fit with a memory budget), for
+    // each state's projected charge at budgets on both sides of the Core ML
+    // boundary (the ggml total plus the no-hint charge) and of the ggml one.
+    const uint64_t ggml_device = 1ull << 30;
+    const uint64_t ggml_host = 64ull << 20;
+    const uint64_t ggml_required = ggml_device + ggml_host;
     auto check_state = [&](const moss::TranscribeEncoderFit & fit, const std::string & state) {
         CHECK(fit.enabled && fit.route == no_hint.route && fit.validated == no_hint.validated &&
                   fit.charge.resident == no_hint.charge.resident && fit.charge.transient == no_hint.charge.transient,
               (state + ": the same route and validated charge as with no hint").c_str());
-        const uint64_t coreml_required = ggml_required + fit.charge.resident + fit.charge.transient;
         const uint64_t at_charge = ggml_required + no_hint.charge.resident + no_hint.charge.transient;
-        for (const uint64_t budget : {at_charge, at_charge - 1}) {
-            const bool ggml_only_fits = ggml_required <= budget;
-            const bool coreml_fits = coreml_required <= budget;
-            CHECK(ggml_only_fits && coreml_fits == (budget == at_charge),
-                  (state + ": ggml-only passes at both budgets, the Core ML verdict only at the charge").c_str());
+        struct Boundary {
+            uint64_t budget;
+            bool ggml_only, coreml, effective;
+            const char * reason;
+        };
+        const Boundary boundaries[] = {
+            {at_charge, true, true, true, ""},
+            {at_charge - 1, true, false, true, "memory"},
+            {ggml_required, true, false, true, "memory"},
+            {ggml_required - 1, false, false, false, ""},
+        };
+        for (const Boundary & b : boundaries) {
+            parakeet::FitResult r;
+            r.device_shares_host_memory = true;
+            r.device.weights_bytes = ggml_device;
+            r.host_bytes = ggml_host;
+            r.device_free_bytes = b.budget;
+            const bool charged = moss::apply_coreml_encoder(r, moss::transcribe_encoder_projection(fit));
+            moss::finish_coreml_fit(r, ggml_host, 0, true);
+            const std::string what = state + " at " + std::to_string(b.budget) + " bytes: ";
+            CHECK(charged && r.coreml.encoder_route == "generate" && r.coreml.validated &&
+                      r.coreml.bytes == no_hint.charge.resident + no_hint.charge.transient,
+                  (what + "the fit charges the validated generated encoder").c_str());
+            CHECK(r.ggml_only_fits == b.ggml_only, (what + "the ggml-only verdict").c_str());
+            CHECK(r.coreml.fits == b.coreml, (what + "the Core ML-inclusive verdict").c_str());
+            CHECK(r.fits == b.effective && r.coreml.disabled_reason == b.reason,
+                  (what + "the effective verdict and its memory-degrade").c_str());
         }
     };
     check_state(no_hint, "no hint");
