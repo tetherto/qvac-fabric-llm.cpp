@@ -16,6 +16,7 @@
 #include "chatterbox_coreml.h"
 #include "chatterbox_fit_internal.h"
 #include "chatterbox_t3_internal.h"
+#include "coreml_fit_verdict.h"
 #include "fit_util.h"
 
 #include "ggml-backend.h"
@@ -224,24 +225,23 @@ FitResult fit_params(const FitOptions & opts) {
     }
     // Core ML-inclusive verdict: the ggml projection keeps its residency
     // (ggml serves every stage until its sidecar is ready) plus the generated
-    // stages' envelope. With coreml.memory_budget_bytes every verdict compares
-    // against min(free, budget), and when only the ggml projection fits, the
-    // Engine resolves use = off (memory-degrade) and charges ggml alone.
+    // stages' envelope. With coreml.memory_budget_bytes a generated route
+    // compares every verdict against min(free, budget), and when only the
+    // ggml projection fits, the Engine resolves use = off (memory-degrade)
+    // and charges ggml alone. Without a generated route the budget plays no
+    // part: the verdict is today's ggml one.
     const bool generate = coreml_route.route == "generate";
     r.coreml.bytes = generate ? coreml_route.envelope_bytes : 0;
     r.coreml.validated = generate && coreml_route.validated;
-    uint64_t limit = r.device_free_bytes;
-    if (opts.coreml.memory_budget_bytes) {
-        limit = std::min<uint64_t>(limit, (uint64_t) std::max<int64_t>(*opts.coreml.memory_budget_bytes, 0));
-    }
-    const uint64_t with_coreml = sat_add(required, r.coreml.bytes);
-    r.coreml.ggml_only_fits = required <= limit;
-    r.coreml.fits = with_coreml <= limit;
-    const bool degraded = generate && opts.coreml.memory_budget_bytes.has_value() && with_coreml > limit &&
-                          required <= limit;
+    const ::tts_cpp::detail::coreml_fit_verdict v = ::tts_cpp::detail::decide_coreml_fit(
+        required, r.coreml.bytes, generate, r.device_free_bytes, opts.coreml.memory_budget_bytes);
+    const uint64_t limit = v.capacity;
+    r.coreml.ggml_only_fits = v.ggml_only_fits;
+    r.coreml.fits = v.coreml_fits;
+    const bool degraded = v.degraded;
     if (degraded) r.coreml.disabled_reason = "memory";
-    const uint64_t charged = generate && !degraded ? with_coreml : required;
-    r.fits   = charged <= limit;
+    const uint64_t charged = v.charged;
+    r.fits   = v.fits;
     r.status = r.fits ? FitStatus::Success : FitStatus::Failure;
     r.reason = r.fits ? "fits" : "does-not-fit";
 

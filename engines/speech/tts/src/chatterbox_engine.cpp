@@ -111,23 +111,6 @@ struct Engine::Impl {
                                              opts.coreml_strict ? (*opts.coreml_strict ? 1 : 0) : -1,
                                              /*disabled=*/false);
         detail::validate_coreml_options(coreml);
-        // Fit's memory-degrade: with a budget, Core ML is dropped when only
-        // the ggml projection fits it. Decided before the weights load, so it
-        // reads the same free memory fit_params reports.
-        if (coreml.memory_budget_bytes) {
-            FitOptions fit;
-            fit.t3_gguf_path = opts.t3_gguf_path;
-            fit.s3gen_gguf_path = opts.s3gen_gguf_path;
-            fit.n_gpu_layers = opts.n_gpu_layers;
-            fit.n_ctx = opts.n_ctx;
-            fit.kv_cache_type = opts.kv_cache_type;
-            fit.backends_dir = opts.backends_dir;
-            fit.backend = opts.backend;
-            fit.n_predict = opts.n_predict;
-            fit.coreml = coreml;
-            if (fit_params(fit).coreml.disabled_reason == "memory") coreml.use = CoremlOptions::Use::off;
-        }
-
         ggml_time_init();
         g_log_verbose = opts.verbose ? 1 : 0;
 
@@ -143,6 +126,28 @@ struct Engine::Impl {
         }
         if (!opts.opencl_cache_dir.empty()) {
             ::tts_cpp::detail::set_opencl_cache_dir(opts.opencl_cache_dir);
+        }
+
+        // Fit's memory-degrade: with a budget, Core ML is dropped when only
+        // the ggml projection fits it. Only a generated route can degrade, so
+        // only then is the projection measured; it runs after the backend
+        // configuration above (its backend probe would otherwise initialise
+        // the registry first) and before the weights load, so it reads the
+        // same free memory fit_params reports.
+        if (coreml.memory_budget_bytes &&
+            detail::coreml_route_for_fit(opts.s3gen_gguf_path, coreml).route == "generate") {
+            FitOptions fit;
+            fit.t3_gguf_path = opts.t3_gguf_path;
+            fit.s3gen_gguf_path = opts.s3gen_gguf_path;
+            fit.n_gpu_layers = opts.n_gpu_layers;
+            fit.n_ctx = opts.n_ctx;
+            fit.kv_cache_type = opts.kv_cache_type;
+            fit.backends_dir = opts.backends_dir;
+            fit.backend = opts.backend;
+            fit.n_predict = opts.n_predict;
+            fit.coreml = coreml;
+            detail::coreml_test().trace("engine fit probe");
+            if (fit_params(fit).coreml.disabled_reason == "memory") coreml.use = CoremlOptions::Use::off;
         }
 
         // Note: we deliberately do NOT call ggml_log_set here.  The
