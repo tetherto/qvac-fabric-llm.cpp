@@ -140,22 +140,22 @@ constexpr const char * TEMPLATE_IDS[COSYVOICE_STAGE_COUNT] = {
 //             three cover 1.25 x the steady state over the warm ggml baseline
 //             (203.8 MiB, M2);
 //   prepare   generation_peak_bytes + 8 MiB + compile_peak_bytes (largest
-//             prepares 12.7, 8.5 and 46.9 MiB, M4 Max);
-//   load      load_peak_bytes.cpu_and_ane (largest loads 2.5, 7.1 and 124.5 MiB, M4 Max);
+//             prepares 12.7, 11.2 and 46.9 MiB, M4 Max);
+//   load      load_peak_bytes.cpu_and_ane (largest loads 3.2, 7.1 and 125.5 MiB, M4 Max);
 //   reserve   ane_compile_reserve_bytes, shared across stages. The absolute
-//             compiler peak during any stage load was 773.6 MiB on M4 Max.
+//             compiler peak during any stage load was 1066.6 MiB on M4 Max.
 // The envelope is the resident parts summed plus the largest one-off charge
 // (HiFT's load). A change of a template's memory changes these on purpose.
 struct stage_charges {
     uint64_t resident, prepare, load, reserve;
 };
-constexpr uint64_t ANE_COMPILER_RESERVE = 968 * (1ull << 20);
+constexpr uint64_t ANE_COMPILER_RESERVE = 1334 * (1ull << 20);
 [[maybe_unused]] constexpr stage_charges CHARGES[COSYVOICE_STAGE_COUNT] = {
     {2896032, 16777216, 4194304, ANE_COMPILER_RESERVE},
-    {7287552, 13107200, 9437184, ANE_COMPILER_RESERVE},
-    {257203296, 61865984, 163577856, ANE_COMPILER_RESERVE},
+    {7287552, 15728640, 9437184, ANE_COMPILER_RESERVE},
+    {257203296, 61865984, 164626432, ANE_COMPILER_RESERVE},
 };
-[[maybe_unused]] constexpr uint64_t ENVELOPE = 2896032 + 7287552 + 257203296 + 163577856;  // 411 MiB
+[[maybe_unused]] constexpr uint64_t ENVELOPE = 2896032 + 7287552 + 257203296 + 164626432;  // 412 MiB
 
 void template_charges(const cosyvoice_coreml_plan & p) {
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__) && TARGET_OS_OSX
