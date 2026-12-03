@@ -1147,11 +1147,6 @@ static void cli_free_t3(tts_cpp::chatterbox::detail::chatterbox_model & model) {
     model.ctx_override = nullptr;
 }
 
-// Writes the Core ML sidecar status (--coreml-status-json) on every exit
-// path once the slots exist. Never over the audio: argument validation
-// refuses a path that names --out, and a spelling only the filesystem
-// equates (a case-insensitive volume, a symlink) is caught here, once the WAV
-// exists.
 // The CLI's S3Gen Core ML sidecar set. One that generates a stage is bound to
 // the S3Gen weights this process loads, so it is made, and its construction
 // group issued, on the thread that loaded them, right after the load (bind()).
@@ -1227,6 +1222,11 @@ private:
     std::shared_ptr<tts_cpp::chatterbox::detail::s3gen_sidecars> set;
 };
 
+// Writes the Core ML sidecar status (--coreml-status-json) on every exit
+// path once the slots exist. Never over the audio: argument validation
+// refuses a path that names --out, and a spelling only the filesystem
+// equates (a case-insensitive volume, a symlink) is caught here, once the WAV
+// exists.
 struct coreml_status_on_exit {
     const cli_coreml_set * coreml;
     std::string path;
