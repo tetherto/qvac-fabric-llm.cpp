@@ -3,6 +3,7 @@
 #include "../test_env_portable.h"
 #include "../../../test/moss_precision.h"
 
+#include "json.hpp"
 #include "moss/cli.h"
 #include "moss/coreml_generation.h"
 #include "moss/sfx_coreml.h"
@@ -823,12 +824,21 @@ public:
     std::atomic<int> acquires{0};
     std::shared_ptr<StageModel> model;
 
-    StageCall acquire(const std::atomic<bool> * cancel) override {
+    std::chrono::milliseconds last_estimate{-1};
+
+    StageCall acquire(const std::atomic<bool> * cancel, std::chrono::milliseconds ggml_estimate) override {
         ++acquires;
+        last_estimate = ggml_estimate;
         if (block_until_cancel) {
             in_acquire = true;
-            while (!(cancel && cancel->load())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            return {};
+            // Bounded, so a dropped cancel flag fails the test instead of hanging it.
+            const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!(cancel && cancel->load()) && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            StageCall call;
+            call.pending = pending;
+            return call;
         }
         StageCall call;
         if (ready_now) call.model = model;
@@ -893,6 +903,8 @@ void test_engine_vae_acquired_at_entry(const std::filesystem::path & path) {
     });
     check(acquires_at_first_step == 1 && stage->acquires == 1,
           "a request acquires the VAE once, before its diffusion");
+    check(stage->last_estimate.count() > 0,
+          "the acquisition carries the decode's estimated ggml time as the bounded wait's deadline");
     check(!result.cancelled && result.vae_backend == GGML_STAGE_BACKEND && result.coreml_pending,
           "a stage that becomes ready during diffusion leaves that request on ggml, coreml_pending");
     check(engine.vae_on_coreml(), "the stage reports ready after that request");
@@ -925,6 +937,57 @@ void test_engine_cancel_during_vae_acquisition(const std::filesystem::path & pat
     canceller.join();
     check(!threw && result.cancelled && result.pcm.empty() && steps == 0,
           "a cancel during the VAE acquisition ends the request before diffusion, strict included");
+}
+
+// coreml_pending reports a ggml decode that ran: a request cancelled during
+// a pending acquisition, or during diffusion before its decode, does not
+// report it.
+void test_engine_cancel_reports_no_pending(const std::filesystem::path & path) {
+    {
+        ScriptedVae stage;
+        stage->pending = true;
+        stage->block_until_cancel = true;
+        tts_cpp::moss::SoundEffectEngine engine(engine_options(path));
+        std::thread canceller([&] {
+            while (!stage->in_acquire) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            engine.cancel();
+        });
+        const auto result = engine.generate(request("rain", SHORT_CLIP, 1));
+        canceller.join();
+        check(result.cancelled && !result.coreml_pending && result.vae_backend.empty(),
+              "a request cancelled during a pending VAE acquisition is not reported pending");
+    }
+    {
+        ScriptedVae stage;
+        stage->pending = true;
+        tts_cpp::moss::SoundEffectEngine engine(engine_options(path));
+        const auto result = engine.generate(request("rain", SHORT_CLIP, 1), [&](int, int) { return false; });
+        check(result.cancelled && !result.coreml_pending && result.vae_backend.empty(),
+              "a request cancelled before its decode is not reported pending");
+    }
+}
+
+// A VAE with no Core ML route (this fixture matches no template; a build
+// without Core ML has none at all) still answers in the shared schema: a
+// schema-1 status naming the stage, and request groups that succeed with the
+// stage skipped whenever their scope covers it.
+void test_engine_status_without_a_route(const std::filesystem::path & path) {
+    tts_cpp::moss::SoundEffectEngine engine(engine_options(path));
+    const auto status = nlohmann::json::parse(engine.coreml_status());
+    check(status.value("schema", 0) == 1 && status.value("engine", "") == "moss" && status.contains("generation") &&
+              status["stages"].size() == 1 && status["stages"][0]["stage"] == "sfx-vae" &&
+              status["stages"][0]["route"] == "none",
+          "the VAE status is schema 1 with the route-none stage (" + status.dump() + ")");
+    const auto skipped = [](const std::string & group) {
+        const auto j = nlohmann::json::parse(group);
+        return j.value("success", false) && j["slots"].empty() && j["skipped_route_none"].size() == 1 &&
+               j["skipped_route_none"][0]["stage"] == "sfx-vae";
+    };
+    check(skipped(engine.coreml_construction_json()), "the default construction group skips the route-none VAE");
+    check(skipped(engine.coreml_prewarm(tts_cpp::CoremlOptions::Prewarm::all, false)),
+          "a prewarm of every stage skips the route-none VAE");
+    const auto none = nlohmann::json::parse(engine.coreml_prewarm(tts_cpp::CoremlOptions::Prewarm::none, false));
+    check(none.value("success", false) && none["skipped_route_none"].empty(), "a prewarm of nothing skips nothing");
 }
 
 // MOSS_COREML_DISABLE wins over use = require: the VAE decodes on ggml
@@ -964,6 +1027,8 @@ void test_engine(const std::filesystem::path & path) {
     test_engine_validation(engine);
     test_engine_vae_acquired_at_entry(path);
     test_engine_cancel_during_vae_acquisition(path);
+    test_engine_cancel_reports_no_pending(path);
+    test_engine_status_without_a_route(path);
     test_engine_kill_switch_beats_require(path);
 }
 

@@ -288,7 +288,12 @@ struct SpeechEngine::Impl {
 
     std::vector<SpeechRow> encode_prompt(const SpeechRequest & request, SpeechResult & result) {
         const auto encode_start = std::chrono::steady_clock::now();
-        std::vector<SpeechTurn> turns = turns_of(request.messages);
+        std::vector<SpeechTurn> turns;
+        try {
+            turns = turns_of(request.messages);
+        } catch (const detail::TokenizationCancelled &) {
+            // run() returns the cancelled result.
+        }
         result.encode_ms = elapsed_ms(encode_start);
         if (cancelled()) {
             return {};
@@ -351,7 +356,14 @@ struct SpeechEngine::Impl {
             return result;
         }
         detail::SpeechVoice custom;
-        const detail::SpeechVoice & voice = reply_voice(request, custom);
+        const detail::SpeechVoice * conditioned = nullptr;
+        try {
+            conditioned = &reply_voice(request, custom);
+        } catch (const detail::TokenizationCancelled &) {
+            // The voice is discarded whole, and the default voice stays uncached.
+            return cancelled_result(result);
+        }
+        const detail::SpeechVoice & voice = *conditioned;
         if (stages_resident && !decode_within_plan(codes.size(), request, voice)) {
             release_stages();
         }

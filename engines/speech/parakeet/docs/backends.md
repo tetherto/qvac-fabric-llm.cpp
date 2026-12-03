@@ -1005,28 +1005,28 @@ ggml-only run of the same passes:
 | Host | Runs | Peak increment | Prepare | Load and warm | Resident step | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 22 | 62.5-108.9 MiB | 72.8-82.5 MiB | 36.5-90.3 MiB | 0.0-108.9 MiB | 252.1-674.2 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 248 | 49.7-106.8 MiB | 63.1-101.4 MiB | 31.0-93.2 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 330 | 49.7-106.8 MiB | 63.1-103.0 MiB | 31.0-96.3 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
 
-The M4 Max row is every CI run of the current tool (248 runs). Each constant
-is 1.25 times the largest value over the 270 runs, rounded up to 1 MiB:
+The M4 Max row is every CI run of the current tool (330 runs). Each constant
+is 1.25 times the largest value over the 352 runs, rounded up to 1 MiB:
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
-| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 101.4 MiB (M4 Max) | 127 MiB |
-| `load_peak_bytes.cpu_and_ane` | 93.2 MiB (M4 Max) | 117 MiB |
+| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 103.0 MiB (M4 Max) | 129 MiB |
+| `load_peak_bytes.cpu_and_ane` | 96.3 MiB (M4 Max) | 121 MiB |
 | resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 137 MiB |
 | `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1237 MiB |
 
-The largest preparation increment, 106,365,336 bytes, came from a
-[2026-11-23 CI run](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/45190140829).
-Its 1.25 margin requires 127 MiB after rounding; the checker and its safety
+The largest preparation increment, 108,020,168 bytes, came from a
+2026-12-03 CI run.
+Its 1.25 margin requires 129 MiB after rounding; the checker and its safety
 margin are unchanged.
 
-Fit charges the capacity 137 + 127 = 264 MiB, against a largest measured
+Fit charges the capacity 137 + 129 = 266 MiB, against a largest measured
 peak increment of 108.9 MiB. As with Nemotron, a load sometimes stays mostly
-resident: in 3 of 22 runs on the M2 and 10 of 248 on the M4 Max the load
-grew the footprint by 83-93 MiB and the step to the settled footprint was
-96-109 MiB. The
+resident: in 3 of 22 runs on the M2 and 20 of 330 on the M4 Max the load
+grew the footprint by 83-96 MiB and the step to the settled footprint was
+89-109 MiB. The
 schedule checker accepts only runs from the current tool, which report no
 sampler errors, a compile segment, an `ANECompilerService` sample during the
 load and the passes that overlapped the background work. Runs recorded before

@@ -125,15 +125,15 @@ uint64_t ggml_required(FitResult & result, uint64_t margin_bytes) {
 
 // The request-independent projection the engine assesses a memory budget
 // against: the longest, guided request at the step limit with the full text
-// context, and no margin.
-uint64_t worst_case_required(detail::SfxModel & model) {
+// context, with the assessment's margin. It bounds every request's.
+uint64_t worst_case_required(detail::SfxModel & model, uint64_t margin_bytes) {
     detail::ResolvedRequest worst_case;
     worst_case.tenths = (int)(model.config().max_seconds * TENTHS_PER_SECOND);
     worst_case.steps = detail::SFX_MAX_STEPS;
     worst_case.guidance = 4.0f;
     auto result = model.measure_weights();
     measure_workload(result, model, worst_case, true);
-    return ggml_required(result, 0);
+    return ggml_required(result, margin_bytes);
 }
 
 void finish(FitResult & result, uint64_t margin_bytes,
@@ -158,10 +158,13 @@ void finish(FitResult & result, uint64_t margin_bytes,
 }
 }
 
-uint64_t detail::sfx_ggml_budget_baseline(const SoundEffectOptions & options) {
+detail::SfxBudgetBaseline detail::sfx_ggml_budget_baseline(const SoundEffectOptions & options) {
     detail::SfxModel model(options.model_path, detail::backend_request(options),
                            options.n_threads, true);
-    return worst_case_required(model);
+    detail::SfxBudgetBaseline baseline;
+    baseline.free_bytes = model.measure_weights().device_free_bytes;
+    baseline.ggml_bytes = worst_case_required(model, options.fit_margin_bytes);
+    return baseline;
 }
 
 FitResult fit_params(const SoundEffectOptions & options, const SoundEffectRequest & request,
@@ -193,7 +196,7 @@ FitResult fit_params(const SoundEffectOptions & options, const SoundEffectReques
         }
         const uint64_t worst_case =
             detail::stage_needs_budget(detail::GeneratedStage::sfx_vae, options.model_path, options.coreml)
-                ? worst_case_required(model)
+                ? worst_case_required(model, margin_bytes)
                 : 0;
         result = model.measure_weights();
         result.model_variant = "moss-sfx";
