@@ -261,6 +261,7 @@ struct llama_model_loader {
     // sorted, non-overlapping ranges of file 'idx' that back the tensors of 'ctx'
     // ranges owned by other contexts are excluded, so that a buffer wrapping them won't pin
     // data that this context never reads (lazy tensors, -cmoe tensors, ...)
+    // read from the weight offsets alone, so a load that maps nothing gets the ranges a mapping load wraps
     std::vector<mapping_range> get_mapping_ranges(uint32_t idx, ggml_context * ctx) const;
 
     // release a weight's mmap pages

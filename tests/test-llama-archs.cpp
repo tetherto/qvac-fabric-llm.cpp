@@ -3347,6 +3347,215 @@ struct temp_files {
     }
 };
 
+// the ranges a load with no_alloc records are the ones a load that maps the file wraps, and a tied token embedding
+// that the CPU and a device both map is reported as wrapped by both
+static int test_fit_mapped_ranges() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    // unique per run, so that concurrent runs do not share the files
+    const std::string prefix = (std::filesystem::temp_directory_path() /
+        ("test-fit-mapped-ranges-" + std::to_string(std::random_device{}()) + "-")).string();
+    temp_files files = { { prefix + "tied.gguf" } };
+    const std::string & path_tied = files.paths[0];
+
+    size_t tok_embd_bytes = 0;
+    {
+        auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        auto model = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+        tok_embd_bytes = ggml_nbytes(model.first->tok_embd);
+        // written without output.weight, so that the load ties the output to token_embd
+        gguf_context_ptr tied(gguf_init_empty());
+        gguf_set_kv(tied.get(), metadata.get());
+        for (const auto & [name, tensor] : model.first->tensors_by_name) {
+            if (name != "output.weight" && gguf_find_tensor(tied.get(), tensor->name) < 0) {
+                gguf_add_tensor(tied.get(), tensor);
+            }
+        }
+        gguf_write_to_file(tied.get(), path_tied.c_str(), false);
+    }
+
+    if (!llama_supports_mmap()) {
+        printf("fit mapped ranges test skipped: this system cannot map a file\n");
+        return 0;
+    }
+
+    // without the extra buffer types the CPU holds no repacked copies, so its weights are all mapped
+    auto mparams = llama_model_default_params();
+    mparams.use_extra_bufts = false;
+    mparams.no_alloc        = true;
+    mparams.load_mode       = LLAMA_LOAD_MODE_NONE;
+    llama_model_ptr probe(llama_model_load_from_file(path_tied.c_str(), mparams));
+    mparams.no_alloc  = false;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    llama_model_ptr mapped(llama_model_load_from_file(path_tied.c_str(), mparams));
+    if (!probe || !mapped) {
+        printf("FAIL: could not load the tied model\n");
+        return 1;
+    }
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = cparams.n_ubatch = 8;
+    cparams.n_seq_max = 1;
+    llama_context_ptr mapped_ctx(llama_init_from_model(mapped.get(), cparams));
+    if (!mapped_ctx) {
+        printf("FAIL: could not create a context on the mapped model\n");
+        return 1;
+    }
+
+    // a mapping load's buffers take the device's mapped buffer type, the probe records under its default one;
+    // a device that cannot wrap host memory, such as CUDA, copies its weights and maps none
+    auto device_of = [](ggml_backend_buffer_type_t buft) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        return dev ? dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    };
+    std::map<ggml_backend_dev_t, size_t> wrapped_by_device;
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(mapped_ctx.get())) {
+        ggml_backend_dev_t dev = device_of(buft);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.caps.buffer_from_host_ptr) {
+            wrapped_by_device[dev] += mb.model;
+        }
+    }
+
+    bool ok = true;
+    bool device_maps = false; // a device other than the CPU wraps mapped weights
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    for (const auto & [dev, wrapped] : wrapped_by_device) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+        size_t recorded = 0;
+        for (int32_t i = 0; i < llama_model_n_mapped_ranges(probe.get(), buft); i++) {
+            size_t size            = 0;
+            size_t max_tensor_size = 0;
+            llama_model_mapped_range(probe.get(), buft, i, &size, &max_tensor_size);
+            recorded += size;
+        }
+        if (recorded != wrapped) {
+            printf("FAIL: %s: the probe recorded %zu mapped bytes, the mapping load wraps %zu\n",
+                    ggml_backend_dev_name(dev), recorded, wrapped);
+            ok = false;
+        }
+        device_maps = device_maps || (dev != cpu_dev && recorded > 0);
+    }
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+
+    // only a device holding the output beside the CPU's input embedding maps the tied weight twice
+    const size_t shared = llama_model_mapped_shared_size(probe.get(), cpu_buft);
+    const size_t want   = device_maps ? tok_embd_bytes : 0;
+    if (shared != want) {
+        printf("FAIL: the CPU's mapped weights a device wraps too: %zu bytes, want %zu\n", shared, want);
+        ok = false;
+    }
+    if (ok) {
+        printf("fit mapped ranges test passed: %zu tied bytes wrapped by a device too\n", shared);
+    }
+    return ok ? 0 : 1;
+}
+
+// a target and a DFlash draft that borrows its token_embd, so that the draft cannot create its context alone
+struct borrowing_pair {
+    size_t   draft_bytes    = 0; // the drafter's own weights
+    size_t   borrowed_bytes = 0; // the target's token_embd, which the drafter borrows
+    uint32_t draft_n_layer  = 0;
+};
+
+static borrowing_pair write_borrowing_pair(size_t seed, const std::string & path_target, const std::string & path_draft) {
+    borrowing_pair pair;
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false);
+    // more layers than the drafter, so that the reported layer count tells the two apart
+    gguf_set_val_u32(metadata.get(), "qwen35.block_count", 4);
+    auto target = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    llama_model_save_to_file(target.first.get(), path_target.c_str());
+    pair.borrowed_bytes = ggml_nbytes(target.first->tok_embd);
+    // written from its metadata and tensors: the model saver knows neither the DFlash keys nor its tensors
+    llama_model_ptr draft = get_borrowing_dflash(seed);
+    pair.draft_n_layer = llama_model_n_layer(draft.get());
+    gguf_context_ptr draft_ctx(gguf_init_empty());
+    gguf_set_kv(draft_ctx.get(), get_borrowing_dflash_metadata().get());
+    // upstream fd8f8451a2c (#30880) dropped the arch + gguf_ctx model saver, write the gguf directly
+    for (const auto & [name, tensor] : draft->tensors_by_name) {
+        // tensors_by_name repeats shared tensors such as rope_freqs per layer, the saver skipped them
+        if (name != "token_embd.weight" && name != "output.weight" && gguf_find_tensor(draft_ctx.get(), tensor->name) < 0) {
+            gguf_add_tensor(draft_ctx.get(), tensor);
+            pair.draft_bytes += ggml_nbytes(tensor);
+        }
+    }
+    gguf_write_to_file(draft_ctx.get(), path_draft.c_str(), false);
+    return pair;
+}
+
+// a draft measured next to its target reports its weights repacked for the CPU as copies
+static int test_fit_draft_repacked_weights() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    // unique per run, so that concurrent runs do not share the files
+    const std::string prefix = (std::filesystem::temp_directory_path() /
+        ("test-fit-draft-repack-" + std::to_string(std::random_device{}()) + "-")).string();
+    temp_files files = { { prefix + "target.gguf", prefix + "dflash-f32.gguf", prefix + "dflash-q4_0.gguf",
+                           prefix + "llama-f32.gguf", prefix + "llama-q4_0.gguf" } };
+    const std::string & path_target     = files.paths[0];
+    const std::string & path_draft_f32  = files.paths[1];
+    const std::string & path_draft_q4_0 = files.paths[2];
+    const std::string & path_llama_f32  = files.paths[3];
+    const std::string & path_llama_q4_0 = files.paths[4];
+    write_borrowing_pair(seed, path_target, path_draft_f32);
+    {
+        auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        auto model = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+        llama_model_save_to_file(model.first.get(), path_llama_f32.c_str());
+    }
+    // Q4_0 is a type the CPU repacks into its own layout
+    llama_model_quantize_params qparams = llama_model_quantize_default_params();
+    qparams.ftype = LLAMA_FTYPE_MOSTLY_Q4_0;
+    if (llama_model_quantize(path_draft_f32.c_str(), path_draft_q4_0.c_str(), &qparams) != 0 ||
+            llama_model_quantize(path_llama_f32.c_str(), path_llama_q4_0.c_str(), &qparams) != 0) {
+        printf("FAIL: could not quantize the models to Q4_0\n");
+        return 1;
+    }
+
+    // without a host buffer type the CPU weights take the extra buffer types, the repacking one included
+    auto mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    mparams.no_host      = true;
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = cparams.n_ubatch = 8;
+    cparams.n_seq_max = 1;
+
+    std::vector<ggml_backend_dev_t> devs;
+    uint32_t n_layer      = 0;
+    uint32_t n_layer_skip = 0;
+    uint32_t n_ctx_train  = 0;
+    uint32_t n_expert     = 0;
+    const auto reference = common_get_device_memory_data({ path_llama_q4_0 }, &mparams, &cparams, devs, n_layer,
+                                                         n_layer_skip, n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
+    if (reference.back().model_copied == 0) {
+        printf("draft repacked weights test skipped: this CPU repacks no Q4_0 weights\n");
+        return 0;
+    }
+
+    bool alone_fails = false;
+    try {
+        common_get_device_memory_data({ path_draft_q4_0 }, &mparams, &cparams, devs, n_layer, n_layer_skip,
+                                      n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
+    } catch (const std::exception &) {
+        alone_fails = true;
+    }
+    const common_fit_extra_model draft = { { path_draft_q4_0 }, &mparams, &cparams, false };
+    const auto beside = common_get_extra_device_memory_data(&draft, { path_target }, &mparams, &cparams, devs,
+                                                            n_layer, n_layer_skip, n_ctx_train, n_expert,
+                                                            GGML_LOG_LEVEL_ERROR);
+
+    const size_t copied = beside.back().model_copied;
+    if (!alone_fails || copied == 0 || copied > beside.back().model) {
+        printf("FAIL: draft repacked weights beside its target: measured %s, %zu bytes repacked of %zu host weight bytes\n",
+                alone_fails ? "beside the target" : "alone", copied, beside.back().model);
+        return 1;
+    }
+    printf("draft repacked weights test passed: %zu bytes repacked beside the target\n", copied);
+    return 0;
+}
+
 // a borrowing draft is measured next to its target with only its own memory, a target of another width is refused
 static int test_fit_borrowing_draft() {
     const size_t seed = 1234;
@@ -3359,35 +3568,16 @@ static int test_fit_borrowing_draft() {
     const std::string & path_draft  = files.paths[1];
     const std::string & path_narrow = files.paths[2];
 
-    size_t   draft_bytes    = 0; // the drafter's own weights
-    size_t   borrowed_bytes = 0; // the target's token_embd, which the drafter borrows
-    uint32_t draft_n_layer  = 0;
+    const borrowing_pair pair = write_borrowing_pair(seed, path_target, path_draft);
+    const size_t   draft_bytes    = pair.draft_bytes;
+    const size_t   borrowed_bytes = pair.borrowed_bytes;
+    const uint32_t draft_n_layer  = pair.draft_n_layer;
     {
-        auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false);
-        // more layers than the drafter, so that the reported layer count tells the two apart
-        gguf_set_val_u32(metadata.get(), "qwen35.block_count", 4);
-        auto target = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
-        llama_model_save_to_file(target.first.get(), path_target.c_str());
-        borrowed_bytes = ggml_nbytes(target.first->tok_embd);
         // a target narrower than the drafter; LLaMA derives its head size from the width
         auto metadata_narrow = get_gguf_ctx(LLM_ARCH_LLAMA, false);
         gguf_set_val_u32(metadata_narrow.get(), "llama.embedding_length", 128);
         auto narrow = get_model_and_ctx(metadata_narrow.get(), nullptr, seed, 0.1f, {});
         llama_model_save_to_file(narrow.first.get(), path_narrow.c_str());
-        // written from its metadata and tensors: the model saver knows neither the DFlash keys nor its tensors
-        llama_model_ptr draft = get_borrowing_dflash(seed);
-        draft_n_layer = llama_model_n_layer(draft.get());
-        gguf_context_ptr draft_ctx(gguf_init_empty());
-        gguf_set_kv(draft_ctx.get(), get_borrowing_dflash_metadata().get());
-        // upstream fd8f8451a2c (#30880) dropped the arch + gguf_ctx model saver, write the gguf directly
-        for (const auto & [name, tensor] : draft->tensors_by_name) {
-            // tensors_by_name repeats shared tensors such as rope_freqs per layer, the saver skipped them
-            if (name != "token_embd.weight" && name != "output.weight" && gguf_find_tensor(draft_ctx.get(), tensor->name) < 0) {
-                gguf_add_tensor(draft_ctx.get(), tensor);
-                draft_bytes += ggml_nbytes(tensor);
-            }
-        }
-        gguf_write_to_file(draft_ctx.get(), path_draft.c_str(), false);
     }
 
     auto mparams = llama_model_default_params();
@@ -3587,6 +3777,12 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();
+    }
+    if (argc == 2 && strcmp(argv[1], "--fit-draft-repacked-weights") == 0) {
+        return test_fit_draft_repacked_weights();
+    }
+    if (argc == 2 && strcmp(argv[1], "--fit-mapped-ranges") == 0) {
+        return test_fit_mapped_ranges();
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
