@@ -555,6 +555,40 @@ struct ScheduleCall {
     std::string backend;
 };
 
+// A model the measured slot acquired, lent to one unit of the production
+// path; the slot's handle keeps it alive.
+class BorrowedModel final : public StageModel {
+public:
+    explicit BorrowedModel(StageModel & model) : m_(model) {}
+    int window() const override { return m_.window(); }
+    bool predict(const std::vector<float> & in, std::vector<float> & out) override { return m_.predict(in, out); }
+    const char * label() const override { return m_.label(); }
+    void retire() override { m_.retire(); }
+
+private:
+    StageModel & m_;
+};
+
+// The stage a schedule's production tokenizer runs through: each unit gets
+// the model lent for it, or none (ggml).
+class LentStage final : public CoremlStage {
+public:
+    std::shared_ptr<StageModel> lent;
+    StageCall acquire(const std::atomic<bool> *, std::chrono::milliseconds) override {
+        StageCall call;
+        call.model = lent;
+        return call;
+    }
+    bool strict() const override { return false; }
+    bool routed() const override { return true; }
+    bool ready() const override { return lent != nullptr; }
+    std::string state() const override { return lent ? "ready" : "queued"; }
+    std::string status() const override { return "{}"; }
+    std::string construction_json() const override { return "{}"; }
+    std::string prewarm(CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> &) override { return "{}"; }
+    bool wait(int64_t, const std::atomic<uint64_t> *) const override { return ready(); }
+};
+
 // The overlapped memory schedule of one stage: ggml calls on this thread
 // while the stage's sidecar is generated, compiled, loaded and warmed in the
 // background into a fresh cache (or, for an adjacent bundle, loaded and
@@ -713,23 +747,35 @@ std::string adjacent_copy(GeneratedStage stage, const std::string & gguf, const 
     return model.string();
 }
 
+// Both calls run the production full-segment path (log-mel, the encoder on
+// ggml or on the measured slot's model, then the ggml quantizer over the
+// pooled states), on one tokenizer, so the sampler sees the quantizer graph
+// and the mel and pooled buffers beside the resident Core ML model. A Core ML
+// call must report its backend and codes that agree with ggml.
 void schedule_tokenizer(const std::string & gguf, const fs::path & cache) {
     auto off = generated_options(cache);
     off.use = CoremlOptions::Use::off;
-    SpeechTokenizer ggml(gguf, backend(), THREADS, AttentionLayout::Automatic, off);
-    const auto & config = ggml.config();
-    const SpeechSegmentCapacity capacity = speech_segment_capacity(config);
+    SpeechTokenizer tokenizer(gguf, backend(), THREADS, AttentionLayout::Automatic, off);
+    auto lent = std::make_shared<LentStage>();
+    tokenizer.attach_stage(lent);
+    const auto & config = tokenizer.config();
     std::vector<float> audio((size_t) config.chunk_samples);
     for (size_t i = 0; i < audio.size(); ++i) audio[i] = 0.1f * std::sin(0.05f * (float) i);
-    std::vector<float> mel((size_t) config.n_mels * capacity.mel_frames, 0.0f);
-    std::vector<float> states;
+    tokenizer.begin_run();
+    const std::vector<int32_t> reference = tokenizer.encode(audio);
     const auto ggml_call = [&] {
-        ggml.begin_run();
-        const bool ok = !ggml.encode(audio).empty();
-        return ScheduleCall{ok, ggml.run_backend()};
+        lent->lent.reset();
+        tokenizer.begin_run();
+        const bool ok = tokenizer.encode(audio).size() == reference.size();
+        return ScheduleCall{ok, tokenizer.run_backend()};
     };
     const auto coreml_call = [&](StageModel & model) {
-        return ScheduleCall{model.predict(mel, states), model.label()};
+        lent->lent = std::make_shared<BorrowedModel>(model);
+        tokenizer.begin_run();
+        const std::vector<int32_t> codes = tokenizer.encode(audio);
+        lent->lent.reset();
+        const bool ok = codes.size() == reference.size() && code_agreement(codes, reference) >= CODE_AGREEMENT;
+        return ScheduleCall{ok, tokenizer.run_backend()};
     };
     memory_schedule("tokenizer", GeneratedStage::speech_tokenizer, gguf, gguf, cache / "generated",
                     tokenizer_geometry(config), ggml_call, coreml_call);
@@ -755,17 +801,7 @@ void schedule_vae(const std::string & gguf, const fs::path & cache) {
     const auto ggml_call = [&] { return decode(none); };
     // One request holds one model for its whole decode, as the engine does.
     const auto coreml_call = [&](StageModel & held) {
-        struct Borrowed final : StageModel {
-            StageModel & m;
-            explicit Borrowed(StageModel & model) : m(model) {}
-            int window() const override { return m.window(); }
-            bool predict(const std::vector<float> & in, std::vector<float> & out) override {
-                return m.predict(in, out);
-            }
-            const char * label() const override { return m.label(); }
-            void retire() override { m.retire(); }
-        };
-        auto sidecar = sfx_vae_sidecar(std::make_shared<Borrowed>(held));
+        auto sidecar = sfx_vae_sidecar(std::make_shared<BorrowedModel>(held));
         return decode(sidecar);
     };
     memory_schedule("VAE", GeneratedStage::sfx_vae, gguf, gguf, cache / "generated", vae_geometry(config),

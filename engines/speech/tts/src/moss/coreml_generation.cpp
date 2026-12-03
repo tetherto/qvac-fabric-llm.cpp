@@ -61,6 +61,11 @@ constexpr int RANK = 3;
 constexpr double PREBUILT_ANE_RESERVE_FACTOR = 1.6;
 constexpr uint64_t PREBUILT_UNKNOWN_WEIGHT_RESERVE = 512ULL << 20;
 constexpr auto WAIT_POLL = std::chrono::milliseconds(20);
+// The warm load (load and warm-up prediction) a bounded wait expects before
+// this host has observed one, about the M2's hinted loads: the first process
+// after a priming run has only the cold load's hint.
+constexpr int64_t TOKENIZER_EXPECTED_WARM_LOAD_MS = 1500;
+constexpr int64_t VAE_EXPECTED_WARM_LOAD_MS = 1200;
 
 std::string prebuilt_path(GeneratedStage stage, const std::string & gguf) {
     return stage == GeneratedStage::speech_tokenizer
@@ -592,6 +597,9 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
             spec.units == cm::ComputeUnits::all)
             spec.warm_fn = warm_model;
         spec.geometry = geometry;
+        spec.expected_warm_load_ms = stage == GeneratedStage::speech_tokenizer
+                                         ? TOKENIZER_EXPECTED_WARM_LOAD_MS
+                                         : VAE_EXPECTED_WARM_LOAD_MS;
         if (spec.route == cm::Route::prebuilt) {
             spec.artifact_path = planned.prebuilt;
             if (cm::units_include_ane(spec.units))
