@@ -42,7 +42,9 @@ static void expect_matches_probe(const char * label, const char * path,
         measurement.n_layer == n_layer && measurement.n_ctx_train == n_ctx_train && measurement.n_expert == n_expert;
     for (size_t i = 0; same && i < probe.size(); i++) {
         same = measurement.memory[i].total == probe[i].total && measurement.memory[i].model == probe[i].model &&
-            measurement.memory[i].context == probe[i].context && measurement.memory[i].compute == probe[i].compute;
+            measurement.memory[i].context == probe[i].context && measurement.memory[i].compute == probe[i].compute &&
+            measurement.memory[i].model_copied == probe[i].model_copied &&
+            measurement.memory[i].model_wrapped == probe[i].model_wrapped;
     }
     expect(label, same);
 }

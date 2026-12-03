@@ -114,9 +114,6 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
-// size in bytes of the largest weight held in a buffer of this type, 0 if there is none
-LLAMA_API size_t llama_model_max_tensor_size(const struct llama_model * model, ggml_backend_buffer_type_t buft);
-
 // The weight ranges a load that maps the model file wraps in buffers of this type, one buffer per range,
 // as a load with no_alloc records them: it maps nothing itself. Weights such a load holds on the CPU are
 // recorded under the CPU's buffer type, whatever host buffer type the no_alloc load gave them.

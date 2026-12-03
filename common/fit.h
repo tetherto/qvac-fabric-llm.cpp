@@ -151,13 +151,15 @@ struct common_device_memory_data {
     size_t  model;
     size_t  context;
     size_t  compute;
-    size_t  model_copied = 0; // part of model the CPU holds in its own layout, such as CPU_REPACK; host row only
+    size_t  model_copied  = 0; // part of model the CPU holds in its own layout, such as CPU_REPACK; host row only
+    size_t  model_wrapped = 0; // part of model a device's mapping wraps too, such as a tied embedding; host row only
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
-// Host-side weights the load keeps resident: all of them, or only the copied ones
-// when the mapped file pages are evictable (see common_fit_host_weights_evictable).
+// Host-side weights the load keeps resident: only the copied ones when the mapped file pages are evictable
+// (see common_fit_host_weights_evictable), otherwise all of them but those a device's mapping wraps too,
+// which its own row already counts.
 size_t common_fit_host_model_resident(
            const llama_model_params & mparams,
     const std::vector<ggml_backend_dev_t> & devs,

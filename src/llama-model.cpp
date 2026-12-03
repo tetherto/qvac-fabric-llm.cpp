@@ -4320,16 +4320,6 @@ int32_t llama_model_n_devices(const struct llama_model * model) {
     return (int32_t)model->devices.size();
 }
 
-size_t llama_model_max_tensor_size(const struct llama_model * model, ggml_backend_buffer_type_t buft) {
-    size_t max_size = 0;
-    for (const auto & [name, tensor] : model->tensors_by_name) {
-        if (tensor->buffer != nullptr && ggml_backend_buffer_get_type(tensor->buffer) == buft) {
-            max_size = std::max(max_size, ggml_nbytes(tensor));
-        }
-    }
-    return max_size;
-}
-
 int32_t llama_model_n_mapped_ranges(const struct llama_model * model, ggml_backend_buffer_type_t buft) {
     return (int32_t) model->n_mapped_ranges(buft);
 }

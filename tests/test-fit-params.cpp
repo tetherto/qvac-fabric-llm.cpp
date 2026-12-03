@@ -234,6 +234,25 @@ static void test_host_weights_evictable() {
     }
 }
 
+static void test_host_model_resident() {
+    common_device_memory_data host_row = {};
+    host_row.model         = 1000;
+    host_row.model_copied  = 300;
+    host_row.model_wrapped = 200;
+
+    // no device: nothing shares host memory, so mapped weights stay evictable where the system can map the file
+    const std::vector<ggml_backend_dev_t> no_devices;
+    llama_model_params mparams = llama_model_default_params();
+
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    expect_i64("mapped weights are evictable, the copied ones resident",
+        common_fit_host_model_resident(mparams, no_devices, host_row), llama_supports_mmap() ? 300 : 800);
+
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    expect_i64("a load that reads the file keeps every weight but the ones a device wraps",
+        common_fit_host_model_resident(mparams, no_devices, host_row), 800);
+}
+
 static void test_mapped_views_overlap() {
     constexpr size_t page       = 16384;
     constexpr size_t max_buffer = 100 * page;
@@ -262,6 +281,7 @@ int main() {
     test_automatic_acceleration();
     test_auto_cache_preserves_context_fitting();
     test_host_weights_evictable();
+    test_host_model_resident();
     test_mapped_views_overlap();
     // --- common_fit_shared_pool_deficit ---
 
