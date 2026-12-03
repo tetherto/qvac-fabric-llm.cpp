@@ -12,6 +12,11 @@
 #include "../test_env_portable.h"
 #include "../../../coreml/third_party/nlohmann/json.hpp"
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/resource.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,6 +25,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -375,7 +381,7 @@ void bench_generated_vae(const std::string & model_path, const std::string & cac
     const auto stage = make_coreml_stage(GeneratedStage::sfx_vae, model_path, GgufSample(model_path), options,
                                          {config.vae.latent_dim, config.vae.hop_length(), frames}, std::nullopt);
     const auto first = std::chrono::steady_clock::now();
-    const StageCall cold = stage->acquire(nullptr);
+    const StageCall cold = stage->acquire(nullptr, sfx_vae_acquire_budget(VAE_FRAMES_KEPT));
     decode(cold, row.first_label);
     row.cold_first_ms = elapsed_ms(first);
     expect(!cold.model && cold.pending,
@@ -385,10 +391,199 @@ void bench_generated_vae(const std::string & model_path, const std::string & cac
     expect(stage_route(*stage) == "generated", "SoundEffect VAE: the stage was generated");
     std::vector<float> fast;
     std::tie(std::ignore, row.warm_ms) =
-        first_and_median_ms([&] { fast = decode(stage->acquire(nullptr), row.warm_label); });
+        first_and_median_ms([&] {
+            fast = decode(stage->acquire(nullptr, sfx_vae_acquire_budget(VAE_FRAMES_KEPT)), row.warm_label);
+        });
     expect(row.warm_label == GENERATED_LABEL, "SoundEffect VAE: warm requests decode on the generated model");
     row.agreement = cosine(fast, reference);
     generated_rows.push_back(row);
+}
+
+// ---- one sample per process ------------------------------------------------
+//
+// MOSS_BENCH_SAMPLE=<config> with one stage's GGUF (MOSS_SPEECH_COREML_CODEC
+// or MOSS_SFX_COREML_MODEL) and MOSS_BENCH_CACHE runs one configuration of
+// the Core ML benchmark protocol in this process and prints one line,
+// "sample: {json}". scripts/bench-moss-coreml.py runs each configuration in
+// fresh processes (fresh host identities for the cold ones) and aggregates
+// the samples. A unit is one full tokenizer segment, or one 30 s VAE decode
+// acquired the way SoundEffectEngine acquires it (its estimated ggml time as
+// the bounded wait's deadline). Configurations:
+//   metal   Core ML off; the first unit.
+//   cold    default options on an empty cache; the first unit (ggml while
+//           the sidecar is generated).
+//   ready   prewarm = all, wait = construct; construction time, and whether
+//           the construction group reported the stage ready.
+//   prime   as ready, on the cache the cached samples then use.
+//   cached  default options on the primed cache; the first unit.
+//   warm    default options on the primed cache, after coreml_wait(); RUNS
+//           units (in-memory-ready).
+//   bundle  as warm, on a bundle next to the GGUF (the exporter's fp16
+//           export); RUNS units.
+
+constexpr const char * SAMPLE_ENV = "MOSS_BENCH_SAMPLE";
+constexpr const char * SAMPLE_CACHE_ENV = "MOSS_BENCH_CACHE";
+
+struct Unit {
+    std::string label;
+    bool pending = false;
+};
+
+struct Sampled {
+    nlohmann::json out = nlohmann::json::object();
+    void time(const char * key, const std::function<void()> & run) {
+        const auto start = std::chrono::steady_clock::now();
+        run();
+        out[key] = elapsed_ms(start);
+    }
+};
+
+// This process's peak phys_footprint and maximum resident size in bytes; 0
+// off macOS.
+uint64_t peak_footprint() {
+#if defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &info, &count) != KERN_SUCCESS) return 0;
+    return info.ledger_phys_footprint_peak;
+#else
+    return 0;
+#endif
+}
+
+uint64_t max_rss() {
+#if defined(__APPLE__)
+    struct rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    return (uint64_t) usage.ru_maxrss;  // bytes on macOS
+#else
+    return 0;
+#endif
+}
+
+uint64_t directory_bytes(const std::string & dir) {
+    namespace fs = std::filesystem;
+    uint64_t total = 0;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (it->is_regular_file(ec)) total += it->file_size(ec);
+    }
+    return total;
+}
+
+tts_cpp::CoremlOptions sample_options(const std::string & config, const std::string & cache) {
+    tts_cpp::CoremlOptions options;
+    options.cache_dir = cache;
+    if (config == "metal") options.use = tts_cpp::CoremlOptions::Use::off;
+    if (config == "ready" || config == "prime") {
+        options.prewarm = tts_cpp::CoremlOptions::Prewarm::all;
+        options.wait = tts_cpp::CoremlOptions::Wait::construct;
+    }
+    return options;
+}
+
+// Records the stage's route, state and construction group, then the units
+// the configuration runs.
+template <class RunUnit>
+void sample_stage(const std::string & config, Sampled & s, CoremlStage & stage, RunUnit run_unit) {
+    const auto status = nlohmann::json::parse(stage.status());
+    if (status.contains("stages") && !status["stages"].empty()) {
+        s.out["route"] = status["stages"][0].value("route", "");
+    }
+    const auto group = nlohmann::json::parse(stage.construction_json());
+    bool all_ready = group.value("success", false);
+    for (const auto & slot : group.value("slots", nlohmann::json::array())) {
+        all_ready = all_ready && slot.value("state", "") == "ready";
+    }
+    s.out["construction_ready"] = all_ready && stage.ready();
+    if (config == "ready" || config == "prime") return;
+    if (config == "warm" || config == "bundle") {
+        s.out["waited_ready"] = stage.wait(-1, nullptr);
+        std::vector<double> times;
+        Unit unit;
+        for (int i = 0; i <= RUNS; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            unit = run_unit();
+            if (i > 0) times.push_back(elapsed_ms(start));  // the first warms the call path
+        }
+        s.out["samples_ms"] = times;
+        s.out["label"] = unit.label;
+        return;
+    }
+    Unit unit;
+    s.time("first_ms", [&] { unit = run_unit(); });
+    s.out["label"] = unit.label;
+    s.out["pending"] = unit.pending;
+}
+
+void sample_tokenizer(const std::string & config, const std::string & path, const std::string & cache, Sampled & s) {
+    s.out["stage"] = "speech tokenizer, 30 s segment";
+    std::unique_ptr<SpeechTokenizer> tokenizer;
+    s.time("construct_ms", [&] {
+        tokenizer = std::make_unique<SpeechTokenizer>(path, BackendRequest{"", true}, BENCH_THREADS,
+                                                      AttentionLayout::Automatic, sample_options(config, cache));
+    });
+    const std::vector<float> pcm = speech_like((size_t) tokenizer->config().chunk_samples);
+    sample_stage(config, s, tokenizer->coreml(), [&] {
+        tokenizer->begin_run();
+        tokenizer->encode(pcm);
+        return Unit{tokenizer->run_backend(), tokenizer->run_pending()};
+    });
+}
+
+void sample_vae(const std::string & config, const std::string & path, const std::string & cache, Sampled & s) {
+    s.out["stage"] = "SoundEffect VAE, decode 30 s";
+    const auto options = sample_options(config, cache);
+    const auto fit = sfx_vae_coreml_fit(path, options, 0, std::numeric_limits<uint64_t>::max() / 2, 0);
+    s.out["fit_route"] = fit.route;
+    s.out["fit_disabled_reason"] = fit.disabled_reason;
+    SfxModel model(path, {"", true}, BENCH_THREADS);
+    const SfxConfig & c = model.config();
+    const int frames = c.latent_frames();
+    const std::vector<float> latents = gaussian_noise((size_t) frames * c.vae.latent_dim, SEED);
+    std::shared_ptr<CoremlStage> stage;
+    s.time("construct_ms", [&] {
+        stage = make_coreml_stage(GeneratedStage::sfx_vae, path, GgufSample(path), options,
+                                  {c.vae.latent_dim, c.vae.hop_length(), frames}, std::nullopt);
+    });
+    sample_stage(config, s, *stage, [&] {
+        const StageCall call = stage->acquire(nullptr, sfx_vae_acquire_budget(VAE_FRAMES_KEPT));
+        auto sidecar = sfx_vae_sidecar(call.model);
+        StageBackends backends;
+        decode_sfx_latents(model, sidecar, false, backends, latents, frames, VAE_FRAMES_KEPT,
+                           SFX_DECODE_WINDOW_FRAMES, {});
+        return Unit{backends.summary(), call.pending};
+    });
+}
+
+int run_sample(const std::string & config) {
+    static const std::vector<std::string> configs = {"metal", "cold", "ready", "prime", "cached", "warm", "bundle"};
+    if (std::find(configs.begin(), configs.end(), config) == configs.end()) {
+        std::fprintf(stderr, "%s: unknown configuration %s\n", SAMPLE_ENV, config.c_str());
+        return 2;
+    }
+    const char * cache = std::getenv(SAMPLE_CACHE_ENV);
+    const char * tokenizer = std::getenv(SPEECH_CODEC_ENV);
+    const char * vae = std::getenv(SFX_MODEL_ENV);
+    if (cache == nullptr || (tokenizer == nullptr) == (vae == nullptr)) {
+        std::fprintf(stderr, "set %s and exactly one of %s and %s\n", SAMPLE_CACHE_ENV, SPEECH_CODEC_ENV,
+                     SFX_MODEL_ENV);
+        return 2;
+    }
+    Sampled s;
+    s.out["config"] = config;
+    if (tokenizer) {
+        sample_tokenizer(config, tokenizer, cache, s);
+    } else {
+        sample_vae(config, vae, cache, s);
+    }
+    s.out["peak_footprint"] = peak_footprint();
+    s.out["max_rss"] = max_rss();
+    s.out["cache_bytes"] = directory_bytes(cache);
+    std::printf("sample: %s\n", s.out.dump().c_str());
+    std::fflush(stdout);
+    return 0;
 }
 
 void print_generated_table() {
@@ -431,6 +626,14 @@ int main() {
     std::printf("SKIP: built without TTS_CPP_COREML\n");
     return SKIP;
 #endif
+    if (const char * config = std::getenv(SAMPLE_ENV)) {
+        try {
+            return run_sample(config);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+    }
     bool ran = false;
     try {
         if (const char * cache = std::getenv(GENERATE_CACHE_ENV)) {
