@@ -110,13 +110,21 @@ for the Parler and Audio8 sidecars.
 
 Without sidecars next to the S3Gen GGUF, a `TTS_CPP_COREML=ON` build with
 `TTS_CPP_COREML_GENERATE` (the macOS default) generates them from the GGUF
-itself, on macOS 15.7 or later (the multi-function programs' tested floor;
-older systems keep ggml, status `unsupported(os)`), when a cache directory is
-set (`CoremlOptions::cache_dir`, `QVAC_COREML_CACHE_DIR`; `tts-cli` defaults
-to `~/Library/Application Support/qvac-speech/coreml`): no Python, no
-download. A prebuilt sidecar next to the GGUF still wins, stage by stage. The
-library embeds five weight-free templates made from the unchanged exporter
-(its default seven widths, `--window 128`):
+itself, on macOS 15.7 or later (the tested floor of every stage, HiFT
+included), for the compute units the templates' memory was validated for
+(`cpu_and_ane`), when a cache directory is set (`CoremlOptions::cache_dir`,
+`QVAC_COREML_CACHE_DIR`; `tts-cli` and `chatterbox-fit-params` default to
+`~/Library/Application Support/qvac-speech/coreml`): no Python, no download.
+A prebuilt sidecar next to the GGUF still wins, stage by stage. A stage whose
+template matches but which cannot generate stays on ggml and says why in the
+status and in the request groups' `skipped_route_none`: `unsupported(os)`
+below macOS 15.7, `unsupported(unvalidated_units)` for other compute units
+(`all`, `cpu_and_gpu`, `cpu_only`; `generation.reason` is then
+`unvalidated_units` when no stage generates), `no_template` when the GGUF
+differs from the template (for instance another `s3gen.layer_norm_eps`,
+which the encoder's program bakes in). The library embeds five weight-free
+templates made from the unchanged exporter (its default seven widths,
+`--window 128`):
 
 | Template | Stage | GGUFs | Functions | `weight.bin` |
 |---|---|---|---|--:|
@@ -137,8 +145,21 @@ generated sidecar equals the exporter's byte for byte, except those tables,
 which differ by at most one fp16 ulp. Generation reads only the file the ggml
 S3Gen streamed its weights from: the loader reads every weight through one
 descriptor, and a GGUF replaced after that load fails the stages with
-`source_changed` (they stay on ggml). The preparation waits until the S3Gen
-weights are loaded in the process (`tts-cli` makes its slots first).
+`source_changed` (they stay on ggml). A set of generated sidecars is bound to
+the process's latest S3Gen load through its path (a symlink retargeted later
+keeps the file that was loaded): the `Engine` makes it after its preload,
+`tts-cli` right after its S3Gen load (its construction group, and with
+`--coreml-wait construct` the wait, follow that load, also for
+`--tokens-file` without a T3), and a direct `s3gen_synthesize_to_wav` caller
+gets a new set once the path is loaded again from other weights. After a
+failed S3Gen load the generated stages fail at once instead of waiting.
+
+A Core ML load error is transient, with the framework's error domain and code
+(an interrupted XPC connection or a memory shortage must not count against a
+valid artifact; only the same failure in another process makes it
+deterministic); only a model whose inputs, outputs or state this engine cannot
+use is rejected, which quarantines a generated artifact and regenerates it
+once.
 
 The seven widths are the exporter's default and the prebuilt set: three
 widths compile about 2.5 times faster, but long Multilingual sentences then
@@ -148,9 +169,17 @@ pad to 1536 frames and warm synthesis no longer clears a 30 % gain over Metal
 host recorded one.
 
 Everything else is as for prebuilt sidecars (below): the background loads,
-prewarm, the resident cap, waiting, fallback and status. The status reports
+prewarm, the resident cap, waiting, fallback and status. Before the minimal
+set is chosen, each generated width adopts the artifact the cache already
+holds for the loaded weights (a memo lookup), so a warm process lists HiFT
+plus the three most recently loaded widths per stage with a warm hint, and a
+cached width gets the bounded wait at its first sentence. The status reports
 the route `generated` (made by this process) or `cached` (adopted from the
 cache) and the artifact's path.
+
+`--coreml-ignore-prebuilt` (`tts-cli` and `chatterbox-fit-params`, a
+development flag for benchmarks) plans every stage as if no prebuilt sidecar
+sat next to the GGUF, in fit and in synthesis alike.
 
 Parity of the generated sidecars against ggml (q8_0, every function
 generated from the GGUF alone, then each stage on its own and all three
@@ -381,9 +410,16 @@ its measured workspace) plus the largest stage transient (a preparation, or a
 function's load and warm-up). The Neural Engine keeps a copy of a CFM
 function's weights per loaded function, so CFM charges three copies (the
 resident cap), or all seven with `prewarm: all`; the encoder's functions share
-theirs. With `coreml.memory_budget_bytes` every verdict compares against
+theirs. A generated CFM stage also charges, once, the rollback copy of its
+initial noise that its Core ML integration keeps (`[80, 1536]` float32). With
+`coreml.memory_budget_bytes` a generated route compares every verdict against
 `min(free, budget)`, and when only the ggml projection fits the budget the
-Engine resolves `use = off` (`coreml.disabled_reason` is `memory`). The
+Engine resolves `use = off` (`coreml.disabled_reason` is `memory`); without a
+generated route the budget leaves today's ggml verdict alone. The Engine
+measures fit for this only on a generated route with a budget, after its
+backend configuration. `chatterbox-fit-params` takes the same `--coreml-*`
+options as `tts-cli` (`--coreml-memory-budget-mib` too) and its JSON reports
+`coreml` (route, fits, bytes, validated, disabledReason) and `ggmlOnly`. The
 verdict depends only on the sidecars' presence, the templates' match and the
 options, never on what has loaded or been generated, so it is the same before
 and after the first load. `FitOptions::coreml.use = off` or
