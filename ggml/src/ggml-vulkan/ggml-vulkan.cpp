@@ -26428,8 +26428,9 @@ static constexpr uint32_t vk_fa_bias_probe_head_size = 128;
 static vk_fa_tuning_params ggml_vk_fa_bias_probe_params(const vk_device & device) {
     constexpr uint32_t rows = 512;
     constexpr uint32_t kv   = 1536;
+    // no GQA (the cooperative bias path needs gqa_ratio 1) and no flipped kernel (it has no indexed bias)
     return get_fa_tuning_params(device, vk_fa_bias_probe_head_size, vk_fa_bias_probe_head_size, rows, kv, GGML_TYPE_F16,
-                                GGML_TYPE_F16, true);
+                                GGML_TYPE_F16, true, 1, false);
 }
 
 // whether prefill attention with an indexed bias, f16 K/V and f32 accumulation stages the bias with vector loads

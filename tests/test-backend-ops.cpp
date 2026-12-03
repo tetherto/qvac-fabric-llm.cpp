@@ -22694,7 +22694,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     for (int64_t nb : {1, 7, 65}) {
-        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_params(nb, GGML_PREC_DEFAULT, 0.0f));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_params(nb, GGML_PREC_UNDEFINED, 0.0f));
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_params(nb, GGML_PREC_F32, 8.0f));
         for (bool neg : {false, true}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_clamp(2, 3, 768, nb, 2, 17, neg));
