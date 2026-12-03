@@ -24,6 +24,8 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -222,8 +224,68 @@ static ggml_type cosyvoice_cpu_weight_type(const ggml_tensor * tensor, ggml_back
 // Shared body of cosyvoice_load_gguf and cosyvoice_load_gguf_metadata_only.
 // When `measure` is non-null the load is metadata-only: the buffers the real
 // path allocates are sized instead, and no tensor data leaves the disk.
+// One open of a GGUF for a load (POSIX): the metadata, the mapping and the
+// streamed weights read through this descriptor. Empty path (measure mode)
+// or a failed open: every read goes by path, as before.
+namespace {
+struct cosyvoice_gguf_file {
+    int fd = -1;
+    explicit cosyvoice_gguf_file(const std::string & path) {
+#ifndef _WIN32
+        if (!path.empty()) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#else
+        (void) path;
+#endif
+    }
+    ~cosyvoice_gguf_file() {
+#ifndef _WIN32
+        if (fd >= 0) ::close(fd);
+#endif
+    }
+    cosyvoice_gguf_file(const cosyvoice_gguf_file &) = delete;
+    cosyvoice_gguf_file & operator=(const cosyvoice_gguf_file &) = delete;
+
+    gguf_context * init(const std::string & path, gguf_init_params gp) const {
+#ifndef _WIN32
+        if (fd >= 0) {
+            const int d = ::dup(fd);
+            FILE * f = d >= 0 ? ::fdopen(d, "rb") : nullptr;
+            if (!f) {
+                if (d >= 0) ::close(d);
+                return nullptr;
+            }
+            if (std::fseek(f, 0, SEEK_SET) != 0) {
+                std::fclose(f);
+                return nullptr;
+            }
+            gguf_context * g = gguf_init_from_file_ptr(f, gp);
+            std::fclose(f);
+            return g;
+        }
+#endif
+        return gguf_init_from_file(path.c_str(), gp);
+    }
+
+    bool map(tts_cpp::cosyvoice::MappedFile & m, const std::string & path) const {
+#ifndef _WIN32
+        if (fd >= 0) return tts_cpp::cosyvoice::mapped_file_open_fd(m, fd, "cosyvoice");
+#endif
+        return tts_cpp::cosyvoice::mapped_file_open(m, path, "cosyvoice");
+    }
+
+    std::unique_ptr<::tts_cpp::detail::gguf_stream_reader> stream(const gguf_context * g,
+                                                                   const std::string & path) const {
+#ifndef _WIN32
+        if (fd >= 0) return std::make_unique<::tts_cpp::detail::gguf_stream_reader>(g, fd);
+#endif
+        return std::make_unique<::tts_cpp::detail::gguf_stream_reader>(g, path);
+    }
+};
+}  // namespace
+
 static model_ctx cosyvoice_load_gguf_impl(const std::string & path, ggml_backend_t backend,
-                                          cosyvoice_fit_load_measure * measure) {
+                                          cosyvoice_fit_load_measure * measure,
+                                          const std::function<void(int fd)> & on_open = {}) {
     // Heap-allocated, matching chatterbox's model_ctx: a stack model_ctx corrupts
     // its own std::map during load on the win32 MSVC-lib + clang-addon link.
     auto mp = std::make_unique<model_ctx>();
@@ -238,14 +300,16 @@ static model_ctx cosyvoice_load_gguf_impl(const std::string & path, ggml_backend
     // resident copy when mapping fails.  Measure mode bypasses the mmap: the
     // projection prices the allocate-and-stream fallback, which bounds the
     // fully-touched mapping from above (the strict direction).
-    const bool have_map = !measure &&
-        tts_cpp::cosyvoice::mapped_file_open(m.mapped, path, "cosyvoice");
+    // One open of the file for the whole load (cosyvoice_load_gguf).
+    const cosyvoice_gguf_file file(measure ? std::string() : path);
+    if (file.fd >= 0 && on_open) on_open(file.fd);
+    const bool have_map = !measure && file.map(m.mapped, path);
 
     ggml_context * tmp_ctx = nullptr;
     // Shapes only; bytes come from the mapping or the bounds-checked stream
     // reader below, never from tmp_ctx.
     gguf_init_params gp = { /*.no_alloc=*/ true, /*.ctx=*/ &tmp_ctx };
-    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    gguf_context * g = file.init(path, gp);
     if (!g) {
         throw std::runtime_error("gguf_init_from_file failed: " + path);
     }
@@ -359,7 +423,8 @@ static model_ctx cosyvoice_load_gguf_impl(const std::string & path, ggml_backend
     // Stream the unmapped tensors with the bounds-checked reader (a truncated
     // GGUF fails cleanly here instead of reading past the mapping).
     if (!measure) {
-        ::tts_cpp::detail::gguf_stream_reader rd(g, path);
+        const std::unique_ptr<::tts_cpp::detail::gguf_stream_reader> reader = file.stream(g, path);
+        ::tts_cpp::detail::gguf_stream_reader & rd = *reader;
         if (!rd.ok()) {
             gguf_free(g); ggml_free(tmp_ctx);
             throw std::runtime_error("cosyvoice: failed to reopen GGUF for streaming: " + path);
@@ -403,8 +468,9 @@ static model_ctx cosyvoice_load_gguf_impl(const std::string & path, ggml_backend
     return std::move(m);
 }
 
-model_ctx cosyvoice_load_gguf(const std::string & path, ggml_backend_t backend) {
-    return cosyvoice_load_gguf_impl(path, backend, /*measure=*/nullptr);
+model_ctx cosyvoice_load_gguf(const std::string & path, ggml_backend_t backend,
+                              const std::function<void(int fd)> & on_open) {
+    return cosyvoice_load_gguf_impl(path, backend, /*measure=*/nullptr, on_open);
 }
 
 model_ctx cosyvoice_load_gguf_metadata_only(const std::string & path,

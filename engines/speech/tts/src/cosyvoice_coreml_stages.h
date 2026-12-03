@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 // ---- the front-end, F0 and HiFT stages on the shared Core ML runtime -------
 
@@ -70,15 +71,22 @@ cosyvoice_coreml_plan cosyvoice_plan_coreml(const std::string & flow_gguf, const
 bool cosyvoice_coreml_enabled(const tts_cpp::CoremlOptions & options);
 
 // The identity of the file at `path` (device, inode, size and modification
-// time), or "" when it cannot be read or the build has no Core ML. An engine
-// samples it before and after it loads a stage's GGUF for a call and passes
-// cosyvoice_loaded_identity of the two samples to acquire().
+// time), or "" when it cannot be read or the build has no Core ML.
 std::string cosyvoice_source_identity(const std::string & path);
-// The identity of the file one load read: the samples taken before and after
-// it when they agree, else "" (the file was replaced during the load).
-inline std::string cosyvoice_loaded_identity(const std::string & before, const std::string & after) {
-    return before == after ? before : std::string();
-}
+// The identity of the file open on `fd` (fstat of the descriptor), in the
+// same form, or "". The engine loads each stage's GGUF through one descriptor
+// (cosyvoice_load_gguf's on_open) and passes this to acquire(), so the
+// identity is the file the weights were read from even when the path names
+// another file before or after the load.
+std::string cosyvoice_source_identity_fd(int fd, const std::string & path);
+
+// Why a stage's Core ML model cannot serve the engine's units ("" when it
+// can): every input and output shape is checked, batch included, against the
+// interface cosyvoice_coreml_pipeline.cpp feeds at the model's own width.
+// `dims` returns a feature's shape ([] when absent). A model that fails this
+// is not loaded (a deterministic error), so it never reports ready.
+std::string cosyvoice_stage_interface_error(cosyvoice_stage s,
+                                            const std::function<std::vector<int64_t>(const char *)> & dims);
 
 // The widest unit a generated sidecar of the stage serves, in the units
 // acquire() takes: front-end tokens (512; 1024 mel frames), F0 and HiFT mel
@@ -125,7 +133,8 @@ public:
     // Once per stage unit. `frames` sizes the bounded wait for a warm load
     // (never longer than the unit would take on ggml). `loaded_source` is the
     // identity of the GGUF this call loaded the stage's ggml weights from
-    // (cosyvoice_loaded_identity): a generated sidecar serves the unit only
+    // (cosyvoice_source_identity_fd of the descriptor the load read through;
+    // "" when unknown, which runs the unit on ggml): a generated sidecar serves the unit only
     // when it was generated from that same file, so a checkpoint replaced at
     // the same path after the engine was made runs on ggml (not pending).
     // Throws std::runtime_error when use = require and the stage cannot serve

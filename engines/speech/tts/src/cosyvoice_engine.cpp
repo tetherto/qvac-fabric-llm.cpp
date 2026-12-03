@@ -432,13 +432,13 @@ struct Engine::Impl {
         int mel_len = 0;
         std::vector<float> mel;
         {
-            // The identity of the file these weights came from: a generated
-            // front-end serves this call only when it was generated from it.
-            const std::string flow_before = cosyvoice_source_identity(flow_path_);
-            model_ctx flow_m = cosyvoice_load_gguf(flow_path_, backend);
+            // The identity of the file these weights came from (the one
+            // descriptor the load read through): a generated front-end serves
+            // this call only when it was generated from that file.
+            std::string flow_source;
+            model_ctx flow_m = cosyvoice_load_gguf(
+                flow_path_, backend, [&](int fd) { flow_source = cosyvoice_source_identity_fd(fd, flow_path_); });
             ModelGuard flow_guard(flow_m);
-            const std::string flow_source =
-                cosyvoice_loaded_identity(flow_before, cosyvoice_source_identity(flow_path_));
             flow_m.n_threads = opts.n_threads;
             flow_m.coreml = coreml_flow;
             // The front-end's unit is this flow call: its model is taken once,
@@ -456,11 +456,10 @@ struct Engine::Impl {
 
         // Stage 3 — CausalHiFT vocoder: mel -> 24 kHz PCM.
         {
-            const std::string hift_before = cosyvoice_source_identity(hift_path_);
-            model_ctx hift_m = cosyvoice_load_gguf(hift_path_, backend);
+            std::string hift_source;
+            model_ctx hift_m = cosyvoice_load_gguf(
+                hift_path_, backend, [&](int fd) { hift_source = cosyvoice_source_identity_fd(fd, hift_path_); });
             ModelGuard hift_guard(hift_m);
-            const std::string hift_source =
-                cosyvoice_loaded_identity(hift_before, cosyvoice_source_identity(hift_path_));
             hift_m.n_threads = opts.n_threads;
             // The F0 unit is this call's F0 prediction, taken here at its
             // start; the HiFT unit is its decode, taken once right before the

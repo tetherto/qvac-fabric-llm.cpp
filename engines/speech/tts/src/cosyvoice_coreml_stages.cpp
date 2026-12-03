@@ -77,6 +77,10 @@ bool cosyvoice_wait_until(const std::function<cosyvoice_wait_poll()> & poll, int
     for (;;) {
         if (cancels && cancels->load() != since) return false;
         const cosyvoice_wait_poll seen = poll();
+        // A poll can block (on the scheduler's lock) while the call is
+        // cancelled: a cancel seen after the poll still wins over the ready
+        // state it observed.
+        if (cancels && cancels->load() != since) return false;
         if (seen != cosyvoice_wait_poll::waiting) return seen == cosyvoice_wait_poll::done;
         if (timeout_ms >= 0 && std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(timeout_ms)) {
             return false;
@@ -110,6 +114,43 @@ void validate_options(const tts_cpp::CoremlOptions & o) {
 }
 
 }  // namespace
+
+std::string cosyvoice_stage_interface_error(cosyvoice_stage s,
+                                            const std::function<std::vector<int64_t>(const char *)> & dims) {
+    constexpr int64_t MEL = 80;
+    constexpr int64_t SPECTRUM = 18;
+    constexpr int64_t STFT_FRAMES_PER_MEL = 120;
+    constexpr int64_t SPEAKER = 192;
+    using V = std::vector<int64_t>;
+    // Every dimension is checked, the batch included: a sidecar that loads
+    // and warms but whose shapes no unit can feed must not report ready.
+    switch (s) {
+        case cosyvoice_stage::frontend: {
+            const V ids = dims("token_ids");
+            const int64_t c = ids.size() == 2 && ids[0] == 1 ? ids[1] : 0;
+            if (c > 0 && dims("token_mask") == V{1, c, 1} && dims("speaker") == V{1, SPEAKER} &&
+                dims("mu") == V{1, 2 * c, MEL} && dims("spks") == V{1, MEL}) {
+                return {};
+            }
+            return "does not declare token_ids [1, T], token_mask [1, T, 1], speaker [1, 192], mu [1, 2T, 80] "
+                   "and spks [1, 80]";
+        }
+        case cosyvoice_stage::f0: {
+            const V mel = dims("mel");
+            const int64_t c = mel.size() == 3 ? mel[2] : 0;
+            if (c > 0 && mel == V{1, MEL, c} && dims("f0") == V{1, c}) return {};
+            return "does not declare mel [1, 80, T] and f0 [1, T]";
+        }
+        case cosyvoice_stage::hift: {
+            const V mel = dims("mel");
+            const int64_t c = mel.size() == 3 ? mel[2] : 0;
+            const V src{1, SPECTRUM, c * STFT_FRAMES_PER_MEL + 1};
+            if (c > 0 && mel == V{1, MEL, c} && dims("source_stft") == src && dims("spec") == src) return {};
+            return "does not declare mel [1, 80, T], source_stft and spec [1, 18, 120 T + 1]";
+        }
+    }
+    return "unknown stage";
+}
 
 #ifdef TTS_CPP_USE_COREML
 
@@ -188,41 +229,10 @@ std::vector<int64_t> dims_of(moss_coreml_model * m, const char * name) {
     return std::vector<int64_t>(d, d + std::max(rank, 0));
 }
 
-constexpr int64_t MEL = 80;
-constexpr int64_t SPECTRUM = 18;
-constexpr int64_t STFT_FRAMES_PER_MEL = 120;
-constexpr int64_t SPEAKER = 192;
-
 // The interface the stage's engine code feeds (cosyvoice_coreml_pipeline.cpp)
 // at the model's own capacity; empty when it does not have one.
 std::string interface_error(cosyvoice_stage s, moss_coreml_model * m) {
-    using V = std::vector<int64_t>;
-    switch (s) {
-        case cosyvoice_stage::frontend: {
-            const V ids = dims_of(m, "token_ids");
-            const int64_t c = ids.size() == 2 ? ids[1] : 0;
-            if (c > 0 && dims_of(m, "token_mask") == V{1, c, 1} && dims_of(m, "speaker") == V{1, SPEAKER} &&
-                dims_of(m, "mu") == V{1, 2 * c, MEL} && dims_of(m, "spks") == V{1, MEL}) {
-                return {};
-            }
-            return "does not declare token_ids [1, T], token_mask [1, T, 1], speaker [1, 192], mu [1, 2T, 80] "
-                   "and spks [1, 80]";
-        }
-        case cosyvoice_stage::f0: {
-            const V mel = dims_of(m, "mel");
-            const int64_t c = mel.size() == 3 ? mel[2] : 0;
-            if (c > 0 && mel[1] == MEL && dims_of(m, "f0") == V{1, c}) return {};
-            return "does not declare mel [1, 80, T] and f0 [1, T]";
-        }
-        case cosyvoice_stage::hift: {
-            const V mel = dims_of(m, "mel");
-            const int64_t c = mel.size() == 3 ? mel[2] : 0;
-            const V src{1, SPECTRUM, c * STFT_FRAMES_PER_MEL + 1};
-            if (c > 0 && mel[1] == MEL && dims_of(m, "source_stft") == src && dims_of(m, "spec") == src) return {};
-            return "does not declare mel [1, 80, T], source_stft and spec [1, 18, 120 T + 1]";
-        }
-    }
-    return "unknown stage";
+    return cosyvoice_stage_interface_error(s, [m](const char * name) { return dims_of(m, name); });
 }
 
 // LoadFn. Takes the shared lease of a generated artifact first, then loads
@@ -330,10 +340,23 @@ planned_stage plan_stage(cosyvoice_stage s, const std::string & gguf, const pcm:
     in.coreml_built = true;
     in.generation_built = pcm::generation::built();
     in.prebuilt_present = !ignore_prebuilt && tts_cpp::detail::coreml_sidecar_exists(out.prebuilt_path);
-    if (in.generation_built && !in.prebuilt_present && r.enabled()) {
+    // A prebuilt sidecar on the Neural Engine is admitted against the cold
+    // compile it causes. When the stage's template matches this GGUF and
+    // holds as many weight bytes as the prebuilt, the prebuilt is that graph
+    // (an adjacent copy of a generated or exported sidecar): it waits for the
+    // template's measured reserve, as the generated route does. Any other
+    // prebuilt keeps the on-disk estimate.
+    std::optional<pcm::generation::Candidate> reserve_template;
+    if (in.generation_built && r.enabled()) {
         std::vector<pcm::generation::Candidate> c =
             pcm::generation::probe({TEMPLATE_IDS[static_cast<int>(s)]}, gguf, r);
-        if (!c.empty()) out.candidate = std::move(c.front());
+        if (!c.empty()) {
+            if (!in.prebuilt_present) {
+                out.candidate = std::move(c.front());
+            } else if (c.front().available && c.front().matched) {
+                reserve_template = std::move(c.front());
+            }
+        }
     }
     const bool available = out.candidate && out.candidate->available;
     const pcm::ComputeUnits stage_default =
@@ -354,6 +377,15 @@ planned_stage plan_stage(cosyvoice_stage s, const std::string & gguf, const pcm:
         out.route.reason = out.plan.reason;
         if (out.plan.none_state == pcm::SlotState::no_template && out.candidate && !out.candidate->reason.empty()) {
             out.route.reason += ": " + out.candidate->reason;
+        }
+    }
+    if (out.plan.route == pcm::Route::prebuilt && pcm::units_include_ane(out.units)) {
+        const uint64_t on_disk = prebuilt_weight_bytes(out.prebuilt_path);
+        out.route.ane_compile_reserve_bytes = (uint64_t) (ANE_COMPILE_RESERVE_FACTOR * (double) on_disk);
+        if (reserve_template && reserve_template->memory.weight_bin_size == on_disk) {
+            out.route.ane_compile_reserve_bytes =
+                std::max(out.route.ane_compile_reserve_bytes,
+                         pcm::generation::ane_compile_reserve_bytes(reserve_template->memory, out.units));
         }
     }
     if (out.plan.route == pcm::Route::generate) {
@@ -420,6 +452,11 @@ bool cosyvoice_coreml_enabled(const tts_cpp::CoremlOptions & options) {
 std::string cosyvoice_source_identity(const std::string & path) {
     pcm::SourceStat st;
     return pcm::generation::source_stat(path, st) ? identity_of(st) : std::string();
+}
+
+std::string cosyvoice_source_identity_fd(int fd, const std::string & path) {
+    pcm::SourceStat st;
+    return pcm::generation::source_stat_fd(fd, path, st) ? identity_of(st) : std::string();
 }
 
 struct cosyvoice_coreml_stages::impl {
@@ -498,10 +535,7 @@ std::shared_ptr<cosyvoice_coreml_stages> cosyvoice_coreml_stages::create(const s
         spec.shareable = true;
         if (spec.route == pcm::Route::prebuilt) {
             spec.artifact_path = ps.prebuilt_path;
-            spec.ane_compile_reserve_bytes =
-                pcm::units_include_ane(spec.units)
-                    ? (uint64_t) (ANE_COMPILE_RESERVE_FACTOR * (double) prebuilt_weight_bytes(spec.artifact_path))
-                    : 0;
+            spec.ane_compile_reserve_bytes = ps.route.ane_compile_reserve_bytes;  // plan_stage
         } else {
             const pcm::generation::Candidate & c = *ps.candidate;
             // The engine reads the GGUF again for every synthesis (each stage's
@@ -781,6 +815,7 @@ std::shared_ptr<cosyvoice_coreml_stages> cosyvoice_coreml_stages::create(const s
 cosyvoice_coreml_stages::cosyvoice_coreml_stages(std::unique_ptr<impl> p) : p_(std::move(p)) {}
 cosyvoice_coreml_stages::~cosyvoice_coreml_stages() = default;
 std::string cosyvoice_source_identity(const std::string &) { return {}; }
+std::string cosyvoice_source_identity_fd(int, const std::string &) { return {}; }
 cosyvoice_stage_call cosyvoice_coreml_stages::acquire(cosyvoice_stage s, int, const std::atomic<bool> * cancel,
                                                      const std::string &) {
     if (p_->strict && !(cancel && cancel->load())) {

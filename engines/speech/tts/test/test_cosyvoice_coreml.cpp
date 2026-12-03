@@ -604,6 +604,45 @@ static void check_hift_acquire(const std::string & gguf) {
 // the cancel counter before each poll: a cancel that lands while the waiter
 // sleeps wins over the last stage becoming ready (or the group finishing) in
 // the same interval. Without a cancel the same release is observed.
+// A prebuilt whose shapes no unit can feed (a batch of 2, here) is refused at
+// load with a deterministic interface error, so it never reports ready; the
+// shapes the engine feeds pass.
+static void check_stage_interface() {
+    using V = std::vector<int64_t>;
+    using shapes = std::map<std::string, V>;
+    auto error_of = [](cosyvoice_stage s, const shapes & m) {
+        return cosyvoice_stage_interface_error(s, [&](const char * name) {
+            const auto it = m.find(name);
+            return it == m.end() ? V{} : it->second;
+        });
+    };
+    const int64_t T = 512, S = 120 * T + 1;
+    const shapes frontend{{"token_ids", {1, T}}, {"token_mask", {1, T, 1}}, {"speaker", {1, 192}},
+                          {"mu", {1, 2 * T, 80}}, {"spks", {1, 80}}};
+    const shapes f0{{"mel", {1, 80, T}}, {"f0", {1, T}}};
+    const shapes hift{{"mel", {1, 80, T}}, {"source_stft", {1, 18, S}}, {"spec", {1, 18, S}}};
+    require(error_of(cosyvoice_stage::frontend, frontend).empty() && error_of(cosyvoice_stage::f0, f0).empty() &&
+                error_of(cosyvoice_stage::hift, hift).empty(),
+            "the interface the engine feeds is accepted");
+    auto with = [](shapes m, const char * name, V d) {
+        m[name] = std::move(d);
+        return m;
+    };
+    const std::pair<cosyvoice_stage, shapes> refused[] = {
+        {cosyvoice_stage::frontend, with(frontend, "token_ids", {2, T})},
+        {cosyvoice_stage::f0, with(f0, "mel", {2, 80, T})},
+        {cosyvoice_stage::f0, with(f0, "f0", {2, T})},
+        {cosyvoice_stage::hift, with(hift, "mel", {2, 80, T})},
+        {cosyvoice_stage::hift, with(hift, "spec", {2, 18, S})},
+        {cosyvoice_stage::hift, with(hift, "mel", {1, 81, T})},
+    };
+    for (const auto & [stage, m] : refused) {
+        require(!error_of(stage, m).empty(), std::string(cosyvoice_stage_name(stage)) +
+                                                 ": a sidecar whose shapes no unit can feed is refused");
+    }
+    std::cout << "stage interface: every shape is checked, batch included\n";
+}
+
 static void check_wait_cancel_before_ready() {
     for (const bool cancelled : {true, false}) {
         std::atomic<uint64_t> cancels{0};
@@ -628,6 +667,21 @@ static void check_wait_cancel_before_ready() {
         } else {
             require(waited, "an uncancelled Core ML wait missed the ready stages");
         }
+    }
+    // The cancel lands while a poll is in progress (the poll blocks on the
+    // scheduler's lock), before the poll observes the final ready state: both
+    // public waits (Engine::coreml_wait and a waited prewarm, which poll
+    // through cosyvoice_wait_until) must report the cancel, not readiness.
+    {
+        std::atomic<uint64_t> cancels{0};
+        std::atomic<int> polls{0};
+        const auto poll = [&] {
+            if (polls.fetch_add(1) == 0) return cosyvoice_wait_poll::waiting;
+            cancels.fetch_add(1);  // the cancel, ordered before the ready transition
+            return cosyvoice_wait_poll::done;
+        };
+        require(!cosyvoice_wait_until(poll, 5000, &cancels, 0, 1),
+                "a Core ML wait cancelled during the poll that saw its stages ready reported them ready");
     }
     // A state that cannot become ready ends the wait at once.
     std::atomic<uint64_t> quiet{0};
@@ -1003,6 +1057,9 @@ static void generated_gates(const std::string & dir, const std::string & cache) 
 // slot (not pending), and fails under strict. Hermetic: nothing is requested,
 // so nothing is generated (twins of the templates' reference manifests).
 // Returns false (skipped) when this host plans no generated route.
+static void check_prebuilt_reserve(const std::string & flow, const std::string & hift,
+                                   const tts_cpp::CoremlOptions & o);
+
 static bool check_source_identity(const std::string & flow_twin, const std::string & hift_twin) {
     namespace fs = std::filesystem;
     const fs::path dir = fs::path(test_tmpdir()) / ("cosyvoice-source-identity-" + test_process_tag());
@@ -1043,10 +1100,45 @@ static bool check_source_identity(const std::string & flow_twin, const std::stri
                 std::string(cosyvoice_stage_name(s)) + ": the slot is not requested for that call: " +
                     stages->status_json());
     }
-    const cosyvoice_stage_call during =
-        stages->acquire(cosyvoice_stage::hift, 100, nullptr, cosyvoice_loaded_identity(before, after));
-    require(!during.model && !during.pending, "a file replaced during the call's load runs on ggml");
-    require(cosyvoice_loaded_identity(after, after) == after, "an unchanged file keeps its identity across the load");
+    // The engine's load opens the GGUF once and takes the identity from that
+    // descriptor. Here the path names file B when the load opens it and file
+    // A (the one the sidecar is generated from) again right after: a path
+    // sample before and after the load would both see A, but the weights came
+    // from B, so the identity is B's and the unit runs on ggml.
+    {
+        // Made while the path names the current file (A): its HiFT and F0
+        // sidecars are generated from A.
+        auto at_a = cosyvoice_coreml_stages::create(flow, hift, o, true, false);
+        const std::string original = hift + ".a";
+        fs::rename(hift, original);  // keeps the file's inode
+        fs::copy_file(hift_twin, hift);
+        std::string loaded;
+        {
+            model_ctx m = cosyvoice_load_gguf(hift, nullptr, [&](int fd) {
+                loaded = cosyvoice_source_identity_fd(fd, hift);
+                fs::rename(original, hift);  // the path names the original again
+            });
+            cosyvoice_free(m);
+        }
+        require(cosyvoice_source_identity(hift) == after,
+                "after the load the path names the original file again (a path sample would accept it)");
+        require(!loaded.empty() && loaded != after, "the load's identity is the file it read, not the one at the path");
+        for (cosyvoice_stage s : {cosyvoice_stage::f0, cosyvoice_stage::hift}) {
+            const cosyvoice_stage_call call = at_a->acquire(s, 100, nullptr, loaded);
+            require(!call.model && !call.pending &&
+                        status_state(at_a->status_json(), cosyvoice_stage_name(s)) == "idle",
+                    std::string(cosyvoice_stage_name(s)) +
+                        ": a call whose load read another file runs on ggml, the slot not requested");
+        }
+        // And a load that read the original file carries its identity.
+        std::string same;
+        {
+            model_ctx m = cosyvoice_load_gguf(hift, nullptr,
+                                              [&](int fd) { same = cosyvoice_source_identity_fd(fd, hift); });
+            cosyvoice_free(m);
+        }
+        require(same == after, "a load of the file at the path carries that file's identity");
+    }
     // A unit wider than a generated sidecar is known before acquiring: it
     // runs on ggml at once, not pending, the slot not requested; a unit at
     // the width is pending (and requests the slot).
@@ -1059,6 +1151,8 @@ static bool check_source_identity(const std::string & flow_twin, const std::stri
                 std::string(cosyvoice_stage_name(s)) + ": a unit wider than the generated sidecar runs on ggml, "
                                                         "not pending: " + stages->status_json());
     }
+
+    check_prebuilt_reserve(flow, hift, o);
 
     o.use = tts_cpp::CoremlOptions::Use::require;
     auto strict = cosyvoice_coreml_stages::create(flow, hift, o, true, false);
@@ -1083,6 +1177,65 @@ static bool check_source_identity(const std::string & flow_twin, const std::stri
     std::cout << "source identity and width: a replaced GGUF or a wider unit runs on ggml (not pending), strict "
                  "fails\n";
     return true;
+}
+
+// A prebuilt sidecar on the Neural Engine is admitted against the cold compile
+// it causes. When the stage's template matches the GGUF and the prebuilt holds
+// the template's weight bytes, it is that graph (an adjacent copy of a
+// generated or exported sidecar): it is charged the template's measured
+// reserve, as the generated route is. A prebuilt of any other size keeps the
+// on-disk estimate (1.6 x its weights). So with availability between the two
+// reserves a matched prebuilt waits like the generated route while an
+// unmatched one proceeds. Only the plans are read (nothing loads).
+static void check_prebuilt_reserve(const std::string & flow, const std::string & hift,
+                                   const tts_cpp::CoremlOptions & o) {
+    namespace fs = std::filesystem;
+    const cosyvoice_coreml_plan generated = cosyvoice_plan_coreml(flow, hift, o);
+    const std::string paths[COSYVOICE_STAGE_COUNT] = {
+        tts_cpp::detail::coreml_sidecar_path(flow, "-frontend"), tts_cpp::detail::coreml_sidecar_path(hift, "-f0"),
+        tts_cpp::detail::coreml_sidecar_path(hift, "")};
+    const uint64_t template_weights[COSYVOICE_STAGE_COUNT] = {2230304, 6955776, 69874240};
+    auto place = [&](uint64_t extra) {
+        for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) {
+            fs::remove_all(paths[i]);
+            fs::create_directories(fs::path(paths[i]) / "weights");
+            const fs::path bin = fs::path(paths[i]) / "weights" / "weight.bin";
+            std::ofstream(bin).put('\0');
+            fs::resize_file(bin, template_weights[i] + extra);  // sparse
+        }
+    };
+    struct cleanup {
+        const std::string * paths;
+        ~cleanup() {
+            std::error_code ec;
+            for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) fs::remove_all(paths[i], ec);
+        }
+    } guard{paths};
+    for (const bool matched : {true, false}) {
+        place(matched ? 0 : 4096);
+        const cosyvoice_coreml_plan p = cosyvoice_plan_coreml(flow, hift, o);
+        for (int i = 0; i < COSYVOICE_STAGE_COUNT; ++i) {
+            const cosyvoice_stage_route & r = p.stages[i];
+            const cosyvoice_stage_route & g = generated.stages[i];
+            const uint64_t on_disk = template_weights[i] + (matched ? 0 : 4096);
+            const uint64_t estimate = (uint64_t) (1.6 * (double) on_disk);
+            const uint64_t expected = matched ? std::max(estimate, g.ane_compile_reserve_bytes) : estimate;
+            // Availability between the on-disk estimate and the measured reserve.
+            const uint64_t available = estimate + (g.ane_compile_reserve_bytes - estimate) / 2;
+            const bool waits = r.ane_compile_reserve_bytes > available;
+            const char * name = cosyvoice_stage_name(static_cast<cosyvoice_stage>(i));
+            require(r.route == "prebuilt" && g.ane_compile_reserve_bytes > estimate &&
+                        r.ane_compile_reserve_bytes == expected && waits == matched &&
+                        (g.ane_compile_reserve_bytes > available),
+                    std::string(name) + (matched ? ": a prebuilt with the template's weights" : ": a prebuilt of another size") +
+                        " is charged " + std::to_string(r.ane_compile_reserve_bytes) + " (route " + r.route +
+                        ", expected " + std::to_string(expected) + ", generated " +
+                        std::to_string(g.ane_compile_reserve_bytes) + ", on-disk estimate " + std::to_string(estimate) +
+                        "), so at " + std::to_string(available) + " B available it " + (waits ? "waits" : "proceeds"));
+        }
+    }
+    std::cout << "prebuilt reserve: a prebuilt with the template's weights is charged the measured reserve, any other "
+                 "the on-disk estimate\n";
 }
 
 static std::string host_chip() {
@@ -1419,6 +1572,7 @@ int main(int argc, char ** argv) {
         check_unavailable_stages();
         check_stage_retire_seam();
         check_wait_cancel_before_ready();
+        check_stage_interface();
         check_unbuilt_policy();
         check_memory_schedule_attribution();
         setenv("COSYVOICE_COREML_COMPUTE_UNITS", "disabled", 1);
