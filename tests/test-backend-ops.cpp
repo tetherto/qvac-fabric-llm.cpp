@@ -16265,6 +16265,10 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
                            : ggml_view_2d(ctx, base, ne[0], ne[1], ne[0]*ts, view_off);
     }
 
+    virtual ggml_tensor * new_mask(ggml_context * ctx) {
+        return ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
         ggml_set_name(q, "q");
@@ -16274,7 +16278,7 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
         ggml_set_name(k, "k");
         ggml_set_name(v, "v");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_tensor * m = new_mask(ctx);
         ggml_set_name(m, "m");
 
         ggml_tensor * r = nullptr;
@@ -16417,10 +16421,11 @@ struct test_flash_attn_ext_indexed_bias_prefix : public test_flash_attn_ext_inde
 
 // The indexed bias read by the attention kernel itself: CUDA has such kernels for 128 wide heads with 3 or 4 Q heads per
 // K/V head and at least 3 queries per stream, where the mask stays shared by the Q heads of a K/V head. Any other shape
-// (kernel = false) gets the bias as a mask per head.
+// (kernel = false) and any device without such kernels gets the bias as a mask per head.
 struct test_flash_attn_ext_indexed_bias_kernel : public test_flash_attn_ext_indexed_bias {
     const bool kernel;
-    mutable bool has_kernel_counter = false;
+    bool has_kernel_counter = false;
+    bool kernel_supported = false;
 
     test_flash_attn_ext_indexed_bias_kernel(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins,
                                             bool causal, bool kernel)
@@ -16429,14 +16434,29 @@ struct test_flash_attn_ext_indexed_bias_kernel : public test_flash_attn_ext_inde
     std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",kernel=" + std::to_string(kernel); }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_kernel_bias_count");
-        has_kernel_counter = counter != nullptr;
-        return counter != nullptr ? counter(backend) : 0;
+        return backend_fusion_count(backend, "ggml_backend_cuda_fattn_kernel_bias_count", "ggml_backend_cuda_fattn_kernel_bias_supported",
+                                    has_kernel_counter, kernel_supported);
     }
 
-    bool expect_fusion() override { return has_kernel_counter && kernel; }
+    bool expect_fusion() override { return has_kernel_counter && kernel_supported && kernel; }
 
-    bool expect_no_fusion() override { return has_kernel_counter && !kernel; }
+    bool expect_no_fusion() override { return has_kernel_counter && !(kernel_supported && kernel); }
+};
+
+// The mask as a view that starts one element into a larger tensor: its row stride is one the kernel copies in aligned
+// pieces, its rows are not aligned. CUDA must not hand such a mask to the kernel that reads the bias.
+struct test_flash_attn_ext_indexed_bias_mask_view : public test_flash_attn_ext_indexed_bias_kernel {
+    static constexpr int64_t mask_off = 1;
+
+    test_flash_attn_ext_indexed_bias_mask_view() : test_flash_attn_ext_indexed_bias_kernel(128, 2, 3, 768, 65, 2, 17, false, false) {}
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias_kernel::vars() + ",mask_off=" + std::to_string(mask_off); }
+
+    ggml_tensor * new_mask(ggml_context * ctx) override {
+        const size_t ts = ggml_type_size(GGML_TYPE_F16);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, kv*nb*n_stream + mask_off);
+        return ggml_view_4d(ctx, base, kv, nb, 1, n_stream, kv*ts, kv*nb*ts, kv*nb*ts, mask_off*ts);
+    }
 };
 
 // the bias table of Inkling 2's attention: MUL_MAT of the padded bias bins with the per-query rows, then the SUB of
@@ -16557,6 +16577,27 @@ struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_inde
             }
         }
     }
+};
+
+// A window that leaves half of the K/V view of eight K/V heads: the copies of K and V per chunk take 64 MiB more scratch
+// than the bins of the kernel that reads the bias of the whole view, so a device with such a kernel keeps the view. One
+// without it compares with the mask per head of the dense path, which is larger than the compact scratch.
+struct test_flash_attn_ext_indexed_bias_window_scratch : public test_flash_attn_ext_indexed_bias_window {
+    bool kernel_supported = false;
+
+    test_flash_attn_ext_indexed_bias_window_scratch() : test_flash_attn_ext_indexed_bias_window(128, 8, 3, 4096, 2048, 1600) {}
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias_window::vars() + ",scratch=1"; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_cuda_fattn_kernel_bias_supported");
+        kernel_supported = support != nullptr && support(backend);
+        return test_flash_attn_ext_indexed_bias_window::fusion_count(backend);
+    }
+
+    bool expect_fusion() override { return has_compact_counter && !kernel_supported; }
+
+    bool expect_no_fusion() override { return has_compact_counter && kernel_supported; }
 };
 
 // The window attention computed again and again with the same shapes, as the ubatches of a long prompt are. A CUDA graph
@@ -16838,6 +16879,7 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
     const bool mr;
     const bias_oob oob;
     bool supported = false;
+    ggml_prec table_prec = GGML_PREC_UNDEFINED; // of the product that a backend may fold into its attention
     ggml_tensor * out_fold = nullptr;
     ggml_tensor * out_table = nullptr;
     ggml_tensor * out_clamped = nullptr;
@@ -16942,6 +16984,9 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
         ggml_set_name(indices, "indices");
 
         ggml_tensor * table = ggml_mul_mat(ctx, table_weights(ctx, w), r);
+        if (table_prec != GGML_PREC_UNDEFINED) {
+            ggml_prec_set_acc(table, table_prec);
+        }
         out_fold = attend(ctx, q, k, v, m, s, ggml_sub(ctx, table, qsink), indices);
         ggml_set_name(out_fold, "out_fold");
         if (oob != bias_oob::none) {
@@ -16975,28 +17020,63 @@ struct test_flash_attn_ext_bias_fold : public test_flash_attn_ext_indexed_bias {
 };
 
 // CUDA multiplies the factors of the bias table in the attention kernel and never writes the table, for the shapes whose
-// kernels read an indexed bias themselves (test_flash_attn_ext_indexed_bias_kernel). The folded attention is compared with
-// one that reads a written table.
+// kernels read an indexed bias themselves (test_flash_attn_ext_indexed_bias_kernel) and a product that the graph allows
+// in half precision. The folded attention is compared with one that reads a written table.
 struct test_flash_attn_ext_bias_fold_kernel : public test_flash_attn_ext_bias_fold {
     const bool folds;
-    mutable bool has_fold_counter = false;
+    bool has_fold_counter = false;
+    bool fold_supported = false;
 
     test_flash_attn_ext_bias_fold_kernel(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_stream, int64_t n_bins,
                                          bool causal, bool folds)
-        : test_flash_attn_ext_bias_fold(hs, nh, gqa, kv, nb, n_stream, n_bins, causal, true), folds(folds) {}
+        : test_flash_attn_ext_bias_fold(hs, nh, gqa, kv, nb, n_stream, n_bins, causal, true), folds(folds) {
+        table_prec = GGML_PREC_F16;
+    }
 
     std::string vars() override { return test_flash_attn_ext_bias_fold::vars() + ",kernel_fold=" + std::to_string(folds); }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         test_flash_attn_ext_bias_fold::fusion_count(backend);
+        return backend_fusion_count(backend, "ggml_backend_cuda_fattn_bias_fold_count", "ggml_backend_cuda_fattn_bias_fold_supported",
+                                    has_fold_counter, fold_supported);
+    }
+
+    bool expect_fusion() override { return has_fold_counter && fold_supported && folds; }
+
+    bool expect_no_fusion() override { return has_fold_counter && !(fold_supported && folds); }
+};
+
+// A table whose graph does not allow half precision holds F32 products: bins of 1e6 times rows of 1e-6 are in range,
+// while the F16 factors of a fold would clamp the bins. CUDA must write this table, the attention is compared with the CPU.
+struct test_flash_attn_ext_bias_fold_f32_table : public test_flash_attn_ext_bias_fold {
+    static constexpr float bin_scale = 1e6f;
+    static constexpr float row_scale = 1e-6f;
+    bool has_fold_counter = false;
+
+    test_flash_attn_ext_bias_fold_f32_table() : test_flash_attn_ext_bias_fold(128, 4, 3, 768, 65, 2, 17, false, false) {}
+
+    std::string vars() override { return test_flash_attn_ext_bias_fold::vars() + ",f32_table=1"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "CUDA") != 0;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
         auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_bias_fold_count");
         has_fold_counter = counter != nullptr;
         return counter != nullptr ? counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return has_fold_counter && folds; }
+    bool expect_fusion() override { return false; }
 
-    bool expect_no_fusion() override { return has_fold_counter && !folds; }
+    bool expect_no_fusion() override { return has_fold_counter; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_bias_fold::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "fold_w"), -bin_scale, bin_scale);
+        init_tensor_uniform(ggml_get_tensor(ctx, "fold_r"), -row_scale, row_scale);
+    }
 };
 
 // the folded table over a sliding window on a ring of K/V cells with the window given by the caller, as Inkling 2's SWA
@@ -22649,6 +22729,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_kernel( 64, 2, 3,  768,   65, 1,   17, false, false));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_kernel(256, 2, 3,  768,   65, 1,   17, false, false));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_kernel(128, 2, 3,  700,   65, 1,   17, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_mask_view());
     // Inkling 2 Mini's bias table for one token and for a batch, a narrow one, and one with too many rows for the kernel
     test_cases.emplace_back(new test_bias_table(16, 1025, 24, 1));
     test_cases.emplace_back(new test_bias_table(16, 1025, 24, 300));
@@ -22665,6 +22746,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 4096, 1024, 512, false, false));
     // wide heads without grouped queries: the K and V copies per chunk would take more scratch than the dense mask
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(256, 6, 1, 2048,  512, 768, true, false));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window_scratch());
     // the table as Inkling 2 builds it: a SUB of the per-query sink value
     for (bool kv_rows : {false, true}) {
         for (int64_t nb : {1, 7, 65}) {
@@ -22724,6 +22806,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold_kernel(128, 2, 2,  768,   65, 1,   17, false, false));
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold_kernel( 64, 2, 3,  768,   65, 1,   17, false, false));
     test_cases.emplace_back(new test_flash_attn_ext_bias_fold_kernel(128, 2, 3,  960,   65, 1,   17, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_fold_f32_table());
     // the multi-row kernel's fold: the model's layout, two heads per workgroup, head size 256, a partial row block, and
     // random bins inside and past its 32-bin window
     for (int64_t kv : {1024, 2048}) {

@@ -97,6 +97,18 @@ jobs:
             -DGGML_CUDA_CCCL_VERSION=v3.4.3
           cmake --build build
 
+      - name: Build the flash attention kernels for Volta
+        # sm_70 has its own matrix tiles and no asynchronous copies, so its kernel variants compile from other code
+        # than the ones of the build above.
+        run: |
+          cmake -S . -B build-sm70 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=70-real \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3
+          cmake --build build-sm70 --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/fattn.cu.o
+
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         uses: ./.github/actions/ccache-buckets

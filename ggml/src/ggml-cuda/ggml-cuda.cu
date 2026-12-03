@@ -9169,6 +9169,16 @@ static uint64_t ggml_backend_cuda_fattn_bias_fold_count(ggml_backend_t backend) 
     return ctx->fattn_bias_fold_count;
 }
 
+static bool ggml_backend_cuda_fattn_kernel_bias_supported(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_flash_attn_ext_kernel_bias_supported(ctx->device);
+}
+
+// the fold is a graph fusion of the device's kernel that reads the bias
+static bool ggml_backend_cuda_fattn_bias_fold_supported(ggml_backend_t backend) {
+    return !ggml_cuda_fusion_disabled() && ggml_backend_cuda_fattn_kernel_bias_supported(backend);
+}
+
 static uint64_t ggml_backend_cuda_moe_grouped_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->moe_grouped_count;
@@ -9257,6 +9267,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_fattn_bias_fold_count") == 0) {
         return (void *)ggml_backend_cuda_fattn_bias_fold_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fattn_kernel_bias_supported") == 0) {
+        return (void *)ggml_backend_cuda_fattn_kernel_bias_supported;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fattn_bias_fold_supported") == 0) {
+        return (void *)ggml_backend_cuda_fattn_bias_fold_supported;
     }
     if (strcmp(name, "ggml_backend_cuda_moe_grouped_count") == 0) {
         return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_moe_grouped_count;
