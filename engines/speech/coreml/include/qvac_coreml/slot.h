@@ -302,6 +302,12 @@ public:
 
     SlotState state() const;
     SlotStatus status() const;
+    // Route generate with a lookup_fn: takes the artifact the cache already
+    // holds for this slot's source (a memo lookup, nothing is generated), so
+    // hint() and hint_mtime_ns() read its warm hint before any request. An
+    // acquisition with Demand::now does the same. Does nothing for other
+    // routes, once the slot has an artifact or a job, or when it is terminal.
+    void adopt_cached();
     std::optional<HintView> hint() const;
     // mtime of the hint record in nanoseconds (0 without one): "most recent".
     int64_t hint_mtime_ns() const;
