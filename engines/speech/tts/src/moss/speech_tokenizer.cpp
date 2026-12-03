@@ -224,7 +224,7 @@ public:
     AttachedStage(std::unique_ptr<SpeechTokenizerSidecar> sidecar, bool strict, int mel_frames)
         : sidecar_(std::move(sidecar)), strict_(strict), mel_frames_(mel_frames) {}
 
-    StageCall acquire(const std::atomic<bool> *) override {
+    StageCall acquire(const std::atomic<bool> *, std::chrono::milliseconds) override {
         StageCall call;
         if (sidecar_) call.model = std::make_shared<Model>(this);
         return call;
@@ -650,7 +650,7 @@ struct SpeechTokenizer::Impl {
         const bool full_segment = count == (size_t) config.chunk_samples;
         StageCall call;
         if (full_segment) {
-            call = stage->acquire(cancel);
+            call = stage->acquire(cancel, tokenizer_acquire_budget());
             if (cancelled()) {
                 throw TokenizationCancelled();
             }

@@ -196,6 +196,9 @@ struct SoundEffectEngine::Impl {
         result.cancelled = cancel_requested;
         if (result.cancelled) {
             result.pcm.clear();
+        } else {
+            // Reported only once the decode really ran on ggml.
+            result.coreml_pending = vae.pending;
         }
     }
 
@@ -204,8 +207,10 @@ struct SoundEffectEngine::Impl {
         result.sample_rate = model->config().vae.sample_rate;
         // The request is the VAE's unit: its route is chosen here, once, and
         // held through the decode, even if the stage becomes ready meanwhile.
-        const detail::StageCall vae = vae_stage->acquire(&cancel_requested);
-        result.coreml_pending = vae.pending;
+        // A warm-hinted load is waited on while it ends within the decode's
+        // estimated ggml time.
+        const detail::StageCall vae = vae_stage->acquire(
+            &cancel_requested, detail::sfx_vae_acquire_budget(kept_frames(output_samples(request.tenths))));
         if (cancel_requested) {
             result.cancelled = true;
             return result;

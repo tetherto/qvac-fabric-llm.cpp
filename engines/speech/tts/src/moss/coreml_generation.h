@@ -5,6 +5,7 @@
 #include "tts-cpp/fit.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -35,6 +36,14 @@ public:
     virtual void retire() = 0;
 };
 
+// The estimated ggml time of one unit, the deadline a bounded Core ML wait
+// never outlasts. Each is about a third of the M2's Metal time, so the wait
+// stays below what faster GPUs take: the SoundEffect VAE decodes about 11 ms
+// per kept latent frame and the speech tokenizer about 800 ms per full
+// segment there.
+std::chrono::milliseconds sfx_vae_acquire_budget(int kept_frames);
+std::chrono::milliseconds tokenizer_acquire_budget();
+
 struct StageCall {
     std::shared_ptr<StageModel> model;  // null: the unit runs on ggml
     bool pending = false;  // ggml only because the stage was not ready yet
@@ -49,8 +58,14 @@ public:
     // Acquire once, at the start of a unit, and keep the result for the
     // whole unit. Never throws: under a strict policy the caller fails the
     // unit when no model came back, unless `cancel` is set (which also ends
-    // a blocking wait).
-    virtual StageCall acquire(const std::atomic<bool> * cancel) = 0;
+    // a blocking wait). `ggml_estimate` is the unit's estimated ggml time
+    // (sfx_vae_acquire_budget, tokenizer_acquire_budget): under the default
+    // policy a warm-hinted load in progress is waited on only while it ends
+    // within it, and a cold or unhinted load never is; wait = call and
+    // use = require block through the slot policy.
+    virtual StageCall acquire(const std::atomic<bool> * cancel,
+                              std::chrono::milliseconds ggml_estimate =
+                                  std::chrono::milliseconds(0)) = 0;
     // The effective policy is use=require (the kill switch and
     // memory-degrade both turn it off).
     virtual bool strict() const = 0;

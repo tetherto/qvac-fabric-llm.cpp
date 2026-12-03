@@ -784,8 +784,11 @@ public:
     std::atomic<bool> in_acquire{false};
     int acquires = 0;
 
-    StageCall acquire(const std::atomic<bool> * cancel) override {
+    std::chrono::milliseconds last_estimate{-1};
+
+    StageCall acquire(const std::atomic<bool> * cancel, std::chrono::milliseconds ggml_estimate) override {
         ++acquires;
+        last_estimate = ggml_estimate;
         if (block_until_cancel && acquires >= block_from_acquire) {
             in_acquire = true;
             // Bounded, so a dropped cancel flag fails the test instead of hanging it.
@@ -843,6 +846,8 @@ void test_tokenizer_stage_acquisition() {
     tokenizer.begin_run();
     check(tokenizer.encode(audio) == reference.encode(audio) && stage->acquires == 1,
           "a pending stage runs the full segment on ggml after one acquisition");
+    check(stage->last_estimate == tokenizer_acquire_budget() && stage->last_estimate.count() > 0,
+          "a full segment's acquisition carries its estimated ggml time as the bounded wait's deadline");
     check(tokenizer.run_pending() && tokenizer.run_backend() == GGML_STAGE_BACKEND,
           "the run reports coreml_pending on ggml");
 

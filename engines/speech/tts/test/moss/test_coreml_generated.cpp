@@ -196,9 +196,13 @@ void check_ready(const CoremlStage & stage, const char * route, const std::strin
 // An adjacent bundle (here the generated artifact copied next to a link to
 // the GGUF) is the prebuilt route: nothing loads it at construction; the
 // first unit's demand loads and warms it in the background, and a bundle
-// that cannot load leaves the stage on ggml.
+// that cannot load leaves the stage on ggml. The first unit is not waited on
+// (no hint yet); once the load wrote its hint, a new stage's first unit waits
+// for the hinted load that ends within the unit's estimated ggml time, and a
+// zero estimate does not.
 void check_adjacent_bundle(GeneratedStage stage, const std::string & gguf, const std::string & artifact,
-                           const std::vector<int64_t> & geometry, const fs::path & root, const char * name) {
+                           const std::vector<int64_t> & geometry, const fs::path & root, const char * name,
+                           std::chrono::milliseconds estimate) {
     const auto sidecar = [stage](const fs::path & model) {
         return fs::path(stage == GeneratedStage::speech_tokenizer ? speech_tokenizer_sidecar_path(model.string())
                                                                   : sfx_vae_sidecar_path(model.string()));
@@ -213,18 +217,43 @@ void check_adjacent_bundle(GeneratedStage stage, const std::string & gguf, const
     options.wait = CoremlOptions::Wait::none;
     check(plan_generated_route(stage, model.string(), options).route == "prebuilt",
           std::string(name) + ": an adjacent bundle plans the prebuilt route");
-    const auto made = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
-                                        std::nullopt);
-    const auto idle = status_of(*made);
-    check(idle["state"] == "idle" && idle["route"] == "prebuilt",
-          std::string(name) + ": construction does not load the adjacent bundle (" + idle.dump() + ")");
-    const StageCall first = made->acquire(nullptr);
-    check(first.model || first.pending, std::string(name) + ": the first unit demands the adjacent bundle");
-    check(made->wait(-1, nullptr), std::string(name) + ": the adjacent bundle becomes ready in the background");
-    check_ready(*made, "prebuilt", std::string(name) + " adjacent");
-    const StageCall warm = made->acquire(nullptr);
-    check(warm.model && !warm.pending && warm.model->label() == std::string(GPU_LABEL),
-          std::string(name) + ": a unit after the load runs on the adjacent bundle");
+    {
+        const auto made = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
+                                            std::nullopt);
+        const auto idle = status_of(*made);
+        check(idle["state"] == "idle" && idle["route"] == "prebuilt",
+              std::string(name) + ": construction does not load the adjacent bundle (" + idle.dump() + ")");
+        StageCall first = made->acquire(nullptr, estimate);
+        check(!first.model && first.pending,
+              std::string(name) + ": the first unit demands the adjacent bundle and is not waited on without a hint");
+        first = {};
+        check(made->wait(-1, nullptr), std::string(name) + ": the adjacent bundle becomes ready in the background");
+        check_ready(*made, "prebuilt", std::string(name) + " adjacent");
+        const StageCall warm = made->acquire(nullptr);
+        check(warm.model && !warm.pending && warm.model->label() == std::string(GPU_LABEL),
+              std::string(name) + ": a unit after the load runs on the adjacent bundle");
+    }
+    {
+        const auto hinted = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
+                                              std::nullopt);
+        const auto start = std::chrono::steady_clock::now();
+        const StageCall waited = hinted->acquire(nullptr, estimate);
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::printf("%s: the hinted adjacent load was waited on for %.1f ms (estimate %lld ms)\n", name, ms,
+                    (long long) estimate.count());
+        check(waited.model && !waited.pending,
+              std::string(name) + ": a new stage's first unit waits for the hinted load within its ggml estimate (" +
+                  status_of(*hinted).dump() + ")");
+    }
+    {
+        const auto hinted = make_coreml_stage(stage, model.string(), GgufSample(model.string()), options, geometry,
+                                              std::nullopt);
+        StageCall zero = hinted->acquire(nullptr, std::chrono::milliseconds(0));
+        check(!zero.model && zero.pending, std::string(name) + ": a zero estimate does not wait for the hinted load");
+        zero = {};
+        hinted->wait(-1, nullptr);
+    }
 
     const fs::path broken_dir = root / "adjacent-broken";
     fs::create_directories(broken_dir);
@@ -347,8 +376,10 @@ void run_tokenizer(const std::string & gguf, const std::vector<float> & audio, c
               std::string(limited_ok ? "" : "threw, ") + limited.run_backend() + ", " +
               status_of(limited.coreml()).dump() + ")");
 
+    // The tokenizer's own estimate is below its hinted load, so a generous
+    // one shows the wait.
     check_adjacent_bundle(GeneratedStage::speech_tokenizer, gguf, status_of(generated.coreml())["path"],
-                          tokenizer_geometry(generated.config()), cache, "tokenizer");
+                          tokenizer_geometry(generated.config()), cache, "tokenizer", std::chrono::seconds(60));
 }
 
 // ---- SoundEffect VAE -------------------------------------------------------
@@ -362,9 +393,6 @@ void stale_hints(const fs::path & cache) {
     }
 }
 
-// Fit (from the request's projection, the free memory and the worst-case
-// projection the engine assesses its budget against) and construction (from
-// that worst case) decide memory-degrade the same way for each budget.
 // Fit and construction reach the same memory-degrade decision from the same
 // inputs: the worst-case projection with the margin, against min(free memory,
 // budget). Under memory-degrade, fit reports the ggml-only verdict, so Core ML
@@ -431,8 +459,9 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
     const auto & config = model.config();
     const auto stage = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), options,
                                          vae_geometry(config), std::nullopt);
-    // A request while its model generates runs on ggml, pending.
-    const StageCall cold = stage->acquire(nullptr);
+    // A request while its model generates runs on ggml, pending: a cold
+    // route is never waited on, whatever the estimate.
+    const StageCall cold = stage->acquire(nullptr, sfx_vae_acquire_budget(config.latent_frames()));
     check(!cold.model && cold.pending, "VAE: a request while its model generates runs on ggml with coreml_pending");
     check(stage->wait(-1, nullptr), "VAE: the demanded model becomes ready");
     check_ready(*stage, "generated", "VAE");
@@ -470,7 +499,7 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
 
     check_vae_budgets(gguf, config, wait_call, before.bytes);
     check_adjacent_bundle(GeneratedStage::sfx_vae, gguf, status_of(*stage)["path"], vae_geometry(config),
-                          cache_root, "VAE");
+                          cache_root, "VAE", sfx_vae_acquire_budget(config.latent_frames()));
 }
 
 // ---- memory schedule -------------------------------------------------------

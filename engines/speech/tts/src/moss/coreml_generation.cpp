@@ -52,9 +52,6 @@ constexpr int VAE_GEOMETRY = 3;
 constexpr int RANK = 3;
 constexpr double PREBUILT_ANE_RESERVE_FACTOR = 1.6;
 constexpr uint64_t PREBUILT_UNKNOWN_WEIGHT_RESERVE = 512ULL << 20;
-// A cold load never blocks the default acquisition; a warm hint may wait
-// this long. wait=call and use=require block through the slot policy.
-constexpr auto WARM_WAIT_BUDGET = std::chrono::milliseconds(20);
 constexpr auto WAIT_POLL = std::chrono::milliseconds(20);
 
 std::string prebuilt_path(GeneratedStage stage, const std::string & gguf) {
@@ -267,12 +264,13 @@ public:
         return manager->issue_group(kind, requests, waited, std::move(skipped));
     }
 
-    StageCall acquire(const std::atomic<bool> * cancel) override {
+    StageCall acquire(const std::atomic<bool> * cancel,
+                      std::chrono::milliseconds ggml_estimate) override {
         StageCall call;
         if (!slot || (cancel && cancel->load())) return call;
         try {
             auto got = slot->acquire(cm::Demand::now,
-                                     cm::Clock::now() + WARM_WAIT_BUDGET, cancel);
+                                     cm::Clock::now() + ggml_estimate, cancel);
             call.pending = got.pending;
             if (got.model)
                 call.model = std::make_shared<HeldModel>(std::move(got.model));
@@ -356,7 +354,10 @@ public:
 class GgmlStage final : public CoremlStage {
 public:
     bool strict_ = false;
-    StageCall acquire(const std::atomic<bool> *) override { return {}; }
+    StageCall acquire(const std::atomic<bool> *,
+                      std::chrono::milliseconds) override {
+        return {};
+    }
     bool strict() const override { return strict_; }
     bool routed() const override { return false; }
     bool ready() const override { return false; }
@@ -392,6 +393,22 @@ GgufSample::GgufSample(const std::string & gguf) {
     (void) gguf;
 #endif
     impl = std::move(sample);
+}
+
+namespace {
+constexpr double SFX_VAE_GGML_MS_PER_FRAME = 4.0;
+constexpr int64_t TOKENIZER_GGML_MS_PER_SEGMENT = 250;
+constexpr int64_t GGML_ESTIMATE_FLOOR_MS = 20;
+} // namespace
+
+std::chrono::milliseconds sfx_vae_acquire_budget(int kept_frames) {
+    return std::chrono::milliseconds(std::max<int64_t>(
+        GGML_ESTIMATE_FLOOR_MS,
+        (int64_t) (SFX_VAE_GGML_MS_PER_FRAME * std::max(kept_frames, 0))));
+}
+
+std::chrono::milliseconds tokenizer_acquire_budget() {
+    return std::chrono::milliseconds(TOKENIZER_GGML_MS_PER_SEGMENT);
 }
 
 bool budget_keeps_coreml(uint64_t ggml_bytes, uint64_t envelope_bytes,

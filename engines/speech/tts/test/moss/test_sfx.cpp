@@ -823,12 +823,21 @@ public:
     std::atomic<int> acquires{0};
     std::shared_ptr<StageModel> model;
 
-    StageCall acquire(const std::atomic<bool> * cancel) override {
+    std::chrono::milliseconds last_estimate{-1};
+
+    StageCall acquire(const std::atomic<bool> * cancel, std::chrono::milliseconds ggml_estimate) override {
         ++acquires;
+        last_estimate = ggml_estimate;
         if (block_until_cancel) {
             in_acquire = true;
-            while (!(cancel && cancel->load())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            return {};
+            // Bounded, so a dropped cancel flag fails the test instead of hanging it.
+            const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!(cancel && cancel->load()) && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            StageCall call;
+            call.pending = pending;
+            return call;
         }
         StageCall call;
         if (ready_now) call.model = model;
@@ -893,6 +902,8 @@ void test_engine_vae_acquired_at_entry(const std::filesystem::path & path) {
     });
     check(acquires_at_first_step == 1 && stage->acquires == 1,
           "a request acquires the VAE once, before its diffusion");
+    check(stage->last_estimate.count() > 0,
+          "the acquisition carries the decode's estimated ggml time as the bounded wait's deadline");
     check(!result.cancelled && result.vae_backend == GGML_STAGE_BACKEND && result.coreml_pending,
           "a stage that becomes ready during diffusion leaves that request on ggml, coreml_pending");
     check(engine.vae_on_coreml(), "the stage reports ready after that request");
@@ -925,6 +936,34 @@ void test_engine_cancel_during_vae_acquisition(const std::filesystem::path & pat
     canceller.join();
     check(!threw && result.cancelled && result.pcm.empty() && steps == 0,
           "a cancel during the VAE acquisition ends the request before diffusion, strict included");
+}
+
+// coreml_pending reports a ggml decode that ran: a request cancelled during
+// a pending acquisition, or during diffusion before its decode, does not
+// report it.
+void test_engine_cancel_reports_no_pending(const std::filesystem::path & path) {
+    {
+        ScriptedVae stage;
+        stage->pending = true;
+        stage->block_until_cancel = true;
+        tts_cpp::moss::SoundEffectEngine engine(engine_options(path));
+        std::thread canceller([&] {
+            while (!stage->in_acquire) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            engine.cancel();
+        });
+        const auto result = engine.generate(request("rain", SHORT_CLIP, 1));
+        canceller.join();
+        check(result.cancelled && !result.coreml_pending && result.vae_backend.empty(),
+              "a request cancelled during a pending VAE acquisition is not reported pending");
+    }
+    {
+        ScriptedVae stage;
+        stage->pending = true;
+        tts_cpp::moss::SoundEffectEngine engine(engine_options(path));
+        const auto result = engine.generate(request("rain", SHORT_CLIP, 1), [&](int, int) { return false; });
+        check(result.cancelled && !result.coreml_pending && result.vae_backend.empty(),
+              "a request cancelled before its decode is not reported pending");
+    }
 }
 
 // MOSS_COREML_DISABLE wins over use = require: the VAE decodes on ggml
@@ -964,6 +1003,7 @@ void test_engine(const std::filesystem::path & path) {
     test_engine_validation(engine);
     test_engine_vae_acquired_at_entry(path);
     test_engine_cancel_during_vae_acquisition(path);
+    test_engine_cancel_reports_no_pending(path);
     test_engine_kill_switch_beats_require(path);
 }
 
