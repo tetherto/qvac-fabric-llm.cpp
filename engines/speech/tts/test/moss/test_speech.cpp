@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include "moss/cli.h"
 #include "moss/speech_generation.h"
+#include "moss/speech_codec.h"
 #include "moss/speech_lm.h"
 #include "moss/speech_prompt.h"
 #include "moss/speech_request.h"
@@ -926,6 +927,132 @@ void test_tokenizer_cancel_during_acquisition() {
     std::filesystem::remove(path);
 }
 
+// A CAM++ speaker encoder at the narrowest width campplus_embed runs (growth
+// 32, 128 bottleneck channels), one layer per dense block.
+constexpr int CAM_HEAD = 32;
+constexpr int CAM_INIT = 32;
+constexpr int CAM_GROWTH = 32;
+constexpr int CAM_BOTTLENECK = 128;
+constexpr int CAM_EMBD = 192;
+constexpr int CAM_FCM = CAM_HEAD * (80 / 8);
+
+void add_cam_bn(GgufBuilder & b, const std::string & base, int64_t channels) {
+    b.add1(base + "/s", channels);
+    b.add1(base + "/b", channels);
+}
+
+void add_cam_res_block(GgufBuilder & b, const std::string & base, bool shortcut) {
+    b.add1(base + "/conv1/weight", 9 * CAM_HEAD * CAM_HEAD);
+    add_cam_bn(b, base + "/bn1", CAM_HEAD);
+    b.add1(base + "/conv2/weight", 9 * CAM_HEAD * CAM_HEAD);
+    add_cam_bn(b, base + "/bn2", CAM_HEAD);
+    if (shortcut) {
+        b.add1(base + "/shortcut/0/weight", CAM_HEAD * CAM_HEAD);
+        add_cam_bn(b, base + "/shortcut/1", CAM_HEAD);
+    }
+}
+
+// One dense block and its transition; returns the channels after both.
+int add_cam_block(GgufBuilder & b, int index, int channels) {
+    const std::string block = "campplus/xvector/block" + std::to_string(index) + "/tdnnd1";
+    add_cam_bn(b, block + "/nonlinear1/batchnorm", channels);
+    b.add1(block + "/linear1/weight", (int64_t) channels * CAM_BOTTLENECK);
+    add_cam_bn(b, block + "/nonlinear2/batchnorm", CAM_BOTTLENECK);
+    b.add1(block + "/cam_layer/linear_local/weight", 3 * CAM_BOTTLENECK * CAM_GROWTH);
+    b.add1(block + "/cam_layer/linear1/weight", CAM_BOTTLENECK * CAM_BOTTLENECK / 2);
+    b.add1(block + "/cam_layer/linear1/bias", CAM_BOTTLENECK / 2);
+    b.add1(block + "/cam_layer/linear2/weight", CAM_BOTTLENECK / 2 * CAM_GROWTH);
+    b.add1(block + "/cam_layer/linear2/bias", CAM_GROWTH);
+    const int grown = channels + CAM_GROWTH;
+    const std::string transit = "campplus/xvector/transit" + std::to_string(index);
+    add_cam_bn(b, transit + "/nonlinear/batchnorm", grown);
+    b.add1(transit + "/linear/weight", (int64_t) grown * (grown / 2));
+    return grown / 2;
+}
+
+void add_campplus(GgufBuilder & b) {
+    gguf_set_val_u32(b.file, "campplus.feat_dim", 80);
+    gguf_set_val_u32(b.file, "campplus.embedding_size", CAM_EMBD);
+    gguf_set_val_u32(b.file, "campplus.init_channels", CAM_INIT);
+    gguf_set_val_u32(b.file, "campplus.growth_rate", CAM_GROWTH);
+    gguf_set_val_u32(b.file, "campplus.bn_size", CAM_BOTTLENECK / CAM_GROWTH);
+    for (const char * key : {"campplus.block1_layers", "campplus.block2_layers", "campplus.block3_layers"}) {
+        gguf_set_val_u32(b.file, key, 1);
+    }
+    b.add1("campplus/head/conv1/weight", 9 * CAM_HEAD);
+    add_cam_bn(b, "campplus/head/bn1", CAM_HEAD);
+    add_cam_res_block(b, "campplus/head/layer1/0", true);
+    add_cam_res_block(b, "campplus/head/layer1/1", false);
+    add_cam_res_block(b, "campplus/head/layer2/0", true);
+    add_cam_res_block(b, "campplus/head/layer2/1", false);
+    b.add1("campplus/head/conv2/weight", 9 * CAM_HEAD * CAM_HEAD);
+    add_cam_bn(b, "campplus/head/bn2", CAM_HEAD);
+    b.add1("campplus/xvector/tdnn/linear/weight", 5 * CAM_FCM * CAM_INIT);
+    add_cam_bn(b, "campplus/xvector/tdnn/nonlinear/batchnorm", CAM_INIT);
+    int channels = CAM_INIT;
+    for (int block = 1; block <= 3; ++block) {
+        channels = add_cam_block(b, block, channels);
+    }
+    add_cam_bn(b, "campplus/xvector/out_nonlinear/batchnorm", channels);
+    b.add1("campplus/xvector/dense/linear/weight", (int64_t) channels * 2 * CAM_EMBD);
+    add_cam_bn(b, "campplus/xvector/dense/nonlinear/batchnorm", CAM_EMBD);
+}
+
+// A speech codec GGUF with what SpeechCodec reads before decoding: the VQ
+// tokenizer fixture, the prompt mel and Kaldi filterbanks, a CAM++ encoder
+// and a default voice of `voice_samples` at the tokenizer's rate.
+std::filesystem::path write_codec(const char * tag, int64_t voice_samples) {
+    std::mt19937 rng(WEIGHT_SEED);
+    GgufBuilder b;
+    b.random = &rng;
+    b.constants["whispervq.mel_filters"] = {GGML_TYPE_F32, VQ_MEL_FILTER};
+    b.constants["s3gen/mel_fb/24k_80"] = {GGML_TYPE_F32, VQ_MEL_FILTER};
+    b.constants["campplus/mel_fb_kaldi_80"] = {GGML_TYPE_F32, VQ_MEL_FILTER};
+    add_vq_meta(b.file);
+    gguf_set_val_u32(b.file, "s3gen.encoder.token_mel_ratio", 1);
+    gguf_set_val_u32(b.file, "s3gen.spk_embed_dim", CAM_EMBD);
+    gguf_set_val_u32(b.file, "moss-speech-codec.voice.sample_rate", VQ_SAMPLE_RATE);
+    speech_add_vq_tensors(b);
+    b.add1("s3gen/mel_fb/24k_80", 80 * 961);
+    b.add1("campplus/mel_fb_kaldi_80", 80 * 257);
+    b.add1("voice.default_audio", voice_samples);
+    add_campplus(b);
+    const auto path = moss_fixtures::temp_gguf(tag);
+    b.write(path);
+    return path;
+}
+
+bool same_conditioning(const SpeechVoice & a, const SpeechVoice & b) {
+    return a.tokens == b.tokens && a.feat_frames == b.feat_frames && a.feat == b.feat;
+}
+
+// SpeechCodec caches the default voice, so a cancel while it is first
+// tokenized must leave nothing behind: the call reports cancelled (never a
+// voice built from the tail segment's codes against the head's mel frames),
+// and the next default voice equals a clean codec's.
+void test_default_voice_after_cancel() {
+    const auto path = write_codec("speech-codec-voice", VQ_CHUNK * 8 + VQ_CHUNK / 2);
+    SpeechCodec clean(path.string(), {}, 1);
+    const SpeechVoice expected = clean.default_voice();
+    check(expected.tokens.size() > (size_t) (VQ_CHUNK / 2 / clean.tokenizer().config().samples_per_token()),
+          "the default voice keeps more tokens than its tail segment yields");
+
+    SpeechCodec codec(path.string(), {}, 1);
+    std::atomic<bool> cancel{true};
+    codec.tokenizer().set_cancel(&cancel);
+    bool cancelled = false;
+    try {
+        (void) codec.default_voice();
+    } catch (const TokenizationCancelled &) {
+        cancelled = true;
+    }
+    check(cancelled, "a cancel while the default voice is tokenized reports cancelled");
+    cancel = false;
+    check(same_conditioning(codec.default_voice(), expected),
+          "after a cancel, the default voice equals a clean codec's");
+    std::filesystem::remove(path);
+}
+
 // coreml_pending reports only segments that ran on ggml: a segment cancelled
 // during a pending acquisition never ran, while an earlier pending segment of
 // the same run that did run on ggml keeps the bit.
@@ -1122,6 +1249,7 @@ int main() {
         test_tokenizer_sidecar_strict();
         test_tokenizer_stage_acquisition();
         test_tokenizer_cancel_during_acquisition();
+        test_default_voice_after_cancel();
         test_tokenizer_pending_only_for_segments_that_ran();
         test_tokenizer_kill_switch_beats_require();
         test_tokenizer_status_without_a_route();

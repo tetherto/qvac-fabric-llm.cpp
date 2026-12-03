@@ -567,18 +567,18 @@ sampled a phase fails. Each constant is 1.25 times the largest value over
 every run on every validated host (`template.json` `memory`), rounded up to
 1 MiB, so a run that sets a new maximum fails until the constants are
 recomputed. Validated on an Apple M2 (macOS 27.2.1, 27 runs) and the CI
-runners' Apple M4 Max (macOS 26.7.2, 66 runs),
+runners' Apple M4 Max (macOS 26.7.2, 69 runs),
 MiB:
 
 | Phase | M2 | M4 Max | Charged |
 |---|---|---|---|
 | step prepare (generate + compile) | 57.8–80.5 | 1.9–82.5 | 104 |
 | step load + warm-up (`cpu_and_gpu`) | 30.3–95.7 | 204.2–450.3 | 563 |
-| Mimi prepare | 21.1–62.5 | 0.1–60.2 | 79 |
+| Mimi prepare | 21.1–62.5 | 0.1–63.8 | 80 |
 | Mimi load + warm-up (`cpu_and_ane`) | 0.8–49.9 | 1.1–53.5 | 67 |
 | steady, both running | 48.0–103.3 | 213.9–458.5 | 574 (both resident parts, with the step's `workspace_bytes` 361.1) |
 | whole run | 139.8–152.2 | 302.8–341.0 | envelope 1137.0 |
-| ANECompilerService while Mimi loads (absolute) | 83.3–400.2 | 312.0–1155.2 | reserve 1445 |
+| ANECompilerService while Mimi loads (absolute) | 83.3–400.2 | 312.0–1227.0 | reserve 1534 |
 
 On the M4 Max the step on `cpu_and_gpu` holds GPU working memory the M2 does
 not, so every device is charged that larger footprint (the envelope is the
