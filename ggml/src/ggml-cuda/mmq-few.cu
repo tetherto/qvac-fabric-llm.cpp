@@ -1232,7 +1232,7 @@ static void launch_mul_mat_q_few_tall(const ggml_tensor * src0, const ggml_tenso
         if (mmq_few_nmt(type, 2, src0->ne[1]) == 2) {
             // DGX Spark: 16-row tiles with the stages of the 32-row kernel are faster and sum in the same order
             if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_GB10) {
-                launch_mul_mat_q_few<type, 2, 1, mmq_few_nunits_stage(type, 2, 2)>(src0, src1, dst, src1_q, stream, split);
+                launch_mul_mat_q_few<type, 2, 1, false, mmq_few_nunits_stage(type, 2, 2)>(src0, src1, dst, src1_q, stream, split);
                 return;
             }
             launch_mul_mat_q_few<type, 2, 2>(src0, src1, dst, src1_q, stream, split);
