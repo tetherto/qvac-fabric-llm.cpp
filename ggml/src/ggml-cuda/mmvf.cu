@@ -1024,7 +1024,7 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
         case GGML_TYPE_F8_E4M3:
             // the few-row MMQ, where it takes F8_E4M3, multiplies all columns with one e4m3 MMA per weight value
             {
-                const int few_min = ggml_cuda_mmq_few_min_ncols(type, cc, src0_ne[0], mul_mat_id);
+                const int few_min = ggml_cuda_mmq_few_min_ncols(type_src0, cc, src0_ne[0], mul_mat_id);
                 if (few_min > 0 && ne11 >= few_min) {
                     return false;
                 }
