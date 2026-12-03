@@ -43,13 +43,13 @@ a service that shrank between loads cannot hide a later compile), and a run
 with a stage on cpu_and_ane whose compiler grew less than 64 MiB is not a cold
 run and fails. Under other compute units Core ML may give the Neural Engine
 only part of the program (the EOU encoder under all on an M4 Max grew the
-compiler by 5 to 118 MiB in cold runs), so the growth cannot tell a cold run
-from a warm one there; the harness's fresh signing identity and cache
+compiler by as little as 5 MiB in a cold run), so the growth cannot tell a
+cold run from a warm one there; the harness's fresh signing identity and cache
 directory per run keep those runs cold. A stage seen more than once in a phase
-is checked at its largest value. The run must have
-overlapped inference with the background work: among its pass_intervals, a
-ggml pass ran during a prepare (generate or compile) and one during a load or
-warm (one pass spanning both counts for both).
+is checked at its largest value. The run must have overlapped inference with
+the background work: among its pass_intervals, a ggml pass ran during a
+prepare (generate or compile) and one during a load or warm (one pass
+spanning both counts for both).
 
 A null constant means the runtime's default: runtime weights = weight.bin;
 compile 0.5 x weight.bin; load 0.25 x weight.bin for cpu_and_ane and 1.0 x for
