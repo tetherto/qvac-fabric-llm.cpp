@@ -109,12 +109,14 @@ def staged_bundle(stage: str, gguf: Path, python: str, work: Path) -> Path:
     if not staged.exists():
         staged.symlink_to(gguf.resolve())
     spec = STAGES[stage]
+    # The exporter names the package and the compiled bundle after the
+    # sidecar the engine looks for next to the GGUF.
     subprocess.run([python, "-B", str(HERE / spec["exporter"]), "--gguf", str(staged), "--compile-dir", str(dir),
-                    "--out", str(dir / f"{stage}.mlpackage"), *spec["exporter_args"]], check=True)
+                    *spec["exporter_args"]], check=True)
     return staged
 
 
-def bench_stage(stage: str, gguf: Path, bench: Path, python: str, work: Path, log) -> list[dict]:
+def bench_stage(stage: str, gguf: Path, bench: Path, python: str, work: Path, log, configs: set[str]) -> list[dict]:
     samples = []
 
     def keep(sample: dict, config: str) -> None:
@@ -125,9 +127,19 @@ def bench_stage(stage: str, gguf: Path, bench: Path, python: str, work: Path, lo
         print(f"{stage} {config}: {json.dumps(sample)}", flush=True)
 
     for config, protocol in (("metal", "metal"), ("cold", "cold-generate"), ("ready", "time-to-ready")):
+        if config not in configs:
+            continue
         for _ in range(RUNS[config]):
             keep(fresh_sample(bench, config, stage, gguf, work), protocol)
 
+    if "cached" in configs:
+        bench_cached(stage, gguf, bench, work, keep)
+    if "bundle" in configs:
+        bench_bundle(stage, gguf, bench, python, work, keep)
+    return samples
+
+
+def bench_cached(stage: str, gguf: Path, bench: Path, work: Path, keep) -> None:
     host = fresh_host(bench)
     cache = Path(tempfile.mkdtemp(prefix="cache-", dir=work))
     try:
@@ -144,15 +156,19 @@ def bench_stage(stage: str, gguf: Path, bench: Path, python: str, work: Path, lo
         cleanup_host(host)
         shutil.rmtree(cache, ignore_errors=True)
 
+
+def bench_bundle(stage: str, gguf: Path, bench: Path, python: str, work: Path, keep) -> None:
     staged = staged_bundle(stage, gguf, python, work)
     host = fresh_host(bench)
     cache = Path(tempfile.mkdtemp(prefix="cache-", dir=work))
     try:
-        keep(run_sample(host["binary"], "bundle", stage, staged, cache), "exporter fp16")
+        sample = run_sample(host["binary"], "bundle", stage, staged, cache)
+        if sample.get("route") != "prebuilt" or not sample.get("label", "").startswith("coreml"):
+            raise RuntimeError(f"{stage}: the exporter's bundle did not serve the samples: {sample}")
+        keep(sample, "exporter fp16")
     finally:
         cleanup_host(host)
         shutil.rmtree(cache, ignore_errors=True)
-    return samples
 
 
 def median_mad(values: list[float]) -> tuple[float, float]:
@@ -222,7 +238,28 @@ def main() -> int:
     p.add_argument("--vae", type=Path, help="a MOSS-SoundEffect or VAE GGUF")
     p.add_argument("--python", default=sys.executable, help="the Python with coremltools for the exporters")
     p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--configs", default="metal,cold,ready,cached,bundle",
+                   help="the configurations to run (cached also runs in-memory-ready; bundle is the exporter's)")
+    p.add_argument("--report-from", nargs="+", type=Path,
+                   help="only render the report from saved results.jsonl files")
     args = p.parse_args()
+    if args.report_from:
+        samples: dict[str, list[dict]] = {}
+        for path in args.report_from:
+            for line in path.read_text().splitlines():
+                if line.strip():
+                    sample = json.loads(line)
+                    samples.setdefault(sample["stage"], []).append(sample)
+        text, ok = [], True
+        for group in samples.values():
+            section, passed = report(group[0]["stage"], group)
+            text.append(section)
+            ok = ok and passed
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "report.md").write_text("\n".join(text))
+        print("\n".join(text))
+        return 0 if ok else 1
+    configs = set(args.configs.split(","))
     stages = [(name, path) for name, path in (("tokenizer", args.tokenizer), ("vae", args.vae)) if path]
     if not stages:
         p.error("pass --tokenizer and/or --vae")
@@ -236,7 +273,8 @@ def main() -> int:
     try:
         with open(args.out / "results.jsonl", "w") as log:
             for name, path in stages:
-                section, passed = report(name, bench_stage(name, path, args.bench.resolve(), args.python, work, log))
+                section, passed = report(name, bench_stage(name, path, args.bench.resolve(), args.python, work, log,
+                                                           configs))
                 text.append(section)
                 ok = ok and passed
     finally:

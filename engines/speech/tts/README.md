@@ -217,8 +217,9 @@ the sidecar from an embedded template, compiles it for the GPU
 (`cpu_and_gpu`) and loads it in the background, and the stage runs on ggml
 until it is ready. A compiled bundle next to the GGUF loads the same way, in
 the background. A request waits for a load in progress only when the stage has
-a warm hint and the hinted load ends within the request's estimated ggml time,
-so a new process on a primed cache runs its first request on Core ML. Each
+a hint and the hinted load ends within the request's estimated ggml time, so a
+new process with a previously loaded adjacent bundle runs its first request on
+Core ML. Each
 result's `coreml_pending` says when a stage ran on ggml only because its model
 was not ready yet, and both engines expose `coreml_status()`,
 `coreml_prewarm()` and `coreml_wait()`. SoundEffect `fit_params` adds the VAE's
