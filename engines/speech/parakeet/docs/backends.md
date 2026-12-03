@@ -671,10 +671,10 @@ and on the M2 by at most 63 MiB. Under `all` the M4 Max's compiler grew by 5
 to 230 MiB in cold runs, so the schedule checker's cold-run floor (64 MiB)
 applies only to runs with a `cpu_and_ane` stage.
 
-| Host | Runs | Prepare (MiB, charged 87) | Load + warm (MiB, charged 414) | Resident step (MiB, charged 384) | ANECompilerService growth (MiB, reserve 288) | Peak increment (MiB, fit 798) |
+| Host | Runs | Prepare (MiB, charged 91) | Load + warm (MiB, charged 414) | Resident step (MiB, charged 384) | ANECompilerService growth (MiB, reserve 288) | Peak increment (MiB, fit 798) |
 |---|---:|---:|---:|---:|---:|---:|
 | Apple M2, macOS 27.2.1 | 3 | 67.9 | 77.3 | 63.0 | 215.6 | 77.0 |
-| Apple M4 Max, macOS 26.7.2 | 8 | 69.1 | 331.1 | 306.9 | 229.9 | 310.0 |
+| Apple M4 Max, macOS 26.7.2 | 10 | 72.1 | 331.1 | 306.9 | 229.9 | 310.0 |
 
 The CI macOS runner runs the same schedule on every change and fails when a
 measurement times 1.25 exceeds a constant.
