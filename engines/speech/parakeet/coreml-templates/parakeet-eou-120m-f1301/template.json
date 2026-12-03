@@ -101,24 +101,35 @@
   },
   "memory": {
     "runtime_weight_bytes": 239666048,
-    "workspace_bytes": 0,
-    "compile_peak_bytes": null,
-    "ane_compile_reserve_bytes": null,
+    "workspace_bytes": 161985152,
+    "compile_peak_bytes": 49851336,
+    "ane_compile_reserve_bytes": 283115520,
     "load_peak_bytes": {
       "cpu_and_ane": null,
-      "all": null,
+      "all": 434110464,
       "cpu_and_gpu": null,
       "cpu_only": null
     },
-    "margin": 1.25,
-    "coreml_bound": "conservative",
+    "margin": 1.0,
+    "coreml_bound": "measured",
     "validated_for": [
       {
         "units": "all",
         "os": "27.2.1",
         "chip": "M2"
+      },
+      {
+        "units": "all",
+        "os": "26.7.2",
+        "chip": "M4 Max"
       }
-    ]
+    ],
+    "measured": {
+      "margin": 1.25,
+      "runs": 7,
+      "resident_bytes": 402653184,
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation to the end of its compile; load_peak_bytes.all the load and warm increment; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with runtime_weight_bytes the fp16 weight.bin) the step in the process's settled footprint when the encoder becomes ready, which grows by more than the fp16 weights on the M4 Max (306.9 MiB) and by far less on the M2 (63.0 MiB); and ane_compile_reserve_bytes ANECompilerService's growth during the load over its size before it, largest on the M2 (215.6 MiB; 5.4 to 118.3 MiB on the M4 Max)"
+    }
   },
   "prefer_ggml_on": [],
   "provided": [],

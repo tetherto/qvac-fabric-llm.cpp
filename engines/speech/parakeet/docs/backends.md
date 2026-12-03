@@ -658,17 +658,23 @@ plus a few GPU operations), 39 ms with `cpu_and_gpu`, and 91 ms with
 `cpu_and_ne`, where the attention-mask additions and casts fall back to the
 CPU in every layer.
 
-Its memory envelope is validated for `all` (`memory.validated_for`); other
+Its memory envelope is validated for `all` (`memory.validated_for`) on an M2
+(macOS 27.2.1) and an M4 Max (macOS 26.7.2, the CI macOS runner); other
 compute units report `unsupported(unvalidated_units)` and keep the encoder on
-ggml. The constants are the runtime's conservative defaults (load 1.0x and
-compile 0.5x `weight.bin`, compiler reserve 1.6x), and the overlapped schedule
+ggml. Each constant is 1.25 x the largest value of the overlapped schedule
 (`diarizer-coreml-memory` on the EOU GGUF: encoder passes over one window
 while the encoder is generated, compiled, loaded and warmed in the background)
-stays within them on every validated host:
+over every run on both hosts, rounded up to 1 MiB, so the envelope's own
+margin is 1.0. The M4 Max sets the load and resident constants: there the
+settled footprint grows by more than the fp16 `weight.bin` (229 MiB), on the
+M2 by 63 MiB. The M2 sets the compiler reserve. Under `all` the M4 Max's
+compiler grew by only 5 to 118 MiB in cold runs, so the schedule checker's
+cold-run floor (64 MiB) applies only to runs with a `cpu_and_ane` stage.
 
-| Host | Runs | Prepare (MiB, charged 151.7) | Load + warm (MiB, charged 228.6) | Resident step (MiB, charged 229.5) | ANECompilerService growth (MiB, reserve 365.7) | Peak increment (MiB, fit 572.6) |
+| Host | Runs | Prepare (MiB, charged 85) | Load + warm (MiB, charged 414) | Resident step (MiB, charged 384) | ANECompilerService growth (MiB, reserve 270) | Peak increment (MiB, fit 798) |
 |---|---:|---:|---:|---:|---:|---:|
 | Apple M2, macOS 27.2.1 | 3 | 67.9 | 77.3 | 63.0 | 215.6 | 77.0 |
+| Apple M4 Max, macOS 26.7.2 | 4 | 66.1 | 331.1 | 306.9 | 118.3 | 306.9 |
 
 The CI macOS runner runs the same schedule on every change and fails when a
 measurement times 1.25 exceeds a constant.
