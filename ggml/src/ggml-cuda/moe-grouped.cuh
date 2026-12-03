@@ -13,7 +13,8 @@
 // the memory the block moves; their 4 bit operands carry far less than its 8 bit mantissa.
 //
 // The expert weights are kept a second time in the layout of that GEMM (the canonical blocks stay for the other paths); the
-// copy is made at the first use and lives until its source is written or freed.
+// copies of both weights of a block are made together at its first use, are shared by the contexts that read the weights
+// and live until their source is written or freed.
 //
 // The row counts per expert are read back from the device, so the block synchronizes the stream.
 
@@ -36,6 +37,12 @@ bool ggml_cuda_op_moe_grouped(ggml_backend_cuda_context & ctx, const ggml_cuda_m
 
 // drops the copies of the weights stored in [data, data + size): they were written or their buffer is freed
 void ggml_cuda_moe_grouped_forget(const void * data, size_t size);
+
+// whether this build and the device run the block at all (GGML_CUDA_CUTLASS, Blackwell, GGML_CUDA_MOE_GROUPED not 0)
+bool ggml_cuda_moe_grouped_supported(int device);
+
+// whether the weights stored at data have a copy in the layout of the grouped GEMM
+bool ggml_cuda_moe_grouped_has_copy(const void * data);
 
 // whether the writes to a buffer and its release reach ggml_cuda_moe_grouped_forget, as a copy of its weights needs
 bool ggml_cuda_moe_grouped_buffer_tracked(ggml_backend_buffer_t buffer);

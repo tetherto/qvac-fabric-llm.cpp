@@ -7,6 +7,7 @@
 #include "mmq.cuh"
 #include "moe-weighted-reduction.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -22,6 +23,7 @@ static constexpr int     MOE_GROUPED_BLOCK_SIZE    = 256;
 static constexpr size_t  MOE_GROUPED_WIDE_LOAD     = 32;  // alignment of the input for 8 floats per load in the quantizer
 static constexpr int     MOE_GROUPED_FORWARD_ONLY  = 1;   // sort arguments that only its forward map reads
 static constexpr size_t  MOE_GROUPED_FREE_RESERVE  = (size_t) 4 << 30; // device memory that a copy of expert weights leaves free
+static constexpr int     MOE_GROUPED_N_WEIGHTS     = 2;   // gate_up and down
 
 // the nodes of the block ahead of the weighted sum, in graph order
 enum moe_grouped_node {
@@ -200,6 +202,10 @@ static bool moe_grouped_enabled() {
 
 static bool moe_grouped_device_supported(const int device) {
     return moe_grouped_enabled() && ggml_cuda_cutlass_compiled() && blackwell_mma_available(ggml_cuda_info().devices[device].cc);
+}
+
+bool ggml_cuda_moe_grouped_supported(const int device) {
+    return moe_grouped_device_supported(device);
 }
 
 // a weight that no graph node writes, in canonical blocks, with the K and N the grouped GEMM takes
@@ -393,46 +399,158 @@ static ggml_tensor moe_grouped_stacked_view(const ggml_tensor * src0, void * dat
     return t;
 }
 
-// the copy is an extra: it is made only while the device keeps MOE_GROUPED_FREE_RESERVE for everything else
-static bool moe_grouped_allocate_copy(moe_grouped_copy & copy, const ggml_tensor * src0, const size_t size, const int device) {
-    if (copy.failed) {
-        return false;
+// the two weights of a block and their copies
+struct moe_grouped_block_weights {
+    const ggml_tensor *             sources[MOE_GROUPED_N_WEIGHTS];
+    ggml_cuda_cutlass_weight_layout layouts[MOE_GROUPED_N_WEIGHTS];
+    moe_grouped_copy *              copies[MOE_GROUPED_N_WEIGHTS];
+    bool                            is_new[MOE_GROUPED_N_WEIGHTS]; // no copy yet: this call makes it
+};
+
+static bool moe_grouped_get_layouts(moe_grouped_block_weights & block) {
+    for (int i = 0; i < MOE_GROUPED_N_WEIGHTS; ++i) {
+        const ggml_tensor stacked = moe_grouped_stacked_view(block.sources[i], nullptr);
+        if (!ggml_cuda_cutlass_get_weight_layout(&stacked, block.layouts[i])) {
+            return false;
+        }
     }
-    copy.source_size = ggml_nbytes(src0);
-    copy.device      = device;
-    if (ggml_cuda_device_free_memory(device) >= size + MOE_GROUPED_FREE_RESERVE && cudaMalloc(&copy.data, size) == cudaSuccess) {
-        return true;
+    return true;
+}
+
+static void moe_grouped_find_copies(moe_grouped_block_weights & block) {
+    for (int i = 0; i < MOE_GROUPED_N_WEIGHTS; ++i) {
+        block.copies[i] = &moe_grouped_copies[block.sources[i]->data];
+        block.is_new[i] = block.copies[i]->data == nullptr;
     }
-    (void) cudaGetLastError();
-    copy.data   = nullptr;
-    copy.failed = true;
-    GGML_LOG_WARN("%s: no memory for the grouped layout of %s (%zu bytes), its expert block runs node by node\n", __func__, src0->name, size);
+    moe_grouped_copy_count.store(moe_grouped_copies.size());
+}
+
+static bool moe_grouped_copy_failed(const moe_grouped_block_weights & block) {
+    for (int i = 0; i < MOE_GROUPED_N_WEIGHTS; ++i) {
+        if (block.copies[i]->failed) {
+            return true;
+        }
+    }
     return false;
 }
 
-static bool moe_grouped_get_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, moe_grouped_weights & weights) {
-    ggml_tensor stacked = moe_grouped_stacked_view(src0, nullptr);
-    ggml_cuda_cutlass_weight_layout layout;
-    if (!ggml_cuda_cutlass_get_weight_layout(&stacked, layout)) {
+static size_t moe_grouped_new_size(const moe_grouped_block_weights & block) {
+    size_t size = 0;
+    for (int i = 0; i < MOE_GROUPED_N_WEIGHTS; ++i) {
+        size += block.is_new[i] ? block.layouts[i].size_allocation : 0;
+    }
+    return size;
+}
+
+// The copies are an extra: they take what the device has free beyond MOE_GROUPED_FREE_RESERVE, within the budget of the
+// context.
+static size_t moe_grouped_available(const ggml_backend_cuda_context & ctx) {
+    const size_t free  = ggml_cuda_device_free_memory(ctx.device);
+    const size_t spare = free > MOE_GROUPED_FREE_RESERVE ? free - MOE_GROUPED_FREE_RESERVE : 0;
+    return std::min(spare, ctx.moe_grouped_copy_budget);
+}
+
+static bool moe_grouped_allocate_new(moe_grouped_block_weights & block, const int device) {
+    for (int i = 0; i < MOE_GROUPED_N_WEIGHTS; ++i) {
+        moe_grouped_copy & copy = *block.copies[i];
+        if (!block.is_new[i]) {
+            continue;
+        }
+        copy.source_size = ggml_nbytes(block.sources[i]);
+        copy.device      = device;
+        if (cudaMalloc(&copy.data, block.layouts[i].size_allocation) != cudaSuccess) {
+            (void) cudaGetLastError();
+            copy.data = nullptr;
+            return false;
+        }
+    }
+    return true;
+}
+
+// nothing was queued on the new copies yet, so they are freed at once; the block stays off for these weights
+static void moe_grouped_drop_new(moe_grouped_block_weights & block) {
+    for (int i = 0; i < MOE_GROUPED_N_WEIGHTS; ++i) {
+        moe_grouped_copy & copy = *block.copies[i];
+        if (!block.is_new[i]) {
+            continue;
+        }
+        if (copy.data != nullptr) {
+            CUDA_CHECK(cudaFree(copy.data));
+            copy.data = nullptr;
+        }
+        copy.failed = true;
+    }
+}
+
+// A copy is found by every context that reads the same weights, each on its own stream, so it is packed before the
+// lock that guards the copies is released.
+static void moe_grouped_pack_new(ggml_backend_cuda_context & ctx, const moe_grouped_block_weights & block) {
+    for (int i = 0; i < MOE_GROUPED_N_WEIGHTS; ++i) {
+        if (!block.is_new[i]) {
+            continue;
+        }
+        ggml_tensor stacked = moe_grouped_stacked_view(block.sources[i], block.copies[i]->data);
+        GGML_ASSERT(ggml_cuda_cutlass_pack_weight(&stacked, block.sources[i]->data, ctx.stream()));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+}
+
+// A block needs the copies of both of its weights: they are reserved together, so a block that cannot have both keeps
+// neither.
+static bool moe_grouped_make_copies(ggml_backend_cuda_context & ctx, moe_grouped_block_weights & block) {
+    if (moe_grouped_copy_failed(block)) {
+        return false;
+    }
+    const size_t size = moe_grouped_new_size(block);
+    if (size == 0) {
+        return true;
+    }
+    if (size > moe_grouped_available(ctx) || !moe_grouped_allocate_new(block, ctx.device)) {
+        moe_grouped_drop_new(block);
+        GGML_LOG_WARN("%s: no memory for the grouped layout of %s and %s (%zu bytes), their expert block runs node by node\n", __func__,
+                      block.sources[0]->name, block.sources[1]->name, size);
+        return false;
+    }
+    moe_grouped_pack_new(ctx, block);
+    return true;
+}
+
+static moe_grouped_weights moe_grouped_weights_of(const moe_grouped_block_weights & block, const int i) {
+    const ggml_tensor *                     src0   = block.sources[i];
+    const ggml_cuda_cutlass_weight_layout & layout = block.layouts[i];
+    const void *                            data   = block.copies[i]->data;
+    moe_grouped_weights weights;
+    weights.values       = (const char *) data;
+    weights.scales       = (const uint8_t *) data + layout.offset_scales;
+    weights.slice_values = (size_t) src0->ne[1]*layout.k_padded/2;
+    weights.slice_scales = (size_t) (src0->ne[1]/MOE_GROUPED_ROW_PAD)*ggml_cuda_cutlass_scale_tile_size(layout.k_padded);
+    return weights;
+}
+
+static bool moe_grouped_get_weights(
+        ggml_backend_cuda_context & ctx, const ggml_cuda_moe_grouped_match & match, moe_grouped_weights & weights_up,
+        moe_grouped_weights & weights_down) {
+    moe_grouped_block_weights block = {};
+    block.sources[0] = match.gate_up->src[0];
+    block.sources[1] = match.down->src[0];
+    if (!moe_grouped_get_layouts(block)) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(moe_grouped_mutex);
-    moe_grouped_copy & copy = moe_grouped_copies[src0->data];
-    moe_grouped_copy_count.store(moe_grouped_copies.size());
-    if (copy.data == nullptr) {
-        if (!moe_grouped_allocate_copy(copy, src0, layout.size_allocation, ctx.device)) {
-            return false;
-        }
-        stacked.data = copy.data;
-        GGML_ASSERT(ggml_cuda_cutlass_pack_weight(&stacked, src0->data, ctx.stream()));
+    moe_grouped_find_copies(block);
+    if (!moe_grouped_make_copies(ctx, block)) {
+        return false;
     }
-
-    weights.values       = (const char *) copy.data;
-    weights.scales       = (const uint8_t *) copy.data + layout.offset_scales;
-    weights.slice_values = (size_t) src0->ne[1]*layout.k_padded/2;
-    weights.slice_scales = (size_t) (src0->ne[1]/MOE_GROUPED_ROW_PAD)*ggml_cuda_cutlass_scale_tile_size(layout.k_padded);
+    weights_up   = moe_grouped_weights_of(block, 0);
+    weights_down = moe_grouped_weights_of(block, 1);
     return true;
+}
+
+bool ggml_cuda_moe_grouped_has_copy(const void * data) {
+    std::lock_guard<std::mutex> lock(moe_grouped_mutex);
+    const auto it = moe_grouped_copies.find(data);
+    return it != moe_grouped_copies.end() && it->second.data != nullptr;
 }
 
 static bool moe_grouped_copy_overlaps(const void * source, const moe_grouped_copy & copy, const void * data, const size_t size) {
@@ -589,7 +707,7 @@ bool ggml_cuda_op_moe_grouped(ggml_backend_cuda_context & ctx, const ggml_cuda_m
     const moe_grouped_dims dims = moe_grouped_get_dims(match);
     moe_grouped_weights    weights_up;
     moe_grouped_weights    weights_down;
-    if (!moe_grouped_get_weights(ctx, match.gate_up->src[0], weights_up) || !moe_grouped_get_weights(ctx, match.down->src[0], weights_down)) {
+    if (!moe_grouped_get_weights(ctx, match, weights_up, weights_down)) {
         return false;
     }
 
@@ -647,6 +765,16 @@ bool ggml_cuda_op_moe_grouped(ggml_backend_cuda_context & ctx, const ggml_cuda_m
 
 void ggml_cuda_moe_grouped_forget(const void * data, const size_t size) {
     GGML_UNUSED_VARS(data, size);
+}
+
+bool ggml_cuda_moe_grouped_supported(const int device) {
+    GGML_UNUSED(device);
+    return false;
+}
+
+bool ggml_cuda_moe_grouped_has_copy(const void * data) {
+    GGML_UNUSED(data);
+    return false;
 }
 
 #endif // GGML_CUDA_CUTLASS

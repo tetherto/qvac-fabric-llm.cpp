@@ -7413,6 +7413,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled() && ggml_cuda_graph_is_captured(graph, cgraph)) {
         use_cuda_graph = true;
+        ++cuda_ctx->graph_replay_count;
     } else if (graph->is_enabled()) {
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
@@ -9173,6 +9174,29 @@ static uint64_t ggml_backend_cuda_moe_grouped_count(ggml_backend_t backend) {
     return ctx->moe_grouped_count;
 }
 
+// the grouped expert block is a graph fusion of builds with GGML_CUDA_CUTLASS on Blackwell devices
+static bool ggml_backend_cuda_moe_grouped_supported(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return !ggml_cuda_fusion_disabled() && ggml_cuda_moe_grouped_supported(ctx->device);
+}
+
+// bytes that the copies of expert weights made by this backend may take from now on, SIZE_MAX for no bound of its own
+static void ggml_backend_cuda_moe_grouped_set_copy_budget(ggml_backend_t backend, size_t bytes) {
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    ctx->moe_grouped_copy_budget = bytes;
+}
+
+static bool ggml_backend_cuda_moe_grouped_has_copy(const ggml_tensor * weight) {
+    return ggml_cuda_moe_grouped_has_copy(weight->data);
+}
+
+#ifdef USE_CUDA_GRAPH
+static uint64_t ggml_backend_cuda_graph_replay_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->graph_replay_count;
+}
+#endif // USE_CUDA_GRAPH
+
 static uint64_t ggml_backend_cuda_fattn_compact_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->fattn_compact_count;
@@ -9237,6 +9261,20 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_moe_grouped_count") == 0) {
         return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_moe_grouped_count;
     }
+    if (strcmp(name, "ggml_backend_cuda_moe_grouped_supported") == 0) {
+        return (void *)ggml_backend_cuda_moe_grouped_supported;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_grouped_set_copy_budget") == 0) {
+        return (void *)ggml_backend_cuda_moe_grouped_set_copy_budget;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_grouped_has_copy") == 0) {
+        return (void *)ggml_backend_cuda_moe_grouped_has_copy;
+    }
+#ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_backend_cuda_graph_replay_count") == 0) {
+        return (void *)ggml_backend_cuda_graph_replay_count;
+    }
+#endif // USE_CUDA_GRAPH
     if (strcmp(name, "ggml_backend_cuda_fattn_compact_count") == 0) {
         return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_compact_count : nullptr;
     }
