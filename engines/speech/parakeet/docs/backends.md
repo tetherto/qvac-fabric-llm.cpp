@@ -632,7 +632,20 @@ charges a generated encoder its template's memory envelope in the Core
 ML-inclusive verdict and reports `encoder_route: "generate"`; the route never
 reads the cache, so fit is the same before and after generation.
 
-The library embeds one encoder template, `parakeet-eou-120m-f1301`, made from
+The library embeds one encoder template, so only the EOU encoder is generated
+today; an offline CTC, RNN-T or TDT GGUF reports `no_template` and runs its
+encoder on ggml unless a bundle sits beside it. On an M2 (macOS 27.2.1) the
+fixed-window Neural Engine export of TDT 0.6B v3 at fp16 (1501 mel frames,
+1.1 GB of weights) places none of its 1489 operations on the Neural Engine
+with `cpu_and_ne` and all of them on the GPU with `all`, while the same graph
+cut to 12 or 6 layers places every operation on the Neural Engine. The larger
+families (TDT 0.6B and 1.1B, CTC and IndicConformer, Unified, Mosaic) need
+compressed weights, such as the 6-bit grouped-channel palettized weights of
+the exports above and of the
+[Neural Engine fixed-window export](#neural-engine-fixed-window-encoder-and-tdt-decoder-sidecars),
+before they are generated.
+
+The EOU template, `parakeet-eou-120m-f1301`, is made from
 `export-encoder-coreml.py --n-mel-frames 1301 --precision fp16` (the EOU
 exact-shape export, without palettization):
 

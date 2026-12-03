@@ -344,6 +344,11 @@ The generated Sortformer v2.1 capacity's measured envelope is 259 MiB: 137 MiB
 resident plus a 122 MiB preparation allowance. Its stage constants retain the
 25% measurement margin, including the latest M4 Max CI runs.
 
+The EOU encoder is the only generated encoder. An offline CTC, RNN-T or TDT
+GGUF with no adjacent bundle reports `no_template` for its encoder and runs it
+on ggml: a full fp16 0.6B or 1.1B encoder does not place on the Neural Engine,
+so those families need compressed weights before they are generated.
+
 The EOU encoder template's capacity is the window of a default EOU stream
 (10 s left context, 1 s chunk, 2 s lookahead: 1301 mel frames), so every
 steady-state streaming window runs on it; EOU uses only exact-shape calls on
