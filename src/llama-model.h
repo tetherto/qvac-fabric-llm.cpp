@@ -972,6 +972,14 @@ struct llama_model {
 
     void print_backend_buffers_info(int32_t n_gpu_layers);
 
+    /// @brief Record the ranges a load that maps the file would wrap, and the weights two buffer types wrap
+    void record_mapped_ranges(const llama_model_loader & ml);
+
+    /// @brief The ranges a load that maps the file wraps in buffers of `buft`, as record_mapped_ranges found them
+    size_t n_mapped_ranges(ggml_backend_buffer_type_t buft) const;
+    bool   mapped_range(ggml_backend_buffer_type_t buft, size_t i, size_t & size, size_t & max_tensor_size) const;
+    size_t mapped_shared_size(ggml_backend_buffer_type_t buft) const;
+
     std::string arch_name() const;
     std::string type_name() const;
 

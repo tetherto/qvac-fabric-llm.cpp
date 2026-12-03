@@ -1417,6 +1417,15 @@ struct llama_model::impl {
     // weight buffers of a buffer type other than the device default or a host type
     std::unordered_set<ggml_backend_buffer_t> backend_layout_bufs;
 
+    // what a load that maps the file wraps, recorded by a no_alloc load, which maps nothing
+    struct mapped_range {
+        size_t size;
+        size_t max_tensor_size; // largest weight of the context the range belongs to
+    };
+    std::map<ggml_backend_buffer_type_t, std::vector<mapped_range>> mapped_ranges;
+    // bytes of a buffer type's mapped weights that a buffer of another type wraps too
+    std::map<ggml_backend_buffer_type_t, size_t> mapped_shared;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -2150,6 +2159,10 @@ bool llama_model::create_backend_buffers(std::size_t size_data,
     //     across disjoint ranges of a file (see get_mapping_ranges)
     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
 
+    if (ml.no_alloc && use_mmap_buffer) {
+        record_mapped_ranges(ml);
+    }
+
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
         ggml_context * ctx = ctx_ptr.get();
@@ -2281,6 +2294,81 @@ bool llama_model::create_backend_buffers(std::size_t size_data,
     }
 
     return true;
+}
+
+// the buffer type a load that maps the file gives a context: it uses the CPU in place of a device's host buffer
+// type, as llama_model_loader::create_tensor decides
+static ggml_backend_buffer_type_t llama_mapped_buft(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev && buft == ggml_backend_dev_host_buffer_type(dev)) {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        return cpu_dev ? ggml_backend_dev_buffer_type(cpu_dev) : buft;
+    }
+    return buft;
+}
+
+// a load that maps the file wraps a context's weights in place when its buffer type is the default one of a device
+// that can wrap host memory, as create_backend_buffers decides
+static bool llama_buft_wraps_mapped_file(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    if (!dev) {
+        return false;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    return props.caps.buffer_from_host_ptr && buft == ggml_backend_dev_buffer_type(dev);
+}
+
+void llama_model::record_mapped_ranges(const llama_model_loader & ml) {
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context *>> wrapping;
+    for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        ggml_backend_buffer_type_t buft = llama_mapped_buft(ctx_key.buft);
+        if (ggml_get_first_tensor(ctx_ptr.get()) != nullptr && llama_buft_wraps_mapped_file(buft)) {
+            wrapping.emplace_back(buft, ctx_ptr.get());
+        }
+    }
+
+    for (const auto & [buft, ctx] : wrapping) {
+        const size_t max_tensor_size = ggml_get_max_tensor_size(ctx);
+        for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+            for (const auto & range : ml.get_mapping_ranges(idx, ctx)) {
+                pimpl->mapped_ranges[buft].push_back({ range.last - range.first, max_tensor_size });
+            }
+        }
+
+        // a weight two contexts use, such as a tied token embedding, is wrapped by both
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            for (const auto & [other_buft, other_ctx] : wrapping) {
+                if (other_ctx != ctx && other_buft != buft && ggml_get_tensor(other_ctx, ggml_get_name(t)) != nullptr) {
+                    pimpl->mapped_shared[buft] += ggml_nbytes(t);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+size_t llama_model::n_mapped_ranges(ggml_backend_buffer_type_t buft) const {
+    const auto it = pimpl->mapped_ranges.find(buft);
+    return it == pimpl->mapped_ranges.end() ? 0 : it->second.size();
+}
+
+bool llama_model::mapped_range(ggml_backend_buffer_type_t buft, size_t i, size_t & size, size_t & max_tensor_size) const {
+    const auto it = pimpl->mapped_ranges.find(buft);
+    if (it == pimpl->mapped_ranges.end() || i >= it->second.size()) {
+        return false;
+    }
+    size            = it->second[i].size;
+    max_tensor_size = it->second[i].max_tensor_size;
+    return true;
+}
+
+size_t llama_model::mapped_shared_size(ggml_backend_buffer_type_t buft) const {
+    const auto it = pimpl->mapped_shared.find(buft);
+    return it == pimpl->mapped_shared.end() ? 0 : it->second;
 }
 
 void llama_model::print_backend_buffers_info(const int32_t n_gpu_layers) {
@@ -4240,6 +4328,19 @@ size_t llama_model_max_tensor_size(const struct llama_model * model, ggml_backen
         }
     }
     return max_size;
+}
+
+int32_t llama_model_n_mapped_ranges(const struct llama_model * model, ggml_backend_buffer_type_t buft) {
+    return (int32_t) model->n_mapped_ranges(buft);
+}
+
+bool llama_model_mapped_range(
+        const struct llama_model * model, ggml_backend_buffer_type_t buft, int32_t i, size_t * size, size_t * max_tensor_size) {
+    return i >= 0 && model->mapped_range(buft, (size_t) i, *size, *max_tensor_size);
+}
+
+size_t llama_model_mapped_shared_size(const struct llama_model * model, ggml_backend_buffer_type_t buft) {
+    return model->mapped_shared_size(buft);
 }
 
 ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i) {

@@ -315,6 +315,7 @@ llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contrac
 llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min)
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
+llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
 set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
 if (NOT GGML_WEBGPU)

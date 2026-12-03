@@ -2767,6 +2767,111 @@ struct temp_files {
     }
 };
 
+// the ranges a load with no_alloc records are the ones a load that maps the file wraps, and a tied token embedding
+// that the CPU and a device both map is reported as wrapped by both
+static int test_fit_mapped_ranges() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    // unique per run, so that concurrent runs do not share the files
+    const std::string prefix = (std::filesystem::temp_directory_path() /
+        ("test-fit-mapped-ranges-" + std::to_string(std::random_device{}()) + "-")).string();
+    temp_files files = { { prefix + "tied.gguf" } };
+    const std::string & path_tied = files.paths[0];
+
+    size_t tok_embd_bytes = 0;
+    {
+        auto metadata = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        auto model = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+        tok_embd_bytes = ggml_nbytes(model.first->tok_embd);
+        // written without output.weight, so that the load ties the output to token_embd
+        gguf_context_ptr tied(gguf_init_empty());
+        gguf_set_kv(tied.get(), metadata.get());
+        for (const auto & [name, tensor] : model.first->tensors_by_name) {
+            if (name != "output.weight" && gguf_find_tensor(tied.get(), tensor->name) < 0) {
+                gguf_add_tensor(tied.get(), tensor);
+            }
+        }
+        gguf_write_to_file(tied.get(), path_tied.c_str(), false);
+    }
+
+    if (!llama_supports_mmap()) {
+        printf("fit mapped ranges test skipped: this system cannot map a file\n");
+        return 0;
+    }
+
+    // without the extra buffer types the CPU holds no repacked copies, so its weights are all mapped
+    auto mparams = llama_model_default_params();
+    mparams.use_extra_bufts = false;
+    mparams.no_alloc        = true;
+    mparams.load_mode       = LLAMA_LOAD_MODE_NONE;
+    llama_model_ptr probe(llama_model_load_from_file(path_tied.c_str(), mparams));
+    mparams.no_alloc  = false;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    llama_model_ptr mapped(llama_model_load_from_file(path_tied.c_str(), mparams));
+    if (!probe || !mapped) {
+        printf("FAIL: could not load the tied model\n");
+        return 1;
+    }
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx     = 128;
+    cparams.n_batch   = cparams.n_ubatch = 8;
+    cparams.n_seq_max = 1;
+    llama_context_ptr mapped_ctx(llama_init_from_model(mapped.get(), cparams));
+    if (!mapped_ctx) {
+        printf("FAIL: could not create a context on the mapped model\n");
+        return 1;
+    }
+
+    // a mapping load's buffers take the device's mapped buffer type, the probe records under its default one;
+    // a device that cannot wrap host memory, such as CUDA, copies its weights and maps none
+    auto device_of = [](ggml_backend_buffer_type_t buft) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        return dev ? dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    };
+    std::map<ggml_backend_dev_t, size_t> wrapped_by_device;
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(mapped_ctx.get())) {
+        ggml_backend_dev_t dev = device_of(buft);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.caps.buffer_from_host_ptr) {
+            wrapped_by_device[dev] += mb.model;
+        }
+    }
+
+    bool ok = true;
+    bool device_maps = false; // a device other than the CPU wraps mapped weights
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    for (const auto & [dev, wrapped] : wrapped_by_device) {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+        size_t recorded = 0;
+        for (int32_t i = 0; i < llama_model_n_mapped_ranges(probe.get(), buft); i++) {
+            size_t size            = 0;
+            size_t max_tensor_size = 0;
+            llama_model_mapped_range(probe.get(), buft, i, &size, &max_tensor_size);
+            recorded += size;
+        }
+        if (recorded != wrapped) {
+            printf("FAIL: %s: the probe recorded %zu mapped bytes, the mapping load wraps %zu\n",
+                    ggml_backend_dev_name(dev), recorded, wrapped);
+            ok = false;
+        }
+        device_maps = device_maps || (dev != cpu_dev && recorded > 0);
+    }
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+
+    // only a device holding the output beside the CPU's input embedding maps the tied weight twice
+    const size_t shared = llama_model_mapped_shared_size(probe.get(), cpu_buft);
+    const size_t want   = device_maps ? tok_embd_bytes : 0;
+    if (shared != want) {
+        printf("FAIL: the CPU's mapped weights a device wraps too: %zu bytes, want %zu\n", shared, want);
+        ok = false;
+    }
+    if (ok) {
+        printf("fit mapped ranges test passed: %zu tied bytes wrapped by a device too\n", shared);
+    }
+    return ok ? 0 : 1;
+}
+
 // a draft's weights repacked for the CPU are reported as copies whether it is measured alone or next to its target
 static int test_fit_draft_repacked_weights() {
     const size_t seed = 1234;
@@ -3061,6 +3166,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--fit-draft-repacked-weights") == 0) {
         return test_fit_draft_repacked_weights();
+    }
+    if (argc == 2 && strcmp(argv[1], "--fit-mapped-ranges") == 0) {
+        return test_fit_mapped_ranges();
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
