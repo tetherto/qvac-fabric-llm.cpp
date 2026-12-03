@@ -386,10 +386,18 @@ cmake_prefix_path() {
 
 cached_cmake_source() { sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$1/CMakeCache.txt" 2>/dev/null; }
 
-discard_ggml_build_of_another_source() {
-  local build="${BUILDS_DIR:?}/${1:?}/ggml" cached
+discard_build_of_another_source() {
+  local build="${1:?}" source="$2" cached
   cached="$(cached_cmake_source "$build")"
-  if [ -n "$cached" ] && [ "$cached" != "$(ggml_cmake_source)" ]; then rm -rf "$build"; fi
+  if [ -n "$cached" ] && [ "$cached" != "$source" ]; then rm -rf "$build"; fi
+}
+
+discard_ggml_build_of_another_source() {
+  discard_build_of_another_source "${BUILDS_DIR:?}/${1:?}/ggml" "$(ggml_cmake_source)"
+}
+
+discard_engine_build_of_another_source() {
+  discard_build_of_another_source "${BUILDS_DIR:?}/${1:?}/speech" "$ENGINE_SRC"
 }
 
 configure_ggml() {
@@ -417,6 +425,7 @@ engine_platform_options() {
 
 configure_engine() {
   local dir="$BUILDS_DIR/$1" log_dir="$2"
+  discard_engine_build_of_another_source "$1"
   cmake -S "$ENGINE_SRC" -B "$dir/speech" -G "$(cmake_generator)" -DCMAKE_BUILD_TYPE=Release -DSPEECH_BUILD_TESTS=OFF \
     -DCMAKE_PREFIX_PATH="$(cmake_prefix_path "$dir/ggml-install")" $(engine_platform_options "$OS_NAME") > "$log_dir/speech-configure.log" 2>&1
 }
