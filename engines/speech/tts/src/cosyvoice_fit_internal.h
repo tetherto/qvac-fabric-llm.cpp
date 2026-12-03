@@ -92,14 +92,17 @@ bool cosyvoice_fit_hift_parity_probe(model_ctx & m, int T_mel,
 
 // ---- Core ML verdict ---------------------------------------------------------
 // The two verdicts of a projection with generated Core ML stages: ggml alone
-// (`required`), and with the stages' envelope. With a budget, memory-degrade
-// keeps the ggml verdict when only it fits min(device_free, budget).
+// (`required`), and with the stages' envelope. With a budget on a generated
+// route every verdict is taken against min(device_free, budget), and
+// memory-degrade keeps the ggml verdict when only it fits that capacity
+// (coreml_fit_verdict.h).
 struct cosyvoice_coreml_fit_verdict {
     bool ggml_only_fits = false;
     bool coreml_fits    = false;
     bool degraded       = false;  // memory-degrade: use = off, reason "memory"
     bool fits           = false;  // the verdict for what the engine will run
-    uint64_t charged    = 0;      // what `fits` compares with device_free
+    uint64_t charged    = 0;      // what `fits` compares with `capacity`
+    uint64_t capacity   = 0;      // device_free, or min(device_free, budget)
 };
 cosyvoice_coreml_fit_verdict cosyvoice_decide_coreml_fit(uint64_t required, uint64_t coreml_bytes, bool generate,
                                                          uint64_t device_free,

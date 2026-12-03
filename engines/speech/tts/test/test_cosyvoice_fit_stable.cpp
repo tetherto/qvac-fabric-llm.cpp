@@ -34,12 +34,14 @@
 // Always (no GGUF needed): the memory-degrade decision itself on a table of
 // budgets around the inclusive requirement.
 
+#include "cosyvoice_coreml_cli.h"
 #include "cosyvoice_coreml_stages.h"
 #include "cosyvoice_fit_internal.h"
 #include "tts-cpp/cosyvoice/engine.h"
 #include "tts-cpp/cosyvoice/fit.h"
 #include "test_env_portable.h"
 #include "fit_stable_cache.h"
+#include "json.hpp"
 
 #ifdef TTS_CPP_USE_COREML
 #include "qvac_coreml/generation.h"
@@ -58,6 +60,7 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace fs = std::filesystem;
 namespace fsc = qvac_coreml_fit_stable;
@@ -89,15 +92,50 @@ std::string describe(const tts_cpp::FitResult & f) {
            f.coreml.disabled_reason;
 }
 
-size_t count_of(const std::string & text, const std::string & what) {
-    size_t n = 0;
-    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) ++n;
-    return n;
+// The per-stage states of Engine::coreml_status(). A stage is counted idle or
+// disabled only by its own "state" field; a status that does not parse, or
+// has no stages, counts nothing.
+struct stage_states {
+    int stages = 0, idle = 0, disabled = 0;
+};
+
+stage_states stage_states_of(const std::string & status) {
+    stage_states r;
+    const nlohmann::json j = nlohmann::json::parse(status, nullptr, /*allow_exceptions=*/false);
+    if (!j.is_object() || !j.contains("stages") || !j["stages"].is_array()) return r;
+    for (const nlohmann::json & st : j["stages"]) {
+        ++r.stages;
+        const std::string state = st.value("state", std::string());
+        if (state == "idle") ++r.idle;
+        if (state == "disabled") ++r.disabled;
+    }
+    return r;
+}
+
+// The status strings an Engine prints for a kept (idle) and a memory-degraded
+// (disabled) set of stages, and ones that must count as neither.
+void check_stage_states_parse() {
+    auto status = [](const char * a, const char * b, const char * c) {
+        return std::string("{\"schema\":1,\"stages\":[{\"stage\":\"frontend\",\"state\":\"") + a +
+               "\",\"route\":\"none\"},{\"stage\":\"f0\",\"state\":\"" + b +
+               "\",\"route\":\"none\"},{\"stage\":\"hift\",\"state\":\"" + c + "\",\"route\":\"none\"}]}";
+    };
+    const stage_states idle = stage_states_of(status("idle", "idle", "idle"));
+    const stage_states off = stage_states_of(status("disabled", "disabled", "disabled"));
+    const stage_states mixed = stage_states_of(status("idle", "disabled", "unsupported(os)"));
+    const stage_states none = stage_states_of("{}");
+    const stage_states bad = stage_states_of("not json");
+    check(idle.stages == 3 && idle.idle == 3 && idle.disabled == 0 && off.stages == 3 && off.disabled == 3 &&
+              off.idle == 0 && mixed.idle == 1 && mixed.disabled == 1 && none.stages == 0 && bad.stages == 0,
+          "Engine status: stage states are read per stage");
 }
 
 // Memory-degrade on the generated route: Core ML is dropped only when the
 // Core ML-inclusive requirement exceeds the budget (inclusive) while the ggml
-// one fits it; the budget never raises what the device has free.
+// one fits it. With a budget on a generated route every verdict (ggml-only,
+// Core ML-inclusive and the final one) is taken against min(free, budget), so
+// fit never approves more than the caller allowed; the budget never raises
+// what the device has free.
 void check_degrade_decision() {
     constexpr uint64_t REQUIRED = 1000, COREML = 400, FREE = 10000;
     struct row {
@@ -105,28 +143,114 @@ void check_degrade_decision() {
         bool generate;
         bool degraded;
         uint64_t charged;
+        bool ggml_only_fits, coreml_fits, fits;
+        uint64_t capacity;
     };
     const row rows[] = {
-        {std::nullopt, true, false, REQUIRED + COREML},
-        {(int64_t) (REQUIRED + COREML), true, false, REQUIRED + COREML},     // at the requirement: kept
-        {(int64_t) (REQUIRED + COREML - 1), true, true, REQUIRED},           // one byte under: degraded
-        {(int64_t) REQUIRED, true, true, REQUIRED},                          // only ggml fits
-        {(int64_t) REQUIRED - 1, true, false, REQUIRED + COREML},            // neither fits: nothing to save
-        {(int64_t) (REQUIRED + COREML - 1), false, false, REQUIRED},         // no generated route
-        {(int64_t) (FREE * 2), true, false, REQUIRED + COREML},
+        {std::nullopt, true, false, REQUIRED + COREML, true, true, true, FREE},
+        // at the requirement: kept
+        {(int64_t) (REQUIRED + COREML), true, false, REQUIRED + COREML, true, true, true, REQUIRED + COREML},
+        // one byte under: degraded, and the Core ML-inclusive verdict fails
+        {(int64_t) (REQUIRED + COREML - 1), true, true, REQUIRED, true, false, true, REQUIRED + COREML - 1},
+        // only ggml fits
+        {(int64_t) REQUIRED, true, true, REQUIRED, true, false, true, REQUIRED},
+        // neither fits the budget: nothing to save, and nothing is approved
+        {(int64_t) REQUIRED - 1, true, false, REQUIRED + COREML, false, false, false, REQUIRED - 1},
+        {(int64_t) 0, true, false, REQUIRED + COREML, false, false, false, 0},
+        // no generated route: the budget is not consulted
+        {(int64_t) (REQUIRED + COREML - 1), false, false, REQUIRED, true, true, true, FREE},
+        {(int64_t) (FREE * 2), true, false, REQUIRED + COREML, true, true, true, FREE},
     };
     for (const row & r : rows) {
         const cosyvoice_coreml_fit_verdict v = cosyvoice_decide_coreml_fit(REQUIRED, COREML, r.generate, FREE, r.budget);
-        check(v.degraded == r.degraded && v.charged == r.charged && v.fits && v.ggml_only_fits,
+        check(v.degraded == r.degraded && v.charged == r.charged && v.ggml_only_fits == r.ggml_only_fits &&
+                  v.coreml_fits == r.coreml_fits && v.fits == r.fits && v.capacity == r.capacity,
               "memory-degrade at budget " + (r.budget ? std::to_string(*r.budget) : std::string("unset")) +
                   (r.generate ? " (generated route)" : " (no generated route)") + ": degraded " +
-                  (v.degraded ? "yes" : "no") + ", charged " + std::to_string(v.charged));
+                  (v.degraded ? "yes" : "no") + ", charged " + std::to_string(v.charged) + ", ggml-only " +
+                  (v.ggml_only_fits ? "fits" : "no-fit") + ", Core ML " + (v.coreml_fits ? "fits" : "no-fit") +
+                  ", verdict " + (v.fits ? "fits" : "no-fit") + ", capacity " + std::to_string(v.capacity));
     }
     // The device's free memory caps the budget: with less free than the
     // Core ML-inclusive requirement, a larger budget still degrades.
     const cosyvoice_coreml_fit_verdict tight =
         cosyvoice_decide_coreml_fit(REQUIRED, COREML, true, REQUIRED + COREML - 1, (int64_t) FREE);
-    check(tight.degraded && tight.fits, "memory-degrade: the free memory caps a larger budget");
+    check(tight.degraded && tight.fits && tight.ggml_only_fits && !tight.coreml_fits &&
+              tight.capacity == REQUIRED + COREML - 1,
+          "memory-degrade: the free memory caps a larger budget");
+}
+
+// cosyvoice-fit-params resolves the Core ML route options and the cache
+// default exactly as cosyvoice-cli does, so fit charges the sidecars the CLI
+// will generate: with the defaults (the Application Support cache on macOS),
+// with explicit options, and with QVAC_COREML_CACHE_DIR set.
+void check_cli_cache_agreement() {
+    struct saved_env {
+        const char * name;
+        std::optional<std::string> value;
+        explicit saved_env(const char * n) : name(n) {
+            if (const char * v = std::getenv(n)) value = v;
+        }
+        ~saved_env() {
+            if (value) setenv(name, value->c_str(), 1);
+            else unsetenv(name);
+        }
+    } home("HOME"), shared("QVAC_COREML_CACHE_DIR");
+    auto synthesis = [](std::vector<std::string> args) {
+        args.insert(args.begin(), "cosyvoice-cli");
+        std::vector<char *> argv;
+        for (std::string & a : args) argv.push_back(a.data());
+        cosyvoice_cli::coreml_args coreml;
+        for (int i = 1; i < (int) argv.size(); ++i) cosyvoice_cli::parse_coreml_arg(i, (int) argv.size(), argv.data(), coreml);
+        tts_cpp::cosyvoice::EngineOptions eo;
+        cosyvoice_cli::apply_coreml_args(coreml, eo);
+        return eo;
+    };
+    auto fit_cli = [](std::vector<std::string> args, int & rc) {
+        args.insert(args.begin(), {"cosyvoice-fit-params", "--llm", "l.gguf", "--flow", "f.gguf", "--hift", "h.gguf",
+                                   "--voice", "v.gguf"});
+        std::vector<char *> argv;
+        for (std::string & a : args) argv.push_back(a.data());
+        tts_cpp::cosyvoice::FitOptions fo;
+        bool json = false;
+        rc = cosyvoice_fit_parse_cli((int) argv.size(), argv.data(), fo, json);
+        return fo;
+    };
+    struct scenario {
+        const char * what;
+        std::vector<std::string> args;
+        const char * env_cache;
+        std::optional<std::string> expected;
+    };
+    const std::string home_dir = "/nonexistent/cosyvoice-fit-home";
+#if defined(__APPLE__)
+    const std::optional<std::string> default_cache = home_dir + "/Library/Application Support/qvac-speech/coreml";
+#else
+    const std::optional<std::string> default_cache = std::nullopt;
+#endif
+    const scenario scenarios[] = {
+        {"defaults", {}, nullptr, default_cache},
+        {"explicit options",
+         {"--coreml-cache-dir", "/explicit/cache", "--coreml-units", "cpu_only", "--coreml-ignore-prebuilt"},
+         nullptr,
+         std::string("/explicit/cache")},
+        {"QVAC_COREML_CACHE_DIR set", {}, "/env/cache", std::nullopt},
+    };
+    setenv("HOME", home_dir.c_str(), 1);
+    for (const scenario & sc : scenarios) {
+        if (sc.env_cache) setenv("QVAC_COREML_CACHE_DIR", sc.env_cache, 1);
+        else unsetenv("QVAC_COREML_CACHE_DIR");
+        int rc = 0;
+        const tts_cpp::cosyvoice::EngineOptions eo = synthesis(sc.args);
+        const tts_cpp::cosyvoice::FitOptions fo = fit_cli(sc.args, rc);
+        auto show = [](const std::optional<std::string> & v) { return v ? *v : std::string("(unset)"); };
+        check(rc == -1 && fo.coreml.cache_dir == eo.coreml.cache_dir && eo.coreml.cache_dir == sc.expected &&
+                  fo.coreml.compute_units == eo.coreml.compute_units &&
+                  fo.coreml_ignore_prebuilt == eo.coreml_ignore_prebuilt,
+              std::string("cosyvoice-fit-params and cosyvoice-cli agree on the Core ML options (") + sc.what +
+                  "): fit cache " + show(fo.coreml.cache_dir) + ", synthesis cache " + show(eo.coreml.cache_dir) +
+                  ", units " + show(fo.coreml.compute_units) + " / " + show(eo.coreml.compute_units));
+    }
 }
 
 constexpr const char * TEMPLATE_IDS[COSYVOICE_STAGE_COUNT] = {
@@ -140,7 +264,7 @@ constexpr const char * TEMPLATE_IDS[COSYVOICE_STAGE_COUNT] = {
 //             three cover 1.25 x the steady state over the warm ggml baseline
 //             (203.8 MiB, M2);
 //   prepare   generation_peak_bytes + 8 MiB + compile_peak_bytes (largest
-//             prepares 12.7, 11.2 and 46.9 MiB, M4 Max);
+//             prepares 13.4, 11.2 and 48.1 MiB, M4 Max);
 //   load      load_peak_bytes.cpu_and_ane (largest loads 3.2, 7.1 and 125.5 MiB, M4 Max);
 //   reserve   ane_compile_reserve_bytes, shared across stages. The absolute
 //             compiler peak during any stage load was 1066.6 MiB on M4 Max.
@@ -151,9 +275,9 @@ struct stage_charges {
 };
 constexpr uint64_t ANE_COMPILER_RESERVE = 1334 * (1ull << 20);
 [[maybe_unused]] constexpr stage_charges CHARGES[COSYVOICE_STAGE_COUNT] = {
-    {2896032, 16777216, 4194304, ANE_COMPILER_RESERVE},
+    {2896032, 17825792, 4194304, ANE_COMPILER_RESERVE},
     {7287552, 15728640, 9437184, ANE_COMPILER_RESERVE},
-    {257203296, 61865984, 164626432, ANE_COMPILER_RESERVE},
+    {257203296, 63963136, 164626432, ANE_COMPILER_RESERVE},
 };
 [[maybe_unused]] constexpr uint64_t ENVELOPE = 2896032 + 7287552 + 257203296 + 164626432;  // 412 MiB
 
@@ -213,6 +337,8 @@ int main(int argc, char ** argv) {
         else if (a == "--fit") fit = true;
     }
     check_degrade_decision();
+    check_stage_states_parse();
+    check_cli_cache_agreement();
     if (!model_dir.empty()) {
         if (flow.empty()) flow = model_dir + "/cosyvoice3-flow-f32.gguf";
         if (hift.empty()) hift = model_dir + "/cosyvoice3-hift-f32.gguf";
@@ -278,12 +404,23 @@ int main(int argc, char ** argv) {
             uint64_t required = r0.device.total_bytes + fit_options(empty).margin_bytes;
             if (r0.device_shares_host_memory) required += r0.host_bytes;
             const uint64_t with_coreml = required + r0.coreml.bytes;
+            {
+                // A budget under the ggml requirement: neither verdict fits
+                // it, so fit refuses even though the device has the memory.
+                const int64_t budget = (int64_t) required - 1;
+                const tts_cpp::FitResult rn = tts_cpp::cosyvoice::fit_params(fit_options(empty, budget));
+                check(!rn.fits && rn.status == tts_cpp::FitStatus::Failure && !rn.coreml.ggml_only_fits &&
+                          !rn.coreml.fits && rn.coreml.disabled_reason.empty(),
+                      "fit with a budget one byte under the ggml requirement (" + std::to_string(budget) +
+                          ") does not fit: " + describe(rn));
+            }
             for (const bool under : {false, true}) {
                 const int64_t budget = (int64_t) with_coreml - (under ? 1 : 0);
                 const std::string at = std::string(under ? "one byte under" : "at") +
                                        " the Core ML-inclusive requirement (" + std::to_string(budget) + ")";
                 const tts_cpp::FitResult rb = tts_cpp::cosyvoice::fit_params(fit_options(empty, budget));
-                check(rb.fits && rb.coreml.disabled_reason == (under ? "memory" : ""),
+                check(rb.fits && rb.coreml.ggml_only_fits && rb.coreml.fits == !under &&
+                          rb.coreml.disabled_reason == (under ? "memory" : ""),
                       "fit with a budget " + at + ": " + describe(rb));
                 tts_cpp::cosyvoice::EngineOptions eo;
                 eo.model_dir = model_dir;
@@ -297,11 +434,17 @@ int main(int argc, char ** argv) {
                 try {
                     tts_cpp::cosyvoice::Engine engine(eo);
                     const std::string status = engine.coreml_status();
-                    const bool kept = count_of(status, "\"route\":\"generate\"") == COSYVOICE_STAGE_COUNT;
-                    const bool disabled = count_of(status, "\"state\":\"disabled(memory)\"") == COSYVOICE_STAGE_COUNT;
-                    check(under ? disabled && !kept : kept && !disabled,
+                    // With prewarm none nothing loads, so a kept generated
+                    // stage is idle (its status route stays none until a
+                    // sidecar is generated or adopted) and a memory-degraded
+                    // one is disabled.
+                    const stage_states st = stage_states_of(status);
+                    const bool kept = st.stages == COSYVOICE_STAGE_COUNT && st.idle == COSYVOICE_STAGE_COUNT;
+                    const bool disabled = st.stages == COSYVOICE_STAGE_COUNT && st.disabled == COSYVOICE_STAGE_COUNT;
+                    check(rb.coreml.route == "generate" && (under ? disabled : kept),
                           "an Engine with a budget " + at + (under ? " disables" : " keeps") +
-                              " its three stages, as fit does: " + status);
+                              " its three stages, as fit does (fit route " + rb.coreml.route + ", disabled reason '" +
+                              rb.coreml.disabled_reason + "'): " + status);
                 } catch (const std::exception & e) {
                     check(false, "an Engine with a budget " + at + ": " + e.what());
                 }

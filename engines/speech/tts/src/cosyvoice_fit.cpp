@@ -13,6 +13,7 @@
 #include "backend_util.h"
 #include "cosyvoice_fit_internal.h"
 #include "cosyvoice_coreml_stages.h"
+#include "coreml_fit_verdict.h"
 #include "fit_util.h"
 
 #include "ggml-backend.h"
@@ -27,16 +28,18 @@
 
 cosyvoice_coreml_fit_verdict cosyvoice_decide_coreml_fit(uint64_t required, uint64_t coreml_bytes, bool generate,
                                                          uint64_t device_free, const std::optional<int64_t> & budget) {
+    // One capacity, min(device_free, budget) on a generated route with a
+    // budget, decides every verdict, so fit never approves more than the
+    // caller allowed.
+    const ::tts_cpp::detail::coreml_fit_verdict d =
+        ::tts_cpp::detail::decide_coreml_fit(required, coreml_bytes, generate, device_free, budget);
     cosyvoice_coreml_fit_verdict v;
-    const uint64_t with_coreml = tts_cpp::fitutil::sat_add(required, generate ? coreml_bytes : 0);
-    v.ggml_only_fits = required <= device_free;
-    v.coreml_fits    = with_coreml <= device_free;
-    if (generate && budget.has_value()) {
-        const uint64_t cap = std::min(device_free, (uint64_t) std::max<int64_t>(*budget, 0));
-        v.degraded = with_coreml > cap && required <= cap;
-    }
-    v.charged = generate && !v.degraded ? with_coreml : required;
-    v.fits = v.charged <= device_free;
+    v.ggml_only_fits = d.ggml_only_fits;
+    v.coreml_fits = d.coreml_fits;
+    v.degraded = d.degraded;
+    v.fits = d.fits;
+    v.charged = d.charged;
+    v.capacity = d.capacity;
     return v;
 }
 
@@ -402,12 +405,17 @@ FitResult fit_params(const FitOptions & opts) {
                           v.degraded ? ": memory-degrade, ggml only" : "");
             s += line;
         }
+        if (v.capacity != r.device_free_bytes) {
+            std::snprintf(line, sizeof(line), "capacity:        %14s (Core ML memory budget)\n",
+                          fmt_mib(v.capacity).c_str());
+            s += line;
+        }
         if (r.fits) {
             std::snprintf(line, sizeof(line), "verdict: FITS (headroom %s)\n",
-                          fmt_mib(r.device_free_bytes - required).c_str());
+                          fmt_mib(v.capacity - required).c_str());
         } else {
             std::snprintf(line, sizeof(line), "verdict: DOES NOT FIT (short by %s)\n",
-                          fmt_mib(required - r.device_free_bytes).c_str());
+                          fmt_mib(required - v.capacity).c_str());
         }
         s += line;
         r.report = std::move(s);
