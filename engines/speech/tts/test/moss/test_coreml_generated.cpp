@@ -441,6 +441,51 @@ void check_vae_budgets(const std::string & gguf, const SfxConfig & config, const
     }
 }
 
+// An adjacent copy of the validated generated VAE is priced by the
+// template's charges, in fit and construction alike: fit charges the same
+// envelope as the generated route, and near a budget both drop Core ML. A
+// bundle of another geometry (here a weight file of another size) is not
+// priced, so fit cannot project it.
+void check_adjacent_vae_pricing(const std::string & gguf, const std::string & artifact, const SfxConfig & config,
+                                const fs::path & root, uint64_t envelope) {
+    constexpr uint64_t REQUEST_BYTES = 48ull << 20;
+    constexpr uint64_t WORST_CASE_BYTES = 64ull << 20;
+    constexpr uint64_t FREE_BYTES = 4ull << 30;
+    const auto stage_at = [&](const char * name) {
+        const fs::path dir = root / name;
+        fs::create_directories(dir);
+        const fs::path model = dir / fs::path(gguf).filename();
+        fs::create_symlink(fs::absolute(gguf), model);
+        fs::copy(artifact, sfx_vae_sidecar_path(model.string()), fs::copy_options::recursive);
+        return model.string();
+    };
+    auto options = generated_options(root / "priced-cache");
+    options.prewarm = CoremlOptions::Prewarm::none;
+    options.wait = CoremlOptions::Wait::none;
+    const std::string priced = stage_at("priced");
+    const auto roomy = sfx_vae_coreml_fit(priced, options, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES);
+    check(roomy.route == "prebuilt" && roomy.validated && roomy.bytes == envelope && roomy.fits &&
+              !stage_plans_prebuilt(GeneratedStage::sfx_vae, priced, options),
+          "VAE: an adjacent copy of the validated generated model is priced by the template's envelope (" +
+              std::to_string(roomy.bytes) + " bytes)");
+    auto near = options;
+    near.memory_budget_bytes = (int64_t) (WORST_CASE_BYTES + envelope / 2);
+    const auto fit = sfx_vae_coreml_fit(priced, near, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES);
+    const auto made = make_coreml_stage(GeneratedStage::sfx_vae, priced, GgufSample(priced), near,
+                                        vae_geometry(config), WORST_CASE_BYTES, FREE_BYTES);
+    check(fit.disabled_reason == "memory" && fit.ggml_only_fits && !made->routed() &&
+              status_of(*made)["state"] == "disabled",
+          "VAE: near the budget, fit and construction drop the priced adjacent bundle (" + fit.disabled_reason +
+              ", " + status_of(*made).dump() + ")");
+
+    const std::string other = stage_at("unpriced");
+    const fs::path weights = fs::path(sfx_vae_sidecar_path(other)) / "weights" / "weight.bin";
+    fs::resize_file(weights, fs::file_size(weights) - 64);
+    check(stage_plans_prebuilt(GeneratedStage::sfx_vae, other, options) &&
+              sfx_vae_coreml_fit(other, options, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES).bytes == 0,
+          "VAE: an adjacent bundle of another geometry stays unpriced");
+}
+
 void run_vae(const std::string & gguf, const fs::path & cache_root) {
     check_unvalidated_units(GeneratedStage::sfx_vae, gguf, cache_root / "unvalidated", "VAE");
     const fs::path cache = cache_root / "generated";
@@ -500,6 +545,7 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
     check_vae_budgets(gguf, config, wait_call, before.bytes);
     check_adjacent_bundle(GeneratedStage::sfx_vae, gguf, status_of(*stage)["path"], vae_geometry(config),
                           cache_root, "VAE", sfx_vae_acquire_budget(config.latent_frames()));
+    check_adjacent_vae_pricing(gguf, status_of(*stage)["path"], config, cache_root, before.bytes);
 }
 
 // ---- memory schedule -------------------------------------------------------

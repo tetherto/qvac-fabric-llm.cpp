@@ -19,6 +19,8 @@
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <regex>
 #include <thread>
 #endif
 
@@ -85,13 +87,66 @@ struct StagePlan {
     std::optional<cm::generation::Candidate> candidate;
     cm::ComputeUnits units = cm::ComputeUnits::cpu_and_gpu;
     std::string prebuilt;
+    // The prebuilt route is an adjacent copy of the validated generated
+    // model, so the template's measured charges price it.
+    bool prebuilt_priced = false;
 
+    // A route whose Core ML memory the template's envelope charges.
+    bool priced() const {
+        return plan.route == cm::Route::generate ||
+               (plan.route == cm::Route::prebuilt && prebuilt_priced);
+    }
     uint64_t envelope() const {
-        return plan.route == cm::Route::generate
-                   ? cm::generation::envelope_bytes(candidate->memory, units)
-                   : 0;
+        return priced() ? cm::generation::envelope_bytes(candidate->memory, units)
+                        : 0;
     }
 };
+
+// The latents window a compiled VAE bundle declares in its main function
+// (model.mil), or 0 when it cannot be read.
+int64_t bundle_vae_window(const std::string & bundle) {
+    std::ifstream mil(bundle + "/model.mil");
+    static const std::regex latents(R"(tensor<[a-z0-9]+, \[([0-9]+), ([0-9]+), ([0-9]+)\]> latents\b)");
+    std::string line;
+    while (std::getline(mil, line)) {
+        if (line.find("func main") == std::string::npos) continue;
+        std::smatch m;
+        if (!std::regex_search(line, m, latents)) return 0;
+        return std::stoll(m[3].str());
+    }
+    return 0;
+}
+
+uint64_t bundle_weight_bytes(const std::string & bundle) {
+    struct stat weights{};
+    if (stat((bundle + "/weights/weight.bin").c_str(), &weights) != 0 ||
+        !S_ISREG(weights.st_mode) || weights.st_size <= 0) {
+        return 0;
+    }
+    return (uint64_t) weights.st_size;
+}
+
+// Validation measured the adjacent VAE route with a copy of the generated
+// model (fp16 weights, the generated window), within the template's charges
+// for the validated units. A bundle of that geometry is priced by them; any
+// other (palettized weights, another window, unvalidated units) is not.
+void price_adjacent_vae(StagePlan & out, const std::string & gguf,
+                        const cm::Resolved & options) {
+    if (!cm::generation::built()) return;
+    auto candidates =
+        cm::generation::probe({template_id(GeneratedStage::sfx_vae)}, gguf, options);
+    if (candidates.empty()) return;
+    auto & candidate = candidates.front();
+    const auto & validated = candidate.memory.validated_units;
+    if (!candidate.available || !candidate.matched ||
+        std::find(validated.begin(), validated.end(), out.units) == validated.end() ||
+        bundle_weight_bytes(out.prebuilt) != candidate.memory.weight_bin_size ||
+        bundle_vae_window(out.prebuilt) != GENERATED_VAE_WINDOW) {
+        return;
+    }
+    out.candidate = std::move(candidate);
+    out.prebuilt_priced = true;
+}
 
 StagePlan plan_stage(GeneratedStage stage, const std::string & gguf,
                      const cm::Resolved & options, bool source_changed = false) {
@@ -127,6 +182,8 @@ StagePlan plan_stage(GeneratedStage stage, const std::string & gguf,
         !candidate->reason.empty()) {
         out.plan.reason += ": " + candidate->reason;
     }
+    if (stage == GeneratedStage::sfx_vae && out.plan.route == cm::Route::prebuilt)
+        price_adjacent_vae(out, gguf, options);
     return out;
 }
 
@@ -445,8 +502,7 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
     const auto source = cm::generation::loaded_source(
         before.impl->stat, before.impl->ok, after, have_after, gguf);
     auto planned = plan_stage(stage, gguf, out->options, source.changed);
-    if (planned.plan.route == cm::Route::generate &&
-        out->options.memory_budget_bytes) {
+    if (planned.priced() && out->options.memory_budget_bytes) {
         const auto budget = (uint64_t) *out->options.memory_budget_bytes;
         if (!ggml_bytes) {
             planned.plan = {cm::Route::none, cm::SlotState::unsupported,
@@ -542,8 +598,7 @@ bool stage_needs_budget(GeneratedStage stage, const std::string & gguf,
                         const CoremlOptions & options) {
 #ifdef TTS_CPP_USE_COREML
     if (!options.memory_budget_bytes) return false;
-    return plan_stage(stage, gguf, resolve(options)).plan.route ==
-           cm::Route::generate;
+    return plan_stage(stage, gguf, resolve(options)).priced();
 #else
     (void) stage;
     (void) gguf;
@@ -555,8 +610,8 @@ bool stage_needs_budget(GeneratedStage stage, const std::string & gguf,
 bool stage_plans_prebuilt(GeneratedStage stage, const std::string & gguf,
                           const CoremlOptions & options) {
 #ifdef TTS_CPP_USE_COREML
-    return plan_stage(stage, gguf, resolve(options)).plan.route ==
-           cm::Route::prebuilt;
+    const auto planned = plan_stage(stage, gguf, resolve(options));
+    return planned.plan.route == cm::Route::prebuilt && !planned.priced();
 #else
     (void) stage;
     (void) gguf;
@@ -584,7 +639,7 @@ GeneratedRoute plan_generated_route(GeneratedStage stage,
         out.state =
             cm::state_label(planned.plan.none_state, planned.plan.reason);
     }
-    if (planned.plan.route == cm::Route::generate) {
+    if (planned.priced()) {
         const auto & m = planned.candidate->memory;
         out.envelope_bytes = planned.envelope();
         out.resident_bytes = cm::generation::resident_bytes(m);
@@ -620,7 +675,7 @@ FitCoreml sfx_vae_coreml_fit(const std::string & gguf,
     const auto planned = plan_stage(GeneratedStage::sfx_vae, gguf, resolved);
     result.route = cm::to_string(planned.plan.route);
     if (!resolved.enabled()) result.disabled_reason = resolved.disabled_reason;
-    if (planned.plan.route == cm::Route::generate) {
+    if (planned.priced()) {
         result.bytes = planned.envelope();
         result.validated = true;
         uint64_t capacity = free_bytes;

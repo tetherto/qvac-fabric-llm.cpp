@@ -109,11 +109,12 @@ public:
 // (CoremlOptions::memory_budget_bytes) is assessed against, and `free_bytes`
 // the device's free memory when the engine reads it (the SoundEffect engine
 // does, as its fit does; the speech engine has no fit and assesses the budget
-// alone). With a budget and a generated route, generation stays on only while
-// the projection plus the template's envelope fits the capacity,
+// alone). With a budget and a priced route (generated, or an adjacent copy of
+// the validated generated VAE), Core ML stays on only while the projection
+// plus the template's envelope fits the capacity,
 // budget_capacity(budget, free_bytes) (budget_keeps_coreml); otherwise the
 // stage resolves use=off ("memory"). Without a projection a budget leaves a
-// generated route off as well ("unprojected_budget").
+// priced route off as well ("unprojected_budget").
 std::shared_ptr<CoremlStage>
 make_coreml_stage(GeneratedStage stage, const std::string & gguf,
                   const GgufSample & before, const CoremlOptions & options,
@@ -137,16 +138,20 @@ uint64_t budget_capacity(uint64_t budget_bytes,
 bool stage_needs_budget(GeneratedStage stage, const std::string & gguf,
                         const CoremlOptions & options);
 
-// True when the planned route is the adjacent prebuilt bundle, whose memory
-// fit does not price.
+// True when the planned route is an adjacent prebuilt bundle whose memory
+// fit does not price: any bundle but a copy of the validated generated VAE
+// (fp16 weights of the template's size, the generated window, validated
+// units), which the template's measured charges price like the generated
+// route.
 bool stage_plans_prebuilt(GeneratedStage stage, const std::string & gguf,
                           const CoremlOptions & options);
 
 // The route of one stage and the template charges behind its Core ML
 // envelope, before any slot exists. Reads the options, the build, the OS, the
 // template match and an adjacent bundle's presence; never the cache, so it is
-// the same before and after a generation. Charges are 0 unless `route` is
-// "generate"; `envelope_bytes` includes the template margin.
+// the same before and after a generation. Charges are 0 unless the route is
+// priced ("generate", or a "prebuilt" VAE that is a copy of the validated
+// generated model); `envelope_bytes` includes the template margin.
 struct GeneratedRoute {
     std::string template_id;
     std::string route;          // prebuilt | generate | none
@@ -169,9 +174,11 @@ GeneratedRoute plan_generated_route(GeneratedStage stage,
 // of the assessed request with the caller's margin, `free_bytes` the device's
 // free memory, and `worst_case_bytes` the request-independent projection with
 // the same margin, which the engine decides memory-degrade from at
-// construction (SoundEffectOptions::fit_margin_bytes). Without a budget, or
-// on a route that is not generated, every verdict compares against the free
-// memory, as without Core ML. With a budget on a generated route, every
+// construction (SoundEffectOptions::fit_margin_bytes). A priced route is the
+// generated one or an adjacent copy of the validated generated model
+// (stage_plans_prebuilt). Without a budget, or on a route that is not priced,
+// every verdict compares against the free memory, as without Core ML. With a
+// budget on a priced route, every
 // verdict compares against min(free memory, budget), and memory-degrade is
 // decided exactly as the engine decides it: when worst_case_bytes plus the
 // envelope exceeds that capacity, the engine resolves use = off, so fit
