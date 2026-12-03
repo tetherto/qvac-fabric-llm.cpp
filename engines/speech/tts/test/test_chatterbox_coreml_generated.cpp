@@ -53,6 +53,7 @@
 #include "hints.h"
 #include "memory_schedule.h"
 #include "nlohmann/json.hpp"
+#include "moss/coreml/runner.h"
 #include "qvac_coreml/generation.h"
 #include "qvac_coreml/manager.h"
 #endif
@@ -1202,6 +1203,47 @@ void near_budget(const std::string & t3, const std::string & s3gen, const fs::pa
     cb::coreml_test().tracing = false;
 }
 
+// Core ML failing to allocate a feature buffer while a loaded generated
+// function is bound is a resource failure: transient, the published
+// artifacts stay where they are (nothing quarantined), and a new set loads
+// every minimal function from them (route cached, all ready).
+void binding_allocation_failure(const std::string & source, const fs::path & cache) {
+    CoremlOptions o;
+    o.cache_dir = cache.string();
+    o.prewarm = CoremlOptions::Prewarm::minimal;
+    o.wait = CoremlOptions::Wait::construct;
+    auto set = cb::s3gen_sidecars::create(source, o);
+    require(set != nullptr, "a set on the published artifacts");
+    moss_coreml_test_fail_next_binding_allocation();
+    set->start_construction();
+    const Json failed = Json::parse(set->construction_json());
+    set.reset();
+    bool transient = false;
+    for (const Json & st : failed.at("slots")) {
+        transient = transient || (st.at("error_class") == "transient" && st.at("error").is_string() &&
+                                  st.at("error").get<std::string>().find("feature buffers") != std::string::npos);
+    }
+    size_t quarantined = 0;
+    std::error_code ec;
+    for (const auto & e : fs::directory_iterator(cache / "qvac-coreml-v1" / "quarantine", ec)) {
+        (void) e;
+        ++quarantined;
+    }
+    auto again = cb::s3gen_sidecars::create(source, o);
+    require(again != nullptr, "a second set on the published artifacts");
+    again->start_construction();
+    const Json group = Json::parse(again->construction_json());
+    bool all_cached = group.at("success").get<bool>() && !group.at("slots").empty();
+    for (const Json & st : group.at("slots")) {
+        all_cached = all_cached && st.at("state") == "ready" && st.at("route") == "cached";
+    }
+    std::printf("[binding] resource failure: transient=%d quarantined=%zu, then %s\n", transient ? 1 : 0, quarantined,
+                group.dump().c_str());
+    require(transient && quarantined == 0 && all_cached,
+            "a binding allocation failure is transient and the publication stays usable");
+    again.reset();
+}
+
 int generated_fixture(const std::string & gguf, const std::string & t3) {
     if (auto skip = skip_unless_generation()) return *skip;
     unset_coreml_env();
@@ -1284,6 +1326,7 @@ int generated_fixture(const std::string & gguf, const std::string & t3) {
         std::printf("  %s: %s\n", cb::to_string((cb::s3gen_stage) s), artifacts[s].c_str());
     }
     set.reset();
+    binding_allocation_failure(source, cache);
 
     // Each stage alone on its generated sidecar, then all three.
     auto stage = [&](int s, const char * tag) {

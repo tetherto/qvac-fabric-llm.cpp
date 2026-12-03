@@ -18,13 +18,18 @@ struct moss_coreml_model * moss_coreml_load_function(const char * path_mlmodelc,
 // Why a load returned null (moss_coreml_load_function_ex): the framework
 // refused the model (its NSError's domain and code; an interrupted XPC
 // connection or a memory shortage look like this too), the model loaded but
-// its inputs, outputs or state cannot be used (the interface is incompatible),
-// or this runtime cannot load a named function.
+// its declared inputs, outputs or state cannot be used (a feature type, data
+// type or shape this runner cannot bind: the interface is incompatible),
+// this runtime cannot load a named function, or the model loaded and its
+// interface is usable but the buffers binding it could not be allocated (a
+// resource failure: the NSError's domain and code when Core ML gave one,
+// else NSPOSIXErrorDomain ENOMEM).
 enum {
     MOSS_COREML_LOAD_OK = 0,
     MOSS_COREML_LOAD_FRAMEWORK = 1,
     MOSS_COREML_LOAD_INTERFACE = 2,
     MOSS_COREML_LOAD_UNSUPPORTED = 3,
+    MOSS_COREML_LOAD_RESOURCE = 4,
 };
 struct moss_coreml_load_error {
     int kind;
@@ -76,6 +81,10 @@ int moss_coreml_predict_batch(struct moss_coreml_model * model,
                               int batch_size);
 
 const char * moss_coreml_label(const struct moss_coreml_model * model);
+
+// Tests: the next buffer allocation while a loaded model's features are
+// bound fails as if Core ML could not allocate it (once).
+void moss_coreml_test_fail_next_binding_allocation(void);
 
 #if defined(__cplusplus)
 }

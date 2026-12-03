@@ -8,6 +8,8 @@
 #include "moss/coreml/runner.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <cstdio>
 #include <mutex>
@@ -122,31 +124,62 @@ bool supported_data_type(MLMultiArrayDataType dt) {
     return dt == MLMultiArrayDataTypeFloat32 || dt == MLMultiArrayDataTypeFloat16;
 }
 
-bool describe_feature(NSString * name, MLFeatureDescription * description, Feature * feature) {
-    if (description.type != MLFeatureTypeMultiArray) return false;
+std::atomic<bool> g_fail_next_binding_allocation{false};
+
+// Why binding a loaded model failed: its declared interface cannot be bound
+// (MOSS_COREML_LOAD_INTERFACE), or a buffer could not be allocated
+// (MOSS_COREML_LOAD_RESOURCE, with the NSError's domain and code, else
+// NSPOSIXErrorDomain ENOMEM).
+struct bind_failure {
+    int kind = MOSS_COREML_LOAD_OK;
+    std::string domain;
+    int64_t code = 0;
+};
+
+bool fail_interface(bind_failure * why) {
+    why->kind = MOSS_COREML_LOAD_INTERFACE;
+    return false;
+}
+
+bool fail_allocation(bind_failure * why, NSError * err) {
+    why->kind = MOSS_COREML_LOAD_RESOURCE;
+    why->domain = err != nil ? std::string(err.domain.UTF8String) : std::string("NSPOSIXErrorDomain");
+    why->code = err != nil ? (int64_t) err.code : (int64_t) ENOMEM;
+    return false;
+}
+
+// The test hook (moss_coreml_test_fail_next_binding_allocation): true once.
+bool injected_allocation_failure() {
+    bool expected = true;
+    return g_fail_next_binding_allocation.compare_exchange_strong(expected, false);
+}
+
+bool describe_feature(NSString * name, MLFeatureDescription * description, Feature * feature, bind_failure * why) {
+    if (description.type != MLFeatureTypeMultiArray) return fail_interface(why);
     MLMultiArrayConstraint * constraint = description.multiArrayConstraint;
-    if (constraint == nil || !supported_data_type(constraint.dataType)) return false;
+    if (constraint == nil || !supported_data_type(constraint.dataType)) return fail_interface(why);
     feature->name = name.UTF8String;
     feature->dims = dims_of(constraint.shape);
-    if (element_count(feature->dims) <= 0) return false;
+    if (element_count(feature->dims) <= 0) return fail_interface(why);
+    if (injected_allocation_failure()) return fail_allocation(why, nil);
     NSError *      err   = nil;
     MLMultiArray * array = [[MLMultiArray alloc] initWithShape:constraint.shape
                                                       dataType:constraint.dataType
                                                          error:&err];
-    if (array == nil || err != nil) return false;
+    if (array == nil || err != nil) return fail_allocation(why, err);
     feature->array = CFBridgingRetain(array);
     return true;
 }
 
 bool describe_features(NSDictionary<NSString *, MLFeatureDescription *> * descriptions,
-                       std::vector<Feature> * features) {
+                       std::vector<Feature> * features, bind_failure * why) {
     for (NSString * name in descriptions) {
         Feature feature;
-        const bool described = describe_feature(name, descriptions[name], &feature);
+        const bool described = describe_feature(name, descriptions[name], &feature, why);
         features->push_back(feature);
         if (!described) return false;
     }
-    return !features->empty();
+    return !features->empty() || fail_interface(why);
 }
 
 void release_features(std::vector<Feature> * features) {
@@ -310,13 +343,13 @@ void release_model(moss_coreml_model * model) {
     delete model;
 }
 
-bool bind_io(moss_coreml_model * model, MLModel * mlmodel) {
-    if (!describe_features(mlmodel.modelDescription.inputDescriptionsByName, &model->inputs)) return false;
-    if (!describe_features(mlmodel.modelDescription.outputDescriptionsByName, &model->outputs)) return false;
+bool bind_io(moss_coreml_model * model, MLModel * mlmodel, bind_failure * why) {
+    if (!describe_features(mlmodel.modelDescription.inputDescriptionsByName, &model->inputs, why)) return false;
+    if (!describe_features(mlmodel.modelDescription.outputDescriptionsByName, &model->outputs, why)) return false;
     NSError * err = nil;
     MLDictionaryFeatureProvider * provider =
         [[MLDictionaryFeatureProvider alloc] initWithDictionary:feature_dictionary(model->inputs) error:&err];
-    if (provider == nil || err != nil) return false;
+    if (provider == nil || err != nil) return fail_allocation(why, err);
     MLPredictionOptions * options = [[MLPredictionOptions alloc] init];
     options.outputBackings = feature_dictionary(model->outputs);
     model->provider = CFBridgingRetain(provider);
@@ -324,14 +357,19 @@ bool bind_io(moss_coreml_model * model, MLModel * mlmodel) {
     return true;
 }
 
-bool bind_state(moss_coreml_model * model, MLModel * mlmodel) {
+bool bind_state(moss_coreml_model * model, MLModel * mlmodel, bind_failure * why) {
     model->stateful = model_declares_state(mlmodel);
     if (!model->stateful) return true;
 #if MOSS_COREML_STATE_SDK
-    if (@available(macOS 15.0, iOS 18.0, *)) describe_states(mlmodel, &model->states);
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        describe_states(mlmodel, &model->states);
+        // A declared state Core ML cannot instantiate: its buffers.
+        model->state = fresh_state(mlmodel);
+        return model->state != nullptr || fail_allocation(why, nil);
+    }
 #endif
-    model->state = fresh_state(mlmodel);
-    return model->state != nullptr;
+    // A stateful model on a runtime without states cannot be used.
+    return fail_interface(why);
 }
 
 bool write_inputs(moss_coreml_model * model, const char * const * names, const float * const * data, int count) {
@@ -444,9 +482,13 @@ struct moss_coreml_model * moss_coreml_load_function_ex(const char * path_mlmode
         auto * model  = new moss_coreml_model();
         model->model  = CFBridgingRetain(mlmodel);
         model->label  = where.label;
-        if (!bind_io(model, mlmodel) || !bind_state(model, mlmodel)) {
-            std::fprintf(stderr, "Core ML: cannot bind model inputs, outputs or state (%s)\n", path_mlmodelc);
-            set_load_error(error, MOSS_COREML_LOAD_INTERFACE, "", 0);
+        bind_failure why;
+        if (!bind_io(model, mlmodel, &why) || !bind_state(model, mlmodel, &why)) {
+            const bool resource = why.kind == MOSS_COREML_LOAD_RESOURCE;
+            std::fprintf(stderr, "Core ML: cannot %s model inputs, outputs or state (%s)\n",
+                         resource ? "allocate the buffers binding the" : "bind the", path_mlmodelc);
+            set_load_error(error, resource ? MOSS_COREML_LOAD_RESOURCE : MOSS_COREML_LOAD_INTERFACE,
+                           why.domain.c_str(), why.code);
             release_model(model);
             return nullptr;
         }
@@ -479,6 +521,10 @@ int moss_coreml_function_names(const char * path_mlmodelc, char * names, int cap
     }
 #endif
     return -1;
+}
+
+void moss_coreml_test_fail_next_binding_allocation(void) {
+    g_fail_next_binding_allocation.store(true);
 }
 
 void moss_coreml_free(struct moss_coreml_model * model) {

@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -199,13 +200,15 @@ int64_t expected_warm_load_ms(s3gen_stage stage, int width, size_t functions, bo
     return 0;
 }
 
-// A null load, classified. Only a model whose interface this engine cannot
-// use is confirmed invalid (deterministic: a generated artifact is then
-// quarantined and regenerated once). The framework refusing a model is
-// transient with its NSError domain and code: an interrupted XPC connection,
-// a memory shortage or a busy compiler service look the same, a resource
-// code never counts against the artifact, and only the same failure in
-// another process makes it deterministic.
+// A null load, classified. Only a model whose declared interface this
+// engine cannot bind is confirmed invalid (deterministic: a generated
+// artifact is then quarantined and regenerated once). The framework refusing
+// a model is transient with its NSError domain and code: an interrupted XPC
+// connection, a memory shortage or a busy compiler service look the same, a
+// resource code never counts against the artifact, and only the same failure
+// in another process makes it deterministic. A loaded model whose binding
+// buffers could not be allocated is transient with a resource code (the
+// runner's NSError, else NSPOSIXErrorDomain ENOMEM): never quarantined.
 pcm::Error load_error(const moss_coreml_load_error & e, const pcm::LoadRequest & req) {
     const std::string what =
         "chatterbox: cannot load Core ML " + req.stage + " " + req.artifact_path + " (" + req.function + ")";
@@ -214,6 +217,12 @@ pcm::Error load_error(const moss_coreml_load_error & e, const pcm::LoadRequest &
     }
     if (e.kind == MOSS_COREML_LOAD_UNSUPPORTED) {
         return pcm::Error::transient(what + ": this OS cannot load a multi-function model's functions");
+    }
+    if (e.kind == MOSS_COREML_LOAD_RESOURCE) {
+        // Classified as the memory shortage it is, whatever code Core ML gave.
+        return pcm::Error::transient(what + ": cannot allocate its feature buffers (" + e.domain + " " +
+                                         std::to_string(e.code) + ")",
+                                     "NSPOSIXErrorDomain", ENOMEM);
     }
     return pcm::Error::transient(what + ": " + e.domain + " " + std::to_string(e.code), e.domain, e.code);
 }
