@@ -11295,6 +11295,120 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// The expert block of Inkling 2 with NVFP4 experts: gate_up MUL_MAT_ID scaled per expert, SITU of its two halves, down
+// MUL_MAT_ID scaled per expert, sum of the experts of a token by the router weights. With enough rows per expert CUDA on
+// Blackwell keeps the rows sorted by expert through the block and runs each matmul as one grouped GEMM.
+struct test_moe_situ_block : public test_case {
+    static constexpr float situ_beta        = 4.0f;
+    static constexpr float situ_linear_beta = 3.0f;
+    // two matmuls on 4 bit activations with the SITU between them
+    static constexpr double max_nmse_err_fp4 = 5e-2;
+
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int n_expert;
+    const int n_expert_used;
+    const int64_t n_tokens;
+    const bool grouped; // whether the sizes are those the grouped GEMMs take
+    mutable bool has_grouped_counter = false;
+
+    test_moe_situ_block(int64_t n_embd, int64_t n_ff, int n_expert, int n_expert_used, int64_t n_tokens, bool grouped)
+        : n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_expert_used(n_expert_used), n_tokens(n_tokens), grouped(grouped) {}
+
+    std::string vars() override { return VARS_TO_STR6(n_embd, n_ff, n_expert, n_expert_used, n_tokens, grouped); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_SITU_BLOCK";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return backend_has_feature(backend, "BLACKWELL_NATIVE_FP4") ? max_nmse_err_fp4 : max_nmse_err();
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_moe_grouped_count");
+        has_grouped_counter = counter != nullptr && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4");
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_grouped_counter && grouped; }
+
+    bool expect_no_fusion() override { return has_grouped_counter && !grouped; }
+
+    ggml_tensor * expert_scale_rows(ggml_context * ctx, ggml_context * ctx_weights, ggml_tensor * ids, const char * name) {
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_expert);
+        ggml_set_name(scale, name);
+        ggml_tensor * rows = ggml_reshape_3d(ctx, scale, 1, n_expert, 1);
+        rows = ggml_repeat_4d(ctx, rows, 1, n_expert, n_tokens, 1);
+        return ggml_get_rows(ctx, rows, ids);
+    }
+
+    ggml_tensor * scaled_experts(
+            ggml_context * ctx, ggml_context * ctx_weights, ggml_tensor * x, ggml_tensor * ids, int64_t n_in, int64_t n_out,
+            const char * name, const char * scale_name) {
+        ggml_tensor * weight = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_NVFP4, n_in, n_out, n_expert);
+        ggml_set_name(weight, name);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, weight, x, ids);
+        return ggml_mul(ctx, out, expert_scale_rows(ctx, ctx_weights, ids, scale_name));
+    }
+
+    ggml_tensor * situ(ggml_context * ctx, ggml_tensor * gate_up) {
+        ggml_tensor * gate = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+        ggml_tensor * up   = ggml_view_3d(
+            ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f / situ_beta)), situ_beta);
+        act               = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
+        up                = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f / situ_linear_beta)), situ_linear_beta);
+        return ggml_mul(ctx, act, up);
+    }
+
+    std::vector<ggml_tensor *> expert_views(ggml_context * ctx, ggml_tensor * weighted) {
+        std::vector<ggml_tensor *> views(n_expert_used);
+        for (int expert = 0; expert < n_expert_used; ++expert) {
+            views[expert] = ggml_view_2d(ctx, weighted, weighted->ne[0], n_tokens, weighted->nb[2], expert * weighted->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[expert]);
+            }
+        }
+        return views;
+    }
+
+    ggml_tensor * sum_views(ggml_context * ctx, const std::vector<ggml_tensor *> & views) {
+        ggml_tensor * out = views[0];
+        for (int expert = 1; expert < n_expert_used; ++expert) {
+            out = ggml_add(ctx, out, views[expert]);
+        }
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_expert_used, n_tokens, ids->nb[1], 0);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
+        ggml_set_name(weights, "weights");
+
+        ggml_tensor * gate_up = scaled_experts(ctx, ctx_weights, x, ids, n_embd, 2 * n_ff, "gate_up_exps", "gate_up_scale");
+        ggml_tensor * down    = scaled_experts(ctx, ctx_weights, situ(ctx, gate_up), ids, n_ff, n_embd, "down_exps", "down_scale");
+        ggml_tensor * out     = sum_views(ctx, expert_views(ctx, ggml_mul(ctx, down, weights)));
+        ggml_set_name(out, "moe_out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override { init_mul_mat_id_tensors(ctx, n_expert); }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -21227,6 +21341,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // per-expert base offset, which k == 256 alone leaves untested
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
+
+    // the expert block through grouped GEMMs: experts of about one tile of rows, more experts with uneven rows, experts
+    // of several tiles, experts of a few rows; then too few rows per expert and a hidden size that is no whole K tile,
+    // which run node by node
+    test_cases.emplace_back(new test_moe_situ_block(256, 128,  8, 2,  512, true));
+    test_cases.emplace_back(new test_moe_situ_block(128, 256, 16, 4,  300, true));
+    test_cases.emplace_back(new test_moe_situ_block(384, 128,  4, 2, 1000, true));
+    test_cases.emplace_back(new test_moe_situ_block(256, 128, 32, 4,   64, true));
+    test_cases.emplace_back(new test_moe_situ_block(256, 128, 32, 4,   48, false));
+    test_cases.emplace_back(new test_moe_situ_block(256, 192,  8, 2,  512, false));
 
     // TODO: disabled until CUDA backend support is added [TAG_MUL_MAT_ID_DUPLICATE_ID]
 #if 0

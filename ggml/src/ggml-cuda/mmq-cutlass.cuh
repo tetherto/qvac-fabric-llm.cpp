@@ -78,3 +78,25 @@ ggml_cuda_cutlass_result ggml_cuda_cutlass_mul_mat(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst);
+
+// Sizes of the NVFP4 form of n_rows activation rows of k values: packed values, then block scales in the CUTLASS layout.
+bool ggml_cuda_cutlass_nvfp4_rows_size(int64_t n_rows, int64_t k, size_t & size_values, size_t & size_scales);
+
+// Bytes of block scales that 128 rows of k values take in the CUTLASS layout.
+size_t ggml_cuda_cutlass_scale_tile_size(int64_t k);
+
+// One group of a grouped NVFP4 GEMM: dst[m, n] = row_scales[m] * (activation[m, k] x weight[n, k]^T), rounded to BF16.
+// The activation rows of a group start at a multiple of 128 rows of their buffers, as its block scales need.
+struct ggml_cuda_cutlass_group {
+    int             m                 = 0;
+    const uint8_t * activation        = nullptr;
+    const uint8_t * activation_scales = nullptr;
+    const float *   row_scales        = nullptr;
+    const char *    weight            = nullptr;
+    const uint8_t * weight_scales     = nullptr;
+    void *          dst               = nullptr; // BF16
+};
+
+// All groups in one kernel launch; n and k are shared, k a multiple of 128.
+ggml_cuda_cutlass_result ggml_cuda_cutlass_grouped_gemm(
+        ggml_backend_cuda_context & ctx, const std::vector<ggml_cuda_cutlass_group> & groups, int n, int k);
