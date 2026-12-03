@@ -965,7 +965,8 @@ has `alpha` near 8e-6 and its inverse overflows fp16.
 A sidecar whose shapes do not match the model is not attached. A failed DiT
 call is retired and that step and the rest of the request run on ggml; a
 failed VAE window sends the whole decode to ggml. `SoundEffectEngine::dit_on_coreml()`
-and `vae_on_coreml()` say whether each sidecar is attached, and
+says whether the DiT sidecar is attached and `vae_on_coreml()` whether the
+VAE's Core ML model is ready now (it loads in the background), and
 `SoundEffectResult::dit_backend` and `vae_backend` report where the request
 ran: `ggml`, the Core ML placement label (`coreml-all`, `coreml-gpu`,
 `coreml-ane`, `coreml-cpu`), or `mixed`. The CLI appends both to its summary
@@ -1316,7 +1317,8 @@ shorter segment covers, which is faster than a full Core ML segment, so a
 short question, and the last part of a long turn, stay on ggml. A failed call
 retires the sidecar and the segment and the rest of the request encode on
 ggml.
-`SpeechEngine::tokenizer_on_coreml()` says whether a sidecar is attached, and
+`SpeechEngine::tokenizer_on_coreml()` says whether the tokenizer's Core ML
+model is ready now (it loads in the background), and
 `SpeechResult::tokenizer_backend` reports where the request's segments were
 encoded (`ggml`, the Core ML placement label, or `mixed` when segments ran on
 both); the CLI appends it to the encode time. `MOSS_COREML_DISABLE`, `MOSS_COREML_STRICT`, and
@@ -1384,7 +1386,7 @@ Options (`SpeechOptions::coreml` for the tokenizer,
 apply as before; the explicit fields take precedence, except that
 `MOSS_COREML_DISABLE` turns the stage off whatever `use` says (no strict
 error follows). The other MOSS stages keep using only the environment
-variables. A compiled bundle next to the GGUF (`<stem>-speech-tokenizer.mlmodelc`,
+variables. A compiled bundle next to the GGUF (`<stem>-tokenizer.mlmodelc`,
 `<stem>-vae.mlmodelc`) takes precedence over generation and loads the same
 way: in the background, never inside the constructor unless `wait =
 construct`, with its warm-up prediction, and with ggml until it is ready or
@@ -1393,20 +1395,30 @@ if it cannot load.
 Each unit acquires its stage once, at its start, and keeps that route to the
 end: a full tokenizer segment before its log-mel, a SoundEffect request
 before its text encoding. A stage that becomes ready partway through serves
-the next unit. `SpeechResult::coreml_pending` (some full segment of the
-response) and `SoundEffectResult::coreml_pending` (the request's VAE) are
-true when that unit ran on ggml only because the stage was not ready yet;
-`tokenizer_backend` and `vae_backend` name where it ran. `cancel()` also ends
-an acquisition that is waiting (`wait = call` or strict), and the call
-returns cancelled.
+the next unit. Under the default policy a unit waits for a load in progress
+only when the stage has a warm hint (a previous load on this host) and the
+hinted load ends within the unit's estimated ggml time (about 4 ms per kept
+latent frame for the VAE, so 6 s for a 30 s request, and 250 ms for a full
+tokenizer segment); a cold or unhinted load is never waited on. So a new
+process on a primed cache, `moss-cli --mode sfx` included, decodes its first
+request on Core ML, while the first process on an empty cache decodes it on
+ggml. `SpeechResult::coreml_pending` (some full segment of the response) and
+`SoundEffectResult::coreml_pending` (the request's VAE) are true when that
+unit ran on ggml only because the stage was not ready yet, and are never set
+for a unit that was cancelled before it ran; `tokenizer_backend` and
+`vae_backend` name where it ran. `cancel()` also ends an acquisition that is
+waiting (`wait = call` or strict), and the call returns cancelled. A cancelled
+tokenization returns no partial codes: the response is cancelled, and a voice
+being built at the time (the default voice included) is discarded, never
+cached.
 
 Both engines expose the shared Core ML surface:
 
 | Method | Returns |
 |---|---|
-| `coreml_status()` | Schema-1 status JSON: the engine, cache directory, generation support and one stage (`speech-tokenizer` or `sfx-vae`) with its state, route (`prebuilt`, `generated`, `cached` or `none`), units, label and timings. `"{}"` in a build without Core ML. |
-| `coreml_construction_json()` | The construction request group's result (`prewarm` scope at construction). |
-| `coreml_prewarm(scope, wait)` | Requests the stage (`none` requests nothing); with `wait`, blocks until the group finishes or `cancel()`. |
+| `coreml_status()` | Schema-1 status JSON: the engine, cache directory, generation support and one stage (`speech-tokenizer` or `sfx-vae`) with its state, route (`prebuilt`, `generated`, `cached` or `none`), units, label and timings. In a build without Core ML, generation is unsupported (reason `build`) and the stage is `unsupported(build)` with route `none`. |
+| `coreml_construction_json()` | The construction request group's result (`prewarm` scope at construction). A stage with no route is listed under `skipped_route_none`. |
+| `coreml_prewarm(scope, wait)` | Requests the stage (`none` requests nothing; a stage with no route is listed under `skipped_route_none`); with `wait`, blocks until the group finishes or `cancel()`. |
 | `coreml_wait(timeout_ms)` | Blocks until the stage is ready (`true`), reaches a terminal, idle or deferred state, the timeout passes (`0` only polls, `-1` never times out) or `cancel()` is called. |
 
 `tokenizer_on_coreml()` and `vae_on_coreml()` report whether the stage is
@@ -1418,16 +1430,27 @@ ready now.
 the first run and load the cached models afterwards.
 
 **Fit.** SoundEffect `fit_params` decides the VAE's route the same way before
-and after a generation (it never reads the cache) and, for a generated VAE,
+and after a generation (it never reads the cache) and, for a priced route,
 adds the template's Core ML envelope to the ggml estimate, which keeps the
-ggml VAE weights charged. Every verdict compares against the smaller of the
-free memory and `coreml.memory_budget_bytes`. Memory-degrade is decided once,
-the same way in fit and in the engine: when the ggml estimate of the longest,
-guided request the model accepts (no margin) plus the envelope exceeds the
-budget, fit reports `coreml.disabled_reason = "memory"` with the ggml verdict,
-and the engine resolves `use = off` for the VAE, strict included. A prebuilt
-DiT or VAE bundle beside the GGUF makes fit return `Error` with
-`coreml-memory-estimate-unavailable`: its memory is not priced.
+ggml VAE weights charged. A priced route is a generated VAE, or a bundle
+beside the GGUF that is a copy of the validated generated model (the
+template's fp16 weight size and 320-frame window, on validated compute
+units): the memory validation measured that adjacent route within the same
+charges. With `coreml.memory_budget_bytes` on a priced route, every verdict
+compares against the smaller of the free memory and the budget; otherwise
+against the free memory, as without Core ML, so `use = off` and `generate =
+never` keep today's verdict. Memory-degrade is decided once, the same way in
+fit and in the engine: when the ggml estimate of the longest, guided request
+the model accepts, with the margin, plus the envelope exceeds that capacity,
+fit reports `coreml.disabled_reason = "memory"` with the ggml-only verdict,
+and the engine resolves `use = off` for the VAE, strict included. The engine
+reads the margin from `SoundEffectOptions::fit_margin_bytes` (default 256
+MiB), so set it to the margin passed to `fit_params`. Because that request
+bounds every request, Core ML that stays on always fits the assessed request,
+and fit never refuses a request ggml serves. A prebuilt DiT bundle, or a VAE
+bundle of any other geometry (palettized weights, another window), makes fit
+return `Error` with `coreml-memory-estimate-unavailable`: its memory is not
+priced.
 SpeechEngine has no fit estimate; it assesses a budget against its GGUF
 sizes plus its 2 GiB turn headroom, so a roomy budget keeps the generated
 tokenizer and one only that projection fits keeps it on ggml.
@@ -1435,7 +1458,9 @@ tokenizer and one only that projection fits keeps it on ggml.
 **Memory envelope.** Each charge covers 1.25 times the largest observed
 phase of the overlapped schedule, rounded up to 1 MiB. The schedule runs
 ggml calls while the sidecar is generated, compiled, loaded and warmed
-in the background. The envelope adds the resident charge to the larger
+in the background, then for the generated and an adjacent copy alike; each
+tokenizer call is the production full-segment path (log-mel, encoder, ggml
+quantizer over the pooled states). The envelope adds the resident charge to the larger
 of the prepare and load charges, with no additional margin.
 
 | Template | Prepare | Load and warm-up | Resident | Envelope |
