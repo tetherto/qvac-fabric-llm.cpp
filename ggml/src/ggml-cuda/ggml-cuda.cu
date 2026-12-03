@@ -3081,7 +3081,7 @@ static bool ggml_cuda_mul_mat_canonical(
     if (!ggml_cuda_mm_small_disabled() &&
         ggml_cuda_should_use_mm_small(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
         ggml_cuda_mul_mat_small(ctx, src0, src1, dst);
-        return;
+        return false;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
