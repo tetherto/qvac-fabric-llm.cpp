@@ -379,7 +379,9 @@ times the largest size the service reached while loading.
 
 `bench-moss-transcribe-coreml` times one 30 s window of
 `test/samples/diarization-sample-16k.wav` with the f16 GGUF (median of five
-after a warm-up) against the ggml encoder on Metal, measured 2026-10-08:
+after a warm-up) against the ggml encoder on the explicit Metal backend (it
+fails when Metal cannot initialize and prints the device it ran on), measured
+2026-10-08:
 
 | Machine | ggml Metal | `all` (default) | `cpu_and_gpu` | `cpu_and_ane` |
 |---|---:|---:|---:|---:|
@@ -394,6 +396,20 @@ encoder is a small part of a transcription: on the M4 the 27 s sample takes
 an M3 Ultra the GPU outruns the Neural Engine, so the default placement is
 slower than ggml there; set `MOSS_COREML_COMPUTE_UNITS=cpu_and_gpu` on such
 machines, or leave the sidecar out.
+
+`scripts/bench-moss-transcribe-coreml.py` runs the first-call benchmark on
+the pinned workload of `scripts/coreml/bench-manifest.json`, with ggml on
+Metal in every run and each first-call process in a fresh host identity:
+Metal against the cold generated encoder (the gate is the median of the
+whole first call, construction plus transcription, at most 1.05 times
+Metal's), time to ready with `wait = construct` and `prewarm = all`, startup
+of new processes of one primed identity, the in-memory calls after
+`coreml_wait()`, and warm windows from processes alternating between the
+generated encoder and the exporter's fp16 bundle (within 5 %). It records
+the power source, footprint, maximum RSS, the time spent `deferred(memory)`
+and each identity's e5rt bytes, and fails off AC power unless
+`--allow-battery`. `test-bench-moss-transcribe-coreml` checks its rules
+without a model.
 
 ## Hexagon NPU
 

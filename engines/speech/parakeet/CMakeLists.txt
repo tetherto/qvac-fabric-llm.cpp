@@ -2430,6 +2430,12 @@ if (PARAKEET_BUILD_TESTS)
         endforeach()
         set_property(TEST test_route_probe_runtime PROPERTY SKIP_RETURN_CODE 77)
         add_test(
+            NAME test-bench-moss-transcribe-coreml
+            COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/test_bench_moss_transcribe_coreml.py")
+        set_property(TEST test-bench-moss-transcribe-coreml PROPERTY LABELS "unit")
+        set_property(TEST test-bench-moss-transcribe-coreml PROPERTY ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+        add_test(
             NAME test-export-moss-transcribe-coreml
             COMMAND ${Python3_EXECUTABLE}
                     "${CMAKE_CURRENT_SOURCE_DIR}/test/test_export_moss_transcribe_coreml.py")

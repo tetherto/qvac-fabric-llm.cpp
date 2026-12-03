@@ -132,7 +132,8 @@
       "request": {"prompt": "", "hotwords": [], "max_new_tokens": 0},
       "threads": 8,
       "use_gpu": true,
-      "runs": {"metal": 10, "cold_generate": 10},
+      "runs": {"metal": 10, "cold_generate": 10, "time_to_ready": 5, "cached_startup": 5, "in_memory_ready": 5,
+               "warm_processes": 5},
       "warm_reference": "The exporter's fp16 bundle of the same GGUF (parakeet/scripts/export-moss-transcribe-encoder-coreml.py --gguf <model> --compile-dir <dir>), beside a link to the GGUF."
     }
   },
