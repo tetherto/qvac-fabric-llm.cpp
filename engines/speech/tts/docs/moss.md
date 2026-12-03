@@ -1508,6 +1508,19 @@ ready and the warm Core ML median, and it fails unless the route is
 while pending and the warm calls ran on the generated model. Run it from a
 `scripts/coreml/fresh-host.sh` copy for a cold host.
 
+For the full protocol, `scripts/bench-moss-coreml.py --bench <bench-moss-coreml>
+--tokenizer <GGUF> --vae <GGUF> --python <coremltools python> --out <dir>` runs
+each configuration in its own process (`MOSS_BENCH_SAMPLE`): Metal and the cold
+generated route ten times each on fresh host identities, time to ready (the
+construction group reports the stage ready) five times, cached startup (new
+processes on a primed cache with default options) five times, and five warm
+units after `coreml_wait()` on the generated sidecar and on the exporter's fp16
+export next to the GGUF. It writes `results.jsonl` and `report.md` with
+medians, MAD, the backend and route of every sample, peak footprint, max RSS
+and the cache and e5rt bytes, and fails unless the cold first unit is within
+1.05 x Metal and the warm generated unit within 5 % of the exporter's export.
+Run it on AC power on an idle machine.
+
 The SoundEffect directory needs `model_index.json`, the text encoder,
 transformer, scheduler and VAE configs and `vae/`; the codec directory needs
 `config.json`, `preprocessor_config.json` and `model.safetensors`. To run the model-free tokenizer and SoundEffect exporter tests with
