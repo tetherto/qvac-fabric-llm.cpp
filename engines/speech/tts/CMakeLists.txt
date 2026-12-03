@@ -1241,6 +1241,12 @@ if (TTS_CPP_BUILD_TESTS)
                     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tts-cpp-test-environment.cmake")
         set_tests_properties(test-runtime-environment PROPERTIES
             LABELS "unit" ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+        # The CosyVoice3 Core ML benchmark driver's status parsing and pass
+        # rules (scripts/bench-cosyvoice3-coreml.py), without a model.
+        add_test(NAME test-cosyvoice-bench-coreml-rules
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_bench_cosyvoice3_coreml.py")
+        set_tests_properties(test-cosyvoice-bench-coreml-rules PROPERTIES
+            LABELS "unit" ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
         if (Python3_VERSION VERSION_GREATER_EQUAL "3.10")
             add_test(NAME test-moss-validated-cloning
                      COMMAND "${Python3_EXECUTABLE}"

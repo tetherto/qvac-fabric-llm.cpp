@@ -33,7 +33,15 @@ The report gives first-call time (median and MAD), construction time, the
 three Core ML stages' times, max RSS and the cache's bytes on disk.
 Pass rules: the cold first-call median is at most 1.05 x Metal's, and the warm
 generated stages (front-end + F0 + HiFT decode) are within 5 % of the
-exporter's sidecars.
+exporter's sidecars. A comparison the requested arms make that is missing
+fails, and so does any run that does not count: off AC power, the ggml
+baseline off Metal, an incomplete sample, other work than the other runs, a
+Core ML arm without the three stages or with a stage disabled (memory
+included), unsupported, absent, without a template, failed, retired or
+deferred for memory, a route other than the arm's (prebuilt, cached,
+generated), a wait=construct run whose construction group did not prepare
+and succeed with every stage ready, or a cached or warm Core ML run whose
+calls did not all run on Core ML. The exit status is 0 only on a pass.
 
 usage: bench-cosyvoice3-coreml.py --bench build/cosyvoice-bench
            --model-dir DIR (cosyvoice3-flow-f32.gguf, cosyvoice3-hift-f32.gguf,
@@ -120,6 +128,96 @@ def model_dir(a, parent, tag, prebuilt):
     return d
 
 
+# Stage states that mean a Core ML arm did not run (or cannot run) on Core ML.
+FAILING_STATES = ("disabled", "absent", "no_template", "failed", "retired", "deferred(memory)")
+COREML_STAGES = ("frontend", "f0", "hift")
+
+
+def parse_status(text):
+    """The --coreml-status-json file: {"status": {"stages": [...]}, "construction": {...}}."""
+    doc = json.loads(text)
+    status = doc.get("status") or {}
+    return status.get("stages") or [], doc.get("construction") or {}
+
+
+def collect_row(tag, rc, power, stdout, stderr, out_json, status_path):
+    """One run's row from cosyvoice-bench's outputs (its stdout and stderr, the
+    --json-out and --coreml-status-json files)."""
+    row = {"tag": tag, "rc": rc, "power": power}
+    if m := LOAD.search(stdout):
+        row["construct_ms"] = float(m.group(1))
+    if m := RSS.search(stderr):
+        row["max_rss"] = int(m.group(1))
+    if Path(out_json).is_file():
+        try:
+            b = json.loads(Path(out_json).read_text())
+            row["first_call_ms"] = b["stages"]["total"]["median_ms"]
+            for s in STAGES:
+                row[f"{s}_ms"] = b["stages"][s]["median_ms"]
+            row["coreml_stages_ms"] = sum(row[f"{s}_ms"] for s in STAGES)
+            row["labels"] = b["coreml"]
+            row["work"] = b["work"]
+            row["backend"] = b["backend"]
+            row["samples"] = b["stages"]["total"].get("n", b.get("runs"))
+            row["runs"] = b.get("runs")
+        except (ValueError, KeyError, TypeError):
+            pass
+    if Path(status_path).is_file():
+        try:
+            stages, construction = parse_status(Path(status_path).read_text())
+            row["routes"] = {s.get("stage"): s.get("route") for s in stages}
+            row["states"] = {s.get("stage"): s.get("state") for s in stages}
+            row["timings_ms"] = {s.get("stage"): s.get("timings_ms") for s in stages}
+            row["construction"] = {k: construction.get(k) for k in ("success", "nothing_to_prepare")}
+        except (ValueError, AttributeError):
+            pass
+    return row
+
+
+def row_errors(arm, row, coreml, construct, expect_routes=None, coreml_labels=False):
+    """Why a run does not count: a Core ML arm whose stages did not all reach
+    Core ML's states, a wait=construct run whose construction group did not
+    succeed with work to do, a run whose calls were not all on Core ML when
+    that is the point of the arm, the ggml baseline off Metal, or battery
+    power."""
+    errors = []
+    if row.get("rc") != 0:
+        errors.append(f"exit status {row.get('rc')}")
+    if row.get("power") != "ac":
+        errors.append(f"power source {row.get('power')}, not AC")
+    if "first_call_ms" not in row or not row.get("work"):
+        errors.append("no timings or work in --json-out")
+    elif not row.get("runs") or row.get("samples") != row.get("runs"):
+        errors.append(f"{row.get('samples')} timed calls of {row.get('runs')}")
+    backend = row.get("backend") or ""
+    if "MTL" not in backend and "Metal" not in backend:
+        errors.append(f"the ggml backend is {backend or 'unknown'}, not Metal")
+    states = row.get("states")
+    if coreml:
+        if not states or set(states) != set(COREML_STAGES):
+            errors.append(f"the status has no front-end, F0 and HiFT stages ({states})")
+        for stage, state in (states or {}).items():
+            if state in FAILING_STATES or str(state).startswith("unsupported"):
+                errors.append(f"{stage} is {state}")
+        if expect_routes and (row.get("routes") or {}) != {s: expect_routes for s in COREML_STAGES}:
+            errors.append(f"routes {row.get('routes')}, expected {expect_routes} for every stage")
+    else:
+        labels = row.get("labels") or {}
+        if any(str(labels.get(s, "ggml")) != "ggml" for s in COREML_STAGES):
+            errors.append(f"a ggml run used Core ML ({labels})")
+    if construct:
+        c = row.get("construction") or {}
+        if c.get("success") is not True or c.get("nothing_to_prepare") is not False:
+            errors.append(f"the construction group did not prepare and succeed ({c})")
+        if any(v != "ready" for v in (states or {}).values()) or not states:
+            errors.append(f"not every stage is ready after construction ({states})")
+    if coreml_labels:
+        labels = row.get("labels") or {}
+        if not all(str(labels.get(s, "")).startswith("coreml-") for s in COREML_STAGES):
+            errors.append(f"not every stage ran on Core ML ({labels})")
+    return errors
+
+
 def run_bench(bench, a, mdir, work, tag, extra=(), env_extra=None, runs=1, warmup=0):
     status, out_json = work / f"{tag}.status.json", work / f"{tag}.bench.json"
     cmd = ["/usr/bin/time", "-l", str(bench), "--model-dir", str(mdir), "--text", TEXT,
@@ -134,36 +232,63 @@ def run_bench(bench, a, mdir, work, tag, extra=(), env_extra=None, runs=1, warmu
     power = power_source()
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     (work / f"{tag}.log").write_text(p.stdout + p.stderr)
-    row = {"tag": tag, "rc": p.returncode, "power": power}
-    if m := LOAD.search(p.stdout):
-        row["construct_ms"] = float(m.group(1))
-    if m := RSS.search(p.stderr):
-        row["max_rss"] = int(m.group(1))
-    if out_json.is_file():
-        try:
-            b = json.loads(out_json.read_text())
-            row["first_call_ms"] = b["stages"]["total"]["median_ms"]
-            for s in STAGES:
-                row[f"{s}_ms"] = b["stages"][s]["median_ms"]
-            row["coreml_stages_ms"] = sum(row[f"{s}_ms"] for s in STAGES)
-            row["labels"] = b["coreml"]
-            row["work"] = b["work"]
-        except (ValueError, KeyError):
-            pass
-    if status.is_file():
-        try:
-            st = json.loads(status.read_text())
-            row["routes"] = {s.get("stage"): s.get("route") for s in st.get("stages", [])}
-            row["states"] = {s.get("stage"): s.get("state") for s in st.get("stages", [])}
-            row["timings_ms"] = {s.get("stage"): s.get("timings_ms") for s in st.get("stages", [])}
-        except ValueError:
-            pass
-    # Memory-degrade must never turn a Core ML run into a ggml one.
-    if "COSYVOICE_COREML_DISABLE" not in (env_extra or {}):
-        if any("memory" in str(v) for v in (row.get("states") or {}).values()):
-            row["rc"] = row["rc"] or 3
-            row["error"] = "a stage was disabled for memory"
-    return row
+    return collect_row(tag, p.returncode, power, p.stdout, p.stderr, out_json, status)
+
+
+# What each arm's runs must show (row_errors): whether it is a Core ML arm, a
+# wait=construct run, the status route of every stage, and whether every
+# call must have run on Core ML.
+ARM_RULES = {
+    "metal": dict(coreml=False, construct=False),
+    "warm_metal": dict(coreml=False, construct=False),
+    "cold_prebuilt": dict(coreml=True, construct=False, expect_routes="prebuilt"),
+    "cold_generate": dict(coreml=True, construct=False),
+    "time_to_ready": dict(coreml=True, construct=True, expect_routes="generated"),
+    "prime_generated": dict(coreml=True, construct=True),
+    "prime_prebuilt": dict(coreml=True, construct=True, expect_routes="prebuilt"),
+    "cached_startup": dict(coreml=True, construct=False, expect_routes="cached", coreml_labels=True),
+    "warm_generated": dict(coreml=True, construct=True, expect_routes="cached", coreml_labels=True),
+    "warm_prebuilt": dict(coreml=True, construct=True, expect_routes="prebuilt", coreml_labels=True),
+}
+
+
+def verdict_of(summary, rows, expected_counts, arms):
+    """The pass rules. Every comparison the requested arms make must be present
+    (a missing one fails), every row must count (row errors), every arm must
+    have its full sample count, and every run must have done the same work."""
+    verdict = {"errors": []}
+    metal = (summary.get("metal") or {}).get("first_call_ms")
+    for arm in ("cold_prebuilt", "cold_generate"):
+        if arm not in arms:
+            continue
+        cold = (summary.get(arm) or {}).get("first_call_ms")
+        if metal and cold:
+            verdict[f"{arm}_vs_metal"] = cold["median"] / metal["median"]
+        else:
+            verdict["errors"].append(f"no {arm} vs Metal comparison")
+    if "warm" in arms:
+        gen = (summary.get("warm_generated") or {}).get("coreml_stages_ms")
+        pre = (summary.get("warm_prebuilt") or {}).get("coreml_stages_ms")
+        if gen and pre:
+            verdict["warm_generated_vs_prebuilt"] = gen["median"] / pre["median"]
+        else:
+            verdict["errors"].append("no warm generated vs prebuilt comparison")
+    for k, v in list(verdict.items()):
+        if k.endswith(("_vs_metal", "_vs_prebuilt")) and v > 1.05:
+            verdict["errors"].append(f"{k} {v:.3f} > 1.05")
+    for arm, n in expected_counts.items():
+        got = sum(1 for r in rows if r["arm"] == arm)
+        if got != n:
+            verdict["errors"].append(f"{arm}: {got} of {n} runs")
+    works = {json.dumps(r.get("work"), sort_keys=True) for r in rows}
+    if len(works) != 1:
+        verdict["errors"].append(f"the runs did different work: {sorted(works)}")
+    for r in rows:
+        for e in r.get("errors") or []:
+            verdict["errors"].append(f"{r['tag']}: {e}")
+    verdict["all_on_ac"] = all(r.get("power") == "ac" for r in rows)
+    verdict["pass"] = not verdict["errors"]
+    return verdict
 
 
 def check_fixture(fixture):
@@ -206,6 +331,7 @@ def main():
 
     def record(arm, row):
         row["arm"] = arm
+        row["errors"] = row_errors(arm, row, **ARM_RULES[arm])
         rows.append(row)
         with results.open("a") as f:
             f.write(json.dumps(row) + "\n")
@@ -248,8 +374,8 @@ def main():
         try:
             primed = ["--coreml-cache-dir", str(cache), "--coreml-wait", "construct", "--coreml-prewarm", "all"]
             generated = primed + ["--coreml-ignore-prebuilt"]
-            record("prime", run_bench(binary, a, plain, out, "prime-generated", generated))
-            record("prime", run_bench(binary, a, pre, out, "prime-prebuilt", primed))
+            record("prime_generated", run_bench(binary, a, plain, out, "prime-generated", generated))
+            record("prime_prebuilt", run_bench(binary, a, pre, out, "prime-prebuilt", primed))
             if "cached_startup" in arms:
                 for i in range(small):
                     row = run_bench(binary, a, plain, out, f"cached-{i}",
@@ -280,23 +406,27 @@ def main():
         summary[arm]["labels"] = sorted({json.dumps(r.get("labels"), sort_keys=True) for r in sel})
         summary[arm]["routes"] = sorted({json.dumps(r.get("routes"), sort_keys=True) for r in sel})
         summary[arm]["power"] = sorted({r["power"] for r in sel})
-        summary[arm]["failed"] = sum(1 for r in sel if r["rc"] != 0)
-    verdict = {}
-    metal = (summary.get("metal") or {}).get("first_call_ms")
+        summary[arm]["states"] = sorted({json.dumps(r.get("states"), sort_keys=True) for r in sel})
+        summary[arm]["timings_ms"] = [r.get("timings_ms") for r in sel]
+        summary[arm]["failed"] = sum(1 for r in sel if r.get("errors"))
+    expected = {}
+    if "metal" in arms:
+        expected["metal"] = a.runs
     for arm in ("cold_prebuilt", "cold_generate"):
-        cold = (summary.get(arm) or {}).get("first_call_ms")
-        if metal and cold:
-            verdict[f"{arm}_vs_metal"] = cold["median"] / metal["median"]
-    gen = (summary.get("warm_generated") or {}).get("coreml_stages_ms")
-    pre = (summary.get("warm_prebuilt") or {}).get("coreml_stages_ms")
-    if gen and pre:
-        verdict["warm_generated_vs_prebuilt"] = gen["median"] / pre["median"]
-    verdict["pass"] = (all(v <= 1.05 for k, v in verdict.items() if k.endswith("_vs_metal")) and
-                       verdict.get("warm_generated_vs_prebuilt", 1.0) <= 1.05)
-    verdict["all_on_ac"] = all(r["power"] == "ac" for r in rows)
+        if arm in arms:
+            expected[arm] = a.runs
+    if "time_to_ready" in arms:
+        expected["time_to_ready"] = small
+    if "cached_startup" in arms or "warm" in arms:
+        expected["prime_generated"] = expected["prime_prebuilt"] = 1
+    if "cached_startup" in arms:
+        expected["cached_startup"] = small
+    if "warm" in arms:
+        expected["warm_generated"] = expected["warm_prebuilt"] = expected["warm_metal"] = small
+    verdict = verdict_of(summary, rows, expected, arms)
     (out / "summary.json").write_text(json.dumps({"summary": summary, "verdict": verdict}, indent=1) + "\n")
     print(json.dumps(verdict))
-    return 0 if all(r["rc"] == 0 for r in rows) else 1
+    return 0 if verdict["pass"] else 1
 
 
 if __name__ == "__main__":
