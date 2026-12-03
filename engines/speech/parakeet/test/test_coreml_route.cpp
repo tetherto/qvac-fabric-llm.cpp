@@ -91,6 +91,8 @@
 #include "moss/transcribe_coreml_slot.h"
 #include "qvac_coreml/generation.h"
 
+#include "nlohmann/json.hpp"
+
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "ggml.h"
 #include "gguf.h"
@@ -2055,7 +2057,7 @@ void case_transcribe_encoder_generated() {
     load.wait = CoremlOptions::Wait::construct;
     load.prewarm = CoremlOptions::Prewarm::all;
     CoremlSidecars loaded(load, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
-    SidecarRequest request = moss::transcribe_encoder_request(gguf.string(), window, &probed, &generated_load, {});
+    SidecarRequest request = moss::transcribe_encoder_request(gguf.string(), window, {}, &probed, &generated_load, {});
     pcm::generation::source_stat(gguf.string(), request.source);
     auto slot = loaded.add(request);
     CHECK(slot->spec().route == pcm::Route::generate, "the engine's request plans route generate");
@@ -2139,7 +2141,7 @@ void case_transcribe_encoder() {
     ::unsetenv("MOSS_COREML_COMPUTE_UNITS");
 
     CoremlSidecars sidecars(opts, m, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
-    const SidecarRequest absent = moss::transcribe_encoder_request(gguf.string(), window, nullptr, nullptr, {});
+    const SidecarRequest absent = moss::transcribe_encoder_request(gguf.string(), window, {}, nullptr, nullptr, {});
     CHECK(absent.stage == "encoder" && !absent.present && absent.minimal &&
               absent.path == (dir / "moss-transcribe-diarize-encoder.mlmodelc").string() &&
               absent.stage_default == pcm::ComputeUnits::all &&
@@ -2149,7 +2151,7 @@ void case_transcribe_encoder() {
     templated.available = true;
     templated.matched = true;
     templated.default_units = pcm::ComputeUnits::cpu_and_ane;
-    CHECK(moss::transcribe_encoder_request(gguf.string(), window, &templated, nullptr, {}).stage_default ==
+    CHECK(moss::transcribe_encoder_request(gguf.string(), window, {}, &templated, nullptr, {}).stage_default ==
               pcm::ComputeUnits::cpu_and_ane,
           "with no bundle, the template's default units are the stage's");
     const moss::TranscribeEncoderFit none = moss::transcribe_encoder_fit(sidecars, gguf.string(), window, 1000);
@@ -2159,7 +2161,7 @@ void case_transcribe_encoder() {
     const fs::path bundle = dir / "moss-transcribe-diarize-encoder.mlmodelc";
     const uint64_t weight_file = 4096;
     write_text(bundle / "weights" / "weight.bin", std::string(weight_file, 'w'));
-    const SidecarRequest present = moss::transcribe_encoder_request(gguf.string(), window, &templated, nullptr, {});
+    const SidecarRequest present = moss::transcribe_encoder_request(gguf.string(), window, {}, &templated, nullptr, {});
     CHECK(present.present && present.stage_default == pcm::ComputeUnits::all,
           "an adjacent bundle is present and keeps the default units all");
     CHECK(sidecars.plan(present).route == pcm::Route::prebuilt, "an adjacent bundle plans route prebuilt");
@@ -2217,7 +2219,7 @@ void case_transcribe_encoder() {
         smaller.memory.ane_compile_reserve_bytes = 1024;
         auto reserve_of = [&](const pcm::generation::Candidate * c) {
             CoremlSidecars s(opts, gated, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
-            return s.add(moss::transcribe_encoder_request(gguf.string(), window, c, &fake_load, {}))
+            return s.add(moss::transcribe_encoder_request(gguf.string(), window, {}, c, &fake_load, {}))
                 ->spec()
                 .ane_compile_reserve_bytes;
         };
@@ -2231,11 +2233,11 @@ void case_transcribe_encoder() {
         CoremlOptions load = opts;
         load.wait = CoremlOptions::Wait::none;
         CoremlSidecars deferred(load, gated, false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
-        auto held = deferred.add(moss::transcribe_encoder_request(gguf.string(), window, &validated, &fake_load, {}));
+        auto held = deferred.add(moss::transcribe_encoder_request(gguf.string(), window, {}, &validated, &fake_load, {}));
         deferred.start();
         // Its own manager: the same bundle in one manager would share the model.
         CoremlSidecars admitted(load, pcm::Manager::create(between), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
-        auto loaded = admitted.add(moss::transcribe_encoder_request(gguf.string(), window, nullptr, &fake_load, {}));
+        auto loaded = admitted.add(moss::transcribe_encoder_request(gguf.string(), window, {}, nullptr, &fake_load, {}));
         admitted.start();
         bool settled = false;
         for (int i = 0; i < 400 && !settled; ++i) {
@@ -2251,6 +2253,130 @@ void case_transcribe_encoder() {
     const moss::TranscribeEncoderFit unweighted = moss::transcribe_encoder_fit(sidecars, gguf.string(), window, parameters);
     CHECK(unweighted.route == pcm::Route::prebuilt && unweighted.weight_file_bytes == 0,
           "a bundle without a weight file reports none (the fit has no estimate for it)");
+    fs::remove_all(dir);
+}
+
+// The template's measured memory gates a cold load of an adjacent prebuilt
+// bundle of the template's network whether or not the library has the
+// generator: with it, the probe returns the matched template; without it
+// (no generator, iOS's default build), the probe returns an unavailable
+// candidate, and the engine's request still carries the measured memory.
+// The exporter's q8_0 bundle (weights/weight.bin 624,952,768 bytes, a 1.6x
+// reserve of 999,924,428) at a reading of 1,100 MiB is deferred in both, as
+// the measured reserve (1,586,495,488) requires.
+void case_transcribe_encoder_measured_admission() {
+    namespace moss = parakeet::moss::detail;
+    const moss::TranscribeEncoderWindow window{80, 3000, 375, 1024};
+    const moss::TranscribeEncoderShape shape{24, 1024, 4096, 16, 1500, 4, 1e-5f, 1e-6f};
+    const pcm::generation::TemplateMemory * measured = moss::transcribe_encoder_measured_memory(window, shape);
+    CHECK(measured != nullptr, "the template's network has measured memory");
+    if (measured == nullptr) return;
+
+    // The constants are the template's own.
+    {
+        std::ifstream in(std::string(PARAKEET_MOSS_TEMPLATE_DIR) + "/template.json");
+        const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+        CHECK(!j.is_discarded() && j.contains("match") && j.contains("memory"), "template.json parses");
+        if (j.is_discarded()) return;
+        const nlohmann::json & md = j["match"]["metadata"];
+        const nlohmann::json & mem = j["memory"];
+        auto i = [&](const char * key) { return md.value(key, -1); };
+        auto f = [&](const char * key) { return static_cast<float>(md.value(key, -1.0)); };
+        CHECK(window.n_mels == i("moss-transcribe.audio.n_mels") &&
+                  window.frames == i("moss-transcribe.audio.chunk_frames") &&
+                  window.width == i("moss-transcribe.text.embedding_length") &&
+                  shape.layers == i("moss-transcribe.encoder.block_count") &&
+                  shape.embd == i("moss-transcribe.encoder.embedding_length") &&
+                  shape.ff == i("moss-transcribe.encoder.feed_forward_length") &&
+                  shape.heads == i("moss-transcribe.encoder.attention.head_count") &&
+                  shape.ctx == i("moss-transcribe.encoder.context_length") &&
+                  shape.merge == i("moss-transcribe.adaptor.merge_size") &&
+                  window.tokens == shape.ctx / shape.merge &&
+                  shape.eps == f("moss-transcribe.encoder.attention.layer_norm_epsilon") &&
+                  shape.adaptor_eps == f("moss-transcribe.adaptor.layer_norm_epsilon"),
+              "the measured network is the template's match");
+        std::vector<pcm::ComputeUnits> units;
+        for (const nlohmann::json & v : mem["validated_for"]) {
+            const auto u = pcm::parse_compute_units(v.value("units", std::string()));
+            if (u && std::find(units.begin(), units.end(), *u) == units.end()) units.push_back(*u);
+        }
+        CHECK(measured->ane_compile_reserve_bytes &&
+                  *measured->ane_compile_reserve_bytes == mem.value("ane_compile_reserve_bytes", uint64_t(0)) &&
+                  measured->runtime_weight_bytes == mem.value("runtime_weight_bytes", uint64_t(0)) &&
+                  measured->validated_units == units,
+              "the measured reserve, weights and validated units are template.json's");
+    }
+    moss::TranscribeEncoderShape other = shape;
+    other.layers = 12;
+    CHECK(moss::transcribe_encoder_measured_memory(window, other) == nullptr,
+          "another encoder has no measured memory");
+
+    const fs::path dir = make_temp_dir("transcribe-admission");
+    const fs::path gguf = dir / "moss-transcribe-diarize-q8_0.gguf";
+    write_text(gguf, "not a gguf");
+    const fs::path weights = dir / "moss-transcribe-diarize-encoder.mlmodelc" / "weights" / "weight.bin";
+    fs::create_directories(weights.parent_path());
+    const uint64_t weight_file = 624952768;  // the exporter's q8_0 bundle, sparse here
+    std::ofstream(weights).close();
+    fs::resize_file(weights, weight_file);
+    const uint64_t file_reserve = static_cast<uint64_t>(1.6 * static_cast<double>(weight_file));
+    const uint64_t measured_reserve = *measured->ane_compile_reserve_bytes;
+    CHECK(file_reserve == 999924428 && measured_reserve == 1586495488, "the two reserves of the q8_0 bundle");
+
+    pcm::Config reading = fast_config();
+    reading.platform = pcm::Platform::macos;
+    reading.os = pcm::OsVersion{15, 7, 0};
+    reading.available_memory = [] { return uint64_t(1100) << 20; };  // 1,100 MiB: between the two reserves
+    CoremlOptions opts;
+    opts.wait = CoremlOptions::Wait::none;
+
+    pcm::generation::Candidate unprobed;  // what the probe returns without the generator
+    unprobed.template_id = moss::TRANSCRIBE_ENCODER_TEMPLATE;
+    pcm::generation::Candidate probed;    // and with it: the template matched
+    probed.template_id = moss::TRANSCRIBE_ENCODER_TEMPLATE;
+    probed.available = true;
+    probed.matched = true;
+    probed.memory = *measured;
+    struct Case {
+        const char * name;
+        const pcm::generation::Candidate * candidate;
+        moss::TranscribeEncoderShape shape;
+        bool deferred;
+    };
+    const Case cases[] = {
+        {"without the generator", &unprobed, shape, true},
+        {"with the generator", &probed, shape, true},
+        {"another encoder without the generator", &unprobed, other, false},
+    };
+    for (const Case & c : cases) {
+        // Its own manager: the same bundle in one manager would share the model.
+        CoremlSidecars sidecars(opts, pcm::Manager::create(reading), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        const SidecarRequest request =
+            moss::transcribe_encoder_request(gguf.string(), window, c.shape, c.candidate, &fake_load, {});
+        CHECK(request.present && sidecars.plan(request).route == pcm::Route::prebuilt,
+              (std::string(c.name) + ": the bundle plans route prebuilt").c_str());
+        auto slot = sidecars.add(request);
+        CHECK(slot->spec().ane_compile_reserve_bytes == (c.deferred ? measured_reserve : file_reserve),
+              (std::string(c.name) + ": the cold load's reserve").c_str());
+        sidecars.start();
+        const pcm::SlotState want = c.deferred ? pcm::SlotState::deferred_memory : pcm::SlotState::ready;
+        for (int n = 0; n < 400 && slot->state() != want; ++n) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(slot->state() == want,
+              (std::string(c.name) + (c.deferred ? ": deferred at 1,100 MiB" : ": admitted at 1,100 MiB")).c_str());
+    }
+
+    // A file-based reserve larger than the measured one is kept.
+    fs::resize_file(weights, uint64_t(1) << 30);
+    {
+        CoremlSidecars sidecars(opts, pcm::Manager::create(reading), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
+        auto slot = sidecars.add(moss::transcribe_encoder_request(gguf.string(), window, shape, &unprobed,
+                                                                  &fake_load, {}));
+        CHECK(slot->spec().ane_compile_reserve_bytes ==
+                  static_cast<uint64_t>(1.6 * static_cast<double>(uint64_t(1) << 30)),
+              "a larger file-based reserve is kept");
+    }
     fs::remove_all(dir);
 }
 
@@ -2275,6 +2401,7 @@ int main() {
     case_sortformer_aosc_diarizer_charge();
     case_coreml_verdicts_validated();
     case_transcribe_encoder();
+    case_transcribe_encoder_measured_admission();
 #if defined(QVAC_COREML_HAVE_GGML)
     case_generated_sidecar();
     case_diarizer_capacities();

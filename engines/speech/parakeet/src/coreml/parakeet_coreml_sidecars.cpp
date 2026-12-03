@@ -147,15 +147,28 @@ CoremlSidecars::~CoremlSidecars() = default;
 
 namespace {
 
-// A prebuilt bundle of a model whose template matched it compiles the same
-// network, so a cold load of it takes the compiler reserve measured for the
-// template when its units were validated (the larger of the two reserves is
-// kept); 0 otherwise.
-uint64_t measured_prebuilt_reserve(const SidecarRequest & request, pcm::ComputeUnits units) {
-    if (request.generated == nullptr || !request.generated->matched) return 0;
-    const std::vector<pcm::ComputeUnits> & validated = request.generated->memory.validated_units;
+// The compiler reserve measured for `memory` when its units were validated;
+// 0 otherwise.
+uint64_t validated_reserve(const pcm::generation::TemplateMemory & memory, pcm::ComputeUnits units) {
+    const std::vector<pcm::ComputeUnits> & validated = memory.validated_units;
     if (std::find(validated.begin(), validated.end(), units) == validated.end()) return 0;
-    return pcm::generation::ane_compile_reserve_bytes(request.generated->memory, units);
+    return pcm::generation::ane_compile_reserve_bytes(memory, units);
+}
+
+// A prebuilt bundle of a model whose template matched it, or whose network
+// the engine names in SidecarRequest::prebuilt_memory, compiles the measured
+// network, so a cold load of it takes the compiler reserve measured for it
+// when its units were validated (the larger of the reserves is kept); 0
+// otherwise.
+uint64_t measured_prebuilt_reserve(const SidecarRequest & request, pcm::ComputeUnits units) {
+    uint64_t reserve = 0;
+    if (request.generated != nullptr && request.generated->matched) {
+        reserve = validated_reserve(request.generated->memory, units);
+    }
+    if (request.prebuilt_memory != nullptr) {
+        reserve = std::max(reserve, validated_reserve(*request.prebuilt_memory, units));
+    }
+    return reserve;
 }
 
 pcm::PlanInput plan_input(const SidecarRequest & request, const pcm::Resolved & resolved, const pcm::Manager & m) {

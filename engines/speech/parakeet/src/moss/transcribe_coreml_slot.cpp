@@ -33,7 +33,37 @@ CoremlCharge generated_charge(const pcm::generation::TemplateMemory & memory, pc
     return c;
 }
 
+// The embedded template's network (template.json `match`) and its measured
+// `memory` constants that gate a cold load: the window, the shape, the units
+// in validated_for and ane_compile_reserve_bytes.
+constexpr TranscribeEncoderWindow TEMPLATE_WINDOW{80, 3000, 375, 1024};
+constexpr TranscribeEncoderShape TEMPLATE_SHAPE{24, 1024, 4096, 16, 1500, 4, 1e-5f, 1e-6f};
+constexpr uint64_t TEMPLATE_RUNTIME_WEIGHT_BYTES = 624952768;
+constexpr uint64_t TEMPLATE_ANE_COMPILE_RESERVE_BYTES = 1586495488;
+
+pcm::generation::TemplateMemory template_measured_memory() {
+    pcm::generation::TemplateMemory m;
+    m.weight_bin_size = TEMPLATE_RUNTIME_WEIGHT_BYTES;
+    m.runtime_weight_bytes = TEMPLATE_RUNTIME_WEIGHT_BYTES;
+    m.ane_compile_reserve_bytes = TEMPLATE_ANE_COMPILE_RESERVE_BYTES;
+    m.margin = 1.0;
+    m.validated_units = {pcm::ComputeUnits::all};
+    return m;
+}
+
 }  // namespace
+
+const pcm::generation::TemplateMemory * transcribe_encoder_measured_memory(const TranscribeEncoderWindow & window,
+                                                                         const TranscribeEncoderShape & shape) {
+    const TranscribeEncoderWindow & w = TEMPLATE_WINDOW;
+    const TranscribeEncoderShape & t = TEMPLATE_SHAPE;
+    const bool same = window.n_mels == w.n_mels && window.frames == w.frames && window.tokens == w.tokens &&
+                      window.width == w.width && shape.layers == t.layers && shape.embd == t.embd &&
+                      shape.ff == t.ff && shape.heads == t.heads && shape.ctx == t.ctx && shape.merge == t.merge &&
+                      shape.eps == t.eps && shape.adaptor_eps == t.adaptor_eps;
+    static const pcm::generation::TemplateMemory measured = template_measured_memory();
+    return same ? &measured : nullptr;
+}
 
 std::vector<int64_t> transcribe_encoder_geometry(const TranscribeEncoderWindow & window) {
     return sidecar_geometry(SidecarLoader::transcribe_encoder,
@@ -73,6 +103,7 @@ pcm::generation::Candidate probe_transcribe_encoder_template(const CoremlSidecar
 }
 
 SidecarRequest transcribe_encoder_request(const std::string & gguf_path, const TranscribeEncoderWindow & window,
+                                          const TranscribeEncoderShape & shape,
                                           const pcm::generation::Candidate * generated, pcm::LoadFn load_fn,
                                           const pcm::SourceStat & source) {
     SidecarRequest request;
@@ -89,6 +120,7 @@ SidecarRequest transcribe_encoder_request(const std::string & gguf_path, const T
     request.minimal = true;
     request.generated = generated;
     request.source = source;
+    if (request.present) request.prebuilt_memory = transcribe_encoder_measured_memory(window, shape);
     return request;
 }
 
@@ -103,7 +135,8 @@ TranscribeEncoderFit transcribe_encoder_fit(const CoremlSidecars & sidecars, con
         return fit;
     }
     const pcm::generation::Candidate candidate = probe_transcribe_encoder_template(sidecars, gguf_path);
-    const SidecarRequest request = transcribe_encoder_request(gguf_path, window, &candidate, nullptr, {});
+    // The shape only sets the admission reserve, which fit does not charge.
+    const SidecarRequest request = transcribe_encoder_request(gguf_path, window, {}, &candidate, nullptr, {});
     const pcm::Plan plan = sidecars.plan(request);
     fit.route = plan.route;
     const pcm::ComputeUnits units = resolved.units_or(request.stage_default);

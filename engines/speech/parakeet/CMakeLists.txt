@@ -650,9 +650,11 @@ if (PARAKEET_BUILD_TESTS)
             src/parakeet_coreml_path.cpp
             ${PARAKEET_COREML_RUNTIME_GLUE_SOURCES})
         target_compile_definitions(test-parakeet-coreml-route PRIVATE QVAC_COREML_NS=qvac_coreml_test
-            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates")
+            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates"
+            PARAKEET_MOSS_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-transcribe-enc-f3000")
         target_include_directories(test-parakeet-coreml-route PRIVATE
-            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include)
+            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
         target_compile_features(test-parakeet-coreml-route PRIVATE cxx_std_17)
         target_link_libraries(test-parakeet-coreml-route PRIVATE qvac-coreml-test-runtime)
         parakeet_apply_ccache(test-parakeet-coreml-route)

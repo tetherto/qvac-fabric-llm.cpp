@@ -326,9 +326,13 @@ ggml-only ones.
 A cold Neural Engine load waits until available memory reaches the
 artifact's compiler reserve (`deferred(memory)` in the status meanwhile). An
 adjacent sidecar takes the larger of 1.6 times its weight file and, when the
-GGUF matches the template and the template was validated for the resolved
-compute units, the template's measured `ane_compile_reserve_bytes`: the
-exporter's bundle compiles the same network as the generated one.
+model's encoder is the template's network and the template was validated for
+the resolved compute units, the template's measured
+`ane_compile_reserve_bytes`: the exporter's bundle compiles the same network
+as the generated one. The engine keeps that network's dimensions and these
+measured values in builds without the generator too
+(`PARAKEET_COREML_GENERATE=OFF`, the iOS default), so the bundle is admitted
+against the same reserve there.
 
 ### Memory validation
 
@@ -578,7 +582,8 @@ memory reading. `test-parakeet-coreml-route` checks the encoder slot's glue on
 the runtime with fake loaders: the `MOSS_COREML_*` variables, the slot
 request, the fit charge per route, and the compiler reserve of an adjacent
 sidecar (a cold load deferred at a reading between the default and the
-measured reserve).
+measured reserve, with and without the generator; the engine's copy of the
+measured values checked against `template.json`).
 `test-export-moss-transcribe-coreml` (Python; skips without `numpy` or
 `torch`) checks the exporter's PyTorch rebuild against an independent NumPy
 Whisper encoder and adaptor on tiny random weights, the sidecar name rule, and,
