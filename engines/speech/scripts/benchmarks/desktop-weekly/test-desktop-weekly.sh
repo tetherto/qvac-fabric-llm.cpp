@@ -468,6 +468,21 @@ check_ggml_source() {
   ok "GGML_PIN or GGML_BRANCH build another ggml from its own checkout, follow a moved pin, and a ggml build of another source is discarded"
 }
 
+check_engine_build_source() {
+  (
+    . "$HERE/lib.sh"
+    load_config
+    BUILDS_DIR="$TMP/engine-builds"
+    mkdir -p "$BUILDS_DIR/cpu/speech" "$BUILDS_DIR/cuda/speech"
+    echo "CMAKE_HOME_DIRECTORY:INTERNAL=$ENGINE_CHECKOUT" > "$BUILDS_DIR/cpu/speech/CMakeCache.txt"
+    echo "CMAKE_HOME_DIRECTORY:INTERNAL=$ENGINE_SRC" > "$BUILDS_DIR/cuda/speech/CMakeCache.txt"
+    discard_engine_build_of_another_source cpu; discard_engine_build_of_another_source cuda; discard_engine_build_of_another_source vulkan
+    [ ! -e "$BUILDS_DIR/cpu/speech" ] || { echo "an engine build of the checkout root was kept" >&2; exit 1; }
+    [ -f "$BUILDS_DIR/cuda/speech/CMakeCache.txt" ] || { echo "an engine build of the current source was discarded" >&2; exit 1; }
+  ) || fail "engine build source"
+  ok "an engine build configured from another source directory is discarded, one of the current source is kept"
+}
+
 check_gpu_lease() {
   (
     . "$HERE/weekly.sh"
@@ -725,6 +740,7 @@ main() {
   check_previous_and_prune
   check_default_source_layout
   check_ggml_source
+check_engine_build_source
   check_gpu_lease
   check_build_marker
   check_fetch_models_offline
