@@ -195,6 +195,25 @@ int64_t expected_warm_load_ms(s3gen_stage stage, int width, size_t functions, bo
     return 0;
 }
 
+// A null load, classified. Only a model whose interface this engine cannot
+// use is confirmed invalid (deterministic: a generated artifact is then
+// quarantined and regenerated once). The framework refusing a model is
+// transient with its NSError domain and code: an interrupted XPC connection,
+// a memory shortage or a busy compiler service look the same, a resource
+// code never counts against the artifact, and only the same failure in
+// another process makes it deterministic.
+pcm::Error load_error(const moss_coreml_load_error & e, const pcm::LoadRequest & req) {
+    const std::string what =
+        "chatterbox: cannot load Core ML " + req.stage + " " + req.artifact_path + " (" + req.function + ")";
+    if (e.kind == MOSS_COREML_LOAD_INTERFACE) {
+        return pcm::Error::deterministic(what + ": its inputs, outputs or state cannot be used");
+    }
+    if (e.kind == MOSS_COREML_LOAD_UNSUPPORTED) {
+        return pcm::Error::transient(what + ": this OS cannot load a multi-function model's functions");
+    }
+    return pcm::Error::transient(what + ": " + e.domain + " " + std::to_string(e.code), e.domain, e.code);
+}
+
 // The runtime's loader for every Chatterbox function (a plain function
 // pointer: it captures nothing; units arrive resolved in the request).
 // A generated artifact loads under the shared lease of its cache entry
@@ -208,12 +227,20 @@ pcm::LoadResult load_function(const pcm::LoadRequest & req) {
     pcm::LoadResult result;
     if (!pcm::generation::begin_load(req, result)) return result;
     const char * units = pcm::to_string(req.units);
-    moss_coreml_model * raw = req.function == "main"
-        ? moss_coreml_load(req.artifact_path.c_str(), units)
-        : moss_coreml_load_function(req.artifact_path.c_str(), units, req.function.c_str());
+    moss_coreml_load_error error{};
+    moss_coreml_model * raw = nullptr;
+    int64_t injected = 1;
+    if (coreml_test().fail_load_xpc.compare_exchange_strong(injected, 0)) {
+        // Test: the framework's interrupted-XPC refusal (NSXPCConnectionInterrupted).
+        error.kind = MOSS_COREML_LOAD_FRAMEWORK;
+        std::snprintf(error.domain, sizeof(error.domain), "%s", "NSCocoaErrorDomain");
+        error.code = 4097;
+    } else {
+        raw = moss_coreml_load_function_ex(req.artifact_path.c_str(), units,
+                                           req.function == "main" ? nullptr : req.function.c_str(), &error);
+    }
     if (raw == nullptr) {
-        result.error = pcm::Error::deterministic("chatterbox: cannot load Core ML " + req.stage + " " +
-                                                 req.artifact_path + " (" + req.function + ")");
+        result.error = load_error(error, req);
         pcm::generation::end_load(req, result);
         return result;
     }
@@ -240,25 +267,63 @@ std::optional<pcm::SourceStat> loaded_source_of(const std::string & real_path) {
     return it->second;
 }
 
+// The outcome of this process's latest S3Gen load through each path as the
+// caller named it (a symlink stays the name it was loaded through): the
+// identity of the file its weights were streamed from, or a failed load.
+// A generated sidecar set is bound to it (generation_source).
+struct load_outcome {
+    bool ok = false;
+    pcm::SourceStat stat;
+};
+std::map<std::string, load_outcome> & load_outcomes() {
+    static auto * table = new std::map<std::string, load_outcome>;
+    return *table;
+}
+
+std::optional<load_outcome> load_outcome_of(const std::string & path) {
+    std::lock_guard<std::mutex> lock(loaded_sources_mu());
+    auto it = load_outcomes().find(path);
+    if (it == load_outcomes().end()) return std::nullopt;
+    return it->second;
+}
+
+// The weights a set for `path` is bound to, as text: "unloaded" before any
+// load through the path, "failed" after a failed one, else the file identity.
+std::string bound_identity(const std::string & path) {
+    const std::optional<load_outcome> o = load_outcome_of(path);
+    if (!o) return "unloaded";
+    if (!o->ok) return "failed";
+    std::ostringstream id;
+    id << o->stat.path << '\n' << o->stat.dev << ':' << o->stat.ino << ':' << o->stat.size << ':' << o->stat.mtime_ns
+       << (o->stat.changed ? ":changed" : "");
+    return id.str();
+}
+
 bool same_file(const pcm::SourceStat & a, const pcm::SourceStat & b) {
     return a.path == b.path && a.size == b.size && a.mtime_ns == b.mtime_ns && a.ino == b.ino && a.dev == b.dev;
 }
 
 // PrepareFn of a generated stage: generation::prepare from the file this
-// process streamed the S3Gen weights from. Until the S3Gen loader has read
-// them (tts-cli makes its slots first), the job is re-queued with backoff; a
-// file other than the one the slot was made for (replaced since) fails with
-// source_changed, and the stage stays on ggml.
+// process streamed the S3Gen weights from. The set is made after the S3Gen
+// load it is bound to, so a source this process has not loaded (the load
+// failed) or a file other than that one (replaced since) fails at once with
+// source_changed, and the stage stays on ggml: a request never waits for a
+// load that will not come.
 pcm::PrepareResult prepare_generated(const pcm::PrepareRequest & req, pcm::PrepareContext & ctx) {
     const std::optional<pcm::SourceStat> loaded = loaded_source_of(req.source.path);
-    if (!loaded) {
-        pcm::PrepareResult wait;
-        wait.would_block = true;
-        return wait;
-    }
     pcm::PrepareRequest r = req;
-    if (loaded->changed || !same_file(*loaded, req.source)) r.source.changed = true;
+    if (!loaded || loaded->changed || !same_file(*loaded, req.source)) r.source.changed = true;
     return pcm::generation::prepare(r, ctx);
+}
+
+// LookupFn of a generated stage: the artifact the cache holds for the file
+// this process streamed the S3Gen weights from, by the same rule as
+// prepare_generated (a source this process has not loaded, or another file
+// at its path, never adopts a cached artifact).
+bool lookup_generated(const pcm::PrepareRequest & req, pcm::PrepareResult & out) {
+    const std::optional<pcm::SourceStat> loaded = loaded_source_of(req.source.path);
+    if (!loaded || loaded->changed || req.source.changed || !same_file(*loaded, req.source)) return false;
+    return pcm::generation::lookup(req, out);
 }
 
 // One prediction on neutral inputs right after the load, so a call's first
@@ -424,6 +489,7 @@ bool coreml_prebuilt_route(const std::string & s3gen_gguf, const CoremlOptions &
     if (s3gen_gguf.empty()) return false;
     const pcm::Resolved resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
     if (!resolved.enabled()) return false;
+    if (coreml_test().ignore_prebuilt.load()) return false;
     for (const char * suffix : STAGE_SUFFIXES) {
         if (::tts_cpp::detail::coreml_sidecar_exists(coreml_stage_path(s3gen_gguf, suffix))) return true;
     }
@@ -442,6 +508,13 @@ std::vector<std::string> coreml_template_ids(int stage) {
     return {};
 }
 
+uint64_t coreml_cfm_rollback_bytes(const std::vector<std::string> & functions) {
+    std::string names;
+    for (const std::string & f : functions) names += (names.empty() ? "" : ",") + f;
+    const std::vector<int> widths = coreml_buckets(names, COREML_CFM_PREFIX);
+    return widths.empty() ? 0 : (uint64_t) widths.back() * MEL_BINS * sizeof(float);
+}
+
 size_t coreml_resident_weight_copies(int stage, size_t functions, bool prewarm_all) {
     if ((s3gen_stage) stage != s3gen_stage::cfm || functions == 0) return functions == 0 ? 0 : 1;
     return prewarm_all ? functions : std::min(functions, COREML_RESIDENT_CAP);
@@ -452,6 +525,14 @@ struct s3gen_source_probe {
     std::string path;
     pcm::SourceStat before;
     bool ok = false;
+    bool recorded = false;
+    // A load that never reached coreml_s3gen_source_loaded (it threw)
+    // records a failed outcome for its path.
+    ~s3gen_source_probe() {
+        if (recorded || path.empty()) return;
+        std::lock_guard<std::mutex> lock(loaded_sources_mu());
+        load_outcomes()[path] = load_outcome{};
+    }
 #endif
 };
 
@@ -472,9 +553,14 @@ void coreml_s3gen_source_loaded(const std::shared_ptr<s3gen_source_probe> & befo
     pcm::SourceStat after;
     const bool ok = pcm::generation::source_stat_fd(weights_fd, before->path, after);
     pcm::SourceStat loaded = pcm::generation::loaded_source(before->before, before->ok, after, ok, before->path);
-    if (loaded.path.empty()) return;
     std::lock_guard<std::mutex> lock(loaded_sources_mu());
+    before->recorded = true;
+    if (loaded.path.empty()) {
+        load_outcomes()[before->path] = load_outcome{};
+        return;
+    }
     loaded_sources()[loaded.path] = loaded;
+    load_outcomes()[before->path] = load_outcome{true, loaded};
 #else
     (void) before;
     (void) weights_fd;
@@ -876,6 +962,11 @@ struct s3gen_sidecars::impl {
         std::vector<int> widths;                          // empty for HiFT
         std::map<int, std::shared_ptr<pcm::Slot>> slots;  // HiFT: key 0
         std::shared_ptr<pcm::ResidentPool> pool;
+        // A stage whose template was found but which plans no route (the
+        // units are not validated, the OS is below the template's floor, the
+        // template does not match, ...): its state and reason, for the status
+        // and the request groups' skipped_route_none.
+        std::optional<pcm::SlotStatus> none_status;
     };
 
     std::string gguf;
@@ -884,6 +975,13 @@ struct s3gen_sidecars::impl {
     std::shared_ptr<pcm::Manager> manager;
     s3gen_gguf_facts facts;
     stage_slots stages[S3GEN_STAGES];
+    // Every generation candidate (a stage that generates or would, but for
+    // its units) is suppressed for the resolved units.
+    bool generation_unvalidated = false;
+    // Some stage generates from the S3Gen weights; the set is bound to the
+    // load identity `bound` of its GGUF path (bound_identity).
+    bool generates = false;
+    std::string bound;
     mutable std::mutex mu;  // construction
     std::shared_ptr<pcm::Group> construction;
     std::atomic<bool> predicting{false};
@@ -891,6 +989,14 @@ struct s3gen_sidecars::impl {
     // to end_call()); each acquisition drops the first.
     std::mutex ahead_mu;
     std::deque<s3gen_call_shape> ahead;
+
+    std::vector<pcm::SlotStatus> none_statuses() const {
+        std::vector<pcm::SlotStatus> out;
+        for (const auto & st : stages) {
+            if (st.none_status) out.push_back(*st.none_status);
+        }
+        return out;
+    }
 
     std::vector<std::shared_ptr<pcm::Slot>> all_slots() const {
         std::vector<std::shared_ptr<pcm::Slot>> out;
@@ -901,13 +1007,16 @@ struct s3gen_sidecars::impl {
     }
 
     // HiFT plus, per multi-function stage, the widths with a non-stale warm
-    // hint on this host, the three most recently loaded.
+    // hint on this host, the three most recently loaded. A generated slot
+    // first adopts the artifact the cache holds for the loaded S3Gen weights,
+    // so its hint is read before anything is requested.
     std::vector<std::shared_ptr<pcm::Slot>> minimal_set() const {
         std::vector<std::shared_ptr<pcm::Slot>> out;
         for (const auto & entry : stages[(int) s3gen_stage::hift].slots) out.push_back(entry.second);
         for (s3gen_stage s : {s3gen_stage::encoder, s3gen_stage::cfm}) {
             std::vector<std::pair<int64_t, std::shared_ptr<pcm::Slot>>> hinted;
             for (const auto & entry : stages[(int) s].slots) {
+                entry.second->adopt_cached();
                 const auto hint = entry.second->hint();
                 if (hint && !hint->stale) hinted.emplace_back(entry.second->hint_mtime_ns(), entry.second);
             }
@@ -979,6 +1088,7 @@ struct s3gen_sidecars::impl {
             r.group = "construction";
             r.success = true;
             r.nothing_to_prepare = true;
+            r.skipped_route_none = none_statuses();
         }
         return pcm::to_json(with_discovery(std::move(r)));
     }
@@ -1069,7 +1179,8 @@ stage_plan plan_stage(const std::string & gguf, int s, const pcm::Resolved & r, 
     pcm::PlanInput in;
     in.coreml_built = true;
     in.generation_built = pcm::generation::built();
-    in.prebuilt_present = ::tts_cpp::detail::coreml_sidecar_exists(out.prebuilt_path);
+    in.prebuilt_present =
+        !coreml_test().ignore_prebuilt.load() && ::tts_cpp::detail::coreml_sidecar_exists(out.prebuilt_path);
     // Without a cache directory, or with generation off, nothing can be
     // generated: the GGUF is not opened.
     if (in.generation_built && !in.prebuilt_present && r.enabled() && !r.cache_dir.empty() &&
@@ -1103,16 +1214,15 @@ stage_plan plan_stage(const std::string & gguf, int s, const pcm::Resolved & r, 
 }
 
 // The identity a generated stage asks to be made from: the file this
-// process streamed the S3Gen weights from when it has, else the path's file
-// now (prepare_generated then waits for the S3Gen load and checks that it
-// read this same file).
+// process's latest S3Gen load through `gguf` streamed its weights from (a
+// symlink retargeted since keeps the file that was loaded). Without a
+// successful load through it, the path's file now marked changed, which
+// prepare refuses at once (source_changed).
 pcm::SourceStat generation_source(const std::string & gguf) {
+    if (std::optional<load_outcome> o = load_outcome_of(gguf); o && o->ok) return o->stat;
     pcm::SourceStat now;
-    const bool ok = pcm::generation::source_stat(gguf, now);
-    if (ok) {
-        if (std::optional<pcm::SourceStat> loaded = loaded_source_of(now.path)) return *loaded;
-    }
-    now.changed = !ok;
+    pcm::generation::source_stat(gguf, now);
+    now.changed = true;
     return now;
 }
 
@@ -1128,12 +1238,38 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
     p->units = p->resolved.units_or(pcm::ComputeUnits::cpu_and_ane);
     p->manager = pcm::Manager::instance();
     stage_plan plans[S3GEN_STAGES];
-    bool any = false;
+    bool any = false, candidate = false, unvalidated = true;
     for (int s = 0; s < S3GEN_STAGES; ++s) {
-        plans[s] = plan_stage(s3gen_gguf, s, p->resolved, p->units, *p->manager);
-        any = any || plans[s].plan.route != pcm::Route::none;
+        stage_plan & sp = plans[s];
+        sp = plan_stage(s3gen_gguf, s, p->resolved, p->units, *p->manager);
+        any = any || sp.plan.route != pcm::Route::none;
+        auto & st = p->stages[s];
+        if (sp.plan.route == pcm::Route::none && sp.candidate && sp.candidate->available) {
+            // The stage stays on ggml; its state says why.
+            pcm::SlotStatus none;
+            none.stage = STAGE_NAMES[s];
+            none.function = "main";
+            none.state = sp.plan.none_state;
+            none.reason = sp.plan.reason;
+            if (sp.plan.none_state == pcm::SlotState::no_template && !sp.candidate->reason.empty()) {
+                none.reason += ": " + sp.candidate->reason;
+            }
+            none.route = pcm::StatusRoute::none;
+            none.compute_units = pcm::to_string(p->units);
+            none.label = GGML_STAGE_BACKEND;
+            st.none_status = std::move(none);
+        }
+        const bool suppressed = sp.plan.route == pcm::Route::none && sp.plan.reason == pcm::kUnvalidatedUnits;
+        if (suppressed || sp.plan.route == pcm::Route::generate) {
+            candidate = true;
+            unvalidated = unvalidated && suppressed;
+        }
     }
-    if (!any) return nullptr;
+    p->generation_unvalidated = candidate && unvalidated;
+    bool reported = false;
+    for (const auto & st : p->stages) reported = reported || st.none_status.has_value();
+    // No route and nothing to report: Core ML plays no part for this GGUF.
+    if (!any && !reported) return nullptr;
     for (const std::string & w : p->resolved.warnings) std::fprintf(stderr, "chatterbox: %s\n", w.c_str());
 
     p->facts = s3gen_read_facts(s3gen_gguf);
@@ -1183,7 +1319,11 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
         } else if (pcm::units_include_ane(p->units)) {
             reserve = (uint64_t) (ANE_COMPILE_RESERVE_FACTOR * (double) file_bytes(st.path + WEIGHTS_FILE));
         }
-        if (st.generated && !source) source = generation_source(s3gen_gguf);
+        if (st.generated && !source) {
+            p->generates = true;
+            p->bound = bound_identity(s3gen_gguf);
+            source = generation_source(s3gen_gguf);
+        }
         for (const auto & [width, function] : functions) {
             pcm::SlotSpec spec;
             spec.engine = ENGINE_NAME;
@@ -1201,6 +1341,7 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
                 spec.tmpl = c.tmpl;
                 spec.prepare = pcm::generation::prepare_request(c, *source, p->resolved);
                 spec.prepare_fn = &prepare_generated;
+                spec.lookup_fn = &lookup_generated;
                 if (auto it = c.expected_warm_load_ms.find(function); it != c.expected_warm_load_ms.end()) {
                     spec.expected_warm_load_ms = it->second;
                 }
@@ -1216,7 +1357,7 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
     // serve) instead of silently running on ggml.
     bool present = false;
     for (const auto & st : p->stages) present = present || st.present;
-    if (!present) return nullptr;
+    if (!present && !reported) return nullptr;
     return std::shared_ptr<s3gen_sidecars>(new s3gen_sidecars(std::move(p)));
 }
 
@@ -1226,11 +1367,22 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::get(const std::string & s3gen_gg
     const pcm::Resolved resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
     if (!resolved.enabled()) return nullptr;
     const std::string key = set_key(s3gen_gguf, resolved);
+    const std::string bound = bound_identity(s3gen_gguf);
+    std::shared_ptr<s3gen_sidecars> dropped;  // released outside the lock
     std::lock_guard<std::mutex> lock(sets_mu());
     auto it = sets().find(key);
-    if (it != sets().end()) return it->second;
+    if (it != sets().end()) {
+        // A generated set serves only the weights it was made from: after
+        // the path's file was loaded again with other weights (or failed to
+        // load), it is dropped with its models.
+        if (!it->second->p_->generates || it->second->p_->bound == bound) return it->second;
+        dropped = std::move(it->second);
+        sets().erase(it);
+    }
     auto set = create(s3gen_gguf, options);
-    if (set) sets().emplace(key, set);
+    // A set made before any S3Gen load through the path cannot generate
+    // (nothing to bind to): the caller's own, never shared.
+    if (set && !(set->p_->generates && bound == "unloaded")) sets().emplace(key, set);
     return set;
 }
 
@@ -1249,12 +1401,14 @@ const s3gen_gguf_facts & s3gen_sidecars::facts() const { return p_->facts; }
 bool s3gen_sidecars::strict() const { return p_->resolved.strict(); }
 std::vector<int> s3gen_sidecars::buckets(s3gen_stage stage) const { return p_->stages[(int) stage].widths; }
 bool s3gen_sidecars::has(s3gen_stage stage) const { return !p_->stages[(int) stage].slots.empty(); }
+bool s3gen_sidecars::generates() const { return p_->generates; }
+bool s3gen_sidecars::needs_loaded_weights() const { return p_->generates && p_->bound == "unloaded"; }
 
 void s3gen_sidecars::start_construction(const std::atomic<bool> * cancel, bool defer_wait) {
     const auto scope = map_enum<pcm::Prewarm, CoremlOptions::Prewarm>(p_->resolved.prewarm);
     const auto requests = p_->group(scope, pcm::GroupKind::construction);
     const bool waited = p_->resolved.wait == pcm::Wait::construct;
-    auto group = p_->manager->issue_group(pcm::GroupKind::construction, requests, waited);
+    auto group = p_->manager->issue_group(pcm::GroupKind::construction, requests, waited, p_->none_statuses());
     {
         std::lock_guard<std::mutex> lock(p_->mu);
         p_->construction = group;
@@ -1404,7 +1558,8 @@ std::shared_ptr<S3genCoremlPlan> s3gen_sidecars::acquire(const s3gen_call_shape 
 }
 
 std::string s3gen_sidecars::prewarm(CoremlOptions::Prewarm scope, bool wait, const std::atomic<bool> * cancel) {
-    auto group = p_->manager->issue_group(pcm::GroupKind::prewarm, p_->group(scope, pcm::GroupKind::prewarm), wait);
+    auto group = p_->manager->issue_group(pcm::GroupKind::prewarm, p_->group(scope, pcm::GroupKind::prewarm), wait,
+                                          p_->none_statuses());
     return pcm::to_json(p_->with_discovery(wait ? group->wait(std::nullopt, cancel) : group->result()));
 }
 
@@ -1422,15 +1577,20 @@ bool s3gen_sidecars::wait(int64_t timeout_ms, const std::atomic<bool> * cancel) 
 
 std::string s3gen_sidecars::status_json() const {
     pcm::GenerationStatus generation;
-    generation.supported = pcm::generation::built() && p_->manager->platform() == pcm::Platform::macos;
+    generation.supported = pcm::generation::built() && p_->manager->platform() == pcm::Platform::macos &&
+                           pcm::os_at_least(p_->manager->os_version(), 15, 0);
     if (!generation.supported) {
         generation.reason = !pcm::generation::built() ? "build" : "os";
     } else if (p_->resolved.cache_dir.empty()) {
         generation.reason = "no_cache_dir";
+    } else if (p_->generation_unvalidated) {
+        generation.reason = pcm::kUnvalidatedUnits;
     }
     pcm::EngineStatus status = p_->manager->status(ENGINE_NAME, p_->resolved.cache_dir, p_->all_slots(), generation);
     const auto failures = p_->discovery_failures();
     status.stages.insert(status.stages.end(), failures.begin(), failures.end());
+    const auto suppressed = p_->none_statuses();
+    status.stages.insert(status.stages.end(), suppressed.begin(), suppressed.end());
     return with_construction(pcm::to_json(status), construction_json());
 }
 
@@ -1467,6 +1627,8 @@ const s3gen_gguf_facts & s3gen_sidecars::facts() const { return p_->facts; }
 bool s3gen_sidecars::strict() const { return false; }
 std::vector<int> s3gen_sidecars::buckets(s3gen_stage) const { return {}; }
 bool s3gen_sidecars::has(s3gen_stage) const { return false; }
+bool s3gen_sidecars::generates() const { return false; }
+bool s3gen_sidecars::needs_loaded_weights() const { return false; }
 void s3gen_sidecars::start_construction(const std::atomic<bool> *, bool) {}
 void s3gen_sidecars::wait_construction(const std::atomic<bool> *) {}
 bool s3gen_sidecars::waits_at_construction() const { return false; }
@@ -1516,6 +1678,7 @@ std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_
             c.load_bytes = pcm::generation::load_peak_bytes(m, units);
             c.resident_bytes =
                 pcm::generation::resident_bytes(m) + (copies > 1 ? (copies - 1) * m.runtime_weight_bytes : 0);
+            if ((s3gen_stage) s == s3gen_stage::cfm) c.resident_bytes += coreml_cfm_rollback_bytes(sp.candidate->functions);
             c.ane_reserve_bytes = pcm::generation::ane_compile_reserve_bytes(m, units);
             c.margin = m.margin > 0 ? m.margin : 1.25;
             c.validated =

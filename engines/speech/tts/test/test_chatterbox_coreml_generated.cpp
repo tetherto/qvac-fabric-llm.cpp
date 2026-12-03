@@ -3,11 +3,20 @@
 //   test-chatterbox-coreml-generated --twin GGUF [--twin GGUF ...]
 //       Fit's route and envelope for each GGUF (twins of the Chatterbox
 //       templates' reference manifests: each matches one stage's template)
-//       are the same on an empty cache directory, on one holding what a
-//       generation leaves behind and with non-stale and stale warm hints at
-//       the runtime's ids; the resident weight copies follow the prewarm
-//       scope. On macOS 15.7 or later with the generator, every twin plans
-//       the generated route and its charge is the template's.
+//       are the same on an empty cache directory, after a real publication
+//       of the template's artifact (the generator with the compile step
+//       replaced; the runtime's lookup finds it) and with fresh and stale
+//       warm hints at the runtime's ids; the resident weight copies follow
+//       the prewarm scope and CFM charges its rollback copy. On macOS 15.7
+//       or later with the generator, every twin plans the generated route
+//       and its charge is the template's. Also, without the Neural Engine:
+//       a new set on such a cache lists the three most recent hinted widths
+//       in its construction group; a stage suppressed for its compute units
+//       (or the OS) reports why; every template's OS floor is 15.7; the
+//       encoder matches only the reference layer-norm epsilon; a set is
+//       bound to the S3Gen load (a failed load ends its construction, a
+//       retargeted symlink keeps the loaded file, replaced weights make a
+//       new shared set); and a resource load failure keeps the artifact.
 //   test-chatterbox-coreml-generated --generated S3GEN.gguf [--t3 T3.gguf]
 //       Every encoder, CFM and HiFT function generated from the GGUF alone
 //       (no adjacent sidecar) into a fresh cache directory, with prewarm all
@@ -51,6 +60,8 @@
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -59,6 +70,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -152,39 +164,95 @@ std::string describe(const std::vector<cb::coreml_stage_charge> & charges) {
 #ifdef TTS_CPP_USE_COREML
 namespace pcm = QVAC_COREML_NS;
 
-// A cache holding what a generation leaves behind for `template_id`: an
-// artifact directory with a compiled-model placeholder, its memo and used
-// marker, and a warm hint for every function at the runtime's id.
-void populate_cache(const fs::path & cache, const std::string & template_id, const std::vector<std::string> & functions,
-                    const std::string & units, bool stale) {
-    const fs::path root = cache / "qvac-coreml-v1";
-    const fs::path artifact = root / "artifacts" / (template_id + ".0123456789abcdef0123456789abcdef");
-    fs::create_directories(artifact / "model.mlmodelc" / "weights");
-    std::ofstream(artifact / "artifact.json") << "{\"schema\":1,\"template_id\":\"" << template_id << "\"}\n";
-    fs::create_directories(root / "sources");
-    std::ofstream(root / "sources" / (template_id + ".memo.json")) << "{}\n";
-    fs::create_directories(root / "used");
-    std::ofstream(root / "used" / "0123456789abcdef0123456789abcdef") << "";
-    const auto m = pcm::Manager::instance();
-    for (const std::string & function : functions) {
-        const std::string path = pcm::detail::hint_path_for(cache.string(), m->host_id(),
-                                                             (artifact / "model.mlmodelc").string(), function, units,
-                                                             m->os_build());
-        pcm::detail::HintRecord rec;
-        rec.warm_load_ms = 150;
-        rec.cold_load_ms = 25000;
-        rec.last_ok = pcm::detail::iso8601_utc(pcm::detail::unix_now_s());
-        if (stale) rec.stale_until_s = pcm::detail::unix_now_s() + 365LL * 24 * 3600;
-        rec.artifact = (artifact / "model.mlmodelc").string();
-        fs::create_directories(fs::path(path).parent_path());
-        pcm::detail::write_hint(path, rec);
+struct quiet_context : pcm::PrepareContext {
+    void phase(pcm::PreparePhase) override {}
+    bool abandoned() const override { return false; }
+};
+
+// The compile step of a hermetic generation: the compiled bundle's files
+// without the Core ML compiler (the generated program and weights are real).
+std::string fake_compile(const std::string & package, const std::string & out) {
+    std::error_code ec;
+    fs::create_directories(fs::path(out) / "weights", ec);
+    fs::copy_file(fs::path(package) / "Data/com.apple.CoreML/weights/weight.bin", fs::path(out) / "weights/weight.bin",
+                  ec);
+    if (ec) return ec.message();
+    std::ofstream(fs::path(out) / "model.mil") << "hermetic program\n";
+    std::ofstream(fs::path(out) / "coremldata.bin") << "hermetic\n";
+    return {};
+}
+
+// Records `gguf` as the file this process streamed its S3Gen weights from,
+// as the S3Gen loader does.
+void mark_loaded(const std::string & gguf) {
+    const auto before = cb::coreml_s3gen_source_before(gguf);
+    const int fd = ::open(gguf.c_str(), O_RDONLY);
+    require(fd >= 0, "open " + gguf);
+    cb::coreml_s3gen_source_loaded(before, fd);
+    ::close(fd);
+}
+
+pcm::Resolved resolved_for(const fs::path & cache) {
+    pcm::Options ro;
+    ro.cache_dir = cache.string();
+    return pcm::resolve_coreml(ro, cb::COREML_ENV_PREFIX);
+}
+
+// What a generation of `template_id` from `gguf` publishes in `cache`: the
+// real pipeline (memo, digest, generated program and weights, publication)
+// with the compile step replaced.
+struct primed {
+    pcm::PrepareRequest request;
+    std::string artifact;  // .../model.mlmodelc
+    std::vector<std::string> functions;
+};
+
+std::optional<primed> prime_cache(const std::string & gguf, const std::string & template_id, const fs::path & cache) {
+    if (!pcm::generation::built()) return std::nullopt;
+    const pcm::Resolved r = resolved_for(cache);
+    for (pcm::generation::Candidate & c : pcm::generation::probe({template_id}, gguf, r)) {
+        if (!c.available || !c.matched) continue;
+        pcm::SourceStat source;
+        require(pcm::generation::source_stat(gguf, source), "source identity of " + gguf);
+        primed p;
+        p.request = pcm::generation::prepare_request(c, source, r);
+        p.functions = c.functions;
+        quiet_context ctx;
+        pcm::generation::set_compile_override(&fake_compile);
+        const pcm::PrepareResult res = pcm::generation::prepare(p.request, ctx);
+        pcm::generation::set_compile_override(nullptr);
+        require(res.error.ok() && !res.artifact_path.empty(),
+                "hermetic generation of " + template_id + ": " + res.error.message);
+        p.artifact = res.artifact_path;
+        return p;
     }
+    return std::nullopt;
+}
+
+// Writes the warm hint the runtime reads for `function` of the published
+// artifact, with the given file time (most recent first in the minimal set).
+void write_runtime_hint(const fs::path & cache, const primed & p, const std::string & function,
+                        const std::string & units, bool stale, int age_s) {
+    const auto m = pcm::Manager::instance();
+    const std::string path =
+        pcm::detail::hint_path_for(cache.string(), m->host_id(), p.artifact, function, units, m->os_build());
+    pcm::detail::HintRecord rec;
+    rec.warm_load_ms = 150;
+    rec.cold_load_ms = 25000;
+    rec.last_ok = pcm::detail::iso8601_utc(pcm::detail::unix_now_s());
+    if (stale) rec.stale_until_s = pcm::detail::unix_now_s() + 365LL * 24 * 3600;
+    rec.artifact = fs::canonical(p.artifact).string();
+    fs::create_directories(fs::path(path).parent_path());
+    require(pcm::detail::write_hint(path, rec), "write hint " + path);
+    fs::last_write_time(path, fs::file_time_type::clock::now() - std::chrono::seconds(age_s));
 }
 #endif
 
 // The generated route a twin of one template plans on this host: its stage
 // generates on macOS 15.7+ with the generator, and fit's verdict never reads
-// the cache.
+// the cache: it is the same before the template's artifact is published,
+// after a real publication (the runtime's lookup finds it), and with fresh
+// and stale warm hints at the runtime's ids for each of its functions.
 void fit_stable(const std::string & twin) {
     std::fprintf(stderr, "fit stability: %s\n", twin.c_str());
     temp_dir scratch("fit");
@@ -217,25 +285,28 @@ void fit_stable(const std::string & twin) {
         check(own == empty.envelope_bytes, "the envelope is the stage's resident part plus its transient");
     }
 
-    // A cache that holds this template's artifact and warm hints, non-stale
-    // and then stale, leaves the route and the charge unchanged.
+    // The template's artifact really published in the cache (the runtime's
+    // lookup finds it), then its warm hints, fresh and then stale: the route
+    // and the charge never change.
     for (const auto & c : empty_charges) {
         if (c.template_id.empty()) continue;
-        std::vector<std::string> functions;
-        if (c.stage == (int) cb::s3gen_stage::hift) {
-            functions = {"main"};
-        } else {
-            for (int f : {512, 640, 768, 896, 1024, 1280, 1536}) {
-                functions.push_back(c.stage == (int) cb::s3gen_stage::encoder ? "tokens_" + std::to_string(f / 2)
-                                                                                : "frames_" + std::to_string(f));
-            }
+        const std::optional<primed> p = prime_cache(twin, c.template_id, cache);
+        if (!p) {
+            check(c.route != "generate", "a matched template generates hermetically: " + c.template_id);
+            continue;
         }
+        pcm::PrepareResult hit;
+        check(pcm::generation::lookup(p->request, hit) && hit.artifact_path == p->artifact,
+              "the runtime's cache lookup finds the published " + c.template_id);
+        check(describe(cb::coreml_route_for_fit(twin, o)) == describe(empty) &&
+                  describe(cb::coreml_stage_charges(twin, o)) == describe(empty_charges),
+              "route and charges unchanged after publishing " + c.template_id);
         for (bool stale : {false, true}) {
-            populate_cache(cache, c.template_id, functions, c.units, stale);
+            for (const std::string & f : p->functions) write_runtime_hint(cache, *p, f, c.units, stale, 1);
             check(describe(cb::coreml_route_for_fit(twin, o)) == describe(empty) &&
                       describe(cb::coreml_stage_charges(twin, o)) == describe(empty_charges),
-                  std::string("route and charges unchanged with a generated artifact and ") +
-                      (stale ? "stale" : "non-stale") + " hints of " + c.template_id);
+                  std::string("route and charges unchanged with ") + (stale ? "stale" : "fresh") +
+                      " hints of every function of " + c.template_id);
         }
     }
 #else
@@ -271,6 +342,348 @@ void fit_stable(const std::string & twin) {
     check(cb::coreml_route_for_fit(twin, CoremlOptions{}).route == "none", "no cache directory, no generated route");
 }
 
+#if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
+using Json = nlohmann::json;
+
+std::vector<std::string> group_functions(const std::string & group_json, const std::string & stage) {
+    std::vector<std::string> out;
+    const Json group = Json::parse(group_json);  // named: the loop must not outlive it
+    for (const Json & s : group.at("slots")) {
+        if (s.at("stage").get<std::string>() == stage) out.push_back(s.at("function").get<std::string>());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// A new set on a cache an earlier process left behind (the published
+// artifact of the loaded weights, warm hints on four widths and a stale one
+// on the most recent): the construction group lists the three most recent
+// non-stale widths, read before anything was requested.
+void cached_minimal_set(const std::string & twin) {
+    if (!pcm::generation::built() || !pcm::os_at_least(pcm::Manager::instance()->os_version(), 15, 7)) return;
+    temp_dir scratch("minimal");
+    const fs::path cache = scratch.path / "cache";
+    fs::create_directories(cache);
+    CoremlOptions o;
+    o.cache_dir = cache.string();
+    const auto charges = cb::coreml_stage_charges(twin, o);
+    const cb::coreml_stage_charge * enc = nullptr;
+    for (const auto & c : charges) {
+        if (c.stage == (int) cb::s3gen_stage::encoder && c.route == "generate") enc = &c;
+    }
+    if (enc == nullptr) return;  // not the encoder's twin
+    std::fprintf(stderr, "cached minimal set: %s\n", twin.c_str());
+    const std::optional<primed> p = prime_cache(twin, enc->template_id, cache);
+    require(p && p->functions.size() >= 5, "a published encoder artifact");
+    std::vector<std::string> functions = p->functions;
+    for (size_t i = 0; i < 4; ++i) write_runtime_hint(cache, *p, functions[i], enc->units, false, 100 - (int) i * 10);
+    write_runtime_hint(cache, *p, functions[4], enc->units, true, 1);
+    std::vector<std::string> expected = {functions[1], functions[2], functions[3]};
+    std::sort(expected.begin(), expected.end());
+
+    mark_loaded(twin);
+    cb::coreml_test().hold_loads = true;
+    auto set = cb::s3gen_sidecars::create(twin, o);
+    require(set != nullptr, "a sidecar set on the encoder twin");
+    set->start_construction();
+    const std::string first_group = set->construction_json();
+    const std::vector<std::string> listed = group_functions(first_group, "encoder");
+    std::string text;
+    for (const auto & f : listed) text += f + " ";
+    const Json status = Json::parse(set->status_json());
+    if (listed != expected) std::fprintf(stderr, "  group: %s\n", first_group.c_str());
+    check(listed == expected, "the construction group holds the three most recent non-stale hinted widths: " + text);
+    bool cached = false;
+    for (const Json & st : status.at("stages")) cached = cached || st.at("route").get<std::string>() == "cached";
+    check(cached, "the encoder's slots adopted the cached artifact");
+    cb::coreml_test().hold_loads = false;
+    set.reset();
+}
+
+// Every Chatterbox template generates from macOS 15.7, the tested build: a
+// matched twin plans unsupported(os) on 15.6 and generates on 15.7, stage by
+// stage (the runtime's plan, with the host's OS replaced).
+void os_floor(const std::string & twin) {
+    if (!pcm::generation::built()) return;
+    temp_dir scratch("os");
+    const pcm::Resolved r = resolved_for(scratch.path / "cache");
+    for (int s = 0; s < cb::S3GEN_STAGES; ++s) {
+        for (const pcm::generation::Candidate & c : pcm::generation::probe(cb::coreml_template_ids(s), twin, r)) {
+            if (!c.available || !c.matched) continue;
+            pcm::PlanInput in;
+            in.coreml_built = true;
+            in.generation_built = true;
+            in.template_available = true;
+            in.template_matched = true;
+            in.validated_units = c.memory.validated_units;
+            in.multifunction_ane = c.multifunction_ane;
+            in.units = pcm::ComputeUnits::cpu_and_ane;
+            in.platform = pcm::Platform::macos;
+            in.os = pcm::OsVersion{15, 6, 0};
+            const pcm::Plan below = pcm::plan(in, r);
+            in.os = pcm::OsVersion{15, 7, 0};
+            const pcm::Plan at = pcm::plan(in, r);
+            check(below.route == pcm::Route::none && below.reason == "os" && at.route == pcm::Route::generate,
+                  c.template_id + ": unsupported(os) on macOS 15.6, generated on 15.7");
+        }
+    }
+}
+
+// The encoder's program bakes in the GGUF's layer-norm epsilon, so the
+// template matches only the reference value: the same twin with another
+// epsilon is no_template.
+void epsilon_match(const std::string & twin) {
+    if (!pcm::generation::built()) return;
+    temp_dir scratch("eps");
+    const pcm::Resolved r = resolved_for(scratch.path / "cache");
+    bool encoder = false;
+    for (const auto & c : pcm::generation::probe({"chatterbox-enc"}, twin, r)) encoder = encoder || c.matched;
+    if (!encoder) return;
+    const fs::path changed = scratch.path / "eps.gguf";
+    fs::copy_file(twin, changed);
+    std::string bytes;
+    {
+        std::ifstream in(changed, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const std::string key = "s3gen.layer_norm_eps";
+    const size_t at = bytes.find(key);
+    require(at != std::string::npos, "the twin records " + key);
+    uint32_t type = 0;
+    std::memcpy(&type, bytes.data() + at + key.size(), 4);
+    require(type == 6, key + " is a float32");  // GGUF_TYPE_FLOAT32
+    const float eps = 0.01f;
+    std::memcpy(&bytes[at + key.size() + 4], &eps, 4);
+    std::ofstream(changed, std::ios::binary | std::ios::trunc) << bytes;
+    bool matched = true;
+    std::string reason;
+    for (const auto & c : pcm::generation::probe({"chatterbox-enc"}, changed.string(), r)) {
+        matched = c.matched;
+        reason = c.reason;
+    }
+    check(!matched && reason.find(key) != std::string::npos,
+          "an encoder GGUF with another layer-norm epsilon does not match: " + reason);
+}
+
+// A generated CFM stage's resident charge holds, once, the rollback copy of
+// the initial noise its Core ML integration keeps ([80, widest frames]
+// float32), next to the template's resident part and its extra weight copies.
+void cfm_rollback_charge(const std::string & twin) {
+    temp_dir scratch("rollback");
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    const pcm::Resolved r = resolved_for(scratch.path / "cache");
+    for (const auto & c : cb::coreml_stage_charges(twin, o)) {
+        if (c.stage != (int) cb::s3gen_stage::cfm || c.route != "generate") continue;
+        for (const auto & cand : pcm::generation::probe({c.template_id}, twin, r)) {
+            if (!cand.matched) continue;
+            const uint64_t z0 = 80ull * 1536 * sizeof(float);
+            check(cb::coreml_cfm_rollback_bytes(cand.functions) == z0, "the rollback copy is [80, 1536] float32");
+            const uint64_t want = pcm::generation::resident_bytes(cand.memory) +
+                                  (cb::COREML_RESIDENT_CAP - 1) * cand.memory.runtime_weight_bytes + z0;
+            check(c.resident_bytes == want, c.template_id + " charges the rollback copy once: " +
+                                                std::to_string(c.resident_bytes) + " vs " + std::to_string(want));
+        }
+    }
+}
+
+// The twin whose HiFT stage generates on this host (one function, the
+// quickest to generate), or "".
+std::string hift_twin(const std::vector<std::string> & twins) {
+    if (!pcm::generation::built() || !pcm::os_at_least(pcm::Manager::instance()->os_version(), 15, 7)) return {};
+    temp_dir scratch("pick");
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    for (const std::string & t : twins) {
+        for (const auto & c : cb::coreml_stage_charges(t, o)) {
+            if (c.stage == (int) cb::s3gen_stage::hift && c.route == "generate") return t;
+        }
+    }
+    return {};
+}
+
+// Runs the construction group of `set` (wait = construct) on another thread
+// and gives it `seconds`; a group still waiting then is cancelled. Returns
+// the group's JSON, or "" when it did not finish in time.
+std::string construct_within(const std::shared_ptr<cb::s3gen_sidecars> & set, int seconds) {
+    std::atomic<bool> cancel{false}, done{false};
+    std::thread t([&] {
+        set->start_construction(&cancel);
+        done = true;
+    });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!done && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool finished = done.load();
+    cancel = true;
+    t.join();
+    return finished ? set->construction_json() : std::string();
+}
+
+CoremlOptions construct_all(const fs::path & cache) {
+    CoremlOptions o;
+    o.cache_dir = cache.string();
+    o.prewarm = CoremlOptions::Prewarm::all;
+    o.wait = CoremlOptions::Wait::construct;
+    return o;
+}
+
+// A generated set is bound to the S3Gen load it follows: after a failed
+// load its stages fail at once (the construction group ends instead of
+// waiting for weights that never come), and through a symlink retargeted
+// after the load it generates from the file that was loaded.
+void bound_to_load(const std::string & twin) {
+    std::fprintf(stderr, "bound to the S3Gen load: %s\n", twin.c_str());
+    temp_dir scratch("bound");
+    pcm::generation::set_compile_override(&fake_compile);
+
+    const fs::path failed = scratch.path / "failed" / "s3gen.gguf";
+    fs::create_directories(failed.parent_path());
+    fs::copy_file(twin, failed);
+    { const auto probe = cb::coreml_s3gen_source_before(failed.string()); }  // the load threw
+    auto set = cb::s3gen_sidecars::create(failed.string(), construct_all(scratch.path / "cache-failed"));
+    require(set != nullptr, "a set after a failed load");
+    std::string group = construct_within(set, 60);
+    check(!group.empty() && !Json::parse(group).at("success").get<bool>(),
+          "after a failed S3Gen load the construction group ends, failed");
+    set.reset();
+
+    const fs::path a = scratch.path / "a.gguf", b = scratch.path / "b.gguf", link = scratch.path / "link.gguf";
+    fs::copy_file(twin, a);
+    fs::copy_file(twin, b);
+    fs::create_symlink(a, link);
+    mark_loaded(link.string());
+    fs::remove(link);
+    fs::create_symlink(b, link);  // retargeted after the load
+    const fs::path cache = scratch.path / "cache-link";
+    set = cb::s3gen_sidecars::create(link.string(), construct_all(cache));
+    require(set != nullptr, "a set through the retargeted link");
+    group = construct_within(set, 120);
+    bool generated = false;
+    std::error_code ec;
+    for (const auto & e : fs::directory_iterator(cache / "qvac-coreml-v1" / "artifacts", ec)) {
+        generated = generated || fs::exists(e.path() / "model.mlmodelc" / "weights" / "weight.bin");
+    }
+    check(!group.empty() && generated && group.find("source_changed") == std::string::npos,
+          "through a symlink retargeted after the load, the loaded file is generated");
+    set.reset();
+    pcm::generation::set_compile_override(nullptr);
+}
+
+// The shared set of a path serves only the weights loaded through it: once
+// the path is loaded again from another file (other weights, same
+// geometry), get() makes a new set instead of returning the old one's
+// models.
+void rebound_on_replacement(const std::string & twin) {
+    std::fprintf(stderr, "replaced weights: %s\n", twin.c_str());
+    temp_dir scratch("replace");
+    const fs::path path = scratch.path / "s3gen.gguf";
+    fs::copy_file(twin, path);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    mark_loaded(path.string());
+    auto first = cb::s3gen_sidecars::get(path.string(), o);
+    require(first && first->generates(), "a generated shared set");
+    check(cb::s3gen_sidecars::get(path.string(), o) == first, "the same weights share the set");
+    // Other weights of the same geometry, atomically replacing the file.
+    const fs::path other = scratch.path / "other.gguf";
+    fs::copy_file(twin, other);
+    {
+        std::fstream f(other, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(-64, std::ios::end);
+        const char bytes[4] = {0x11, 0x22, 0x33, 0x44};
+        f.write(bytes, sizeof(bytes));
+    }
+    fs::rename(other, path);
+    mark_loaded(path.string());
+    auto second = cb::s3gen_sidecars::get(path.string(), o);
+    check(second && second != first && second->generates(),
+          "after the path was loaded from other weights, get() makes a new set");
+    first.reset();
+    second.reset();
+    cb::s3gen_sidecars::release_all();
+}
+
+// A resource failure of a load (the framework's interrupted XPC connection)
+// is transient: the published artifact stays where it is (no quarantine) and
+// the cache still finds it.
+void resource_failure_keeps_artifact(const std::string & twin) {
+    std::fprintf(stderr, "resource load failure: %s\n", twin.c_str());
+    temp_dir scratch("resource");
+    const fs::path cache = scratch.path / "cache";
+    std::string template_id;
+    for (const auto & c : cb::coreml_stage_charges(twin, construct_all(cache))) {
+        if (c.stage == (int) cb::s3gen_stage::hift) template_id = c.template_id;
+    }
+    const std::optional<primed> p = prime_cache(twin, template_id, cache);
+    require(p.has_value(), "a published HiFT artifact");
+    mark_loaded(twin);
+    pcm::generation::set_compile_override(&fake_compile);
+    auto set = cb::s3gen_sidecars::create(twin, construct_all(cache));
+    require(set != nullptr, "a set on the published artifact");
+    cb::coreml_test().fail_load_xpc = 1;
+    const std::string group = construct_within(set, 60);
+    cb::coreml_test().fail_load_xpc = 0;
+    std::error_code ec;
+    size_t quarantined = 0;
+    for (const auto & e : fs::directory_iterator(cache / "qvac-coreml-v1" / "quarantine", ec)) {
+        (void) e;
+        ++quarantined;
+    }
+    pcm::PrepareResult hit;
+    check(!group.empty() && group.find("transient") != std::string::npos, "the load failed transient");
+    check(quarantined == 0 && pcm::generation::lookup(p->request, hit) && hit.artifact_path == p->artifact,
+          "the publication stays usable after a resource failure");
+    set.reset();
+    pcm::generation::set_compile_override(nullptr);
+}
+
+// A twin whose stage would generate but for the resolved compute units: the
+// set still reports the stage, unsupported(unvalidated_units) (unsupported(os)
+// below the templates' OS floor), lists it in the construction group's
+// skipped_route_none, and the generation status says why nothing generates.
+void suppressed_status(const std::string & twin) {
+    CoremlOptions base;
+    temp_dir scratch("suppressed");
+    base.cache_dir = (scratch.path / "cache").string();
+    int stage = -1;
+    for (const auto & c : cb::coreml_stage_charges(twin, base)) {
+        if (c.route == "generate" || c.reason == "os") stage = c.stage;
+    }
+    if (stage < 0) return;  // nothing to suppress on this host or build
+    const std::string name = cb::to_string((cb::s3gen_stage) stage);
+    const bool os_ok = pcm::os_at_least(pcm::Manager::instance()->os_version(), 15, 7);
+    for (const char * units : {"all", "cpu_only"}) {
+        CoremlOptions o = base;
+        o.compute_units = std::string(units);
+        auto set = cb::s3gen_sidecars::create(twin, o);
+        check(set != nullptr, std::string("a set reports the suppressed stage with units ") + units);
+        if (!set) continue;
+        set->start_construction();
+        const Json status = Json::parse(set->status_json());
+        const std::string want = os_ok ? "unsupported(unvalidated_units)" : "unsupported(os)";
+        bool listed = false;
+        for (const Json & st : status.at("stages")) {
+            if (st.at("stage").get<std::string>() == name) {
+                listed = st.at("state").get<std::string>() == want && st.at("route").get<std::string>() == "none";
+            }
+        }
+        check(listed, name + " reports " + want + " with units " + units);
+        if (!listed) std::fprintf(stderr, "  status: %s\n", status.dump().c_str());
+        if (os_ok) {
+            check(status.at("generation").at("reason") == "unvalidated_units",
+                  std::string("generation.reason is unvalidated_units with units ") + units);
+        }
+        const Json group = Json::parse(set->construction_json());
+        bool skipped = false;
+        for (const Json & st : group.at("skipped_route_none")) {
+            skipped = skipped || (st.at("stage").get<std::string>() == name && st.at("state").get<std::string>() == want);
+        }
+        check(skipped && group.at("success").get<bool>(),
+              "the construction group lists the suppressed " + name + " in skipped_route_none");
+    }
+}
+#endif
+
 int hermetic(const std::vector<std::string> & twins) {
     unset_coreml_env();
     check_template_ids();
@@ -280,6 +693,18 @@ int hermetic(const std::vector<std::string> & twins) {
         ++g_failures;
     }
     for (const std::string & t : twins) fit_stable(t);
+#if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
+    for (const std::string & t : twins) cached_minimal_set(t);
+    for (const std::string & t : twins) suppressed_status(t);
+    for (const std::string & t : twins) os_floor(t);
+    for (const std::string & t : twins) cfm_rollback_charge(t);
+    for (const std::string & t : twins) epsilon_match(t);
+    if (const std::string h = hift_twin(twins); !h.empty()) {
+        bound_to_load(h);
+        rebound_on_replacement(h);
+        resource_failure_keeps_artifact(h);
+    }
+#endif
     if (g_failures) {
         std::fprintf(stderr, "test-chatterbox-coreml-generated: %d failure(s)\n", g_failures);
         return 1;
@@ -291,8 +716,6 @@ int hermetic(const std::vector<std::string> & twins) {
 // ---------------------------------------------------------------- device --
 
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
-using Json = nlohmann::json;
-
 // Skips (77) unless this build and host can generate the multifunction
 // templates (macOS 15.7, the generator).
 std::optional<int> skip_unless_generation() {
@@ -413,19 +836,52 @@ void near_budget(const std::string & t3, const std::string & s3gen, const fs::pa
     require(roomy.fits && roomy.coreml.disabled_reason.empty() && roomy.coreml.fits,
             "a budget above the Core ML-inclusive projection keeps Core ML");
 
+    // Without a generated route the budget plays no part: use = off and
+    // generate = never keep today's ggml verdict under any budget.
+    for (const char * how : {"use = off", "generate = never"}) {
+        tts_cpp::chatterbox::FitOptions g = fit;
+        g.coreml = CoremlOptions{};
+        g.coreml.cache_dir = cache.string();
+        if (std::string(how) == "use = off") g.coreml.use = CoremlOptions::Use::off;
+        else g.coreml.generate = CoremlOptions::Generate::never;
+        const tts_cpp::FitResult unbudgeted = tts_cpp::chatterbox::fit_params(g);
+        g.coreml.memory_budget_bytes = 1 << 20;
+        const tts_cpp::FitResult tight = tts_cpp::chatterbox::fit_params(g);
+        std::printf("[fit] %s with a 1 MiB budget: %s (without: %s)\n", how, tight.reason.c_str(),
+                    unbudgeted.reason.c_str());
+        require(unbudgeted.fits && tight.fits && tight.coreml.route == "none" && tight.coreml.disabled_reason.empty(),
+                std::string(how) + ": a budget does not touch the ggml verdict");
+    }
+
     tts_cpp::chatterbox::EngineOptions e;
     e.t3_gguf_path = t3;
     e.s3gen_gguf_path = s3gen;
     e.n_gpu_layers = 99;
     e.coreml.cache_dir = cache.string();
     e.coreml.memory_budget_bytes = (int64_t) (required + plain.coreml.bytes / 2);
+    cb::coreml_test().tracing = true;
+    cb::coreml_test().clear_events();
+    auto probed = [] {
+        const auto ev = cb::coreml_test().events();
+        return std::count(ev.begin(), ev.end(), std::string("engine fit probe"));
+    };
     {
         tts_cpp::chatterbox::Engine engine(e);
         const Json status = Json::parse(engine.coreml_status());
         std::printf("[fit] near-budget Engine status: %s\n", status.dump().c_str());
         require(!status.contains("stages") || status.at("stages").empty(), "the degraded Engine has no sidecar slots");
+        require(probed() == 1, "an Engine with a budget on the generated route measures fit once");
     }
     s3gen_unload();
+    // A budget without a generated route measures nothing.
+    cb::coreml_test().clear_events();
+    e.coreml.use = CoremlOptions::Use::off;
+    {
+        tts_cpp::chatterbox::Engine engine(e);
+        require(probed() == 0, "an Engine with a budget and no generated route measures no fit");
+    }
+    s3gen_unload();
+    cb::coreml_test().tracing = false;
 }
 
 int generated_fixture(const std::string & gguf, const std::string & t3) {
@@ -449,6 +905,18 @@ int generated_fixture(const std::string & gguf, const std::string & t3) {
     std::printf("[generate] fit route %s, envelope %.1f MiB%s\n", route.route.c_str(), mib(route.envelope_bytes),
                 route.validated ? " (validated)" : "");
     require(route.route == "generate", "every stage of the GGUF plans the generated route");
+    // The public fit verdict before anything is generated (with a T3).
+    auto public_fit = [&] {
+        tts_cpp::chatterbox::FitOptions f;
+        f.t3_gguf_path = t3;
+        f.s3gen_gguf_path = source;
+        f.n_gpu_layers = 99;
+        f.coreml = o;
+        const tts_cpp::FitResult r = tts_cpp::chatterbox::fit_params(f);
+        return r.reason + "|" + r.coreml.route + "|" + std::to_string(r.coreml.bytes) + "|" +
+               (r.coreml.validated ? "validated" : "") + "|" + r.coreml.disabled_reason;
+    };
+    const std::string fit_before = t3.empty() ? std::string() : public_fit();
     const auto t0 = std::chrono::steady_clock::now();
     auto set = cb::s3gen_sidecars::create(source, o);
     require(set != nullptr, "a sidecar set for the generated route");
@@ -475,6 +943,23 @@ int generated_fixture(const std::string & gguf, const std::string & t3) {
                 slots, secs);
     std::printf("  construction: %s\n", set->construction_json().c_str());
     require(slots == 15 && ready == slots, "all 15 functions generated, compiled and loaded");
+    if (!t3.empty()) {
+        // The same verdict and charge after the publication with the real
+        // warm hints this run wrote, and with every hint stale.
+        const std::string after = public_fit();
+        std::printf("[fit] before %s, after %s\n", fit_before.c_str(), after.c_str());
+        require(after == fit_before, "fit is the same after the generation, with fresh hints");
+        int rewritten = 0;
+        std::error_code ec;
+        for (const auto & h : fs::recursive_directory_iterator(cache / "qvac-coreml-v1" / "hints", ec)) {
+            if (h.path().extension() != ".json") continue;
+            std::optional<pcm::detail::HintRecord> rec = pcm::detail::read_hint(h.path().string());
+            if (!rec) continue;
+            rec->stale_until_s = pcm::detail::unix_now_s() + 365LL * 24 * 3600;
+            rewritten += pcm::detail::write_hint(h.path().string(), *rec) ? 1 : 0;
+        }
+        require(rewritten >= 15 && public_fit() == fit_before, "fit is the same with every hint stale");
+    }
     for (int s = 0; s < cb::S3GEN_STAGES; ++s) {
         require(!artifacts[s].empty() && fs::exists(fs::path(artifacts[s]) / "weights" / "weight.bin"),
                 std::string("the generated ") + cb::to_string((cb::s3gen_stage) s) + " artifact");

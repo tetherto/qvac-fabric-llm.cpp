@@ -127,7 +127,8 @@ coreml_fit_route coreml_route_for_fit(const std::string & s3gen_gguf, const Core
 // each phase to its own constant): its template, function count and units,
 // the prepare transient (generation_peak_bytes + 8 MiB + compile_peak_bytes),
 // the load-and-warm transient for its units, the resident part (weights times
-// coreml_resident_weight_copies, twice the functions' I/O, state, workspace),
+// coreml_resident_weight_copies, twice the functions' I/O, state, workspace,
+// and for CFM the rollback copy of coreml_cfm_rollback_bytes),
 // the template's margin and the cold Neural Engine load's memory reserve.
 struct coreml_stage_charge {
     int stage = 0;
@@ -148,6 +149,12 @@ std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_
 // own copy, so CFM charges min(functions, COREML_RESIDENT_CAP), or every
 // function with prewarm all.
 size_t coreml_resident_weight_copies(int stage, size_t functions, bool prewarm_all);
+
+// The CFM integration's rollback copy of its initial noise while it runs on
+// Core ML (cfm_integrate): one [80, frames] float32 plane at the widest
+// width the CFM functions take, charged once to a generated CFM stage.
+constexpr int MEL_BINS = 80;
+uint64_t coreml_cfm_rollback_bytes(const std::vector<std::string> & functions);
 
 // The S3Gen loader's record of the file it streamed the weights from, so a
 // generated sidecar is made only from that file: the path's identity before
@@ -277,6 +284,14 @@ public:
     std::vector<int> buckets(s3gen_stage stage) const;
     // A slot exists for the stage (its sidecar is present and listed).
     bool has(s3gen_stage stage) const;
+    // Some stage is generated from the S3Gen weights. Such a set is bound to
+    // this process's latest S3Gen load through its GGUF path: made before
+    // that load it generates nothing (make it again once the weights are
+    // loaded), after a failed load its generated stages fail at once, and
+    // get() drops it when the path is loaded again from other weights.
+    bool generates() const;
+    // generates() and made before any S3Gen load through its path.
+    bool needs_loaded_weights() const;
 
     // Issues the construction group for the resolved prewarm scope: nothing
     // (none), the minimal set (minimal, predicted: HiFT plus the encoder and
@@ -434,6 +449,14 @@ struct coreml_test_hooks {
     // The next prediction of this stage fails once (-1: none; else an
     // s3gen_stage value).
     std::atomic<int> fail_stage{-1};
+    // 1: the next sidecar function load fails as the framework reports an
+    // interrupted XPC connection (a resource failure), once.
+    std::atomic<int64_t> fail_load_xpc{0};
+    // Development (--coreml-ignore-prebuilt): every stage plans as if no
+    // prebuilt sidecar sat next to the S3Gen GGUF, in fit and in synthesis
+    // alike, so a benchmark measures the generated route beside the
+    // exporter's own sidecars.
+    std::atomic<bool> ignore_prebuilt{false};
     // While `tracing` (below), loads started, as "<stage>/<function>", in
     // order. Nothing is recorded otherwise.
     std::vector<std::string> loads() const;
