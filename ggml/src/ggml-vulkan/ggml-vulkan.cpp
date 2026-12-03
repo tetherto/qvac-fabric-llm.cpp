@@ -12369,8 +12369,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // flipped coopmat1 path reads K/V rows with 16-byte loads
         const bool kv_16b = use_dequant_kv ||
             (((uintptr_t)k->data | (uintptr_t)v->data | nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff) % 16) == 0;
-        // kv_rows read through the lists: the flipped kernel reads K/V only densely
-        if (!aligned || use_sparse || (kv_rows && !use_dequant_kv) || gqa_ratio != 1 || !kv_16b) {
+        // kv_rows read through the lists: the flipped kernel reads K/V only densely; it also has no indexed bias
+        if (!aligned || use_sparse || (kv_rows && !use_dequant_kv) || gqa_ratio != 1 || !kv_16b || has_bias) {
             tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, false);
             alignment = tuning_params.block_cols;
             aligned = fa_aligned(tuning_params);
