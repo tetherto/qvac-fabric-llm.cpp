@@ -2906,12 +2906,13 @@ static void ggml_cuda_mul_mat_cublas_full_f32(ggml_backend_cuda_context & ctx, c
 }
 
 // the type cuBLAS multiplies in, dst is the MUL_MAT node
-static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int device) {
+    const int cc = ggml_cuda_info().devices[device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+        if (ggml_cuda_info().devices[device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
@@ -2952,8 +2953,7 @@ static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0,
 }
 
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const ggml_type compute_type = ggml_cuda_mul_mat_cublas_compute_type(src0, src1, dst, cc);
+    const ggml_type compute_type = ggml_cuda_mul_mat_cublas_compute_type(src0, src1, dst, ctx.device);
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
@@ -3037,7 +3037,7 @@ bool ggml_cuda_should_fuse_mul_mat_cublas_bias(const ggml_tensor * mm, const ggm
         return false;
     }
 
-    return ggml_cuda_mul_mat_cublas_compute_type(src0, src1, mm, cc) == GGML_TYPE_F16 &&
+    return ggml_cuda_mul_mat_cublas_compute_type(src0, src1, mm, ggml_cuda_get_device()) == GGML_TYPE_F16 &&
            !ggml_cuda_cublas_f16_prefers_f32_output(cc);
 }
 
