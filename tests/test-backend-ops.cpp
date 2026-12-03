@@ -10743,17 +10743,22 @@ struct test_rope_flux : public test_case {
     const std::array<int64_t, 4> ne;
     const bool with_pe;
     const bool permuted;
+    const bool split_half;
 
     std::string vars() override {
-        return VARS_TO_STR3(ne, with_pe, permuted);
+        return VARS_TO_STR4(ne, with_pe, permuted, split_half);
     }
 
-    test_rope_flux(std::array<int64_t, 4> ne = {64, 3, 17, 2}, bool with_pe = true, bool permuted = false)
-        : ne(ne), with_pe(with_pe), permuted(permuted) {}
+    test_rope_flux(std::array<int64_t, 4> ne = {64, 3, 17, 2}, bool with_pe = true, bool permuted = false, bool split_half = false)
+        : ne(ne), with_pe(with_pe), permuted(permuted), split_half(split_half) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x;
-        if (permuted) {
+        if (permuted && split_half) {
+            ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[1], ne[0], ne[2], ne[3]);
+            ggml_set_name(storage, "x_storage");
+            x = ggml_permute(ctx, storage, 1, 0, 2, 3);
+        } else if (permuted) {
             ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[2], ne[1], ne[3]);
             ggml_set_name(storage, "x_storage");
             x = ggml_permute(ctx, storage, 0, 2, 1, 3);
@@ -10764,11 +10769,13 @@ struct test_rope_flux : public test_case {
 
         ggml_tensor * pe = nullptr;
         if (with_pe) {
-            pe = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, ne[0] / 2, ne[2]);
+            pe = permuted && split_half ?
+                ggml_permute(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0] / 2, ne[2], 2, 2), 2, 3, 0, 1) :
+                ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, ne[0] / 2, ne[2]);
             ggml_set_name(pe, "pe");
         }
 
-        ggml_tensor * out = ggml_rope_flux(ctx, x, pe);
+        ggml_tensor * out = ggml_rope_flux_ext(ctx, x, pe, split_half);
         ggml_set_name(out, "out");
         return out;
     }
@@ -20524,9 +20531,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (bool permuted : {false, true}) {
             test_cases.emplace_back(new test_rope_flux({64,  3,  17, 2}, with_pe, permuted));
             test_cases.emplace_back(new test_rope_flux({128, 24, 33, 1}, with_pe, permuted));
+            test_cases.emplace_back(new test_rope_flux({64, 3, 17, 2}, with_pe, permuted, true));
+            test_cases.emplace_back(new test_rope_flux({128, 24, 33, 1}, with_pe, permuted, true));
         }
     }
     test_cases.emplace_back(new test_rope_flux({2, 1, 1, 1}, true, false));
+    test_cases.emplace_back(new test_rope_flux({2, 1, 1, 1}, true, false, true));
 
     // FWHT tests
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 128));
