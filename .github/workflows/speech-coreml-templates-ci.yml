@@ -24,6 +24,8 @@ on:
       - 'engines/speech/*/coreml-templates/**'
       - 'engines/speech/*/scripts/export-*-coreml.py'
       - 'engines/speech/*/scripts/**/export-*-coreml.py'
+      - 'engines/speech/tts/scripts/chatterbox_coreml_models.py'
+      - 'engines/speech/tts/coreml-provided/**'
       - 'engines/speech/parakeet/scripts/requirements-coreml.txt'
       - '.github/workflows/speech-coreml-templates-ci.yml'
   pull_request:
@@ -32,6 +34,8 @@ on:
       - 'engines/speech/*/coreml-templates/**'
       - 'engines/speech/*/scripts/export-*-coreml.py'
       - 'engines/speech/*/scripts/**/export-*-coreml.py'
+      - 'engines/speech/tts/scripts/chatterbox_coreml_models.py'
+      - 'engines/speech/tts/coreml-provided/**'
       - 'engines/speech/parakeet/scripts/requirements-coreml.txt'
       - '.github/workflows/speech-coreml-templates-ci.yml'
   workflow_dispatch:
@@ -158,6 +162,33 @@ jobs:
             --template-dir parakeet/coreml-templates/sortformer-diar-f410 \
             --quant-types q8_0,q4_0 --json template-gates-sortformer.json
 
+      # The Chatterbox encoder and CFM recipes also accept q5_0 and q4_0 (the
+      # S3Gen converter's other block types): twin Q of each holds q4_0 on every
+      # tensor that admits it (31 encoder, 350 CFM tensors), checked from the
+      # types the twin really holds.
+      - name: Cross-seed gate, Chatterbox encoder and CFM twin Q in q4_0
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
+            --template-dir tts/coreml-templates/chatterbox-enc \
+            --template-dir tts/coreml-templates/chatterbox-cfm-b1 \
+            --template-dir tts/coreml-templates/chatterbox-cfm-b2 \
+            --quant-types q4_0 --json template-gates-chatterbox-q4.json
+          python3 - template-gates-chatterbox-q4.json <<'PY'
+          import json, re, sys
+          want = {"chatterbox-enc": 31, "chatterbox-cfm-b1": 350, "chatterbox-cfm-b2": 350}
+          seen = {}
+          for r in json.load(open(sys.argv[1])):
+              if r.get("twin") != "Q":
+                  continue
+              held = dict((t, int(n)) for t, n in re.findall(r"(\w+) x(\d+)", r.get("verified_types", "")))
+              print(r["template"], r.get("verified_types"))
+              seen[r["template"]] = held.get("q4_0", 0) == want[r["template"]] and "q8_0" not in held
+          sys.exit(0 if seen == {k: True for k in want} else 1)
+          PY
+
       - name: Generator tripwire (golden.txt)
         run: python3 -B coreml/python/golden.py check --tool "$QVAC_COREML_TOOL"
 
@@ -169,5 +200,6 @@ jobs:
           path: |
             engines/speech/template-gates.json
             engines/speech/template-gates-sortformer.json
+            engines/speech/template-gates-chatterbox-q4.json
             engines/speech/template-py.log
           if-no-files-found: ignore

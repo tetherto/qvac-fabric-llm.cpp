@@ -692,9 +692,12 @@ jobs:
           "$py" coreml/python/coreml_template.py --tool build/qvac-coreml-tool real --gguf "$mtl" \
             --template-dir tts/coreml-templates/chatterbox-enc --template-dir tts/coreml-templates/chatterbox-cfm-b2 \
             --template-dir tts/coreml-templates/chatterbox-mtl-hift-w128
-          for gguf in "$turbo" "$mtl"; do
-            ./build/test-chatterbox-coreml-generated --generated "$gguf"
-          done
+          # Turbo with its T3: fit near the budget, the budget without a
+          # generated route, the Engine's fit probe, and the public fit verdict
+          # before and after the generation, with fresh and stale hints.
+          ./build/test-chatterbox-coreml-generated --generated "$turbo" \
+            --t3 chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf
+          ./build/test-chatterbox-coreml-generated --generated "$mtl"
           # tts-cli with --coreml-wait construct on the generated route (the
           # Turbo GGUFs alone in a directory, an empty cache, HiFT in the
           # construction group): the group must succeed with HiFT generated
@@ -719,6 +722,33 @@ jobs:
           ok = ok and all(e["route"] == "generated" and e["state"] == "ready" for e in hift)
           sys.exit(0 if ok else 1)
           PY
+          # chatterbox-fit-params with no Core ML option projects the route
+          # tts-cli takes with none (the same default cache directory): the
+          # generated one, with both verdicts in its JSON.
+          ./build/chatterbox-fit-params --t3 chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf \
+            --s3gen "$cli/g/chatterbox-s3gen-q8_0.gguf" --n-gpu-layers 99 --json > "$cli/fit.json" || true
+          python3 - "$cli/fit.json" <<'PY'
+          import json, sys
+          f = json.load(open(sys.argv[1]))
+          print("fit:", f["reason"], f["coreml"], f["ggmlOnly"])
+          sys.exit(0 if f["coreml"]["route"] == "generate" and f["coreml"]["bytes"] > 0 else 1)
+          PY
+          # tts-cli on speech tokens alone (no T3) with --coreml-wait
+          # construct: the S3Gen weights load, HiFT is generated and loaded,
+          # and only then does the one S3Gen call start, so its HiFT runs on
+          # Core ML.
+          python3 -c "import random; random.seed(7); print(' '.join(str(random.randrange(6561)) for _ in range(80)))" \
+            > "$cli/tokens.txt"
+          rm -rf "$cli/cache"
+          perl -e 'alarm shift; exec @ARGV' 900 ./build/tts-cli \
+            --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --tokens-file "$cli/tokens.txt" --n-gpu-layers 99 \
+            --seed 42 --out "$cli/tokens.wav" --verbose \
+            --coreml-cache-dir "$cli/cache" --coreml-prewarm minimal --coreml-wait construct \
+            --coreml-status-json "$cli/tokens-status.json" 2> "$cli/tokens.log"
+          grep '\[hift_decode\]' "$cli/tokens.log"
+          grep -q '\[hift_decode\].*(coreml-' "$cli/tokens.log"
+          python3 -c "import json,sys; c=json.load(open(sys.argv[1]))['construction']; sys.exit(0 if c['success'] else 1)" \
+            "$cli/tokens-status.json"
           rm -rf "$cli"
 
       # The memory validation behind the Chatterbox templates' memory
