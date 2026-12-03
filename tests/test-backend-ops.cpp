@@ -1488,6 +1488,8 @@ struct test_case {
     virtual uint64_t fusion_count(ggml_backend_t backend) { GGML_UNUSED(backend); return 0; }
     virtual bool expect_fusion() { return false; }
     virtual bool expect_no_fusion() { return false; }
+    // runs of the fused path that expect_fusion() asks for: more than one when every replay of the graph has to take it
+    virtual uint64_t min_fusion_runs() { return 1; }
     virtual bool use_weight_context() { return false; }
     virtual bool use_weight_context_sentinels() { return true; }
     virtual ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) {
@@ -1822,7 +1824,7 @@ struct test_case {
 
         // Create test result
         const uint64_t final_fusion_count = fusion_count(backend1);
-        const bool fusion_ran = !expect_fusion() || final_fusion_count > initial_fusion_count;
+        const bool fusion_ran = !expect_fusion() || final_fusion_count >= initial_fusion_count + min_fusion_runs();
         const bool fusion_skipped = !expect_no_fusion() || final_fusion_count == initial_fusion_count;
         bool test_passed = ud.ok && cmp_ok && fusion_ran && fusion_skipped;
         std::string error_msg = !fusion_ran ? "fusion did not run" :
@@ -6761,6 +6763,41 @@ struct test_depth_mix : public test_case {
         }
         ggml_set_name(out, "out");
         return out;
+    }
+};
+
+// Queries far above one, which make scores far above one, and with large_last a last state far above its RMS-normalized
+// size. RMS_NORM, MUL_MAT and SOFT_MAX keep all of it finite, so a fused mix has to scale the last state before it
+// multiplies and has to subtract the largest score from scores rounded like it. CUDA only: its kernel is the one under test.
+struct test_depth_mix_large : public test_depth_mix {
+    static constexpr float   last_value  = 0x1p56f;
+    static constexpr float   query_value = 0x1p68f;
+    static constexpr int64_t n_channels  = 128;
+
+    const bool large_last;
+
+    test_depth_mix_large(int64_t n_states, int64_t n_queries, int64_t n_tokens, bool large_last)
+        : test_depth_mix(n_channels, n_states, n_queries, n_tokens, true, true, depth_mix_head::norm), large_last(large_last) {}
+
+    std::string vars() override { return test_depth_mix::vars() + ",large_queries=1,large_last=" + std::to_string(large_last); }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "CUDA") != 0;
+    }
+
+    static void fill(ggml_tensor * t, float value) {
+        const std::vector<float> values(ggml_nelements(t), value);
+        ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+    }
+
+    // after the uniform values of every tensor: a view of an input is initialized through the memory of that input
+    void initialize_tensors(ggml_context * ctx) override {
+        test_depth_mix::initialize_tensors(ctx);
+        if (large_last) {
+            fill(ggml_get_tensor(ctx, "cur"), last_value);
+        }
+        fill(ggml_get_tensor(ctx, "query"), query_value);
     }
 };
 
@@ -16254,6 +16291,24 @@ struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_inde
     }
 };
 
+// The window attention computed again and again with the same shapes, as the ubatches of a long prompt are. A CUDA graph
+// captured from it would record the dense path, since the scan of the mask cannot run under capture.
+struct test_flash_attn_ext_indexed_bias_window_replay : public test_flash_attn_ext_indexed_bias_window {
+    static constexpr int n_replays = 3;
+
+    using test_flash_attn_ext_indexed_bias_window::test_flash_attn_ext_indexed_bias_window;
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias_window::vars() + ",replays=" + std::to_string(n_replays); }
+
+    int graph_replays() override { return n_replays; }
+
+    // the same graph every time: a single-node view of it under the same key would keep the backend from capturing
+    bool run_whole_graph() override { return true; }
+
+    // a replay computes the graph and then compares it, which computes it once more
+    uint64_t min_fusion_runs() override { return 2 * n_replays; }
+};
+
 // Inkling 2's per-query sink values rewritten between the SUB and the attention, which must read the SUB's values: the
 // SUB stays a separate pass
 struct test_flash_attn_ext_indexed_bias_overwrite : public test_flash_attn_ext_indexed_bias {
@@ -18631,6 +18686,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix(3000, 2, 1, 1));
     // more float4 channels than a Metal threadgroup has threads
     test_cases.emplace_back(new test_depth_mix(8200, 3, 2, 3, true, true, depth_mix_head::norm));
+    // large scores, and a last state whose product with the queries overflows before the RMS scale; one query and several
+    for (bool large_last : {false, true}) {
+        test_cases.emplace_back(new test_depth_mix_large(5, 1, 7, large_last));
+        test_cases.emplace_back(new test_depth_mix_large(3, 4, 2, large_last));
+    }
     // the states as the model builds them, a CONCAT of the stack with the last state, which may be an RMS_NORM
     for (depth_mix_head head : { depth_mix_head::concat, depth_mix_head::norm }) {
         for (int64_t n_states : { 2, 5 }) {
@@ -22218,6 +22278,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, true, 0, true));
         }
     }
+    // the same graph computed several times, which is when CUDA graphs capture it: every run compacts
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window_replay(128, 2, 3, 4096, 1024, 512));
     // a sliding window that wraps around the K/V view, with a window of whole chunks and one that is not
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 4096, 1024, 512));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 3072,  768, 300));

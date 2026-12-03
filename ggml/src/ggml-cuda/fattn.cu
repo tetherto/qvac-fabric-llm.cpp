@@ -982,16 +982,9 @@ static __global__ void k_fattn_compact_bias_mask(
     }
 }
 
-// the scan reads counts back to the host, which a stream cannot do while it is captured
-static bool fattn_compact_is_capturing(cudaStream_t stream) {
-#ifdef USE_CUDA_GRAPH
-    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
-    return status != cudaStreamCaptureStatusNone;
-#else
-    GGML_UNUSED(stream);
-    return false;
-#endif // USE_CUDA_GRAPH
+// the compact path is tuned on NVIDIA only
+static bool fattn_compact_device_ok(const int device) {
+    return GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc);
 }
 
 // the caller's bound on the cells one query can see (ggml_flash_attn_ext_set_n_kv_max), 0 for a dense layer
@@ -1004,9 +997,9 @@ static bool fattn_compact_f16_rows(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F16 && t->nb[0] == sizeof(half) && t->ne[3] == 1;
 }
 
-// one sequence of many queries in whole chunks, F16 K/V rows, a window given by the caller; tuned on NVIDIA only
-static bool fattn_compact_applies(const ggml_tensor * dst, cudaStream_t stream) {
-    if (!GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) || !fattn_compact_has_window(dst, dst->src[1]->ne[1])) {
+// one sequence of many queries in whole chunks, F16 K/V rows, a window given by the caller
+static bool fattn_compact_applies(const ggml_tensor * dst) {
+    if (!fattn_compact_device_ok(ggml_cuda_get_device()) || !fattn_compact_has_window(dst, dst->src[1]->ne[1])) {
         return false;
     }
     const ggml_tensor * Q    = dst->src[0];
@@ -1019,8 +1012,15 @@ static bool fattn_compact_applies(const ggml_tensor * dst, cudaStream_t stream) 
     }
     return Q->ne[3] == 1 && mask->ne[3] == 1 && dst->src[5] == nullptr && Q->ne[1] >= FATTN_COMPACT_MIN_QUERIES &&
            Q->ne[1] % FATTN_COMPACT_CHUNK == 0 && mask->ne[1] >= Q->ne[1] && K->ne[1] == mask->ne[0] && K->ne[1] == V->ne[1] &&
-           K->ne[1] >= FATTN_COMPACT_MIN_GAIN*FATTN_COMPACT_CHUNK && fattn_compact_f16_rows(K) && fattn_compact_f16_rows(V) &&
-           !fattn_compact_is_capturing(stream);
+           K->ne[1] >= FATTN_COMPACT_MIN_GAIN*FATTN_COMPACT_CHUNK && fattn_compact_f16_rows(K) && fattn_compact_f16_rows(V);
+}
+
+bool ggml_cuda_flash_attn_ext_compact_supported() {
+    return ggml_cuda_info().device_count > 0 && fattn_compact_device_ok(0);
+}
+
+bool ggml_cuda_flash_attn_ext_reads_back(const ggml_tensor * dst) {
+    return ggml_flash_attn_ext_has_indexed_bias(dst) && fattn_compact_applies(dst);
 }
 
 // scratch of the compact path (mask, K and V per chunk, flags and lists) against the mask per head of the dense path
@@ -1116,7 +1116,7 @@ static void fattn_compact_dispatch(
 
 static bool ggml_cuda_flash_attn_ext_compact_indexed_bias(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
-    if (!fattn_compact_applies(dst, stream)) {
+    if (!fattn_compact_applies(dst)) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];

@@ -48,17 +48,52 @@ static __device__ __forceinline__ void depth_mix_load_queries(const depth_mix_ar
 }
 
 template <bool cached>
-static __device__ __forceinline__ void depth_mix_thread_sums(
-        const depth_mix_args & a, const float * x, const int s, depth_mix_thread_values & values, float * dots, float & squares) {
+static __device__ __forceinline__ float depth_mix_query(
+        const depth_mix_args & a, const depth_mix_thread_values & values, const int q, const int e, const int step) {
+    return cached ? values.queries[step * DEPTH_MIX_MAX_QUERIES + q] : a.queries[(int64_t) q * a.n_embd + e];
+}
+
+// dots[q] = state^T query over the channels of the thread
+template <bool cached>
+static __device__ __forceinline__ void depth_mix_thread_dots(
+        const depth_mix_args & a, const float * x, const int s, depth_mix_thread_values & values, float * dots) {
     int step = 0;
     for (int e = threadIdx.x; e < a.n_embd; e += blockDim.x, ++step) {
         const float v = x[e];
         if constexpr (cached) {
             values.states[s * DEPTH_MIX_CACHED_STEPS + step] = v;
         }
-        squares += v * v;
         for (int q = 0; q < a.n_queries; ++q) {
-            dots[q] += v * (cached ? values.queries[step * DEPTH_MIX_MAX_QUERIES + q] : a.queries[(int64_t) q * a.n_embd + e]);
+            dots[q] += v * depth_mix_query<cached>(a, values, q, e, step);
+        }
+    }
+}
+
+// the squares of the last state over the channels of the thread
+template <bool cached>
+static __device__ __forceinline__ float depth_mix_thread_squares(const depth_mix_args & a, const float * x, depth_mix_thread_values & values) {
+    float squares = 0.0f;
+    int   step    = 0;
+    for (int e = threadIdx.x; e < a.n_embd; e += blockDim.x, ++step) {
+        const float v = x[e];
+        if constexpr (cached) {
+            values.states[(a.n_states - 1) * DEPTH_MIX_CACHED_STEPS + step] = v;
+        }
+        squares += v * v;
+    }
+    return squares;
+}
+
+// dots[q] = (last_scale * last)^T query over the channels of the thread. The last state is scaled before it is multiplied,
+// as RMS_NORM followed by MUL_MAT does: a last state far above its norm would overflow the unscaled product.
+template <bool cached>
+static __device__ __forceinline__ void depth_mix_thread_last_dots(
+        const depth_mix_args & a, const float * x, const float last_scale, const depth_mix_thread_values & values, float * dots) {
+    int step = 0;
+    for (int e = threadIdx.x; e < a.n_embd; e += blockDim.x, ++step) {
+        const float v = last_scale * (cached ? values.states[(a.n_states - 1) * DEPTH_MIX_CACHED_STEPS + step] : x[e]);
+        for (int q = 0; q < a.n_queries; ++q) {
+            dots[q] += v * depth_mix_query<cached>(a, values, q, e, step);
         }
     }
 }
@@ -70,21 +105,39 @@ static __device__ __forceinline__ void depth_mix_store_warp_sum(float * warp_sum
     }
 }
 
-// warp sums of state^T query for every state and query, then of the squares of the last state
-template <bool cached>
-static __device__ __forceinline__ void depth_mix_warp_sums(
-        const depth_mix_args & a, const int token, depth_mix_thread_values & values, float * warp_sums) {
-    for (int s = 0; s < a.n_states; ++s) {
-        float dots[DEPTH_MIX_MAX_QUERIES] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float squares = 0.0f;
-        depth_mix_thread_sums<cached>(a, depth_mix_state(a, token, s), s, values, dots, squares);
-        for (int q = 0; q < a.n_queries; ++q) {
-            depth_mix_store_warp_sum(warp_sums, s * a.n_queries + q, dots[q]);
-        }
-        if (s == a.n_states - 1) {
-            depth_mix_store_warp_sum(warp_sums, a.n_states * a.n_queries, squares);
-        }
+static __device__ __forceinline__ void depth_mix_store_warp_dots(const depth_mix_args & a, float * warp_sums, const int s, const float * dots) {
+    for (int q = 0; q < a.n_queries; ++q) {
+        depth_mix_store_warp_sum(warp_sums, s * a.n_queries + q, dots[q]);
     }
+}
+
+// the states whose scores need no norm: all of them, or all but a last state that is RMS-normalized here
+static __device__ __forceinline__ int depth_mix_n_plain_states(const depth_mix_args & a) {
+    return a.norm_last ? a.n_states - 1 : a.n_states;
+}
+
+// warp sums of state^T query for every plain state and query, then of the squares of a last state to normalize
+template <bool cached>
+static __device__ __forceinline__ void depth_mix_plain_warp_sums(
+        const depth_mix_args & a, const int token, depth_mix_thread_values & values, float * warp_sums) {
+    for (int s = 0; s < depth_mix_n_plain_states(a); ++s) {
+        float dots[DEPTH_MIX_MAX_QUERIES] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        depth_mix_thread_dots<cached>(a, depth_mix_state(a, token, s), s, values, dots);
+        depth_mix_store_warp_dots(a, warp_sums, s, dots);
+    }
+    if (a.norm_last) {
+        const float squares = depth_mix_thread_squares<cached>(a, depth_mix_state(a, token, a.n_states - 1), values);
+        depth_mix_store_warp_sum(warp_sums, a.n_states * a.n_queries, squares);
+    }
+}
+
+// warp sums of the scores of the normalized last state
+template <bool cached>
+static __device__ __forceinline__ void depth_mix_last_warp_sums(
+        const depth_mix_args & a, const int token, const float last_scale, const depth_mix_thread_values & values, float * warp_sums) {
+    float dots[DEPTH_MIX_MAX_QUERIES] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    depth_mix_thread_last_dots<cached>(a, depth_mix_state(a, token, a.n_states - 1), last_scale, values, dots);
+    depth_mix_store_warp_dots(a, warp_sums, a.n_states - 1, dots);
 }
 
 static __device__ __forceinline__ float depth_mix_block_sum(const float * warp_sums, const int sum) {
@@ -102,39 +155,39 @@ static __device__ __forceinline__ float depth_mix_last_scale(const depth_mix_arg
     return 1.0f / sqrtf(sums[a.n_states * a.n_queries] / a.n_embd + a.eps);
 }
 
-static __device__ __forceinline__ float depth_mix_score(const depth_mix_args & a, const float * sums, const float last_scale, const int s, const int q) {
-    const float dot = sums[s * a.n_queries + q];
-    return a.scale * (s == a.n_states - 1 ? last_scale * dot : dot);
+// The product is rounded as the score that SOFT_MAX stores is. Fused into the subtraction of the largest score it would
+// leave its rounding error there, and a softmax of large scores would be 0/0.
+static __device__ __forceinline__ float depth_mix_score(const depth_mix_args & a, const float * sums, const int s, const int q) {
+    return __fmul_rn(a.scale, sums[s * a.n_queries + q]);
 }
 
-static __device__ __forceinline__ float depth_mix_max_score(const depth_mix_args & a, const float * sums, const float last_scale, const int q) {
+static __device__ __forceinline__ float depth_mix_max_score(const depth_mix_args & a, const float * sums, const int q) {
     float max_score = -INFINITY;
     for (int s = 0; s < a.n_states; ++s) {
-        max_score = fmaxf(max_score, depth_mix_score(a, sums, last_scale, s, q));
+        max_score = fmaxf(max_score, depth_mix_score(a, sums, s, q));
     }
     return max_score;
 }
 
 static __device__ __forceinline__ float depth_mix_exp_scores(
-        const depth_mix_args & a, const float * sums, const float last_scale, const float max_score, const int q, float * weights) {
+        const depth_mix_args & a, const float * sums, const float max_score, const int q, float * weights) {
     float total = 0.0f;
     for (int s = 0; s < a.n_states; ++s) {
-        const float value = expf(depth_mix_score(a, sums, last_scale, s, q) - max_score);
+        const float value = expf(depth_mix_score(a, sums, s, q) - max_score);
         weights[s * DEPTH_MIX_MAX_QUERIES + q] = value;
         total += value;
     }
     return total;
 }
 
-// softmax over the states for query q; the weight of the last state carries its RMS scale
+// softmax over the states for query q; the weight of the last state carries its RMS scale, since the states are mixed as read
 static __device__ __forceinline__ void depth_mix_query_weights(const depth_mix_args & a, const float * sums, const int q, float * weights) {
-    const float last_scale = depth_mix_last_scale(a, sums);
-    const float max_score  = depth_mix_max_score(a, sums, last_scale, q);
-    const float total      = depth_mix_exp_scores(a, sums, last_scale, max_score, q, weights);
+    const float max_score = depth_mix_max_score(a, sums, q);
+    const float total     = depth_mix_exp_scores(a, sums, max_score, q, weights);
     for (int s = 0; s < a.n_states; ++s) {
         weights[s * DEPTH_MIX_MAX_QUERIES + q] /= total;
     }
-    weights[(a.n_states - 1) * DEPTH_MIX_MAX_QUERIES + q] *= last_scale;
+    weights[(a.n_states - 1) * DEPTH_MIX_MAX_QUERIES + q] *= depth_mix_last_scale(a, sums);
 }
 
 template <bool cached>
@@ -177,9 +230,17 @@ static __global__ void depth_mix_f32(const depth_mix_args a) {
     if constexpr (cached) {
         depth_mix_load_queries(a, values);
     }
-    depth_mix_warp_sums<cached>(a, token, values, warp_sums);
+    depth_mix_plain_warp_sums<cached>(a, token, values, warp_sums);
     __syncthreads();
-    if ((int) threadIdx.x < n_sums) {
+    if (a.norm_last) {
+        if (threadIdx.x == 0) {
+            sums[n_sums - 1] = depth_mix_block_sum(warp_sums, n_sums - 1);
+        }
+        __syncthreads();
+        depth_mix_last_warp_sums<cached>(a, token, depth_mix_last_scale(a, sums), values, warp_sums);
+        __syncthreads();
+    }
+    if ((int) threadIdx.x < n_sums - 1) {
         sums[threadIdx.x] = depth_mix_block_sum(warp_sums, threadIdx.x);
     }
     __syncthreads();
