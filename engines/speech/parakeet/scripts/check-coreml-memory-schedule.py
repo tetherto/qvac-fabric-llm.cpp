@@ -40,8 +40,13 @@ all_ready_s be set), and serve at least one Core ML pass after that, counted
 by the capacity that served it. The compiler's growth is checked over the
 whole run and per load (each load from the service's size when it started, so
 a service that shrank between loads cannot hide a later compile), and a run
-whose compiler grew less than 64 MiB is not a cold run and fails. A stage seen
-more than once in a phase is checked at its largest value. The run must have
+with a stage on cpu_and_ane whose compiler grew less than 64 MiB is not a cold
+run and fails. Under other compute units Core ML may give the Neural Engine
+only part of the program (the EOU encoder under all on an M4 Max grew the
+compiler by 5 to 118 MiB in cold runs), so the growth cannot tell a cold run
+from a warm one there; the harness's fresh signing identity and cache
+directory per run keep those runs cold. A stage seen more than once in a phase
+is checked at its largest value. The run must have
 overlapped inference with the background work: among its pass_intervals, a
 ggml pass ran during a prepare (generate or compile) and one during a load or
 warm (one pass spanning both counts for both).
@@ -62,7 +67,7 @@ from pathlib import Path
 MIB = 1 << 20
 PREPARE_FIXED = 8 * MIB
 MARGIN = 1.25  # each stage constant is at least 1.25 x the largest measurement
-COLD_COMPILER_FLOOR = 64 * MIB  # a cold run's ANECompilerService grows at least this much
+COLD_COMPILER_FLOOR = 64 * MIB  # a cold cpu_and_ane load grows ANECompilerService at least this much
 
 
 def sh(cmd):
@@ -265,7 +270,9 @@ def check_run(path, r, templates):
     growth = max(0, peak - int(r.get("ane_compiler_before_loads", 0)))
     row["ane_growth"], row["ane_peak"] = growth, peak
     row["ane_baseline"] = r.get("ane_compiler_baseline", "unknown")
-    if growth < COLD_COMPILER_FLOOR:
+    # A cpu_and_ane stage's whole program is compiled for the Neural Engine.
+    whole_ane = any((units.get(stage) or "cpu_and_ane") == "cpu_and_ane" for stage in templates)
+    if whole_ane and growth < COLD_COMPILER_FLOOR:
         failures.append(f"{path}: ANECompilerService grew {mib(growth)} MiB during the loads, below the "
                         f"{mib(COLD_COMPILER_FLOOR)} MiB of a cold run (a warm run measures no compile)")
     load_growth = row.get("ane_load_growth", 0)
