@@ -589,6 +589,18 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
 
+// The bias mode whose kernel body is device code: the variants that read a bias need the KQ tiles and the asynchronous
+// copies of Ampere and newer, any older architecture compiles them without device code.
+static constexpr __host__ __device__ fattn_bias_mode flash_attn_ext_f16_compiled_bias_mode(
+        const fattn_bias_mode bias_mode, const int DKQ, const int DV, const int ncols1, const int ncols2) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    return ggml_cuda_flash_attn_ext_mma_f16_may_use_bias(DKQ, DV, ncols1, ncols2) ? bias_mode : FATTN_BIAS_NONE;
+#else
+    GGML_UNUSED_VARS(bias_mode, DKQ, DV, ncols1, ncols2);
+    return FATTN_BIAS_NONE;
+#endif // defined(AMPERE_MMA_AVAILABLE)
+}
+
 // The indexed bias of one output tile.
 struct fattn_mma_bias {
     const float * rows;     // row of the tile's first Q head for query 0 of the sequence: of the table, or of rel_rows
@@ -2007,8 +2019,9 @@ static __global__ void flash_attn_ext_f16(
         NO_DEVICE_CODE;
         return;
     }
-    constexpr bool use_bias = bias_mode != FATTN_BIAS_NONE;
-    if (!ggml_cuda_flash_attn_ext_mma_f16_may_use_bias(DKQ, DV, ncols1, ncols2) && use_bias) {
+    constexpr bool            use_bias       = bias_mode != FATTN_BIAS_NONE;
+    constexpr fattn_bias_mode tile_bias_mode = flash_attn_ext_f16_compiled_bias_mode(bias_mode, DKQ, DV, ncols1, ncols2);
+    if (tile_bias_mode != bias_mode) {
         NO_DEVICE_CODE;
         return;
     }
@@ -2106,12 +2119,12 @@ static __global__ void flash_attn_ext_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, bias_mode>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, tile_bias_mode>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, tile_bias);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, bias_mode>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, tile_bias_mode>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, tile_bias);
         }
@@ -2157,7 +2170,7 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, bias_mode>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, tile_bias_mode>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, tile_bias);
 #else
