@@ -24,6 +24,13 @@
 
 #include <sys/stat.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <direct.h>
 #include <process.h>
 #else
@@ -1441,6 +1448,41 @@ static void nf_init_dir(nf_compiler & c) {
     }
 }
 
+#ifdef _WIN32
+// NVRTC loads nvrtc-builtins64_<major><minor>.dll by name at its first compile. By then the CUDA directory that
+// resolved this module's nvrtc64 import is no longer a DLL directory, so the name could resolve through the current
+// directory or PATH. Load it first from the directory of the loaded nvrtc64; NVRTC then reuses that module.
+// The caller holds nf_comp().mtx.
+static void nf_preload_builtins(int nv_major, int nv_minor) {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+    // the CUDA 12 and 13 name, shared by every minor release
+    const std::wstring nvrtc_name = L"nvrtc64_" + std::to_wstring(nv_major) + L"0_0.dll";
+    const HMODULE nvrtc = GetModuleHandleW(nvrtc_name.c_str());
+    if (nvrtc == nullptr) {
+        GGML_LOG_DEBUG("nvrtc-fusion: nvrtc64_%d0_0.dll is not loaded, builtins not preloaded\n", nv_major);
+        return;
+    }
+    std::wstring path(MAX_PATH, L'\0');
+    DWORD n = 0;
+    while ((n = GetModuleFileNameW(nvrtc, path.data(), (DWORD) path.size())) == path.size()) {
+        path.resize(path.size() * 2);
+    }
+    const size_t sep = path.find_last_of(L"\\/", n);
+    if (n == 0 || sep == std::wstring::npos) {
+        return;
+    }
+    path.resize(sep + 1);
+    path += L"nvrtc-builtins64_" + std::to_wstring(nv_major) + std::to_wstring(nv_minor) + L".dll";
+    if (LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) == nullptr) {
+        GGML_LOG_DEBUG("nvrtc-fusion: preloading nvrtc-builtins64_%d%d.dll failed (%lu)\n", nv_major, nv_minor, GetLastError());
+    }
+}
+#endif
+
 static CUfunction nf_load(const std::vector<char> & image, const std::string & name) {
     CUmodule   mod = nullptr;
     CUfunction fn  = nullptr;
@@ -1512,6 +1554,9 @@ static CUfunction nf_get_function(int device, const std::string & src, const std
         }
     }
 
+#ifdef _WIN32
+    nf_preload_builtins(nv_major, nv_minor);
+#endif
     nvrtcProgram prog;
     if (nvrtcCreateProgram(&prog, src.c_str(), "nf.cu", 0, nullptr, nullptr) != NVRTC_SUCCESS) {
         c.fns[key] = nullptr;
