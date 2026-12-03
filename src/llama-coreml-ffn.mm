@@ -212,6 +212,12 @@ otf_template builtin_template(int hidden, int count) {
 
 llama_coreml_ffn * llama_coreml_ffn_load(const llama_model & model, const llama_coreml_ffn_params & params) {
     @autoreleasepool {
+        // predictions bind output backings (iOS 16) on CPU and Neural Engine compute units (macOS 13, iOS 16);
+        // an older OS raises an Objective-C exception in the worker that no C++ handler catches
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+        } else {
+            throw std::runtime_error("Core ML FFN requires macOS 13 or iOS 16");
+        }
         require(params.cache_dir && params.cache_dir[0], "cache_dir is required");
         require(!model.source_path.empty(), "Core ML FFN requires a model loaded from a single-file GGUF on disk");
         const auto & model_path = model.source_path;
