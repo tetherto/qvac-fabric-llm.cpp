@@ -395,9 +395,14 @@ GgufSample::GgufSample(const std::string & gguf) {
 }
 
 bool budget_keeps_coreml(uint64_t ggml_bytes, uint64_t envelope_bytes,
-                         uint64_t budget_bytes) {
-    return ggml_bytes <= budget_bytes &&
-           envelope_bytes <= budget_bytes - ggml_bytes;
+                         uint64_t capacity_bytes) {
+    return ggml_bytes <= capacity_bytes &&
+           envelope_bytes <= capacity_bytes - ggml_bytes;
+}
+
+uint64_t budget_capacity(uint64_t budget_bytes,
+                         std::optional<uint64_t> free_bytes) {
+    return free_bytes ? std::min(budget_bytes, *free_bytes) : budget_bytes;
 }
 
 void set_coreml_stage_factory_for_test(CoremlStageFactory factory) {
@@ -408,7 +413,8 @@ std::shared_ptr<CoremlStage>
 make_coreml_stage(GeneratedStage stage, const std::string & gguf,
                   const GgufSample & before, const CoremlOptions & options,
                   const std::vector<int64_t> & geometry,
-                  std::optional<uint64_t> ggml_bytes) {
+                  std::optional<uint64_t> ggml_bytes,
+                  std::optional<uint64_t> free_bytes) {
     if (const auto factory = stage_factory.load()) return factory(stage, options);
 #ifdef TTS_CPP_USE_COREML
     auto out = std::make_shared<RuntimeStage>();
@@ -429,7 +435,7 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
             planned.plan = {cm::Route::none, cm::SlotState::unsupported,
                             "unprojected_budget"};
         } else if (!budget_keeps_coreml(*ggml_bytes, planned.envelope(),
-                                        budget)) {
+                                        budget_capacity(budget, free_bytes))) {
             // Memory-degrade resolves use=off for this stage, so strictness
             // never turns the ggml route into a refusal.
             out->options.use = cm::Use::off;
@@ -587,12 +593,10 @@ FitCoreml sfx_vae_coreml_fit(const std::string & gguf,
                              uint64_t request_bytes, uint64_t free_bytes,
                              uint64_t worst_case_bytes) {
     FitCoreml result;
-    uint64_t capacity = free_bytes;
-    if (options.memory_budget_bytes)
-        capacity = std::min(capacity, (uint64_t) *options.memory_budget_bytes);
     const bool projected =
         request_bytes != std::numeric_limits<uint64_t>::max();
-    result.ggml_only_fits = projected && request_bytes <= capacity;
+    // Without a generated route the budget does not apply: today's verdict.
+    result.ggml_only_fits = projected && request_bytes <= free_bytes;
     result.fits = result.ggml_only_fits;
 #ifdef TTS_CPP_USE_COREML
     const auto resolved = resolve(options);
@@ -602,15 +606,18 @@ FitCoreml sfx_vae_coreml_fit(const std::string & gguf,
     if (planned.plan.route == cm::Route::generate) {
         result.bytes = planned.envelope();
         result.validated = true;
+        uint64_t capacity = free_bytes;
+        if (resolved.memory_budget_bytes) {
+            capacity = budget_capacity(
+                (uint64_t) *resolved.memory_budget_bytes, free_bytes);
+            // The engine's decision (make_coreml_stage, from the same worst
+            // case, margin and capacity).
+            if (!budget_keeps_coreml(worst_case_bytes, result.bytes, capacity))
+                result.disabled_reason = "memory";
+        }
+        result.ggml_only_fits = projected && request_bytes <= capacity;
         result.fits = projected &&
                       budget_keeps_coreml(request_bytes, result.bytes, capacity);
-        // The engine decides from the budget and the worst-case projection
-        // alone (make_coreml_stage), so fit decides the same way.
-        if (resolved.memory_budget_bytes &&
-            !budget_keeps_coreml(worst_case_bytes, result.bytes,
-                                 (uint64_t) *resolved.memory_budget_bytes)) {
-            result.disabled_reason = "memory";
-        }
     }
 #else
     (void) gguf;

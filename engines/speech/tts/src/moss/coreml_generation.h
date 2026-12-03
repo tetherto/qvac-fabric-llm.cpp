@@ -91,22 +91,31 @@ public:
 //                     GENERATED_VAE_WINDOW.
 //
 // `ggml_bytes` is the ggml projection the memory budget
-// (CoremlOptions::memory_budget_bytes) is assessed against. With a budget and
-// a generated route, generation stays on only while the projection plus the
-// template's envelope fits the budget (budget_keeps_coreml); otherwise the
+// (CoremlOptions::memory_budget_bytes) is assessed against, and `free_bytes`
+// the device's free memory when the engine reads it (the SoundEffect engine
+// does, as its fit does; the speech engine has no fit and assesses the budget
+// alone). With a budget and a generated route, generation stays on only while
+// the projection plus the template's envelope fits the capacity,
+// budget_capacity(budget, free_bytes) (budget_keeps_coreml); otherwise the
 // stage resolves use=off ("memory"). Without a projection a budget leaves a
 // generated route off as well ("unprojected_budget").
 std::shared_ptr<CoremlStage>
 make_coreml_stage(GeneratedStage stage, const std::string & gguf,
                   const GgufSample & before, const CoremlOptions & options,
                   const std::vector<int64_t> & geometry,
-                  std::optional<uint64_t> ggml_bytes);
+                  std::optional<uint64_t> ggml_bytes,
+                  std::optional<uint64_t> free_bytes = std::nullopt);
 
 // The one memory-degrade rule the stages and the SoundEffect fit share:
 // Core ML stays on only while the ggml projection plus the envelope fits the
-// budget.
+// capacity.
 bool budget_keeps_coreml(uint64_t ggml_bytes, uint64_t envelope_bytes,
-                         uint64_t budget_bytes);
+                         uint64_t capacity_bytes);
+
+// The capacity a budget is assessed against: min(free memory, budget), or
+// the budget alone without a free-memory reading.
+uint64_t budget_capacity(uint64_t budget_bytes,
+                         std::optional<uint64_t> free_bytes);
 
 // True when a memory budget is set and the planned route generates, so the
 // caller must supply a ggml projection.
@@ -143,11 +152,18 @@ GeneratedRoute plan_generated_route(GeneratedStage stage,
 
 // The SoundEffect VAE's Core ML fit. `request_bytes` is the ggml projection
 // of the assessed request with the caller's margin, `free_bytes` the device's
-// free memory, and `worst_case_bytes` the request-independent projection
-// (no margin) the engine decides memory-degrade from at construction. Every
-// verdict compares against min(free memory, budget); memory-degrade is
-// decided exactly as the engine decides it, from worst_case_bytes and the
-// budget alone. No cache or live slot state is read.
+// free memory, and `worst_case_bytes` the request-independent projection with
+// the same margin, which the engine decides memory-degrade from at
+// construction (SoundEffectOptions::fit_margin_bytes). Without a budget, or
+// on a route that is not generated, every verdict compares against the free
+// memory, as without Core ML. With a budget on a generated route, every
+// verdict compares against min(free memory, budget), and memory-degrade is
+// decided exactly as the engine decides it: when worst_case_bytes plus the
+// envelope exceeds that capacity, the engine resolves use = off, so fit
+// reports disabled_reason "memory" and the ggml-only verdict. Because the
+// worst case bounds every request, Core ML that stays on always fits the
+// request, and Core ML never turns a working ggml verdict into a refusal.
+// No cache or live slot state is read.
 FitCoreml sfx_vae_coreml_fit(const std::string & gguf,
                              const CoremlOptions & options,
                              uint64_t request_bytes, uint64_t free_bytes,

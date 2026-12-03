@@ -16,6 +16,13 @@ struct SoundEffectOptions {
     std::string backends_dir;
     std::string backend;
     CoremlOptions coreml;
+    // The headroom of the fit_params call that assessed this engine (its
+    // margin_bytes). With coreml.memory_budget_bytes set on a generated VAE
+    // route, the constructor decides memory-degrade from the worst-case
+    // request's ggml projection plus this margin against min(free memory,
+    // budget), as fit_params does, so it must match the assessment's margin,
+    // or the engine can keep Core ML where that fit dropped it.
+    uint64_t fit_margin_bytes = 256ull * 1024 * 1024;
 };
 
 struct SoundEffectRequest {

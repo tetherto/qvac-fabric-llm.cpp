@@ -365,34 +365,48 @@ void stale_hints(const fs::path & cache) {
 // Fit (from the request's projection, the free memory and the worst-case
 // projection the engine assesses its budget against) and construction (from
 // that worst case) decide memory-degrade the same way for each budget.
+// Fit and construction reach the same memory-degrade decision from the same
+// inputs: the worst-case projection with the margin, against min(free memory,
+// budget). Under memory-degrade, fit reports the ggml-only verdict, so Core ML
+// never turns a request ggml serves into a refusal.
 void check_vae_budgets(const std::string & gguf, const SfxConfig & config, const CoremlOptions & options,
                        uint64_t envelope) {
     constexpr uint64_t REQUEST_BYTES = 48ull << 20;
     constexpr uint64_t WORST_CASE_BYTES = 64ull << 20;
+    constexpr uint64_t MARGIN_BYTES = 32ull << 20;
     constexpr uint64_t FREE_BYTES = 4ull << 30;
     struct Case {
         const char * name;
-        uint64_t budget;
-        bool coreml_fits, ggml_fits, degraded;
+        uint64_t budget, free, margin;
+        bool coreml_fits, ggml_fits, degraded, fits;
     };
     const Case cases[] = {
-        {"a roomy budget", FREE_BYTES, true, true, false},
-        {"a budget only ggml fits", WORST_CASE_BYTES + envelope / 2, false, true, true},
-        {"a budget equal to the ggml projection", WORST_CASE_BYTES, false, true, true},
-        {"a budget below the ggml projection", REQUEST_BYTES / 2, false, false, true},
+        {"a roomy budget", FREE_BYTES, FREE_BYTES, 0, true, true, false, true},
+        {"a budget only ggml fits", WORST_CASE_BYTES + envelope / 2, FREE_BYTES, 0, false, true, true, true},
+        {"a budget equal to the ggml projection", WORST_CASE_BYTES, FREE_BYTES, 0, false, true, true, true},
+        {"a budget below the ggml projection", REQUEST_BYTES / 2, FREE_BYTES, 0, false, false, true, false},
+        // The worst case fits with the envelope, the margin pushes it over.
+        {"a margin crossing the boundary", WORST_CASE_BYTES + envelope, FREE_BYTES, MARGIN_BYTES, false, true, true,
+         true},
+        {"free memory below the budget", FREE_BYTES, WORST_CASE_BYTES + envelope / 2, 0, false, true, true, true},
+        {"free memory below a budget that fits", FREE_BYTES, WORST_CASE_BYTES + envelope, 0, true, true, false, true},
     };
     for (const Case & c : cases) {
         auto budget = options;
         budget.use = CoremlOptions::Use::require;
         budget.memory_budget_bytes = (int64_t) c.budget;
-        const auto fit = sfx_vae_coreml_fit(gguf, budget, REQUEST_BYTES, FREE_BYTES, WORST_CASE_BYTES);
-        const auto made = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), budget,
-                                            vae_geometry(config), WORST_CASE_BYTES);
+        const uint64_t worst = WORST_CASE_BYTES + c.margin;
+        const auto fit = sfx_vae_coreml_fit(gguf, budget, REQUEST_BYTES + c.margin, c.free, worst);
+        const auto made =
+            make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), budget, vae_geometry(config), worst,
+                              c.free);
         const std::string state = status_of(*made)["state"];
+        const bool fits = fit.disabled_reason.empty() ? fit.fits : fit.ggml_only_fits;
         check(fit.fits == c.coreml_fits && fit.ggml_only_fits == c.ggml_fits &&
-                  (fit.disabled_reason == "memory") == c.degraded,
+                  (fit.disabled_reason == "memory") == c.degraded && fits == c.fits,
               std::string("VAE: ") + c.name + ": fit verdicts (coreml " + (fit.fits ? "fits" : "no") + ", ggml " +
                   (fit.ggml_only_fits ? "fits" : "no") + ", disabled '" + fit.disabled_reason + "')");
+        check(!(fit.ggml_only_fits && !fits), std::string("VAE: ") + c.name + ": fit never refuses what ggml serves");
         check(made->routed() != c.degraded && made->strict() != c.degraded && (state == "disabled") == c.degraded,
               std::string("VAE: ") + c.name + ": construction " + (c.degraded ? "drops" : "keeps") +
                   " Core ML and strictness as fit says (" + state + ")");

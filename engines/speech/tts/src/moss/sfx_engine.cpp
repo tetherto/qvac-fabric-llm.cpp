@@ -75,12 +75,15 @@ struct SoundEffectEngine::Impl {
         dit_strict = policy.strict;
 
         // The budget is assessed against the worst-case request's ggml
-        // projection, as fit_params decides it.
+        // projection and the free memory, as fit_params decides it.
         std::optional<uint64_t> baseline;
+        std::optional<uint64_t> free_bytes;
         if (detail::stage_needs_budget(detail::GeneratedStage::sfx_vae,
                                        options.model_path, options.coreml)) {
             try {
-                baseline = detail::sfx_ggml_budget_baseline(options);
+                const detail::SfxBudgetBaseline measured = detail::sfx_ggml_budget_baseline(options);
+                baseline = measured.ggml_bytes;
+                free_bytes = measured.free_bytes;
             } catch (const std::exception &) {
                 // Without an estimate the budget keeps generation off; ggml
                 // still runs.
@@ -92,7 +95,7 @@ struct SoundEffectEngine::Impl {
             options.coreml,
             {config.vae.latent_dim, config.vae.hop_length(),
              config.latent_frames()},
-            baseline);
+            baseline, free_bytes);
     }
 
     void validate_networks() const {
