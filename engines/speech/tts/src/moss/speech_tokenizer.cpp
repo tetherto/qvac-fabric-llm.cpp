@@ -224,7 +224,7 @@ public:
     AttachedStage(std::unique_ptr<SpeechTokenizerSidecar> sidecar, bool strict, int mel_frames)
         : sidecar_(std::move(sidecar)), strict_(strict), mel_frames_(mel_frames) {}
 
-    StageCall acquire(const std::atomic<bool> *) override {
+    StageCall acquire(const std::atomic<bool> *, std::chrono::milliseconds) override {
         StageCall call;
         if (sidecar_) call.model = std::make_shared<Model>(this);
         return call;
@@ -610,7 +610,13 @@ struct SpeechTokenizer::Impl {
             fail_strict(OWNER, "tokenizer");
         }
         backends.note(GGML_STAGE_BACKEND);
+        // Pending is reported only for a segment that really runs on ggml.
+        run_pending = run_pending || call.pending;
         return encode_on_ggml(mel, mel_frames);
+    }
+
+    bool cancelled() const {
+        return cancel && cancel->load();
     }
 
     struct GraphInput {
@@ -644,10 +650,9 @@ struct SpeechTokenizer::Impl {
         const bool full_segment = count == (size_t) config.chunk_samples;
         StageCall call;
         if (full_segment) {
-            call = stage->acquire(cancel);
-            run_pending = run_pending || call.pending;
-            if (cancel && cancel->load()) {
-                return {};
+            call = stage->acquire(cancel, tokenizer_acquire_budget());
+            if (cancelled()) {
+                throw TokenizationCancelled();
             }
         }
         const std::vector<float> mel = log_mel(samples, count);
@@ -661,8 +666,15 @@ struct SpeechTokenizer::Impl {
         std::vector<int32_t> codes;
         const size_t chunk = (size_t) config.chunk_samples;
         for (size_t first = 0; first < pcm.size() && !(stop && stop()); first += chunk) {
+            if (cancelled()) {
+                throw TokenizationCancelled();
+            }
             const std::vector<int32_t> part = encode_segment(pcm.data() + first, std::min(chunk, pcm.size() - first));
             codes.insert(codes.end(), part.begin(), part.end());
+        }
+        // A cancelled tokenization never returns its partial codes.
+        if (cancelled()) {
+            throw TokenizationCancelled();
         }
         return codes;
     }

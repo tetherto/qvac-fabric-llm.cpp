@@ -248,6 +248,7 @@ set(PARAKEET_MOSS_SOURCES
     src/moss/transcribe_decoder.cpp
     src/moss/transcribe_text.cpp
     src/moss/transcribe_fit.cpp
+    src/moss/transcribe_fit_verdict.cpp
     src/moss/transcribe_engine.cpp
     src/moss/transcribe_cli.cpp
 )
@@ -648,11 +649,14 @@ if (PARAKEET_BUILD_TESTS)
         add_executable(test-parakeet-coreml-route
             test/test_coreml_route.cpp
             src/parakeet_coreml_path.cpp
+            src/moss/transcribe_fit_verdict.cpp
             ${PARAKEET_COREML_RUNTIME_GLUE_SOURCES})
         target_compile_definitions(test-parakeet-coreml-route PRIVATE QVAC_COREML_NS=qvac_coreml_test
-            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates")
+            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates"
+            PARAKEET_MOSS_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-transcribe-enc-f3000")
         target_include_directories(test-parakeet-coreml-route PRIVATE
-            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include)
+            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
         target_compile_features(test-parakeet-coreml-route PRIVATE cxx_std_17)
         target_link_libraries(test-parakeet-coreml-route PRIVATE qvac-coreml-test-runtime)
         parakeet_apply_ccache(test-parakeet-coreml-route)
@@ -2425,6 +2429,12 @@ if (PARAKEET_BUILD_TESTS)
             set_property(TEST ${route_test} PROPERTY SKIP_REGULAR_EXPRESSION "SKIP: ")
         endforeach()
         set_property(TEST test_route_probe_runtime PROPERTY SKIP_RETURN_CODE 77)
+        add_test(
+            NAME test-bench-moss-transcribe-coreml
+            COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/test_bench_moss_transcribe_coreml.py")
+        set_property(TEST test-bench-moss-transcribe-coreml PROPERTY LABELS "unit")
+        set_property(TEST test-bench-moss-transcribe-coreml PROPERTY ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
         add_test(
             NAME test-export-moss-transcribe-coreml
             COMMAND ${Python3_EXECUTABLE}

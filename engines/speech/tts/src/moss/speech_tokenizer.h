@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <optional>
+#include <stdexcept>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -63,6 +64,14 @@ inline constexpr uint64_t SPEECH_COREML_TURN_HEADROOM_BYTES = 2048ull * 1024 * 1
 // budget (CoremlOptions::memory_budget_bytes) is assessed against this.
 uint64_t speech_ggml_projection(const std::vector<std::string> & gguf_paths);
 
+// Thrown by SpeechTokenizer::encode() and encode_segment() when the engine's
+// cancel flag is set: a cancelled tokenization yields no codes at all, so a
+// caller can never mistake its partial codes for a complete result.
+class TokenizationCancelled : public std::runtime_error {
+public:
+    TokenizationCancelled() : std::runtime_error("moss speech tokenizer: cancelled") {}
+};
+
 class SpeechTokenizer {
 public:
     SpeechTokenizer(const std::string & codec_path, const BackendRequest & backend, int n_threads,
@@ -87,7 +96,7 @@ public:
     bool on_coreml() const;
     CoremlStage & coreml() const;
     // The engine's cancel flag: it ends a full segment's Core ML wait, and
-    // that segment then yields no codes.
+    // encode() and encode_segment() then throw TokenizationCancelled.
     void set_cancel(const std::atomic<bool> * cancel);
     void begin_run();
     std::string run_backend() const;

@@ -8,6 +8,12 @@
 #include <stdexcept>
 #include <utility>
 
+#ifndef TTS_CPP_USE_COREML
+#include "json.hpp"
+
+#include <cstdlib>
+#endif
+
 #ifdef TTS_CPP_USE_COREML
 #include "coreml_sidecar_path.h"
 
@@ -19,6 +25,8 @@
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <regex>
 #include <thread>
 #endif
 
@@ -52,10 +60,12 @@ constexpr int VAE_GEOMETRY = 3;
 constexpr int RANK = 3;
 constexpr double PREBUILT_ANE_RESERVE_FACTOR = 1.6;
 constexpr uint64_t PREBUILT_UNKNOWN_WEIGHT_RESERVE = 512ULL << 20;
-// A cold load never blocks the default acquisition; a warm hint may wait
-// this long. wait=call and use=require block through the slot policy.
-constexpr auto WARM_WAIT_BUDGET = std::chrono::milliseconds(20);
 constexpr auto WAIT_POLL = std::chrono::milliseconds(20);
+// The warm load (load and warm-up prediction) a bounded wait expects before
+// this host has observed one, about the M2's hinted loads: the first process
+// after a priming run has only the cold load's hint.
+constexpr int64_t TOKENIZER_EXPECTED_WARM_LOAD_MS = 1500;
+constexpr int64_t VAE_EXPECTED_WARM_LOAD_MS = 1200;
 
 std::string prebuilt_path(GeneratedStage stage, const std::string & gguf) {
     return stage == GeneratedStage::speech_tokenizer
@@ -88,13 +98,66 @@ struct StagePlan {
     std::optional<cm::generation::Candidate> candidate;
     cm::ComputeUnits units = cm::ComputeUnits::cpu_and_gpu;
     std::string prebuilt;
+    // The prebuilt route is an adjacent copy of the validated generated
+    // model, so the template's measured charges price it.
+    bool prebuilt_priced = false;
 
+    // A route whose Core ML memory the template's envelope charges.
+    bool priced() const {
+        return plan.route == cm::Route::generate ||
+               (plan.route == cm::Route::prebuilt && prebuilt_priced);
+    }
     uint64_t envelope() const {
-        return plan.route == cm::Route::generate
-                   ? cm::generation::envelope_bytes(candidate->memory, units)
-                   : 0;
+        return priced() ? cm::generation::envelope_bytes(candidate->memory, units)
+                        : 0;
     }
 };
+
+// The latents window a compiled VAE bundle declares in its main function
+// (model.mil), or 0 when it cannot be read.
+int64_t bundle_vae_window(const std::string & bundle) {
+    std::ifstream mil(bundle + "/model.mil");
+    static const std::regex latents(R"(tensor<[a-z0-9]+, \[([0-9]+), ([0-9]+), ([0-9]+)\]> latents\b)");
+    std::string line;
+    while (std::getline(mil, line)) {
+        if (line.find("func main") == std::string::npos) continue;
+        std::smatch m;
+        if (!std::regex_search(line, m, latents)) return 0;
+        return std::stoll(m[3].str());
+    }
+    return 0;
+}
+
+uint64_t bundle_weight_bytes(const std::string & bundle) {
+    struct stat weights{};
+    if (stat((bundle + "/weights/weight.bin").c_str(), &weights) != 0 ||
+        !S_ISREG(weights.st_mode) || weights.st_size <= 0) {
+        return 0;
+    }
+    return (uint64_t) weights.st_size;
+}
+
+// Validation measured the adjacent VAE route with a copy of the generated
+// model (fp16 weights, the generated window), within the template's charges
+// for the validated units. A bundle of that geometry is priced by them; any
+// other (palettized weights, another window, unvalidated units) is not.
+void price_adjacent_vae(StagePlan & out, const std::string & gguf,
+                        const cm::Resolved & options) {
+    if (!cm::generation::built()) return;
+    auto candidates =
+        cm::generation::probe({template_id(GeneratedStage::sfx_vae)}, gguf, options);
+    if (candidates.empty()) return;
+    auto & candidate = candidates.front();
+    const auto & validated = candidate.memory.validated_units;
+    if (!candidate.available || !candidate.matched ||
+        std::find(validated.begin(), validated.end(), out.units) == validated.end() ||
+        bundle_weight_bytes(out.prebuilt) != candidate.memory.weight_bin_size ||
+        bundle_vae_window(out.prebuilt) != GENERATED_VAE_WINDOW) {
+        return;
+    }
+    out.candidate = std::move(candidate);
+    out.prebuilt_priced = true;
+}
 
 StagePlan plan_stage(GeneratedStage stage, const std::string & gguf,
                      const cm::Resolved & options, bool source_changed = false) {
@@ -130,6 +193,8 @@ StagePlan plan_stage(GeneratedStage stage, const std::string & gguf,
         !candidate->reason.empty()) {
         out.plan.reason += ": " + candidate->reason;
     }
+    if (stage == GeneratedStage::sfx_vae && out.plan.route == cm::Route::prebuilt)
+        price_adjacent_vae(out, gguf, options);
     return out;
 }
 
@@ -267,12 +332,13 @@ public:
         return manager->issue_group(kind, requests, waited, std::move(skipped));
     }
 
-    StageCall acquire(const std::atomic<bool> * cancel) override {
+    StageCall acquire(const std::atomic<bool> * cancel,
+                      std::chrono::milliseconds ggml_estimate) override {
         StageCall call;
         if (!slot || (cancel && cancel->load())) return call;
         try {
             auto got = slot->acquire(cm::Demand::now,
-                                     cm::Clock::now() + WARM_WAIT_BUDGET, cancel);
+                                     cm::Clock::now() + ggml_estimate, cancel);
             call.pending = got.pending;
             if (got.model)
                 call.model = std::make_shared<HeldModel>(std::move(got.model));
@@ -352,25 +418,76 @@ public:
 };
 #else
 // Without Core ML every unit runs on ggml; a strict policy (the
-// environment's or use=require, unless disabled) still refuses it.
+// environment's or use=require, unless disabled) still refuses it. Status and
+// request groups keep the shared schema: the stage is route none,
+// unsupported(build), skipped by any group whose scope covers it.
 class GgmlStage final : public CoremlStage {
 public:
     bool strict_ = false;
-    StageCall acquire(const std::atomic<bool> *) override { return {}; }
+    std::string stage;
+    std::string units;
+    std::string cache_dir;
+    CoremlOptions::Prewarm construction_scope = CoremlOptions::Prewarm::predicted;
+
+    StageCall acquire(const std::atomic<bool> *,
+                      std::chrono::milliseconds) override {
+        return {};
+    }
     bool strict() const override { return strict_; }
     bool routed() const override { return false; }
     bool ready() const override { return false; }
     std::string state() const override { return "unsupported(build)"; }
-    std::string status() const override { return "{}"; }
-    std::string construction_json() const override {
-        return R"({"group":"construction","success":true,"nothing_to_prepare":true,"slots":[],"skipped_route_none":[]})";
+    std::string status() const override {
+        nlohmann::json j;
+        j["schema"] = 1;
+        j["engine"] = "moss";
+        j["cache_dir"] = cache_dir;
+        j["generation"] = {{"supported", false}, {"reason", "build"}};
+        j["stages"] = nlohmann::json::array({stage_json()});
+        return j.dump();
     }
-    std::string prewarm(CoremlOptions::Prewarm, bool,
+    std::string construction_json() const override {
+        return group("construction", construction_scope);
+    }
+    std::string prewarm(CoremlOptions::Prewarm scope, bool,
                         const std::atomic<uint64_t> &) override {
-        return R"({"group":"prewarm","success":true,"nothing_to_prepare":true,"slots":[],"skipped_route_none":[]})";
+        return group("prewarm", scope);
     }
     bool wait(int64_t, const std::atomic<uint64_t> *) const override {
         return false;
+    }
+
+private:
+    nlohmann::json stage_json() const {
+        nlohmann::json j;
+        j["stage"] = stage;
+        j["function"] = "main";
+        j["state"] = "unsupported(build)";
+        j["route"] = "none";
+        j["compute_units"] = units;
+        j["label"] = "ggml";
+        j["artifact_key"] = nullptr;
+        j["path"] = nullptr;
+        j["hint"] = nullptr;
+        j["timings_ms"] = {{"queued", 0}, {"digest", 0}, {"write", 0},
+                           {"compile", 0}, {"load", 0},   {"warm", 0}};
+        j["bytes_on_disk"] = 0;
+        j["error"] = nullptr;
+        j["error_class"] = nullptr;
+        return j;
+    }
+
+    std::string group(const char * kind, CoremlOptions::Prewarm scope) const {
+        nlohmann::json j;
+        j["group"] = kind;
+        j["success"] = true;
+        j["nothing_to_prepare"] = true;
+        j["slots"] = nlohmann::json::array();
+        j["skipped_route_none"] = nlohmann::json::array();
+        if (scope != CoremlOptions::Prewarm::none &&
+            scope != CoremlOptions::Prewarm::unset)
+            j["skipped_route_none"].push_back(stage_json());
+        return j.dump();
     }
 };
 #endif
@@ -394,10 +511,31 @@ GgufSample::GgufSample(const std::string & gguf) {
     impl = std::move(sample);
 }
 
+namespace {
+constexpr double SFX_VAE_GGML_MS_PER_FRAME = 4.0;
+constexpr int64_t TOKENIZER_GGML_MS_PER_SEGMENT = 250;
+constexpr int64_t GGML_ESTIMATE_FLOOR_MS = 20;
+} // namespace
+
+std::chrono::milliseconds sfx_vae_acquire_budget(int kept_frames) {
+    return std::chrono::milliseconds(std::max<int64_t>(
+        GGML_ESTIMATE_FLOOR_MS,
+        (int64_t) (SFX_VAE_GGML_MS_PER_FRAME * std::max(kept_frames, 0))));
+}
+
+std::chrono::milliseconds tokenizer_acquire_budget() {
+    return std::chrono::milliseconds(TOKENIZER_GGML_MS_PER_SEGMENT);
+}
+
 bool budget_keeps_coreml(uint64_t ggml_bytes, uint64_t envelope_bytes,
-                         uint64_t budget_bytes) {
-    return ggml_bytes <= budget_bytes &&
-           envelope_bytes <= budget_bytes - ggml_bytes;
+                         uint64_t capacity_bytes) {
+    return ggml_bytes <= capacity_bytes &&
+           envelope_bytes <= capacity_bytes - ggml_bytes;
+}
+
+uint64_t budget_capacity(uint64_t budget_bytes,
+                         std::optional<uint64_t> free_bytes) {
+    return free_bytes ? std::min(budget_bytes, *free_bytes) : budget_bytes;
 }
 
 void set_coreml_stage_factory_for_test(CoremlStageFactory factory) {
@@ -408,7 +546,8 @@ std::shared_ptr<CoremlStage>
 make_coreml_stage(GeneratedStage stage, const std::string & gguf,
                   const GgufSample & before, const CoremlOptions & options,
                   const std::vector<int64_t> & geometry,
-                  std::optional<uint64_t> ggml_bytes) {
+                  std::optional<uint64_t> ggml_bytes,
+                  std::optional<uint64_t> free_bytes) {
     if (const auto factory = stage_factory.load()) return factory(stage, options);
 #ifdef TTS_CPP_USE_COREML
     auto out = std::make_shared<RuntimeStage>();
@@ -422,14 +561,13 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
     const auto source = cm::generation::loaded_source(
         before.impl->stat, before.impl->ok, after, have_after, gguf);
     auto planned = plan_stage(stage, gguf, out->options, source.changed);
-    if (planned.plan.route == cm::Route::generate &&
-        out->options.memory_budget_bytes) {
+    if (planned.priced() && out->options.memory_budget_bytes) {
         const auto budget = (uint64_t) *out->options.memory_budget_bytes;
         if (!ggml_bytes) {
             planned.plan = {cm::Route::none, cm::SlotState::unsupported,
                             "unprojected_budget"};
         } else if (!budget_keeps_coreml(*ggml_bytes, planned.envelope(),
-                                        budget)) {
+                                        budget_capacity(budget, free_bytes))) {
             // Memory-degrade resolves use=off for this stage, so strictness
             // never turns the ggml route into a refusal.
             out->options.use = cm::Use::off;
@@ -459,6 +597,9 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
             spec.units == cm::ComputeUnits::all)
             spec.warm_fn = warm_model;
         spec.geometry = geometry;
+        spec.expected_warm_load_ms = stage == GeneratedStage::speech_tokenizer
+                                         ? TOKENIZER_EXPECTED_WARM_LOAD_MS
+                                         : VAE_EXPECTED_WARM_LOAD_MS;
         if (spec.route == cm::Route::prebuilt) {
             spec.artifact_path = planned.prebuilt;
             if (cm::units_include_ane(spec.units))
@@ -511,6 +652,23 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
     }
     auto out = std::make_shared<GgmlStage>();
     out->strict_ = policy.strict && !policy.disabled;
+    out->stage = stage_name(stage);
+    out->units = options.compute_units.value_or("");
+    if (out->units.empty()) {
+        const char * units = std::getenv("MOSS_COREML_COMPUTE_UNITS");
+        const std::string value = units ? units : "";
+        out->units = value == "all" || value == "cpu_and_ane" ||
+                             value == "cpu_and_gpu" || value == "cpu_only"
+                         ? value
+                         : "cpu_and_gpu";
+    }
+    if (options.cache_dir) {
+        out->cache_dir = *options.cache_dir;
+    } else if (const char * shared = std::getenv("QVAC_COREML_CACHE_DIR")) {
+        out->cache_dir = shared;
+    }
+    if (options.prewarm != CoremlOptions::Prewarm::unset)
+        out->construction_scope = options.prewarm;
     return out;
 #endif
 }
@@ -519,8 +677,7 @@ bool stage_needs_budget(GeneratedStage stage, const std::string & gguf,
                         const CoremlOptions & options) {
 #ifdef TTS_CPP_USE_COREML
     if (!options.memory_budget_bytes) return false;
-    return plan_stage(stage, gguf, resolve(options)).plan.route ==
-           cm::Route::generate;
+    return plan_stage(stage, gguf, resolve(options)).priced();
 #else
     (void) stage;
     (void) gguf;
@@ -532,8 +689,8 @@ bool stage_needs_budget(GeneratedStage stage, const std::string & gguf,
 bool stage_plans_prebuilt(GeneratedStage stage, const std::string & gguf,
                           const CoremlOptions & options) {
 #ifdef TTS_CPP_USE_COREML
-    return plan_stage(stage, gguf, resolve(options)).plan.route ==
-           cm::Route::prebuilt;
+    const auto planned = plan_stage(stage, gguf, resolve(options));
+    return planned.plan.route == cm::Route::prebuilt && !planned.priced();
 #else
     (void) stage;
     (void) gguf;
@@ -561,7 +718,7 @@ GeneratedRoute plan_generated_route(GeneratedStage stage,
         out.state =
             cm::state_label(planned.plan.none_state, planned.plan.reason);
     }
-    if (planned.plan.route == cm::Route::generate) {
+    if (planned.priced()) {
         const auto & m = planned.candidate->memory;
         out.envelope_bytes = planned.envelope();
         out.resident_bytes = cm::generation::resident_bytes(m);
@@ -587,30 +744,31 @@ FitCoreml sfx_vae_coreml_fit(const std::string & gguf,
                              uint64_t request_bytes, uint64_t free_bytes,
                              uint64_t worst_case_bytes) {
     FitCoreml result;
-    uint64_t capacity = free_bytes;
-    if (options.memory_budget_bytes)
-        capacity = std::min(capacity, (uint64_t) *options.memory_budget_bytes);
     const bool projected =
         request_bytes != std::numeric_limits<uint64_t>::max();
-    result.ggml_only_fits = projected && request_bytes <= capacity;
+    // Without a generated route the budget does not apply: today's verdict.
+    result.ggml_only_fits = projected && request_bytes <= free_bytes;
     result.fits = result.ggml_only_fits;
 #ifdef TTS_CPP_USE_COREML
     const auto resolved = resolve(options);
     const auto planned = plan_stage(GeneratedStage::sfx_vae, gguf, resolved);
     result.route = cm::to_string(planned.plan.route);
     if (!resolved.enabled()) result.disabled_reason = resolved.disabled_reason;
-    if (planned.plan.route == cm::Route::generate) {
+    if (planned.priced()) {
         result.bytes = planned.envelope();
         result.validated = true;
+        uint64_t capacity = free_bytes;
+        if (resolved.memory_budget_bytes) {
+            capacity = budget_capacity(
+                (uint64_t) *resolved.memory_budget_bytes, free_bytes);
+            // The engine's decision (make_coreml_stage, from the same worst
+            // case, margin and capacity).
+            if (!budget_keeps_coreml(worst_case_bytes, result.bytes, capacity))
+                result.disabled_reason = "memory";
+        }
+        result.ggml_only_fits = projected && request_bytes <= capacity;
         result.fits = projected &&
                       budget_keeps_coreml(request_bytes, result.bytes, capacity);
-        // The engine decides from the budget and the worst-case projection
-        // alone (make_coreml_stage), so fit decides the same way.
-        if (resolved.memory_budget_bytes &&
-            !budget_keeps_coreml(worst_case_bytes, result.bytes,
-                                 (uint64_t) *resolved.memory_budget_bytes)) {
-            result.disabled_reason = "memory";
-        }
     }
 #else
     (void) gguf;

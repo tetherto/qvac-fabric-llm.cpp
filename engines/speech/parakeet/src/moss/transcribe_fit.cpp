@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 
 namespace parakeet::moss {
@@ -170,14 +169,7 @@ bool apply_coreml(FitResult & result, const TranscribeOptions & options, const d
                                                  config.encoder.n_ctx / config.merge_size, config.text.n_embd};
     const detail::TranscribeEncoderFit fit = detail::transcribe_encoder_fit(
         sidecars, options.model_path, window, model.encoder_parameters(), parakeet_coreml_declared_io_bytes);
-    result.coreml.disabled_reason = fit.enabled ? std::string() : fit.disabled_reason;
-    const bool prebuilt = fit.route == pcm::Route::prebuilt;
-    if (!prebuilt && fit.route != pcm::Route::generate) return true;
-    const uint64_t bytes =
-        prebuilt && fit.weight_file_bytes == 0 ? 0 : sat_add(fit.charge.resident, fit.charge.transient);
-    if (!detail::charge_coreml_encoder(result, bytes)) return false;
-    result.coreml.encoder_route = prebuilt ? "prebuilt" : "generate";
-    result.coreml.validated = fit.validated;
+    return detail::apply_coreml_encoder(result, detail::transcribe_encoder_projection(fit));
 #else
     (void) options;
     (void) model;
@@ -187,78 +179,6 @@ bool apply_coreml(FitResult & result, const TranscribeOptions & options, const d
 }
 
 } // namespace
-
-bool detail::charge_coreml_encoder(FitResult & result, uint64_t bytes) {
-    if (bytes == 0 || !result.device_shares_host_memory) {
-        result.status = FitStatus::Error;
-        result.fits = false;
-        result.reason = "coreml-memory-estimate-unavailable";
-        result.report = bytes == 0
-            ? "Core ML encoder bundle has no readable weights/weight.bin.\n"
-            : "Core ML and ggml use separate memory pools; no common fit budget is available.\n";
-        return false;
-    }
-    result.coreml.bytes = bytes;
-    result.host_bytes = sat_add(result.host_bytes, bytes);
-    return true;
-}
-
-void detail::finish_transcribe_fit(FitResult &result, uint64_t margin) {
-  result.device.total_bytes =
-      sat_add(result.device.weights_bytes,
-              sat_add(result.device.decoder_state_bytes,
-                      sat_add(result.device.encoder_compute_bytes,
-                              result.device.decoder_compute_bytes)));
-  uint64_t required = sat_add(result.device.total_bytes, margin);
-  if (result.device_shares_host_memory)
-    required = sat_add(required, result.host_bytes);
-  result.fits = required != std::numeric_limits<uint64_t>::max() &&
-                required <= result.device_free_bytes;
-  result.status = result.fits ? FitStatus::Success : FitStatus::Failure;
-  result.reason = result.fits ? "fits" : "does-not-fit";
-  std::ostringstream report;
-  report << "model: moss-transcribe\ndevice: " << result.device_name
-         << "\nweights: " << result.device.weights_bytes
-         << " bytes\nencoder compute: " << result.device.encoder_compute_bytes
-         << " bytes\nKV cache: " << result.device.decoder_state_bytes
-         << " bytes\nadditional decoder compute: "
-         << result.device.decoder_compute_bytes
-         << " bytes\nhost: " << result.host_bytes
-         << " bytes\n";
-  if (result.coreml.bytes > 0)
-    report << "Core ML encoder (included in host): " << result.coreml.bytes << " bytes\n";
-  report << "margin: " << margin << " bytes\nverdict: " << result.reason
-         << '\n';
-  result.report = report.str();
-}
-
-void detail::finish_coreml_fit(FitResult & result, uint64_t ggml_host_bytes, uint64_t margin,
-                               bool memory_degrade) {
-    detail::finish_transcribe_fit(result, margin);
-    result.ggml_required_bytes = sat_add(result.device.total_bytes, margin);
-    if (result.device_shares_host_memory) {
-        result.ggml_required_bytes = sat_add(result.ggml_required_bytes, ggml_host_bytes);
-    }
-    result.ggml_only_fits = result.ggml_required_bytes != std::numeric_limits<uint64_t>::max() &&
-        result.ggml_required_bytes <= result.device_free_bytes;
-    result.coreml.fits = result.fits;
-    if (memory_degrade && !result.coreml.fits && result.ggml_only_fits && result.coreml.bytes > 0) {
-        // Memory-degrade: against this budget the engine resolves Core ML off
-        // ("memory") and runs on ggml, so the effective verdict is the ggml
-        // one and host memory holds no Core ML charge. coreml.bytes keeps the
-        // charge that did not fit.
-        const uint64_t charge = result.coreml.bytes;
-        result.host_bytes = ggml_host_bytes;
-        result.coreml.bytes = 0;
-        detail::finish_transcribe_fit(result, margin);
-        result.coreml.bytes = charge;
-        result.coreml.disabled_reason = "memory";
-    }
-    result.report += "core ml: " +
-        (result.coreml.disabled_reason.empty() ? std::string("enabled") : result.coreml.disabled_reason) +
-        ", encoder " + result.coreml.encoder_route +
-        ", ggml-only verdict " + (result.ggml_only_fits ? "fits" : "does-not-fit") + "\n";
-}
 
 FitResult fit_params(const TranscribeOptions & options, const TranscribeRequest & request,
                      double audio_seconds, uint64_t margin_bytes) {

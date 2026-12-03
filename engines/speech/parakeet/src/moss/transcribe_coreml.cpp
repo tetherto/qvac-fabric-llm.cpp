@@ -116,9 +116,12 @@ struct TranscribeCoremlEncoder::Impl {
         const pcm::SourceStat source = pcm::generation::loaded_source(before, before_ok, after, after_ok, model_path);
         const TranscribeEncoderWindow window{config.audio.n_mels, config.audio.chunk_frames,
                                              chunk_token_capacity(config), config.text.n_embd};
+        const TranscribeEncoderShape shape{config.encoder.n_layers, config.encoder.n_embd, config.encoder.n_ff,
+                                           config.encoder.n_heads,  config.encoder.n_ctx,  config.merge_size,
+                                           config.encoder.eps,      config.adaptor_eps};
         candidate = probe_transcribe_encoder_template(sidecars, model_path);
         const SidecarRequest request =
-            transcribe_encoder_request(model_path, window, &candidate, &load_transcribe_encoder, source);
+            transcribe_encoder_request(model_path, window, shape, &candidate, &load_transcribe_encoder, source);
         slot = sidecars.add(request);
         const pcm::SlotStatus status = slot->status();
         if (slot->spec().route == pcm::Route::generate) {

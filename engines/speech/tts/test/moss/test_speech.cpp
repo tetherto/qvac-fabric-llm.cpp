@@ -1,6 +1,7 @@
 #include "speech_fixtures.h"
 #include "../../../test/moss_precision.h"
 
+#include "json.hpp"
 #include "moss/cli.h"
 #include "moss/speech_generation.h"
 #include "moss/speech_lm.h"
@@ -779,15 +780,26 @@ public:
     bool strict_ = false;
     bool routed_ = true;
     bool block_until_cancel = false;
+    // With block_until_cancel, the acquisitions before this one answer at once.
+    int block_from_acquire = 1;
     std::atomic<bool> in_acquire{false};
     int acquires = 0;
 
-    StageCall acquire(const std::atomic<bool> * cancel) override {
+    std::chrono::milliseconds last_estimate{-1};
+
+    StageCall acquire(const std::atomic<bool> * cancel, std::chrono::milliseconds ggml_estimate) override {
         ++acquires;
-        if (block_until_cancel) {
+        last_estimate = ggml_estimate;
+        if (block_until_cancel && acquires >= block_from_acquire) {
             in_acquire = true;
-            while (!(cancel && cancel->load())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            return {};
+            // Bounded, so a dropped cancel flag fails the test instead of hanging it.
+            const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!(cancel && cancel->load()) && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            StageCall call;
+            call.pending = pending;
+            return call;
         }
         StageCall call;
         call.model = model;
@@ -835,6 +847,8 @@ void test_tokenizer_stage_acquisition() {
     tokenizer.begin_run();
     check(tokenizer.encode(audio) == reference.encode(audio) && stage->acquires == 1,
           "a pending stage runs the full segment on ggml after one acquisition");
+    check(stage->last_estimate == tokenizer_acquire_budget() && stage->last_estimate.count() > 0,
+          "a full segment's acquisition carries its estimated ggml time as the bounded wait's deadline");
     check(tokenizer.run_pending() && tokenizer.run_backend() == GGML_STAGE_BACKEND,
           "the run reports coreml_pending on ggml");
 
@@ -856,10 +870,35 @@ void test_tokenizer_stage_acquisition() {
     std::filesystem::remove(path);
 }
 
-// The engine's cancel flag ends a full segment's Core ML wait, and that
-// segment then yields no codes.
+// Runs `encode` while a second thread sets the cancel flag once the stage is
+// blocked in its acquisition; true when the call threw TokenizationCancelled.
+template <typename Fn>
+bool cancelled_during_acquisition(ScriptedStage & stage, std::atomic<bool> & cancel, Fn && encode) {
+    cancel = false;
+    stage.in_acquire = false;
+    std::thread canceller([&] {
+        while (!stage.in_acquire) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        cancel = true;
+    });
+    bool cancelled = false;
+    try {
+        encode();
+    } catch (const TokenizationCancelled &) {
+        cancelled = true;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "unexpected: %s\n", e.what());
+    }
+    canceller.join();
+    return cancelled;
+}
+
+// The engine's cancel flag ends a full segment's Core ML wait, and the whole
+// tokenization then reports cancelled: no partial codes (a voice would pair
+// the tail's tokens with the head's mel frames), strict included, on every
+// segment count. A later tokenization is unaffected.
 void test_tokenizer_cancel_during_acquisition() {
     const auto path = write_vq("speech-vq-cancel", WEIGHT_SEED);
+    SpeechTokenizer reference(path.string(), {}, 1);
     SpeechTokenizer tokenizer(path.string(), {}, 1);
     auto stage = std::make_shared<ScriptedStage>();
     stage->block_until_cancel = true;
@@ -867,20 +906,82 @@ void test_tokenizer_cancel_during_acquisition() {
     tokenizer.attach_stage(stage);
     std::atomic<bool> cancel{false};
     tokenizer.set_cancel(&cancel);
-    const std::vector<float> audio = random_signal(VQ_CHUNK, AUDIO_SEED);
-    std::thread canceller([&] {
-        while (!stage->in_acquire) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        cancel = true;
-    });
-    std::vector<int32_t> codes = {1};
-    bool threw = false;
-    try {
-        codes = tokenizer.encode_segment(audio.data(), audio.size());
-    } catch (const std::exception &) {
-        threw = true;
+    const std::vector<float> one = random_signal(VQ_CHUNK, AUDIO_SEED);
+    const std::vector<float> longer = random_signal(VQ_CHUNK + VQ_CHUNK / 2, AUDIO_SEED);
+
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode_segment(one.data(), one.size()); }),
+          "a cancel during the acquisition ends the segment as cancelled");
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode(one); }),
+          "a cancelled one-segment voice reports cancelled, not a voice too short");
+    std::vector<int32_t> partial;
+    check(cancelled_during_acquisition(*stage, cancel, [&] { partial = tokenizer.encode(longer); }) &&
+              partial.empty(),
+          "a cancelled 1.5-segment tokenization returns none of the tail's codes");
+
+    cancel = false;
+    stage->block_until_cancel = false;
+    stage->strict_ = false;
+    check(tokenizer.encode(longer) == reference.encode(longer),
+          "after a cancel, the next tokenization equals a clean tokenizer's");
+    std::filesystem::remove(path);
+}
+
+// coreml_pending reports only segments that ran on ggml: a segment cancelled
+// during a pending acquisition never ran, while an earlier pending segment of
+// the same run that did run on ggml keeps the bit.
+void test_tokenizer_pending_only_for_segments_that_ran() {
+    const auto path = write_vq("speech-vq-pending", WEIGHT_SEED);
+    SpeechTokenizer tokenizer(path.string(), {}, 1);
+    auto stage = std::make_shared<ScriptedStage>();
+    stage->pending = true;
+    stage->block_until_cancel = true;
+    tokenizer.attach_stage(stage);
+    std::atomic<bool> cancel{false};
+    tokenizer.set_cancel(&cancel);
+    const std::vector<float> one = random_signal(VQ_CHUNK, AUDIO_SEED);
+
+    tokenizer.begin_run();
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode(one); }) && !tokenizer.run_pending(),
+          "a segment cancelled during a pending acquisition is not reported pending");
+
+    stage->acquires = 0;
+    stage->block_from_acquire = 2;
+    tokenizer.begin_run();
+    std::vector<float> two = one;
+    two.insert(two.end(), one.begin(), one.end());
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode(two); }) && tokenizer.run_pending(),
+          "an earlier segment that ran on ggml keeps the run pending after a later cancel");
+    std::filesystem::remove(path);
+}
+
+// A tokenizer with no Core ML route (this fixture matches no template; a
+// build without Core ML has none at all), the stage SpeechEngine reports,
+// still answers in the shared schema: a schema-1 status naming the stage, and
+// request groups that succeed with the stage skipped whenever their scope
+// covers it.
+void test_tokenizer_status_without_a_route() {
+    const auto path = write_vq("speech-vq-status", WEIGHT_SEED);
+    {
+        SpeechTokenizer tokenizer(path.string(), {}, 1);
+        const auto status = nlohmann::json::parse(tokenizer.coreml().status());
+        check(status.value("schema", 0) == 1 && status.value("engine", "") == "moss" &&
+                  status.contains("generation") && status["stages"].size() == 1 &&
+                  status["stages"][0]["stage"] == "speech-tokenizer" && status["stages"][0]["route"] == "none",
+              "the tokenizer status is schema 1 with the route-none stage (" + status.dump() + ")");
+        const auto skipped = [](const std::string & group) {
+            const auto j = nlohmann::json::parse(group);
+            return j.value("success", false) && j["slots"].empty() && j["skipped_route_none"].size() == 1 &&
+                   j["skipped_route_none"][0]["stage"] == "speech-tokenizer";
+        };
+        const std::atomic<uint64_t> cancels{0};
+        check(skipped(tokenizer.coreml().construction_json()),
+              "the default construction group skips the route-none tokenizer");
+        check(skipped(tokenizer.coreml().prewarm(tts_cpp::CoremlOptions::Prewarm::all, false, cancels)),
+              "a prewarm of every stage skips the route-none tokenizer");
+        const auto none =
+            nlohmann::json::parse(tokenizer.coreml().prewarm(tts_cpp::CoremlOptions::Prewarm::none, false, cancels));
+        check(none.value("success", false) && none["skipped_route_none"].empty(), "a prewarm of nothing skips nothing");
     }
-    canceller.join();
-    check(!threw && codes.empty(), "a cancel during the acquisition ends the segment with no codes, strict included");
     std::filesystem::remove(path);
 }
 
@@ -1021,7 +1122,9 @@ int main() {
         test_tokenizer_sidecar_strict();
         test_tokenizer_stage_acquisition();
         test_tokenizer_cancel_during_acquisition();
+        test_tokenizer_pending_only_for_segments_that_ran();
         test_tokenizer_kill_switch_beats_require();
+        test_tokenizer_status_without_a_route();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "unexpected: %s\n", e.what());
         return 1;

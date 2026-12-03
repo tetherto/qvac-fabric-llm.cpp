@@ -320,8 +320,11 @@ def validate(m: dict, repo: Path = REPO, models: Path | None = None, check_model
         _check_file(errors, "workloads.moss-transcribe.model", mt.get("model"), repo, models, check_models)
         _check_file(errors, "workloads.moss-transcribe.audio", mt.get("audio"), repo, models, check_models)
         runs = mt.get("runs", {})
-        if not all(isinstance(runs.get(k), int) and runs[k] >= 1 for k in ("metal", "cold_generate")):
-            errors.append("workloads.moss-transcribe.runs needs metal and cold_generate run counts")
+        moss_runs = {k: REQUIRED_RUNS[k] for k in RUN_KEYS if k != "cold_prebuilt"}
+        moss_runs["warm_processes"] = 5
+        if not all(isinstance(runs.get(k), int) and runs[k] >= n for k, n in moss_runs.items()):
+            errors.append("workloads.moss-transcribe.runs needs at least "
+                          + ", ".join(f"{k} {n}" for k, n in moss_runs.items()))
 
     cv = wl.get("cosyvoice3")
     if cv is not None:

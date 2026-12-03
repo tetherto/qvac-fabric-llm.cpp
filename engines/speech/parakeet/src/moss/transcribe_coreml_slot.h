@@ -10,6 +10,7 @@
 
 #include "coreml/parakeet_coreml_sidecars.h"
 #include "coreml_fit.h"
+#include "moss/transcribe_fit.h"
 
 #include <cstdint>
 #include <string>
@@ -36,6 +37,28 @@ struct TranscribeEncoderWindow {
     int width = 0;   // embedding width
 };
 
+// The encoder's dimensions beyond its window, from the GGUF: with the window
+// they say whether a bundle compiles the embedded template's network.
+struct TranscribeEncoderShape {
+    int layers = 0;     // encoder blocks
+    int embd = 0;       // encoder width
+    int ff = 0;         // encoder feed-forward width
+    int heads = 0;      // encoder attention heads
+    int ctx = 0;        // encoder positions per window
+    int merge = 0;      // adaptor merge size
+    float eps = 0.0f;   // encoder layer-norm epsilon
+    float adaptor_eps = 0.0f;
+};
+
+// The template's measured memory (the compute units it was validated for
+// and the cold compile's admission reserve) when the window and shape are the
+// template's network; null for any other encoder. It is compiled into every
+// Core ML build, with or without the generator, so a prebuilt bundle of that
+// network is admitted against the measured reserve in both.
+// test-parakeet-coreml-route checks these values against template.json.
+const pcm::generation::TemplateMemory * transcribe_encoder_measured_memory(const TranscribeEncoderWindow & window,
+                                                                         const TranscribeEncoderShape & shape);
+
 // The slot's geometry: the loader kind, then the window. It is part of the
 // runtime's sharing key, so only loaders that accept the same window share a
 // model.
@@ -57,8 +80,12 @@ pcm::generation::Candidate probe_transcribe_encoder_template(const CoremlSidecar
 // the window as the loader's geometry, the probed template (null: prebuilt
 // only) and the identity of the GGUF the model loaded its weights from. The
 // stage's default compute units are `all` (today's prebuilt default), or the
-// template's default when only the template can serve the stage.
+// template's default when only the template can serve the stage. With the
+// bundle present, an encoder of the template's network carries its measured
+// memory (transcribe_encoder_measured_memory) for the bundle's admission
+// reserve, whether or not the template was probed.
 SidecarRequest transcribe_encoder_request(const std::string & gguf_path, const TranscribeEncoderWindow & window,
+                                          const TranscribeEncoderShape & shape,
                                           const pcm::generation::Candidate * generated, pcm::LoadFn load_fn,
                                           const pcm::SourceStat & source);
 
@@ -90,5 +117,10 @@ using DeclaredIoBytesFn = uint64_t (*)(const char * bundle_path);
 TranscribeEncoderFit transcribe_encoder_fit(const CoremlSidecars & sidecars, const std::string & gguf_path,
                                             const TranscribeEncoderWindow & window, uint64_t encoder_parameters,
                                             DeclaredIoBytesFn declared_io_bytes = nullptr);
+
+// What fit_params charges for the encoder (apply_coreml_encoder): the route,
+// the charge with the margin (0 for a prebuilt bundle without a weight file,
+// which has no estimate), whether it is validated and why Core ML is off.
+CoremlEncoderProjection transcribe_encoder_projection(const TranscribeEncoderFit & fit);
 
 }  // namespace parakeet::moss::detail

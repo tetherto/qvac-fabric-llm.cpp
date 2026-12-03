@@ -127,6 +127,12 @@ struct SidecarRequest {
     // default (1.6 x weights/weight.bin).
     const pcm::generation::Candidate * generated = nullptr;
     pcm::SourceStat source;
+    // With a prebuilt bundle present: the measured memory of the network the
+    // bundle compiles, when the engine knows it without the generator (null:
+    // unknown). Validated for the resolved units, its compiler reserve sets
+    // the bundle's admission reserve as a matched template's does, so a build
+    // without the generator admits the same cold load.
+    const pcm::generation::TemplateMemory * prebuilt_memory = nullptr;
 };
 
 // The sidecar slots of one loaded model.

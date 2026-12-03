@@ -326,9 +326,13 @@ ggml-only ones.
 A cold Neural Engine load waits until available memory reaches the
 artifact's compiler reserve (`deferred(memory)` in the status meanwhile). An
 adjacent sidecar takes the larger of 1.6 times its weight file and, when the
-GGUF matches the template and the template was validated for the resolved
-compute units, the template's measured `ane_compile_reserve_bytes`: the
-exporter's bundle compiles the same network as the generated one.
+model's encoder is the template's network and the template was validated for
+the resolved compute units, the template's measured
+`ane_compile_reserve_bytes`: the exporter's bundle compiles the same network
+as the generated one. The engine keeps that network's dimensions and these
+measured values in builds without the generator too
+(`PARAKEET_COREML_GENERATE=OFF`, the iOS default), so the bundle is admitted
+against the same reserve there.
 
 ### Memory validation
 
@@ -375,7 +379,9 @@ times the largest size the service reached while loading.
 
 `bench-moss-transcribe-coreml` times one 30 s window of
 `test/samples/diarization-sample-16k.wav` with the f16 GGUF (median of five
-after a warm-up) against the ggml encoder on Metal, measured 2026-10-08:
+after a warm-up) against the ggml encoder on the explicit Metal backend (it
+fails when Metal cannot initialize and prints the device it ran on), measured
+2026-10-08:
 
 | Machine | ggml Metal | `all` (default) | `cpu_and_gpu` | `cpu_and_ane` |
 |---|---:|---:|---:|---:|
@@ -390,6 +396,20 @@ encoder is a small part of a transcription: on the M4 the 27 s sample takes
 an M3 Ultra the GPU outruns the Neural Engine, so the default placement is
 slower than ggml there; set `MOSS_COREML_COMPUTE_UNITS=cpu_and_gpu` on such
 machines, or leave the sidecar out.
+
+`scripts/bench-moss-transcribe-coreml.py` runs the first-call benchmark on
+the pinned workload of `scripts/coreml/bench-manifest.json`, with ggml on
+Metal in every run and each first-call process in a fresh host identity:
+Metal against the cold generated encoder (the gate is the median of the
+whole first call, construction plus transcription, at most 1.05 times
+Metal's), time to ready with `wait = construct` and `prewarm = all`, startup
+of new processes of one primed identity, the in-memory calls after
+`coreml_wait()`, and warm windows from processes alternating between the
+generated encoder and the exporter's fp16 bundle (within 5 %). It records
+the power source, footprint, maximum RSS, the time spent `deferred(memory)`
+and each identity's e5rt bytes, and fails off AC power unless
+`--allow-battery`. `test-bench-moss-transcribe-coreml` checks its rules
+without a model.
 
 ## Hexagon NPU
 
@@ -578,7 +598,8 @@ memory reading. `test-parakeet-coreml-route` checks the encoder slot's glue on
 the runtime with fake loaders: the `MOSS_COREML_*` variables, the slot
 request, the fit charge per route, and the compiler reserve of an adjacent
 sidecar (a cold load deferred at a reading between the default and the
-measured reserve).
+measured reserve, with and without the generator; the engine's copy of the
+measured values checked against `template.json`).
 `test-export-moss-transcribe-coreml` (Python; skips without `numpy` or
 `torch`) checks the exporter's PyTorch rebuild against an independent NumPy
 Whisper encoder and adaptor on tiny random weights, the sidecar name rule, and,

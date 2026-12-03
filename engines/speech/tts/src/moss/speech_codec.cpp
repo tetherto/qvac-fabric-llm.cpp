@@ -198,6 +198,8 @@ struct SpeechCodec::Impl {
     }
 
     const SpeechVoice & default_voice() {
+        // A cancelled tokenization throws out of voice(), so a voice built
+        // under a cancel is never cached.
         if (!cached_default) {
             cached_default = std::make_unique<SpeechVoice>(voice(default_audio, default_rate));
         }
