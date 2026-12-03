@@ -67,7 +67,15 @@ placement placement_named(const char * compute_units) {
     return ALL_PLACEMENT;
 }
 
-MLModel * load_model(const char * path_mlmodelc, const placement & where, const char * function_name = nullptr) {
+void set_load_error(moss_coreml_load_error * error, int kind, const char * domain, int64_t code) {
+    if (error == nullptr) return;
+    error->kind = kind;
+    error->code = code;
+    std::snprintf(error->domain, sizeof(error->domain), "%s", domain != nullptr ? domain : "");
+}
+
+MLModel * load_model(const char * path_mlmodelc, const placement & where, const char * function_name = nullptr,
+                     moss_coreml_load_error * error = nullptr) {
     NSString * path = [[NSString alloc] initWithUTF8String:path_mlmodelc];
     if (path == nil) return nil;
     MLModelConfiguration * config = [[MLModelConfiguration alloc] init];
@@ -77,9 +85,11 @@ MLModel * load_model(const char * path_mlmodelc, const placement & where, const 
         if (@available(macOS 15.0, iOS 18.0, *)) {
             config.functionName = [NSString stringWithUTF8String:function_name];
         } else {
+            set_load_error(error, MOSS_COREML_LOAD_UNSUPPORTED, "", 0);
             return nil;
         }
 #else
+        set_load_error(error, MOSS_COREML_LOAD_UNSUPPORTED, "", 0);
         return nil;
 #endif
     }
@@ -88,7 +98,12 @@ MLModel * load_model(const char * path_mlmodelc, const placement & where, const 
                                         configuration:config
                                                 error:&err];
     if (model == nil && err != nil) std::fprintf(stderr, "Core ML: %s\n", err.localizedDescription.UTF8String);
-    return (model == nil || err != nil) ? nil : model;
+    if (model == nil || err != nil) {
+        set_load_error(error, MOSS_COREML_LOAD_FRAMEWORK, err != nil ? err.domain.UTF8String : "",
+                       err != nil ? (int64_t) err.code : 0);
+        return nil;
+    }
+    return model;
 }
 
 std::vector<int64_t> dims_of(NSArray<NSNumber *> * shape) {
@@ -412,16 +427,26 @@ struct moss_coreml_model * moss_coreml_load(const char * path_mlmodelc, const ch
 
 struct moss_coreml_model * moss_coreml_load_function(const char * path_mlmodelc, const char * compute_units,
                                                      const char * function_name) {
-    if (path_mlmodelc == nullptr) return nullptr;
+    return moss_coreml_load_function_ex(path_mlmodelc, compute_units, function_name, nullptr);
+}
+
+struct moss_coreml_model * moss_coreml_load_function_ex(const char * path_mlmodelc, const char * compute_units,
+                                                        const char * function_name, moss_coreml_load_error * error) {
+    set_load_error(error, MOSS_COREML_LOAD_OK, "", 0);
+    if (path_mlmodelc == nullptr) {
+        set_load_error(error, MOSS_COREML_LOAD_INTERFACE, "", 0);
+        return nullptr;
+    }
     @autoreleasepool {
         const placement where   = placement_named(compute_units);
-        MLModel *       mlmodel = load_model(path_mlmodelc, where, function_name);
+        MLModel *       mlmodel = load_model(path_mlmodelc, where, function_name, error);
         if (mlmodel == nil) return nullptr;
         auto * model  = new moss_coreml_model();
         model->model  = CFBridgingRetain(mlmodel);
         model->label  = where.label;
         if (!bind_io(model, mlmodel) || !bind_state(model, mlmodel)) {
             std::fprintf(stderr, "Core ML: cannot bind model inputs, outputs or state (%s)\n", path_mlmodelc);
+            set_load_error(error, MOSS_COREML_LOAD_INTERFACE, "", 0);
             release_model(model);
             return nullptr;
         }

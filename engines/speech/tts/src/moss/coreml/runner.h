@@ -15,6 +15,27 @@ struct moss_coreml_model * moss_coreml_load(const char * path_mlmodelc, const ch
 struct moss_coreml_model * moss_coreml_load_function(const char * path_mlmodelc, const char * compute_units,
                                                      const char * function_name);
 
+// Why a load returned null (moss_coreml_load_function_ex): the framework
+// refused the model (its NSError's domain and code; an interrupted XPC
+// connection or a memory shortage look like this too), the model loaded but
+// its inputs, outputs or state cannot be used (the interface is incompatible),
+// or this runtime cannot load a named function.
+enum {
+    MOSS_COREML_LOAD_OK = 0,
+    MOSS_COREML_LOAD_FRAMEWORK = 1,
+    MOSS_COREML_LOAD_INTERFACE = 2,
+    MOSS_COREML_LOAD_UNSUPPORTED = 3,
+};
+struct moss_coreml_load_error {
+    int kind;
+    char domain[128];
+    int64_t code;
+};
+
+struct moss_coreml_model * moss_coreml_load_function_ex(const char * path_mlmodelc, const char * compute_units,
+                                                        const char * function_name,
+                                                        struct moss_coreml_load_error * error);
+
 // Writes the model's function names, comma-separated, into `names` without
 // loading or compiling any of them. Returns the count, or -1 when the model
 // cannot be read, the runtime predates multi-function models, or the list
