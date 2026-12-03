@@ -4088,6 +4088,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        // the compact path of this attention reads counts back from the device, which a captured stream cannot do
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_cuda_flash_attn_ext_reads_back(node)) {
+            use_cuda_graph = false;
+        }
+
         if (!use_cuda_graph) {
             break;
         }
@@ -9063,10 +9068,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_bias_table_fusion_count;
     }
     if (strcmp(name, "ggml_backend_cuda_fattn_prefix_count") == 0) {
-        return (void *)ggml_backend_cuda_fattn_prefix_count;
+        return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_prefix_count : nullptr;
     }
     if (strcmp(name, "ggml_backend_cuda_fattn_compact_count") == 0) {
-        return (void *)ggml_backend_cuda_fattn_compact_count;
+        return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_compact_count : nullptr;
     }
     if (strcmp(name, "ggml_backend_cuda_moe_weighted_reduction_count") == 0) {
         return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_moe_weighted_reduction_count;

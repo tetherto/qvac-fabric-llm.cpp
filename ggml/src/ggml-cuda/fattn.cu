@@ -986,16 +986,9 @@ static __global__ void k_fattn_compact_bias_mask(
     }
 }
 
-// the scan reads counts back to the host, which a stream cannot do while it is captured
-static bool fattn_compact_is_capturing(cudaStream_t stream) {
-#ifdef USE_CUDA_GRAPH
-    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
-    return status != cudaStreamCaptureStatusNone;
-#else
-    GGML_UNUSED(stream);
-    return false;
-#endif // USE_CUDA_GRAPH
+// the compact path is tuned on NVIDIA only
+static bool fattn_compact_device_ok(const int device) {
+    return GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc);
 }
 
 // the caller's bound on the cells one query can see (ggml_flash_attn_ext_set_n_kv_max), 0 for a dense layer
@@ -1008,9 +1001,9 @@ static bool fattn_compact_f16_rows(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F16 && t->nb[0] == sizeof(half) && t->ne[3] == 1;
 }
 
-// one sequence of many queries in whole chunks, F16 K/V rows; tuned on NVIDIA only
-static bool fattn_compact_applies(const ggml_tensor * dst, cudaStream_t stream) {
-    if (!GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+// one sequence of many queries in whole chunks, F16 K/V rows
+static bool fattn_compact_applies(const ggml_tensor * dst) {
+    if (!fattn_compact_device_ok(ggml_cuda_get_device())) {
         return false;
     }
     const ggml_tensor * Q    = dst->src[0];
@@ -1023,8 +1016,11 @@ static bool fattn_compact_applies(const ggml_tensor * dst, cudaStream_t stream) 
     }
     return Q->ne[3] == 1 && mask->ne[3] == 1 && dst->src[5] == nullptr && Q->ne[1] >= FATTN_COMPACT_MIN_QUERIES &&
            Q->ne[1] % FATTN_COMPACT_CHUNK == 0 && mask->ne[1] >= Q->ne[1] && K->ne[1] == mask->ne[0] && K->ne[1] == V->ne[1] &&
-           K->ne[1] >= FATTN_COMPACT_MIN_GAIN*FATTN_COMPACT_CHUNK && fattn_compact_f16_rows(K) && fattn_compact_f16_rows(V) &&
-           !fattn_compact_is_capturing(stream);
+           K->ne[1] >= FATTN_COMPACT_MIN_GAIN*FATTN_COMPACT_CHUNK && fattn_compact_f16_rows(K) && fattn_compact_f16_rows(V);
+}
+
+bool ggml_cuda_flash_attn_ext_compact_supported() {
+    return ggml_cuda_info().device_count > 0 && fattn_compact_device_ok(0);
 }
 
 // scratch of the compact path (mask, K and V per chunk, flags and lists) against the mask per head of the dense path
@@ -1080,6 +1076,32 @@ static std::vector<int> fattn_prefix_lengths(const std::vector<int32_t> & counts
 static bool fattn_prefix_can_gain(const fattn_compact_shape & shape) {
     const int64_t segment = (int64_t) FATTN_PREFIX_CHUNKS*FATTN_COMPACT_CHUNK;
     return 100*(shape.n_q - segment) >= 2*(100 - FATTN_PREFIX_MAX_PERCENT)*shape.n_kv;
+}
+
+static fattn_compact_shape fattn_compact_shape_of(const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    fattn_compact_shape shape;
+    shape.n_kv          = (int) K->ne[1];
+    shape.n_q           = (int) Q->ne[1];
+    shape.n_head        = (int) Q->ne[2];
+    shape.n_head_kv     = (int) K->ne[2];
+    shape.n_embd_head_k = (int) K->ne[0];
+    shape.n_embd_head_v = (int) V->ne[0];
+    shape.n_chunks      = shape.n_q/FATTN_COMPACT_CHUNK;
+    shape.n_cap         = 0;
+    return shape;
+}
+
+// the mask is scanned for a window given by the caller, or for a causal batch large enough to gain from prefixes
+static bool fattn_compact_scans(const ggml_tensor * dst, const fattn_compact_shape & shape) {
+    return fattn_compact_has_window(dst, shape.n_kv) || fattn_prefix_can_gain(shape);
+}
+
+bool ggml_cuda_flash_attn_ext_reads_back(const ggml_tensor * dst) {
+    return ggml_flash_attn_ext_has_indexed_bias(dst) && fattn_compact_applies(dst) && fattn_compact_scans(dst, fattn_compact_shape_of(dst));
 }
 
 static bool fattn_prefix_is_worth_it(const std::vector<int> & lengths, const fattn_compact_shape & shape) {
@@ -1163,27 +1185,17 @@ static void fattn_prefix_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor *
 
 static bool ggml_cuda_flash_attn_ext_compact_indexed_bias(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
-    if (!fattn_compact_applies(dst, stream)) {
+    if (!fattn_compact_applies(dst)) {
         return false;
     }
-    const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    fattn_compact_shape shape;
-    shape.n_kv          = (int) K->ne[1];
-    shape.n_q           = (int) Q->ne[1];
-    shape.n_head        = (int) Q->ne[2];
-    shape.n_head_kv     = (int) K->ne[2];
-    shape.n_embd_head_k = (int) K->ne[0];
-    shape.n_embd_head_v = (int) V->ne[0];
-    shape.n_chunks      = shape.n_q/FATTN_COMPACT_CHUNK;
-
-    // the mask is scanned for a window given by the caller, or for a causal batch large enough to gain from prefixes
-    const bool has_window = fattn_compact_has_window(dst, shape.n_kv);
-    if (!has_window && !fattn_prefix_can_gain(shape)) {
+    fattn_compact_shape shape = fattn_compact_shape_of(dst);
+    if (!fattn_compact_scans(dst, shape)) {
         return false;
     }
+    const bool has_window = fattn_compact_has_window(dst, shape.n_kv);
 
     ggml_cuda_pool_alloc<int32_t> flags(ctx.pool(), (size_t) shape.n_chunks*shape.n_kv);
     ggml_cuda_pool_alloc<int32_t> counts_dev(ctx.pool(), 2*shape.n_chunks);
