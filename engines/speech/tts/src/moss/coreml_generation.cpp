@@ -8,6 +8,12 @@
 #include <stdexcept>
 #include <utility>
 
+#ifndef TTS_CPP_USE_COREML
+#include "json.hpp"
+
+#include <cstdlib>
+#endif
+
 #ifdef TTS_CPP_USE_COREML
 #include "coreml_sidecar_path.h"
 
@@ -407,10 +413,17 @@ public:
 };
 #else
 // Without Core ML every unit runs on ggml; a strict policy (the
-// environment's or use=require, unless disabled) still refuses it.
+// environment's or use=require, unless disabled) still refuses it. Status and
+// request groups keep the shared schema: the stage is route none,
+// unsupported(build), skipped by any group whose scope covers it.
 class GgmlStage final : public CoremlStage {
 public:
     bool strict_ = false;
+    std::string stage;
+    std::string units;
+    std::string cache_dir;
+    CoremlOptions::Prewarm construction_scope = CoremlOptions::Prewarm::predicted;
+
     StageCall acquire(const std::atomic<bool> *,
                       std::chrono::milliseconds) override {
         return {};
@@ -419,16 +432,57 @@ public:
     bool routed() const override { return false; }
     bool ready() const override { return false; }
     std::string state() const override { return "unsupported(build)"; }
-    std::string status() const override { return "{}"; }
-    std::string construction_json() const override {
-        return R"({"group":"construction","success":true,"nothing_to_prepare":true,"slots":[],"skipped_route_none":[]})";
+    std::string status() const override {
+        nlohmann::json j;
+        j["schema"] = 1;
+        j["engine"] = "moss";
+        j["cache_dir"] = cache_dir;
+        j["generation"] = {{"supported", false}, {"reason", "build"}};
+        j["stages"] = nlohmann::json::array({stage_json()});
+        return j.dump();
     }
-    std::string prewarm(CoremlOptions::Prewarm, bool,
+    std::string construction_json() const override {
+        return group("construction", construction_scope);
+    }
+    std::string prewarm(CoremlOptions::Prewarm scope, bool,
                         const std::atomic<uint64_t> &) override {
-        return R"({"group":"prewarm","success":true,"nothing_to_prepare":true,"slots":[],"skipped_route_none":[]})";
+        return group("prewarm", scope);
     }
     bool wait(int64_t, const std::atomic<uint64_t> *) const override {
         return false;
+    }
+
+private:
+    nlohmann::json stage_json() const {
+        nlohmann::json j;
+        j["stage"] = stage;
+        j["function"] = "main";
+        j["state"] = "unsupported(build)";
+        j["route"] = "none";
+        j["compute_units"] = units;
+        j["label"] = "ggml";
+        j["artifact_key"] = nullptr;
+        j["path"] = nullptr;
+        j["hint"] = nullptr;
+        j["timings_ms"] = {{"queued", 0}, {"digest", 0}, {"write", 0},
+                           {"compile", 0}, {"load", 0},   {"warm", 0}};
+        j["bytes_on_disk"] = 0;
+        j["error"] = nullptr;
+        j["error_class"] = nullptr;
+        return j;
+    }
+
+    std::string group(const char * kind, CoremlOptions::Prewarm scope) const {
+        nlohmann::json j;
+        j["group"] = kind;
+        j["success"] = true;
+        j["nothing_to_prepare"] = true;
+        j["slots"] = nlohmann::json::array();
+        j["skipped_route_none"] = nlohmann::json::array();
+        if (scope != CoremlOptions::Prewarm::none &&
+            scope != CoremlOptions::Prewarm::unset)
+            j["skipped_route_none"].push_back(stage_json());
+        return j.dump();
     }
 };
 #endif
@@ -590,6 +644,23 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
     }
     auto out = std::make_shared<GgmlStage>();
     out->strict_ = policy.strict && !policy.disabled;
+    out->stage = stage_name(stage);
+    out->units = options.compute_units.value_or("");
+    if (out->units.empty()) {
+        const char * units = std::getenv("MOSS_COREML_COMPUTE_UNITS");
+        const std::string value = units ? units : "";
+        out->units = value == "all" || value == "cpu_and_ane" ||
+                             value == "cpu_and_gpu" || value == "cpu_only"
+                         ? value
+                         : "cpu_and_gpu";
+    }
+    if (options.cache_dir) {
+        out->cache_dir = *options.cache_dir;
+    } else if (const char * shared = std::getenv("QVAC_COREML_CACHE_DIR")) {
+        out->cache_dir = shared;
+    }
+    if (options.prewarm != CoremlOptions::Prewarm::unset)
+        out->construction_scope = options.prewarm;
     return out;
 #endif
 }
