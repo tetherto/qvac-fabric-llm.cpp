@@ -906,6 +906,10 @@ static void common_params_fit_impl(
 
     if (auto_prefetch) {
         cparams->prefetch_weights = true;
+        // step 1 set an unset context to its full size; the fit with prefetch on may still reduce it
+        if (n_ctx_auto) {
+            cparams->n_ctx = 0;
+        }
         common_params_fit_impl(
             path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, false, log_level, moe_cache_auto_explicit,
             measurement, extra_state);
@@ -923,6 +927,7 @@ static void common_params_fit_impl(
 
     // step 2: try reducing memory use by reducing the context size
 
+    bool pool_short = host_shared_deficit > 0; // the host pool stays short at the context step 2 settles on
     {
         int64_t global_surplus = sum_projected_free;
         if (nd == 0) {
@@ -988,11 +993,13 @@ static void common_params_fit_impl(
                         return common_fit_reduced_n_ctx(used_target, used, used_min_ctx, n_ctx_max, n_ctx_min_total, n_streams);
                     };
                     uint32_t n_ctx_reduced = reduced_n_ctx(sum_used_target, sum_projected_used, sum_projected_used_min_ctx);
-                    if (any_device_shares_host) {
-                        const int64_t pool_target = dmds_full.back().free - margins[0];
-                        n_ctx_reduced = std::min(n_ctx_reduced, reduced_n_ctx(pool_target,
-                            shared_pool_used(dmds_full, detail_full),
-                            shared_pool_used(dmds_min_ctx, detail_min_ctx)));
+                    if (nd > 0) {
+                        // the host and the devices that share its memory draw on one pool, the host row alone next to
+                        // discrete devices
+                        const uint32_t n_ctx_pool = reduced_n_ctx(dmds_full.back().free - margins[0],
+                            shared_pool_used(dmds_full, detail_full), shared_pool_used(dmds_min_ctx, detail_min_ctx));
+                        pool_short    = n_ctx_pool == 0;
+                        n_ctx_reduced = std::min(n_ctx_reduced, n_ctx_pool);
                     }
                     if (n_ctx_reduced > 0) {
                         cparams->n_ctx = n_ctx_reduced;
@@ -1026,6 +1033,13 @@ static void common_params_fit_impl(
     }
     if (nd == 0) {
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
+    }
+
+    // when every device shares host memory, moving layers between them and the host frees none of that memory
+    if (pool_short && std::all_of(shares_host.begin(), shares_host.end(), [](bool shares) { return shares; })) {
+        throw common_params_fit_exception(
+            "the memory shared by the host and unified devices stays short by reducing context, and moving layers "
+            "frees none of it, abort");
     }
 
     // When only the combined host+shared budget was short (every device row
@@ -1164,6 +1178,28 @@ static void common_params_fit_impl(
         mparams.tensor_buft_overrides = tensor_buft_overrides;
     };
 
+    // the placement get_memory_for_layers measured last, kept for the check of the final placement
+    struct measured_placement {
+        std::vector<ngl_t>                      ngl_per_device;
+        std::vector<ggml_backend_buffer_type_t> overflow_bufts;
+        dmds_t                                  dmds;
+        common_fit_probe_detail                 detail;
+
+        bool same_as(const std::vector<ngl_t> & ngl, const std::vector<ggml_backend_buffer_type_t> & bufts) const {
+            if (ngl.size() != ngl_per_device.size() || bufts != overflow_bufts) {
+                return false;
+            }
+            for (size_t id = 0; id < ngl.size(); id++) {
+                if (ngl[id].n_layer != ngl_per_device[id].n_layer || ngl[id].n_part != ngl_per_device[id].n_part ||
+                        ngl[id].overflow_type != ngl_per_device[id].overflow_type) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    measured_placement last_measured;
+
     // utility function that returns the memory use per device for given numbers of layers per device
     auto get_memory_for_layers = [&](
             const char * func_name,
@@ -1172,9 +1208,11 @@ static void common_params_fit_impl(
         llama_model_params mparams_copy = *mparams;
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
+        common_fit_probe_detail detail_nl;
         dmds_t dmd_nl = common_get_device_memory_data_impl(
-            path_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmd_nl);
+            path_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_nl);
+        add_extra_memory(dmd_nl, &detail_nl);
+        last_measured = { ngl_per_device, overflow_bufts, dmd_nl, detail_nl };
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -1274,11 +1312,14 @@ static void common_params_fit_impl(
         if (!any_device_shares_host) {
             return;
         }
-        common_fit_probe_detail detail_placed;
-        dmds_t dmds_placed = common_get_device_memory_data_impl(
-            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_placed);
-        add_extra_memory(dmds_placed, &detail_placed);
-        const int64_t pool_free_after = dmds_full.back().free - shared_pool_used(dmds_placed, detail_placed);
+        if (!last_measured.same_as(ngl_per_device, overflow_bufts)) {
+            common_fit_probe_detail detail_placed;
+            dmds_t dmds_placed = common_get_device_memory_data_impl(
+                path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_placed);
+            add_extra_memory(dmds_placed, &detail_placed);
+            last_measured = { ngl_per_device, overflow_bufts, dmds_placed, detail_placed };
+        }
+        const int64_t pool_free_after = dmds_full.back().free - shared_pool_used(last_measured.dmds, last_measured.detail);
         if (pool_free_after < margins[0]) {
             throw common_params_fit_exception("the placement leaves " + std::to_string(pool_free_after/MiB) +
                 " MiB of the memory shared by the host and unified devices, short of the " +
