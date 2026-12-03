@@ -4933,10 +4933,11 @@ static void ggml_rope_flux_check_pe(const struct ggml_tensor * a, const struct g
     GGML_ASSERT(b->ne[3] == a->ne[2]);
 }
 
-struct ggml_tensor * ggml_rope_flux(
+struct ggml_tensor * ggml_rope_flux_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
-        struct ggml_tensor  * b) {
+        struct ggml_tensor  * b,
+        bool                  split_half) {
     GGML_ASSERT(a->type == GGML_TYPE_F32);
     GGML_ASSERT(a->ne[0] % 2 == 0);
     GGML_ASSERT(a->ne[3] == 0 || a->ne[1] <= INT64_MAX / a->ne[3]);
@@ -4952,7 +4953,17 @@ struct ggml_tensor * ggml_rope_flux(
     result->src[0] = a;
     result->src[1] = b;
 
+    const int32_t mode = split_half ? 1 : 0;
+    ggml_set_op_params(result, &mode, sizeof(mode));
+
     return result;
+}
+
+struct ggml_tensor * ggml_rope_flux(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b) {
+    return ggml_rope_flux_ext(ctx, a, b, false);
 }
 
 // ggml_rope_back

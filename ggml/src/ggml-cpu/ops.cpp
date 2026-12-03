@@ -7372,16 +7372,18 @@ static void ggml_rope_flux_copy_row(const char * src_row, size_t nb0, int64_t d_
 }
 
 static void ggml_rope_flux_rotate_row(
-        const char * src_row, size_t nb0, const ggml_tensor * pe, const char * pe_row, int64_t n_pairs, float * dst_row) {
+        const char * src_row, size_t nb0, const ggml_tensor * pe, const char * pe_row, int64_t n_pairs, bool split_half, float * dst_row) {
     for (int64_t pair = 0; pair < n_pairs; ++pair) {
-        const char * x = src_row + 2*pair*nb0;
+        const int64_t d0 = split_half ? pair : 2*pair;
+        const int64_t d1 = split_half ? pair + n_pairs : 2*pair + 1;
+        const char * x = src_row + d0*nb0;
         const char * m = pe_row + pair*pe->nb[2];
 
         const float x_even = *(const float *) x;
-        const float x_odd  = *(const float *) (x + nb0);
+        const float x_odd  = *(const float *) (src_row + d1*nb0);
 
-        dst_row[2*pair]     = x_even * *(const float *) m               + x_odd * *(const float *) (m + pe->nb[0]);
-        dst_row[2*pair + 1] = x_even * *(const float *) (m + pe->nb[1]) + x_odd * *(const float *) (m + pe->nb[1] + pe->nb[0]);
+        dst_row[d0]     = x_even * *(const float *) m               + x_odd * *(const float *) (m + pe->nb[0]);
+        dst_row[d1] = x_even * *(const float *) (m + pe->nb[1]) + x_odd * *(const float *) (m + pe->nb[1] + pe->nb[0]);
     }
 }
 
@@ -7403,7 +7405,7 @@ static void ggml_rope_flux_rows(const ggml_tensor * dst, int64_t r0, int64_t r1)
         if (pe == nullptr) {
             ggml_rope_flux_copy_row(src_row, src0->nb[0], d_head, dst_row);
         } else {
-            ggml_rope_flux_rotate_row(src_row, src0->nb[0], pe, (const char *) pe->data + l*pe->nb[3], d_head/2, dst_row);
+            ggml_rope_flux_rotate_row(src_row, src0->nb[0], pe, (const char *) pe->data + l*pe->nb[3], d_head/2, dst->op_params[0] != 0, dst_row);
         }
     }
 }

@@ -1713,7 +1713,7 @@ static bool ggml_metal_device_supports_im2col_3d(const struct ggml_tensor * op) 
 static bool ggml_metal_device_supports_rope_flux(const struct ggml_tensor * op) {
     const struct ggml_tensor * x  = op->src[0];
     const struct ggml_tensor * pe = op->src[1];
-    return x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+    return op->op_params[0] == 0 && x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
         (pe == NULL || pe->type == GGML_TYPE_F32) && ggml_nelements(op) <= INT32_MAX;
 }
 
