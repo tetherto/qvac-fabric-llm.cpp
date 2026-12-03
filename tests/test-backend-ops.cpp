@@ -16212,6 +16212,9 @@ struct test_bias_table : public test_case {
     const int64_t n_tokens;
     mutable bool has_fusion_counter = false;
 
+    // the table is a MUL_MAT, which a backend may multiply in half precision (Vulkan with fp16), so it gets the bound of MUL_MAT
+    static constexpr double max_nmse_err_mul_mat = 5e-4;
+
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "BIAS_TABLE";
@@ -16220,6 +16223,8 @@ struct test_bias_table : public test_case {
     std::string vars() override { return VARS_TO_STR4(n_rel, n_bins, n_head, n_tokens); }
 
     bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return max_nmse_err_mul_mat; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bias_table_fusion_count");
