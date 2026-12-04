@@ -472,7 +472,18 @@ script).
    package with the C++ generator (`qvac-coreml-tool generate`), compares its
    `weight.bin` blob by blob with the exporter's (`qvac-coreml-tool verify`)
    and its spec, patches applied, with the exporter's. `--all` checks every
-   template under `engines/*/coreml-templates/`.
+   template under `engines/*/coreml-templates/`. Each twin's files (the twin,
+   its f32 expansion, both packages) are deleted once it is checked, and
+   twins A and B are compared by per-tensor digests, so a 0.6B encoder's
+   report holds one f32 twin (2.4 GB) at a time.
+
+   An exporter whose arguments include `--palettize-bits` runs with
+   coremltools' k-means in parallel: every `OpPalettizerConfig` it makes
+   defaults to `QVAC_COREML_KMEANS_WORKERS` worker processes (default: the
+   host's cores, at most 8). coremltools clusters each channel group on its
+   own, so the package is the same as in one process; only the run time
+   changes (about half an hour of k-means for a 0.6B encoder in one
+   process). `extract` and `real` run the exporter the same way.
 
    On a production GGUF the same comparison is the real-weights gate:
 
@@ -527,7 +538,8 @@ affected.
 ### Recipe vocabulary
 
 This generator version knows `t f32 f64 f16 add mul div recip clip reshape
-permute take concat`, `let` bindings, and:
+permute take concat`, `let` bindings, the palettization ops `lut_indices`
+and `lut_values` (below the table), and:
 
 | Op | Semantics |
 |---|---|
@@ -542,13 +554,54 @@ permute take concat`, `let` bindings, and:
 | `provided("key", [deps...])` | an f32 array of the shape `template.json` `provided` declares for `key` (`{"key", "shape"}`), computed by the C++ function the engine registered under `key` (`recipe::register_provided`). `deps` lists what it reads, each `t("name")`, `meta_f("key")` or `meta_s("key")` of a declared `source` or `meta` line, so the source digest covers it; the function sees only those. A blob that uses it is `ulp` |
 | `tile(x, axis, n)` | `n` copies of `x` one after the other along `axis` (`np.tile` on that axis); on a 1-D array, torch's `x.repeat(n)`: `[a,b,c]` → `[a,b,c,a,b,c]`, not NumPy's element-wise `repeat` |
 | `exp(x)`, `sin(x)`, `cos(x)` | the function computed in f64 by libm, element-wise, rounded to `x`'s dtype |
+| `matmul(a, b)` | the product of a 2-D `[m, k]` and `[k, n]` array: each output the sum over `k` in order of the products, both in f64, rounded once to the promoted dtype |
+| `i32(x)` | only the whole expression of an `int32` blob: `x`'s values as little-endian int32; a value that is not an integer in range is a deterministic failure |
 | `l2norm(x, [axes...])` | `sqrt` of the sum of squares over the distinct `axes`, which are kept with size 1 (so the result broadcasts against `x`); the squares are summed in f64 in row-major order over the reduced elements and the f64 root is rounded to `x`'s dtype |
 
-A blob whose expression contains `exp`, `sin`, `cos`, `l2norm`, or `provided()` is compared in the `ulp`
+A blob whose expression contains `exp`, `sin`, `cos`, `matmul`, `l2norm`, or `provided()` is compared in the `ulp`
 class (at most 1 ulp, or within 2^-10 of the blob's largest magnitude): libm
 and the exporter's own arithmetic (NumPy's `float32` `exp`, a pairwise `f32`
-sum) may round differently in the last place. Every other blob must be
+sum) may round differently in the last place. The two blobs of a palettized
+weight are compared in the `lut` class (below). Every other blob must be
 byte-equal.
+
+**Palettized weights.** coremltools' `palettize_weights` (`mode="kmeans"`,
+`granularity="per_grouped_channel"`, as the Parakeet exporters'
+`--palettize-bits` / `--nbits` use it) replaces a weight with a
+`constexpr_lut_to_dense` of two blobs: the indices (`uint<nbits>`, packed from
+the least significant bit of each byte up) and the LUT (fp16). A recipe
+writes them from a `let` of the weight's f32 values, shaped as the
+exporter's const:
+
+```
+let w = reshape(t("encoder.blk.0.ff1.linear1.weight"), [4096,1024])
+blob 9024 uint6 4194304 lut_indices(w, 6, 16, 0)
+blob 3154816 fp16 16384 f16(lut_values(w, 6, 16, 0))
+```
+
+`lut_indices(x, nbits, group, axis)` and `lut_values(x, nbits, group, axis)`
+round `x` to fp16, split the channels along `axis` into groups of `group`
+(0: the whole axis) and cluster each group's values into at most 2^`nbits`
+centroids; `lut_indices` is a `uint<nbits>` blob's whole expression and
+`lut_values` the argument of an fp16 blob's `f16()`, with coremltools' LUT
+shape (the groups on `axis`, then 2^`nbits`, then 1). Both blobs of one
+weight name the same let with the same arguments, and the clustering runs
+once for the pair. `nbits` is 1, 2, 3, 4, 6 or 8; `group` divides the axis.
+Each group is clustered by the optimal 1-D k-means over its distinct fp16
+values weighted by their counts, with the floating-point operations of the
+`kmeans1d` package coremltools vendors (fused multiply-adds included, as
+explicit `fma` calls), so a group coremltools clusters with `kmeans1d` (fp16,
+10000 values or more) gets the same indices and LUT bytes; the LUT holds the
+centroids in ascending order, then zeros. coremltools clusters a smaller
+group with scikit-learn's k-means++, which the generator does not reproduce:
+it uses the optimal clustering there. The work runs on up to four threads
+(half the host's), with the same result for any count.
+
+A `lut` pair passes `verify` group by group: the group's indices and LUT are
+byte-equal, or its reconstruction error (the sum of `(lut[index] - x)^2` over
+the group, `x` the fp16 weight) is at most the reference's times 1 + 2^-10
+(plus 2^-40). The second rule reads the source weight, so `verify` needs
+`--gguf` when a pair differs. `report` and `real` pass it.
 
 `patch <spec_offset> fp16|fp32 <count> <expr>` lines write `count` values
 into `model.mlmodel` at `spec_offset`, replacing the sentinel that
@@ -593,6 +646,9 @@ template stay the same: a generator change that alters output must bump
 `GENERATOR_VERSION` (`include/qvac_coreml/recipe.h`). A version or template
 change, a template without a line or a line without a template also fail
 until `golden.py update` is run and `golden.txt` committed.
+The ctest runs `check --skip-palettized`: a template with palettized weights
+(minutes of k-means) must have its line but is not regenerated there; the
+templates CI job's full `check` regenerates it.
 
 ### Toy templates
 
@@ -751,16 +807,19 @@ qvac-coreml-tool digest --template templates/mimi-decoder --gguf models/mimi.ggu
 ### verify
 
 ```
-qvac-coreml-tool verify --template <dir> (--gguf <model.gguf> | --ours <weight.bin>) --ref <weight.bin>
+qvac-coreml-tool verify --template <dir> [--gguf <model.gguf>] [--ours <weight.bin>] --ref <weight.bin>
 ```
 
 Compares a `weight.bin` with a reference one (usually the coremltools export
-of the same weights), blob by blob. The left side is either generated from
-`--gguf` in memory or read from `--ours`. For each blob it prints the offset,
-the comparison class (`exact`, or `ulp` for blobs whose recipe uses
-operations that may differ in the last place), the dtype, the number of
-differing elements, the largest ULP distance and `ok` or `FAIL`; layout
-errors (header, metadata, offsets, padding) are reported first. The last line
+of the same weights), blob by blob. The left side is read from `--ours`, or
+generated from `--gguf` in memory; with both, `--gguf` is the source the
+`lut` class reads. For each blob it prints the offset, the comparison class
+(`exact`; `ulp` for blobs whose recipe uses operations that may differ in the
+last place; `lut` for a palettized weight's two blobs, with the pair's
+differing groups and worst reconstruction-error ratio), the dtype, the
+number of differing elements, the largest ULP distance and `ok` or `FAIL`;
+layout errors (header, metadata, offsets, padding) are reported first. A
+template with palettized weights adds a `lut:` summary line. The last line
 is `PASS` or `FAIL`.
 
 ```sh

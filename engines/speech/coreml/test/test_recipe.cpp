@@ -6,6 +6,7 @@
 #include "generator_test_util.h"
 
 #include "digest.h"
+#include "palettize.h"
 
 #include <algorithm>
 #include <cmath>
@@ -145,7 +146,7 @@ void case_grammar_errors() {
     expect_error(hdr(192, 1) + kSrcA + "bogus 1\n" + blob + "end\n", "unknown line");
     // Unknown and not-yet-available ops.
     expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(frob(t(\"a\")))\nend\n", "unknown op frob");
-    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(matmul(t(\"a\"), t(\"a\")))\nend\n", "a later version adds it");
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(full([6], 1))\nend\n", "a later version adds it");
     // Bindings.
     expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(x)\nlet x = t(\"a\")\nend\n", "used before its let", 7);
     expect_error(hdr(192, 1) + kSrcA + "let x = t(\"a\")\nlet x = t(\"a\")\n" + blob + "end\n", "already defined");
@@ -163,7 +164,7 @@ void case_grammar_errors() {
     expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 t(\"a\")\nend\n", "must end in f16");
     expect_error(hdr(192, 1) + kSrcA + "blob 64 fp32 6 f16(t(\"a\"))\nend\n", "must end in f32");
     expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(f32(f16(t(\"a\"))))\nend\n", "only the top cast");
-    expect_error(hdr(192, 1) + kSrcA + "blob 64 bf16 6 f16(t(\"a\"))\nend\n", "fp16 or fp32");
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 bf16 6 f16(t(\"a\"))\nend\n", "blob dtype must be fp16, fp32");
     // Counts, offsets, sizes.
     expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 7 f16(t(\"a\"))\nend\n", "declares 7 elements");
     expect_error(hdr(192, 1) + kSrcA + "blob 128 fp16 6 f16(t(\"a\"))\nend\n", "running offset 64");
@@ -504,7 +505,7 @@ void case_golden_weight_bin() {
     });
     CHECK(wr.begin().ok());
     Error e = recipe::evaluate(r, s, [&](const recipe::BlobOut & b) {
-        return wr.blob(b.offset, b.dtype == BlobType::fp16 ? milblob::FLOAT16 : milblob::FLOAT32, b.data, b.bytes);
+        return wr.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
     });
     CHECK_MSG(e.ok(), e.message);
     CHECK(wr.finish().ok());
@@ -512,6 +513,221 @@ void case_golden_weight_bin() {
     // The same bytes as an independent numpy 1.26.4 reproduction of these
     // expressions (the exporters' arithmetic).
     CHECK_MSG(got == "12c3c0bcedc45c76cd8515703889829bf4d57fcd4bbec8e6cc7988d1ada43db6", "weight.bin sha256 " + got);
+}
+
+// ---- palettization: lut_indices, lut_values ---------------------------------------------
+
+// The values of test_recipe's golden case: an LCG over [-3, 3).
+std::vector<float> lcg_values(size_t n) {
+    std::vector<float> w(n);
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (float & v : w) {
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        v = static_cast<float>(static_cast<double>(x >> 11) * (6.0 / 9007199254740992.0) - 3.0);
+    }
+    return w;
+}
+
+// The smallest weighted SSE of any split of `v` into k contiguous clusters.
+double brute_sse(const std::vector<double> & v, const std::vector<double> & w, size_t k) {
+    const size_t n = v.size();
+    double best = INFINITY;
+    // Every way to place k - 1 cuts among the n - 1 gaps.
+    for (uint32_t mask = 0; mask < (1u << (n - 1)); ++mask) {
+        if (static_cast<size_t>(__builtin_popcount(mask)) != k - 1) continue;
+        double total = 0.0;
+        size_t start = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i == n - 1 || (mask >> i) & 1u) {
+                double sw = 0, sx = 0;
+                for (size_t j = start; j <= i; ++j) sw += w[j], sx += w[j] * v[j];
+                const double mu = sx / sw;
+                for (size_t j = start; j <= i; ++j) total += w[j] * (v[j] - mu) * (v[j] - mu);
+                start = i + 1;
+            }
+        }
+        best = std::min(best, total);
+    }
+    return best;
+}
+
+void case_op_lut() {
+    // The weighted 1-D k-means against coremltools' kmeans1d (pinned).
+    {
+        const double v[] = {0.1, 0.2, 0.25, 0.9, 1.0, 1.1, 3.0};
+        const double w[] = {1, 2, 1, 1, 3, 1, 1};
+        uint32_t cl[7];
+        double ce[3];
+        palettize::kmeans1d(v, w, 7, 3, cl, ce);
+        CHECK(std::vector<uint32_t>(cl, cl + 7) == std::vector<uint32_t>({0, 0, 0, 1, 1, 1, 2}));
+        CHECK(ce[0] == 0x1.8p-3 && ce[1] == 1.0 && ce[2] == 3.0);
+        const double v2[] = {-0.5, -0.25, -0.125, 0.0, 0.0625, 0.125, 0.5, 0.75};
+        const double w2[] = {3, 1, 1, 7, 2, 2, 1, 4};
+        uint32_t cl2[8];
+        double ce2[4];
+        palettize::kmeans1d(v2, w2, 8, 4, cl2, ce2);
+        CHECK(std::vector<uint32_t>(cl2, cl2 + 8) == std::vector<uint32_t>({0, 1, 1, 2, 2, 2, 3, 3}));
+        CHECK(ce2[0] == -0x1p-1 && ce2[1] == -0x1.8p-3 && ce2[2] == 0x1.1745d1745d174p-5 &&
+              ce2[3] == 0x1.6666666666666p-1);
+    }
+    // Optimal on random small inputs: the clustering's SSE is the brute-force minimum.
+    {
+        uint64_t x = 12345;
+        auto next = [&] {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            return x >> 33;
+        };
+        int worse = 0;
+        for (int trial = 0; trial < 300; ++trial) {
+            const size_t n = 2 + next() % 11, k = 1 + next() % std::min<size_t>(n, 5);
+            std::vector<double> v, w;
+            double at = -1.0;
+            for (size_t i = 0; i < n; ++i) {
+                at += 0.01 + static_cast<double>(next() % 1000) / 500.0;
+                v.push_back(at);
+                w.push_back(static_cast<double>(1 + next() % 9));
+            }
+            std::vector<uint32_t> cl(n);
+            std::vector<double> ce(k);
+            palettize::kmeans1d(v.data(), w.data(), n, k, cl.data(), ce.data());
+            double sse = 0.0;
+            for (size_t i = 0; i < n; ++i) sse += w[i] * (v[i] - ce[cl[i]]) * (v[i] - ce[cl[i]]);
+            const double best = brute_sse(v, w, k);
+            if (sse > best * (1 + 1e-9) + 1e-12) ++worse;
+        }
+        CHECK_MSG(worse == 0, std::to_string(worse) + " clusterings above the optimum");
+    }
+    // Grouped palettization of a [32, 640] fp16 weight equals coremltools'
+    // grouped_channelwise_compress(w, "KMEANS", 6, 0, 16) (both groups hold
+    // 10240 values: its kmeans1d path), for any thread count.
+    {
+        const std::vector<float> w = lcg_values(32 * 640);
+        std::vector<uint16_t> half(w.size());
+        for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+        palettize::Geometry g;
+        g.shape = {32, 640};
+        g.axis = 0;
+        g.group = 16;
+        g.nbits = 6;
+        palettize::Result one, four;
+        CHECK(palettize::run(half.data(), g, 1, one));
+        CHECK(palettize::run(half.data(), g, 4, four));
+        CHECK(one.indices == four.indices && one.lut == four.lut);
+        CHECK(one.lut.size() == 2 * 64 && one.indices.size() == w.size());
+        const std::string lut = detail::to_hex(detail::sha256(reinterpret_cast<const uint8_t *>(one.lut.data()),
+                                                              one.lut.size() * 2));
+        const std::string idx = detail::to_hex(detail::sha256(one.indices.data(), one.indices.size()));
+        CHECK_MSG(lut == "968563f81ba30f8d1f546a969ec8191ba46b31a6ee59cb598bd32ac6eec86f9e", "lut sha256 " + lut);
+        CHECK_MSG(idx == "31e859154f4934e8812217835e4472f0244a79eeea52f3b4da8195579707068f", "indices sha256 " + idx);
+        CHECK(one.lut[0] == 49640 && one.lut[1] == 49593 && one.indices[0] == 11 && one.indices[1] == 42);
+    }
+    // The recipe ops: 2-bit indices packed from the least significant bit,
+    // the LUT ascending and zero padded, -0 one value with +0.
+    const std::string src4 = "source \"w\" f32 [4,3]\n";
+    MemSource s({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
+    const std::string text = recipe_text("t", zeros64(), src4,
+                                         {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 2, 0)"),
+                                          blob("fp16", 8, "f16(lut_values(w, 2, 2, 0))")});
+    auto out = run(text, s);
+    CHECK(out.size() == 2);
+    if (out.size() == 2) {
+        CHECK(out[0] == std::vector<uint8_t>({0x40, 0x05, 0xe5}));
+        CHECK(f16s(out[1]) == std::vector<uint16_t>({0x0000, 0x3c00, 0x0000, 0x0000, 0xb800, 0x4000, 0x4200, 0x4500}));
+    }
+    const recipe::Recipe r = recipe::parse(text);
+    CHECK(r.items[1].lut == recipe::LutPart::indices && r.items[2].lut == recipe::LutPart::values);
+    CHECK(r.items[1].lut_key == r.items[2].lut_key && r.items[1].lut_key == "w|2|2|0");
+    CHECK(r.items[2].expr->args[0]->shape == std::vector<int64_t>({2, 1, 4, 1}));
+    CHECK(r.weight_bin_size == milblob::align_up(milblob::align_up(64 + 64 + 3) + 64 + 16));
+    CHECK(recipe::blob_bytes(BlobType::uint6, 2304) == 1728 && recipe::blob_bytes(BlobType::uint6, 5) == 4 &&
+          recipe::blob_bytes(BlobType::uint3, 3) == 2 && recipe::blob_bytes(BlobType::uint1, 9) == 2 &&
+          recipe::blob_bytes(BlobType::fp32, 1152921504606846975ull) == 4611686018427387900ull &&
+          recipe::blob_bytes(BlobType::uint6, 1152921504606846975ull) == 864691128455135232ull);
+    // group 0: the whole axis; axis 1 puts the groups on the second dim.
+    const recipe::Recipe r1 = recipe::parse(recipe_text(
+        "t", zeros64(), src4,
+        {let_("w = t(\"w\")"), blob("uint4", 12, "lut_indices(w, 4, 0, 1)"), blob("fp16", 16, "f16(lut_values(w, 4, 0, 1))")}));
+    CHECK(r1.items[2].expr->args[0]->shape == std::vector<int64_t>({1, 1, 16, 1}));
+
+    const std::string pre = hdr(320, 2) + src4 + "let w = t(\"w\")\n";
+    expect_error(pre + "blob 64 uint6 12 f16(w)\nend\n", "must be lut_indices");
+    expect_error(pre + "blob 64 uint2 12 lut_indices(w, 6, 2, 0)\nend\n", "holds 2-bit indices");
+    expect_error(hdr(320, 2) + src4 + "blob 64 uint2 12 lut_indices(t(\"w\"), 2, 2, 0)\nend\n", "takes a let name");
+    expect_error(pre + "blob 64 uint2 12 lut_indices(w, 2, 3, 0)\nend\n", "does not divide");
+    expect_error(pre + "blob 64 uint2 12 lut_indices(w, 2, 2, 2)\nend\n", "axis out of range");
+    expect_error(pre + "blob 64 uint5 12 lut_indices(w, 5, 2, 0)\nend\n", "blob dtype must be");
+    expect_error(pre + "blob 64 uint4 12 lut_indices(w, 5, 2, 0)\nend\n", "nbits must be");
+    expect_error(pre + "blob 64 fp16 8 f16(add(lut_values(w, 2, 2, 0), 1))\nend\n", "only the value of a blob line");
+    expect_error(pre + "blob 64 fp32 8 f32(lut_values(w, 2, 2, 0))\nend\n", "only the value of a blob line");
+    expect_error(hdr(192, 1) + src4 + "let w = t(\"w\")\nblob 64 uint2 12 lut_indices(w, 2, 2, 0)\nend\n",
+                 "has no lut_values blob");
+    expect_error(hdr(320, 2) + src4 +
+                     "let w = t(\"w\")\nblob 64 uint2 12 lut_indices(w, 2, 2, 0)\nblob 192 uint2 12 lut_indices(w, 2, 2, 0)\nend\n",
+                 "a second lut_indices");
+
+    // verify: equal pairs pass; a differing pair passes on the SSE rule with
+    // the source (a relabelled LUT, a worse reference) and fails without it
+    // or when ours is worse.
+    std::vector<uint8_t> file;
+    milblob::Writer wr(r.blob_count, r.weight_bin_size, [&](const uint8_t * p, size_t n) {
+        file.insert(file.end(), p, p + n);
+        return Error{};
+    });
+    CHECK(wr.begin().ok());
+    CHECK(recipe::evaluate(r, s, [&](const recipe::BlobOut & b) {
+              return wr.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
+          }).ok());
+    CHECK(wr.finish().ok());
+    const uint64_t idx_at = r.items[1].offset + 64, lut_at = r.items[2].offset + 64;
+    auto check = [&](const std::vector<uint8_t> & ours, const std::vector<uint8_t> & ref, recipe::TensorSource * src) {
+        return recipe::verify_weight_bin(r, ours.data(), ours.size(), ref.data(), ref.size(), src);
+    };
+    auto v = check(file, file, nullptr);
+    CHECK(v.pass && v.blobs[0].lut_groups == 2 && v.blobs[0].lut_groups_differing == 0);
+    // Relabelled: group 1's centroids reversed and its indices remapped (3 - i).
+    std::vector<uint8_t> relabel = file;
+    relabel[idx_at + 1] = static_cast<uint8_t>((relabel[idx_at + 1] & 0x0f) | ((3 << 4) | (3 << 6)));  // e6, e7 -> 3
+    relabel[idx_at + 2] = static_cast<uint8_t>(2 | (2 << 2) | (1 << 4) | (0 << 6));                    // e8..e11
+    const uint16_t rev[4] = {0x4500, 0x4200, 0x4000, 0xb800};
+    std::memcpy(relabel.data() + lut_at + 8, rev, 8);
+    v = check(file, relabel, &s);
+    CHECK_MSG(v.pass && v.blobs[1].lut_groups_differing == 1 && v.blobs[1].lut_worst_ratio == 1.0,
+              "relabelled LUT ratio " + std::to_string(v.blobs[1].lut_worst_ratio));
+    v = check(file, relabel, nullptr);
+    CHECK(!v.pass && !v.blobs[0].lut_note.empty());
+    // A worse reference (group 1 in one cluster at its mean, 2) passes; as
+    // ours, it fails.
+    std::vector<uint8_t> worse = file;
+    worse[idx_at + 1] = static_cast<uint8_t>(worse[idx_at + 1] & 0x0f);
+    worse[idx_at + 2] = 0;
+    const uint16_t flat[4] = {0x4000, 0, 0, 0};
+    std::memcpy(worse.data() + lut_at + 8, flat, 8);
+    v = check(file, worse, &s);
+    CHECK(v.pass && v.blobs[1].lut_worst_ratio < 0.05);
+    v = check(worse, file, &s);
+    CHECK(!v.pass && v.blobs[1].lut_worst_ratio > 20.0);
+}
+
+void case_op_i32() {
+    // An int32 blob: integral values in range, little-endian; anything else
+    // fails deterministically.
+    MemSource s = src_a({0.0f, 1.0f, -2.0f, 1500.0f, 65536.0f, -0.0f});
+    auto out = run(recipe_text("t", zeros64(), kSrcA, {blob("int32", 6, "i32(t(\"a\"))")}), s);
+    CHECK(out.size() == 1);
+    if (out.size() == 1) {
+        std::vector<int32_t> v(6);
+        std::memcpy(v.data(), out[0].data(), 24);
+        CHECK(v == std::vector<int32_t>({0, 1, -2, 1500, 65536, 0}));
+    }
+    const recipe::Recipe r = recipe::parse(recipe_text("t", zeros64(), kSrcA, {blob("int32", 6, "i32(t(\"a\"))")}));
+    CHECK(r.items[0].dtype == BlobType::int32 && recipe::blob_mil_dtype(BlobType::int32) == 14);
+    CHECK(r.weight_bin_size == milblob::align_up(64 + 64 + 24));
+    Error err;
+    MemSource frac = src_a({0.5f, 1, 2, 3, 4, 5});
+    (void) run(recipe_text("t", zeros64(), kSrcA, {blob("int32", 6, "i32(t(\"a\"))")}), frac, &err);
+    CHECK(!err.ok() && err.message.find("not an integer") != std::string::npos);
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 int32 6 f32(t(\"a\"))\nend\n", "must end in i32");
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp32 6 f32(i32(t(\"a\")))\nend\n", "only the top cast");
 }
 
 // ---- number formats and tolerance -----------------------------------------------------------
@@ -899,6 +1115,32 @@ void case_op_sin_cos() {
         if (it.kind == recipe::Item::Kind::blob) ulp.push_back(it.ulp);
     }
     CHECK(ulp == std::vector<bool>({true, true, false}));
+}
+
+void case_op_matmul() {
+    // [2,3] x [3,2]: each output summed in order in f64, rounded once.
+    MemSource s = src_a({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+    auto out = run(recipe_text("t", zeros64(), kSrcA,
+                               {blob("fp32", 4, "f32(matmul(t(\"a\"), permute(t(\"a\"), [1, 0])))"),
+                                blob("fp32", 9, "f32(matmul(permute(t(\"a\"), [1, 0]), t(\"a\")))")}),
+                   s);
+    CHECK(out.size() == 2);
+    if (out.size() == 2) {
+        CHECK(f32s(out[0]) == std::vector<float>({14, 32, 32, 77}));
+        CHECK(f32s(out[1]) == std::vector<float>({17, 22, 27, 22, 29, 36, 27, 36, 45}));
+    }
+    // f64 accumulation: 1e8 + 1 - 1e8 is 1, not 0 as an f32 sum would give.
+    MemSource big({TT{"a", T_F32, {1, 3}, {1e8f, 1.0f, -1e8f}}, TT{"b", T_F32, {3, 1}, {1, 1, 1}}}, {});
+    out = run(recipe_text("t", zeros64(), "source \"a\" f32 [1,3]\nsource \"b\" f32 [3,1]\n",
+                          {blob("fp32", 1, "f32(matmul(t(\"a\"), t(\"b\")))")}),
+              big);
+    CHECK(out.size() == 1 && f32s(out[0])[0] == 1.0f);
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(matmul(t(\"a\"), t(\"a\")))\nend\n", "inner dims differ");
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(matmul(reshape(t(\"a\"), [6]), t(\"a\")))\nend\n",
+                 "two 2-D arrays");
+    const recipe::Recipe r = recipe::parse(
+        recipe_text("t", zeros64(), kSrcA, {blob("fp16", 4, "f16(matmul(t(\"a\"), permute(t(\"a\"), [1, 0])))")}));
+    CHECK(r.items[0].ulp);
 }
 
 void case_op_l2norm() {
@@ -1975,7 +2217,10 @@ int main(int argc, char ** argv) {
                          {"op-tile", case_op_tile},
                          {"op-exp", case_op_exp},
                          {"op-sin-cos", case_op_sin_cos},
+                         {"op-matmul", case_op_matmul},
                          {"op-l2norm", case_op_l2norm},
+                         {"op-lut", case_op_lut},
+                         {"op-i32", case_op_i32},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},
                          {"op-meta-provided", case_op_meta_provided},

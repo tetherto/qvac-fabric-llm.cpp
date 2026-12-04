@@ -420,6 +420,42 @@ class StringPatchSiteTest(unittest.TestCase):
             with self.assertRaisesRegex(ctpl.TemplateError, "plain"):
                 ctpl.run_exporter(dict(exp, gguf_name="../x.gguf"), gguf, tmp / "export-c")
 
+    @needs(HAVE_CT, "coremltools")
+    def test_palettizing_exporter_gets_kmeans_workers(self):
+        # A palettizing exporter runs as its own __main__ (argv, sibling
+        # imports), with OpPalettizerConfig defaulting to the harness's k-means
+        # workers; any other exporter runs unchanged, with coremltools' one.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "sibling.py").write_text("VALUE = 7\n")
+            script = tmp / "exporter.py"
+            script.write_text(
+                "import json, pathlib, sys\n"
+                "import sibling\n"
+                "import coremltools.optimize as cto\n"
+                "config = cto.coreml.OpPalettizerConfig(mode='kmeans', nbits=6)\n"
+                "out = pathlib.Path(sys.argv[2])\n"
+                "(out / 'export.mlpackage').mkdir(parents=True)\n"
+                "(out / 'seen.json').write_text(json.dumps({'workers': config.num_kmeans_workers,\n"
+                "    'argv0': pathlib.Path(sys.argv[0]).name, 'main': __name__, 'sibling': sibling.VALUE}))\n")
+            gguf = tmp / "twin-a.gguf"
+            gguf.write_bytes(b"GGUF")
+            old = os.environ.get("QVAC_COREML_KMEANS_WORKERS")
+            os.environ["QVAC_COREML_KMEANS_WORKERS"] = "3"
+            try:
+                self.assertEqual(ctpl.kmeans_workers(), 3)
+                ctpl.run_exporter({"path": str(script), "args": ["--palettize-bits", "{out}"]}, gguf, tmp / "p")
+                ctpl.run_exporter({"path": str(script), "args": ["--precision", "{out}"]}, gguf, tmp / "f")
+            finally:
+                if old is None:
+                    del os.environ["QVAC_COREML_KMEANS_WORKERS"]
+                else:
+                    os.environ["QVAC_COREML_KMEANS_WORKERS"] = old
+            seen = json.loads((tmp / "p" / "seen.json").read_text())
+            self.assertEqual(seen, {"workers": 3, "argv0": "exporter.py", "main": "__main__", "sibling": 7})
+            seen = json.loads((tmp / "f" / "seen.json").read_text())
+            self.assertEqual(seen["workers"], 1)
+
 
 class PatchDraftTest(unittest.TestCase):
     def test_add_patch_drafts(self):

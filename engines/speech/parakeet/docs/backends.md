@@ -632,18 +632,20 @@ charges a generated encoder its template's memory envelope in the Core
 ML-inclusive verdict and reports `encoder_route: "generate"`; the route never
 reads the cache, so fit is the same before and after generation.
 
-The library embeds one encoder template, so only the EOU encoder is generated
-today; an offline CTC, RNN-T or TDT GGUF reports `no_template` and runs its
-encoder on ggml unless a bundle sits beside it. On an M2 (macOS 27.2.1) the
-fixed-window Neural Engine export of TDT 0.6B v3 at fp16 (1501 mel frames,
-1.1 GB of weights) places none of its 1489 operations on the Neural Engine
-with `cpu_and_ne` and all of them on the GPU with `all`, while the same graph
-cut to 12 or 6 layers places every operation on the Neural Engine. The larger
-families (TDT 0.6B and 1.1B, CTC and IndicConformer, Unified, Mosaic) need
-compressed weights, such as the 6-bit grouped-channel palettized weights of
-the exports above and of the
-[Neural Engine fixed-window export](#neural-engine-fixed-window-encoder-and-tdt-decoder-sidecars),
-before they are generated.
+The library embeds two encoder templates: the EOU encoder at its stream
+window (fp16) and the TDT 0.6B v3 encoder at 15 s with 6-bit palettized
+weights. Any other offline CTC, RNN-T or TDT GGUF (TDT 1.1B, CTC and
+IndicConformer, Unified, Mosaic) reports `no_template` and runs its encoder
+on ggml unless a bundle sits beside it.
+
+A full fp16 encoder of the 0.6B and 1.1B families does not place on the
+Neural Engine: on an M2 (macOS 27.2.1) the fixed-window Neural Engine export
+of TDT 0.6B v3 at fp16 (1501 mel frames, 1.1 GB of weights) places none of its
+1489 operations on the Neural Engine with `cpu_and_ne` and all of them on the
+GPU with `all`, while the same graph cut to 12 or 6 layers places every
+operation on the Neural Engine. With 6-bit grouped-channel palettized weights
+(coremltools `palettize_weights`, k-means, groups of 16 output channels), the
+exports place on the Neural Engine, so the generated 0.6B encoders use them.
 
 The EOU template, `parakeet-eou-120m-f1301`, is made from
 `export-encoder-coreml.py --n-mel-frames 1301 --precision fp16` (the EOU
@@ -702,6 +704,78 @@ the ggml tokens from both GGUFs.
 A registry or hand-exported EOU bundle beside the GGUF outranks generation.
 The `jfk.wav` export example above makes a 1101-frame bundle, which serves no
 default streaming window; remove it to use the generated encoder.
+
+#### TDT 0.6B v3 encoder (6-bit palettized)
+
+The template `parakeet-tdt-600m-f1501-p6` is made from
+`export-encoder-coreml.py --n-mel-frames 1501 --precision fp16
+--palettize-bits 6 --palettize-group-size 16`, the fixed-capacity TDT export
+of the examples above with a `mel_valid_mask` input:
+
+- its capacity is 15 s, 1 + 240000 / 160 = 1501 mel frames. A shorter input
+  is zero-padded and masked; a longer one runs on ggml, as for any standard
+  TDT sidecar (the encoder's full context is kept, see
+  [Core ML family routing](#core-ml-family-routing));
+- the generator writes each palettized weight as coremltools does
+  (`lut_indices` and `lut_values` in the recipe, see the
+  [Core ML runtime README](../../coreml/README.md#recipe-vocabulary)): the
+  weight is dequantised by ggml and rounded to fp16, each group of 16 output
+  channels is clustered into 64 fp16 centroids by the optimal 1-D k-means
+  over its distinct values, and the indices are packed 6 bits each. A group
+  that coremltools clusters with the same `kmeans1d` (10000 values or more)
+  gets the same bytes. A smaller group (the depthwise and subsampling
+  convolutions', 144 to 4096 values), which coremltools clusters with
+  scikit-learn's k-means++, gets the optimal clustering, so its
+  reconstruction error is never worse than the exporter's. The
+  macOS 15 export folds each layer's relative positional projection into a
+  constant, which the recipe computes (`matmul` of the positional table and
+  `pos.weight`);
+- matrices may be f32, f16, bf16, the legacy and K-quant block types, or the
+  IQ types; the subsampling and depthwise convolution weights f32, f16 or
+  bf16; norms and biases f32.
+
+Generation runs the k-means on up to four threads: `qvac-coreml-tool
+generate` takes about 7 minutes on an M2 (23 CPU-minutes), longer when other
+work loads the CPU (16 to 29 minutes to ready in the schedule runs below),
+once per GGUF and cache directory, before the on-device compile. The bundle
+takes 440 MB in the cache.
+
+Its default compute units are `cpu_and_ane`. On an M2 (macOS 27.2.1) the
+generated bundle places 1439 of its 1449 operations on the Neural Engine and
+10 on the CPU under both `cpu_and_ane` and `all`, the same as the exporter's
+6-bit bundle. Its memory envelope is validated for `cpu_and_ane`; other units
+report `unsupported(unvalidated_units)` and keep the encoder on ggml.
+
+Each memory constant is 1.25 x the largest value of the overlapped schedule
+(`diarizer-coreml-memory --deadline-minutes 30` on the q8_0 GGUF: encoder
+passes over the 15 s capacity while the encoder is generated, compiled,
+loaded and warmed in the background), rounded up to 1 MiB. The resident part
+is the palettized `weight.bin` (439 MiB); the settled footprint grew by at
+most 35 MiB, since the Neural Engine keeps the weights outside the process.
+The fit envelope is 636 MiB.
+
+| Host | Runs | Prepare (MiB, charged 196) | Load + warm (MiB, charged 35) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 990) | Peak increment (MiB, fit 636) |
+|---|---:|---:|---:|---:|---:|---:|
+| Apple M2, macOS 27.2.1 | 3 | 156.5 | 27.5 | 35.2 | 791.3 | 145.8 |
+
+The compiler's growth is from a clean start (the other two runs began on a
+dirty one and grew 472 and 495 MiB). The CI macOS runner runs the same
+schedule on every change and fails when a measurement times 1.25 exceeds a
+constant.
+
+On 34 clips of 14 s (`jfk`, `sample-16k`, `abcba`, `abcdba` and a 60 s
+English recording), the generated encoder's transcripts equal the exporter's
+6-bit bundle's on every clip (0 of 960 words differ), and differ from ggml's
+(q8_0 GGUF) in 8 of 954 words (0.84%), on 4 clips. `test-transcribe-coreml-parity`
+on `jfk.wav` (tokens, segments and the streaming result equal to ggml's) and
+`test-parakeet-coreml-long-form-gate` (a 60 s input stays on ggml with the
+ggml tokens) run on it in CI, with the real-weights gate and the memory
+schedule.
+
+On the same M2, the exporter's 6-bit bundles of the other 0.6B families place
+every operation on the Neural Engine as well: CTC 0.6B 1264 of 1264, and the
+published Unified 0.6B sidecar 1264 of 1264 (`cpu_and_ane` and `all`). Their
+templates are not in the library yet.
 
 ## Neural Engine fixed-window encoder and TDT decoder sidecars
 
