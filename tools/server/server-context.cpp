@@ -599,7 +599,9 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    // cap_remaining: no draft past the tokens the task may still generate. --spec-draft-n-auto drafts past them, so that
+    // a slot about to finish keeps the step's draft length (the tokens past the limit are dropped when the slot stops)
+    int get_n_draft_max(bool cap_remaining = true) const {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -611,7 +613,7 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        if (n_remaining() > 0) {
+        if (cap_remaining && n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
@@ -3885,7 +3887,11 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                int n_draft_max = slot.get_n_draft_max();
+                // --spec-draft-n-auto: every generating slot drafts the step's length, also a slot that has fewer tokens left
+                // to generate: a shorter draft would make the verify batch uneven, and a recurrent model splits an uneven
+                // batch into one ubatch per length (split_equal), a full pass over the weights each. Inkling 2 Mini at 16
+                // requests on an M5 Ultra: a 61-row step with one short draft took 140-260 ms, a 64-row one 68 ms
+                int n_draft_max = slot.get_n_draft_max(/*cap_remaining =*/ n_draft_cap < 0);
                 if (n_draft_cap >= 0) {
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
