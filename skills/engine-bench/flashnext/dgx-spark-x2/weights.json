@@ -1,0 +1,16 @@
+{
+ "machine": "dgx-spark-x2",
+ "model": "Qwen3.8-Flash-Next",
+ "engines": {
+  "up": {"name": "llama.cpp master (RPC, -sm tensor)", "weights": "UD-IQ4_XS GGUF (unsloth)", "draft": {"mtp": "MTP head Q8_0 GGUF (unsloth)"}},
+  "fab": {"name": "qvac-fabric (RPC, -sm tensor, deferred GDN off)", "weights": "UD-IQ4_XS GGUF (unsloth)", "draft": {"mtp": "MTP head Q8_0 GGUF (unsloth)"}},
+  "vllm": {"name": "vLLM (tensor parallel 2)", "weights": "NVFP4 ModelOpt", "draft": {"mtp": "model MTP head", "dflash2": "DFlash2 bf16 (incoai)"}},
+  "sglang": {"name": "SGLang (tensor parallel 2)", "weights": "NVFP4 ModelOpt", "draft": {"mtp": "model MTP head", "dflash2": "DFlash2 bf16 (incoai)"}}
+ },
+ "provenance": {
+  "gguf": "unsloth/Qwen3.8-Flash-Next-GGUF @ f5d175de, UD-IQ4_XS (4 shards, 87.2 GiB)",
+  "mtp_gguf": "unsloth/Qwen3.8-Flash-Next-GGUF @ f5d175de, MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+  "hf": "nvidia/Qwen3.8-Flash-Next-NVFP4 @ fc694b54 (123.6 GiB)",
+  "draft_hf": "incoai/Qwen3.8-Flash-Next-DFlash2 @ a22a1744, bf16"
+ }
+}
