@@ -30,9 +30,9 @@
   },
   "memory": {
     "runtime_weight_bytes": 161254656,
-    "workspace_bytes": 203911936,
+    "workspace_bytes": 206009088,
     "compile_peak_bytes": 293601280,
-    "ane_compile_reserve_bytes": 940572672,
+    "ane_compile_reserve_bytes": 1029701632,
     "load_peak_bytes": {
       "cpu_and_ane": null,
       "all": 358612992,
@@ -55,9 +55,9 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 16,
-      "resident_bytes": 365953024,
-      "basis": "Each constant is 1.25 x the largest value measured over 16 overlapped generated-schedule runs on the validated_for hosts (10 on the M2, macOS 27.2.1; 6 on the M4 Max CI runners, macOS 26.7.2), rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers 345.5 MiB (M2); load_peak_bytes.all the load and warm-up, 273.1 MiB (M4 Max); the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes) with fit's 4 MiB of stream buffers the steady state, 282.1 MiB (M4 Max, where `all` keeps the GPU's copy of the weights in the process; the M2 settles within 21.7 MiB); and ane_compile_reserve_bytes ANECompilerService's size while loading and warming, 717.1 MiB (M2)"
+      "runs": 19,
+      "resident_bytes": 368050176,
+      "basis": "Each constant is 1.25 x the largest value measured over 19 overlapped generated-schedule runs on the validated_for hosts (10 on the M2, macOS 27.2.1; 9 on the M4 Max CI runners, macOS 26.7.2), rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers 345.5 MiB (M2); load_peak_bytes.all the load and warm-up, 273.1 MiB (M4 Max); the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes) with fit's 4 MiB of stream buffers the steady state, 283.3 MiB (M4 Max, where `all` keeps the GPU's copy of the weights in the process; the M2 settles within 21.7 MiB); and ane_compile_reserve_bytes ANECompilerService's size while loading and warming, 784.8 MiB (M4 Max)"
     }
   },
   "patches": [
