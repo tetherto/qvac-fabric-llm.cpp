@@ -400,13 +400,14 @@ jobs:
       # The generated diarizers on the device (Nemotron 3 Diarization and
       # Sortformer v2.1): an empty cache, the staged GGUF alone, and the
       # Core ML / ggml parity gate on every capacity the sample covers. The
-      # generated EOU encoder: an empty cache, the staged GGUF alone, and a
-      # live stream over 160 s whose every full window runs on Core ML with
-      # the tokens of a ggml stream. Each test fails (never skips) unless
-      # every sidecar was generated. The fit
-      # tests check the generated charge is the same with an empty and a full
-      # cache, the memory-degrade near the budget, and the status of compute
-      # units the templates were not validated for.
+      # generated EOU encoder: an empty cache, the staged GGUF alone, and live
+      # streams (160 s, and the pinned WER clip played three times) whose
+      # every full window runs on Core ML with the tokens of a ggml stream,
+      # its end-of-utterance chunks and a WER within 0.1 of ggml's. Each test
+      # fails (never skips) unless every sidecar was generated. The fit tests
+      # check the generated charge is the same with an empty and a full cache
+      # and with fresh and stale hints, the memory-degrade near the budget,
+      # and the status of compute units the templates were not validated for.
       - name: Test (generated diarizers on the device, no skips)
         run: |
           ctest --test-dir build-coreml -L coreml-generated --no-tests=error \
@@ -420,7 +421,8 @@ jobs:
             --require test-fit-coreml-generated-sortformer-diarizer \
             --require test-sortformer-diarizer-coreml-source \
             --require test-sortformer-diarizer-coreml-require \
-            --require test-parakeet-coreml-stream-window-gate-generated-eou
+            --require test-parakeet-coreml-stream-window-gate-generated-eou \
+            --require test-parakeet-coreml-stream-wer-generated-eou
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on
       # the staged GGUF dequantised by ggml against the C++ generator on the
