@@ -518,6 +518,7 @@ struct ggml_gallocr {
 
     bool device_alloc_deps;
     bool deps_indexed;
+    bool deps_collected;
     struct ggml_cgraph * deps_graph;
     struct alloc_deps deps;
     struct alloc_deps planned_deps;
@@ -901,10 +902,15 @@ static void ggml_gallocr_add_alloc_dep(void * user_data, struct ggml_tensor * te
     ggml_gallocr_push_dep(&galloc->deps, dep);
 }
 
-static bool ggml_gallocr_device_listed_before(ggml_gallocr_t galloc, int buffer_id) {
-    ggml_backend_dev_t dev = ggml_backend_buft_get_device(galloc->bufts[buffer_id]);
+static ggml_backend_dev_t ggml_gallocr_buffer_device(ggml_gallocr_t galloc, int buffer_id) {
+    ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
+    ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
+    return dev != NULL && ggml_backend_dev_supports_buft(dev, buft) ? dev : NULL;
+}
+
+static bool ggml_gallocr_device_listed_before(ggml_gallocr_t galloc, int buffer_id, ggml_backend_dev_t dev) {
     for (int i = 0; i < buffer_id; i++) {
-        if (ggml_backend_buft_get_device(galloc->bufts[i]) == dev) {
+        if (ggml_gallocr_buffer_device(galloc, i) == dev) {
             return true;
         }
     }
@@ -956,8 +962,9 @@ static void ggml_gallocr_collect_device_alloc_deps(ggml_gallocr_t galloc, struct
         return;
     }
     for (int i = 0; i < galloc->n_buffers; i++) {
-        if (!ggml_gallocr_device_listed_before(galloc, i)) {
-            ggml_gallocr_add_device_alloc_deps(galloc, ggml_backend_buft_get_device(galloc->bufts[i]), graph);
+        ggml_backend_dev_t dev = ggml_gallocr_buffer_device(galloc, i);
+        if (dev != NULL && !ggml_gallocr_device_listed_before(galloc, i, dev)) {
+            ggml_gallocr_add_device_alloc_deps(galloc, dev, graph);
         }
     }
     if (galloc->deps.n > 1) {
@@ -984,11 +991,26 @@ static bool ggml_gallocr_deps_covered(const struct alloc_deps * needed, const st
 }
 
 static bool ggml_gallocr_deps_need_replan(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (!galloc->device_alloc_deps || galloc->n_buffers != 1) {
+    if (!galloc->device_alloc_deps) {
         return false;
     }
     ggml_gallocr_collect_device_alloc_deps(galloc, graph);
     return !ggml_gallocr_deps_covered(&galloc->deps, &galloc->planned_deps);
+}
+
+static void ggml_gallocr_prepare_deps(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (galloc->deps_collected) {
+        galloc->deps_indexed = false;
+        return;
+    }
+    ggml_gallocr_collect_device_alloc_deps(galloc, graph);
+}
+
+static bool ggml_gallocr_reserve_with_collected_deps(ggml_gallocr_t galloc, struct ggml_cgraph * graph, bool deps_collected) {
+    galloc->deps_collected = deps_collected;
+    const bool reserved = ggml_gallocr_reserve(galloc, graph);
+    galloc->deps_collected = false;
+    return reserved;
 }
 
 static void ggml_gallocr_count_dep_children(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
@@ -1032,7 +1054,7 @@ static int ggml_gallocr_release_deps_until(ggml_gallocr_t galloc, struct ggml_cg
 
 static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
     ggml_gallocr_reset_hash(galloc);
-    ggml_gallocr_collect_device_alloc_deps(galloc, graph);
+    ggml_gallocr_prepare_deps(galloc, graph);
 
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
@@ -1385,12 +1407,14 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (ggml_gallocr_needs_realloc(galloc, graph) || ggml_gallocr_deps_need_replan(galloc, graph)) {
+    const bool needs_realloc = ggml_gallocr_needs_realloc(galloc, graph);
+    const bool deps_changed  = !needs_realloc && ggml_gallocr_deps_need_replan(galloc, graph);
+    if (needs_realloc || deps_changed) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
 #endif
-            if (!ggml_gallocr_reserve(galloc, graph)) {
+            if (!ggml_gallocr_reserve_with_collected_deps(galloc, graph, deps_changed)) {
                 return false;
             }
         } else {

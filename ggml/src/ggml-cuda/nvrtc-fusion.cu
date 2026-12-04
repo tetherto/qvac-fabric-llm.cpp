@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -1936,11 +1937,17 @@ struct nf_dep_ptrs {
     ggml_tensor * until;
 };
 
+struct nf_deps_entry {
+    std::vector<nf_dep_ref>          refs;
+    std::list<nf_deps_key>::iterator use;
+};
+
 struct nf_deps_cache {
-    std::mutex                                                                  mutex;
-    std::unordered_map<nf_deps_key, std::vector<nf_dep_ref>, nf_deps_key_hash> entries;
-    uint64_t                                                                    hits   = 0;
-    uint64_t                                                                    misses = 0;
+    std::mutex                                                       mutex;
+    std::list<nf_deps_key>                                           uses;
+    std::unordered_map<nf_deps_key, nf_deps_entry, nf_deps_key_hash> entries;
+    uint64_t                                                         hits   = 0;
+    uint64_t                                                         misses = 0;
 };
 
 struct nf_graph_codes {
@@ -2074,24 +2081,38 @@ static bool nf_deps_cache_find(const nf_deps_key & key, std::vector<nf_dep_ref> 
         return false;
     }
     cache.hits++;
-    refs = it->second;
+    cache.uses.splice(cache.uses.begin(), cache.uses, it->second.use);
+    refs = it->second.refs;
     return true;
 }
 
-void ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats(uint64_t * hits, uint64_t * misses) {
+void ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats(uint64_t * hits, uint64_t * misses, uint64_t * capacity) {
     nf_deps_cache &             cache = nf_deps();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    *hits   = cache.hits;
-    *misses = cache.misses;
+    *hits     = cache.hits;
+    *misses   = cache.misses;
+    *capacity = NF_DEPS_CACHE_MAX_ENTRIES;
+}
+
+static void nf_deps_cache_evict_least_recent(nf_deps_cache & cache) {
+    cache.entries.erase(cache.uses.back());
+    cache.uses.pop_back();
 }
 
 static void nf_deps_cache_store(const nf_deps_key & key, std::vector<nf_dep_ref> refs) {
     nf_deps_cache &             cache = nf_deps();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    if (cache.entries.size() >= NF_DEPS_CACHE_MAX_ENTRIES) {
-        cache.entries.clear();
+    const auto                  it = cache.entries.find(key);
+    if (it != cache.entries.end()) {
+        it->second.refs = std::move(refs);
+        cache.uses.splice(cache.uses.begin(), cache.uses, it->second.use);
+        return;
     }
-    cache.entries[key] = std::move(refs);
+    if (cache.entries.size() >= NF_DEPS_CACHE_MAX_ENTRIES) {
+        nf_deps_cache_evict_least_recent(cache);
+    }
+    cache.uses.push_front(key);
+    cache.entries.emplace(key, nf_deps_entry{ std::move(refs), cache.uses.begin() });
 }
 
 static void nf_record_dep(void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
