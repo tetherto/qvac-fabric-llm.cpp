@@ -430,9 +430,21 @@ pcm::Error warm_function(void * model, const pcm::LoadRequest & req) {
 s3gen_gguf_facts s3gen_read_facts(const std::string & path) {
     static std::mutex mu;
     static std::map<std::string, std::pair<std::string, s3gen_gguf_facts>> cache;
+    // The file's full identity: a replacement of equal length within the
+    // same second (another inode, or another nanosecond time) is read again.
     struct stat st {};
-    const std::string stamp = ::stat(path.c_str(), &st) == 0
-        ? std::to_string((long long) st.st_size) + ":" + std::to_string((long long) st.st_mtime) : std::string();
+    std::string stamp;
+    if (::stat(path.c_str(), &st) == 0) {
+#if defined(__APPLE__)
+        const long long mtime_ns = (long long) st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+        const long long mtime_ns = (long long) st.st_mtime * 1000000000LL;
+#else
+        const long long mtime_ns = (long long) st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+        stamp = std::to_string((unsigned long long) st.st_dev) + ":" + std::to_string((unsigned long long) st.st_ino) +
+                ":" + std::to_string((long long) st.st_size) + ":" + std::to_string(mtime_ns);
+    }
     {
         std::lock_guard<std::mutex> lock(mu);
         auto it = cache.find(path);

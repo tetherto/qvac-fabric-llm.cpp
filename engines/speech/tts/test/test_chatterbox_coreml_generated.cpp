@@ -80,6 +80,7 @@
 #endif
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -731,6 +732,70 @@ void rebound_on_replacement(const std::string & twin) {
     cb::s3gen_sidecars::release_all();
 }
 
+// A copy of `twin` at `out` with `key` (a uint32) set to `value`: the same
+// file length.
+void write_u32_twin(const std::string & twin, const std::string & key, uint32_t value, const fs::path & out) {
+    std::string bytes;
+    {
+        std::ifstream in(twin, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const size_t at = bytes.find(key);
+    require(at != std::string::npos, "the twin records " + key);
+    uint32_t type = 0;
+    std::memcpy(&type, bytes.data() + at + key.size(), 4);
+    require(type == 4, key + " is a uint32");  // GGUF_TYPE_UINT32
+    std::memcpy(&bytes[at + key.size() + 4], &value, 4);
+    std::ofstream(out, std::ios::binary | std::ios::trunc) << bytes;
+}
+
+// The GGUF facts a set plans its call shapes with describe the file the
+// path was last loaded from: a replacement of the same length and the same
+// modification time (another inode) with another speech vocabulary is read
+// again, by s3gen_read_facts and by the set get() makes after the reload.
+void facts_follow_replacement(const std::string & twin) {
+    std::fprintf(stderr, "facts follow a replaced GGUF: %s\n", twin.c_str());
+    temp_dir scratch("facts");
+    const fs::path path = scratch.path / "s3gen.gguf";
+    write_u32_twin(twin, "s3gen.speech_vocab_size", 4096, path);
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    mark_loaded(path.string());
+    require(cb::s3gen_read_facts(path.string()).speech_vocab == 4096, "the first file's vocabulary is 4096");
+    auto first = cb::s3gen_sidecars::get(path.string(), o);
+    require(first != nullptr, "a shared set for the first file");
+    check(first->facts().speech_vocab == 4096, "the first set plans with a 4096-token vocabulary");
+    struct stat before {};
+    require(::stat(path.c_str(), &before) == 0, "stat the first file");
+    const fs::path other = scratch.path / "other.gguf";
+    fs::copy_file(twin, other);
+    require(fs::file_size(other) == fs::file_size(path), "the replacement has the same length");
+    fs::rename(other, path);
+    const struct timespec times[2] = {before.st_atimespec, before.st_mtimespec};
+    require(::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0, "keep the first file's modification time");
+    mark_loaded(path.string());
+    check(cb::s3gen_read_facts(path.string()).speech_vocab == 6561,
+          "a replacement of the same length and time is read again (6561 tokens)");
+    auto second = cb::s3gen_sidecars::get(path.string(), o);
+    require(second != nullptr && second != first, "a new shared set after the reload");
+    check(second->facts().speech_vocab == 6561, "the new set plans with the replacement's 6561-token vocabulary");
+    s3gen_synthesize_opts opts;
+    opts.s3gen_gguf_path = path.string();
+    const std::vector<int32_t> tokens(300, 5000);
+    const cb::s3gen_call_shape planned = cb::s3gen_call_shape_for(opts, tokens, second->facts());
+    cb::s3gen_gguf_facts fresh;
+    fresh.token_mel_ratio = second->facts().token_mel_ratio;
+    fresh.builtin_prompt_tokens = second->facts().builtin_prompt_tokens;
+    fresh.speech_vocab = 6561;
+    const cb::s3gen_call_shape expected = cb::s3gen_call_shape_for(opts, tokens, fresh);
+    check(planned.tokens == expected.tokens && planned.tokens >= 300,
+          "300 tokens of id 5000 plan as speech tokens on the replacement (" + std::to_string(planned.tokens) +
+              " planned, " + std::to_string(expected.tokens) + " expected)");
+    first.reset();
+    second.reset();
+    cb::s3gen_sidecars::release_all();
+}
+
 // The template id the twin's `stage` generates from on this host, or "".
 std::string generated_template(const std::string & twin, cb::s3gen_stage stage, const fs::path & cache) {
     CoremlOptions o;
@@ -1036,6 +1101,7 @@ int hermetic(const std::vector<std::string> & twins) {
         status_os_floor(twins.front());
         fit_json_error_unassessed(twins.front());
     }
+    if (const std::string e = encoder_twin_of(twins); !e.empty()) facts_follow_replacement(e);
     if (const std::string h = hift_twin(twins); !h.empty()) {
         bound_to_load(h);
         rebound_on_replacement(h);
