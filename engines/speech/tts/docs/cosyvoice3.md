@@ -263,9 +263,11 @@ benchmark configurations (Metal, cold prebuilt, cold generated, time to
 ready, cached startup and warm) through `cosyvoice-bench` on the pinned
 `cosyvoice3` workload of `scripts/coreml/bench-manifest.json`: the f32 flow
 and HiFT GGUFs, the seeded voice and speech tokens (`--tokens-in`, so the
-first call is the flow and the vocoder), seed 42. Cold runs use a fresh
-codesign identity each (`scripts/coreml/fresh-host.sh`); a stage disabled for
-memory fails the run. It writes `results.jsonl` and `summary.json` with the
+first call is the flow and the vocoder), seed 42. The Metal and cold runs
+alternate round by round (Metal, cold prebuilt, cold generated), so a change
+in the machine's load reaches the baseline and the cold arms alike. Cold runs
+use a fresh codesign identity each (`scripts/coreml/fresh-host.sh`); a stage
+disabled for memory fails the run. It writes `results.jsonl` and `summary.json` with the
 first-call ratio against Metal (at most 1.05) and the warm front-end, F0 and
 HiFT decode time of the generated sidecars against the exporter's (within
 5 %):
@@ -277,27 +279,34 @@ python3 scripts/bench-cosyvoice3-coreml.py --bench build/cosyvoice-bench \
     --fixture cosyvoice3-fixture --prebuilt cosyvoice3-sidecars --out bench-cosyvoice3
 ```
 
-Results on an Apple M2 (macOS 27.2.1), medians with the MAD in brackets.
-Stage times are the front-end, F0 and HiFT decode of the first call; the
-cache column is the Core ML cache and the identity's e5rt bundle cache:
+Results on an Apple M2 (macOS 27.2.1), on AC power, medians with the MAD in
+brackets. Stage times are the front-end, F0 and HiFT decode of the first
+call; the cache column is the Core ML cache and the identity's e5rt bundle
+cache. The Metal and cold rows come from one run of ten alternating rounds,
+time to ready from a full run of every configuration the same day, cached
+startup from a full run the day before (in the same-day run, the ggml DiT
+step, the same work in every configuration, took 5.0-6.0 s during the
+cached-startup runs instead of its usual 3.8 s):
 
 | Configuration | Runs | First call (ms) | Construction (ms) | Front-end / F0 / HiFT decode (ms) | Peak footprint / max RSS (MiB) | Cache / e5rt (MiB) | Stages |
 |---|---|---|---|---|---|---|---|
-| Metal | 10 | 5174 (6) | 100 (1) | 9.1 / 7.1 / 1025.0 | 1373 / 1421 | - | ggml |
-| Cold prebuilt | 10 | 4608 (11) | 118 (2) | 0.8 / 5.4 / 439.1 | 1525 / 1653 | 0 / 68.9 | `prebuilt`, all `coreml-ane` |
-| Cold generated | 10 | 4628 (12) | 120 (4) | 8.5 / 5.5 / 455.8 | 1497 / 1652 | 75.7 / 68.9 | `generated`; front-end on ggml (pending), F0 and HiFT `coreml-ane` |
-| Time to ready | 5 | 4604 (9) | 2412 (16) | 0.9 / 6.0 / 436.9 | 1403 / 1658 | 75.7 / 68.9 | `generated`, all `coreml-ane` |
-| Cached startup | 5 | 4687 (15) | 101 (1) | 0.9 / 5.3 / 486.4 | 1517 / 1645 | 75.7 / 137.8 | `cached`, all `coreml-ane` |
+| Metal | 10 | 5230 (19) | 4667 (917) | 9.1 / 8.9 / 1030.1 | 1382 / 1429 | - | ggml |
+| Cold prebuilt | 10 | 4696 (46) | 4873 (589) | 0.8 / 5.5 / 470.3 | 1535 / 1663 | 0 / 68.9 | `prebuilt`, all `coreml-ane` |
+| Cold generated | 10 | 4670 (35) | 123 (3) | 9.1 / 5.0 / 459.7 | 1497 / 1652 | 75.7 / 68.9 | `generated`; front-end on ggml (pending), F0 and HiFT `coreml-ane` |
+| Time to ready | 5 | 4669 (35) | 2405 (4) | 0.9 / 6.0 / 445.6 | 1403 / 1659 | 75.7 / 68.9 | `generated`, all `coreml-ane` |
+| Cached startup | 5 | 4687 (15) | 101 (1) | 0.9 / 5.3 / 486.4 | 1517 / 1644 | 75.7 / 137.8 | `cached`, all `coreml-ane` |
 
-The cold first call is 0.891 x Metal with the exporter's sidecars and
-0.895 x Metal on the generated route: the HiFT decoder is ready before the
-vocoder call, and only the front-end of that first call runs on ggml. The
-cached-startup e5rt size counts the primed identity's generated and prebuilt
-bundles together. Warm, in five rounds of one process per arm (one warm-up
-call, then three), the front-end, F0 and HiFT decode take 482.4 ms (17.2) on
-the generated sidecars, 471.8 ms (27.3) on the exporter's and 1292.4 ms (99.9)
-on Metal: generated over exporter 1.022 (1.012 over the four rounds taken on
-AC power; the machine left AC power during the fifth).
+The cold first call is 0.898 x Metal with the exporter's sidecars and
+0.893 x Metal on the generated route: the HiFT decoder is ready before the
+vocoder call, and only the front-end of that first call runs on ggml. In the
+alternating order, the Metal and cold prebuilt construction times include
+ggml's Metal library compile (about 3-4 s for `fa_f16` in the run logs),
+which back-to-back runs of one configuration reuse; the first call does not
+include it. The cached-startup e5rt size counts the primed identity's
+generated and prebuilt bundles together. Warm, in five rounds of one process
+per configuration (one warm-up call, then three), the front-end, F0 and HiFT
+decode take 447.3 ms (3.7) on the generated sidecars, 451.6 ms (1.3) on the
+exporter's and 1205.6 ms (13.1) on Metal: generated over exporter 0.990.
 
 `test-cosyvoice-coreml-routing` runs the actual `cosyvoice_llm_generate`
 path against a tiny exported LM: Core ML selection, repeated generation
