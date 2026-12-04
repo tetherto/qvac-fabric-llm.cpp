@@ -64,4 +64,5 @@ the [Parler-TTS DAC decoder](parler.md#generated-sidecar-and-background-loading)
 the [Supertonic vocoder](supertonic.md#generated-vocoder-sidecar) (Supertonic
 1, 2 and 3, every quantisation tier), and the
 [Pocket TTS FlowLM step and Mimi decoder](pocket-tts.md#generated-sidecars-and-background-loading)
-are generated; the other families load only prebuilt sidecars.
+and the [Chatterbox S3Gen encoder, CFM estimator and HiFT decoder](chatterbox.md#generated-sidecars)
+(macOS 15.7 or later) are generated; the other families load only prebuilt sidecars.

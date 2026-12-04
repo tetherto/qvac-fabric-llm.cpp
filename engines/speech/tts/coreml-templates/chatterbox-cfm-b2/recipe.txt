@@ -1,0 +1,1715 @@
+mlrecipe 1
+template chatterbox-cfm-b2
+spec_sha256 320a484caa0a0b7804873f0300ef338801783b6af8c9c0dba42f2cf5a311a3bb
+weight_bin_size 139900384
+blobs 796
+
+# Chatterbox S3Gen CFM estimator (tts/scripts/export-chatterbox-coreml.py --stage cfm, fp16), one
+# function per frame width frames_F (F = 512, 640, 768, 896, 1024, 1280, 1536) sharing every weight;
+# batch 2 (Multilingual's conditional and unconditional pass). Activations stay [B, C, 1, T]: projections are 1x1 convolutions
+# over the GGUF's own [out, in] (or [out, in, 1]) weights. Each transformer's attention projects
+# q, k and v with one convolution whose rows are to_q / sqrt(64) (an exact division by 8),
+# to_k and to_v, concatenated.
+source "cfm/down_blocks/0/0/block1/block/0/weight" f32,f16 [256,320,3]
+source "cfm/down_blocks/0/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/down_blocks/0/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/down_blocks/0/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/down_blocks/0/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/down_blocks/0/0/mlp/1/bias" f32,f16 [256]
+source "cfm/down_blocks/0/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/down_blocks/0/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/down_blocks/0/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/down_blocks/0/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/down_blocks/0/0/res_conv/weight" f32,f16 [256,320,1]
+source "cfm/down_blocks/0/0/res_conv/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/0/norm1/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/0/norm1/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/down_blocks/0/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/0/norm3/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/0/norm3/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/down_blocks/0/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/down_blocks/0/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/down_blocks/0/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/1/norm1/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/1/norm1/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/down_blocks/0/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/1/norm3/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/1/norm3/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/down_blocks/0/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/down_blocks/0/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/down_blocks/0/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/2/norm1/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/2/norm1/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/down_blocks/0/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/2/norm3/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/2/norm3/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/down_blocks/0/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/down_blocks/0/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/down_blocks/0/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/3/norm1/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/3/norm1/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/down_blocks/0/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/3/norm3/weight" f32,f16 [256]
+source "cfm/down_blocks/0/1/3/norm3/bias" f32,f16 [256]
+source "cfm/down_blocks/0/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/down_blocks/0/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/down_blocks/0/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/down_blocks/0/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/down_blocks/0/2/weight" f32,f16 [256,256,3]
+source "cfm/down_blocks/0/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/0/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/0/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/0/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/0/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/0/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/0/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/0/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/0/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/0/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/0/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/0/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/0/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/0/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/0/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/0/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/0/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/0/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/0/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/0/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/0/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/0/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/0/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/1/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/1/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/1/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/1/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/1/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/1/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/1/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/1/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/1/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/1/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/1/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/1/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/1/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/1/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/1/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/1/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/1/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/1/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/1/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/1/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/1/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/1/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/2/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/2/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/2/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/2/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/2/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/2/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/2/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/2/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/2/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/2/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/2/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/2/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/2/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/2/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/2/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/2/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/2/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/2/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/2/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/2/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/2/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/2/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/3/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/3/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/3/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/3/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/3/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/3/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/3/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/3/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/3/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/3/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/3/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/3/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/3/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/3/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/3/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/3/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/3/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/3/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/3/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/3/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/3/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/3/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/4/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/4/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/4/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/4/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/4/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/4/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/4/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/4/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/4/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/4/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/4/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/4/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/4/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/4/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/4/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/4/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/4/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/4/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/4/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/4/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/4/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/4/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/5/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/5/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/5/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/5/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/5/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/5/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/5/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/5/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/5/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/5/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/5/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/5/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/5/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/5/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/5/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/5/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/5/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/5/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/5/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/5/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/5/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/5/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/6/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/6/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/6/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/6/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/6/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/6/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/6/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/6/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/6/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/6/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/6/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/6/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/6/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/6/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/6/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/6/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/6/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/6/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/6/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/6/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/6/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/6/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/7/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/7/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/7/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/7/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/7/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/7/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/7/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/7/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/7/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/7/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/7/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/7/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/7/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/7/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/7/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/7/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/7/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/7/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/7/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/7/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/7/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/7/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/8/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/8/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/8/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/8/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/8/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/8/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/8/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/8/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/8/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/8/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/8/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/8/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/8/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/8/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/8/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/8/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/8/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/8/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/8/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/8/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/8/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/8/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/9/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/9/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/9/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/9/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/9/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/9/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/9/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/9/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/9/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/9/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/9/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/9/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/9/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/9/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/9/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/9/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/9/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/9/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/9/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/9/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/9/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/9/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/10/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/10/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/10/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/10/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/10/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/10/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/10/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/10/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/10/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/10/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/10/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/10/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/10/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/10/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/10/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/10/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/10/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/10/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/10/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/10/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/10/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/10/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/0/block1/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/11/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/11/0/mlp/1/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/mid_blocks/11/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/0/res_conv/weight" f32,f16 [256,256,1]
+source "cfm/mid_blocks/11/0/res_conv/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/0/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/0/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/11/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/0/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/0/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/11/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/11/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/11/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/1/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/1/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/11/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/1/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/1/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/11/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/11/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/11/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/2/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/2/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/11/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/2/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/2/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/11/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/11/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/11/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/3/norm1/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/3/norm1/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/mid_blocks/11/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/3/norm3/weight" f32,f16 [256]
+source "cfm/mid_blocks/11/1/3/norm3/bias" f32,f16 [256]
+source "cfm/mid_blocks/11/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/mid_blocks/11/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/mid_blocks/11/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/mid_blocks/11/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/up_blocks/0/0/block1/block/0/weight" f32,f16 [256,512,3]
+source "cfm/up_blocks/0/0/block1/block/0/bias" f32,f16 [256]
+source "cfm/up_blocks/0/0/block1/block/2/weight" f32,f16 [256]
+source "cfm/up_blocks/0/0/block1/block/2/bias" f32,f16 [256]
+source "cfm/up_blocks/0/0/mlp/1/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/up_blocks/0/0/mlp/1/bias" f32,f16 [256]
+source "cfm/up_blocks/0/0/block2/block/0/weight" f32,f16 [256,256,3]
+source "cfm/up_blocks/0/0/block2/block/0/bias" f32,f16 [256]
+source "cfm/up_blocks/0/0/block2/block/2/weight" f32,f16 [256]
+source "cfm/up_blocks/0/0/block2/block/2/bias" f32,f16 [256]
+source "cfm/up_blocks/0/0/res_conv/weight" f32,f16 [256,512,1]
+source "cfm/up_blocks/0/0/res_conv/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/0/norm1/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/0/norm1/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/0/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/up_blocks/0/1/0/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/0/norm3/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/0/norm3/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/0/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/up_blocks/0/1/0/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/up_blocks/0/1/0/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/up_blocks/0/1/0/ff/net/2/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/1/norm1/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/1/norm1/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/1/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/up_blocks/0/1/1/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/1/norm3/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/1/norm3/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/1/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/up_blocks/0/1/1/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/up_blocks/0/1/1/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/up_blocks/0/1/1/ff/net/2/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/2/norm1/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/2/norm1/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/2/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/up_blocks/0/1/2/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/2/norm3/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/2/norm3/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/2/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/up_blocks/0/1/2/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/up_blocks/0/1/2/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/up_blocks/0/1/2/ff/net/2/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/3/norm1/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/3/norm1/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/3/attn1/to_out/0/weight" f32,f16,q8_0,q5_0,q4_0 [256,512]
+source "cfm/up_blocks/0/1/3/attn1/to_out/0/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/3/norm3/weight" f32,f16 [256]
+source "cfm/up_blocks/0/1/3/norm3/bias" f32,f16 [256]
+source "cfm/up_blocks/0/1/3/ff/net/0/proj/weight" f32,f16,q8_0,q5_0,q4_0 [1024,256]
+source "cfm/up_blocks/0/1/3/ff/net/0/proj/bias" f32,f16 [1024]
+source "cfm/up_blocks/0/1/3/ff/net/2/weight" f32,f16,q8_0,q5_0,q4_0 [256,1024]
+source "cfm/up_blocks/0/1/3/ff/net/2/bias" f32,f16 [256]
+source "cfm/up_blocks/0/2/weight" f32,f16 [256,256,3]
+source "cfm/up_blocks/0/2/bias" f32,f16 [256]
+source "cfm/final_block/block/0/weight" f32,f16 [256,256,3]
+source "cfm/final_block/block/0/bias" f32,f16 [256]
+source "cfm/final_block/block/2/weight" f32,f16 [256]
+source "cfm/final_block/block/2/bias" f32,f16 [256]
+source "cfm/final_proj/weight" f32,f16 [80,256,1]
+source "cfm/final_proj/bias" f32,f16 [80]
+source "cfm/down_blocks/0/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/down_blocks/0/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/0/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/1/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/2/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/3/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/4/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/5/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/6/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/7/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/8/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/9/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/10/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/mid_blocks/11/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/0/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/0/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/0/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/1/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/1/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/1/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/2/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/2/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/2/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/3/attn1/to_q/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/3/attn1/to_k/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+source "cfm/up_blocks/0/1/3/attn1/to_v/weight" f32,f16,q8_0,q5_0,q4_0 [512,256]
+blob 64 fp16 245760 f16(t("cfm/down_blocks/0/0/block1/block/0/weight"))
+blob 491648 fp16 256 f16(t("cfm/down_blocks/0/0/block1/block/0/bias"))
+blob 492224 fp16 256 f16(zeros([256]))
+blob 492800 fp16 256 f16(ones([256]))
+blob 493376 fp16 256 f16(t("cfm/down_blocks/0/0/block1/block/2/weight"))
+blob 493952 fp16 256 f16(t("cfm/down_blocks/0/0/block1/block/2/bias"))
+blob 494528 fp16 262144 f16(t("cfm/down_blocks/0/0/mlp/1/weight"))
+blob 1018880 fp16 256 f16(t("cfm/down_blocks/0/0/mlp/1/bias"))
+blob 1019456 fp16 196608 f16(t("cfm/down_blocks/0/0/block2/block/0/weight"))
+blob 1412736 fp16 256 f16(t("cfm/down_blocks/0/0/block2/block/0/bias"))
+blob 1413312 fp16 256 f16(t("cfm/down_blocks/0/0/block2/block/2/weight"))
+blob 1413888 fp16 256 f16(t("cfm/down_blocks/0/0/block2/block/2/bias"))
+blob 1414464 fp16 81920 f16(t("cfm/down_blocks/0/0/res_conv/weight"))
+blob 1578368 fp16 256 f16(t("cfm/down_blocks/0/0/res_conv/bias"))
+blob 1578944 fp16 256 f16(t("cfm/down_blocks/0/1/0/norm1/weight"))
+blob 1579520 fp16 256 f16(t("cfm/down_blocks/0/1/0/norm1/bias"))
+blob 1580096 fp16 393216 f16(concat(0, div(t("cfm/down_blocks/0/1/0/attn1/to_q/weight"), 8), t("cfm/down_blocks/0/1/0/attn1/to_k/weight"), t("cfm/down_blocks/0/1/0/attn1/to_v/weight")))
+blob 2366592 fp16 131072 f16(t("cfm/down_blocks/0/1/0/attn1/to_out/0/weight"))
+blob 2628800 fp16 256 f16(t("cfm/down_blocks/0/1/0/attn1/to_out/0/bias"))
+blob 2629376 fp16 256 f16(t("cfm/down_blocks/0/1/0/norm3/weight"))
+blob 2629952 fp16 256 f16(t("cfm/down_blocks/0/1/0/norm3/bias"))
+blob 2630528 fp16 262144 f16(t("cfm/down_blocks/0/1/0/ff/net/0/proj/weight"))
+blob 3154880 fp16 1024 f16(t("cfm/down_blocks/0/1/0/ff/net/0/proj/bias"))
+blob 3156992 fp16 262144 f16(t("cfm/down_blocks/0/1/0/ff/net/2/weight"))
+blob 3681344 fp16 256 f16(t("cfm/down_blocks/0/1/0/ff/net/2/bias"))
+blob 3681920 fp16 256 f16(t("cfm/down_blocks/0/1/1/norm1/weight"))
+blob 3682496 fp16 256 f16(t("cfm/down_blocks/0/1/1/norm1/bias"))
+blob 3683072 fp16 393216 f16(concat(0, div(t("cfm/down_blocks/0/1/1/attn1/to_q/weight"), 8), t("cfm/down_blocks/0/1/1/attn1/to_k/weight"), t("cfm/down_blocks/0/1/1/attn1/to_v/weight")))
+blob 4469568 fp16 131072 f16(t("cfm/down_blocks/0/1/1/attn1/to_out/0/weight"))
+blob 4731776 fp16 256 f16(t("cfm/down_blocks/0/1/1/attn1/to_out/0/bias"))
+blob 4732352 fp16 256 f16(t("cfm/down_blocks/0/1/1/norm3/weight"))
+blob 4732928 fp16 256 f16(t("cfm/down_blocks/0/1/1/norm3/bias"))
+blob 4733504 fp16 262144 f16(t("cfm/down_blocks/0/1/1/ff/net/0/proj/weight"))
+blob 5257856 fp16 1024 f16(t("cfm/down_blocks/0/1/1/ff/net/0/proj/bias"))
+blob 5259968 fp16 262144 f16(t("cfm/down_blocks/0/1/1/ff/net/2/weight"))
+blob 5784320 fp16 256 f16(t("cfm/down_blocks/0/1/1/ff/net/2/bias"))
+blob 5784896 fp16 256 f16(t("cfm/down_blocks/0/1/2/norm1/weight"))
+blob 5785472 fp16 256 f16(t("cfm/down_blocks/0/1/2/norm1/bias"))
+blob 5786048 fp16 393216 f16(concat(0, div(t("cfm/down_blocks/0/1/2/attn1/to_q/weight"), 8), t("cfm/down_blocks/0/1/2/attn1/to_k/weight"), t("cfm/down_blocks/0/1/2/attn1/to_v/weight")))
+blob 6572544 fp16 131072 f16(t("cfm/down_blocks/0/1/2/attn1/to_out/0/weight"))
+blob 6834752 fp16 256 f16(t("cfm/down_blocks/0/1/2/attn1/to_out/0/bias"))
+blob 6835328 fp16 256 f16(t("cfm/down_blocks/0/1/2/norm3/weight"))
+blob 6835904 fp16 256 f16(t("cfm/down_blocks/0/1/2/norm3/bias"))
+blob 6836480 fp16 262144 f16(t("cfm/down_blocks/0/1/2/ff/net/0/proj/weight"))
+blob 7360832 fp16 1024 f16(t("cfm/down_blocks/0/1/2/ff/net/0/proj/bias"))
+blob 7362944 fp16 262144 f16(t("cfm/down_blocks/0/1/2/ff/net/2/weight"))
+blob 7887296 fp16 256 f16(t("cfm/down_blocks/0/1/2/ff/net/2/bias"))
+blob 7887872 fp16 256 f16(t("cfm/down_blocks/0/1/3/norm1/weight"))
+blob 7888448 fp16 256 f16(t("cfm/down_blocks/0/1/3/norm1/bias"))
+blob 7889024 fp16 393216 f16(concat(0, div(t("cfm/down_blocks/0/1/3/attn1/to_q/weight"), 8), t("cfm/down_blocks/0/1/3/attn1/to_k/weight"), t("cfm/down_blocks/0/1/3/attn1/to_v/weight")))
+blob 8675520 fp16 131072 f16(t("cfm/down_blocks/0/1/3/attn1/to_out/0/weight"))
+blob 8937728 fp16 256 f16(t("cfm/down_blocks/0/1/3/attn1/to_out/0/bias"))
+blob 8938304 fp16 256 f16(t("cfm/down_blocks/0/1/3/norm3/weight"))
+blob 8938880 fp16 256 f16(t("cfm/down_blocks/0/1/3/norm3/bias"))
+blob 8939456 fp16 262144 f16(t("cfm/down_blocks/0/1/3/ff/net/0/proj/weight"))
+blob 9463808 fp16 1024 f16(t("cfm/down_blocks/0/1/3/ff/net/0/proj/bias"))
+blob 9465920 fp16 262144 f16(t("cfm/down_blocks/0/1/3/ff/net/2/weight"))
+blob 9990272 fp16 256 f16(t("cfm/down_blocks/0/1/3/ff/net/2/bias"))
+blob 9990848 fp16 196608 f16(t("cfm/down_blocks/0/2/weight"))
+blob 10384128 fp16 256 f16(t("cfm/down_blocks/0/2/bias"))
+blob 10384704 fp16 196608 f16(t("cfm/mid_blocks/0/0/block1/block/0/weight"))
+blob 10777984 fp16 256 f16(t("cfm/mid_blocks/0/0/block1/block/0/bias"))
+blob 10778560 fp16 256 f16(t("cfm/mid_blocks/0/0/block1/block/2/weight"))
+blob 10779136 fp16 256 f16(t("cfm/mid_blocks/0/0/block1/block/2/bias"))
+blob 10779712 fp16 262144 f16(t("cfm/mid_blocks/0/0/mlp/1/weight"))
+blob 11304064 fp16 256 f16(t("cfm/mid_blocks/0/0/mlp/1/bias"))
+blob 11304640 fp16 196608 f16(t("cfm/mid_blocks/0/0/block2/block/0/weight"))
+blob 11697920 fp16 256 f16(t("cfm/mid_blocks/0/0/block2/block/0/bias"))
+blob 11698496 fp16 256 f16(t("cfm/mid_blocks/0/0/block2/block/2/weight"))
+blob 11699072 fp16 256 f16(t("cfm/mid_blocks/0/0/block2/block/2/bias"))
+blob 11699648 fp16 65536 f16(t("cfm/mid_blocks/0/0/res_conv/weight"))
+blob 11830784 fp16 256 f16(t("cfm/mid_blocks/0/0/res_conv/bias"))
+blob 11831360 fp16 256 f16(t("cfm/mid_blocks/0/1/0/norm1/weight"))
+blob 11831936 fp16 256 f16(t("cfm/mid_blocks/0/1/0/norm1/bias"))
+blob 11832512 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/0/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/0/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/0/1/0/attn1/to_v/weight")))
+blob 12619008 fp16 131072 f16(t("cfm/mid_blocks/0/1/0/attn1/to_out/0/weight"))
+blob 12881216 fp16 256 f16(t("cfm/mid_blocks/0/1/0/attn1/to_out/0/bias"))
+blob 12881792 fp16 256 f16(t("cfm/mid_blocks/0/1/0/norm3/weight"))
+blob 12882368 fp16 256 f16(t("cfm/mid_blocks/0/1/0/norm3/bias"))
+blob 12882944 fp16 262144 f16(t("cfm/mid_blocks/0/1/0/ff/net/0/proj/weight"))
+blob 13407296 fp16 1024 f16(t("cfm/mid_blocks/0/1/0/ff/net/0/proj/bias"))
+blob 13409408 fp16 262144 f16(t("cfm/mid_blocks/0/1/0/ff/net/2/weight"))
+blob 13933760 fp16 256 f16(t("cfm/mid_blocks/0/1/0/ff/net/2/bias"))
+blob 13934336 fp16 256 f16(t("cfm/mid_blocks/0/1/1/norm1/weight"))
+blob 13934912 fp16 256 f16(t("cfm/mid_blocks/0/1/1/norm1/bias"))
+blob 13935488 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/0/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/0/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/0/1/1/attn1/to_v/weight")))
+blob 14721984 fp16 131072 f16(t("cfm/mid_blocks/0/1/1/attn1/to_out/0/weight"))
+blob 14984192 fp16 256 f16(t("cfm/mid_blocks/0/1/1/attn1/to_out/0/bias"))
+blob 14984768 fp16 256 f16(t("cfm/mid_blocks/0/1/1/norm3/weight"))
+blob 14985344 fp16 256 f16(t("cfm/mid_blocks/0/1/1/norm3/bias"))
+blob 14985920 fp16 262144 f16(t("cfm/mid_blocks/0/1/1/ff/net/0/proj/weight"))
+blob 15510272 fp16 1024 f16(t("cfm/mid_blocks/0/1/1/ff/net/0/proj/bias"))
+blob 15512384 fp16 262144 f16(t("cfm/mid_blocks/0/1/1/ff/net/2/weight"))
+blob 16036736 fp16 256 f16(t("cfm/mid_blocks/0/1/1/ff/net/2/bias"))
+blob 16037312 fp16 256 f16(t("cfm/mid_blocks/0/1/2/norm1/weight"))
+blob 16037888 fp16 256 f16(t("cfm/mid_blocks/0/1/2/norm1/bias"))
+blob 16038464 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/0/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/0/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/0/1/2/attn1/to_v/weight")))
+blob 16824960 fp16 131072 f16(t("cfm/mid_blocks/0/1/2/attn1/to_out/0/weight"))
+blob 17087168 fp16 256 f16(t("cfm/mid_blocks/0/1/2/attn1/to_out/0/bias"))
+blob 17087744 fp16 256 f16(t("cfm/mid_blocks/0/1/2/norm3/weight"))
+blob 17088320 fp16 256 f16(t("cfm/mid_blocks/0/1/2/norm3/bias"))
+blob 17088896 fp16 262144 f16(t("cfm/mid_blocks/0/1/2/ff/net/0/proj/weight"))
+blob 17613248 fp16 1024 f16(t("cfm/mid_blocks/0/1/2/ff/net/0/proj/bias"))
+blob 17615360 fp16 262144 f16(t("cfm/mid_blocks/0/1/2/ff/net/2/weight"))
+blob 18139712 fp16 256 f16(t("cfm/mid_blocks/0/1/2/ff/net/2/bias"))
+blob 18140288 fp16 256 f16(t("cfm/mid_blocks/0/1/3/norm1/weight"))
+blob 18140864 fp16 256 f16(t("cfm/mid_blocks/0/1/3/norm1/bias"))
+blob 18141440 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/0/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/0/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/0/1/3/attn1/to_v/weight")))
+blob 18927936 fp16 131072 f16(t("cfm/mid_blocks/0/1/3/attn1/to_out/0/weight"))
+blob 19190144 fp16 256 f16(t("cfm/mid_blocks/0/1/3/attn1/to_out/0/bias"))
+blob 19190720 fp16 256 f16(t("cfm/mid_blocks/0/1/3/norm3/weight"))
+blob 19191296 fp16 256 f16(t("cfm/mid_blocks/0/1/3/norm3/bias"))
+blob 19191872 fp16 262144 f16(t("cfm/mid_blocks/0/1/3/ff/net/0/proj/weight"))
+blob 19716224 fp16 1024 f16(t("cfm/mid_blocks/0/1/3/ff/net/0/proj/bias"))
+blob 19718336 fp16 262144 f16(t("cfm/mid_blocks/0/1/3/ff/net/2/weight"))
+blob 20242688 fp16 256 f16(t("cfm/mid_blocks/0/1/3/ff/net/2/bias"))
+blob 20243264 fp16 196608 f16(t("cfm/mid_blocks/1/0/block1/block/0/weight"))
+blob 20636544 fp16 256 f16(t("cfm/mid_blocks/1/0/block1/block/0/bias"))
+blob 20637120 fp16 256 f16(t("cfm/mid_blocks/1/0/block1/block/2/weight"))
+blob 20637696 fp16 256 f16(t("cfm/mid_blocks/1/0/block1/block/2/bias"))
+blob 20638272 fp16 262144 f16(t("cfm/mid_blocks/1/0/mlp/1/weight"))
+blob 21162624 fp16 256 f16(t("cfm/mid_blocks/1/0/mlp/1/bias"))
+blob 21163200 fp16 196608 f16(t("cfm/mid_blocks/1/0/block2/block/0/weight"))
+blob 21556480 fp16 256 f16(t("cfm/mid_blocks/1/0/block2/block/0/bias"))
+blob 21557056 fp16 256 f16(t("cfm/mid_blocks/1/0/block2/block/2/weight"))
+blob 21557632 fp16 256 f16(t("cfm/mid_blocks/1/0/block2/block/2/bias"))
+blob 21558208 fp16 65536 f16(t("cfm/mid_blocks/1/0/res_conv/weight"))
+blob 21689344 fp16 256 f16(t("cfm/mid_blocks/1/0/res_conv/bias"))
+blob 21689920 fp16 256 f16(t("cfm/mid_blocks/1/1/0/norm1/weight"))
+blob 21690496 fp16 256 f16(t("cfm/mid_blocks/1/1/0/norm1/bias"))
+blob 21691072 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/1/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/1/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/1/1/0/attn1/to_v/weight")))
+blob 22477568 fp16 131072 f16(t("cfm/mid_blocks/1/1/0/attn1/to_out/0/weight"))
+blob 22739776 fp16 256 f16(t("cfm/mid_blocks/1/1/0/attn1/to_out/0/bias"))
+blob 22740352 fp16 256 f16(t("cfm/mid_blocks/1/1/0/norm3/weight"))
+blob 22740928 fp16 256 f16(t("cfm/mid_blocks/1/1/0/norm3/bias"))
+blob 22741504 fp16 262144 f16(t("cfm/mid_blocks/1/1/0/ff/net/0/proj/weight"))
+blob 23265856 fp16 1024 f16(t("cfm/mid_blocks/1/1/0/ff/net/0/proj/bias"))
+blob 23267968 fp16 262144 f16(t("cfm/mid_blocks/1/1/0/ff/net/2/weight"))
+blob 23792320 fp16 256 f16(t("cfm/mid_blocks/1/1/0/ff/net/2/bias"))
+blob 23792896 fp16 256 f16(t("cfm/mid_blocks/1/1/1/norm1/weight"))
+blob 23793472 fp16 256 f16(t("cfm/mid_blocks/1/1/1/norm1/bias"))
+blob 23794048 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/1/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/1/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/1/1/1/attn1/to_v/weight")))
+blob 24580544 fp16 131072 f16(t("cfm/mid_blocks/1/1/1/attn1/to_out/0/weight"))
+blob 24842752 fp16 256 f16(t("cfm/mid_blocks/1/1/1/attn1/to_out/0/bias"))
+blob 24843328 fp16 256 f16(t("cfm/mid_blocks/1/1/1/norm3/weight"))
+blob 24843904 fp16 256 f16(t("cfm/mid_blocks/1/1/1/norm3/bias"))
+blob 24844480 fp16 262144 f16(t("cfm/mid_blocks/1/1/1/ff/net/0/proj/weight"))
+blob 25368832 fp16 1024 f16(t("cfm/mid_blocks/1/1/1/ff/net/0/proj/bias"))
+blob 25370944 fp16 262144 f16(t("cfm/mid_blocks/1/1/1/ff/net/2/weight"))
+blob 25895296 fp16 256 f16(t("cfm/mid_blocks/1/1/1/ff/net/2/bias"))
+blob 25895872 fp16 256 f16(t("cfm/mid_blocks/1/1/2/norm1/weight"))
+blob 25896448 fp16 256 f16(t("cfm/mid_blocks/1/1/2/norm1/bias"))
+blob 25897024 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/1/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/1/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/1/1/2/attn1/to_v/weight")))
+blob 26683520 fp16 131072 f16(t("cfm/mid_blocks/1/1/2/attn1/to_out/0/weight"))
+blob 26945728 fp16 256 f16(t("cfm/mid_blocks/1/1/2/attn1/to_out/0/bias"))
+blob 26946304 fp16 256 f16(t("cfm/mid_blocks/1/1/2/norm3/weight"))
+blob 26946880 fp16 256 f16(t("cfm/mid_blocks/1/1/2/norm3/bias"))
+blob 26947456 fp16 262144 f16(t("cfm/mid_blocks/1/1/2/ff/net/0/proj/weight"))
+blob 27471808 fp16 1024 f16(t("cfm/mid_blocks/1/1/2/ff/net/0/proj/bias"))
+blob 27473920 fp16 262144 f16(t("cfm/mid_blocks/1/1/2/ff/net/2/weight"))
+blob 27998272 fp16 256 f16(t("cfm/mid_blocks/1/1/2/ff/net/2/bias"))
+blob 27998848 fp16 256 f16(t("cfm/mid_blocks/1/1/3/norm1/weight"))
+blob 27999424 fp16 256 f16(t("cfm/mid_blocks/1/1/3/norm1/bias"))
+blob 28000000 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/1/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/1/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/1/1/3/attn1/to_v/weight")))
+blob 28786496 fp16 131072 f16(t("cfm/mid_blocks/1/1/3/attn1/to_out/0/weight"))
+blob 29048704 fp16 256 f16(t("cfm/mid_blocks/1/1/3/attn1/to_out/0/bias"))
+blob 29049280 fp16 256 f16(t("cfm/mid_blocks/1/1/3/norm3/weight"))
+blob 29049856 fp16 256 f16(t("cfm/mid_blocks/1/1/3/norm3/bias"))
+blob 29050432 fp16 262144 f16(t("cfm/mid_blocks/1/1/3/ff/net/0/proj/weight"))
+blob 29574784 fp16 1024 f16(t("cfm/mid_blocks/1/1/3/ff/net/0/proj/bias"))
+blob 29576896 fp16 262144 f16(t("cfm/mid_blocks/1/1/3/ff/net/2/weight"))
+blob 30101248 fp16 256 f16(t("cfm/mid_blocks/1/1/3/ff/net/2/bias"))
+blob 30101824 fp16 196608 f16(t("cfm/mid_blocks/2/0/block1/block/0/weight"))
+blob 30495104 fp16 256 f16(t("cfm/mid_blocks/2/0/block1/block/0/bias"))
+blob 30495680 fp16 256 f16(t("cfm/mid_blocks/2/0/block1/block/2/weight"))
+blob 30496256 fp16 256 f16(t("cfm/mid_blocks/2/0/block1/block/2/bias"))
+blob 30496832 fp16 262144 f16(t("cfm/mid_blocks/2/0/mlp/1/weight"))
+blob 31021184 fp16 256 f16(t("cfm/mid_blocks/2/0/mlp/1/bias"))
+blob 31021760 fp16 196608 f16(t("cfm/mid_blocks/2/0/block2/block/0/weight"))
+blob 31415040 fp16 256 f16(t("cfm/mid_blocks/2/0/block2/block/0/bias"))
+blob 31415616 fp16 256 f16(t("cfm/mid_blocks/2/0/block2/block/2/weight"))
+blob 31416192 fp16 256 f16(t("cfm/mid_blocks/2/0/block2/block/2/bias"))
+blob 31416768 fp16 65536 f16(t("cfm/mid_blocks/2/0/res_conv/weight"))
+blob 31547904 fp16 256 f16(t("cfm/mid_blocks/2/0/res_conv/bias"))
+blob 31548480 fp16 256 f16(t("cfm/mid_blocks/2/1/0/norm1/weight"))
+blob 31549056 fp16 256 f16(t("cfm/mid_blocks/2/1/0/norm1/bias"))
+blob 31549632 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/2/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/2/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/2/1/0/attn1/to_v/weight")))
+blob 32336128 fp16 131072 f16(t("cfm/mid_blocks/2/1/0/attn1/to_out/0/weight"))
+blob 32598336 fp16 256 f16(t("cfm/mid_blocks/2/1/0/attn1/to_out/0/bias"))
+blob 32598912 fp16 256 f16(t("cfm/mid_blocks/2/1/0/norm3/weight"))
+blob 32599488 fp16 256 f16(t("cfm/mid_blocks/2/1/0/norm3/bias"))
+blob 32600064 fp16 262144 f16(t("cfm/mid_blocks/2/1/0/ff/net/0/proj/weight"))
+blob 33124416 fp16 1024 f16(t("cfm/mid_blocks/2/1/0/ff/net/0/proj/bias"))
+blob 33126528 fp16 262144 f16(t("cfm/mid_blocks/2/1/0/ff/net/2/weight"))
+blob 33650880 fp16 256 f16(t("cfm/mid_blocks/2/1/0/ff/net/2/bias"))
+blob 33651456 fp16 256 f16(t("cfm/mid_blocks/2/1/1/norm1/weight"))
+blob 33652032 fp16 256 f16(t("cfm/mid_blocks/2/1/1/norm1/bias"))
+blob 33652608 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/2/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/2/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/2/1/1/attn1/to_v/weight")))
+blob 34439104 fp16 131072 f16(t("cfm/mid_blocks/2/1/1/attn1/to_out/0/weight"))
+blob 34701312 fp16 256 f16(t("cfm/mid_blocks/2/1/1/attn1/to_out/0/bias"))
+blob 34701888 fp16 256 f16(t("cfm/mid_blocks/2/1/1/norm3/weight"))
+blob 34702464 fp16 256 f16(t("cfm/mid_blocks/2/1/1/norm3/bias"))
+blob 34703040 fp16 262144 f16(t("cfm/mid_blocks/2/1/1/ff/net/0/proj/weight"))
+blob 35227392 fp16 1024 f16(t("cfm/mid_blocks/2/1/1/ff/net/0/proj/bias"))
+blob 35229504 fp16 262144 f16(t("cfm/mid_blocks/2/1/1/ff/net/2/weight"))
+blob 35753856 fp16 256 f16(t("cfm/mid_blocks/2/1/1/ff/net/2/bias"))
+blob 35754432 fp16 256 f16(t("cfm/mid_blocks/2/1/2/norm1/weight"))
+blob 35755008 fp16 256 f16(t("cfm/mid_blocks/2/1/2/norm1/bias"))
+blob 35755584 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/2/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/2/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/2/1/2/attn1/to_v/weight")))
+blob 36542080 fp16 131072 f16(t("cfm/mid_blocks/2/1/2/attn1/to_out/0/weight"))
+blob 36804288 fp16 256 f16(t("cfm/mid_blocks/2/1/2/attn1/to_out/0/bias"))
+blob 36804864 fp16 256 f16(t("cfm/mid_blocks/2/1/2/norm3/weight"))
+blob 36805440 fp16 256 f16(t("cfm/mid_blocks/2/1/2/norm3/bias"))
+blob 36806016 fp16 262144 f16(t("cfm/mid_blocks/2/1/2/ff/net/0/proj/weight"))
+blob 37330368 fp16 1024 f16(t("cfm/mid_blocks/2/1/2/ff/net/0/proj/bias"))
+blob 37332480 fp16 262144 f16(t("cfm/mid_blocks/2/1/2/ff/net/2/weight"))
+blob 37856832 fp16 256 f16(t("cfm/mid_blocks/2/1/2/ff/net/2/bias"))
+blob 37857408 fp16 256 f16(t("cfm/mid_blocks/2/1/3/norm1/weight"))
+blob 37857984 fp16 256 f16(t("cfm/mid_blocks/2/1/3/norm1/bias"))
+blob 37858560 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/2/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/2/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/2/1/3/attn1/to_v/weight")))
+blob 38645056 fp16 131072 f16(t("cfm/mid_blocks/2/1/3/attn1/to_out/0/weight"))
+blob 38907264 fp16 256 f16(t("cfm/mid_blocks/2/1/3/attn1/to_out/0/bias"))
+blob 38907840 fp16 256 f16(t("cfm/mid_blocks/2/1/3/norm3/weight"))
+blob 38908416 fp16 256 f16(t("cfm/mid_blocks/2/1/3/norm3/bias"))
+blob 38908992 fp16 262144 f16(t("cfm/mid_blocks/2/1/3/ff/net/0/proj/weight"))
+blob 39433344 fp16 1024 f16(t("cfm/mid_blocks/2/1/3/ff/net/0/proj/bias"))
+blob 39435456 fp16 262144 f16(t("cfm/mid_blocks/2/1/3/ff/net/2/weight"))
+blob 39959808 fp16 256 f16(t("cfm/mid_blocks/2/1/3/ff/net/2/bias"))
+blob 39960384 fp16 196608 f16(t("cfm/mid_blocks/3/0/block1/block/0/weight"))
+blob 40353664 fp16 256 f16(t("cfm/mid_blocks/3/0/block1/block/0/bias"))
+blob 40354240 fp16 256 f16(t("cfm/mid_blocks/3/0/block1/block/2/weight"))
+blob 40354816 fp16 256 f16(t("cfm/mid_blocks/3/0/block1/block/2/bias"))
+blob 40355392 fp16 262144 f16(t("cfm/mid_blocks/3/0/mlp/1/weight"))
+blob 40879744 fp16 256 f16(t("cfm/mid_blocks/3/0/mlp/1/bias"))
+blob 40880320 fp16 196608 f16(t("cfm/mid_blocks/3/0/block2/block/0/weight"))
+blob 41273600 fp16 256 f16(t("cfm/mid_blocks/3/0/block2/block/0/bias"))
+blob 41274176 fp16 256 f16(t("cfm/mid_blocks/3/0/block2/block/2/weight"))
+blob 41274752 fp16 256 f16(t("cfm/mid_blocks/3/0/block2/block/2/bias"))
+blob 41275328 fp16 65536 f16(t("cfm/mid_blocks/3/0/res_conv/weight"))
+blob 41406464 fp16 256 f16(t("cfm/mid_blocks/3/0/res_conv/bias"))
+blob 41407040 fp16 256 f16(t("cfm/mid_blocks/3/1/0/norm1/weight"))
+blob 41407616 fp16 256 f16(t("cfm/mid_blocks/3/1/0/norm1/bias"))
+blob 41408192 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/3/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/3/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/3/1/0/attn1/to_v/weight")))
+blob 42194688 fp16 131072 f16(t("cfm/mid_blocks/3/1/0/attn1/to_out/0/weight"))
+blob 42456896 fp16 256 f16(t("cfm/mid_blocks/3/1/0/attn1/to_out/0/bias"))
+blob 42457472 fp16 256 f16(t("cfm/mid_blocks/3/1/0/norm3/weight"))
+blob 42458048 fp16 256 f16(t("cfm/mid_blocks/3/1/0/norm3/bias"))
+blob 42458624 fp16 262144 f16(t("cfm/mid_blocks/3/1/0/ff/net/0/proj/weight"))
+blob 42982976 fp16 1024 f16(t("cfm/mid_blocks/3/1/0/ff/net/0/proj/bias"))
+blob 42985088 fp16 262144 f16(t("cfm/mid_blocks/3/1/0/ff/net/2/weight"))
+blob 43509440 fp16 256 f16(t("cfm/mid_blocks/3/1/0/ff/net/2/bias"))
+blob 43510016 fp16 256 f16(t("cfm/mid_blocks/3/1/1/norm1/weight"))
+blob 43510592 fp16 256 f16(t("cfm/mid_blocks/3/1/1/norm1/bias"))
+blob 43511168 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/3/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/3/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/3/1/1/attn1/to_v/weight")))
+blob 44297664 fp16 131072 f16(t("cfm/mid_blocks/3/1/1/attn1/to_out/0/weight"))
+blob 44559872 fp16 256 f16(t("cfm/mid_blocks/3/1/1/attn1/to_out/0/bias"))
+blob 44560448 fp16 256 f16(t("cfm/mid_blocks/3/1/1/norm3/weight"))
+blob 44561024 fp16 256 f16(t("cfm/mid_blocks/3/1/1/norm3/bias"))
+blob 44561600 fp16 262144 f16(t("cfm/mid_blocks/3/1/1/ff/net/0/proj/weight"))
+blob 45085952 fp16 1024 f16(t("cfm/mid_blocks/3/1/1/ff/net/0/proj/bias"))
+blob 45088064 fp16 262144 f16(t("cfm/mid_blocks/3/1/1/ff/net/2/weight"))
+blob 45612416 fp16 256 f16(t("cfm/mid_blocks/3/1/1/ff/net/2/bias"))
+blob 45612992 fp16 256 f16(t("cfm/mid_blocks/3/1/2/norm1/weight"))
+blob 45613568 fp16 256 f16(t("cfm/mid_blocks/3/1/2/norm1/bias"))
+blob 45614144 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/3/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/3/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/3/1/2/attn1/to_v/weight")))
+blob 46400640 fp16 131072 f16(t("cfm/mid_blocks/3/1/2/attn1/to_out/0/weight"))
+blob 46662848 fp16 256 f16(t("cfm/mid_blocks/3/1/2/attn1/to_out/0/bias"))
+blob 46663424 fp16 256 f16(t("cfm/mid_blocks/3/1/2/norm3/weight"))
+blob 46664000 fp16 256 f16(t("cfm/mid_blocks/3/1/2/norm3/bias"))
+blob 46664576 fp16 262144 f16(t("cfm/mid_blocks/3/1/2/ff/net/0/proj/weight"))
+blob 47188928 fp16 1024 f16(t("cfm/mid_blocks/3/1/2/ff/net/0/proj/bias"))
+blob 47191040 fp16 262144 f16(t("cfm/mid_blocks/3/1/2/ff/net/2/weight"))
+blob 47715392 fp16 256 f16(t("cfm/mid_blocks/3/1/2/ff/net/2/bias"))
+blob 47715968 fp16 256 f16(t("cfm/mid_blocks/3/1/3/norm1/weight"))
+blob 47716544 fp16 256 f16(t("cfm/mid_blocks/3/1/3/norm1/bias"))
+blob 47717120 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/3/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/3/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/3/1/3/attn1/to_v/weight")))
+blob 48503616 fp16 131072 f16(t("cfm/mid_blocks/3/1/3/attn1/to_out/0/weight"))
+blob 48765824 fp16 256 f16(t("cfm/mid_blocks/3/1/3/attn1/to_out/0/bias"))
+blob 48766400 fp16 256 f16(t("cfm/mid_blocks/3/1/3/norm3/weight"))
+blob 48766976 fp16 256 f16(t("cfm/mid_blocks/3/1/3/norm3/bias"))
+blob 48767552 fp16 262144 f16(t("cfm/mid_blocks/3/1/3/ff/net/0/proj/weight"))
+blob 49291904 fp16 1024 f16(t("cfm/mid_blocks/3/1/3/ff/net/0/proj/bias"))
+blob 49294016 fp16 262144 f16(t("cfm/mid_blocks/3/1/3/ff/net/2/weight"))
+blob 49818368 fp16 256 f16(t("cfm/mid_blocks/3/1/3/ff/net/2/bias"))
+blob 49818944 fp16 196608 f16(t("cfm/mid_blocks/4/0/block1/block/0/weight"))
+blob 50212224 fp16 256 f16(t("cfm/mid_blocks/4/0/block1/block/0/bias"))
+blob 50212800 fp16 256 f16(t("cfm/mid_blocks/4/0/block1/block/2/weight"))
+blob 50213376 fp16 256 f16(t("cfm/mid_blocks/4/0/block1/block/2/bias"))
+blob 50213952 fp16 262144 f16(t("cfm/mid_blocks/4/0/mlp/1/weight"))
+blob 50738304 fp16 256 f16(t("cfm/mid_blocks/4/0/mlp/1/bias"))
+blob 50738880 fp16 196608 f16(t("cfm/mid_blocks/4/0/block2/block/0/weight"))
+blob 51132160 fp16 256 f16(t("cfm/mid_blocks/4/0/block2/block/0/bias"))
+blob 51132736 fp16 256 f16(t("cfm/mid_blocks/4/0/block2/block/2/weight"))
+blob 51133312 fp16 256 f16(t("cfm/mid_blocks/4/0/block2/block/2/bias"))
+blob 51133888 fp16 65536 f16(t("cfm/mid_blocks/4/0/res_conv/weight"))
+blob 51265024 fp16 256 f16(t("cfm/mid_blocks/4/0/res_conv/bias"))
+blob 51265600 fp16 256 f16(t("cfm/mid_blocks/4/1/0/norm1/weight"))
+blob 51266176 fp16 256 f16(t("cfm/mid_blocks/4/1/0/norm1/bias"))
+blob 51266752 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/4/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/4/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/4/1/0/attn1/to_v/weight")))
+blob 52053248 fp16 131072 f16(t("cfm/mid_blocks/4/1/0/attn1/to_out/0/weight"))
+blob 52315456 fp16 256 f16(t("cfm/mid_blocks/4/1/0/attn1/to_out/0/bias"))
+blob 52316032 fp16 256 f16(t("cfm/mid_blocks/4/1/0/norm3/weight"))
+blob 52316608 fp16 256 f16(t("cfm/mid_blocks/4/1/0/norm3/bias"))
+blob 52317184 fp16 262144 f16(t("cfm/mid_blocks/4/1/0/ff/net/0/proj/weight"))
+blob 52841536 fp16 1024 f16(t("cfm/mid_blocks/4/1/0/ff/net/0/proj/bias"))
+blob 52843648 fp16 262144 f16(t("cfm/mid_blocks/4/1/0/ff/net/2/weight"))
+blob 53368000 fp16 256 f16(t("cfm/mid_blocks/4/1/0/ff/net/2/bias"))
+blob 53368576 fp16 256 f16(t("cfm/mid_blocks/4/1/1/norm1/weight"))
+blob 53369152 fp16 256 f16(t("cfm/mid_blocks/4/1/1/norm1/bias"))
+blob 53369728 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/4/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/4/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/4/1/1/attn1/to_v/weight")))
+blob 54156224 fp16 131072 f16(t("cfm/mid_blocks/4/1/1/attn1/to_out/0/weight"))
+blob 54418432 fp16 256 f16(t("cfm/mid_blocks/4/1/1/attn1/to_out/0/bias"))
+blob 54419008 fp16 256 f16(t("cfm/mid_blocks/4/1/1/norm3/weight"))
+blob 54419584 fp16 256 f16(t("cfm/mid_blocks/4/1/1/norm3/bias"))
+blob 54420160 fp16 262144 f16(t("cfm/mid_blocks/4/1/1/ff/net/0/proj/weight"))
+blob 54944512 fp16 1024 f16(t("cfm/mid_blocks/4/1/1/ff/net/0/proj/bias"))
+blob 54946624 fp16 262144 f16(t("cfm/mid_blocks/4/1/1/ff/net/2/weight"))
+blob 55470976 fp16 256 f16(t("cfm/mid_blocks/4/1/1/ff/net/2/bias"))
+blob 55471552 fp16 256 f16(t("cfm/mid_blocks/4/1/2/norm1/weight"))
+blob 55472128 fp16 256 f16(t("cfm/mid_blocks/4/1/2/norm1/bias"))
+blob 55472704 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/4/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/4/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/4/1/2/attn1/to_v/weight")))
+blob 56259200 fp16 131072 f16(t("cfm/mid_blocks/4/1/2/attn1/to_out/0/weight"))
+blob 56521408 fp16 256 f16(t("cfm/mid_blocks/4/1/2/attn1/to_out/0/bias"))
+blob 56521984 fp16 256 f16(t("cfm/mid_blocks/4/1/2/norm3/weight"))
+blob 56522560 fp16 256 f16(t("cfm/mid_blocks/4/1/2/norm3/bias"))
+blob 56523136 fp16 262144 f16(t("cfm/mid_blocks/4/1/2/ff/net/0/proj/weight"))
+blob 57047488 fp16 1024 f16(t("cfm/mid_blocks/4/1/2/ff/net/0/proj/bias"))
+blob 57049600 fp16 262144 f16(t("cfm/mid_blocks/4/1/2/ff/net/2/weight"))
+blob 57573952 fp16 256 f16(t("cfm/mid_blocks/4/1/2/ff/net/2/bias"))
+blob 57574528 fp16 256 f16(t("cfm/mid_blocks/4/1/3/norm1/weight"))
+blob 57575104 fp16 256 f16(t("cfm/mid_blocks/4/1/3/norm1/bias"))
+blob 57575680 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/4/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/4/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/4/1/3/attn1/to_v/weight")))
+blob 58362176 fp16 131072 f16(t("cfm/mid_blocks/4/1/3/attn1/to_out/0/weight"))
+blob 58624384 fp16 256 f16(t("cfm/mid_blocks/4/1/3/attn1/to_out/0/bias"))
+blob 58624960 fp16 256 f16(t("cfm/mid_blocks/4/1/3/norm3/weight"))
+blob 58625536 fp16 256 f16(t("cfm/mid_blocks/4/1/3/norm3/bias"))
+blob 58626112 fp16 262144 f16(t("cfm/mid_blocks/4/1/3/ff/net/0/proj/weight"))
+blob 59150464 fp16 1024 f16(t("cfm/mid_blocks/4/1/3/ff/net/0/proj/bias"))
+blob 59152576 fp16 262144 f16(t("cfm/mid_blocks/4/1/3/ff/net/2/weight"))
+blob 59676928 fp16 256 f16(t("cfm/mid_blocks/4/1/3/ff/net/2/bias"))
+blob 59677504 fp16 196608 f16(t("cfm/mid_blocks/5/0/block1/block/0/weight"))
+blob 60070784 fp16 256 f16(t("cfm/mid_blocks/5/0/block1/block/0/bias"))
+blob 60071360 fp16 256 f16(t("cfm/mid_blocks/5/0/block1/block/2/weight"))
+blob 60071936 fp16 256 f16(t("cfm/mid_blocks/5/0/block1/block/2/bias"))
+blob 60072512 fp16 262144 f16(t("cfm/mid_blocks/5/0/mlp/1/weight"))
+blob 60596864 fp16 256 f16(t("cfm/mid_blocks/5/0/mlp/1/bias"))
+blob 60597440 fp16 196608 f16(t("cfm/mid_blocks/5/0/block2/block/0/weight"))
+blob 60990720 fp16 256 f16(t("cfm/mid_blocks/5/0/block2/block/0/bias"))
+blob 60991296 fp16 256 f16(t("cfm/mid_blocks/5/0/block2/block/2/weight"))
+blob 60991872 fp16 256 f16(t("cfm/mid_blocks/5/0/block2/block/2/bias"))
+blob 60992448 fp16 65536 f16(t("cfm/mid_blocks/5/0/res_conv/weight"))
+blob 61123584 fp16 256 f16(t("cfm/mid_blocks/5/0/res_conv/bias"))
+blob 61124160 fp16 256 f16(t("cfm/mid_blocks/5/1/0/norm1/weight"))
+blob 61124736 fp16 256 f16(t("cfm/mid_blocks/5/1/0/norm1/bias"))
+blob 61125312 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/5/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/5/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/5/1/0/attn1/to_v/weight")))
+blob 61911808 fp16 131072 f16(t("cfm/mid_blocks/5/1/0/attn1/to_out/0/weight"))
+blob 62174016 fp16 256 f16(t("cfm/mid_blocks/5/1/0/attn1/to_out/0/bias"))
+blob 62174592 fp16 256 f16(t("cfm/mid_blocks/5/1/0/norm3/weight"))
+blob 62175168 fp16 256 f16(t("cfm/mid_blocks/5/1/0/norm3/bias"))
+blob 62175744 fp16 262144 f16(t("cfm/mid_blocks/5/1/0/ff/net/0/proj/weight"))
+blob 62700096 fp16 1024 f16(t("cfm/mid_blocks/5/1/0/ff/net/0/proj/bias"))
+blob 62702208 fp16 262144 f16(t("cfm/mid_blocks/5/1/0/ff/net/2/weight"))
+blob 63226560 fp16 256 f16(t("cfm/mid_blocks/5/1/0/ff/net/2/bias"))
+blob 63227136 fp16 256 f16(t("cfm/mid_blocks/5/1/1/norm1/weight"))
+blob 63227712 fp16 256 f16(t("cfm/mid_blocks/5/1/1/norm1/bias"))
+blob 63228288 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/5/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/5/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/5/1/1/attn1/to_v/weight")))
+blob 64014784 fp16 131072 f16(t("cfm/mid_blocks/5/1/1/attn1/to_out/0/weight"))
+blob 64276992 fp16 256 f16(t("cfm/mid_blocks/5/1/1/attn1/to_out/0/bias"))
+blob 64277568 fp16 256 f16(t("cfm/mid_blocks/5/1/1/norm3/weight"))
+blob 64278144 fp16 256 f16(t("cfm/mid_blocks/5/1/1/norm3/bias"))
+blob 64278720 fp16 262144 f16(t("cfm/mid_blocks/5/1/1/ff/net/0/proj/weight"))
+blob 64803072 fp16 1024 f16(t("cfm/mid_blocks/5/1/1/ff/net/0/proj/bias"))
+blob 64805184 fp16 262144 f16(t("cfm/mid_blocks/5/1/1/ff/net/2/weight"))
+blob 65329536 fp16 256 f16(t("cfm/mid_blocks/5/1/1/ff/net/2/bias"))
+blob 65330112 fp16 256 f16(t("cfm/mid_blocks/5/1/2/norm1/weight"))
+blob 65330688 fp16 256 f16(t("cfm/mid_blocks/5/1/2/norm1/bias"))
+blob 65331264 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/5/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/5/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/5/1/2/attn1/to_v/weight")))
+blob 66117760 fp16 131072 f16(t("cfm/mid_blocks/5/1/2/attn1/to_out/0/weight"))
+blob 66379968 fp16 256 f16(t("cfm/mid_blocks/5/1/2/attn1/to_out/0/bias"))
+blob 66380544 fp16 256 f16(t("cfm/mid_blocks/5/1/2/norm3/weight"))
+blob 66381120 fp16 256 f16(t("cfm/mid_blocks/5/1/2/norm3/bias"))
+blob 66381696 fp16 262144 f16(t("cfm/mid_blocks/5/1/2/ff/net/0/proj/weight"))
+blob 66906048 fp16 1024 f16(t("cfm/mid_blocks/5/1/2/ff/net/0/proj/bias"))
+blob 66908160 fp16 262144 f16(t("cfm/mid_blocks/5/1/2/ff/net/2/weight"))
+blob 67432512 fp16 256 f16(t("cfm/mid_blocks/5/1/2/ff/net/2/bias"))
+blob 67433088 fp16 256 f16(t("cfm/mid_blocks/5/1/3/norm1/weight"))
+blob 67433664 fp16 256 f16(t("cfm/mid_blocks/5/1/3/norm1/bias"))
+blob 67434240 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/5/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/5/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/5/1/3/attn1/to_v/weight")))
+blob 68220736 fp16 131072 f16(t("cfm/mid_blocks/5/1/3/attn1/to_out/0/weight"))
+blob 68482944 fp16 256 f16(t("cfm/mid_blocks/5/1/3/attn1/to_out/0/bias"))
+blob 68483520 fp16 256 f16(t("cfm/mid_blocks/5/1/3/norm3/weight"))
+blob 68484096 fp16 256 f16(t("cfm/mid_blocks/5/1/3/norm3/bias"))
+blob 68484672 fp16 262144 f16(t("cfm/mid_blocks/5/1/3/ff/net/0/proj/weight"))
+blob 69009024 fp16 1024 f16(t("cfm/mid_blocks/5/1/3/ff/net/0/proj/bias"))
+blob 69011136 fp16 262144 f16(t("cfm/mid_blocks/5/1/3/ff/net/2/weight"))
+blob 69535488 fp16 256 f16(t("cfm/mid_blocks/5/1/3/ff/net/2/bias"))
+blob 69536064 fp16 196608 f16(t("cfm/mid_blocks/6/0/block1/block/0/weight"))
+blob 69929344 fp16 256 f16(t("cfm/mid_blocks/6/0/block1/block/0/bias"))
+blob 69929920 fp16 256 f16(t("cfm/mid_blocks/6/0/block1/block/2/weight"))
+blob 69930496 fp16 256 f16(t("cfm/mid_blocks/6/0/block1/block/2/bias"))
+blob 69931072 fp16 262144 f16(t("cfm/mid_blocks/6/0/mlp/1/weight"))
+blob 70455424 fp16 256 f16(t("cfm/mid_blocks/6/0/mlp/1/bias"))
+blob 70456000 fp16 196608 f16(t("cfm/mid_blocks/6/0/block2/block/0/weight"))
+blob 70849280 fp16 256 f16(t("cfm/mid_blocks/6/0/block2/block/0/bias"))
+blob 70849856 fp16 256 f16(t("cfm/mid_blocks/6/0/block2/block/2/weight"))
+blob 70850432 fp16 256 f16(t("cfm/mid_blocks/6/0/block2/block/2/bias"))
+blob 70851008 fp16 65536 f16(t("cfm/mid_blocks/6/0/res_conv/weight"))
+blob 70982144 fp16 256 f16(t("cfm/mid_blocks/6/0/res_conv/bias"))
+blob 70982720 fp16 256 f16(t("cfm/mid_blocks/6/1/0/norm1/weight"))
+blob 70983296 fp16 256 f16(t("cfm/mid_blocks/6/1/0/norm1/bias"))
+blob 70983872 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/6/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/6/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/6/1/0/attn1/to_v/weight")))
+blob 71770368 fp16 131072 f16(t("cfm/mid_blocks/6/1/0/attn1/to_out/0/weight"))
+blob 72032576 fp16 256 f16(t("cfm/mid_blocks/6/1/0/attn1/to_out/0/bias"))
+blob 72033152 fp16 256 f16(t("cfm/mid_blocks/6/1/0/norm3/weight"))
+blob 72033728 fp16 256 f16(t("cfm/mid_blocks/6/1/0/norm3/bias"))
+blob 72034304 fp16 262144 f16(t("cfm/mid_blocks/6/1/0/ff/net/0/proj/weight"))
+blob 72558656 fp16 1024 f16(t("cfm/mid_blocks/6/1/0/ff/net/0/proj/bias"))
+blob 72560768 fp16 262144 f16(t("cfm/mid_blocks/6/1/0/ff/net/2/weight"))
+blob 73085120 fp16 256 f16(t("cfm/mid_blocks/6/1/0/ff/net/2/bias"))
+blob 73085696 fp16 256 f16(t("cfm/mid_blocks/6/1/1/norm1/weight"))
+blob 73086272 fp16 256 f16(t("cfm/mid_blocks/6/1/1/norm1/bias"))
+blob 73086848 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/6/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/6/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/6/1/1/attn1/to_v/weight")))
+blob 73873344 fp16 131072 f16(t("cfm/mid_blocks/6/1/1/attn1/to_out/0/weight"))
+blob 74135552 fp16 256 f16(t("cfm/mid_blocks/6/1/1/attn1/to_out/0/bias"))
+blob 74136128 fp16 256 f16(t("cfm/mid_blocks/6/1/1/norm3/weight"))
+blob 74136704 fp16 256 f16(t("cfm/mid_blocks/6/1/1/norm3/bias"))
+blob 74137280 fp16 262144 f16(t("cfm/mid_blocks/6/1/1/ff/net/0/proj/weight"))
+blob 74661632 fp16 1024 f16(t("cfm/mid_blocks/6/1/1/ff/net/0/proj/bias"))
+blob 74663744 fp16 262144 f16(t("cfm/mid_blocks/6/1/1/ff/net/2/weight"))
+blob 75188096 fp16 256 f16(t("cfm/mid_blocks/6/1/1/ff/net/2/bias"))
+blob 75188672 fp16 256 f16(t("cfm/mid_blocks/6/1/2/norm1/weight"))
+blob 75189248 fp16 256 f16(t("cfm/mid_blocks/6/1/2/norm1/bias"))
+blob 75189824 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/6/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/6/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/6/1/2/attn1/to_v/weight")))
+blob 75976320 fp16 131072 f16(t("cfm/mid_blocks/6/1/2/attn1/to_out/0/weight"))
+blob 76238528 fp16 256 f16(t("cfm/mid_blocks/6/1/2/attn1/to_out/0/bias"))
+blob 76239104 fp16 256 f16(t("cfm/mid_blocks/6/1/2/norm3/weight"))
+blob 76239680 fp16 256 f16(t("cfm/mid_blocks/6/1/2/norm3/bias"))
+blob 76240256 fp16 262144 f16(t("cfm/mid_blocks/6/1/2/ff/net/0/proj/weight"))
+blob 76764608 fp16 1024 f16(t("cfm/mid_blocks/6/1/2/ff/net/0/proj/bias"))
+blob 76766720 fp16 262144 f16(t("cfm/mid_blocks/6/1/2/ff/net/2/weight"))
+blob 77291072 fp16 256 f16(t("cfm/mid_blocks/6/1/2/ff/net/2/bias"))
+blob 77291648 fp16 256 f16(t("cfm/mid_blocks/6/1/3/norm1/weight"))
+blob 77292224 fp16 256 f16(t("cfm/mid_blocks/6/1/3/norm1/bias"))
+blob 77292800 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/6/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/6/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/6/1/3/attn1/to_v/weight")))
+blob 78079296 fp16 131072 f16(t("cfm/mid_blocks/6/1/3/attn1/to_out/0/weight"))
+blob 78341504 fp16 256 f16(t("cfm/mid_blocks/6/1/3/attn1/to_out/0/bias"))
+blob 78342080 fp16 256 f16(t("cfm/mid_blocks/6/1/3/norm3/weight"))
+blob 78342656 fp16 256 f16(t("cfm/mid_blocks/6/1/3/norm3/bias"))
+blob 78343232 fp16 262144 f16(t("cfm/mid_blocks/6/1/3/ff/net/0/proj/weight"))
+blob 78867584 fp16 1024 f16(t("cfm/mid_blocks/6/1/3/ff/net/0/proj/bias"))
+blob 78869696 fp16 262144 f16(t("cfm/mid_blocks/6/1/3/ff/net/2/weight"))
+blob 79394048 fp16 256 f16(t("cfm/mid_blocks/6/1/3/ff/net/2/bias"))
+blob 79394624 fp16 196608 f16(t("cfm/mid_blocks/7/0/block1/block/0/weight"))
+blob 79787904 fp16 256 f16(t("cfm/mid_blocks/7/0/block1/block/0/bias"))
+blob 79788480 fp16 256 f16(t("cfm/mid_blocks/7/0/block1/block/2/weight"))
+blob 79789056 fp16 256 f16(t("cfm/mid_blocks/7/0/block1/block/2/bias"))
+blob 79789632 fp16 262144 f16(t("cfm/mid_blocks/7/0/mlp/1/weight"))
+blob 80313984 fp16 256 f16(t("cfm/mid_blocks/7/0/mlp/1/bias"))
+blob 80314560 fp16 196608 f16(t("cfm/mid_blocks/7/0/block2/block/0/weight"))
+blob 80707840 fp16 256 f16(t("cfm/mid_blocks/7/0/block2/block/0/bias"))
+blob 80708416 fp16 256 f16(t("cfm/mid_blocks/7/0/block2/block/2/weight"))
+blob 80708992 fp16 256 f16(t("cfm/mid_blocks/7/0/block2/block/2/bias"))
+blob 80709568 fp16 65536 f16(t("cfm/mid_blocks/7/0/res_conv/weight"))
+blob 80840704 fp16 256 f16(t("cfm/mid_blocks/7/0/res_conv/bias"))
+blob 80841280 fp16 256 f16(t("cfm/mid_blocks/7/1/0/norm1/weight"))
+blob 80841856 fp16 256 f16(t("cfm/mid_blocks/7/1/0/norm1/bias"))
+blob 80842432 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/7/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/7/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/7/1/0/attn1/to_v/weight")))
+blob 81628928 fp16 131072 f16(t("cfm/mid_blocks/7/1/0/attn1/to_out/0/weight"))
+blob 81891136 fp16 256 f16(t("cfm/mid_blocks/7/1/0/attn1/to_out/0/bias"))
+blob 81891712 fp16 256 f16(t("cfm/mid_blocks/7/1/0/norm3/weight"))
+blob 81892288 fp16 256 f16(t("cfm/mid_blocks/7/1/0/norm3/bias"))
+blob 81892864 fp16 262144 f16(t("cfm/mid_blocks/7/1/0/ff/net/0/proj/weight"))
+blob 82417216 fp16 1024 f16(t("cfm/mid_blocks/7/1/0/ff/net/0/proj/bias"))
+blob 82419328 fp16 262144 f16(t("cfm/mid_blocks/7/1/0/ff/net/2/weight"))
+blob 82943680 fp16 256 f16(t("cfm/mid_blocks/7/1/0/ff/net/2/bias"))
+blob 82944256 fp16 256 f16(t("cfm/mid_blocks/7/1/1/norm1/weight"))
+blob 82944832 fp16 256 f16(t("cfm/mid_blocks/7/1/1/norm1/bias"))
+blob 82945408 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/7/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/7/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/7/1/1/attn1/to_v/weight")))
+blob 83731904 fp16 131072 f16(t("cfm/mid_blocks/7/1/1/attn1/to_out/0/weight"))
+blob 83994112 fp16 256 f16(t("cfm/mid_blocks/7/1/1/attn1/to_out/0/bias"))
+blob 83994688 fp16 256 f16(t("cfm/mid_blocks/7/1/1/norm3/weight"))
+blob 83995264 fp16 256 f16(t("cfm/mid_blocks/7/1/1/norm3/bias"))
+blob 83995840 fp16 262144 f16(t("cfm/mid_blocks/7/1/1/ff/net/0/proj/weight"))
+blob 84520192 fp16 1024 f16(t("cfm/mid_blocks/7/1/1/ff/net/0/proj/bias"))
+blob 84522304 fp16 262144 f16(t("cfm/mid_blocks/7/1/1/ff/net/2/weight"))
+blob 85046656 fp16 256 f16(t("cfm/mid_blocks/7/1/1/ff/net/2/bias"))
+blob 85047232 fp16 256 f16(t("cfm/mid_blocks/7/1/2/norm1/weight"))
+blob 85047808 fp16 256 f16(t("cfm/mid_blocks/7/1/2/norm1/bias"))
+blob 85048384 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/7/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/7/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/7/1/2/attn1/to_v/weight")))
+blob 85834880 fp16 131072 f16(t("cfm/mid_blocks/7/1/2/attn1/to_out/0/weight"))
+blob 86097088 fp16 256 f16(t("cfm/mid_blocks/7/1/2/attn1/to_out/0/bias"))
+blob 86097664 fp16 256 f16(t("cfm/mid_blocks/7/1/2/norm3/weight"))
+blob 86098240 fp16 256 f16(t("cfm/mid_blocks/7/1/2/norm3/bias"))
+blob 86098816 fp16 262144 f16(t("cfm/mid_blocks/7/1/2/ff/net/0/proj/weight"))
+blob 86623168 fp16 1024 f16(t("cfm/mid_blocks/7/1/2/ff/net/0/proj/bias"))
+blob 86625280 fp16 262144 f16(t("cfm/mid_blocks/7/1/2/ff/net/2/weight"))
+blob 87149632 fp16 256 f16(t("cfm/mid_blocks/7/1/2/ff/net/2/bias"))
+blob 87150208 fp16 256 f16(t("cfm/mid_blocks/7/1/3/norm1/weight"))
+blob 87150784 fp16 256 f16(t("cfm/mid_blocks/7/1/3/norm1/bias"))
+blob 87151360 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/7/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/7/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/7/1/3/attn1/to_v/weight")))
+blob 87937856 fp16 131072 f16(t("cfm/mid_blocks/7/1/3/attn1/to_out/0/weight"))
+blob 88200064 fp16 256 f16(t("cfm/mid_blocks/7/1/3/attn1/to_out/0/bias"))
+blob 88200640 fp16 256 f16(t("cfm/mid_blocks/7/1/3/norm3/weight"))
+blob 88201216 fp16 256 f16(t("cfm/mid_blocks/7/1/3/norm3/bias"))
+blob 88201792 fp16 262144 f16(t("cfm/mid_blocks/7/1/3/ff/net/0/proj/weight"))
+blob 88726144 fp16 1024 f16(t("cfm/mid_blocks/7/1/3/ff/net/0/proj/bias"))
+blob 88728256 fp16 262144 f16(t("cfm/mid_blocks/7/1/3/ff/net/2/weight"))
+blob 89252608 fp16 256 f16(t("cfm/mid_blocks/7/1/3/ff/net/2/bias"))
+blob 89253184 fp16 196608 f16(t("cfm/mid_blocks/8/0/block1/block/0/weight"))
+blob 89646464 fp16 256 f16(t("cfm/mid_blocks/8/0/block1/block/0/bias"))
+blob 89647040 fp16 256 f16(t("cfm/mid_blocks/8/0/block1/block/2/weight"))
+blob 89647616 fp16 256 f16(t("cfm/mid_blocks/8/0/block1/block/2/bias"))
+blob 89648192 fp16 262144 f16(t("cfm/mid_blocks/8/0/mlp/1/weight"))
+blob 90172544 fp16 256 f16(t("cfm/mid_blocks/8/0/mlp/1/bias"))
+blob 90173120 fp16 196608 f16(t("cfm/mid_blocks/8/0/block2/block/0/weight"))
+blob 90566400 fp16 256 f16(t("cfm/mid_blocks/8/0/block2/block/0/bias"))
+blob 90566976 fp16 256 f16(t("cfm/mid_blocks/8/0/block2/block/2/weight"))
+blob 90567552 fp16 256 f16(t("cfm/mid_blocks/8/0/block2/block/2/bias"))
+blob 90568128 fp16 65536 f16(t("cfm/mid_blocks/8/0/res_conv/weight"))
+blob 90699264 fp16 256 f16(t("cfm/mid_blocks/8/0/res_conv/bias"))
+blob 90699840 fp16 256 f16(t("cfm/mid_blocks/8/1/0/norm1/weight"))
+blob 90700416 fp16 256 f16(t("cfm/mid_blocks/8/1/0/norm1/bias"))
+blob 90700992 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/8/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/8/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/8/1/0/attn1/to_v/weight")))
+blob 91487488 fp16 131072 f16(t("cfm/mid_blocks/8/1/0/attn1/to_out/0/weight"))
+blob 91749696 fp16 256 f16(t("cfm/mid_blocks/8/1/0/attn1/to_out/0/bias"))
+blob 91750272 fp16 256 f16(t("cfm/mid_blocks/8/1/0/norm3/weight"))
+blob 91750848 fp16 256 f16(t("cfm/mid_blocks/8/1/0/norm3/bias"))
+blob 91751424 fp16 262144 f16(t("cfm/mid_blocks/8/1/0/ff/net/0/proj/weight"))
+blob 92275776 fp16 1024 f16(t("cfm/mid_blocks/8/1/0/ff/net/0/proj/bias"))
+blob 92277888 fp16 262144 f16(t("cfm/mid_blocks/8/1/0/ff/net/2/weight"))
+blob 92802240 fp16 256 f16(t("cfm/mid_blocks/8/1/0/ff/net/2/bias"))
+blob 92802816 fp16 256 f16(t("cfm/mid_blocks/8/1/1/norm1/weight"))
+blob 92803392 fp16 256 f16(t("cfm/mid_blocks/8/1/1/norm1/bias"))
+blob 92803968 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/8/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/8/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/8/1/1/attn1/to_v/weight")))
+blob 93590464 fp16 131072 f16(t("cfm/mid_blocks/8/1/1/attn1/to_out/0/weight"))
+blob 93852672 fp16 256 f16(t("cfm/mid_blocks/8/1/1/attn1/to_out/0/bias"))
+blob 93853248 fp16 256 f16(t("cfm/mid_blocks/8/1/1/norm3/weight"))
+blob 93853824 fp16 256 f16(t("cfm/mid_blocks/8/1/1/norm3/bias"))
+blob 93854400 fp16 262144 f16(t("cfm/mid_blocks/8/1/1/ff/net/0/proj/weight"))
+blob 94378752 fp16 1024 f16(t("cfm/mid_blocks/8/1/1/ff/net/0/proj/bias"))
+blob 94380864 fp16 262144 f16(t("cfm/mid_blocks/8/1/1/ff/net/2/weight"))
+blob 94905216 fp16 256 f16(t("cfm/mid_blocks/8/1/1/ff/net/2/bias"))
+blob 94905792 fp16 256 f16(t("cfm/mid_blocks/8/1/2/norm1/weight"))
+blob 94906368 fp16 256 f16(t("cfm/mid_blocks/8/1/2/norm1/bias"))
+blob 94906944 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/8/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/8/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/8/1/2/attn1/to_v/weight")))
+blob 95693440 fp16 131072 f16(t("cfm/mid_blocks/8/1/2/attn1/to_out/0/weight"))
+blob 95955648 fp16 256 f16(t("cfm/mid_blocks/8/1/2/attn1/to_out/0/bias"))
+blob 95956224 fp16 256 f16(t("cfm/mid_blocks/8/1/2/norm3/weight"))
+blob 95956800 fp16 256 f16(t("cfm/mid_blocks/8/1/2/norm3/bias"))
+blob 95957376 fp16 262144 f16(t("cfm/mid_blocks/8/1/2/ff/net/0/proj/weight"))
+blob 96481728 fp16 1024 f16(t("cfm/mid_blocks/8/1/2/ff/net/0/proj/bias"))
+blob 96483840 fp16 262144 f16(t("cfm/mid_blocks/8/1/2/ff/net/2/weight"))
+blob 97008192 fp16 256 f16(t("cfm/mid_blocks/8/1/2/ff/net/2/bias"))
+blob 97008768 fp16 256 f16(t("cfm/mid_blocks/8/1/3/norm1/weight"))
+blob 97009344 fp16 256 f16(t("cfm/mid_blocks/8/1/3/norm1/bias"))
+blob 97009920 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/8/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/8/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/8/1/3/attn1/to_v/weight")))
+blob 97796416 fp16 131072 f16(t("cfm/mid_blocks/8/1/3/attn1/to_out/0/weight"))
+blob 98058624 fp16 256 f16(t("cfm/mid_blocks/8/1/3/attn1/to_out/0/bias"))
+blob 98059200 fp16 256 f16(t("cfm/mid_blocks/8/1/3/norm3/weight"))
+blob 98059776 fp16 256 f16(t("cfm/mid_blocks/8/1/3/norm3/bias"))
+blob 98060352 fp16 262144 f16(t("cfm/mid_blocks/8/1/3/ff/net/0/proj/weight"))
+blob 98584704 fp16 1024 f16(t("cfm/mid_blocks/8/1/3/ff/net/0/proj/bias"))
+blob 98586816 fp16 262144 f16(t("cfm/mid_blocks/8/1/3/ff/net/2/weight"))
+blob 99111168 fp16 256 f16(t("cfm/mid_blocks/8/1/3/ff/net/2/bias"))
+blob 99111744 fp16 196608 f16(t("cfm/mid_blocks/9/0/block1/block/0/weight"))
+blob 99505024 fp16 256 f16(t("cfm/mid_blocks/9/0/block1/block/0/bias"))
+blob 99505600 fp16 256 f16(t("cfm/mid_blocks/9/0/block1/block/2/weight"))
+blob 99506176 fp16 256 f16(t("cfm/mid_blocks/9/0/block1/block/2/bias"))
+blob 99506752 fp16 262144 f16(t("cfm/mid_blocks/9/0/mlp/1/weight"))
+blob 100031104 fp16 256 f16(t("cfm/mid_blocks/9/0/mlp/1/bias"))
+blob 100031680 fp16 196608 f16(t("cfm/mid_blocks/9/0/block2/block/0/weight"))
+blob 100424960 fp16 256 f16(t("cfm/mid_blocks/9/0/block2/block/0/bias"))
+blob 100425536 fp16 256 f16(t("cfm/mid_blocks/9/0/block2/block/2/weight"))
+blob 100426112 fp16 256 f16(t("cfm/mid_blocks/9/0/block2/block/2/bias"))
+blob 100426688 fp16 65536 f16(t("cfm/mid_blocks/9/0/res_conv/weight"))
+blob 100557824 fp16 256 f16(t("cfm/mid_blocks/9/0/res_conv/bias"))
+blob 100558400 fp16 256 f16(t("cfm/mid_blocks/9/1/0/norm1/weight"))
+blob 100558976 fp16 256 f16(t("cfm/mid_blocks/9/1/0/norm1/bias"))
+blob 100559552 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/9/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/9/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/9/1/0/attn1/to_v/weight")))
+blob 101346048 fp16 131072 f16(t("cfm/mid_blocks/9/1/0/attn1/to_out/0/weight"))
+blob 101608256 fp16 256 f16(t("cfm/mid_blocks/9/1/0/attn1/to_out/0/bias"))
+blob 101608832 fp16 256 f16(t("cfm/mid_blocks/9/1/0/norm3/weight"))
+blob 101609408 fp16 256 f16(t("cfm/mid_blocks/9/1/0/norm3/bias"))
+blob 101609984 fp16 262144 f16(t("cfm/mid_blocks/9/1/0/ff/net/0/proj/weight"))
+blob 102134336 fp16 1024 f16(t("cfm/mid_blocks/9/1/0/ff/net/0/proj/bias"))
+blob 102136448 fp16 262144 f16(t("cfm/mid_blocks/9/1/0/ff/net/2/weight"))
+blob 102660800 fp16 256 f16(t("cfm/mid_blocks/9/1/0/ff/net/2/bias"))
+blob 102661376 fp16 256 f16(t("cfm/mid_blocks/9/1/1/norm1/weight"))
+blob 102661952 fp16 256 f16(t("cfm/mid_blocks/9/1/1/norm1/bias"))
+blob 102662528 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/9/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/9/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/9/1/1/attn1/to_v/weight")))
+blob 103449024 fp16 131072 f16(t("cfm/mid_blocks/9/1/1/attn1/to_out/0/weight"))
+blob 103711232 fp16 256 f16(t("cfm/mid_blocks/9/1/1/attn1/to_out/0/bias"))
+blob 103711808 fp16 256 f16(t("cfm/mid_blocks/9/1/1/norm3/weight"))
+blob 103712384 fp16 256 f16(t("cfm/mid_blocks/9/1/1/norm3/bias"))
+blob 103712960 fp16 262144 f16(t("cfm/mid_blocks/9/1/1/ff/net/0/proj/weight"))
+blob 104237312 fp16 1024 f16(t("cfm/mid_blocks/9/1/1/ff/net/0/proj/bias"))
+blob 104239424 fp16 262144 f16(t("cfm/mid_blocks/9/1/1/ff/net/2/weight"))
+blob 104763776 fp16 256 f16(t("cfm/mid_blocks/9/1/1/ff/net/2/bias"))
+blob 104764352 fp16 256 f16(t("cfm/mid_blocks/9/1/2/norm1/weight"))
+blob 104764928 fp16 256 f16(t("cfm/mid_blocks/9/1/2/norm1/bias"))
+blob 104765504 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/9/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/9/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/9/1/2/attn1/to_v/weight")))
+blob 105552000 fp16 131072 f16(t("cfm/mid_blocks/9/1/2/attn1/to_out/0/weight"))
+blob 105814208 fp16 256 f16(t("cfm/mid_blocks/9/1/2/attn1/to_out/0/bias"))
+blob 105814784 fp16 256 f16(t("cfm/mid_blocks/9/1/2/norm3/weight"))
+blob 105815360 fp16 256 f16(t("cfm/mid_blocks/9/1/2/norm3/bias"))
+blob 105815936 fp16 262144 f16(t("cfm/mid_blocks/9/1/2/ff/net/0/proj/weight"))
+blob 106340288 fp16 1024 f16(t("cfm/mid_blocks/9/1/2/ff/net/0/proj/bias"))
+blob 106342400 fp16 262144 f16(t("cfm/mid_blocks/9/1/2/ff/net/2/weight"))
+blob 106866752 fp16 256 f16(t("cfm/mid_blocks/9/1/2/ff/net/2/bias"))
+blob 106867328 fp16 256 f16(t("cfm/mid_blocks/9/1/3/norm1/weight"))
+blob 106867904 fp16 256 f16(t("cfm/mid_blocks/9/1/3/norm1/bias"))
+blob 106868480 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/9/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/9/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/9/1/3/attn1/to_v/weight")))
+blob 107654976 fp16 131072 f16(t("cfm/mid_blocks/9/1/3/attn1/to_out/0/weight"))
+blob 107917184 fp16 256 f16(t("cfm/mid_blocks/9/1/3/attn1/to_out/0/bias"))
+blob 107917760 fp16 256 f16(t("cfm/mid_blocks/9/1/3/norm3/weight"))
+blob 107918336 fp16 256 f16(t("cfm/mid_blocks/9/1/3/norm3/bias"))
+blob 107918912 fp16 262144 f16(t("cfm/mid_blocks/9/1/3/ff/net/0/proj/weight"))
+blob 108443264 fp16 1024 f16(t("cfm/mid_blocks/9/1/3/ff/net/0/proj/bias"))
+blob 108445376 fp16 262144 f16(t("cfm/mid_blocks/9/1/3/ff/net/2/weight"))
+blob 108969728 fp16 256 f16(t("cfm/mid_blocks/9/1/3/ff/net/2/bias"))
+blob 108970304 fp16 196608 f16(t("cfm/mid_blocks/10/0/block1/block/0/weight"))
+blob 109363584 fp16 256 f16(t("cfm/mid_blocks/10/0/block1/block/0/bias"))
+blob 109364160 fp16 256 f16(t("cfm/mid_blocks/10/0/block1/block/2/weight"))
+blob 109364736 fp16 256 f16(t("cfm/mid_blocks/10/0/block1/block/2/bias"))
+blob 109365312 fp16 262144 f16(t("cfm/mid_blocks/10/0/mlp/1/weight"))
+blob 109889664 fp16 256 f16(t("cfm/mid_blocks/10/0/mlp/1/bias"))
+blob 109890240 fp16 196608 f16(t("cfm/mid_blocks/10/0/block2/block/0/weight"))
+blob 110283520 fp16 256 f16(t("cfm/mid_blocks/10/0/block2/block/0/bias"))
+blob 110284096 fp16 256 f16(t("cfm/mid_blocks/10/0/block2/block/2/weight"))
+blob 110284672 fp16 256 f16(t("cfm/mid_blocks/10/0/block2/block/2/bias"))
+blob 110285248 fp16 65536 f16(t("cfm/mid_blocks/10/0/res_conv/weight"))
+blob 110416384 fp16 256 f16(t("cfm/mid_blocks/10/0/res_conv/bias"))
+blob 110416960 fp16 256 f16(t("cfm/mid_blocks/10/1/0/norm1/weight"))
+blob 110417536 fp16 256 f16(t("cfm/mid_blocks/10/1/0/norm1/bias"))
+blob 110418112 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/10/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/10/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/10/1/0/attn1/to_v/weight")))
+blob 111204608 fp16 131072 f16(t("cfm/mid_blocks/10/1/0/attn1/to_out/0/weight"))
+blob 111466816 fp16 256 f16(t("cfm/mid_blocks/10/1/0/attn1/to_out/0/bias"))
+blob 111467392 fp16 256 f16(t("cfm/mid_blocks/10/1/0/norm3/weight"))
+blob 111467968 fp16 256 f16(t("cfm/mid_blocks/10/1/0/norm3/bias"))
+blob 111468544 fp16 262144 f16(t("cfm/mid_blocks/10/1/0/ff/net/0/proj/weight"))
+blob 111992896 fp16 1024 f16(t("cfm/mid_blocks/10/1/0/ff/net/0/proj/bias"))
+blob 111995008 fp16 262144 f16(t("cfm/mid_blocks/10/1/0/ff/net/2/weight"))
+blob 112519360 fp16 256 f16(t("cfm/mid_blocks/10/1/0/ff/net/2/bias"))
+blob 112519936 fp16 256 f16(t("cfm/mid_blocks/10/1/1/norm1/weight"))
+blob 112520512 fp16 256 f16(t("cfm/mid_blocks/10/1/1/norm1/bias"))
+blob 112521088 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/10/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/10/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/10/1/1/attn1/to_v/weight")))
+blob 113307584 fp16 131072 f16(t("cfm/mid_blocks/10/1/1/attn1/to_out/0/weight"))
+blob 113569792 fp16 256 f16(t("cfm/mid_blocks/10/1/1/attn1/to_out/0/bias"))
+blob 113570368 fp16 256 f16(t("cfm/mid_blocks/10/1/1/norm3/weight"))
+blob 113570944 fp16 256 f16(t("cfm/mid_blocks/10/1/1/norm3/bias"))
+blob 113571520 fp16 262144 f16(t("cfm/mid_blocks/10/1/1/ff/net/0/proj/weight"))
+blob 114095872 fp16 1024 f16(t("cfm/mid_blocks/10/1/1/ff/net/0/proj/bias"))
+blob 114097984 fp16 262144 f16(t("cfm/mid_blocks/10/1/1/ff/net/2/weight"))
+blob 114622336 fp16 256 f16(t("cfm/mid_blocks/10/1/1/ff/net/2/bias"))
+blob 114622912 fp16 256 f16(t("cfm/mid_blocks/10/1/2/norm1/weight"))
+blob 114623488 fp16 256 f16(t("cfm/mid_blocks/10/1/2/norm1/bias"))
+blob 114624064 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/10/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/10/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/10/1/2/attn1/to_v/weight")))
+blob 115410560 fp16 131072 f16(t("cfm/mid_blocks/10/1/2/attn1/to_out/0/weight"))
+blob 115672768 fp16 256 f16(t("cfm/mid_blocks/10/1/2/attn1/to_out/0/bias"))
+blob 115673344 fp16 256 f16(t("cfm/mid_blocks/10/1/2/norm3/weight"))
+blob 115673920 fp16 256 f16(t("cfm/mid_blocks/10/1/2/norm3/bias"))
+blob 115674496 fp16 262144 f16(t("cfm/mid_blocks/10/1/2/ff/net/0/proj/weight"))
+blob 116198848 fp16 1024 f16(t("cfm/mid_blocks/10/1/2/ff/net/0/proj/bias"))
+blob 116200960 fp16 262144 f16(t("cfm/mid_blocks/10/1/2/ff/net/2/weight"))
+blob 116725312 fp16 256 f16(t("cfm/mid_blocks/10/1/2/ff/net/2/bias"))
+blob 116725888 fp16 256 f16(t("cfm/mid_blocks/10/1/3/norm1/weight"))
+blob 116726464 fp16 256 f16(t("cfm/mid_blocks/10/1/3/norm1/bias"))
+blob 116727040 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/10/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/10/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/10/1/3/attn1/to_v/weight")))
+blob 117513536 fp16 131072 f16(t("cfm/mid_blocks/10/1/3/attn1/to_out/0/weight"))
+blob 117775744 fp16 256 f16(t("cfm/mid_blocks/10/1/3/attn1/to_out/0/bias"))
+blob 117776320 fp16 256 f16(t("cfm/mid_blocks/10/1/3/norm3/weight"))
+blob 117776896 fp16 256 f16(t("cfm/mid_blocks/10/1/3/norm3/bias"))
+blob 117777472 fp16 262144 f16(t("cfm/mid_blocks/10/1/3/ff/net/0/proj/weight"))
+blob 118301824 fp16 1024 f16(t("cfm/mid_blocks/10/1/3/ff/net/0/proj/bias"))
+blob 118303936 fp16 262144 f16(t("cfm/mid_blocks/10/1/3/ff/net/2/weight"))
+blob 118828288 fp16 256 f16(t("cfm/mid_blocks/10/1/3/ff/net/2/bias"))
+blob 118828864 fp16 196608 f16(t("cfm/mid_blocks/11/0/block1/block/0/weight"))
+blob 119222144 fp16 256 f16(t("cfm/mid_blocks/11/0/block1/block/0/bias"))
+blob 119222720 fp16 256 f16(t("cfm/mid_blocks/11/0/block1/block/2/weight"))
+blob 119223296 fp16 256 f16(t("cfm/mid_blocks/11/0/block1/block/2/bias"))
+blob 119223872 fp16 262144 f16(t("cfm/mid_blocks/11/0/mlp/1/weight"))
+blob 119748224 fp16 256 f16(t("cfm/mid_blocks/11/0/mlp/1/bias"))
+blob 119748800 fp16 196608 f16(t("cfm/mid_blocks/11/0/block2/block/0/weight"))
+blob 120142080 fp16 256 f16(t("cfm/mid_blocks/11/0/block2/block/0/bias"))
+blob 120142656 fp16 256 f16(t("cfm/mid_blocks/11/0/block2/block/2/weight"))
+blob 120143232 fp16 256 f16(t("cfm/mid_blocks/11/0/block2/block/2/bias"))
+blob 120143808 fp16 65536 f16(t("cfm/mid_blocks/11/0/res_conv/weight"))
+blob 120274944 fp16 256 f16(t("cfm/mid_blocks/11/0/res_conv/bias"))
+blob 120275520 fp16 256 f16(t("cfm/mid_blocks/11/1/0/norm1/weight"))
+blob 120276096 fp16 256 f16(t("cfm/mid_blocks/11/1/0/norm1/bias"))
+blob 120276672 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/11/1/0/attn1/to_q/weight"), 8), t("cfm/mid_blocks/11/1/0/attn1/to_k/weight"), t("cfm/mid_blocks/11/1/0/attn1/to_v/weight")))
+blob 121063168 fp16 131072 f16(t("cfm/mid_blocks/11/1/0/attn1/to_out/0/weight"))
+blob 121325376 fp16 256 f16(t("cfm/mid_blocks/11/1/0/attn1/to_out/0/bias"))
+blob 121325952 fp16 256 f16(t("cfm/mid_blocks/11/1/0/norm3/weight"))
+blob 121326528 fp16 256 f16(t("cfm/mid_blocks/11/1/0/norm3/bias"))
+blob 121327104 fp16 262144 f16(t("cfm/mid_blocks/11/1/0/ff/net/0/proj/weight"))
+blob 121851456 fp16 1024 f16(t("cfm/mid_blocks/11/1/0/ff/net/0/proj/bias"))
+blob 121853568 fp16 262144 f16(t("cfm/mid_blocks/11/1/0/ff/net/2/weight"))
+blob 122377920 fp16 256 f16(t("cfm/mid_blocks/11/1/0/ff/net/2/bias"))
+blob 122378496 fp16 256 f16(t("cfm/mid_blocks/11/1/1/norm1/weight"))
+blob 122379072 fp16 256 f16(t("cfm/mid_blocks/11/1/1/norm1/bias"))
+blob 122379648 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/11/1/1/attn1/to_q/weight"), 8), t("cfm/mid_blocks/11/1/1/attn1/to_k/weight"), t("cfm/mid_blocks/11/1/1/attn1/to_v/weight")))
+blob 123166144 fp16 131072 f16(t("cfm/mid_blocks/11/1/1/attn1/to_out/0/weight"))
+blob 123428352 fp16 256 f16(t("cfm/mid_blocks/11/1/1/attn1/to_out/0/bias"))
+blob 123428928 fp16 256 f16(t("cfm/mid_blocks/11/1/1/norm3/weight"))
+blob 123429504 fp16 256 f16(t("cfm/mid_blocks/11/1/1/norm3/bias"))
+blob 123430080 fp16 262144 f16(t("cfm/mid_blocks/11/1/1/ff/net/0/proj/weight"))
+blob 123954432 fp16 1024 f16(t("cfm/mid_blocks/11/1/1/ff/net/0/proj/bias"))
+blob 123956544 fp16 262144 f16(t("cfm/mid_blocks/11/1/1/ff/net/2/weight"))
+blob 124480896 fp16 256 f16(t("cfm/mid_blocks/11/1/1/ff/net/2/bias"))
+blob 124481472 fp16 256 f16(t("cfm/mid_blocks/11/1/2/norm1/weight"))
+blob 124482048 fp16 256 f16(t("cfm/mid_blocks/11/1/2/norm1/bias"))
+blob 124482624 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/11/1/2/attn1/to_q/weight"), 8), t("cfm/mid_blocks/11/1/2/attn1/to_k/weight"), t("cfm/mid_blocks/11/1/2/attn1/to_v/weight")))
+blob 125269120 fp16 131072 f16(t("cfm/mid_blocks/11/1/2/attn1/to_out/0/weight"))
+blob 125531328 fp16 256 f16(t("cfm/mid_blocks/11/1/2/attn1/to_out/0/bias"))
+blob 125531904 fp16 256 f16(t("cfm/mid_blocks/11/1/2/norm3/weight"))
+blob 125532480 fp16 256 f16(t("cfm/mid_blocks/11/1/2/norm3/bias"))
+blob 125533056 fp16 262144 f16(t("cfm/mid_blocks/11/1/2/ff/net/0/proj/weight"))
+blob 126057408 fp16 1024 f16(t("cfm/mid_blocks/11/1/2/ff/net/0/proj/bias"))
+blob 126059520 fp16 262144 f16(t("cfm/mid_blocks/11/1/2/ff/net/2/weight"))
+blob 126583872 fp16 256 f16(t("cfm/mid_blocks/11/1/2/ff/net/2/bias"))
+blob 126584448 fp16 256 f16(t("cfm/mid_blocks/11/1/3/norm1/weight"))
+blob 126585024 fp16 256 f16(t("cfm/mid_blocks/11/1/3/norm1/bias"))
+blob 126585600 fp16 393216 f16(concat(0, div(t("cfm/mid_blocks/11/1/3/attn1/to_q/weight"), 8), t("cfm/mid_blocks/11/1/3/attn1/to_k/weight"), t("cfm/mid_blocks/11/1/3/attn1/to_v/weight")))
+blob 127372096 fp16 131072 f16(t("cfm/mid_blocks/11/1/3/attn1/to_out/0/weight"))
+blob 127634304 fp16 256 f16(t("cfm/mid_blocks/11/1/3/attn1/to_out/0/bias"))
+blob 127634880 fp16 256 f16(t("cfm/mid_blocks/11/1/3/norm3/weight"))
+blob 127635456 fp16 256 f16(t("cfm/mid_blocks/11/1/3/norm3/bias"))
+blob 127636032 fp16 262144 f16(t("cfm/mid_blocks/11/1/3/ff/net/0/proj/weight"))
+blob 128160384 fp16 1024 f16(t("cfm/mid_blocks/11/1/3/ff/net/0/proj/bias"))
+blob 128162496 fp16 262144 f16(t("cfm/mid_blocks/11/1/3/ff/net/2/weight"))
+blob 128686848 fp16 256 f16(t("cfm/mid_blocks/11/1/3/ff/net/2/bias"))
+blob 128687424 fp16 393216 f16(t("cfm/up_blocks/0/0/block1/block/0/weight"))
+blob 129473920 fp16 256 f16(t("cfm/up_blocks/0/0/block1/block/0/bias"))
+blob 129474496 fp16 256 f16(t("cfm/up_blocks/0/0/block1/block/2/weight"))
+blob 129475072 fp16 256 f16(t("cfm/up_blocks/0/0/block1/block/2/bias"))
+blob 129475648 fp16 262144 f16(t("cfm/up_blocks/0/0/mlp/1/weight"))
+blob 130000000 fp16 256 f16(t("cfm/up_blocks/0/0/mlp/1/bias"))
+blob 130000576 fp16 196608 f16(t("cfm/up_blocks/0/0/block2/block/0/weight"))
+blob 130393856 fp16 256 f16(t("cfm/up_blocks/0/0/block2/block/0/bias"))
+blob 130394432 fp16 256 f16(t("cfm/up_blocks/0/0/block2/block/2/weight"))
+blob 130395008 fp16 256 f16(t("cfm/up_blocks/0/0/block2/block/2/bias"))
+blob 130395584 fp16 131072 f16(t("cfm/up_blocks/0/0/res_conv/weight"))
+blob 130657792 fp16 256 f16(t("cfm/up_blocks/0/0/res_conv/bias"))
+blob 130658368 fp16 256 f16(t("cfm/up_blocks/0/1/0/norm1/weight"))
+blob 130658944 fp16 256 f16(t("cfm/up_blocks/0/1/0/norm1/bias"))
+blob 130659520 fp16 393216 f16(concat(0, div(t("cfm/up_blocks/0/1/0/attn1/to_q/weight"), 8), t("cfm/up_blocks/0/1/0/attn1/to_k/weight"), t("cfm/up_blocks/0/1/0/attn1/to_v/weight")))
+blob 131446016 fp16 131072 f16(t("cfm/up_blocks/0/1/0/attn1/to_out/0/weight"))
+blob 131708224 fp16 256 f16(t("cfm/up_blocks/0/1/0/attn1/to_out/0/bias"))
+blob 131708800 fp16 256 f16(t("cfm/up_blocks/0/1/0/norm3/weight"))
+blob 131709376 fp16 256 f16(t("cfm/up_blocks/0/1/0/norm3/bias"))
+blob 131709952 fp16 262144 f16(t("cfm/up_blocks/0/1/0/ff/net/0/proj/weight"))
+blob 132234304 fp16 1024 f16(t("cfm/up_blocks/0/1/0/ff/net/0/proj/bias"))
+blob 132236416 fp16 262144 f16(t("cfm/up_blocks/0/1/0/ff/net/2/weight"))
+blob 132760768 fp16 256 f16(t("cfm/up_blocks/0/1/0/ff/net/2/bias"))
+blob 132761344 fp16 256 f16(t("cfm/up_blocks/0/1/1/norm1/weight"))
+blob 132761920 fp16 256 f16(t("cfm/up_blocks/0/1/1/norm1/bias"))
+blob 132762496 fp16 393216 f16(concat(0, div(t("cfm/up_blocks/0/1/1/attn1/to_q/weight"), 8), t("cfm/up_blocks/0/1/1/attn1/to_k/weight"), t("cfm/up_blocks/0/1/1/attn1/to_v/weight")))
+blob 133548992 fp16 131072 f16(t("cfm/up_blocks/0/1/1/attn1/to_out/0/weight"))
+blob 133811200 fp16 256 f16(t("cfm/up_blocks/0/1/1/attn1/to_out/0/bias"))
+blob 133811776 fp16 256 f16(t("cfm/up_blocks/0/1/1/norm3/weight"))
+blob 133812352 fp16 256 f16(t("cfm/up_blocks/0/1/1/norm3/bias"))
+blob 133812928 fp16 262144 f16(t("cfm/up_blocks/0/1/1/ff/net/0/proj/weight"))
+blob 134337280 fp16 1024 f16(t("cfm/up_blocks/0/1/1/ff/net/0/proj/bias"))
+blob 134339392 fp16 262144 f16(t("cfm/up_blocks/0/1/1/ff/net/2/weight"))
+blob 134863744 fp16 256 f16(t("cfm/up_blocks/0/1/1/ff/net/2/bias"))
+blob 134864320 fp16 256 f16(t("cfm/up_blocks/0/1/2/norm1/weight"))
+blob 134864896 fp16 256 f16(t("cfm/up_blocks/0/1/2/norm1/bias"))
+blob 134865472 fp16 393216 f16(concat(0, div(t("cfm/up_blocks/0/1/2/attn1/to_q/weight"), 8), t("cfm/up_blocks/0/1/2/attn1/to_k/weight"), t("cfm/up_blocks/0/1/2/attn1/to_v/weight")))
+blob 135651968 fp16 131072 f16(t("cfm/up_blocks/0/1/2/attn1/to_out/0/weight"))
+blob 135914176 fp16 256 f16(t("cfm/up_blocks/0/1/2/attn1/to_out/0/bias"))
+blob 135914752 fp16 256 f16(t("cfm/up_blocks/0/1/2/norm3/weight"))
+blob 135915328 fp16 256 f16(t("cfm/up_blocks/0/1/2/norm3/bias"))
+blob 135915904 fp16 262144 f16(t("cfm/up_blocks/0/1/2/ff/net/0/proj/weight"))
+blob 136440256 fp16 1024 f16(t("cfm/up_blocks/0/1/2/ff/net/0/proj/bias"))
+blob 136442368 fp16 262144 f16(t("cfm/up_blocks/0/1/2/ff/net/2/weight"))
+blob 136966720 fp16 256 f16(t("cfm/up_blocks/0/1/2/ff/net/2/bias"))
+blob 136967296 fp16 256 f16(t("cfm/up_blocks/0/1/3/norm1/weight"))
+blob 136967872 fp16 256 f16(t("cfm/up_blocks/0/1/3/norm1/bias"))
+blob 136968448 fp16 393216 f16(concat(0, div(t("cfm/up_blocks/0/1/3/attn1/to_q/weight"), 8), t("cfm/up_blocks/0/1/3/attn1/to_k/weight"), t("cfm/up_blocks/0/1/3/attn1/to_v/weight")))
+blob 137754944 fp16 131072 f16(t("cfm/up_blocks/0/1/3/attn1/to_out/0/weight"))
+blob 138017152 fp16 256 f16(t("cfm/up_blocks/0/1/3/attn1/to_out/0/bias"))
+blob 138017728 fp16 256 f16(t("cfm/up_blocks/0/1/3/norm3/weight"))
+blob 138018304 fp16 256 f16(t("cfm/up_blocks/0/1/3/norm3/bias"))
+blob 138018880 fp16 262144 f16(t("cfm/up_blocks/0/1/3/ff/net/0/proj/weight"))
+blob 138543232 fp16 1024 f16(t("cfm/up_blocks/0/1/3/ff/net/0/proj/bias"))
+blob 138545344 fp16 262144 f16(t("cfm/up_blocks/0/1/3/ff/net/2/weight"))
+blob 139069696 fp16 256 f16(t("cfm/up_blocks/0/1/3/ff/net/2/bias"))
+blob 139070272 fp16 196608 f16(t("cfm/up_blocks/0/2/weight"))
+blob 139463552 fp16 256 f16(t("cfm/up_blocks/0/2/bias"))
+blob 139464128 fp16 196608 f16(t("cfm/final_block/block/0/weight"))
+blob 139857408 fp16 256 f16(t("cfm/final_block/block/0/bias"))
+blob 139857984 fp16 256 f16(t("cfm/final_block/block/2/weight"))
+blob 139858560 fp16 256 f16(t("cfm/final_block/block/2/bias"))
+blob 139859136 fp16 20480 f16(t("cfm/final_proj/weight"))
+blob 139900160 fp16 80 f16(t("cfm/final_proj/bias"))
+end

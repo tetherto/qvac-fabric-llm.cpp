@@ -413,9 +413,10 @@ ExprP parse_expr(Cursor & c, int depth = 0) {
 // Ops of this generator version. Later generator versions add more.
 const std::set<std::string> kOps = {"t",    "f32",   "f64",  "f16",  "add",   "mul", "div",   "recip", "clip",
                                     "reshape", "permute", "take", "concat", "slice", "neg", "zeros", "ones", "lit",
-                                    "sub", "sqrt", "meta_f", "meta_s", "provided", "tile", "exp", "l2norm"};
+                                    "sub", "sqrt", "meta_f", "meta_s", "provided", "tile", "exp", "l2norm",
+                                    "matmul"};
 // Ops that exist in the language but belong to a later generator version.
-const std::set<std::string> kLaterOps = {"full", "sin", "cos", "matmul"};
+const std::set<std::string> kLaterOps = {"full", "sin", "cos"};
 
 std::string shape_str(const std::vector<int64_t> & s) {
     std::string o = "[";
@@ -812,6 +813,24 @@ private:
                 e.shape[a] = 1;  // reduced dims are kept, with size 1
             }
             e.dtype = e.args[0]->dtype;
+            e.ulp = true;  // a reduction: the exporter may sum in another order or precision
+            return;
+        }
+        if (op == "matmul") {
+            // [M,K]·[K,N] -> [M,N] in the promoted dtype.
+            arity(e, 2);
+            array(*e.args[0], "matmul");
+            array(*e.args[1], "matmul");
+            const std::vector<int64_t> & a = e.args[0]->shape;
+            const std::vector<int64_t> & b = e.args[1]->shape;
+            if (a.size() != 2 || b.size() != 2) {
+                throw RecipeError(e.line, "matmul() takes two 2-D arrays, got " + shape_str(a) + " and " + shape_str(b));
+            }
+            if (a[1] != b[0]) {
+                throw RecipeError(e.line, "matmul() inner dimensions differ: " + shape_str(a) + " and " + shape_str(b));
+            }
+            e.shape = {a[0], b[1]};
+            e.dtype = promote(e.args[0]->dtype, e.args[1]->dtype);
             e.ulp = true;  // a reduction: the exporter may sum in another order or precision
             return;
         }

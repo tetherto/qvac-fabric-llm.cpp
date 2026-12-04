@@ -66,6 +66,11 @@ constexpr int HIFT_STFT_BINS = 18;
 // no call holds and the current call does not predict is released first.
 constexpr size_t COREML_RESIDENT_CAP = 3;
 
+// Every Chatterbox template is a multi-function Neural Engine program
+// (multifunction_ane): its stages generate from macOS 15.7.
+constexpr int COREML_GENERATION_MIN_MACOS_MAJOR = 15;
+constexpr int COREML_GENERATION_MIN_MACOS_MINOR = 7;
+
 // s3gen_synthesize_to_wav's return code when a Core ML stage failed on a
 // plan marked with defer_coreml_failures(): nothing was produced, the failing
 // function is retired, and the caller renders the call again on its own
@@ -101,6 +106,72 @@ std::string coreml_stage_path(const std::string & s3gen_gguf, const char * suffi
 // This is the prebuilt route: fit decides from it alone, never from what is
 // loaded or cached.
 bool coreml_prebuilt_route(const std::string & s3gen_gguf, const CoremlOptions & options);
+
+// True when this build has Core ML and the options (with the environment)
+// turn it off: s3gen_sidecars::get() makes no set, create() a status-only one.
+bool coreml_resolves_off(const CoremlOptions & options);
+
+// Template ids of the generated route, per stage (s3gen_stage value). The
+// encoder template serves both variants; the CFM templates differ in batch
+// (b1: Turbo's meanflow, b2: Multilingual's classifier-free guidance) and the
+// HiFT templates in the variant name the exporter records in the program.
+std::vector<std::string> coreml_template_ids(int stage);
+
+// The S3Gen Core ML route fit charges, decided like s3gen_sidecars::create
+// from options, OS, build, template match and adjacent sidecars, never from
+// the cache. `route` is "prebuilt" when any stage has an adjacent sidecar
+// (its memory is not priced), else "generate" when any stage generates, else
+// "none". For a generated route `envelope_bytes` is the stages' Core ML
+// envelope: the resident part of every generated stage plus the largest
+// stage transient, times the templates' margin (coreml_resident_weight_copies
+// says how many weight copies a stage's resident part holds).
+struct coreml_fit_route {
+    std::string route = "none";
+    uint64_t envelope_bytes = 0;
+    bool validated = false;  // every generated stage's envelope was measured for its units
+};
+coreml_fit_route coreml_route_for_fit(const std::string & s3gen_gguf, const CoremlOptions & options);
+
+// What one generated stage charges, unmargined (the memory validation holds
+// each phase to its own constant): its template, function count and units,
+// the prepare transient (generation_peak_bytes + 8 MiB + compile_peak_bytes),
+// the load-and-warm transient for its units, the resident part (weights times
+// coreml_resident_weight_copies, twice the functions' I/O, state, workspace,
+// and for CFM the rollback copy of coreml_cfm_rollback_bytes),
+// the template's margin and the cold Neural Engine load's memory reserve.
+struct coreml_stage_charge {
+    int stage = 0;
+    std::string route = "none";  // "prebuilt" | "generate" | "none"
+    std::string reason;          // why "none"
+    std::string template_id;
+    std::string units;
+    size_t functions = 0;
+    uint64_t prepare_bytes = 0, load_bytes = 0, resident_bytes = 0, ane_reserve_bytes = 0;
+    double margin = 0;
+    bool validated = false;
+};
+std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_gguf, const CoremlOptions & options);
+
+// The weight copies a generated stage of `functions` functions keeps
+// resident: the encoder's functions share one copy (measured on the Neural
+// Engine), HiFT has one function, and every resident CFM function holds its
+// own copy, so CFM charges min(functions, COREML_RESIDENT_CAP), or every
+// function with prewarm all.
+size_t coreml_resident_weight_copies(int stage, size_t functions, bool prewarm_all);
+
+// The CFM integration's rollback copy of its initial noise while it runs on
+// Core ML (cfm_integrate): one [80, frames] float32 plane at the widest
+// width the CFM functions take, charged once to a generated CFM stage.
+constexpr int MEL_BINS = 80;
+uint64_t coreml_cfm_rollback_bytes(const std::vector<std::string> & functions);
+
+// The S3Gen loader's record of the file it streamed the weights from, so a
+// generated sidecar is made only from that file: the path's identity before
+// the loader's first open, then the descriptor the weights were read
+// through. Without the Core ML generator both do nothing.
+struct s3gen_source_probe;
+std::shared_ptr<s3gen_source_probe> coreml_s3gen_source_before(const std::string & path);
+void coreml_s3gen_source_loaded(const std::shared_ptr<s3gen_source_probe> & before, int weights_fd);
 
 // "frames_512,frames_640" + "frames_" -> {512, 640} (sorted, unique).
 std::vector<int> coreml_buckets(const std::string & function_names, const std::string & prefix);
@@ -207,8 +278,14 @@ public:
     // function still makes a set (its stage runs on ggml, or use = require
     // refuses the call).
     static std::shared_ptr<s3gen_sidecars> get(const std::string & s3gen_gguf, const CoremlOptions & options);
-    // A set of the caller's own (an Engine), or null as for get().
-    static std::shared_ptr<s3gen_sidecars> create(const std::string & s3gen_gguf, const CoremlOptions & options);
+    // A set of the caller's own (an Engine), or null as for get(), except
+    // that options which turn Core ML off (use = off, the disable
+    // environment, or `memory_degraded`: fit's memory-degrade) still make a
+    // set without slots whose stages report disabled with the reason
+    // ("use=off", "memory") in the status and in every group's
+    // skipped_route_none, so the status says why nothing runs on Core ML.
+    static std::shared_ptr<s3gen_sidecars> create(const std::string & s3gen_gguf, const CoremlOptions & options,
+                                                  bool memory_degraded = false);
     // Drops every shared set (the S3Gen cache release).
     static void release_all();
 
@@ -222,13 +299,34 @@ public:
     std::vector<int> buckets(s3gen_stage stage) const;
     // A slot exists for the stage (its sidecar is present and listed).
     bool has(s3gen_stage stage) const;
+    // Some stage is generated from the S3Gen weights. A set that generates,
+    // or whose stages matched the GGUF's contents against their templates
+    // (a refused match included), is planned from one snapshot of this
+    // process's latest S3Gen load through its GGUF path and bound to it: the
+    // templates are matched against, and generated from, the file that load
+    // streamed (a symlink retargeted since keeps it); made before any load
+    // it generates nothing (make it again once the weights are loaded); after
+    // a failed load its generated stages fail at once; and get() plans it
+    // again when the path is loaded again from other weights.
+    bool generates() const;
+    // Bound to the S3Gen load (above) and made before any load through its
+    // path.
+    bool needs_loaded_weights() const;
 
     // Issues the construction group for the resolved prewarm scope: nothing
     // (none), the minimal set (minimal, predicted: HiFT plus the encoder and
     // CFM widths with a warm hint on this host, at most the three most recent
     // per stage) or every function (all). With wait = construct, blocks until
-    // the group finished.
-    void start_construction(const std::atomic<bool> * cancel = nullptr);
+    // the group finished, unless `defer_wait` is set: a generated stage
+    // prepares only from the S3Gen weights this process has loaded, so a
+    // caller that loads them after issuing the group (tts-cli) defers the
+    // wait to wait_construction(), called once the weights are loaded.
+    void start_construction(const std::atomic<bool> * cancel = nullptr, bool defer_wait = false);
+    // With wait = construct, blocks until the construction group finished;
+    // otherwise (or before start_construction()) returns at once.
+    void wait_construction(const std::atomic<bool> * cancel = nullptr);
+    // The resolved options wait for the construction group (wait = construct).
+    bool waits_at_construction() const;
     // The construction group's result (JSON): its slots' final states,
     // success and nothing_to_prepare, failed when a present sidecar lists no
     // usable function. Also the "construction" member of status_json().
@@ -288,6 +386,17 @@ struct plan_stage_view {
 };
 
 plan_stage_view plan_view(const S3genCoremlPlan & plan, s3gen_stage stage);
+// A generated stage's model was made from the S3Gen weights its set was
+// bound to. Before a call runs, the synthesis checks them against the
+// process's latest S3Gen load through `s3gen_gguf` (the model it renders
+// with): when the path was loaded since from other weights (an Engine whose
+// GGUF was replaced while another Engine held the S3Gen cache), the plan
+// drops its generated stages and they run on ggml. Prebuilt stages stay.
+// Returns false when the call must not run where it is: its failures are
+// deferred (a worker overlapping T3, which runs no ggml stage) and CFM or
+// HiFT is no longer on the plan, so the caller hands the call back to be
+// rendered in sequence with T3.
+bool plan_bind_to_load(const S3genCoremlPlan & plan, const std::string & s3gen_gguf);
 // A plan without Core ML models: every stage of the call runs on ggml and
 // the call acquires nothing itself. An Engine whose options left Core ML off
 // at construction passes it, so its calls never fall back to a plan of their
@@ -371,6 +480,16 @@ struct coreml_test_hooks {
     // The next prediction of this stage fails once (-1: none; else an
     // s3gen_stage value).
     std::atomic<int> fail_stage{-1};
+    // 1: the next sidecar function load fails as the framework reports an
+    // interrupted XPC connection (a resource failure), once.
+    std::atomic<int64_t> fail_load_xpc{0};
+    // While true, every sidecar function load returns a placeholder model
+    // without Core ML and its warm-up does nothing (tests that need a ready
+    // slot on a hermetic artifact; never predict with it).
+    std::atomic<bool> placeholder_models{false};
+    // The host's macOS version as major * 10000 + minor * 100 + patch, for
+    // planning and the status (0: the real one).
+    std::atomic<int> os_override{0};
     // While `tracing` (below), loads started, as "<stage>/<function>", in
     // order. Nothing is recorded otherwise.
     std::vector<std::string> loads() const;

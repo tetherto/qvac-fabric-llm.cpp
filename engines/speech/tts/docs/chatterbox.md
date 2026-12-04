@@ -106,6 +106,155 @@ convolutions on the CPU (they are respelled as undilated/blocked convolutions)
 and miscomputes native transposed convolutions (respelled in phase form), as
 for the Parler and Audio8 sidecars.
 
+#### Generated sidecars
+
+Without sidecars next to the S3Gen GGUF, a `TTS_CPP_COREML=ON` build with
+`TTS_CPP_COREML_GENERATE` (the macOS default) generates them from the GGUF
+itself, on macOS 15.7 or later (the tested floor of every stage, HiFT
+included), for the compute units the templates' memory was validated for
+(`cpu_and_ane`), when a cache directory is set (`CoremlOptions::cache_dir`,
+`QVAC_COREML_CACHE_DIR`; `tts-cli` and `chatterbox-fit-params` default to
+`~/Library/Application Support/qvac-speech/coreml`): no Python, no download.
+A prebuilt sidecar next to the GGUF still wins, stage by stage. A stage whose
+template matches but which cannot generate stays on ggml and says why in the
+status and in the request groups' `skipped_route_none`: `unsupported(os)`
+below macOS 15.7 (`generation.supported` is then false, reason `os`),
+`unsupported(unvalidated_units)` for other compute units
+(`all`, `cpu_and_gpu`, `cpu_only`; `generation.reason` is then
+`unvalidated_units` when no stage generates), `no_template` when the GGUF
+differs from the template (for instance another `s3gen.layer_norm_eps`,
+which the encoder's program bakes in), `unsupported(no_cache_dir)` without a
+cache directory and `disabled` with `generate: never`. Options that turn Core
+ML off list every S3Gen stage `disabled`: `use: off` (or
+`CHATTERBOX_COREML_DISABLE`) and fit's memory-degrade under
+`memory_budget_bytes` (reason `memory`). Each such entry carries the reason
+(`"reason": "generate=never"`, `"use=off"`, `"memory"`, ...), and the groups
+stay successful and empty (`nothing_to_prepare`). The library embeds five weight-free
+templates made from the unchanged exporter (its default seven widths,
+`--window 128`):
+
+| Template | Stage | GGUFs | Functions | `weight.bin` |
+|---|---|---|---|--:|
+| `chatterbox-enc` | encoder | Turbo and Multilingual | `tokens_256` ... `tokens_768` (7) | 165.9 MB |
+| `chatterbox-cfm-b1` | CFM estimator | Turbo (meanflow, batch 1) | `frames_512` ... `frames_1536` (7) | 139.9 MB |
+| `chatterbox-cfm-b2` | CFM estimator | Multilingual (the guidance pair, batch 2) | `frames_512` ... `frames_1536` (7) | 139.9 MB |
+| `chatterbox-hift-w128` | HiFT | Turbo | `main` | 35.5 MB |
+| `chatterbox-mtl-hift-w128` | HiFT | Multilingual | `main` | 35.5 MB |
+
+HiFT has one template per variant because the exporter records the variant
+name in the program, and the two names differ in length. Generation reads the
+GGUF's tensors at any tier (`f32`, `f16`, `q8_0`, `q5_0`, `q4_0`; quantized
+tensors are dequantized by ggml) and writes them in fp16, as an export of the
+GGUF's f32 copy would. The encoder's relative-position tables are computed
+in C++ (`tts/coreml-provided/chatterbox.cpp`) and projected by the generator
+(f64 accumulation); every width's table is a row slice of the widest. A
+generated sidecar equals the exporter's byte for byte, except those tables,
+which differ by at most one fp16 ulp. Generation reads only the file the ggml
+S3Gen streamed its weights from: the loader reads every weight through one
+descriptor, and a GGUF replaced after that load fails the stages with
+`source_changed` (they stay on ggml). A set of generated sidecars, or one
+whose templates refused the GGUF, is planned from one snapshot of the
+process's latest S3Gen load through its path and bound to it: the templates
+are matched against, and generated from, the file that load streamed (a
+symlink retargeted later keeps it; the path itself only names adjacent
+sidecars). The `Engine` makes its set after its preload, `tts-cli` right
+after its S3Gen load (its construction group, and with `--coreml-wait
+construct` the wait, follow that load, also for `--tokens-file` without a
+T3), and a direct `s3gen_synthesize_to_wav` caller gets a new set once the
+path is loaded again from other weights (a GGUF the templates refused, then
+replaced by one they match, generates from then on). Each S3Gen call also
+checks the weights its generated models were made from against the model it
+renders with: when the path was reloaded from other weights since its set was
+made (an `Engine` whose GGUF was replaced while another `Engine` held the
+one-entry S3Gen cache), those stages run on ggml. After a failed S3Gen load
+the generated stages fail at once instead of waiting. Every generated slot
+takes the artifact the cache already holds before its first request (in the
+construction group, a prediction or a call's demand), so a call's bounded
+wait reads its warm hint at once.
+
+A Core ML load error is transient, with the framework's error domain and code
+(an interrupted XPC connection or a memory shortage must not count against a
+valid artifact; only the same failure in another process makes it
+deterministic); only a model whose declared inputs, outputs or state this
+engine cannot bind is rejected, which quarantines a generated artifact and
+regenerates it once. A loaded model whose feature or state buffers Core ML
+cannot allocate is a transient memory shortage, never a rejection: the
+artifact stays published.
+
+The seven widths are the exporter's default and the prebuilt set: three
+widths compile about 2.5 times faster, but long Multilingual sentences then
+pad to 1536 frames and warm synthesis no longer clears a 30 % gain over Metal
+(see "Width set" below). Each width is a slot of its own; the template's
+`expected_warm_load_ms` per function is the measured warm load before this
+host recorded one.
+
+Everything else is as for prebuilt sidecars (below): the background loads,
+prewarm, the resident cap, waiting, fallback and status. Before the minimal
+set is chosen, each generated width adopts the artifact the cache already
+holds for the loaded weights (a memo lookup), so a warm process lists HiFT
+plus the three most recently loaded widths per stage with a warm hint, and a
+cached width gets the bounded wait at its first sentence. The status reports
+the route `generated` (made by this process) or `cached` (adopted from the
+cache) and the artifact's path.
+
+`--coreml-ignore-prebuilt` (`tts-cli` and `chatterbox-fit-params`, a
+development flag for benchmarks; `CoremlOptions::ignore_prebuilt` in the
+library) plans every stage as if no prebuilt sidecar sat next to the GGUF, in
+fit and in synthesis alike. It travels with the options that set it: other
+fits, Engines and shared sidecar sets in the same process keep the prebuilt
+sidecars.
+
+Parity of the generated sidecars against ggml (q8_0, every function
+generated from the GGUF alone, then each stage on its own and all three
+together; `test-chatterbox-coreml-generated --generated`):
+
+| Host | Variant | Encoder `mu` | CFM mel | HiFT waveform | All three: mel / waveform | All 15 ready after construction |
+|---|---|--:|--:|--:|--:|--:|
+| M2, macOS 27.2.1 | Turbo | 0.999996 | 0.999990 | 0.999894 | 0.999989 / 0.997124 | 442.7 s |
+| M2, macOS 27.2.1 | Multilingual | 0.999995 | 0.999990 | 0.999524 | 0.999989 / 0.990632 | 517.2 s |
+| M4 Max, macOS 26.7.2 (CI) | Turbo | 0.999996 | 0.999991 | 0.999903 | 0.999990 / 0.996934 | 227.6 s |
+| M4 Max, macOS 26.7.2 (CI) | Multilingual | 0.999995 | 0.999990 | 0.999670 | 0.999990 / 0.992525 | 250.4 s |
+
+The gates are encoder `mu` > 0.9999, CFM mel > 0.999, HiFT waveform > 0.995
+and all-three mel > 0.999 (the all-three waveform is reported only: the CFM's
+small mel differences move HiFT's phase). The M2 readiness times were taken
+with other jobs on the Neural Engine.
+
+Fit charges a generated route the templates' envelope; its constants are
+measured by `test-chatterbox-coreml-generated --memory-schedule DIR GGUF
+[--prewarm all]`: ggml S3Gen calls keep running while every stage is
+generated, compiled, loaded and warmed in the background (three widths per
+stage plus HiFT, or all 15 functions). Each stage's prepare, its functions'
+load and warm-up, the steady state with every needed function ready and
+ANECompilerService's absolute size while a stage loads need 1.25 times their
+measurement within the constant that charges them, and the whole run its
+measurement within the envelope; a run whose probes failed or that never
+sampled a phase fails. Each constant is 1.25 times the largest value over
+every run on every validated host (`template.json` `memory`), rounded up to
+1 MiB, so a run that sets a new maximum fails until the constants are
+recomputed. Validated on `cpu_and_ane` on an Apple M2 (macOS 27.2.1, 7 runs)
+and the CI runners' Apple M4 Max (macOS 26.7.2, 30 runs), MiB:
+
+| Phase | M2 | M4 Max | Charged |
+|---|---|---|---|
+| encoder prepare (generate + compile) | 65.5–144.7 | 58.7–152.8 | 192 |
+| encoder load + warm-up | 9.7–31.8 | 9.8–163.3 | 205 |
+| CFM prepare, Turbo / Multilingual | 256.7–284.0 / 152.0–288.0 | 258.4–300.6 / 253.4–319.0 | 376 / 399 |
+| CFM load + warm-up, Turbo / Multilingual | 121.7–203.3 / 129.3–305.0 | 131.8–339.0 / 120.2–306.8 | 424 / 384 |
+| HiFT prepare | 39.1–78.5 | 33.8–70.8 | 99 |
+| HiFT load + warm-up | 1.0–87.9 | 0.1–185.3 | 232 |
+| steady, every needed function ready | 0.0–211.4 | 0.0–388.3 | 630 / 646 (Turbo / Multilingual resident parts, CFM three weight copies) |
+| whole run | 282.4–488.6 | 284.8–549.0 | envelope 1054 / 1046 (1588 / 1579 with `prewarm: all`; CFM includes its rollback copy) |
+| ANECompilerService while the encoder loads (absolute) | 625.5–848.9 | 211.8–858.8 | reserve 1074 |
+| ANECompilerService while CFM loads, Turbo / Multilingual | 702.0–867.9 / 633.4–1038.1 | 367.7–995.9 / 445.0–924.3 | reserve 1245 / 1298 |
+| ANECompilerService while HiFT loads | 303.8–796.9 | 190.1–885.2 | reserve 1107 |
+
+On the Neural Engine the weights live outside the process, so the steady
+state stays well below the charged weights; the resident part still charges
+them, since the Neural Engine's memory is the system's. ANECompilerService
+never started clean in these runs (other models had compiled before), so the
+reserve covers its absolute size, not its growth.
+
 #### Loading, fallback and options
 
 Every encoder and CFM function and HiFT is a slot of the shared Core ML
@@ -148,8 +297,9 @@ Neither construction nor synthesis waits for a load by default.
   hinted load that runs past 1.5x its usual time marks the hint stale for 24
   hours, so a cold compile is never waited on twice. `construct` makes the
   constructor wait for its construction group (`{prewarm: all, wait:
-  construct}` loads all 15 functions first); `call` makes every call wait for
-  its functions when none loaded covers it. `Engine::coreml_wait()`,
+  construct}` loads all 15 functions first; `tts-cli` waits once its S3Gen
+  weights are loaded, since a generated stage prepares from them); `call`
+  makes every call wait for its functions when none loaded covers it. `Engine::coreml_wait()`,
   `coreml_prewarm()`, `coreml_construction()` and `coreml_status()`
   (`--coreml-status-json PATH`; `-` is stdout, refused with `--out -`, and a
   path naming the `--out` file is refused) expose the same; the status
@@ -160,9 +310,10 @@ Neither construction nor synthesis waits for a load by default.
   sidecar that lists no usable function makes every group fail with its
   diagnostic.
 - **Cache directory** (`CoremlOptions::cache_dir`, `QVAC_COREML_CACHE_DIR`,
-  `--coreml-cache-dir`): where warm hints live. Without one there are no hints,
-  hence no bounded wait and no hinted widths at construction; `tts-cli`
-  defaults to `~/Library/Application Support/qvac-speech/coreml`.
+  `--coreml-cache-dir`): where warm hints and generated sidecars live. Without
+  one there are no hints, hence no bounded wait and no hinted widths at
+  construction, and nothing is generated; `tts-cli` defaults to
+  `~/Library/Application Support/qvac-speech/coreml`.
 - **Compute units** (`CoremlOptions::compute_units`,
   `CHATTERBOX_COREML_COMPUTE_UNITS`, `--coreml-compute-units`): `cpu_and_ane`
   (default), `all`, `cpu_and_gpu` or `cpu_only`; `cpu_and_ane` measured fastest
@@ -270,13 +421,39 @@ cosine 0.99992 (37 dB SNR). Whisper `tiny` transcribes the Metal and
 Core ML outputs of the benchmark prompt identically for both models and for
 seeds 1-4; `base.en` heard one word differently on one Multilingual run.
 
-When Core ML is compiled in and any S3Gen sidecar is enabled, `fit_params`
-returns `FitStatus::Error` with reason `coreml-memory-estimate-unavailable`:
-the native projection cannot account for resident Core ML models and
-prediction buffers. The verdict depends only on the sidecars' presence and the
-options, never on what has loaded, so it is the same before and after the
-first load. `FitOptions::coreml.use = off` or `CHATTERBOX_COREML_DISABLE=1`
-restores the ggml projection unchanged.
+When Core ML is compiled in and any prebuilt S3Gen sidecar is enabled,
+`fit_params` returns `FitStatus::Error` with reason
+`coreml-memory-estimate-unavailable`: the native projection cannot account for
+resident Core ML models and prediction buffers. Generated sidecars are
+projected (`FitResult::coreml`, route `generate`): fit adds the templates'
+Core ML envelope to the ggml projection, which keeps its residency because
+ggml serves every stage until its sidecar is ready. The envelope is every
+generated stage's resident part (its weights, twice its functions' I/O and
+its measured workspace) plus the largest stage transient (a preparation, or a
+function's load and warm-up). The Neural Engine keeps a copy of a CFM
+function's weights per loaded function, so CFM charges three copies (the
+resident cap), or all seven with `prewarm: all`; the encoder's functions share
+theirs. A generated CFM stage also charges, once, the rollback copy of its
+initial noise that its Core ML integration keeps (`[80, 1536]` float32). With
+`coreml.memory_budget_bytes` a generated route compares every verdict against
+`min(free, budget)`, and when only the ggml projection fits the budget the
+Engine resolves `use = off` (`coreml.disabled_reason` is `memory`); without a
+generated route the budget leaves today's ggml verdict alone. The Engine
+measures fit for this only on a generated route with a budget, after its
+backend configuration. `tts-cli --coreml-memory-budget-mib` applies the same
+decision before any sidecar slot is made: with `--model` on fit's T3 and
+S3Gen projection, and on speech tokens alone (`--s3gen-gguf` with
+`--tokens-file`) on the projection of that one S3Gen call on the S3Gen
+backend; a degraded run prints `memory-degrade` and every stage runs on
+ggml. `chatterbox-fit-params` takes the same `--coreml-*` options as
+`tts-cli` and its JSON reports `coreml` (route, fits, bytes, validated,
+disabledReason) and `ggmlOnly`; on an error (status 2, for instance
+`coreml-memory-estimate-unavailable`) neither was assessed and both `fits`
+are `null`. The
+verdict depends only on the sidecars' presence, the templates' match and the
+options, never on what has loaded or been generated, so it is the same before
+and after the first load. `FitOptions::coreml.use = off` or
+`CHATTERBOX_COREML_DISABLE=1` restores the ggml projection unchanged.
 
 `test-chatterbox-coreml` covers the options and their aliases, naming,
 function selection, the HiFT window plan, call shapes and the Metal estimate,
