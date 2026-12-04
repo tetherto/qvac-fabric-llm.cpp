@@ -5921,9 +5921,8 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
             break;
         case GGML_OP_GET_ROWS_BACK:
-            // the kernel accumulates one batch: b12859's batched form (grad [n, r, b], rows [r, b]) is not covered
             supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I32 &&
-                          ggml_is_contiguous(op) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[1] == 1;
+                          ggml_is_contiguous(op);
             break;
         default:
             break;
