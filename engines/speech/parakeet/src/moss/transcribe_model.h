@@ -126,6 +126,8 @@ public:
     std::vector<int32_t> tokenizer_types() const;
 
     FitResult measure_weights();
+    // Parameters of the audio encoder and adaptor (the enc.* and adaptor.*
+    // tensors): what a Core ML encoder holds at its fp16 runtime geometry.
     uint64_t encoder_parameters() const;
     uint64_t weight_bytes() const;
     TranscribeMemory allocated_memory() const;
