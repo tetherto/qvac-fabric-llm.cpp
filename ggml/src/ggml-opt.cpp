@@ -1074,13 +1074,11 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
         int64_t total_valid = 0;
         const int64_t nr = opt_ctx->masks->ne[1];
 
-        const size_t mask_size = ggml_nbytes(opt_ctx->masks);
-        std::vector<float> mask_data(mask_size / sizeof(float));
-        ggml_backend_tensor_get(opt_ctx->masks, mask_data.data(), 0, mask_size);
+        // only the first value of each row is used, so do not copy the whole mask
+        std::vector<float> mask_data(nr);
+        ggml_backend_tensor_get_2d(opt_ctx->masks, mask_data.data(), 0, sizeof(float), nr, opt_ctx->masks->nb[1], sizeof(float));
 
-        for (int64_t i1 = 0; i1 < nr; i1++) {
-            const size_t idx = i1 * (opt_ctx->masks->ne[0]);
-            const float mask_value = mask_data[idx];
+        for (const float mask_value : mask_data) {
             if (mask_value > 0.5f) {
                 total_valid++;
             }
