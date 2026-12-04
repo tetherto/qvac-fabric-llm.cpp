@@ -1295,7 +1295,7 @@ static void test_farthest_point_sample_meta_fallback() {
     GGML_ASSERT(cpu_dev);
     auto meta_dev = ggml_backend_meta_device(
         &cpu_dev, 1, [](const ggml_tensor *, void *) {
-            return ggml_backend_meta_split_state{GGML_BACKEND_SPLIT_AXIS_MIRRORED, {}};
+            return ggml_backend_meta_split_state{GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }, nullptr);
     ggml_backend_ptr meta(ggml_backend_dev_init(meta_dev, nullptr));
     ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_dev, nullptr));
