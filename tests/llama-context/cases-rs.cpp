@@ -674,6 +674,14 @@ struct case_multi_seq_cell_swap : ctx_test {
     }
 };
 
+// the archs whose memory takes any sequences in a ubatch with a cache stream per sequence: the attention of the ubatch
+// is built in segments (llama_ubatch_split_segments)
+static bool attends_in_segments(const llama_model * model) {
+    char arch_str[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_str, sizeof(arch_str));
+    return strcmp(arch_str, "inkling2") == 0 || strcmp(arch_str, "inkling2_loop") == 0;
+}
+
 // sequences of different lengths decoded in one batch, with a ubatch smaller than the batch so that the
 // sequences of a ubatch differ in length and some are split across ubatches (ragged ubatches on hybrid
 // models, see llama_batch_allocr::split_ragged). Each seq must match a fresh context that decodes it alone.
@@ -726,7 +734,7 @@ struct case_multi_seq_ragged : ctx_test {
         // per step and seq the positions [p0, p1) to decode
         using range = std::pair<llama_pos, llama_pos>;
         // in the last two steps seq 1 has no tokens: seqs 0 and 2 are not neighbors, first with equal and then with
-        // different numbers of tokens
+        // different numbers of tokens. these steps are for the memories with ragged ubatches
         const std::vector<std::vector<range>> steps = {
             { {  0, 13 }, {  0,  2 }, {  0,  7 } },
             { { 13, 14 }, {  2, 11 }, {  7,  8 } },
@@ -734,6 +742,7 @@ struct case_multi_seq_ragged : ctx_test {
             { { 20, 25 }, { 12, 12 }, { 30, 35 } },
             { { 25, 28 }, { 12, 12 }, { 35, 44 } },
         };
+        const size_t n_steps_neighbors = 3;
         const auto has_tokens = [](const range & r) { return r.second > r.first; };
 
         // decodes the given ranges of the given seqs in one batch, returns the logits of the last token of each seq
@@ -758,8 +767,11 @@ struct case_multi_seq_ragged : ctx_test {
             return res;
         };
 
-        // a unified cache, then one stream per seq, where the seqs of a ubatch are attended in segments
+        // a unified cache, then one stream per seq where the seqs of a ubatch are attended in segments
         for (const bool unified : { true, false }) {
+        if (!unified && !attends_in_segments(mr.model)) {
+            continue;
+        }
         const char * cache = unified ? "unified" : "streams";
 
         llama_context_ptr ctx = make_ctx_ragged(unified);
@@ -769,7 +781,10 @@ struct case_multi_seq_ragged : ctx_test {
         }
         CTX_REQUIRE(ctx && refs[0] && refs[1] && refs[2], "failed to init context");
 
-        for (size_t i = 0; i < steps.size(); ++i) {
+        const bool   ragged  = llama_memory_takes_any_lengths(llama_get_memory(ctx.get()));
+        const size_t n_steps = ragged ? steps.size() : n_steps_neighbors;
+
+        for (size_t i = 0; i < n_steps; ++i) {
             const auto got = decode(ctx.get(), { 0, 1, 2 }, steps[i]);
             for (llama_seq_id s = 0; s < 3; ++s) {
                 if (!has_tokens(steps[i][s])) {
@@ -810,6 +825,13 @@ struct case_multi_seq_segments : case_multi_seq_ragged {
 
     const char * description() const override {
         return "more seqs of different lengths in one batch than attention segments, against a batch per seq";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!attends_in_segments(mr.model)) {
+            return "the memory does not attend the seqs of a ubatch in segments";
+        }
+        return case_multi_seq_ragged::skip_reason(mr);
     }
 
     case_result run(model_run & mr) const override {
