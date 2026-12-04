@@ -3088,9 +3088,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
-        string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),
+        "offload host tensor operations to device (default: enabled, except for Inkling 2 Mini on a single Hexagon device)",
         [](common_params & params, bool value) {
             params.no_op_offload = !value;
+            params.op_offload_explicit = true;
         }
     ));
     add_opt(common_arg(
