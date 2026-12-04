@@ -2884,6 +2884,34 @@ struct test_get_rows_repeat_overwrite : public test_get_rows_repeat {
     }
 };
 
+struct test_get_rows_repeat_alias : public test_get_rows_repeat {
+    test_get_rows_repeat_alias() : test_get_rows_repeat(1, 128, 8, 13) {}
+
+    std::string vars() override { return test_get_rows_repeat::vars() + ",alias=1"; }
+
+    bool expect_fusion() override { return false; }
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_get_rows_repeat::build_graph(ctx);
+        // REPEAT has finished reading the source when the unfused GET_ROWS runs.
+        out->view_src = out->src[0]->src[0];
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_get_rows_repeat::initialize_tensors(ctx);
+        std::vector<float> scales(m);
+        std::iota(scales.begin(), scales.end(), 1.0f);
+        std::vector<int32_t> indices(r * tokens);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            indices[i] = i % 2 == 0 ? m - 1 : 0;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "in"), scales.data(), 0, scales.size() * sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rows"), indices.data(), 0, indices.size() * sizeof(int32_t));
+    }
+};
+
 struct test_get_rows : public test_case {
     const ggml_type type;
     const int n; // cols
@@ -19076,6 +19104,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_get_rows_repeat(67, 16, 4, 33));
     test_cases.emplace_back(new test_get_rows_repeat_overwrite());
+    test_cases.emplace_back(new test_get_rows_repeat_alias());
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
