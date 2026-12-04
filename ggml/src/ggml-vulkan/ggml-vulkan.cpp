@@ -19630,6 +19630,8 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
                                 size, &compute_ctx->out_memcpys);
             }
         }
+        // Run the queued copies now. A later event_record submits and resets compute_ctx, which drops them.
+        ggml_vk_synchronize(ctx);
         return;
     }
 
