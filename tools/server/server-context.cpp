@@ -1125,6 +1125,7 @@ private:
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_n_auto spec_n_auto;
     int32_t spec_n_auto_rows = 0;
+    int32_t spec_n_auto_gen  = 0; // the generating slots of the timed step
 
     bool add_bos_token = true;
 
@@ -3672,7 +3673,7 @@ private:
 
         // the whole step (draft, verify, sampling) is the cost of its rows
         if (n_step_rows > 0 && !step_failed) {
-            spec_n_auto.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start));
+            spec_n_auto.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start), spec_n_auto_gen);
         }
     }
 
@@ -3864,6 +3865,7 @@ private:
             if (!seqs.empty()) {
                 n_draft_cap      = spec_n_auto.pick(seqs);
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
+                spec_n_auto_gen  = (int32_t) seqs.size();
             }
         }
 
