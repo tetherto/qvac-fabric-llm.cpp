@@ -24701,7 +24701,8 @@ static bool run_moe_grouped_shared_weights(ggml_backend_t backend, ggml_backend_
 // The scheduler gives a graph a uid, and the backend launches the CUDA graph it captured for that uid without a look at
 // the nodes. The launches must read the inputs written since. A graph with another uid must not be taken for the captured
 // one, although its first node, which is the key of the capture, has the same address: an application builds every graph
-// in the same memory.
+// in the same memory. The changed graph is the smaller one, as the graphs after an application's largest are: it fits
+// the buffers of the first, and a scheduler that had to grow them is what GGML_SCHED_DEBUG_REALLOC aborts on.
 static constexpr int64_t GRAPH_REPLAY_SIZE     = 1024;
 static constexpr int     GRAPH_REPLAY_RUNS     = 6;     // two to warm up and capture, then launches of the capture
 static constexpr float   GRAPH_REPLAY_MAX_DIFF = 1e-5f;
@@ -24712,7 +24713,7 @@ struct graph_replay_graph {
     ggml_tensor *    a      = nullptr;
     ggml_tensor *    b      = nullptr;
     ggml_tensor *    sum    = nullptr; // a + b, the first node
-    ggml_tensor *    out    = nullptr; // (a + b)*a, or a + b followed by b
+    ggml_tensor *    out    = nullptr; // (a + b)*a, or a + b followed by b for inputs of half the size
     bool             joined = false;
 };
 
@@ -24729,9 +24730,10 @@ static graph_replay_graph graph_replay_build(std::vector<uint8_t> & memory, bool
     };
     graph_replay_graph g;
     g.ctx.reset(ggml_init(params));
+    const int64_t n = joined ? GRAPH_REPLAY_SIZE/2 : GRAPH_REPLAY_SIZE;
     g.joined = joined;
-    g.a      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, GRAPH_REPLAY_SIZE);
-    g.b      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, GRAPH_REPLAY_SIZE);
+    g.a      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, n);
+    g.b      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, n);
     g.sum    = ggml_add(g.ctx.get(), g.a, g.b);
     g.out    = joined ? ggml_concat(g.ctx.get(), g.sum, g.b, 0) : ggml_mul(g.ctx.get(), g.sum, g.a);
     ggml_set_input(g.a);
@@ -24742,9 +24744,9 @@ static graph_replay_graph graph_replay_build(std::vector<uint8_t> & memory, bool
     return g;
 }
 
-static std::vector<float> graph_replay_values(int run, float step) {
-    std::vector<float> values(GRAPH_REPLAY_SIZE);
-    for (int64_t i = 0; i < GRAPH_REPLAY_SIZE; ++i) {
+static std::vector<float> graph_replay_values(int64_t n, int run, float step) {
+    std::vector<float> values(n);
+    for (int64_t i = 0; i < n; ++i) {
         values[i] = (float) (run + 1) + step*(float) i;
     }
     return values;
@@ -24791,8 +24793,8 @@ static bool graph_replay_alloc(ggml_backend_sched_t sched, const graph_replay_gr
 
 // computes the graph with the inputs of this run and compares its output with the values computed here
 static bool graph_replay_run(ggml_backend_sched_t sched, const graph_replay_graph & g, int run) {
-    const std::vector<float> a = graph_replay_values(run, 0.25f);
-    const std::vector<float> b = graph_replay_values(run, -0.125f);
+    const std::vector<float> a = graph_replay_values(ggml_nelements(g.a), run, 0.25f);
+    const std::vector<float> b = graph_replay_values(ggml_nelements(g.b), run, -0.125f);
     ggml_backend_tensor_set(g.a, a.data(), 0, ggml_nbytes(g.a));
     ggml_backend_tensor_set(g.b, b.data(), 0, ggml_nbytes(g.b));
     if (ggml_backend_sched_graph_compute(sched, g.graph) != GGML_STATUS_SUCCESS) {
@@ -24828,7 +24830,7 @@ static bool run_cuda_graph_replay(ggml_backend_t backend, ggml_backend_t backend
     const bool replayed_ok = graph_replay_alloc(sched.get(), captured, backend) && graph_replay_runs(sched.get(), captured);
     const uint64_t launched = replays(backend) - before;
 
-    // another graph in the same memory, with a new uid: it is computed from its nodes
+    // another graph in the same memory, with a new uid and other shapes: it is computed from its nodes
     ggml_backend_sched_reset(sched.get());
     captured.ctx.reset();
     const graph_replay_graph changed = graph_replay_build(memory, true);
