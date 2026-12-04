@@ -120,8 +120,18 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
     return GGML_PREC_UNDEFINED;
 }
 
+// Rows of activations from which the native W4A4 instructions are the default. Below it they gain at most 2 % over Q8_1
+// activations (prefill of Inkling 2 Mini by ubatch on DGX Spark: 1.6 % at 8 rows, 2.1 % at 16, 5.5 % at 32), and those are
+// the batches of a decode step and of a draft under verification, which then stay close to the exact mat-vec path.
+static constexpr int64_t MMQ_Q4_MIN_ROWS = 17;
+
+static int64_t ggml_cuda_mmq_src1_rows(const ggml_tensor * dst) {
+    const ggml_tensor * src1 = dst->src[1];
+    return dst->op == GGML_OP_MUL_MAT_ID ? src1->ne[2] : src1->ne[1];
+}
+
 // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
-// default to the native W4A4 instructions on Blackwell.
+// default to the native W4A4 instructions on Blackwell for batches of at least MMQ_Q4_MIN_ROWS rows.
 ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggml_tensor * dst, const int cc) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
 
@@ -134,6 +144,9 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggml_tenso
     GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
     const bool can_use_q4 = (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
     if (prec == GGML_PREC_Q8 || !can_use_q4) {
+        return GGML_PREC_Q8;
+    }
+    if (prec == GGML_PREC_UNDEFINED && ggml_cuda_mmq_src1_rows(dst) < MMQ_Q4_MIN_ROWS) {
         return GGML_PREC_Q8;
     }
     return GGML_PREC_Q4;

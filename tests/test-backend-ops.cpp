@@ -11337,6 +11337,20 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// MUL_MAT_ID with FP4 experts for as few tokens as a decode step or a draft under verification has. The FP4 tensor cores
+// do not pay for so few rows, so the activations keep the precision of the other quantized types and the result their
+// error bound.
+struct test_mul_mat_id_few_tokens : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",few_tokens=1"; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return test_mul_mat_id::max_nmse_err();
+    }
+};
+
 // The expert block of Inkling 2 with NVFP4 experts: gate_up MUL_MAT_ID scaled per expert, SITU of its two halves, down
 // MUL_MAT_ID scaled per expert, sum of the experts of a token by the router weights. With enough rows per expert CUDA on
 // Blackwell keeps the rows sorted by expert through the block and runs each matmul as one grouped GEMM.
@@ -21599,6 +21613,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the expert block through grouped GEMMs: experts of about one tile of rows, more experts with uneven rows, experts
     // of several tiles, experts of a few rows; then too few rows per expert and a hidden size that is no whole K tile,
     // which run node by node
+    // FP4 experts for 4 to 16 tokens, Inkling 2's 128 experts with 8 used: the activations are not quantized to 4 bits
+    for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4}) {
+        for (int64_t n_tokens : {4, 8, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id_few_tokens(type_a, GGML_TYPE_F32, 128, 8, false, 256, n_tokens, 512));
+        }
+    }
     test_cases.emplace_back(new test_moe_situ_block(256, 128,  8, 2,  512, true));
     test_cases.emplace_back(new test_moe_situ_block(128, 256, 16, 4,  300, true));
     test_cases.emplace_back(new test_moe_situ_block(384, 128,  4, 2, 1000, true));

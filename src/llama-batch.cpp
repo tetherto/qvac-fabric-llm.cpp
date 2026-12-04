@@ -746,23 +746,59 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             n_keep++;
         }
 
-        // all seqs violate the constraint - resolve the first one directly and emit it alone
+        // extend a seq to completion
+        auto complete = [&](uint32_t s) {
+            const auto & seq_idxs = seq_set_map[cur_seq_set[s]];
+
+            while (n_remaining(s) > 0) {
+                const int32_t idx = seq_idxs[cur_idx[s]];
+
+                idxs_per_seq[s].push_back(idx);
+
+                used[idx] = true;
+                ++n_used;
+
+                ++cur_idx[s];
+            }
+        };
+
+        // move the seqs with n_left tokens left to the front, the first seq and at most n_max - 1 more:
+        //   the ones right after it when the seq ids must stay sequential, any of them otherwise
+        auto gather_equal = [&](uint32_t n_left, uint32_t n_max) {
+            uint32_t n_equal = 1;
+
+            for (uint32_t s = 1; s < n_seqs && n_equal < n_max; ++s) {
+                if (n_remaining(s) != n_left) {
+                    if (sequential) {
+                        break;
+                    }
+                    continue;
+                }
+
+                std::swap(cur_seq_set[n_equal],  cur_seq_set[s]);
+                std::swap(cur_idx[n_equal],      cur_idx[s]);
+                std::swap(idxs_per_seq[n_equal], idxs_per_seq[s]);
+
+                ++n_equal;
+            }
+
+            return n_equal;
+        };
+
+        // all seqs violate the constraint - resolve the first one directly
         if (n_keep == 0) {
             auto & idxs = idxs_per_seq[0];
 
-            const auto & seq_idxs = seq_set_map[cur_seq_set[0]];
+            const uint32_t n_left  = n_remaining(0);
+            const uint32_t n_total = idxs.size() + n_left;
 
-            if (idxs.size() + n_remaining(0) <= n_ubatch) {
-                // extend the seq to completion
-                while (n_remaining(0) > 0) {
-                    const int32_t idx = seq_idxs[cur_idx[0]];
+            if (n_total <= n_ubatch) {
+                // extend the seq to completion, together with the seqs that have as many tokens left:
+                //   they share this ubatch instead of taking one ubatch each
+                n_keep = gather_equal(n_left, n_ubatch / n_total);
 
-                    idxs.push_back(idx);
-
-                    used[idx] = true;
-                    ++n_used;
-
-                    ++cur_idx[0];
+                for (uint32_t s = 0; s < n_keep; ++s) {
+                    complete(s);
                 }
             } else {
                 // truncate the seq so that at least n_keep_tail tokens remain
@@ -774,9 +810,9 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
                     --cur_idx[0];
                 }
-            }
 
-            n_keep = 1;
+                n_keep = 1;
+            }
         }
 
         // return the tokens of the deferred seqs back to the pool
@@ -869,7 +905,43 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch) {
     return ubatch_add(idxs, n_seqs, equal, equal ? nullptr : &seq_lens);
 }
 
+void llama_batch_allocr::set_pack_full_seqs(bool value) {
+    pack_full_seqs = value;
+}
+
+uint32_t llama_batch_allocr::count_unused(const idx_vec_t & idxs) const {
+    uint32_t n_unused = 0;
+    for (const int32_t idx : idxs) {
+        n_unused += used[idx] ? 0 : 1;
+    }
+    return n_unused;
+}
+
+bool llama_batch_allocr::unused_seqs_fit(uint32_t n_ubatch) const {
+    if (has_cpl) {
+        return false;
+    }
+    uint32_t n_seq_tokens = 0;
+    uint32_t n_total      = 0;
+    for (const auto & [set, idxs] : seq_set_map) {
+        const uint32_t n_unused = count_unused(idxs);
+        if (n_unused == 0) {
+            continue;
+        }
+        if (n_unused != idxs.size() || (n_seq_tokens != 0 && n_unused != n_seq_tokens)) {
+            return false;
+        }
+        n_seq_tokens  = n_unused;
+        n_total      += n_unused;
+    }
+    return n_total > 0 && n_total <= n_ubatch;
+}
+
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+    if (pack_full_seqs && unused_seqs_fit(n_ubatch)) {
+        return split_equal(n_ubatch, true, 0);
+    }
+
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {

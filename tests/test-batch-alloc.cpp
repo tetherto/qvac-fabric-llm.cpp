@@ -618,6 +618,64 @@ static void test_split(testing & t) {
         t.assert_equal(4, out_ids[0]);
     });
 
+    // whole sequences of one length share a ubatch only when the allocator is told to pack them
+    t.test("split_seq_packs_full_equal_seqs", [&](testing & t) {
+        batch_builder bb;
+        for (llama_seq_id s = 0; s < 3; ++s) {
+            for (int i = 0; i < 4; ++i) {
+                bb.add(i, {s}, false);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        llama_ubatch ub = ba.split_seq(16);
+        t.assert_equal("one sequence per ubatch by default", 4u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs_unq);
+
+        ba.split_reset();
+        ba.set_pack_full_seqs(true);
+
+        ub = ba.split_seq(16);
+        t.assert_equal("the three sequences in one ubatch", 12u, ub.n_tokens);
+        t.assert_equal(3u, ub.n_seqs_unq);
+        t.assert_true(ub.equal_seqs());
+        t.assert_equal(4u, ub.n_seq_tokens);
+        t.assert_equal(12u, ba.get_n_used());
+        t.assert_equal("batch is consumed", 0u, ba.split_seq(16).n_tokens);
+
+        ba.split_reset();
+        ub = ba.split_seq(8);
+        t.assert_equal("they do not fit together: one sequence per ubatch", 4u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs_unq);
+    });
+
+    // sequences of different lengths keep one ubatch each, also when packing is on
+    t.test("split_seq_keeps_unequal_seqs_apart", [&](testing & t) {
+        batch_builder bb;
+        for (int i = 0; i < 4; ++i) {
+            bb.add(i, {0}, false);
+        }
+        for (int i = 0; i < 2; ++i) {
+            bb.add(i, {1}, false);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_pack_full_seqs(true);
+
+        llama_ubatch ub = ba.split_seq(16);
+        t.assert_equal(4u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs_unq);
+        t.assert_equal(0, ub.seq_id_unq[0]);
+
+        ub = ba.split_seq(16);
+        t.assert_equal(2u, ub.n_tokens);
+        t.assert_equal(1, ub.seq_id_unq[0]);
+        t.assert_equal(6u, ba.get_n_used());
+    });
+
     t.test("split_reset_allows_resplit", [&](testing & t) {
         batch_builder bb;
         for (int i = 0; i < 3; ++i) {
@@ -853,6 +911,83 @@ static void test_keep_tail(testing & t) {
         t.assert_equal(3u, ub.n_tokens);
         t.assert_equal(1, ub.seq_id[0][0]);
         t.assert_equal(6u, ba.get_n_used());
+    });
+
+    // a verification step of speculative decoding: every seq has the sampled token and its draft, one draft is shorter
+    t.test("completes_equal_seqs_together_sequential", [&](testing & t) {
+        batch_builder bb(2, nullptr, 8);
+        make_batch(bb, {4, 4, 2, 4, 4});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        // expansion stops at 2 tokens per seq, which leaves seq 0 with 2 < n_keep_tail: it is completed
+        // together with seq 1, which has as many tokens left; seq 2 ends the run of sequential ids
+        llama_ubatch ub = ba.split_equal(32, true, 4);
+        t.assert_equal(8u, ub.n_tokens);
+        t.assert_equal(2u, ub.n_seqs);
+        t.assert_equal(4u, ub.n_seq_tokens);
+        t.assert_equal(0, ub.seq_id[0][0]);
+        t.assert_equal(1, ub.seq_id[4][0]);
+
+        ub = ba.split_equal(32, true, 4);
+        t.assert_equal("the short seq alone", 2u, ub.n_tokens);
+        t.assert_equal(2, ub.seq_id[0][0]);
+
+        ub = ba.split_equal(32, true, 4);
+        t.assert_equal(8u, ub.n_tokens);
+        t.assert_equal(2u, ub.n_seqs);
+        t.assert_equal(3, ub.seq_id[0][0]);
+        t.assert_equal(4, ub.seq_id[4][0]);
+
+        t.assert_equal(18u, ba.get_n_used());
+        t.assert_equal(0u, ba.split_equal(32, true, 4).n_tokens);
+    });
+
+    t.test("completes_equal_seqs_together_any_order", [&](testing & t) {
+        batch_builder bb(2, nullptr, 8);
+        make_batch(bb, {4, 4, 2, 4, 4});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        // without sequential ids the four seqs of 4 tokens share one ubatch, whatever lies between them
+        llama_ubatch ub = ba.split_equal(32, false, 4);
+        t.assert_equal(16u, ub.n_tokens);
+        t.assert_equal(4u, ub.n_seqs);
+        t.assert_equal(4u, ub.n_seq_tokens);
+        for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+            t.assert_true(ub.seq_id[s*ub.n_seq_tokens][0] != 2);
+            for (uint32_t i = 0; i < ub.n_seq_tokens; ++i) {
+                t.assert_equal((llama_pos) i, ub.pos[s*ub.n_seq_tokens + i]);
+            }
+        }
+
+        ub = ba.split_equal(32, false, 4);
+        t.assert_equal("the short seq alone", 2u, ub.n_tokens);
+        t.assert_equal(2, ub.seq_id[0][0]);
+
+        t.assert_equal(18u, ba.get_n_used());
+        t.assert_equal(0u, ba.split_equal(32, false, 4).n_tokens);
+    });
+
+    t.test("completes_only_the_equal_seqs_that_fit", [&](testing & t) {
+        batch_builder bb(2, nullptr, 8);
+        make_batch(bb, {3, 3, 3});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        // 7 tokens hold two whole seqs of 3, the third one waits for the next ubatch
+        llama_ubatch ub = ba.split_equal(7, false, 2);
+        t.assert_equal(6u, ub.n_tokens);
+        t.assert_equal(2u, ub.n_seqs);
+
+        ub = ba.split_equal(7, false, 2);
+        t.assert_equal(3u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs);
+
+        t.assert_equal(9u, ba.get_n_used());
     });
 
     t.test("truncates_to_preserve_tail", [&](testing & t) {

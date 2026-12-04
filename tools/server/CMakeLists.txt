@@ -28,6 +28,7 @@ add_library(${TARGET} STATIC
     server-schema.cpp
     server-schema.h
     server-spec-n-auto.h
+    server-spec-rows.h
 )
 
 if (BUILD_SHARED_LIBS)

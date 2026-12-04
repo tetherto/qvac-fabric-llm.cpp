@@ -2567,6 +2567,16 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
 
+        // the convolution of a ragged ubatch (llama_ubatch::seq_off): its causal part and its input-dependent taps
+        ggml_tensor * convolve_ragged(ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * past, ggml_tensor * state,
+                llm_graph_input_rs * inp, int64_t offset);
+        ggml_tensor * convolve_ragged_taps(ggml_tensor * cur, ggml_tensor * dynamic, ggml_tensor * past);
+
+        // I32 [n_tokens, n_conv - 1] of a ragged ubatch: for each lag the column that holds the conv input that many
+        // tokens before each token, in [past states of all sequences | tokens], see convolve_ragged_taps
+        ggml_tensor * conv_lag_idx = nullptr;
+        ggml_tensor * build_conv_lag_idx();
+
     protected:
         // the helpers alone, a derived graph builds its own body
         struct no_build {};

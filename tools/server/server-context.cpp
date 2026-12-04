@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-spec-n-auto.h"
+#include "server-spec-rows.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -302,6 +303,16 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+
+    // rows of the current step that only bring the slot to the rows of the others, see server_spec_pad_rows
+    int32_t n_pad_rows = 0;
+
+    // state of the slot while it is idle: its sequence is brought back to it after it took rows that bridge a gap
+    common_prompt_checkpoint idle_ckpt;
+
+    // size of that state, measured when the slot had idle_state_n_tokens tokens (-1: not measured)
+    size_t  idle_state_size     = 0;
+    int32_t idle_state_n_tokens = -1;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -386,6 +397,10 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+
+        n_pad_rows = 0;
+        idle_ckpt.clear();
+        idle_state_n_tokens = -1;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -445,6 +460,9 @@ struct server_slot {
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
+        n_pad_rows = 0;
+        idle_ckpt.clear();
+        idle_state_n_tokens = -1;
         ckpt_pool.clear();
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -670,6 +688,78 @@ struct server_slot {
 
         prompt.tokens.push_back(tok_track);
         prompt.tokens.insert(spec_draft);
+    }
+
+    // rows of this slot in the step when it generates: the sampled token and its draft
+    int32_t n_step_rows() const {
+        return 1 + (int32_t) spec_draft.size();
+    }
+
+    // Most rows this slot can hold in the step: n_depth rows can be removed again, and the context keeps the room that
+    // get_n_draft_max() leaves.
+    int32_t n_step_rows_room(int32_t n_depth) const {
+        return std::max(0, std::min(n_depth, n_ctx - prompt.n_tokens() - 1));
+    }
+
+    // a generating slot whose rows are not tokens cannot be padded
+    int32_t n_step_rows_max(int32_t n_depth) const {
+        if (!inp_embd.empty() || audio_stream || sampled == LLAMA_TOKEN_NULL) {
+            return n_step_rows();
+        }
+        return std::max(n_step_rows(), n_step_rows_room(n_depth));
+    }
+
+    // Adds rows that only fill the slot up, after the sampled token and its draft or, for an idle slot, after its last
+    // token. They are computed with the batch and taken back after it, so any token does.
+    void add_pad_rows(server_batch & batch, int32_t n_rows) {
+        const llama_token token = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
+
+        bool add_ok = true;
+        for (int32_t i = 0; i < n_rows; ++i) {
+            add_ok &= batch.add(id, token, prompt.tokens.pos_next(), false, false);
+            prompt.tokens.push_back(token);
+        }
+
+        GGML_ASSERT(add_ok && "batch must be large enough to hold the rows that pad a slot");
+
+        n_pad_rows = n_rows;
+    }
+
+    // drops the padding rows from the tokens of the slot, the caller removes them from the memory of the context
+    void forget_pad_rows() {
+        prompt.tokens.keep_first(prompt.n_tokens() - n_pad_rows);
+        n_pad_rows = 0;
+    }
+
+    // rows that cost as much as bringing the slot back with restore_idle_state()
+    int32_t n_restore_rows() {
+        if (idle_state_n_tokens != prompt.n_tokens()) {
+            idle_state_size     = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            idle_state_n_tokens = prompt.n_tokens();
+        }
+        return server_spec_rows_restore(idle_state_size);
+    }
+
+    // Keeps what brings the sequence of an idle slot back: the recurrent state has no snapshot from before the rows of a
+    // batch, so all rows of one can only be taken back with a copy of it. The copy holds until the slot is used again.
+    void save_idle_state() {
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id);
+        if (!idle_ckpt.empty() && idle_ckpt.pos_max == pos_max && idle_ckpt.n_tokens == prompt.n_tokens()) {
+            return;
+        }
+        idle_ckpt.clear();
+        idle_ckpt.update_pos(prompt.n_tokens(), llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id), pos_max);
+        if (pos_max >= 0) {
+            idle_ckpt.update_tgt(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+    }
+
+    // an idle slot after the rows that bridged a gap: its sequence as save_idle_state() found it
+    void restore_idle_state() {
+        forget_pad_rows();
+
+        GGML_ASSERT(idle_ckpt.load_tgt(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        mem.seq_rm(id, idle_ckpt.pos_max + 1, -1);
     }
 
     void release() {
@@ -3493,6 +3583,17 @@ private:
                 slot.release();
             }
         }
+        clear_padded_slots();
+    }
+
+    // The rows that pad a slot are taken back after their step. A step that failed leaves them half computed, so the
+    // slots that had some start over.
+    void clear_padded_slots() {
+        for (auto & slot : slots) {
+            if (slot.n_pad_rows > 0) {
+                slot.prompt_clear();
+            }
+        }
     }
 
     // @ngxson : for debugging only
@@ -4052,10 +4153,8 @@ private:
             }
         });
 
-        // update the batch with the sampled/drafted tokens
-        iterate(generating, [&](server_slot & slot) {
-            slot.handle_last_sampled_token(batch);
-        });
+        // update the batch with the sampled/drafted tokens, padded to one number of rows where that saves ubatches
+        add_generating_rows(generating);
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -4927,6 +5026,125 @@ private:
         }
     }
 
+    static constexpr size_t MODEL_META_LEN = 128;
+
+    // the drafters whose state follows the positions of the target
+    static bool spec_type_follows_positions(common_speculative_type type) {
+        return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    }
+
+    // the list of types starts with the entry for no drafter
+    static bool spec_type_allows_pad_rows(common_speculative_type type) {
+        return type == COMMON_SPECULATIVE_TYPE_NONE || spec_type_follows_positions(type);
+    }
+
+    // value of a key of the architecture of the target model, 0 when the model has none
+    int32_t model_meta_count(const char * key) const {
+        char arch[MODEL_META_LEN] = {};
+        char value[MODEL_META_LEN] = {};
+        if (llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) < 0) {
+            return 0;
+        }
+        const std::string name = std::string(arch) + "." + key;
+        return llama_model_meta_val_str(model_tgt, name.c_str(), value, sizeof(value)) < 0 ? 0 : std::atoi(value);
+    }
+
+    // share of the expert weights that one row of a batch reads, 1 for a model without experts
+    double expert_share() const {
+        const int32_t n_expert      = model_meta_count("expert_count");
+        const int32_t n_expert_used = model_meta_count("expert_used_count");
+        if (n_expert <= 0 || n_expert_used <= 0) {
+            return 1.0;
+        }
+        return std::min(1.0, (double) n_expert_used / n_expert);
+    }
+
+    // Rows that pad a slot are computed like a rejected draft and removed again. That needs a context which removes the
+    // trailing rows of a sequence, and no drafter other than those whose state follows the positions of the target.
+    bool can_pad_rows() const {
+        const auto & types = params_base.speculative.types;
+        return spec && params_base.speculative.draft.pad_rows && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+               std::any_of(types.begin(), types.end(), spec_type_follows_positions) &&
+               std::all_of(types.begin(), types.end(), spec_type_allows_pad_rows);
+    }
+
+    // The slots that can have rows in the step: the generating ones and, between them, the idle ones. A slot between
+    // them that is busy with something else is left out, which shows as a gap in the ids.
+    std::vector<server_slot *> step_slots_of(const std::vector<server_slot *> & generating) {
+        std::vector<server_slot *> step_slots;
+        if (generating.empty() || !can_pad_rows()) {
+            return generating;
+        }
+        for (server_slot & slot : slots) {
+            const bool between     = slot.id > generating.front()->id && slot.id < generating.back()->id;
+            const bool is_generating = std::find(generating.begin(), generating.end(), &slot) != generating.end();
+            if (is_generating || (between && !slot.is_processing())) {
+                step_slots.push_back(&slot);
+            }
+        }
+        return step_slots;
+    }
+
+    std::vector<server_spec_rows> step_rows_of(const std::vector<server_slot *> & step_slots) const {
+        // a row can be removed again while it is one of the last n_rs_seq + 1 of its sequence
+        const int32_t n_depth = (int32_t) llama_n_rs_seq(ctx_tgt) + 1;
+
+        std::vector<server_spec_rows> rows;
+        for (server_slot * slot : step_slots) {
+            if (slot->is_processing()) {
+                rows.push_back({ slot->id, slot->n_step_rows(), slot->n_step_rows_max(n_depth) });
+            } else {
+                rows.push_back({ slot->id, 0, slot->n_step_rows_room(n_depth), slot->n_restore_rows() });
+            }
+        }
+        return rows;
+    }
+
+    // the slots of the step add their rows first, so the rows of all of them have to fit one decode
+    std::vector<int32_t> pad_rows_of(const std::vector<server_slot *> & step_slots) const {
+        if (!can_pad_rows()) {
+            return std::vector<int32_t>(step_slots.size(), 0);
+        }
+        const int32_t n_rows_batch = std::min((int32_t) llama_n_batch(ctx_tgt), batch.n_tokens_alloc);
+        return server_spec_pad_rows(step_rows_of(step_slots), !params_base.kv_unified, n_rows_batch, expert_share());
+    }
+
+    void add_generating_rows(const std::vector<server_slot *> & generating) {
+        const std::vector<server_slot *> step_slots = step_slots_of(generating);
+        const std::vector<int32_t>       n_pad      = pad_rows_of(step_slots);
+        for (size_t i = 0; i < step_slots.size(); ++i) {
+            add_step_rows(*step_slots[i], n_pad[i]);
+        }
+    }
+
+    // a generating slot adds its sampled token and draft, then the rows that pad it; an idle one only rows that bridge a gap
+    void add_step_rows(server_slot & slot, int32_t n_pad) {
+        if (slot.is_processing()) {
+            slot.handle_last_sampled_token(batch);
+        } else if (n_pad > 0) {
+            slot.save_idle_state();
+        }
+        slot.add_pad_rows(batch, n_pad);
+    }
+
+    // a slot without a draft to verify drops the rows that padded it, from its tokens and from the contexts
+    void remove_pad_rows(server_slot & slot) {
+        if (slot.n_pad_rows == 0) {
+            return;
+        }
+        slot.forget_pad_rows();
+        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+    }
+
+    // the idle slots that bridged a gap between generating ones
+    void remove_idle_pad_rows() {
+        for (server_slot & slot : slots) {
+            if (!slot.is_processing() && slot.n_pad_rows > 0) {
+                slot.restore_idle_state();
+            }
+        }
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
@@ -5026,6 +5244,8 @@ private:
             }
 
             slot.i_batch = -1;
+
+            remove_pad_rows(slot);
 
             common_sampler_accept(slot.smpl.get(), id, true);
 
@@ -5146,6 +5366,7 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        slot.n_pad_rows = 0;
                         GGML_ASSERT(smpl_save);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
@@ -5184,7 +5405,8 @@ private:
                 n_accepted_per_pos[i]++;
             }
 
-            // add accepted tokens to the prompt
+            // add accepted tokens to the prompt, in place of the draft and of the rows that padded the slot
+            slot.forget_pad_rows();
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
@@ -5220,6 +5442,12 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        // the rows of the idle slots between the generating ones are in the first sub-batch, which the sampling above
+        // has waited for
+        if (off == 0) {
+            remove_idle_pad_rows();
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

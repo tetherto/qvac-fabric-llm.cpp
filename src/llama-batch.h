@@ -201,8 +201,13 @@ public:
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
-    // TODO: extend to support multiple _full_ sequences in the ubatch
+    // with set_pack_full_seqs: every unused sequence set, when they have one length and fit n_ubatch together (taken
+    // as split_equal takes them, with increasing sequential sequence ids)
+    // TODO: extend to full sequences of different lengths
     llama_ubatch split_seq(uint32_t n_ubatch);
+
+    // for graphs that decode the equal-length sequences of a ubatch together although outputs are wanted for all tokens
+    void set_pack_full_seqs(bool value);
 
     // up to n_ubatch tokens of non-overlapping sequence sets of any lengths, the tokens of each set
     // contiguous and in order. a ragged ubatch unless all sets have the same length
@@ -281,6 +286,13 @@ private:
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    bool pack_full_seqs = false;
+
+    uint32_t count_unused(const idx_vec_t & idxs) const;
+
+    // the unused tokens are whole sequence sets of one length that fit n_ubatch together
+    bool unused_seqs_fit(uint32_t n_ubatch) const;
 
     int debug;
 };

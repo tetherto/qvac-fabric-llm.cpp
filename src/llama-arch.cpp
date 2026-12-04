@@ -1469,6 +1469,12 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
     }
 }
 
+// a decode of these models holds one block per sequence, all of one length, and the graph takes the blocks of a
+// ubatch together (ubatch.n_seqs_unq of them)
+bool llm_arch_decodes_blocks(const llm_arch & arch) {
+    return arch == LLM_ARCH_DFLASH;
+}
+
 // these models pick weights, routing or input meaning per ubatch based on token vs embd input
 bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     switch (arch) {

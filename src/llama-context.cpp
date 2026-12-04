@@ -201,6 +201,8 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
+    balloc->set_pack_full_seqs(llm_arch_decodes_blocks(model.arch));
+
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 
@@ -3186,8 +3188,8 @@ ggml_cgraph * llama_context::graph_reserve(
 }
 
 bool llama_context::sched_plan_ragged(bool ragged) {
-    // the worst-case prompt graph of the kind, as the last reserve of sched_reserve does. only qwen35 and qwen35moe use
-    // ragged ubatches, and they reserve with n_seqs = n_seq_max
+    // the worst-case prompt graph of the kind, as the last reserve of sched_reserve does. the archs with ragged ubatches
+    // (qwen35, qwen35moe, inkling2, inkling2_loop) reserve with n_seqs = n_seq_max
     const uint32_t n_seqs       = cparams.n_seq_max;
     const uint32_t n_tokens     = std::min(cparams.n_ctx, cparams.n_ubatch);
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
