@@ -1258,8 +1258,9 @@ def cmd_extract(a):
     return 0
 
 
-def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=None):
-    """The extraction (A) and cross-seed (B, Q) gates for one template. Returns result dicts."""
+def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=None, on_result=None):
+    """The extraction (A) and cross-seed (B, Q) gates for one template. Returns result dicts;
+    `on_result`, when given, also gets each one as soon as its twin is checked."""
     tdir = Path(tdir)
     for f in REQUIRED_FILES + ("reference-gguf.json",):
         if not (tdir / f).is_file():
@@ -1308,6 +1309,8 @@ def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=
                 r["coinciding"] = coinciding_digests(digests["A"], digests["B"])
                 r["pass"] = r["pass"] and not r["coinciding"]
             results.append(r)
+            if on_result:
+                on_result(r)
             # A 0.6B encoder's f32 twin alone is 2.4 GB: free each twin's
             # files before the next one is made.
             free_twin(work, label.lower())
@@ -1389,26 +1392,32 @@ def cmd_report(a):
     if not dirs and not a.allow_empty:
         raise TemplateError("report: no templates (pass --template-dir or --all)")
     all_results, ok = [], True
+
+    def show(r):
+        status = "PASS" if r["pass"] else "FAIL"
+        extra = r.get("error") or (f"tensors not in their planned type: {r['wrong_types'][:5]}"
+                                   if r.get("wrong_types") else
+                                   f"spec differs at {r['spec_diff'][:3]}" if r.get("spec_diff") else
+                                   f"tensors equal in twins A and B: {r['coinciding'][:5]}"
+                                   if r.get("coinciding") else
+                                   (r["verify"][-1] if r.get("verify") else r.get("verify_stderr", "")))
+        held = f"; holds {r['verified_types']}" if r.get("verified_types") else ""
+        print(f"{status} {r['template']} twin {r['twin']} ({r.get('types', '-')}{held}): {extra}", flush=True)
+        if not r["pass"] and r.get("verify"):
+            for line in r["verify"]:
+                if "FAIL" in line or "error" in line.lower():
+                    print(f"    {line}", flush=True)
+
     for d in dirs:
+        # Each twin's line is printed as soon as it is checked, so a stopped
+        # run (a 6-bit 0.6B template takes an hour) still shows what passed.
         try:
-            res = check_template(tool, d, a.python, root, a.quant_types)
+            res = check_template(tool, d, a.python, root, a.quant_types, on_result=show)
         except TemplateError as e:
             res = [{"template": d.name, "twin": "-", "pass": False, "error": str(e)}]
+            show(res[0])
         for r in res:
             ok &= r["pass"]
-            status = "PASS" if r["pass"] else "FAIL"
-            extra = r.get("error") or (f"tensors not in their planned type: {r['wrong_types'][:5]}"
-                                       if r.get("wrong_types") else
-                                       f"spec differs at {r['spec_diff'][:3]}" if r.get("spec_diff") else
-                                       f"tensors equal in twins A and B: {r['coinciding'][:5]}"
-                                       if r.get("coinciding") else
-                                       (r["verify"][-1] if r.get("verify") else r.get("verify_stderr", "")))
-            held = f"; holds {r['verified_types']}" if r.get("verified_types") else ""
-            print(f"{status} {r['template']} twin {r['twin']} ({r.get('types', '-')}{held}): {extra}")
-            if not r["pass"] and r.get("verify"):
-                for line in r["verify"]:
-                    if "FAIL" in line or "error" in line.lower():
-                        print(f"    {line}")
         all_results += res
     if a.json:
         Path(a.json).write_text(json.dumps(all_results, indent=1) + "\n")
