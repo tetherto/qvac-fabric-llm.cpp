@@ -5,12 +5,14 @@ import sys
 from pathlib import Path
 import urllib.parse
 import re
+import re
 
 SCRIPT_DIR = Path(__file__).parent.absolute()
 DIRECTORY = os.path.join(SCRIPT_DIR, "../build-em/bin")
 DIRECTORY = os.path.abspath(DIRECTORY)
 
 # The context root we want for all applications
+WORKER_FILE_RE = re.compile(r'^[A-Za-z0-9._-]+\.worker\.js$')
 CONTEXT_ROOT = "/whisper.cpp"
 
 class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
@@ -70,12 +72,14 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 '/stream.wasm/',
                 '/wchess.wasm/'
             )):
-                # Keep the path as is, just remove the context root
-                self.path = actual_path
+            request_path = urllib.parse.urlparse(self.path).path
+            if request_path.endswith('.worker.js'):
+                worker_file = os.path.basename(request_path)
+                if WORKER_FILE_RE.fullmatch(worker_file):
+                    worker_path = os.path.abspath(os.path.join(DIRECTORY, worker_file))
+                    if worker_path.startswith(DIRECTORY + os.sep) and os.path.exists(worker_path):
+                        self.path = '/' + worker_file
             # For all other paths under the context root
-            else:
-                # Check if this is a request to a file in whisper.wasm
-                safe_actual_path = urllib.parse.unquote(actual_path).split('?', 1)[0].split('#', 1)[0]
                 whisper_root = os.path.realpath(os.path.join(DIRECTORY, 'whisper.wasm'))
                 potential_file = os.path.realpath(os.path.join(whisper_root, safe_actual_path.lstrip('/')))
                 if os.path.commonpath([whisper_root, potential_file]) == whisper_root and os.path.exists(potential_file) and not os.path.isdir(potential_file):
