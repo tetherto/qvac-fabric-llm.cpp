@@ -481,7 +481,8 @@ if (PARAKEET_BUILD_LIBRARY)
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f745
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f1125
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/sortformer-diar-f410
-        ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-eou-120m-f1301)
+        ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-eou-120m-f1301
+        ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-tdt-600m-f1501-p6)
     qvac_coreml_add_to(qvac-parakeet NAMESPACE ${PARAKEET_COREML_RUNTIME_NS} PREFIX PARAKEET ENABLE ${PARAKEET_COREML}
                        TEMPLATES ${PARAKEET_COREML_TEMPLATE_DIRS})
 
