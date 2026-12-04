@@ -655,8 +655,7 @@ Error write_package(const recipe::Template & t, recipe::TensorSource & src, cons
         e = recipe::evaluate(
             r, src,
             [&](const recipe::BlobOut & b) {
-                return w.blob(b.offset, b.dtype == recipe::BlobType::fp16 ? milblob::FLOAT16 : milblob::FLOAT32,
-                              b.data, b.bytes);
+                return w.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
             },
             stats, observer);
     }

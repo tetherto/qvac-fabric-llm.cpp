@@ -74,6 +74,10 @@ import numpy as np
 SEED_A, SEED_B, SEED_Q = 1, 2, 3
 SCHEMA = 1
 MIL_FP16, MIL_FP32 = 1, 2
+# Palettization index blobs (lut_indices): MILBlob unsigned sub-byte types and
+# their bits per element.
+MIL_UINT_BITS = {3: 8, 9: 1, 10: 2, 11: 4, 12: 3, 13: 6}
+MIL_INT32 = 14
 REQUIRED_FILES = ("Manifest.json", "model.mlmodel", "recipe.txt", "template.json")
 # Keys of template.json that `extract` recomputes; everything else is the author's.
 COMPUTED_KEYS = ("schema", "id", "exporter", "toolchain", "functions", "stateful", "weight_bin_size",
@@ -93,20 +97,29 @@ class TemplateError(RuntimeError):
 @dataclass
 class Blob:
     offset: int        # metadata offset (the recipe's blob offset)
-    dtype: int         # MIL_FP16 | MIL_FP32
+    dtype: int         # MIL_FP16 | MIL_FP32 | a MIL_UINT_BITS key (palettization indices)
     nbytes: int
     data_offset: int
     raw: bytes = field(repr=False, default=b"")
 
     @property
     def dtype_name(self):
+        if self.dtype in MIL_UINT_BITS:
+            return f"uint{MIL_UINT_BITS[self.dtype]}"
+        if self.dtype == MIL_INT32:
+            return "int32"
         return "fp16" if self.dtype == MIL_FP16 else "fp32"
 
     @property
     def count(self):
-        return self.nbytes // (2 if self.dtype == MIL_FP16 else 4)
+        # Packed indices: the element count up to the last byte's padding bits.
+        if self.dtype in MIL_UINT_BITS:
+            return self.nbytes * 8 // MIL_UINT_BITS[self.dtype]
+        return self.nbytes // (2 if self.dtype == MIL_FP16 else 4)  # fp32 and int32: 4 bytes
 
     def array(self):
+        if self.dtype in MIL_UINT_BITS or self.dtype == MIL_INT32:
+            return None  # packed indices or integers: no value array (suggest leaves them unexplained)
         return np.frombuffer(self.raw, dtype="<f2" if self.dtype == MIL_FP16 else "<f4")
 
 
@@ -126,8 +139,9 @@ def read_weight_bin(data):
             raise TemplateError(f"weight.bin: bad sentinel at {off}")
         if doff != off + 64 or doff + nbytes > len(data):
             raise TemplateError(f"weight.bin: blob at {off} has data offset {doff} and {nbytes} bytes")
-        if dtype not in (MIL_FP16, MIL_FP32):
-            raise TemplateError(f"weight.bin: blob at {off} has MIL dtype {dtype} (only fp16 and fp32 are generated)")
+        if dtype not in (MIL_FP16, MIL_FP32, MIL_INT32) and dtype not in MIL_UINT_BITS:
+            raise TemplateError(f"weight.bin: blob at {off} has MIL dtype {dtype} (the generator writes fp16, fp32, "
+                                "int32 and the unsigned 1- to 8-bit palettization indices)")
         blobs.append(Blob(off, dtype, nbytes, doff, bytes(data[doff:doff + nbytes])))
         off = (doff + nbytes + 63) // 64 * 64
     return blobs
@@ -844,7 +858,7 @@ def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=
             ref_types[t["name"]] = t["type"]
     body, used, flagged, ambiguous = [], [], [], []
     for b in blobs:
-        cands = explain_blob(b, tensors)
+        cands = explain_blob(b, tensors) if b.array() is not None else []
         if not cands:
             flagged.append(b.offset)
             body.append(f"# UNEXPLAINED: complete this blob by hand (see the recipe language in include/qvac_coreml/recipe.h)")
@@ -1243,8 +1257,9 @@ def compare_packages(tool, tdir, gguf, pkg, work, label):
     run([tool, "generate", "--template", tdir, "--gguf", gguf, "-o", gen], f"generate ({label})")
     gen_parts = package_parts(gen)
     r = {"spec_diff": spec_diff(load_spec(gen_parts["spec"]), load_spec(parts["spec"]))}
+    # --gguf: the source a palettized pair's SSE rule reads when its bytes differ.
     p = subprocess.run([tool, "verify", "--template", str(tdir), "--ours", str(gen_parts["weights"]),
-                        "--ref", str(parts["weights"])], capture_output=True, text=True)
+                        "--gguf", str(gguf), "--ref", str(parts["weights"])], capture_output=True, text=True)
     r["verify_exit"] = p.returncode
     r["verify"] = p.stdout.strip().splitlines()
     r["verify_stderr"] = p.stderr.strip()
