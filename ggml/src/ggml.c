@@ -1232,9 +1232,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CONVROT",
 
     "ROPE_FLUX",
+    "FARTHEST_POINT_SAMPLE",
 };
 
-static_assert(GGML_OP_COUNT == 131, "GGML_OP_COUNT != 131");
+static_assert(GGML_OP_COUNT == 132, "GGML_OP_COUNT != 132");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1382,9 +1383,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "convrot(x)",
 
     "rope_flux(x,pe)",
+    "farthest_point_sample(x)",
 };
 
-static_assert(GGML_OP_COUNT == 131 , "GGML_OP_COUNT != 131");
+static_assert(GGML_OP_COUNT == 132, "GGML_OP_COUNT != 132");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2696,6 +2698,21 @@ struct ggml_tensor * ggml_argmax(
     result->op     = GGML_OP_ARGMAX;
     result->src[0] = a;
 
+    return result;
+}
+
+struct ggml_tensor * ggml_farthest_point_sample(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * points,
+        int32_t               samples,
+        float                 min_norm_sq) {
+    GGML_ASSERT(ggml_fps_valid_input(points, samples));
+    GGML_ASSERT(isfinite(min_norm_sq) && min_norm_sq >= 0.0f);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, samples, points->ne[2]);
+    result->op = GGML_OP_FARTHEST_POINT_SAMPLE;
+    result->src[0] = points;
+    ggml_set_op_params_f32(result, 0, min_norm_sq);
     return result;
 }
 

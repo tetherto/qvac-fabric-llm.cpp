@@ -1289,6 +1289,36 @@ static void test_shared_buffers_tensor_extras(size_t max_buffer_size) {
     GGML_ASSERT(backend.context->tensor_extras.empty());
 }
 
+static void test_farthest_point_sample_meta_fallback() {
+    ggml_backend_load_all();
+    auto cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu_dev);
+    auto meta_dev = ggml_backend_meta_device(
+        &cpu_dev, 1, [](const ggml_tensor *, void *) {
+            return ggml_backend_meta_split_state{GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        }, nullptr);
+    ggml_backend_ptr meta(ggml_backend_dev_init(meta_dev, nullptr));
+    ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_dev, nullptr));
+    ggml_backend_t backends[] = { meta.get(), cpu.get() };
+
+    constexpr size_t graph_size = 8;
+    ggml_context_ptr ctx(ggml_init({ 2 * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }));
+    auto * points = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 3, 3, 1);
+    auto * samples = ggml_farthest_point_sample(ctx.get(), points, 2, 0.001f);
+    GGML_ASSERT(!ggml_backend_dev_supports_op(meta_dev, samples));
+    auto * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_build_forward_expand(graph, samples);
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, graph_size, false, false));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), samples) == cpu.get());
+    const float xyz[] = { 0, 0, 0, 3, 0, 0, 2, 0, 0 };
+    ggml_backend_tensor_set(points, xyz, 0, sizeof(xyz));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+    int32_t result[2];
+    ggml_backend_tensor_get(samples, result, 0, sizeof(result));
+    GGML_ASSERT(result[0] == 0 && result[1] == 1);
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1335,5 +1365,6 @@ int main() {
     run("test_shared_buffers", test_shared_buffers);
     run("test_shared_buffers_tensor_extras(SIZE_MAX)", []() { test_shared_buffers_tensor_extras(SIZE_MAX); });
     run("test_shared_buffers_tensor_extras(16)", []() { test_shared_buffers_tensor_extras(16); });
+    run("test_farthest_point_sample_meta_fallback", test_farthest_point_sample_meta_fallback);
     return 0;
 }

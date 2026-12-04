@@ -516,6 +516,7 @@ extern "C" {
         // Flux RoPE: rotates each even/odd pair by a precomputed 2x2 matrix and
         // permutes [d_head, n_head, L, N] into the flash-attention layout.
         GGML_OP_ROPE_FLUX,
+        GGML_OP_FARTHEST_POINT_SAMPLE,
 
         GGML_OP_COUNT,
     };
@@ -1004,6 +1005,16 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    // Sample a contiguous F32 [3, points, batch] cloud of up to 1024 finite XYZ points per batch.
+    // Returns I32 [samples, batch] indices and starts from point zero.
+    // Subsequent candidates must have squared norm greater than min_norm_sq.
+    // Floating-point rounding can change the selected index on near-ties across backends.
+    GGML_API struct ggml_tensor * ggml_farthest_point_sample(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * points,
+        int32_t               samples,
+        float                 min_norm_sq);
 
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(
