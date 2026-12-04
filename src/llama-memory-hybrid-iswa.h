@@ -60,6 +60,15 @@ public:
 
     bool get_ragged() const override;
 
+    bool get_any_seqs() const override;
+
+    uint32_t get_n_segments_max() const override;
+
+    // The graphs of the model build the attention of a ubatch per segment (llama_ubatch_split_segments), so with one
+    // KV stream per sequence a ubatch takes any sequences: the weights are read once for all of them, where the
+    // sequential equal split makes a ubatch per run of neighboring sequences. LLAMA_ATTN_SEGMENTS=0 turns it off.
+    const bool segmented;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -87,6 +96,9 @@ public:
     llama_memory_recurrent * get_mem_recr() const;
 
 private:
+    std::vector<llama_ubatch> split(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all, bool any_seqs, uint32_t n_seqs_max) const;
+    llama_ubatch split_next(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all, bool any_seqs, uint32_t n_seqs_max) const;
+
     const llama_hparams & hparams;
 
     const std::unique_ptr<llama_kv_cache_iswa> mem_attn;
@@ -116,6 +128,14 @@ public:
                     slot_info_vec_t   sinfos_swa,
           std::vector<llama_ubatch>   ubatches);
 
+    // init success with the attention of every ubatch in segments; the slot infos are per segment, in their order
+    llama_memory_hybrid_iswa_context(
+                             llama_memory_hybrid_iswa * mem,
+                                      slot_info_vec_t   sinfos_base,
+                                      slot_info_vec_t   sinfos_swa,
+                            std::vector<llama_ubatch>   ubatches,
+        std::vector<std::vector<llama_ubatch_segment>>  segments);
+
     ~llama_memory_hybrid_iswa_context() = default;
 
     bool next()  override;
@@ -131,11 +151,29 @@ public:
     const llama_kv_cache_iswa_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    // The attention of the current ubatch: one segment unless the memory is segmented. Segment i takes the rows from
+    // get_segment_row(i) on; its ubatch is null when it is the whole ubatch.
+    uint32_t get_n_segments() const;
+    const llama_kv_cache_iswa_context * get_attn(uint32_t i) const;
+    const llama_ubatch * get_segment_ubatch(uint32_t i) const;
+    uint32_t get_segment_row(uint32_t i) const;
+
 private:
+    bool apply_attn();
+
+    struct segment {
+        uint32_t     i_token;
+        llama_ubatch ubatch;
+        std::unique_ptr<llama_kv_cache_iswa_context> ctx;
+    };
+
     // the index of the next ubatch to process
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
+
+    // per ubatch, empty when the attention takes whole ubatches (ctx_attn)
+    std::vector<std::vector<segment>> segments;
 
     const llama_memory_context_ptr ctx_attn;
     const llama_memory_context_ptr ctx_recr;

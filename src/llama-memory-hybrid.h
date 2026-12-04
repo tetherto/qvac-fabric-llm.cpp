@@ -58,6 +58,8 @@ public:
 
     bool get_can_shift() const override;
 
+    bool get_any_seqs() const override;
+
     bool get_ragged() const override;
 
     void clear(bool data) override;

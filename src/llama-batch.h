@@ -97,6 +97,17 @@ struct llama_ubatch {
     std::shared_ptr<data_t> data;
 };
 
+// Rows of a ubatch that an attention cache with one stream per sequence takes as one block: sequence sets that follow
+// each other in the ubatch with the same number of tokens and sequence ids that increase by one. The ubatch of a
+// segment points into the ubatch it was cut from, which has to outlive it.
+struct llama_ubatch_segment {
+    uint32_t     i_token; // first row of the segment in the ubatch
+    llama_ubatch ubatch;  // the rows of the segment as an equal-split ubatch
+};
+
+// the segments of a ubatch in the order of its rows; every sequence set has to hold a single sequence id
+std::vector<llama_ubatch_segment> llama_ubatch_split_segments(const llama_ubatch & ubatch);
+
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
 #define ASSERT_EMBD_OR_TOKEN(ubatch) GGML_ASSERT(!(ubatch).is_mixed() && "mixed token/embd ubatch is not supported here")
 
@@ -198,7 +209,8 @@ public:
     // make ubatches of equal-length sequences sets
     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
+    // n_seqs_max: most sequence sets the ubatch takes
+    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_seqs_max = UINT32_MAX);
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // with set_pack_full_seqs: every unused sequence set, when they have one length and fit n_ubatch together (taken
@@ -211,7 +223,8 @@ public:
 
     // up to n_ubatch tokens of non-overlapping sequence sets of any lengths, the tokens of each set
     // contiguous and in order. a ragged ubatch unless all sets have the same length
-    llama_ubatch split_ragged(uint32_t n_ubatch);
+    // n_keep_tail: a sequence that does not fit leaves at least so many tokens for the next ubatch
+    llama_ubatch split_ragged(uint32_t n_ubatch, uint32_t n_seqs_max = UINT32_MAX, uint32_t n_keep_tail = 0);
 
     // a helper method for creating a well-defined ubatch of tokens
     // ragged: shaped like a ragged ubatch (seq_off, not equal), for reserving the graphs of ragged ubatches
@@ -290,6 +303,8 @@ private:
     bool pack_full_seqs = false;
 
     uint32_t count_unused(const idx_vec_t & idxs) const;
+
+    idx_vec_t take_unused(const idx_vec_t & seq_idxs, uint32_t n_take);
 
     // the unused tokens are whole sequence sets of one length that fit n_ubatch together
     bool unused_seqs_fit(uint32_t n_ubatch) const;

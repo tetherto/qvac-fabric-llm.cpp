@@ -2998,6 +2998,15 @@ void llama_context::output_reorder() {
 // graph
 //
 
+// The attention of one more segment costs a looped model more than a node per tensor, as it visits a layer several
+// times: 912 nodes over 744 tensors for Inkling-2-Mini.
+static constexpr uint32_t LLAMA_SEGMENT_NODES_PER_TENSOR = 4;
+
+uint32_t llama_context::graph_segment_nodes() const {
+    const uint32_t n_segments = memory ? memory->get_n_segments_max() : 1;
+    return (n_segments - 1) * LLAMA_SEGMENT_NODES_PER_TENSOR * model.n_tensors();
+}
+
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     uint32_t res;
     if (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_GLM5_NEXT) {
@@ -3035,6 +3044,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             res += lora->get_n_nodes();
         }
     }
+
+    res += graph_segment_nodes();
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
@@ -5341,6 +5352,14 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+bool llama_memory_takes_any_seqs(llama_memory_t mem) {
+    return mem != nullptr && mem->get_any_seqs();
+}
+
+bool llama_memory_takes_any_lengths(llama_memory_t mem) {
+    return mem != nullptr && mem->get_ragged();
 }
 
 // llama state API

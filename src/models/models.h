@@ -2570,7 +2570,14 @@ struct llama_model_inkling2 : public llama_model_base {
         // the convolution of a ragged ubatch (llama_ubatch::seq_off): its causal part and its input-dependent taps
         ggml_tensor * convolve_ragged(ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * past, ggml_tensor * state,
                 llm_graph_input_rs * inp, int64_t offset);
-        ggml_tensor * convolve_ragged_taps(ggml_tensor * cur, ggml_tensor * dynamic, ggml_tensor * past);
+        ggml_tensor * convolve_ragged_taps(ggml_tensor * cur, ggml_tensor * dynamic, ggml_tensor * inputs);
+        ggml_tensor * conv_ragged_inputs(ggml_tensor * cur, ggml_tensor * past);
+        void store_conv_ragged_snapshots(ggml_tensor * inputs, ggml_tensor * state, llm_graph_input_rs * inp, int64_t offset);
+
+        // I32 [(n_conv - 1)*(n_rs_seq + 1)*n_seqs] of a ragged ubatch with rollback: the columns of the conv states
+        // of every rollback slot of every sequence, see store_conv_ragged_snapshots
+        ggml_tensor * conv_snapshot_columns = nullptr;
+        ggml_tensor * build_conv_snapshot_columns();
 
         // I32 [n_tokens, n_conv - 1] of a ragged ubatch: for each lag the column that holds the conv input that many
         // tokens before each token, in [past states of all sequences | tokens], see convolve_ragged_taps

@@ -775,14 +775,26 @@ public:
 // gathered by distance lines up with the mask
 class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
 public:
+    // The attention inputs of the rows [i_token, i_token + n_tokens) of the ubatch: all of it, or one segment of a
+    // segmented memory (llama_memory_hybrid_iswa::segmented), whose K/V views start at the stream of seq_id.
+    struct segment {
+        std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
+
+        // distance from the token to the cell, extent for the empty, future and more distant cells
+        ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_tokens]
+        ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_tokens]
+
+        int64_t      i_token  = 0;
+        int64_t      n_tokens = 0;
+        llama_seq_id seq_id   = 0;
+    };
+
     llm_graph_input_mem_hybrid_iswa_rel(
             const llama_cparams & cparams,
-            std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn,
-            std::unique_ptr<llm_graph_input_rs>          inp_rs,
-            const llama_memory_hybrid_iswa_context *     mctx,
+            std::unique_ptr<llm_graph_input_rs>      inp_rs,
+            const llama_memory_hybrid_iswa_context * mctx,
             uint32_t extent,
             uint32_t extent_swa) :
-        inp_attn(std::move(inp_attn)),
         inp_rs(std::move(inp_rs)),
         extent(extent),
         extent_swa(extent_swa),
@@ -794,15 +806,11 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
-    std::unique_ptr<llm_graph_input_rs>          inp_rs;
+    std::vector<segment>                segments;
+    std::unique_ptr<llm_graph_input_rs> inp_rs;
 
-    llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
+    llm_graph_input_attn_kv_iswa * get_attn() const { return segments[0].inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
-
-    // distance from the token to the cell, extent for the empty, future and more distant cells
-    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
-    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
     const uint32_t extent;
     const uint32_t extent_swa;
@@ -810,6 +818,11 @@ public:
     const llama_cparams cparams;
 
     const llama_memory_hybrid_iswa_context * mctx;
+
+private:
+    void set_segment_input(const segment & seg, const llama_kv_cache_iswa_context * attn_ctx, const llama_ubatch * ubatch) const;
+    bool can_reuse_segment(const segment & seg, const llama_kv_cache_iswa_context * attn_ctx, const llama_ubatch & ubatch,
+            bool is_segment, const llama_cparams & cparams) const;
 };
 
 class llm_graph_input_sampling : public llm_graph_input_i {
@@ -1536,6 +1549,25 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
 
     // extent, extent_swa: the distance that the bias tables of the full and the SWA layers stop at
+    llm_graph_input_mem_hybrid_iswa_rel::segment build_inp_mem_hybrid_iswa_rel_segment(
+            const llama_kv_cache_iswa_context * attn_ctx,
+            const llama_ubatch & ubatch_seg,
+            uint32_t i_token) const;
+
+    // the attention of the rows of one segment
+    ggml_tensor * build_attn_segment(
+            const llm_graph_input_mem_hybrid_iswa_rel::segment & seg,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * wo_s,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * table,
+            ggml_tensor * sinks,
+                float     kq_scale,
+                int       il) const;
+
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
             uint32_t extent_swa) const;
