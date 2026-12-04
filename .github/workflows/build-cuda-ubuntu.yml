@@ -232,3 +232,17 @@ jobs:
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
           save: true
+
+      # QVAC divergence from upstream: the container runs as root on a self-hosted runner that keeps
+      # its workspace, so hand the files back to the runner's user, or the next job on this runner
+      # cannot clean the checkout (EACCES on .ccache and on the checked out files)
+      - name: Restore workspace ownership
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          owner=$(stat -c '%u:%g' "$(dirname "$GITHUB_WORKSPACE")")
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$RUNNER_TOOL_CACHE"; do
+            if [ -d "$dir" ]; then
+              chown -R "$owner" "$dir"
+            fi
+          done
