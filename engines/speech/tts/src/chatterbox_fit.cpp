@@ -311,5 +311,59 @@ FitResult fit_params(const FitOptions & opts) {
     return r;
 }
 
+namespace detail {
+
+coreml_memory_projection project_coreml_memory(const FitOptions & fit, int speech_tokens) {
+    coreml_memory_projection p;
+    coreml_fit_route route;
+    try {
+        route = coreml_route_for_fit(fit.s3gen_gguf_path, fit.coreml);
+    } catch (const std::invalid_argument &) {
+        return p;
+    }
+    p.generate = route.route == "generate";
+    if (!p.generate) return p;
+    p.coreml_bytes = route.envelope_bytes;
+    if (!fit.t3_gguf_path.empty()) {
+        // fit_params' own requirement (its verdict compares the same sum).
+        FitOptions plain = fit;
+        plain.coreml.memory_budget_bytes.reset();
+        const FitResult r = fit_params(plain);
+        if (r.status == FitStatus::Error) return p;
+        uint64_t required = sat_add(r.device.total_bytes, fit.margin_bytes);
+        if (r.device_shares_host_memory) required = sat_add(required, r.host_bytes);
+        p.ggml_bytes = required;
+        p.device_free = r.device_free_bytes;
+        p.assessed = true;
+        return p;
+    }
+    if (speech_tokens <= 0) return p;
+    if (!fit.backends_dir.empty()) ::tts_cpp::detail::set_backends_directory(fit.backends_dir);
+    s3gen_fit_measure sm;
+    std::string error;
+    if (!s3gen_measure_fit(fit.s3gen_gguf_path, fit.n_gpu_layers, fit.backend, speech_tokens, sm, &error)) return p;
+    uint64_t required = sat_add(sat_add(sm.weights_bytes, sm.device_compute_bytes), fit.margin_bytes);
+    if (sm.shares_host_memory) {
+        uint64_t host = sat_add(sat_add(sm.host_compute_bytes, sm.host_arena_bytes), sm.host_slab_bytes);
+        host = sat_add(host, sat_mul((uint64_t) sm.T_mel * 480, sizeof(float)));  // the output PCM
+        required = sat_add(required, host);
+    }
+    p.ggml_bytes = required;
+    p.device_free = sm.device_free_bytes;
+    p.assessed = true;
+    return p;
+}
+
+bool coreml_memory_degrades(const FitOptions & fit, int speech_tokens) {
+    if (!fit.coreml.memory_budget_bytes) return false;
+    const coreml_memory_projection p = project_coreml_memory(fit, speech_tokens);
+    if (!p.assessed || !p.generate) return false;
+    return ::tts_cpp::detail::decide_coreml_fit(p.ggml_bytes, p.coreml_bytes, true, p.device_free,
+                                                fit.coreml.memory_budget_bytes)
+        .degraded;
+}
+
+}  // namespace detail
+
 }  // namespace chatterbox
 }  // namespace tts_cpp

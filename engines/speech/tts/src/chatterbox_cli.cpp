@@ -61,6 +61,7 @@
 #include "voice_controls_cli.h"
 #include "chatterbox_cli_coreml.h"
 #include "chatterbox_coreml.h"
+#include "chatterbox_fit_internal.h"
 #include "chatterbox_t3_internal.h"
 #include "t3_alignment_analyzer.h"
 #include "t3_mtl.h"
@@ -1316,6 +1317,30 @@ int tts_cpp_cli_main(int argc, char ** argv) {
         // they are (cli_coreml_set::bind); with --coreml-wait construct the
         // wait comes after that load, before any S3Gen call.
         tts_cpp::chatterbox::detail::apply_cli_coreml_defaults(params.coreml);
+        // Fit's memory-degrade, as the Engine applies it, before any slot is
+        // made: with --coreml-memory-budget-mib on a generated route whose
+        // Core ML-inclusive projection exceeds the budget while the ggml one
+        // fits it, Core ML is off (use = off) and every S3Gen stage runs on
+        // ggml. Without --model (speech tokens alone) the projection is the
+        // one S3Gen call on those tokens.
+        if (params.coreml.memory_budget_bytes && !params.s3gen_gguf.empty()) {
+            tts_cpp::chatterbox::FitOptions fit;
+            fit.t3_gguf_path = params.model;
+            fit.s3gen_gguf_path = params.s3gen_gguf;
+            fit.n_gpu_layers = params.n_gpu_layers;
+            fit.n_ctx = params.n_ctx;
+            fit.kv_cache_type = params.kv_cache_type;
+            fit.backend = params.backend;
+            fit.n_predict = params.n_predict;
+            fit.coreml = params.coreml;
+            const bool tokens_only = params.model.empty() && !params.tokens_file.empty();
+            const int speech_tokens = tokens_only ? (int) read_token_file(params.tokens_file).size() : -1;
+            if (tts_cpp::chatterbox::detail::coreml_memory_degrades(fit, speech_tokens)) {
+                params.coreml.use = tts_cpp::CoremlOptions::Use::off;
+                fprintf(stderr, "chatterbox: memory-degrade: the Core ML memory budget fits only the ggml "
+                                "projection; every S3Gen stage runs on ggml\n");
+            }
+        }
         tts_cpp::chatterbox::detail::coreml_test().load_delay_ms = params.coreml_slow_load_ms;
         tts_cpp::chatterbox::detail::coreml_test().fail_stage = params.coreml_fail_stage;
         cli_coreml_set coreml_set;

@@ -668,7 +668,8 @@ jobs:
       #   until all 15 are ready is printed), then each stage's parity
       #   against ggml on the generated sidecars: encoder mu cosine > 0.9999,
       #   CFM mel > 0.999, HiFT waveform > 0.995, all three mel > 0.999;
-      # - tts-cli with --coreml-wait construct on the generated route.
+      # - tts-cli with --coreml-wait construct on the generated route, and
+      #   near the --coreml-memory-budget-mib that degrades it to ggml.
       # The binaries run directly; a skip (77) fails the step.
       - name: Test (Core ML Chatterbox generated sidecars, staged Turbo and Multilingual)
         id: chatterbox-generated
@@ -749,6 +750,35 @@ jobs:
           grep -q '\[hift_decode\].*(coreml-' "$cli/tokens.log"
           python3 -c "import json,sys; c=json.load(open(sys.argv[1]))['construction']; sys.exit(0 if c['success'] else 1)" \
             "$cli/tokens-status.json"
+          # tts-cli near the memory budget: a --coreml-memory-budget-mib
+          # halfway between the ggml and the Core ML-inclusive projections
+          # (computed by the test binary from fit's own projection) makes
+          # every S3Gen stage run on ggml and no slot exist, with T3 and on
+          # speech tokens alone.
+          degraded() {
+            grep 'memory-degrade' "$1"
+            grep '\[hift_decode\]' "$1"
+            grep -q '\[hift_decode\].*(ggml)' "$1"
+            if grep -q '(coreml-' "$1"; then return 1; fi
+            python3 -c "import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if not s.get('stages') else 1)" "$2"
+          }
+          t3=chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf
+          budget=$(./build/test-chatterbox-coreml-generated --degrade-budget "$cli/g/chatterbox-s3gen-q8_0.gguf" \
+            --t3 "$t3" --cache-dir "$cli/cache" | sed -n 's/^budget_mib=//p')
+          echo "T3 + S3Gen budget: $budget MiB"
+          ./build/tts-cli --model "$t3" --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --n-gpu-layers 99 --seed 42 \
+            --text "The morning train arrived beside the quiet river." --out "$cli/degraded.wav" --verbose \
+            --coreml-cache-dir "$cli/cache" --coreml-memory-budget-mib "$budget" \
+            --coreml-status-json "$cli/degraded-status.json" 2> "$cli/degraded.log"
+          degraded "$cli/degraded.log" "$cli/degraded-status.json"
+          budget=$(./build/test-chatterbox-coreml-generated --degrade-budget "$cli/g/chatterbox-s3gen-q8_0.gguf" \
+            --tokens "$cli/tokens.txt" --cache-dir "$cli/cache" | sed -n 's/^budget_mib=//p')
+          echo "S3Gen-only budget: $budget MiB"
+          ./build/tts-cli --s3gen-gguf "$cli/g/chatterbox-s3gen-q8_0.gguf" --tokens-file "$cli/tokens.txt" \
+            --n-gpu-layers 99 --seed 42 --out "$cli/degraded-tokens.wav" --verbose \
+            --coreml-cache-dir "$cli/cache" --coreml-memory-budget-mib "$budget" \
+            --coreml-status-json "$cli/degraded-tokens-status.json" 2> "$cli/degraded-tokens.log"
+          degraded "$cli/degraded-tokens.log" "$cli/degraded-tokens-status.json"
           rm -rf "$cli"
 
       # The memory validation behind the Chatterbox templates' memory

@@ -14,6 +14,7 @@
 
 #include "backend_selection.h"
 #include "chatterbox_coreml.h"
+#include "chatterbox_fit_internal.h"
 #include "chatterbox_t3_internal.h"
 #include "gpt2_bpe.h"
 #include "mtl_tokenizer.h"
@@ -147,7 +148,7 @@ struct Engine::Impl {
             fit.n_predict = opts.n_predict;
             fit.coreml = coreml;
             detail::coreml_test().trace("engine fit probe");
-            if (fit_params(fit).coreml.disabled_reason == "memory") coreml.use = CoremlOptions::Use::off;
+            if (detail::coreml_memory_degrades(fit)) coreml.use = CoremlOptions::Use::off;
         }
 
         // Note: we deliberately do NOT call ggml_log_set here.  The

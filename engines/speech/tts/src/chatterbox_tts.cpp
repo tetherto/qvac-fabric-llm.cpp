@@ -3701,6 +3701,13 @@ bool s3gen_measure_fit(const std::string & gguf_path, int n_gpu_layers,
         out.weights_bytes = weights;
         out.meanflow      = m.meanflow;
         out.on_cpu        = ::tts_cpp::detail::backend_is_cpu(m.backend);
+        out.shares_host_memory = ::tts_cpp::detail::backend_shares_host_memory(m.backend);
+        {
+            size_t free_b = 0, total_b = 0;
+            ::tts_cpp::detail::backend_memory(m.backend, free_b, total_b);
+            out.device_free_bytes  = free_b;
+            out.device_total_bytes = total_b;
+        }
 
         // Workload shapes, exactly as s3gen_synthesize_to_wav derives them on
         // the batch path (finalize=true appends 3 lookahead-silence tokens).

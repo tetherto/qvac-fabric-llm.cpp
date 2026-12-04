@@ -136,6 +136,8 @@ inline const char * cli_coreml_usage() {
            "                          QVAC_COREML_CACHE_DIR)\n"
            "  --coreml-memory-budget-mib N  the memory fit was assessed against: a generated\n"
            "                          route that only fits without Core ML runs on ggml\n"
+           "                          (tts-cli: T3 and S3Gen, or the one S3Gen call of\n"
+           "                          --tokens-file without --model)\n"
            "  --coreml-ignore-prebuilt  Development: plan every stage as if no prebuilt\n"
            "                          sidecar sat next to the S3Gen GGUF (the generated\n"
            "                          route, for benchmarks)\n";

@@ -15,8 +15,13 @@
 //       (or the OS) reports why; every template's OS floor is 15.7; the
 //       encoder matches only the reference layer-norm epsilon; a set is
 //       bound to the S3Gen load (a failed load ends its construction, a
-//       retargeted symlink keeps the loaded file, replaced weights make a
-//       new shared set); and a resource load failure keeps the artifact.
+//       retargeted symlink keeps the loaded file for generation and the
+//       template match, replaced weights make a new shared set, a refused
+//       match is planned again once a matching GGUF is loaded, a plan made
+//       before its path was reloaded from other weights runs its generated
+//       stages on ggml); a resource load failure keeps the artifact; a
+//       slot's first demand adopts its cached artifact; the status follows
+//       the 15.7 floor; and fit's JSON leaves unassessed verdicts null.
 //   test-chatterbox-coreml-generated --generated S3GEN.gguf [--t3 T3.gguf]
 //       Every encoder, CFM and HiFT function generated from the GGUF alone
 //       (no adjacent sidecar) into a fresh cache directory, with prewarm all
@@ -38,10 +43,22 @@
 //       templates' charges (memory_schedule.h), and one `memory report:`
 //       JSON line records the measurements.
 //
+//   test-chatterbox-coreml-generated --degrade-budget S3GEN.gguf (--t3 T3.gguf | --tokens FILE) [--cache-dir DIR]
+//       Prints "budget_mib=N", halfway between fit's ggml projection and the
+//       Core ML-inclusive one (with T3, or the one S3Gen call on the speech
+//       tokens in FILE), after checking that it degrades and that a budget
+//       above both does not: the budget CI gives tts-cli.
+//   test-chatterbox-coreml-generated --warm-calls S3GEN.gguf --cache-dir DIR [--calls N] [--speech-tokens T]
+//                                    [--ignore-prebuilt]
+//       In-memory-ready timing: every function of the GGUF's route ready
+//       (prewarm all, wait construct), then a warm-up and N timed S3Gen calls
+//       in this process, each printing its stages' times and backends.
+//
 // The device modes report a skip (77) without Core ML, the generator or
 // macOS 15.7.
 
 #include "chatterbox_coreml.h"
+#include "chatterbox_fit_internal.h"
 #include "coreml_sidecar_path.h"
 #include "npy.h"
 #include "test_env_portable.h"
@@ -740,7 +757,8 @@ void plan_bound_to_weights(const std::string & twin) {
     fs::copy_file(twin, a);
     fs::copy_file(twin, b);
     const fs::path cache = scratch.path / "cache";
-    const std::optional<primed> p = prime_cache(a.string(), generated_template(twin, cb::s3gen_stage::hift, cache), cache);
+    const std::string hift_id = generated_template(twin, cb::s3gen_stage::hift, cache);
+    const std::optional<primed> p = prime_cache(a.string(), hift_id, cache);
     require(p.has_value(), "a published HiFT artifact");
     mark_loaded(a.string());  // Engine A's load
     cb::coreml_test().placeholder_models = true;
@@ -909,9 +927,11 @@ void fit_json_error_unassessed(const std::string & twin) {
     std::ifstream in(out);
     const Json j = Json::parse(in, nullptr, false);
     const bool ok = !j.is_discarded() && rc == 2 && j.at("status") == 2 && j.at("fits") == false &&
-                    j.at("reason") == "coreml-memory-estimate-unavailable" && j.at("coreml").at("route") == "prebuilt" &&
-                    j.at("coreml").at("fits").is_null() && j.at("ggmlOnly").at("fits").is_null();
-    check(ok, "fit JSON on an error: status 2 and both component verdicts null: " + (j.is_discarded() ? "?" : j.dump()));
+                    j.at("reason") == "coreml-memory-estimate-unavailable" &&
+                    j.at("coreml").at("route") == "prebuilt" && j.at("coreml").at("fits").is_null() &&
+                    j.at("ggmlOnly").at("fits").is_null();
+    check(ok, "fit JSON on an error: status 2 and both component verdicts null: " +
+                  (j.is_discarded() ? std::string("?") : j.dump()));
 }
 
 // A resource failure of a load (the framework's interrupted XPC connection)
@@ -1614,10 +1634,101 @@ int memory_schedule(const std::string & gguf, const fs::path & cache, bool prewa
 
 } // namespace
 
+#if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
+// --warm-calls: in-memory-ready S3Gen timing. Loads the S3Gen weights,
+// readies every sidecar function of the GGUF's route (prewarm all, wait
+// construct: generated from the GGUF into DIR, or the prebuilt ones next to
+// it; --ignore-prebuilt plans the generated route beside them), then makes
+// one warm-up call and `calls` timed S3Gen calls of `tokens` speech tokens in
+// this process, verbose, so every call prints its stages' times and backends.
+// Each call ends with a line "[call i] ms=... backend=...".
+int warm_calls(const std::string & gguf, const std::string & cache, int calls, int tokens, bool ignore_prebuilt) {
+    if (auto skip = skip_unless_generation()) return *skip;
+    cb::coreml_test().ignore_prebuilt = ignore_prebuilt;
+    require(s3gen_preload(gguf, 99, "") == 0, "S3Gen preload");
+    CoremlOptions o;
+    o.cache_dir = cache;
+    o.prewarm = CoremlOptions::Prewarm::all;
+    o.wait = CoremlOptions::Wait::construct;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto set = cb::s3gen_sidecars::get(gguf, o);
+    require(set != nullptr, "a sidecar set");
+    set->start_construction();
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    int ready = 0, slots = 0;
+    std::map<std::string, int> routes;
+    for (const Json & st : Json::parse(set->status_json()).at("stages")) {
+        ++slots;
+        ready += st.at("state") == "ready" ? 1 : 0;
+        ++routes[st.at("route").get<std::string>()];
+    }
+    std::string route_text;
+    for (const auto & [r, n] : routes) route_text += r + "=" + std::to_string(n) + " ";
+    std::fprintf(stderr, "[ready] %d of %d functions ready %.1f s after construction; routes %s\n", ready, slots, secs,
+                 route_text.c_str());
+    require(ready == slots && slots == 15, "every function ready before the timed calls");
+    const std::vector<int32_t> speech = fixture_tokens(tokens);
+    for (int i = -1; i < calls; ++i) {
+        s3gen_synthesize_opts opts;
+        opts.s3gen_gguf_path = gguf;
+        opts.n_gpu_layers = 99;
+        opts.seed = 42;
+        opts.coreml = o;
+        opts.verbose = true;
+        std::vector<float> wav;
+        std::string backend;
+        opts.pcm_out = &wav;
+        opts.s3gen_backend_out = &backend;
+        const auto c0 = std::chrono::steady_clock::now();
+        require(s3gen_synthesize_to_wav(speech, opts) == 0, "s3gen_synthesize_to_wav failed");
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        std::fprintf(stderr, "[call %d] ms=%.1f backend=%s samples=%zu\n", i, ms, backend.c_str(), wav.size());
+    }
+    set.reset();
+    s3gen_unload();
+    return 0;
+}
+
+// --degrade-budget: the budget (MiB) halfway between the ggml projection
+// and the Core ML-inclusive one, which fit's memory-degrade turns into
+// ggml, for tts-cli as it runs: with --t3 the T3 and S3Gen pair, else the
+// one S3Gen call on --tokens FILE (speech tokens alone). Checks that the
+// budget degrades and that one above the Core ML-inclusive projection does
+// not, then prints "budget_mib=N".
+int degrade_budget(const std::string & s3gen, const std::string & t3, const std::string & tokens_file,
+                   const std::string & cache) {
+    tts_cpp::chatterbox::FitOptions fit;
+    fit.t3_gguf_path = t3;
+    fit.s3gen_gguf_path = s3gen;
+    fit.n_gpu_layers = 99;
+    fit.coreml.cache_dir = cache;
+    int tokens = -1;
+    if (t3.empty()) {
+        std::ifstream in(tokens_file);
+        tokens = 0;
+        for (long v; in >> v;) ++tokens;
+    }
+    const cb::coreml_memory_projection p = cb::project_coreml_memory(fit, tokens);
+    require(p.assessed && p.generate && p.coreml_bytes > 0, "a projection of the generated route");
+    const uint64_t budget_mib = (p.ggml_bytes + p.coreml_bytes / 2) >> 20;
+    require(p.ggml_bytes + p.coreml_bytes <= p.device_free, "this host fits the Core ML-inclusive projection");
+    fit.coreml.memory_budget_bytes = (int64_t) (budget_mib << 20);
+    require(cb::coreml_memory_degrades(fit, tokens), "the halfway budget degrades");
+    fit.coreml.memory_budget_bytes = (int64_t) (p.ggml_bytes + p.coreml_bytes + (64ull << 20));
+    require(!cb::coreml_memory_degrades(fit, tokens), "a budget above both projections keeps Core ML");
+    std::fprintf(stderr, "ggml %.1f MiB, Core ML %.1f MiB, free %.1f MiB\n", mib(p.ggml_bytes), mib(p.coreml_bytes),
+                 mib(p.device_free));
+    std::printf("budget_mib=%llu\n", (unsigned long long) budget_mib);
+    return 0;
+}
+#endif
+
 int main(int argc, char ** argv) {
     try {
         std::vector<std::string> twins;
-        std::string generated, t3, memory_dir, memory_gguf;
+        std::string generated, t3, memory_dir, memory_gguf, degrade, tokens_file, cache_dir, warm;
+        int calls = 5, warm_tokens = 200;
+        bool ignore_prebuilt = false;
         bool prewarm_all = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
@@ -1629,9 +1740,41 @@ int main(int argc, char ** argv) {
                 memory_gguf = argv[++i];
             } else if (a == "--prewarm" && i + 1 < argc) {
                 prewarm_all = std::string(argv[++i]) == "all";
+            } else if (a == "--degrade-budget" && i + 1 < argc) {
+                degrade = argv[++i];
+            } else if (a == "--tokens" && i + 1 < argc) {
+                tokens_file = argv[++i];
+            } else if (a == "--cache-dir" && i + 1 < argc) {
+                cache_dir = argv[++i];
+            } else if (a == "--warm-calls" && i + 1 < argc) {
+                warm = argv[++i];
+            } else if (a == "--calls" && i + 1 < argc) {
+                calls = std::atoi(argv[++i]);
+            } else if (a == "--speech-tokens" && i + 1 < argc) {
+                warm_tokens = std::atoi(argv[++i]);
+            } else if (a == "--ignore-prebuilt") {
+                ignore_prebuilt = true;
             } else {
                 throw std::runtime_error("unknown argument " + a);
             }
+        }
+        if (!warm.empty()) {
+#if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
+            unset_coreml_env();
+            return warm_calls(warm, cache_dir, calls, warm_tokens, ignore_prebuilt);
+#else
+            std::puts("SKIP: built without TTS_CPP_COREML");
+            return SKIP;
+#endif
+        }
+        if (!degrade.empty()) {
+#if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
+            unset_coreml_env();
+            return degrade_budget(degrade, t3, tokens_file, cache_dir);
+#else
+            std::puts("SKIP: built without TTS_CPP_COREML");
+            return SKIP;
+#endif
         }
         if (!generated.empty() || !memory_dir.empty()) {
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
