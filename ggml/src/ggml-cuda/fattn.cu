@@ -1306,10 +1306,12 @@ static fattn_compact_shape fattn_compact_shape_of(const ggml_tensor * dst) {
     return shape;
 }
 
-// the mask is scanned for a window given by the caller, or for a causal batch large enough to gain from prefixes;
-// the kernel variant skips the cells after a prefix itself
+// the mask is scanned for a window given by the caller, or for a batch that the caller calls causal
+// (ggml_flash_attn_ext_set_causal_prefix) and that is large enough to gain from prefixes; the kernel variant skips
+// the cells after a prefix itself
 static bool fattn_compact_scans(const ggml_tensor * dst, const fattn_compact_shape & shape) {
-    return fattn_compact_has_window(dst, shape.n_kv) || (!fattn_kernel_bias_applies(dst) && fattn_prefix_can_gain(shape));
+    const bool prefixes = ggml_flash_attn_ext_has_causal_prefix(dst) && !fattn_kernel_bias_applies(dst) && fattn_prefix_can_gain(shape);
+    return fattn_compact_has_window(dst, shape.n_kv) || prefixes;
 }
 
 bool ggml_cuda_flash_attn_ext_reads_back(const ggml_tensor * dst) {
@@ -1436,6 +1438,7 @@ static bool ggml_cuda_flash_attn_ext_compact_indexed_bias(ggml_backend_cuda_cont
     ggml_cuda_pool_alloc<int32_t> flags(ctx.pool(), (size_t) shape.n_chunks*shape.n_kv);
     ggml_cuda_pool_alloc<int32_t> counts_dev(ctx.pool(), 2*shape.n_chunks);
     const std::vector<int32_t> counts = fattn_compact_scan(ctx, dst->src[3], shape, flags.get(), counts_dev.get());
+    ++ctx.fattn_scan_count;
     shape.n_cap = has_window ? fattn_compact_capacity(counts, shape, { kernel_bias, kernel_view }) : 0;
     if (shape.n_cap == 0) {
         const std::vector<int> lengths = fattn_prefix_lengths(counts, shape);
