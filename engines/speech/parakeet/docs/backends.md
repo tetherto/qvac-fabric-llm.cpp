@@ -1005,15 +1005,15 @@ ggml-only run of the same passes:
 | Host | Runs | Peak increment | Prepare | Load and warm | Resident step | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 22 | 62.5-108.9 MiB | 72.8-82.5 MiB | 36.5-90.3 MiB | 0.0-108.9 MiB | 252.1-674.2 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 330 | 49.7-106.8 MiB | 63.1-103.0 MiB | 31.0-96.3 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 332 | 49.7-106.8 MiB | 63.1-103.0 MiB | 31.0-96.9 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
 
-The M4 Max row is every CI run of the current tool (330 runs). Each constant
-is 1.25 times the largest value over the 352 runs, rounded up to 1 MiB:
+The M4 Max row is every CI run of the current tool (332 runs). Each constant
+is 1.25 times the largest value over the 354 runs, rounded up to 1 MiB:
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
 | prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 103.0 MiB (M4 Max) | 129 MiB |
-| `load_peak_bytes.cpu_and_ane` | 96.3 MiB (M4 Max) | 121 MiB |
+| `load_peak_bytes.cpu_and_ane` | 96.9 MiB (M4 Max) | 122 MiB |
 | resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 137 MiB |
 | `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1237 MiB |
 
@@ -1024,7 +1024,7 @@ margin are unchanged.
 
 Fit charges the capacity 137 + 129 = 266 MiB, against a largest measured
 peak increment of 108.9 MiB. As with Nemotron, a load sometimes stays mostly
-resident: in 3 of 22 runs on the M2 and 20 of 330 on the M4 Max the load
+resident: in 3 of 22 runs on the M2 and 20 of 332 on the M4 Max the load
 grew the footprint by 83-96 MiB and the step to the settled footprint was
 89-109 MiB. The
 schedule checker accepts only runs from the current tool, which report no
