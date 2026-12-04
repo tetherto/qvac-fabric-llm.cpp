@@ -62,6 +62,7 @@ set(${TARGET}_HEADERS
     base64.hpp
     chat-auto-parser.h
     chat-peg-parser.h
+    chat-tts-norm.h
     chat.h
     common.h
     console.h
@@ -69,6 +70,7 @@ set(${TARGET}_HEADERS
     download.h
     finetune.h
     fit.h   # qvac: declarations for the fit helpers (memory_breakdown_print, get_device_memory_data)
+    file-lock.h    
     hf-cache.h
     http.h
     imatrix-loader.h
@@ -110,11 +112,13 @@ add_library(${TARGET} STATIC
     chat-auto-parser-helpers.cpp
     chat-diff-analyzer.cpp
     chat-peg-parser.cpp
+    chat-tts-norm.cpp
     chat.cpp
     common.cpp
     console.cpp
     debug.cpp
     download.cpp
+    file-lock.cpp
     finetune.cpp
     fit.cpp
     hf-cache.cpp
@@ -204,6 +208,11 @@ if (LLAMA_LLGUIDANCE)
     if (WIN32)
         target_link_libraries(${TARGET} PRIVATE ws2_32 userenv ntdll bcrypt)
     endif()
+endif()
+
+if (CMAKE_SYSTEM_NAME MATCHES "AIX")
+    # AIX's flock() function comes from libbsd.a
+    target_link_libraries(${TARGET} PRIVATE -lbsd)
 endif()
 
 target_include_directories(

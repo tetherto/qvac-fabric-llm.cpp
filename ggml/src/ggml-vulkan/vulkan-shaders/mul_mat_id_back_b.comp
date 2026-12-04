@@ -82,7 +82,11 @@ void main() {
         float acc = 0.0;
 
         for (uint u = u0; u < u1; ++u) {
-            const uint e = uint(data_i[u + t*p.ids_nb1]);
+            const int32_t ei = data_i[u + t*p.ids_nb1];
+            if (ei < 0) {
+                continue; // unused slot (upstream mul_mat_id skips id < 0): zero gradient
+            }
+            const uint e = uint(ei);
             for (uint n = 0; n < p.N; ++n) {
                 const float g = data_g[n + u*p.g_nb1 + t*p.g_nb2];
                 acc += read_as(k, n, e) * g;

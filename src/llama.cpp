@@ -346,7 +346,6 @@ static std::pair<int, llama_model *> llama_model_load(llama_model_loader & ml, l
         model->t_start_us = tm.t_start_us;
 
         model->hparams.vocab_only = params.vocab_only;
-        model->hparams.no_alloc   = params.no_alloc;
 
         try {
             model->load_hparams(ml);
@@ -469,12 +468,6 @@ struct llama_model * llama_model_init_from_user(
                           params.load_mode, params.check_tensors, params.no_alloc,
                           params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
     return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, /*has_load_input*/ false, ml, /*file*/ nullptr, params);
-}
-// deprecated
-struct llama_model * llama_load_model_from_file(
-        const char * path_model,
-        struct llama_model_params params) {
-    return llama_model_load_from_file(path_model, params);
 }
 
 struct llama_model * llama_model_load_from_file(

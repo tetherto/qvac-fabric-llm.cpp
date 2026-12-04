@@ -11,7 +11,7 @@
 #endif
 
 #ifdef MMQ
-#extension GL_EXT_integer_dot_product : require
+#include "integer_dot.glsl"
 #extension GL_KHR_shader_subgroup_clustered : require
 
 #include "mul_mmq_shmem_types.glsl"
@@ -99,13 +99,13 @@ void main() {
     const uint32_t col_tid = (gl_LocalInvocationIndex % threads_per_rowgroup) / D_split;
 
     if (LIMIT_OCCUPANCY_SHMEM > 0) {
-        // This just exists to avoid the occupancy_limiter array getting optimized out
-        occupancy_limiter[tid] = vec4(tid);
-
+        // Runtime-dependent index, otherwise RADV forwards the store and drops the array
+        const uint32_t li = (gl_WorkGroupID.x * gl_WorkGroupSize.x + tid) % LIMIT_OCCUPANCY_SHMEM;
+        occupancy_limiter[li] = vec4(tid);
         barrier();
-
-        if (occupancy_limiter[tid] == vec4(99999.0)) {
-            data_ov4[0] = D_TYPEV4(occupancy_limiter[tid]);
+        const uint32_t lr = (li + 1) % LIMIT_OCCUPANCY_SHMEM;
+        if (occupancy_limiter[lr] == vec4(99999.0)) {
+            data_ov4[0] = D_TYPEV4(occupancy_limiter[lr]);
         }
     }
 
@@ -166,8 +166,6 @@ void main() {
 
     float Lf[rows_per_thread], Mf[rows_per_thread];
 
-    // Use -FLT_MAX/2 rather than -inf to reduce the possibility of NaNs, e.g. when computing Mold-M.
-    const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
 
     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
         Lf[r] = 0;
@@ -215,8 +213,8 @@ void main() {
                 // skip this block
                 continue;
             }
-            // Only load if the block is not all zeros
-            if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
+            // Only load if the block is not all zeros, or it has a bias to stage
+            if (mask_opt_bits != MASK_OPT_ALL_ZERO || USE_BIAS) {
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
@@ -225,14 +223,21 @@ void main() {
                     uint32_t c = (idx + tid) % Bc;
                     uint32_t r = (idx + tid) / Bc;
                     if (idx + tid < Bc * Br) {
-                        uint32_t kcol;
-                        bool kv_active = fa_kv_index(j * Bc + c, kcol);
-                        if (kv_active && (!nem1_bounds_check || i * Br + r < p.nem1)) {
-                            FLOAT_TYPE m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + kcol]);
+                        uint32_t mcol;
+                        bool m_active = fa_mask_index(j * Bc + c, mcol);
+                        if (m_active && (!nem1_bounds_check || i * Br + r < p.nem1)) {
+                            FLOAT_TYPE m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + mcol]);
+                            if (USE_BIAS) {
+                                m = FLOAT_TYPE(fa_add_bias(float(m), r, mcol));
+                            }
                             masksh[c * masksh_stride + r] = m;
                             max_mask = max(max_mask, float(m));
                         } else {
+#if defined(FLOAT16)
+                            masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT16_MAX) : FLOAT_TYPE(0);
+#else
                             masksh[c * masksh_stride + r] = USE_SPARSE ? FLOAT_TYPE(NEG_FLT_MAX_OVER_2) : FLOAT_TYPE(0);
+#endif
                         }
                     }
                 }
@@ -252,6 +257,10 @@ void main() {
             }
         }
 
+        if (USE_KV_ROWS) {
+            fa_kv_rows_tile(j);
+        }
+
         ACC_TYPE Sf[rows_per_thread][cols_per_thread];
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
@@ -268,7 +277,7 @@ void main() {
                 if (idx + gl_WorkGroupSize.x <= Bc * HSK / 4 || c < Bc) {
                     FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
                     uint32_t kcol;
-                    if (fa_kv_index(j * Bc + c, kcol)) {
+                    if (fa_kv_index_tile(j, c, kcol)) {
                         if (USE_DECODE_K) {
                             uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * d;
                             uint ib = coord / BLOCK_SIZE_K;
@@ -293,7 +302,7 @@ void main() {
                 if (idx + gl_WorkGroupSize.x <= quant_iters || c < Bc) {
                     const uint buf_ib = c * qf_stride + block;
                     uint32_t kcol;
-                    if (fa_kv_index(j * Bc + c, kcol)) {
+                    if (fa_kv_index_tile(j, c, kcol)) {
                         const uint global_ib = kcol * k_stride + block;
                         k_block_to_shmem(buf_ib, global_ib, iqs, k_offset);
                     } else {
@@ -317,7 +326,7 @@ void main() {
 
                 [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                     uint32_t kcol;
-                    bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol);
+                    bool kv_active = fa_kv_index_tile(j, c * cols_per_iter + col_tid, kcol);
                     if (!kv_active) {
                         continue;
                     }
@@ -345,7 +354,7 @@ void main() {
             // Avoids codebook LUT lookup in the inner loop entirely.
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 uint32_t kcol;
-                bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol);
+                bool kv_active = fa_kv_index_tile(j, c * cols_per_iter + col_tid, kcol);
                 if (!kv_active) {
                     continue;
                 }
@@ -381,7 +390,7 @@ void main() {
 #else
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 uint32_t kcol;
-                bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol);
+                bool kv_active = fa_kv_index_tile(j, c * cols_per_iter + col_tid, kcol);
                 if (!kv_active) {
                     continue;
                 }
@@ -412,7 +421,7 @@ void main() {
 
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
             uint32_t kcol;
-            if (!fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol)) {
+            if (!fa_kv_index_tile(j, c * cols_per_iter + col_tid, kcol)) {
                 continue;
             }
 
@@ -536,7 +545,7 @@ void main() {
                 }
                 [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                     uint32_t kv_col;
-                    if (!fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kv_col)) continue;
+                    if (!fa_kv_index_tile(j, c * cols_per_iter + col_tid, kv_col)) continue;
                     uint32_t k_block = kv_col * k_stride + qjl_block;
                     Sf[r][c] += ACC_TYPE(p.scale * qjl_correction_k(k_block, k_offset, proj_q_sum, proj_q_v4));
                 }
@@ -553,7 +562,7 @@ void main() {
             }
         }
 
-        if (MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO) {
+        if (MASK_ENABLE && (mask_opt_bits != MASK_OPT_ALL_ZERO || USE_BIAS)) {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     FLOAT_TYPE mvf = masksh[(c * cols_per_iter + col_tid) * masksh_stride + tile_row(r)];
@@ -597,7 +606,7 @@ void main() {
                 if (idx + gl_WorkGroupSize.x <= Bc * HSV / 4 || c < Bc) {
                     FLOAT_TYPEV4 V_Tf = FLOAT_TYPEV4(0);
                     uint32_t vcol;
-                    if (fa_kv_index(j * Bc + c, vcol)) {
+                    if (fa_kv_index_tile(j, c, vcol)) {
                         if (USE_DECODE_V) {
                             uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * d;
                             uint ib = coord / BLOCK_SIZE_V;
@@ -616,7 +625,7 @@ void main() {
 
         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
             uint32_t vcol;
-            bool kv_active = fa_kv_index(j * Bc + c * cols_per_iter + col_tid, vcol);
+            bool kv_active = fa_kv_index_tile(j, c * cols_per_iter + col_tid, vcol);
             if (!kv_active) {
                 continue;
             }

@@ -25,6 +25,7 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -214,6 +215,10 @@ void turbovec_force_batches_for_test(int enabled);
 int turbovec_layout_for_test(const ggml_vec_index_t * idx);
 bool turbovec_planes_for(int bits, int dim);
 void turbovec_force_planes_for_test(int mode, size_t min_vectors);
+int turbovec_stat_counts_match_for_test(int bits, int dim, int n_rows, uint32_t seed);
+int turbovec_stat_counts_current_for_test(const ggml_vec_index_t * idx);
+void turbovec_staged_caches_for_test(
+    const ggml_vec_index_t * idx, bool * planes, bool * packed_rows, size_t * sign_capacity);
 int64_t turbovec_seed_short_count_for_test(void);
 int64_t turbovec_batch_scan_count_for_test(void);
 size_t parallel_pool_threads_for_test(void);
@@ -4162,6 +4167,10 @@ void check_turbovec_mutation_cache_regression(int bits) {
         8,
         n_lists,
         replacement_id);
+    // The IVF build moved the rows into list order, so the blocks changed.
+    const uint64_t grouped_blocked_hash = turbovec_blocked_hash_for_test(tv);
+    CHECK(grouped_blocked_hash != 0);
+    CHECK(grouped_blocked_hash != final_blocked_hash);
 
     CHECK(ggml_vec_index_write(tv, final_path.c_str()) == GGML_VEC_INDEX_OK);
     const std::vector<uint8_t> final_bytes = read_file_bytes(final_path);
@@ -4170,7 +4179,7 @@ void check_turbovec_mutation_cache_regression(int bits) {
 
     auto * loaded = ggml_vec_index_load(final_path.c_str());
     CHECK(loaded != nullptr);
-    CHECK(turbovec_blocked_hash_for_test(loaded) == final_blocked_hash);
+    CHECK(turbovec_blocked_hash_for_test(loaded) == grouped_blocked_hash);
     CHECK(turbovec_rotation_hash_for_test(dim) == rotation_hash);
     check_search_contains(
         loaded,
@@ -6791,6 +6800,170 @@ void check_turbovec_1x_staged_wide_dims(int x86_rules) {
     turbovec_force_x86_rules_for_test(0);
 }
 
+// GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF: a load that would promote the
+// index leaves it unpromoted, with no packed rows or sign planes, writes the
+// same bytes as a plain load, and searches, adds and removes exactly like a
+// plain load followed by set_staged(0). set_staged(0) frees the sign planes
+// rather than keeping their capacity.
+void check_turbovec_1x_load_staged_off() {
+    // Planes from the first vector, so this small index promotes on load.
+    turbovec_force_planes_for_test(1, 1);
+    turbovec_force_vector_major_for_test(1);
+    constexpr int dim = 128;
+    constexpr int n = 2000;
+    constexpr int n_more = 64;
+    constexpr int n_removed = 16;
+    constexpr int k = 10;
+    constexpr int n_q = 3;
+    const std::vector<float> db = tv1x_rows(kTv1xSeedDb, n + n_more, dim);
+    const std::vector<uint64_t> ids = tv1x_ids(n + n_more);
+    const std::vector<float> queries = tv1x_rows(kTv1xSeedQuery, n_q, dim);
+    const std::string path =
+        (std::filesystem::temp_directory_path() / "ggml-vector-index-tv1x-load-staged-off.tvim").string();
+    auto caches = [](const ggml_vec_index_t * idx, bool & planes, bool & packed, size_t & sign) {
+        turbovec_staged_caches_for_test(idx, &planes, &packed, &sign);
+    };
+    auto search = [&](ggml_vec_index_t * idx, std::vector<float> & scores, std::vector<uint64_t> & out_ids) {
+        scores.assign(static_cast<size_t>(n_q * k), 0.0f);
+        out_ids.assign(scores.size(), 0);
+        CHECK(ggml_vec_index_search(idx, queries.data(), n_q, k, scores.data(), out_ids.data()) == GGML_VEC_INDEX_OK);
+    };
+    auto snapshot = [](ggml_vec_index_t * idx) {
+        uint8_t * raw = nullptr;
+        size_t size = 0;
+        CHECK(ggml_vec_index_to_bytes(idx, &raw, &size) == GGML_VEC_INDEX_OK);
+        std::vector<uint8_t> out(raw, raw + size);
+        ggml_vec_index_bytes_free(raw);
+        return out;
+    };
+    // Rows n.. are added after the load, then the first n_removed ids removed.
+    auto mutate = [&](ggml_vec_index_t * idx) {
+        CHECK(ggml_vec_index_add(idx, db.data() + static_cast<size_t>(n) * dim, n_more, ids.data() + n) ==
+              GGML_VEC_INDEX_OK);
+        for (int i = 0; i < n_removed; ++i) {
+            CHECK(ggml_vec_index_remove(idx, ids[static_cast<size_t>(i)]) == GGML_VEC_INDEX_OK);
+        }
+    };
+    for (const int bits : { 2, 4 }) {
+        auto * src = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(src != nullptr);
+        CHECK(ggml_vec_index_add(src, db.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+        std::filesystem::remove(path);
+        CHECK(ggml_vec_index_write(src, path.c_str()) == GGML_VEC_INDEX_OK);
+        const std::vector<uint8_t> bytes = snapshot(src);
+        ggml_vec_index_free(src);
+
+        bool planes = false;
+        bool packed = false;
+        size_t sign = 0;
+
+        // A plain load promotes; turning staged search off then frees it all.
+        ggml_vec_index_t * plain = nullptr;
+        CHECK(ggml_vec_index_load_ex(path.c_str(), &plain) == GGML_VEC_INDEX_OK);
+        caches(plain, planes, packed, sign);
+        CHECK(planes && sign > 0);
+        std::vector<float> staged_scores;
+        std::vector<uint64_t> staged_ids;
+        search(plain, staged_scores, staged_ids);
+        const std::vector<uint8_t> plain_bytes = snapshot(plain);
+        uint64_t plain_sums[3] = {};
+        state_hash_for_test(plain, plain_sums);
+        CHECK(ggml_vec_index_turbovec_set_staged(plain, 0) == GGML_VEC_INDEX_OK);
+        caches(plain, planes, packed, sign);
+        CHECK(!planes && !packed && sign == 0);
+        std::vector<float> full_scores;
+        std::vector<uint64_t> full_ids;
+        search(plain, full_scores, full_ids);
+        mutate(plain);
+        std::vector<float> mutated_scores;
+        std::vector<uint64_t> mutated_ids;
+        search(plain, mutated_scores, mutated_ids);
+        const std::vector<uint8_t> mutated_bytes = snapshot(plain);
+        ggml_vec_index_free(plain);
+
+        ggml_vec_index_t * from_file = nullptr;
+        CHECK(ggml_vec_index_load_with_flags(path.c_str(), GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF, &from_file) ==
+              GGML_VEC_INDEX_OK);
+        ggml_vec_index_t * from_bytes = nullptr;
+        CHECK(ggml_vec_index_from_bytes_with_flags(
+                  bytes.data(), bytes.size(), GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF, &from_bytes) ==
+              GGML_VEC_INDEX_OK);
+        for (ggml_vec_index_t * idx : { from_file, from_bytes }) {
+            caches(idx, planes, packed, sign);
+            CHECK(!planes && !packed && sign == 0);
+            // The snapshot layout depends on the row count, not on staged search,
+            // and the state hash summed while loading matches a rebuilt one.
+            CHECK(snapshot(idx) == plain_bytes);
+            uint64_t sums[3] = {};
+            state_hash_for_test(idx, sums);
+            CHECK(sums[0] == plain_sums[0] && sums[1] == plain_sums[1] && sums[2] == plain_sums[2]);
+            std::vector<float> scores;
+            std::vector<uint64_t> got;
+            search(idx, scores, got);
+            CHECK(got == full_ids && scores == full_scores);
+        }
+
+        // Adds and removes keep it unpromoted and match the plain load.
+        mutate(from_file);
+        caches(from_file, planes, packed, sign);
+        CHECK(!planes && !packed && sign == 0);
+        std::vector<float> scores;
+        std::vector<uint64_t> got;
+        search(from_file, scores, got);
+        CHECK(got == mutated_ids && scores == mutated_scores);
+        CHECK(snapshot(from_file) == mutated_bytes);
+        ggml_vec_index_free(from_file);
+
+        // Turning it back on promotes and searches like the plain load.
+        CHECK(ggml_vec_index_turbovec_set_staged(from_bytes, 1) == GGML_VEC_INDEX_OK);
+        caches(from_bytes, planes, packed, sign);
+        CHECK(planes && sign > 0);
+        search(from_bytes, scores, got);
+        CHECK(got == staged_ids && scores == staged_scores);
+        ggml_vec_index_free(from_bytes);
+    }
+    std::filesystem::remove(path);
+
+    // The staged-off loader converts and hashes rows kLoadChunkBlocks blocks
+    // at a time (kChunkBlocks in the v8 loader), so its state hash must match
+    // a plain load across a chunk boundary: fewer rows than one block, an
+    // exact multiple of the chunk, and full chunks followed by tail rows.
+    constexpr int kLoadChunkBlocks = 64;
+    constexpr int kBlockRows       = 32;
+    constexpr int kChunkRows       = kLoadChunkBlocks * kBlockRows;
+    constexpr int kTailRows        = 5;
+    for (const int n_case : { kTailRows, 2 * kChunkRows, 2 * kChunkRows + kTailRows }) {
+        const std::vector<float>    rows    = tv1x_rows(kTv1xSeedDb, static_cast<size_t>(n_case), dim);
+        const std::vector<uint64_t> row_ids = tv1x_ids(static_cast<size_t>(n_case));
+        for (const int bits : { 2, 4 }) {
+            auto * src = ggml_vec_index_create_turbovec(dim, bits);
+            CHECK(src != nullptr);
+            CHECK(ggml_vec_index_add(src, rows.data(), n_case, row_ids.data()) == GGML_VEC_INDEX_OK);
+            const std::vector<uint8_t> bytes = snapshot(src);
+            ggml_vec_index_free(src);
+
+            ggml_vec_index_t * plain = nullptr;
+            CHECK(ggml_vec_index_from_bytes(bytes.data(), bytes.size(), &plain) == GGML_VEC_INDEX_OK);
+            uint64_t plain_sums[3] = {};
+            state_hash_for_test(plain, plain_sums);
+            const std::vector<uint8_t> plain_bytes = snapshot(plain);
+            ggml_vec_index_free(plain);
+
+            ggml_vec_index_t * off = nullptr;
+            CHECK(ggml_vec_index_from_bytes_with_flags(
+                      bytes.data(), bytes.size(), GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF, &off) == GGML_VEC_INDEX_OK);
+            uint64_t sums[3] = {};
+            state_hash_for_test(off, sums);
+            CHECK(sums[0] == plain_sums[0] && sums[1] == plain_sums[1] && sums[2] == plain_sums[2]);
+            CHECK(snapshot(off) == plain_bytes);
+            ggml_vec_index_free(off);
+        }
+    }
+
+    turbovec_force_vector_major_for_test(-1);
+    turbovec_force_planes_for_test(-1, 0);
+}
+
 // The aarch64 deferred sign scan and the ranking's table sums on either
 // side of their u16 flush, bit for bit against their references.
 void check_turbovec_sign_flush() {
@@ -6957,6 +7130,79 @@ void check_turbovec_1x_vpermb() {
 }
 #endif
 
+// The load flags through the public API alone: unknown bits are rejected
+// with `out` left NULL, other storages ignore the flag, and a TurboVec index
+// loaded with staged search off searches like a plain load followed by
+// set_staged(0).
+void check_vector_index_load_flags() {
+    constexpr int dim = 128;
+    constexpr int n = 200;
+    constexpr int k = 10;
+    constexpr uint32_t unknown_flag = 2u;
+    const std::vector<float> db = tv1x_rows(kTv1xSeedDb, n, dim);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    const std::string path = (std::filesystem::temp_directory_path() / "ggml-vector-index-load-flags.tvim").string();
+
+    auto * f32 = ggml_vec_index_create(dim, 32);
+    CHECK(f32 != nullptr);
+    CHECK(ggml_vec_index_add(f32, db.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+    std::filesystem::remove(path);
+    CHECK(ggml_vec_index_write(f32, path.c_str()) == GGML_VEC_INDEX_OK);
+    ggml_vec_index_free(f32);
+    ggml_vec_index_t * loaded = nullptr;
+    CHECK(ggml_vec_index_load_with_flags(path.c_str(), GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF, &loaded) ==
+          GGML_VEC_INDEX_OK);
+    CHECK(ggml_vec_index_len(loaded) == n);
+    ggml_vec_index_free(loaded);
+    loaded = reinterpret_cast<ggml_vec_index_t *>(&loaded);
+    CHECK(ggml_vec_index_load_with_flags(path.c_str(), unknown_flag, &loaded) == GGML_VEC_INDEX_E_INVALID_ARG);
+    CHECK(loaded == nullptr);
+    CHECK(ggml_vec_index_load_with_flags(path.c_str(), GGML_VEC_INDEX_LOAD_DEFAULT, nullptr) ==
+          GGML_VEC_INDEX_E_INVALID_ARG);
+
+    if (kTurboVecSupported) {
+        auto * tv = ggml_vec_index_create_turbovec(dim, 4);
+        CHECK(tv != nullptr);
+        CHECK(ggml_vec_index_add(tv, db.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+        std::filesystem::remove(path);
+        CHECK(ggml_vec_index_write(tv, path.c_str()) == GGML_VEC_INDEX_OK);
+        uint8_t * bytes = nullptr;
+        size_t n_bytes = 0;
+        CHECK(ggml_vec_index_to_bytes(tv, &bytes, &n_bytes) == GGML_VEC_INDEX_OK);
+        ggml_vec_index_free(tv);
+
+        std::vector<float> want_scores(k);
+        std::vector<uint64_t> want_ids(k);
+        ggml_vec_index_t * plain = nullptr;
+        CHECK(ggml_vec_index_load_ex(path.c_str(), &plain) == GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_turbovec_set_staged(plain, 0) == GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_search(plain, db.data(), 1, k, want_scores.data(), want_ids.data()) ==
+              GGML_VEC_INDEX_OK);
+        ggml_vec_index_free(plain);
+
+        ggml_vec_index_t * from_file = nullptr;
+        CHECK(ggml_vec_index_load_with_flags(path.c_str(), GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF, &from_file) ==
+              GGML_VEC_INDEX_OK);
+        ggml_vec_index_t * from_bytes = nullptr;
+        CHECK(ggml_vec_index_from_bytes_with_flags(
+                  bytes, n_bytes, GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF, &from_bytes) == GGML_VEC_INDEX_OK);
+        for (ggml_vec_index_t * idx : { from_file, from_bytes }) {
+            std::vector<float> scores(k);
+            std::vector<uint64_t> got(k);
+            CHECK(ggml_vec_index_search(idx, db.data(), 1, k, scores.data(), got.data()) == GGML_VEC_INDEX_OK);
+            CHECK(got == want_ids && scores == want_scores);
+            ggml_vec_index_free(idx);
+        }
+
+        ggml_vec_index_t * rejected = reinterpret_cast<ggml_vec_index_t *>(&rejected);
+        CHECK(ggml_vec_index_from_bytes_with_flags(bytes, n_bytes, unknown_flag, &rejected) ==
+              GGML_VEC_INDEX_E_INVALID_ARG);
+        CHECK(rejected == nullptr);
+        ggml_vec_index_bytes_free(bytes);
+    }
+    std::filesystem::remove(path);
+}
+
 #ifdef GGML_VEC_INDEX_TEST_HOOKS
 // The lone staged search's fused AVX-512 sign scan (x86 rules, vector-major
 // sign region) against the same search with the kernel off: seeded (1024
@@ -7083,6 +7329,634 @@ void check_turbovec_1x_vnni_fused_batch() {
     }
     turbovec_force_planes_for_test(-1, 0);
     turbovec_force_x86_rules_for_test(0);
+}
+
+// Building an IVF on a TurboVec index moves the rows so one list is stored
+// together. The moved index must answer exactly like a fresh index that got
+// the same rows in the new order: same ids, same score bits, with staged
+// search on (planes caches rebuilt) and off. A bound file must be rewritten,
+// since it holds the rows in the old order.
+void check_turbovec_ivf_groups_rows(int bits, int staged) {
+    constexpr int dim = 64;
+    // 2000 rows over 16 lists is about 125 rows a list, so each list spans
+    // several 32-row blocks and the move has something to group.
+    constexpr int n = 2000;
+    constexpr int nq = 5;
+    constexpr int k = 10;
+    constexpr int n_lists = 16;
+    constexpr int n_iter = 2;
+    const std::vector<float> rows = tv1x_rows(kTv1xSeedDb, n, dim);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    const std::vector<float> queries = tv1x_rows(kTv1xSeedQuery, nq, dim);
+    // Planes from the first vector.
+    turbovec_force_planes_for_test(1, 1);
+    turbovec_force_vector_major_for_test(1);
+
+    auto ids_of = [](ggml_vec_index_t * idx) {
+        size_t count = 0;
+        CHECK(ggml_vec_index_ids(idx, nullptr, 0, &count) == GGML_VEC_INDEX_OK);
+        std::vector<uint64_t> out(count);
+        CHECK(ggml_vec_index_ids(idx, out.data(), out.size(), &count) == GGML_VEC_INDEX_OK);
+        return out;
+    };
+    // A fresh index holding the given ids in the given order, no IVF.
+    auto fresh_in_order = [&](const std::vector<uint64_t> & order) {
+        std::unordered_map<uint64_t, size_t> row_of;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            row_of.emplace(ids[i], i);
+        }
+        std::vector<float> ordered(order.size() * dim);
+        for (size_t i = 0; i < order.size(); ++i) {
+            std::copy_n(rows.data() + row_of.at(order[i]) * dim, dim, ordered.data() + i * dim);
+        }
+        auto * fresh = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(fresh != nullptr);
+        CHECK(ggml_vec_index_turbovec_set_staged(fresh, staged) == GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_add(fresh, ordered.data(), static_cast<int>(order.size()), order.data()) ==
+              GGML_VEC_INDEX_OK);
+        return fresh;
+    };
+    auto same_search = [&](ggml_vec_index_t * a, ggml_vec_index_t * b) {
+        std::vector<float> a_scores(static_cast<size_t>(nq) * k);
+        std::vector<float> b_scores(a_scores.size());
+        std::vector<uint64_t> a_ids(a_scores.size());
+        std::vector<uint64_t> b_ids(a_scores.size());
+        CHECK(ggml_vec_index_search(a, queries.data(), nq, k, a_scores.data(), a_ids.data()) == GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_search(b, queries.data(), nq, k, b_scores.data(), b_ids.data()) == GGML_VEC_INDEX_OK);
+        CHECK(a_ids == b_ids);
+        CHECK(std::memcmp(a_scores.data(), b_scores.data(), a_scores.size() * sizeof(float)) == 0);
+    };
+    // Probing every list must give the full scan's answer.
+    auto full_probe_matches = [&](ggml_vec_index_t * idx, ggml_vec_index_t * reference) {
+        std::vector<float> ivf_scores(static_cast<size_t>(nq) * k);
+        std::vector<float> ref_scores(ivf_scores.size());
+        std::vector<uint64_t> ivf_ids(ivf_scores.size());
+        std::vector<uint64_t> ref_ids(ivf_scores.size());
+        CHECK(ggml_vec_index_search_ivf(idx, queries.data(), nq, k, n_lists, ivf_scores.data(), ivf_ids.data()) ==
+              GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_search(reference, queries.data(), nq, k, ref_scores.data(), ref_ids.data()) ==
+              GGML_VEC_INDEX_OK);
+        CHECK(ivf_ids == ref_ids);
+        CHECK(std::memcmp(ivf_scores.data(), ref_scores.data(), ivf_scores.size() * sizeof(float)) == 0);
+    };
+
+    temp_file snapshot(".tv");
+    const std::string path = snapshot.path.string();
+    auto * built = ggml_vec_index_create_turbovec(dim, bits);
+    CHECK(built != nullptr);
+    CHECK(ggml_vec_index_turbovec_set_staged(built, staged) == GGML_VEC_INDEX_OK);
+    CHECK(ggml_vec_index_add(built, rows.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+    // Binds the index to the file with the rows in add order.
+    CHECK(ggml_vec_index_sync(built, path.c_str()) == GGML_VEC_INDEX_OK);
+    CHECK(ids_of(built) == ids);
+    {
+        // A search before the build, so the staged-search caches exist and
+        // the build has to refresh them.
+        auto * in_add_order = fresh_in_order(ids);
+        same_search(built, in_add_order);
+        ggml_vec_index_free(in_add_order);
+    }
+    // A filter prepared for the old slots is refused after the move.
+    ggml_vec_index_filter_t * filter = ggml_vec_index_filter_create(built, ids.data(), k);
+    CHECK(filter != nullptr);
+
+    CHECK(ggml_vec_index_build_ivf(built, n_lists, n_iter) == GGML_VEC_INDEX_OK);
+    {
+        std::vector<float> scores(static_cast<size_t>(nq) * k);
+        std::vector<uint64_t> out(scores.size());
+        CHECK(ggml_vec_index_search_prepared_filtered(built, filter, queries.data(), nq, k, scores.data(), out.data()) ==
+              GGML_VEC_INDEX_E_INVALID_ARG);
+        ggml_vec_index_filter_free(filter);
+    }
+    const std::vector<uint64_t> grouped = ids_of(built);
+    CHECK(grouped != ids);
+    CHECK(std::is_permutation(grouped.begin(), grouped.end(), ids.begin(), ids.end()));
+    for (const uint64_t id : ids) {
+        CHECK(ggml_vec_index_contains(built, id) == 1);
+    }
+    auto * fresh = fresh_in_order(grouped);
+    same_search(built, fresh);
+    if (staged == 0) {
+        full_probe_matches(built, fresh);
+    }
+
+    // The next sync rewrites the file in the new order, and a load reads it back.
+    CHECK(ggml_vec_index_sync(built, path.c_str()) == GGML_VEC_INDEX_OK);
+    auto * loaded = ggml_vec_index_load(path.c_str());
+    CHECK(loaded != nullptr);
+    CHECK(ggml_vec_index_turbovec_set_staged(loaded, staged) == GGML_VEC_INDEX_OK);
+    CHECK(ids_of(loaded) == grouped);
+    same_search(loaded, fresh);
+    ggml_vec_index_free(loaded);
+    ggml_vec_index_free(fresh);
+
+    // A remove drops the IVF; the rebuild groups the rows again.
+    CHECK(ggml_vec_index_remove(built, ids[0]) == GGML_VEC_INDEX_OK);
+    std::vector<float> scores(static_cast<size_t>(nq) * k);
+    std::vector<uint64_t> out(scores.size());
+    CHECK(ggml_vec_index_search_ivf(built, queries.data(), nq, k, n_lists, scores.data(), out.data()) ==
+          GGML_VEC_INDEX_E_INVALID_ARG);
+    CHECK(ggml_vec_index_build_ivf(built, n_lists, n_iter) == GGML_VEC_INDEX_OK);
+    const std::vector<uint64_t> regrouped = ids_of(built);
+    CHECK(regrouped.size() == ids.size() - 1);
+    fresh = fresh_in_order(regrouped);
+    same_search(built, fresh);
+    if (staged == 0) {
+        full_probe_matches(built, fresh);
+    }
+    ggml_vec_index_free(fresh);
+
+    ggml_vec_index_free(built);
+    turbovec_force_planes_for_test(-1, 0);
+    turbovec_force_vector_major_for_test(-1);
+}
+
+static std::vector<uint64_t> turbovec_ids_in_order(ggml_vec_index_t * idx) {
+    size_t count = 0;
+    CHECK(ggml_vec_index_ids(idx, nullptr, 0, &count) == GGML_VEC_INDEX_OK);
+    std::vector<uint64_t> out(count);
+    CHECK(ggml_vec_index_ids(idx, out.data(), out.size(), &count) == GGML_VEC_INDEX_OK);
+    return out;
+}
+
+// The move keeps every code, so a promoted index that shrank below the
+// promotion size keeps its staged search through an IVF build.
+void check_turbovec_ivf_keeps_staged() {
+    constexpr int dim = 64;
+    // Forced promotion size, small so the test stays quick.
+    constexpr size_t promote_at = 96;
+    constexpr int n = static_cast<int>(promote_at) * 2;
+    constexpr int n_kept = static_cast<int>(promote_at) - 1;
+    constexpr int n_lists = 4;
+    const std::vector<float> rows = tv1x_rows(kTv1xSeedDb, n, dim);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    turbovec_force_vector_major_for_test(0);
+    turbovec_force_planes_for_test(1, promote_at);
+    auto promoted = [](ggml_vec_index_t * idx) {
+        bool planes = false;
+        bool packed = false;
+        size_t sign = 0;
+        turbovec_staged_caches_for_test(idx, &planes, &packed, &sign);
+        return planes;
+    };
+    for (const int bits : { 2, 4 }) {
+        auto * idx = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(idx != nullptr);
+        CHECK(ggml_vec_index_add(idx, rows.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+        CHECK(promoted(idx));
+        for (int i = n_kept; i < n; ++i) {
+            CHECK(ggml_vec_index_remove(idx, ids[static_cast<size_t>(i)]) == GGML_VEC_INDEX_OK);
+        }
+        CHECK(ggml_vec_index_len(idx) == n_kept);
+        CHECK(promoted(idx));
+        const std::vector<uint64_t> before = turbovec_ids_in_order(idx);
+        CHECK(ggml_vec_index_build_ivf(idx, n_lists, 2) == GGML_VEC_INDEX_OK);
+        CHECK(turbovec_ids_in_order(idx) != before);
+        CHECK(promoted(idx));
+        ggml_vec_index_free(idx);
+    }
+    turbovec_force_planes_for_test(-1, 0);
+    turbovec_force_vector_major_for_test(-1);
+}
+
+// A build that would leave every row where it is (one list, or a rebuild of
+// an index already grouped by an earlier build) moves nothing: the ids and
+// lists stay the same, prepared filters stay valid and the next sync stays
+// incremental.
+void check_turbovec_ivf_rebuild_stable() {
+    constexpr int dim = 64;
+    // Several 32-row blocks per list, so the first build has rows to move.
+    constexpr int n = 600;
+    constexpr int nq = 5;
+    constexpr int k = 10;
+    constexpr int n_lists = 8;
+    constexpr int n_iter = 2;
+    constexpr int nprobe = 1;
+    const std::vector<float> rows = tv1x_rows(kTv1xSeedDb, n, dim);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    const std::vector<float> queries = tv1x_rows(kTv1xSeedQuery, nq, dim);
+    auto ivf_search = [&](ggml_vec_index_t * idx, std::vector<float> & scores, std::vector<uint64_t> & out) {
+        scores.assign(static_cast<size_t>(nq) * k, 0.0f);
+        out.assign(scores.size(), 0);
+        CHECK(ggml_vec_index_search_ivf(idx, queries.data(), nq, k, nprobe, scores.data(), out.data()) ==
+              GGML_VEC_INDEX_OK);
+    };
+    auto filter_still_valid = [&](ggml_vec_index_t * idx, ggml_vec_index_filter_t * filter) {
+        std::vector<float> scores(static_cast<size_t>(nq) * k);
+        std::vector<uint64_t> out(scores.size());
+        CHECK(ggml_vec_index_search_prepared_filtered(idx, filter, queries.data(), nq, k, scores.data(), out.data()) ==
+              GGML_VEC_INDEX_OK);
+    };
+    auto sync_is_incremental = [](ggml_vec_index_t * idx, const std::string & path) {
+        std::vector<std::vector<std::pair<uint64_t, std::vector<uint8_t>>>> batches;
+        return turbovec_sync_plan_for_test(idx, path.c_str(), batches) == GGML_VEC_INDEX_OK;
+    };
+    for (const int bits : { 2, 4 }) {
+        temp_file snapshot(".tv");
+        const std::string path = snapshot.path.string();
+        auto * idx = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(idx != nullptr);
+        CHECK(ggml_vec_index_add(idx, rows.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_sync(idx, path.c_str()) == GGML_VEC_INDEX_OK);
+
+        // One list holds every row in slot order already.
+        ggml_vec_index_filter_t * filter = ggml_vec_index_filter_create(idx, ids.data(), k);
+        CHECK(filter != nullptr);
+        CHECK(ggml_vec_index_build_ivf(idx, 1, 0) == GGML_VEC_INDEX_OK);
+        CHECK(turbovec_ids_in_order(idx) == ids);
+        filter_still_valid(idx, filter);
+        CHECK(sync_is_incremental(idx, path));
+        ggml_vec_index_filter_free(filter);
+
+        // The first real build moves the rows; a second one on the same data
+        // starts from the same seeds, gives the same lists and moves nothing.
+        CHECK(ggml_vec_index_build_ivf(idx, n_lists, n_iter) == GGML_VEC_INDEX_OK);
+        const std::vector<uint64_t> grouped = turbovec_ids_in_order(idx);
+        CHECK(grouped != ids);
+        std::vector<float> first_scores;
+        std::vector<uint64_t> first_ids;
+        ivf_search(idx, first_scores, first_ids);
+        CHECK(ggml_vec_index_sync(idx, path.c_str()) == GGML_VEC_INDEX_OK);
+        filter = ggml_vec_index_filter_create(idx, ids.data(), k);
+        CHECK(filter != nullptr);
+
+        CHECK(ggml_vec_index_build_ivf(idx, n_lists, n_iter) == GGML_VEC_INDEX_OK);
+        CHECK(turbovec_ids_in_order(idx) == grouped);
+        std::vector<float> second_scores;
+        std::vector<uint64_t> second_ids;
+        ivf_search(idx, second_scores, second_ids);
+        CHECK(second_ids == first_ids);
+        CHECK(std::memcmp(second_scores.data(), first_scores.data(), first_scores.size() * sizeof(float)) == 0);
+        filter_still_valid(idx, filter);
+        CHECK(sync_is_incremental(idx, path));
+        ggml_vec_index_filter_free(filter);
+        ggml_vec_index_free(idx);
+    }
+}
+
+// Rows in tight clusters around normal centres, and queries near the
+// centres. Tight, because the codes of one cluster are then close, so
+// statistics fitted from a few clusters differ from those of all of them;
+// with noise of 0.2 or more the two fits agree and a test of the staged
+// statistics would not see a stale or one-list fit.
+struct TightClusters {
+    std::vector<float> rows;
+    std::vector<float> queries;
+};
+
+// Row i belongs to cluster i % n_clusters when interleaved, else to cluster
+// i * n_clusters / n, so the clusters come one after another.
+static TightClusters tight_clusters(int n, int nq, int dim, int n_clusters, bool interleaved) {
+    constexpr float noise_scale = 0.05f;
+    constexpr uint32_t seed = 7;
+    // Queries hit the clusters in a scrambled order; 7 is coprime with the
+    // power-of-two cluster counts the tests use, so every cluster is hit.
+    constexpr int query_step = 7;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> centers(static_cast<size_t>(n_clusters) * dim);
+    for (float & v : centers) {
+        v = gauss(rng);
+    }
+    TightClusters out;
+    out.rows.resize(static_cast<size_t>(n) * dim);
+    for (int i = 0; i < n; ++i) {
+        const int cluster = interleaved ? i % n_clusters
+                                        : static_cast<int>(static_cast<int64_t>(i) * n_clusters / n);
+        const float * c = centers.data() + static_cast<size_t>(cluster) * dim;
+        for (int d = 0; d < dim; ++d) {
+            out.rows[static_cast<size_t>(i) * dim + d] = c[d] + noise_scale * gauss(rng);
+        }
+    }
+    out.queries.resize(static_cast<size_t>(nq) * dim);
+    for (int q = 0; q < nq; ++q) {
+        const float * c = centers.data() + static_cast<size_t>((q * query_step) % n_clusters) * dim;
+        for (int d = 0; d < dim; ++d) {
+            out.queries[static_cast<size_t>(q) * dim + d] = c[d] + noise_scale * gauss(rng);
+        }
+    }
+    return out;
+}
+
+// Staged search scores and ids of every query, ids sorted per query so rows
+// with equal scores may swap places (a 1.x index orders ties by row).
+static std::pair<std::vector<float>, std::vector<uint64_t>> staged_results(
+        ggml_vec_index_t * idx, const std::vector<float> & queries, int dim, int k) {
+    const int nq = static_cast<int>(queries.size() / static_cast<size_t>(dim));
+    std::vector<float> scores(static_cast<size_t>(nq) * k);
+    std::vector<uint64_t> out(scores.size());
+    CHECK(ggml_vec_index_search(idx, queries.data(), nq, k, scores.data(), out.data()) == GGML_VEC_INDEX_OK);
+    for (int q = 0; q < nq; ++q) {
+        std::sort(out.begin() + q * k, out.begin() + (q + 1) * k);
+    }
+    return std::make_pair(scores, out);
+}
+
+// The same index through to_bytes and from_bytes, which counts the codes
+// afresh.
+static std::pair<std::vector<float>, std::vector<uint64_t>> staged_results_reloaded(
+        ggml_vec_index_t * idx, const std::vector<float> & queries, int dim, int k) {
+    uint8_t * data = nullptr;
+    size_t size = 0;
+    CHECK(ggml_vec_index_to_bytes(idx, &data, &size) == GGML_VEC_INDEX_OK);
+    ggml_vec_index_t * copy = nullptr;
+    CHECK(ggml_vec_index_from_bytes(data, size, &copy) == GGML_VEC_INDEX_OK);
+    ggml_vec_index_bytes_free(data);
+    auto results = staged_results(copy, queries, dim, k);
+    ggml_vec_index_free(copy);
+    return results;
+}
+
+// Staged search fits its statistics from the codes. Upstream counts the
+// first 64 blocks, which after an IVF build hold one list; counted over every
+// row they do not depend on the order, so staged search returns what it did
+// before the build, in memory and after a save and load.
+void check_turbovec_ivf_keeps_staged_results() {
+    constexpr int dim = 64;
+    // Rows from many clusters interleaved, so the head of the index is a mix
+    // before the build and one cluster after it.
+    constexpr int n_clusters = 32;
+    // Well past the 64 blocks of 32 rows upstream fits the statistics from,
+    // and past the 1024 blocks from which staged search seeds its shortlist.
+    constexpr int n = 40000;
+    constexpr int nq = 100;
+    constexpr int k = 10;
+    constexpr int n_iter = 2;
+    const TightClusters data = tight_clusters(n, nq, dim, n_clusters, true);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    turbovec_force_vector_major_for_test(0);
+    // Planes from the first vector.
+    turbovec_force_planes_for_test(1, 1);
+
+    for (const int bits : { 2, 4 }) {
+        auto * reference = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(reference != nullptr);
+        CHECK(ggml_vec_index_add(reference, data.rows.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+        const auto expected = staged_results(reference, data.queries, dim, k);
+        ggml_vec_index_free(reference);
+
+        // With a search before the build, and without one, so the code
+        // counts are either kept by the build or taken by the first search
+        // after it.
+        for (const bool searched_first : { true, false }) {
+            auto * idx = ggml_vec_index_create_turbovec(dim, bits);
+            CHECK(idx != nullptr);
+            CHECK(ggml_vec_index_add(idx, data.rows.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+            if (searched_first) {
+                CHECK(staged_results(idx, data.queries, dim, k) == expected);
+            }
+            const std::vector<uint64_t> before = turbovec_ids_in_order(idx);
+            CHECK(ggml_vec_index_build_ivf(idx, n_clusters, n_iter) == GGML_VEC_INDEX_OK);
+            CHECK(turbovec_ids_in_order(idx) != before);
+            CHECK(turbovec_stat_counts_current_for_test(idx) == (searched_first ? 1 : -1));
+            const auto got = staged_results(idx, data.queries, dim, k);
+            CHECK(got.first == expected.first);
+            CHECK(got.second == expected.second);
+
+            // The grouped rows saved and loaded back, through bytes and
+            // through a synced file, give the same staged results too.
+            CHECK(staged_results_reloaded(idx, data.queries, dim, k) == expected);
+
+            temp_file snapshot(".tv");
+            const std::string path = snapshot.path.string();
+            CHECK(ggml_vec_index_sync(idx, path.c_str()) == GGML_VEC_INDEX_OK);
+            auto * loaded = ggml_vec_index_load(path.c_str());
+            CHECK(loaded != nullptr);
+            CHECK(turbovec_ids_in_order(loaded) == turbovec_ids_in_order(idx));
+            CHECK(staged_results(loaded, data.queries, dim, k) == expected);
+            ggml_vec_index_free(loaded);
+            ggml_vec_index_free(idx);
+        }
+    }
+    turbovec_force_planes_for_test(-1, 0);
+    turbovec_force_vector_major_for_test(-1);
+}
+
+// Adds and removes after a staged search keep the code counts current, so
+// the statistics in memory are the ones a reload counts afresh: staged
+// results do not depend on when the index was last searched.
+void check_turbovec_staged_stats_follow_mutations() {
+    constexpr int dim = 64;
+    // Clusters one after another, so the first rows added, and the rows
+    // left after the removes, are a few clusters whose statistics differ
+    // from those of all of them.
+    constexpr int n_clusters = 32;
+    // Past the 64 blocks of 32 rows upstream fits the statistics from, as
+    // in check_turbovec_ivf_keeps_staged_results.
+    constexpr int n = 40000;
+    constexpr int nq = 100;
+    constexpr int k = 10;
+    // A small share of the clusters, so their statistics differ from all.
+    constexpr int head_clusters = 4;
+    constexpr int n_head = n / n_clusters * head_clusters;
+    const TightClusters data = tight_clusters(n, nq, dim, n_clusters, false);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    turbovec_force_vector_major_for_test(0);
+    // Planes from the first vector.
+    turbovec_force_planes_for_test(1, 1);
+
+    for (const int bits : { 2, 4 }) {
+        auto * reference = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(reference != nullptr);
+        CHECK(ggml_vec_index_add(reference, data.rows.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+        const auto expected = staged_results(reference, data.queries, dim, k);
+        ggml_vec_index_free(reference);
+
+        // Searched with the head clusters only, then the rest added.
+        auto * idx = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(idx != nullptr);
+        CHECK(ggml_vec_index_add(idx, data.rows.data(), n_head, ids.data()) == GGML_VEC_INDEX_OK);
+        (void) staged_results(idx, data.queries, dim, k);
+        CHECK(turbovec_stat_counts_current_for_test(idx) == 1);
+        CHECK(ggml_vec_index_add(
+                  idx, data.rows.data() + static_cast<size_t>(n_head) * dim, n - n_head, ids.data() + n_head) ==
+              GGML_VEC_INDEX_OK);
+        CHECK(turbovec_stat_counts_current_for_test(idx) == 1);
+        CHECK(staged_results(idx, data.queries, dim, k) == expected);
+        CHECK(staged_results_reloaded(idx, data.queries, dim, k) == expected);
+
+        // All but the head clusters removed after a search.
+        for (int i = n_head; i < n; ++i) {
+            CHECK(ggml_vec_index_remove(idx, ids[static_cast<size_t>(i)]) == GGML_VEC_INDEX_OK);
+        }
+        CHECK(turbovec_stat_counts_current_for_test(idx) == 1);
+        CHECK(staged_results(idx, data.queries, dim, k) == staged_results_reloaded(idx, data.queries, dim, k));
+        ggml_vec_index_free(idx);
+    }
+    turbovec_force_planes_for_test(-1, 0);
+    turbovec_force_vector_major_for_test(-1);
+}
+
+// The plane popcounts that count the code levels for the staged statistics
+// match a count of every decoded code, at dims that fill whole 64-bit words
+// and at dims that leave a byte tail.
+void check_turbovec_stat_counts() {
+    // Enough random rows that every level occurs; the seed is arbitrary.
+    constexpr int n_rows = 50;
+    constexpr uint32_t seed = 11;
+    // 32 is all tail (4 bytes a plane), 64 one whole word, 96 a word and a
+    // tail, 2080 many words and a tail.
+    for (const int bits : { 2, 4 }) {
+        for (const int dim : { 32, 64, 96, 2080 }) {
+            CHECK(turbovec_stat_counts_match_for_test(bits, dim, n_rows, seed) == 1);
+        }
+    }
+}
+
+// An add whose code count runs out of memory still commits its rows: the
+// index drops its kept counts, and the next staged search counts every row.
+// Every allocation of the add fails in turn; whatever fails, the kept counts
+// are either current or dropped, never stale.
+void check_turbovec_stats_note_add_alloc_failure() {
+    constexpr int dim = 64;
+    constexpr int nq = 3;
+    constexpr int k = 10;
+    // Small, because the loop rebuilds the index once per allocation.
+    constexpr int n_head = 300;
+    // More than one counting task (kTurboVecRowsPerTask rows each), so the
+    // count allocates its per-task histograms.
+    constexpr int n_more = 600;
+    constexpr int n = n_head + n_more;
+    // Upper bound on the allocations one add makes, so the loop ends even if
+    // the countdown never fires.
+    constexpr long max_countdown = 20000;
+    const std::vector<float> rows = tv1x_rows(kTv1xSeedDb, n, dim);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    const std::vector<float> queries = tv1x_rows(kTv1xSeedQuery, nq, dim);
+    turbovec_force_vector_major_for_test(0);
+    // Planes from the first vector.
+    turbovec_force_planes_for_test(1, 1);
+    for (const int bits : { 2, 4 }) {
+        int counts_dropped = 0;
+        int counts_kept = 0;
+        int failures = 0;
+        for (long countdown = 1; countdown < max_countdown; ++countdown) {
+            auto * idx = ggml_vec_index_create_turbovec(dim, bits);
+            CHECK(idx != nullptr);
+            CHECK(ggml_vec_index_add(idx, rows.data(), n_head, ids.data()) == GGML_VEC_INDEX_OK);
+            (void) staged_results(idx, queries, dim, k);
+            CHECK(turbovec_stat_counts_current_for_test(idx) == 1);
+            g_alloc_fail_countdown.store(countdown);
+            const int rc = ggml_vec_index_add(
+                idx, rows.data() + static_cast<size_t>(n_head) * dim, n_more, ids.data() + n_head);
+            const bool injected = g_alloc_fail_countdown.exchange(0) <= 0;
+            bool planes = false;
+            bool packed_rows = false;
+            size_t sign_capacity = 0;
+            turbovec_staged_caches_for_test(idx, &planes, &packed_rows, &sign_capacity);
+            const int counts = turbovec_stat_counts_current_for_test(idx);
+            if (rc == GGML_VEC_INDEX_OK) {
+                CHECK(ggml_vec_index_len(idx) == n);
+                CHECK(counts == 1 || counts == -1);
+                if (planes && counts == -1) {
+                    // Only the count failed: the planes stayed, the counts
+                    // were dropped.
+                    ++counts_dropped;
+                } else if (counts == 1) {
+                    ++counts_kept;
+                }
+            } else {
+                CHECK(rc == GGML_VEC_INDEX_E_OOM);
+                ++failures;
+                CHECK(ggml_vec_index_len(idx) == n_head);
+                CHECK(counts == 1 || counts == -1);
+            }
+            if (planes) {
+                // Whatever the add left behind, staged search gives what the
+                // same rows counted afresh give.
+                CHECK(staged_results(idx, queries, dim, k) == staged_results_reloaded(idx, queries, dim, k));
+                CHECK(turbovec_stat_counts_current_for_test(idx) == 1);
+            }
+            ggml_vec_index_free(idx);
+            if (!injected) {
+                break;
+            }
+        }
+        CHECK(counts_dropped > 0);
+        CHECK(counts_kept > 0);
+        CHECK(failures > 0);
+    }
+    turbovec_force_planes_for_test(-1, 0);
+    turbovec_force_vector_major_for_test(-1);
+}
+
+// Without memory for the moved copy the build keeps the rows where they are
+// and still returns a working IVF; a failure before the IVF exists leaves
+// the index as it was.
+void check_turbovec_ivf_group_alloc_failure() {
+    constexpr int dim = 64;
+    // Not a multiple of the 32-row block, so the moved copy has a part-full
+    // tail block; small because the loop rebuilds the index once per
+    // allocation.
+    constexpr int n = 140;
+    constexpr int nq = 3;
+    constexpr int k = 10;
+    constexpr int n_lists = 4;
+    // Upper bound on the allocations one build makes, so the loop ends even
+    // if the countdown never fires.
+    constexpr long max_countdown = 20000;
+    const std::vector<float> rows = tv1x_rows(kTv1xSeedDb, n, dim);
+    const std::vector<uint64_t> ids = tv1x_ids(n);
+    const std::vector<float> queries = tv1x_rows(kTv1xSeedQuery, nq, dim);
+    turbovec_force_vector_major_for_test(0);
+    auto bytes_of = [](ggml_vec_index_t * idx) {
+        uint8_t * data = nullptr;
+        size_t size = 0;
+        CHECK(ggml_vec_index_to_bytes(idx, &data, &size) == GGML_VEC_INDEX_OK);
+        std::vector<uint8_t> out(data, data + size);
+        ggml_vec_index_bytes_free(data);
+        return out;
+    };
+    // Probing every list must give the full scan's answer.
+    auto full_probe_matches = [&](ggml_vec_index_t * idx) {
+        std::vector<float> ivf_scores(static_cast<size_t>(nq) * k);
+        std::vector<float> ref_scores(ivf_scores.size());
+        std::vector<uint64_t> ivf_ids(ivf_scores.size());
+        std::vector<uint64_t> ref_ids(ivf_scores.size());
+        CHECK(ggml_vec_index_search_ivf(idx, queries.data(), nq, k, n_lists, ivf_scores.data(), ivf_ids.data()) ==
+              GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_search(idx, queries.data(), nq, k, ref_scores.data(), ref_ids.data()) ==
+              GGML_VEC_INDEX_OK);
+        CHECK(ivf_ids == ref_ids);
+        CHECK(std::memcmp(ivf_scores.data(), ref_scores.data(), ivf_scores.size() * sizeof(float)) == 0);
+    };
+    for (const int bits : { 2, 4 }) {
+        auto * seed = ggml_vec_index_create_turbovec(dim, bits);
+        CHECK(ggml_vec_index_add(seed, rows.data(), n, ids.data()) == GGML_VEC_INDEX_OK);
+        const std::vector<uint8_t> before = bytes_of(seed);
+        ggml_vec_index_free(seed);
+        int kept = 0;
+        int moved = 0;
+        int failures = 0;
+        for (long countdown = 1; countdown < max_countdown; ++countdown) {
+            ggml_vec_index_t * idx = nullptr;
+            CHECK(ggml_vec_index_from_bytes(before.data(), before.size(), &idx) == GGML_VEC_INDEX_OK);
+            g_alloc_fail_countdown.store(countdown);
+            const int rc = ggml_vec_index_build_ivf(idx, n_lists, 2);
+            const bool injected = g_alloc_fail_countdown.exchange(0) <= 0;
+            if (rc == GGML_VEC_INDEX_OK) {
+                if (turbovec_ids_in_order(idx) == ids) {
+                    ++kept;
+                    CHECK(bytes_of(idx) == before);
+                } else {
+                    ++moved;
+                }
+                full_probe_matches(idx);
+            } else {
+                CHECK(rc == GGML_VEC_INDEX_E_OOM);
+                ++failures;
+                CHECK(bytes_of(idx) == before);
+            }
+            ggml_vec_index_free(idx);
+            if (!injected) {
+                break;
+            }
+        }
+        CHECK(kept > 0);
+        CHECK(moved > 0);
+        CHECK(failures > 0);
+    }
+    turbovec_force_vector_major_for_test(-1);
 }
 
 // Every search returns the same ids and score bits at any thread count:
@@ -8181,12 +9055,25 @@ int main(int argc, char ** argv) {
             check_turbovec_1x_exact2_rows(1);
             check_turbovec_1x_staged_wide_dims(0);
             check_turbovec_1x_staged_wide_dims(1);
+            check_turbovec_1x_load_staged_off();
             check_turbovec_rounding_helpers();
             check_turbovec_sign_flush();
             check_turbovec_1x_vpermb();
             check_turbovec_1x_low_planes_tiny();
             check_turbovec_1x_thread_invariance(0);
             check_turbovec_1x_thread_invariance(1);
+            for (const int bits : { 2, 4 }) {
+                for (const int staged : { 0, 1 }) {
+                    check_turbovec_ivf_groups_rows(bits, staged);
+                }
+            }
+            check_turbovec_ivf_keeps_staged();
+            check_turbovec_ivf_keeps_staged_results();
+            check_turbovec_staged_stats_follow_mutations();
+            check_turbovec_stat_counts();
+            check_turbovec_stats_note_add_alloc_failure();
+            check_turbovec_ivf_rebuild_stable();
+            check_turbovec_ivf_group_alloc_failure();
             check_turbovec_1x_vnni_fused_scan();
             check_turbovec_1x_vnni_fused_batch();
             check_vector_index_pool();
@@ -9199,7 +10086,12 @@ int main(int argc, char ** argv) {
             empty_list_vecs.data(),
             static_cast<int>(empty_list_ids.size()),
             empty_list_ids.data()) == GGML_VEC_INDEX_OK);
-        CHECK(ggml_vec_index_build_ivf(empty_list_ann, /*n_lists=*/3, /*n_iter=*/1)
+        // With the seeds only (n_iter 0), the rows are the three centroids and
+        // the third row scores higher on the first one, so list 2 is empty.
+        // E-means passes would revive it. The query scores best on that empty
+        // list, so search must skip it and probe list 1, which holds the
+        // second row.
+        CHECK(ggml_vec_index_build_ivf(empty_list_ann, /*n_lists=*/3, /*n_iter=*/0)
               == GGML_VEC_INDEX_OK);
         CHECK(ggml_vec_index_search_ivf(
             empty_list_ann,
@@ -9209,9 +10101,78 @@ int main(int argc, char ** argv) {
             /*nprobe=*/1,
             ann_scores.data(),
             ann_ids.data()) == GGML_VEC_INDEX_OK);
-        CHECK(ann_ids[0] == empty_list_ids[2]);
-        CHECK(std::fabs(ann_scores[0] + 3.0f) < 1e-5f);
+        CHECK(ann_ids[0] == empty_list_ids[1]);
+        // The second row scores 1 * -2 + -3 * 1 = -5 against the query.
+        CHECK(std::fabs(ann_scores[0] + 5.0f) < 1e-5f);
         ggml_vec_index_free(empty_list_ann);
+    }
+
+    // E-means IVF on well separated clusters: one probe finds a query's own
+    // cluster, and an index with the same rows added in another order gives
+    // the same results, since the build works in id order.
+    {
+        constexpr int dim = 32;
+        constexpr int n_clusters = 8;
+        constexpr int per_cluster = 64;
+        constexpr int n = n_clusters * per_cluster;
+        constexpr int n_iter = 2;
+        constexpr int k = 5;
+        // Cluster centers are far apart next to the noise, so a correct
+        // build puts each cluster in its own list.
+        constexpr float center_scale = 10.0f;
+        constexpr float noise_scale = 0.1f;
+        constexpr uint32_t seed = 4242;
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+        std::vector<float> centers(static_cast<size_t>(n_clusters) * dim);
+        for (float & v : centers) {
+            v = center_scale * unit(rng);
+        }
+        std::vector<float> rows(static_cast<size_t>(n) * dim);
+        std::vector<uint64_t> row_ids(n);
+        for (int i = 0; i < n; ++i) {
+            const int c = i % n_clusters;
+            for (int d = 0; d < dim; ++d) {
+                rows[static_cast<size_t>(i) * dim + d] = centers[static_cast<size_t>(c) * dim + d] + noise_scale * unit(rng);
+            }
+            row_ids[static_cast<size_t>(i)] = static_cast<uint64_t>(i);
+        }
+        auto cluster_of = [](uint64_t id) { return static_cast<int>(id % n_clusters); };
+
+        auto * forward = ggml_vec_index_create(dim, /*bit_width=*/32);
+        CHECK(forward != nullptr);
+        CHECK(ggml_vec_index_add(forward, rows.data(), n, row_ids.data()) == GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_build_ivf(forward, n_clusters, n_iter) == GGML_VEC_INDEX_OK);
+
+        // The same rows added back to front.
+        std::vector<float> reversed_rows(rows.size());
+        std::vector<uint64_t> reversed_ids(row_ids.rbegin(), row_ids.rend());
+        for (int i = 0; i < n; ++i) {
+            std::copy_n(rows.data() + static_cast<size_t>(n - 1 - i) * dim, dim,
+                        reversed_rows.data() + static_cast<size_t>(i) * dim);
+        }
+        auto * backward = ggml_vec_index_create(dim, /*bit_width=*/32);
+        CHECK(backward != nullptr);
+        CHECK(ggml_vec_index_add(backward, reversed_rows.data(), n, reversed_ids.data()) == GGML_VEC_INDEX_OK);
+        CHECK(ggml_vec_index_build_ivf(backward, n_clusters, n_iter) == GGML_VEC_INDEX_OK);
+
+        std::vector<float> scores(k);
+        std::vector<uint64_t> found(k);
+        std::vector<float> back_scores(k);
+        std::vector<uint64_t> back_found(k);
+        for (int c = 0; c < n_clusters; ++c) {
+            const float * query = centers.data() + static_cast<size_t>(c) * dim;
+            CHECK(ggml_vec_index_search_ivf(forward, query, 1, k, /*nprobe=*/1, scores.data(), found.data()) ==
+                  GGML_VEC_INDEX_OK);
+            for (uint64_t id : found) {
+                CHECK(id != UINT64_MAX && cluster_of(id) == c);
+            }
+            CHECK(ggml_vec_index_search_ivf(backward, query, 1, k, /*nprobe=*/1, back_scores.data(),
+                                            back_found.data()) == GGML_VEC_INDEX_OK);
+            CHECK(back_found == found);
+        }
+        ggml_vec_index_free(backward);
+        ggml_vec_index_free(forward);
     }
 
     // Read-only APIs on one handle can run concurrently.
@@ -11610,6 +12571,8 @@ int main(int argc, char ** argv) {
         ggml_vec_index_free(q8_loaded);
         std::filesystem::remove(q8_path);
     }
+
+    check_vector_index_load_flags();
 
     std::filesystem::remove_all(test_temp_dir);
 

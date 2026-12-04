@@ -74,8 +74,10 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 #include <memory>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <mutex>
 #include <future>
@@ -265,6 +267,9 @@ struct vk_pipeline_struct {
     std::atomic<bool> compiled {};
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
+    // spilled SGPRs + VGPRs and scratch bytes, from the same statistics (RADV reports them)
+    uint32_t spilled_regs {};
+    uint32_t scratch_size {};
 
 #if defined(VK_EXT_shader_64bit_indexing)
     bool is_64b_indexing {};
@@ -281,23 +286,33 @@ struct vk_matmul_pipeline_key {
     ggml_type type_b;
     bool mul_mat_id;
     bool f16acc;
+    bool full_f32 = false;
+    bool pf = false;    // register-prefetch KHR coopmat variant (mul_mm_pf_funcs.glsl)
+    bool xl = false;    // its 256x256 tile, chosen per shape by ggml_vk_mm_xl_pipeline
+    bool stream_k = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, full_f32, pf, xl, stream_k)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.full_f32, o.pf, o.xl, o.stream_k);
     }
 };
+
+inline vk_matmul_pipeline_key ggml_vk_full_f32_matmul_key() {
+    return { GGML_TYPE_F32, GGML_TYPE_F32, false, false, true };
+}
 
 struct vk_matmul_pipeline_pair {
     vk_pipeline unaligned;
     vk_pipeline aligned;
     uint32_t align;
+    uint32_t narrow_n_max = 0;
 };
 
 struct vk_tile_config {
     std::vector<uint32_t> warptile;
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
+    uint32_t narrow_n_max = 0;
 };
 
 using matmul_tile_selector_t = std::function<uint32_t(
@@ -382,6 +397,8 @@ struct vk_queue {
 };
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
+// Integer-dot mat-vec column limit where ggml_vk_mmvq_wide() allows it past mul_mat_vec_max_cols.
+static constexpr uint32_t mul_mat_vecq_max_cols = 16;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -404,6 +421,7 @@ enum vk_conv_shapes {
     CONV_SHAPE_64x32,
     CONV_SHAPE_32x256,
     CONV_SHAPE_64x128,
+    CONV_SHAPE_256x128,
     CONV_SHAPE_COUNT,
 };
 
@@ -419,6 +437,7 @@ inline vk_conv_block_size vk_conv_block_sizes[CONV_SHAPE_COUNT] = {
     {  64,  32, 32 }, // CONV_SHAPE_64x32
     {  32, 256, 16 }, // CONV_SHAPE_32x256
     {  64, 128, 16 }, // CONV_SHAPE_64x128
+    { 256, 128, 16 }, // CONV_SHAPE_256x128
 };
 
 enum dmmv_wg_sizes {
@@ -433,13 +452,18 @@ enum FaCodePath {
     FA_COOPMAT2,
 };
 
-// vk_fa_pipeline_state::flags bits above the ones get_fa_pipeline_state derives from its arguments;
-// the shader side is flash_attn_base.glsl / flash_attn_cm1_mr.comp
-static constexpr uint32_t FA_FLAG_V_TRANSPOSED = 64;    // V is read from the per-head V^T scratch
-static constexpr uint32_t FA_FLAG_MULTI_ROW    = 128;   // host only: build the pipeline from flash_attn_cm1_mr
-static constexpr uint32_t FA_FLAG_MR_LAZY      = 256;   // multi-row: skip identity O rescales
-static constexpr uint32_t FA_FLAG_MR_NOEB      = 512;   // multi-row: no loop-end barrier
-static constexpr uint32_t FA_FLAG_MR_VPOST     = 1024;  // multi-row: V^T loads before the softmax barrier
+// vk_fa_pipeline_state::flags bits above the ones get_fa_pipeline_state derives from its arguments
+// (1..128, and 256 = GGML_VK_FA_FLAG_QJL_FULL_PROJ); the shader side is flash_attn_base.glsl /
+// flash_attn_cm1_mr.comp
+static constexpr uint32_t FA_FLAG_V_TRANSPOSED = 512;   // V is read from the per-head V^T scratch
+static constexpr uint32_t FA_FLAG_MULTI_ROW    = 1024;  // host only: build the pipeline from flash_attn_cm1_mr
+static constexpr uint32_t FA_FLAG_MR_LAZY      = 2048;  // multi-row: skip identity O rescales
+static constexpr uint32_t FA_FLAG_MR_NOEB      = 4096;  // multi-row: no loop-end barrier
+static constexpr uint32_t FA_FLAG_MR_VPOST     = 8192;  // multi-row: V^T loads before the softmax barrier
+static constexpr uint32_t FA_FLAG_KV_ROWS      = 16384; // K/V rows are read through the kv_rows lists (binding 7)
+static constexpr uint32_t FA_FLAG_BIAS_SUB     = 32768; // the bias table is read minus a per-query value (binding 10)
+static constexpr uint32_t FA_FLAG_BIAS_COOP    = 65536; // coopmat1: the tile's mask and indexed bias are staged per row with vector loads
+static constexpr uint32_t FA_FLAG_BIAS_FOLD    = 131072; // with BIAS_COOP: the tiles compute the table from its MUL_MAT inputs (bindings 8, 11)
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -454,10 +478,26 @@ struct vk_fa_pipeline_state {
     uint32_t limit_occupancy_shmem;
     ggml_type k_type;
     ggml_type v_type;
+    uint32_t bias_bins;
 
     bool operator<(const vk_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type) <
-               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type);
+        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, bias_bins) <
+               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.bias_bins);
+    }
+};
+
+struct vk_xe_fa_pipeline_state {
+    uint32_t HSK, HSV;
+    uint32_t qk_ratio, pv_ratio;
+    uint32_t decode_n;
+    bool unaligned_seq_len;
+    bool unaligned_q;
+    bool partial_row_mask;
+    bool multi_head_mask;
+
+    bool operator<(const vk_xe_fa_pipeline_state &b) const {
+        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask) <
+               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask);
     }
 };
 
@@ -527,21 +567,33 @@ static constexpr uint32_t num_topk_moe_pipelines = 10;
 
 static constexpr uint32_t num_topk_pipelines = 11;
 
+// FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
+// values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
+// exceed fwht_max_subgroup_el_w values, use the shared-memory shader with one row per
+// workgroup instead.
+static constexpr uint32_t num_fwht_pipelines     = 8;
+static constexpr uint32_t fwht_max_subgroup_n    = 512;
+static constexpr uint32_t fwht_max_subgroup_el_w = 64;
+static constexpr uint32_t fwht_rows              = 4;
+
+template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax_norm{ GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,  GGML_OP_ARGSORT,
                                                                              GGML_OP_VIEW,     GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
-                                                                             GGML_OP_SUM_ROWS, GGML_OP_CLAMP,    GGML_OP_DIV,
+                                                                             GGML_OP_SUM_ROWS, NormOp,           GGML_OP_DIV,
                                                                              GGML_OP_RESHAPE };
 
+template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_bias{ GGML_OP_UNARY,    GGML_OP_RESHAPE,  GGML_OP_ADD,
                                                                             GGML_OP_ARGSORT,  GGML_OP_VIEW,     GGML_OP_GET_ROWS,
-                                                                            GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
+                                                                            GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, NormOp,
                                                                             GGML_OP_DIV,      GGML_OP_RESHAPE };
 
+template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_sqrt_softplus_norm_bias{ GGML_OP_UNARY,    GGML_OP_SQRT,
                                                                                   GGML_OP_RESHAPE,  GGML_OP_ADD,
                                                                                   GGML_OP_ARGSORT,  GGML_OP_VIEW,
                                                                                   GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
-                                                                                  GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
+                                                                                  GGML_OP_SUM_ROWS, NormOp,
                                                                                   GGML_OP_DIV,      GGML_OP_RESHAPE };
 
 static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax     { GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,  GGML_OP_ARGSORT,
@@ -588,6 +640,89 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// situ(gate, up) = s1*tanh(s0*gate)*sigmoid(gate) * s3*tanh(s2*up), the MoE activation when gate and up
+// are views of one merged gate_up matmul (Inkling 2)
+static constexpr std::initializer_list<ggml_op> situ_pattern {
+    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
+};
+
+// (res + ssm_conv(x, w)) * scale, a width-4 conv with its residual and output scale (Inkling 2)
+static constexpr std::initializer_list<ggml_op> short_conv_pattern { GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
+
+static constexpr std::initializer_list<std::array<int, 3>> short_conv_edges {
+    { 1, 0, 0 }, // reshape->src[0] == ssm_conv
+    { 3, 0, 2 }, // scale->src[0]   == add
+};
+
+// the short conv with its concat and recurrent state copy: CONCAT(past, cur^T), its tail VIEW, the state VIEW, the CPY,
+// then short_conv_pattern; built with views and other nodes between the CPY and the conv
+static constexpr std::initializer_list<ggml_op> short_conv_state_pattern {
+    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
+
+// short_conv_state_pattern with the residual ADD the graph builds right behind the SCALE
+static constexpr std::initializer_list<ggml_op> short_conv_state_add_pattern {
+    GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
+static constexpr int SHORT_CONV_STATE_ADD_NODES = (int) short_conv_state_add_pattern.size();
+
+// (cur - tanh(f)*cur) + tanh(g)*m, the Inkling loop controller's mix; built with the gain mat-vec after the SUB
+static constexpr std::initializer_list<ggml_op> control_mix_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> control_mix_built_pattern {
+    GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+static constexpr std::initializer_list<std::array<int, 3>> control_mix_edges {
+    { 1, 0, 0 }, // mul->src[0] == tanh(f)
+    { 2, 1, 1 }, // sub->src[1] == mul
+    { 4, 0, 3 }, // mul->src[0] == tanh(g)
+    { 5, 0, 2 }, // add->src[0] == sub
+    { 5, 1, 4 }, // add->src[1] == mul
+};
+
+// Inkling 2's loop controller as control() builds it: the rms_norm of [cur; msg], the down projection, the forget and gain
+// projections and the mix. Two passes run it (loop_ctrl_down.comp, loop_ctrl_up.comp) for a few tokens.
+static constexpr std::initializer_list<ggml_op> loop_ctrl_pattern {
+    GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
+    GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+static constexpr int loop_ctrl_nodes = 12;
+// the node of the down projection (the gate, written by pass 1 and read by pass 2) and of the mix (the output)
+static constexpr int loop_ctrl_gate_node = 3;
+static constexpr int loop_ctrl_out_node  = loop_ctrl_nodes - 1;
+static constexpr uint32_t vk_loop_ctrl_max_tokens = 8;  // as the CUDA fusion; more tokens keep the separate nodes
+static constexpr uint32_t vk_loop_ctrl_block = 256;  // invocations per workgroup of both passes; pass 2 gives one subgroup to a channel
+
+// softmax(scale * states^T queries) over the states, then the weighted sum of the states: Inkling 2's depth mix.
+// The REPEAT of the queries is built for more than one token.
+static constexpr std::initializer_list<ggml_op> depth_mix_pattern {
+    GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT };
+// in front: the RMS_NORM of the last state and the CONCAT of the stack with it
+static constexpr std::initializer_list<ggml_op> depth_mix_head_pattern { GGML_OP_RMS_NORM, GGML_OP_CONCAT };
+// after: the [n_embd, n_queries, n_tokens] layout of several queries, or the copy of a one-query mix
+static constexpr std::initializer_list<ggml_op> depth_mix_permute_tail_pattern { GGML_OP_PERMUTE, GGML_OP_CONT };
+static constexpr std::initializer_list<ggml_op> depth_mix_view_tail_pattern { GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CONT };
+static constexpr int vk_depth_mix_max_nodes = (int) (depth_mix_head_pattern.size() + depth_mix_pattern.size() + depth_mix_view_tail_pattern.size());
+
+// depth_mix.comp's LAST_MODE: the states are the stack only, or the stack and a last state read as is (the CONCAT is
+// fused) or RMS-normalized in the pass (the RMS_NORM is fused too)
+enum vk_depth_mix_last { DEPTH_MIX_LAST_NONE, DEPTH_MIX_LAST_READ, DEPTH_MIX_LAST_NORM, DEPTH_MIX_LAST_COUNT };
+
+// depth_mix.comp: one workgroup of vk_depth_mix_block_size per token; more states or queries keep the separate nodes
+static constexpr uint32_t vk_depth_mix_block_size   = 512;
+static constexpr uint32_t vk_depth_mix_max_states   = 8;
+static constexpr uint32_t vk_depth_mix_max_queries  = 4;
+static constexpr uint32_t vk_depth_mix_cached_steps = 5; // states of up to 2560 channels stay in registers (Inkling 2: 2304)
+
+static constexpr std::initializer_list<std::array<int, 3>> situ_edges {
+    { 1, 0, 0 }, // tanh->src[0]  == scale
+    { 2, 0, 1 }, // scale->src[0] == tanh
+    { 4, 0, 2 }, // mul->src[0]   == scale
+    { 4, 1, 3 }, // mul->src[1]   == sigmoid
+    { 6, 0, 5 }, // scale->src[0] == up view
+    { 7, 0, 6 }, // tanh->src[0]  == scale
+    { 8, 0, 7 }, // scale->src[0] == tanh
+    { 9, 0, 4 }, // mul->src[0]   == gate product
+    { 9, 1, 8 }, // mul->src[1]   == up product
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -596,9 +731,9 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softma
     { 4, 1, 3 }, // get_rows->src[1] == view
     { 5, 0, 4 }, // reshape->src[0]  == get_rows
     { 6, 0, 5 }, // sum_rows->src[0] == reshape
-    { 7, 0, 6 }, // clamp->src[0]    == sum_rows
+    { 7, 0, 6 }, // denom->src[0]    == sum_rows
     { 8, 0, 5 }, // div->src[0]      == reshape
-    { 8, 1, 7 }, // div->src[1]      == clamp
+    { 8, 1, 7 }, // div->src[1]      == denom
     { 9, 0, 8 }, // reshape->src[0]  == div
 };
 
@@ -611,9 +746,9 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_sigmoid_norm
     { 5, 1, 4 }, // get_rows->src[1] == view
     { 6, 0, 5 }, // reshape->src[0]  == get_rows
     { 7, 0, 6 }, // sum_rows->src[0] == reshape
-    { 8, 0, 7 }, // clamp->src[0]    == sum_rows
+    { 8, 0, 7 }, // denom->src[0]    == sum_rows
     { 9, 0, 6 }, // div->src[0]      == reshape
-    { 9, 1, 8 }, // div->src[1]      == clamp
+    { 9, 1, 8 }, // div->src[1]      == denom
     {10, 0, 9 }, // reshape->src[0]  == div
 };
 
@@ -627,9 +762,9 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_sqrt_softplu
     { 6, 1, 5 }, // get_rows->src[1] == view
     { 7, 0, 6 }, // reshape->src[0]  == get_rows
     { 8, 0, 7 }, // sum_rows->src[0] == reshape
-    { 9, 0, 8 }, // clamp->src[0]    == sum_rows
+    { 9, 0, 8 }, // denom->src[0]    == sum_rows
     {10, 0, 7 }, // div->src[0]      == reshape
-    {10, 1, 9 }, // div->src[1]      == clamp
+    {10, 1, 9 }, // div->src[1]      == denom
     {11, 0,10 }, // reshape->src[0]  == div
 };
 
@@ -701,12 +836,6 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 
 class vk_memory_logger;
 
-// Wide FWHT pipelines use shared memory when per-lane register pressure exceeds the limit.
-static constexpr uint32_t GGML_VK_FWHT_NUM_SIZES         = 8;
-static constexpr uint32_t GGML_VK_FWHT_MAX_SUBGROUP_N    = 2048;
-static constexpr uint32_t GGML_VK_FWHT_MAX_SUBGROUP_EL_W = 64;
-static constexpr uint32_t GGML_VK_FWHT_ROWS              = 4;
-
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -730,6 +859,7 @@ struct vk_device_struct {
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
+    bool external_semaphore {};
     uint64_t tiling_threshold;
     bool fp16;
     bool bf16;
@@ -749,6 +879,7 @@ struct vk_device_struct {
     uint32_t subgroup_size_log2;
     uint32_t shader_core_count;
     bool uma;
+    bool rebar;
     bool prefer_host_memory;
     bool float_controls_rte_fp16;
     bool float_controls_denorm_preserve_fp16;
@@ -818,9 +949,13 @@ struct vk_device_struct {
     bool coopmat2;
     bool coopmat2_bf16_support {};
     bool coopmat2_decode_vector;
+    bool shared_avail_to_barriers {};
 
     bool dot2_f16 {};
     bool ocp_fp4 {};
+
+    bool workgroup_memory_explicit_layout {};
+    bool workgroup_memory_explicit_layout_16bit {};
 
     bool pipeline_executable_properties_support {};
 
@@ -850,6 +985,8 @@ struct vk_device_struct {
     bool mul_mat_id_l_int[GGML_TYPE_COUNT];
     bool mul_mat_id_m_int[GGML_TYPE_COUNT];
     bool mul_mat_id_s_int[GGML_TYPE_COUNT];
+    // int8 MUL_MAT_ID whose small tile is the 128x32 eight-wave tile: its tile follows the rows per expert
+    bool mul_mat_id_rows_tile[GGML_TYPE_COUNT];
 
     vk::DescriptorSetLayout dsl;
 
@@ -865,7 +1002,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mm_tbq_qjl[GGML_TYPE_COUNT][2];
 
     vk_pipeline pipeline_matmul_split_k_reduce;
+    vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_swiglu_quantize_q8_1_x4;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -874,7 +1013,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
-    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vecq_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
@@ -904,7 +1043,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_add_id_f32;
 
     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
-    vk_pipeline pipeline_concat_transpose_i32;
+    vk_pipeline pipeline_concat_transpose_i8, pipeline_concat_transpose_i16, pipeline_concat_transpose_i32;
     vk_pipeline pipeline_upscale_nearest_f32, pipeline_upscale_bilinear_f32, pipeline_upscale_bicubic_f32, pipeline_upscale_bilinear_antialias_f32;
     vk_pipeline pipeline_scale_f32;
     vk_pipeline pipeline_log[2];
@@ -932,10 +1071,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_norm_mul_add_f32;
     vk_pipeline pipeline_group_norm_f32;
-    vk_pipeline pipeline_rms_norm_f32;
-    vk_pipeline pipeline_rms_norm_mul_f32;
-    vk_pipeline pipeline_rms_norm_mul_add_f32;
-    vk_pipeline pipeline_rms_norm_mul_add_mul_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_mul_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -946,8 +1085,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_scale_small_f32;    // + SCALE (the GDN q/k l2 norm)
     vk_pipeline pipeline_rms_norm_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
-    vk_pipeline pipeline_rms_norm_mul_rope_f32_f32;
-    vk_pipeline pipeline_rms_norm_mul_rope_f32_f16;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
@@ -995,6 +1134,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_geglu[2];
     vk_pipeline pipeline_reglu[2];
     vk_pipeline pipeline_swiglu[2];
+    vk_pipeline pipeline_swiglu_f32_f16;  // GLU_MUL_MAT f16 B of the XL tile
     vk_pipeline pipeline_swiglu_oai[2];
     vk_pipeline pipeline_swiglu_clamp[2];
     vk_pipeline pipeline_geglu_erf[2];
@@ -1006,7 +1146,6 @@ struct vk_device_struct {
     vk_pipeline pipeline_gelu_back_f32;
     vk_pipeline pipeline_geglu_back_f32;
     vk_pipeline pipeline_sigmoid_back_f32;
-    vk_pipeline pipeline_diag_mask_inf_f32;
     vk_pipeline pipeline_cross_entropy_loss_masked_back_f32;
     vk_pipeline pipeline_count_equal_masked_i32;
     vk_pipeline pipeline_soft_max_f32, pipeline_soft_max_f32_f16;
@@ -1030,10 +1169,16 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_masked_f32, pipeline_cross_entropy_loss_masked_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
-    vk_pipeline pipeline_fwht_f32[GGML_VK_FWHT_NUM_SIZES];
-    vk_pipeline pipeline_fwht_f16[GGML_VK_FWHT_NUM_SIZES];
-    // rows a workgroup covers, chosen per width when the pipeline is built
-    uint32_t fwht_rows_per_wg[GGML_VK_FWHT_NUM_SIZES] = {};
+    vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+    vk_pipeline pipeline_mul_mat_convrot_f32, pipeline_mul_mat_convrot_f16;
+    vk_pipeline pipeline_convrot_f32;
+    vk_pipeline pipeline_rope_flux_f32;
+    vk_pipeline pipeline_convrot_reconstruct_f32, pipeline_convrot_reconstruct_f16;
+    vk_pipeline pipeline_convrot_convert_f32_f16, pipeline_convrot_convert_f16_f32, pipeline_convrot_round_f16;
+    vk_pipeline pipeline_convrot_convert_i8_f16, pipeline_convrot_activation_split_f32, pipeline_convrot_activation_split_f16, pipeline_convrot_combine;
+    vk_pipeline pipeline_convrot_tile_weights, pipeline_convrot_tile_activation, pipeline_convrot_accumulate;
+    uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
     vk_pipeline pipeline_cumsum_multipass1_f32;
@@ -1053,12 +1198,16 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mat_id_back_b_q8_0;
     vk_pipeline pipeline_mul_mat_id_back_b_quant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_argmax_f32;
+    vk_pipeline pipeline_argmax_wide_f32;
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_top_k_mask_f16;
+    vk_pipeline pipeline_top_k_mask_f32;
+    vk_pipeline pipeline_situ_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1107,6 +1256,17 @@ struct vk_device_struct {
     // directly, and the concat node only writes the tail columns its other readers (state copies) use
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
     vk_pipeline pipeline_ssm_conv_tail_f32;
+    vk_pipeline pipeline_short_conv_f32;
+    vk_pipeline pipeline_short_conv_state_f32;
+    vk_pipeline pipeline_short_conv_state_dyn_f32;
+    vk_pipeline pipeline_short_conv_state_add_f32;
+    vk_pipeline pipeline_control_mix_f32;
+    vk_pipeline pipeline_loop_ctrl_down_f32;
+    vk_pipeline pipeline_loop_ctrl_up_f32;
+    vk_pipeline pipeline_loop_ctrl_down_bf16;
+    vk_pipeline pipeline_loop_ctrl_up_bf16;
+    vk_pipeline pipeline_depth_mix_f32[DEPTH_MIX_LAST_COUNT];
+    vk_pipeline pipeline_l2_clip_f32;
     vk_pipeline pipeline_ssm_conv_back_sx_f32;
     vk_pipeline pipeline_ssm_conv_back_c_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
@@ -1128,10 +1288,13 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
+    vk_pipeline pipeline_fa_kv_rows_blocks;
+    vk_pipeline pipeline_fa_kv_rows_gather_f16;
     bool fa_sparse_compact_use_subgroups;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
+    std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
+    std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
@@ -1145,9 +1308,16 @@ struct vk_device_struct {
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
+    std::atomic<bool> fusion_stats_enabled {false};
+    std::mutex fusion_mutex;
+    std::map<std::string, uint64_t> fusion_counts;
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
+    bool disable_stream_k;
+    bool force_stream_k;
     bool disable_graph_optimize;
+    bool xe_fa_support {};
+    bool disable_narrow_mul_mat;
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
@@ -1223,6 +1393,9 @@ struct vk_submission {
     vk_command_buffer* buffer = nullptr;
     std::vector<vk_semaphore> wait_semaphores;
     std::vector<vk_semaphore> signal_semaphores;
+    // submit waits until *ready >= ready_value
+    const std::atomic<uint64_t> * ready = nullptr;
+    uint64_t ready_value = 0;
 };
 
 typedef std::vector<vk_submission> vk_sequence;
@@ -1265,6 +1438,21 @@ struct vk_staging_memset {
     size_t n;
 };
 
+struct vk_buffer_region {
+    vk_buffer buf;
+    size_t offset;
+    void * host;
+    size_t size;
+};
+
+struct vk_buffer_copy_region {
+    vk_buffer dst;
+    size_t dst_offset;
+    vk_buffer src;
+    size_t src_offset;
+    size_t size;
+};
+
 struct vk_context_struct {
     vk_submission * s;
     std::vector<vk_sequence> seqs;
@@ -1276,6 +1464,9 @@ struct vk_context_struct {
     std::vector<vk_staging_memset> memsets;
 
     std::vector<std::string> debug_labels;
+
+    // buffers its dispatches read that nothing else keeps until the work completes (the context lives until then)
+    std::vector<vk_buffer> keep_alive;
 
     vk_command_pool * p {};
 };
@@ -1341,6 +1532,7 @@ struct triplet_timing_info {
 
 class vk_perf_logger {
   public:
+    explicit vk_perf_logger(const vk_device & device) : device(device) {}
     void print_timings(bool force = false);
 
 
@@ -1386,6 +1578,7 @@ class vk_perf_logger {
     }
 
   private:
+    vk_device device;
     std::map<std::string, std::vector<uint64_t>> timings;
     std::map<std::string, std::vector<uint64_t>> flops;
     std::map<std::string, triplet_timing_info> triplet_timings;
@@ -1571,15 +1764,28 @@ struct ggml_backend_vk_context {
 
     vk_device device;
 
-    size_t semaphore_idx, event_idx;
+    // Workaround for drivers moving VRAM contents off the GPU when idle
+    std::promise<void> keepalive_stop;
+    std::thread keepalive_thread;
+
+    size_t semaphore_idx, binary_semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset, prealloc_size_tile;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, prealloc_tile, sync_staging;
+    // ConvRot scratch, kept apart from the GEMM scratch that prealloc_x/y may resize
+    size_t prealloc_size_convrot_w = 0, prealloc_size_convrot_a = 0;
+    vk_buffer prealloc_convrot_w, prealloc_convrot_a;
+    size_t prealloc_size_convrot_low_a = 0, prealloc_size_convrot_low_d = 0;
+    vk_buffer prealloc_convrot_low_a, prealloc_convrot_low_d, prealloc_convrot_flag;
+    size_t prealloc_size_convrot_tile_a = 0, prealloc_size_convrot_tile_d = 0;
+    vk_buffer prealloc_convrot_tile_hi, prealloc_convrot_tile_lo, prealloc_convrot_tile_d;
     // memoized capacity decisions for the FA scratch in prealloc_x, see ggml_vk_fa_scratch_fits
     vk_fa_scratch_gate fa_dequant_gate; // the K/V scratch alone
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
+    std::vector<ggml_backend_buffer_t> bf16_pending_writes;
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
@@ -1639,6 +1845,15 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_situ {};
+    bool fused_short_conv {};
+    bool fused_short_conv_state {};
+    bool fused_control_mix {};
+    bool fused_loop_ctrl {};
+    bool fused_depth_mix {};
+    bool fused_l2_clip {};
+    // GATED_DELTA_NET (or _DEFERRED) + CPY: the recurrent cache view the gdn writes its state to
+    const ggml_tensor * fused_gdn_cache {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     // direct GDN conv: concats matched in this graph (decided at the concat, consumed at its SSM_CONV)
     struct ssm_conv_direct_match {
@@ -1653,10 +1868,53 @@ struct ggml_backend_vk_context {
     std::vector<ssm_conv_direct_match> ssm_conv_direct_matches;
     int fused_concat_tail {-1};      // current CONCAT writes only its tail (index into ssm_conv_direct_matches)
     int fused_ssm_conv_direct {-1};  // current SSM_CONV (+SILU) runs direct (index into ssm_conv_direct_matches)
-    // set while the current node is a direct conv: srcs read outside node->src (x, state) for the sync tracking
-    const ggml_tensor * fused_extra_srcs[2] {};
+    // set while the current node reads or writes tensors outside node->src and node (direct conv: x, state; a skipped
+    // producer's inputs; the dynamic-tap conv: past, cur, w, taps and the state it writes) for the sync tracking
+    const ggml_tensor * fused_extra_srcs[4] {};
+    const ggml_tensor * fused_extra_dst {};
+    // Skipped producers (a bias-table SUB or its MUL_MAT, a REPEAT) are not dispatched: their only reader reads their
+    // inputs. The matchers refuse a skip when a node before the reader writes an input (alloc deps keep the bias inputs).
+    std::vector<const ggml_tensor *> skipped_nodes;
+    bool fused_skip_node {};                   // the current node is one of them
+    const ggml_tensor * fused_fa_bias_sub {};  // the current flash attention reads this skipped SUB's inputs
+    ggml_tensor * fused_fa_bias_fold {};       // and computes this skipped table MUL_MAT, or runs it first
+    const ggml_tensor * fused_get_rows_bcast {};  // the current GET_ROWS reads this skipped REPEAT's source
+    // per node index of this graph: not dispatched, a later fused pass writes what it would have
+    std::vector<uint8_t> skip_node;
+    // dynamic-tap short convs (Inkling 2) matched in this graph: decided at the CONCAT, run at the SCALE
+    struct short_conv_dyn_match {
+        int scale;                  // node index of the SCALE the fused pass writes
+        const ggml_tensor * past;   // [3, C, S]
+        const ggml_tensor * cur;    // [C, T * S], the conv input and the residual
+        const ggml_tensor * w;      // [4, C]
+        const ggml_tensor * taps;   // [4 * n_heads, T * S]
+        const ggml_tensor * state;  // [3 * C, S], the state rows the CPY writes
+        int64_t head_size;
+    };
+    std::vector<short_conv_dyn_match> short_conv_dyn_matches;
+    int fused_short_conv_dyn {-1};  // current SCALE runs a dynamic-tap conv (index into short_conv_dyn_matches)
     bool fused_fwht_signed {};
+    // GLU whose result the next MUL_MAT writes as its B straight from the GLU inputs (GLU_MUL_MAT: q8_1, or f16 for XL)
+    ggml_tensor * fused_glu_q8_1 {};
     std::atomic<uint64_t> fwht_fusion_count {};
+    std::atomic<uint64_t> glu_mul_mat_fusion_count {};
+    std::atomic<uint64_t> gdn_cache_fusion_count {};
+    std::atomic<uint64_t> control_mix_fusion_count {};
+    std::atomic<uint64_t> depth_mix_fusion_count {};
+    std::atomic<uint64_t> l2_clip_fusion_count {};
+    std::atomic<uint64_t> loop_ctrl_fusion_count {};
+    std::atomic<uint64_t> mmid_mul_mul_fusion_count {};
+    std::atomic<uint64_t> mmid_prefetch_count {};
+    std::atomic<uint64_t> loop_ctrl_bf16_count {};
+    std::atomic<uint64_t> bf16_copy_count {};  // BF16 weight copies this context allocated
+    std::atomic<uint64_t> fa_bias_sub_fusion_count {};
+    std::atomic<uint64_t> fa_bias_coop_count {};
+    std::atomic<uint64_t> fa_bias_fold_count {};
+    std::atomic<uint64_t> fa_bias_fold_fallback_count {};
+    std::atomic<uint64_t> fa_mr_bias_count {};
+    std::atomic<uint64_t> get_rows_bcast_fusion_count {};
+    std::atomic<uint64_t> short_conv_dyn_fusion_count {};
+    std::atomic<uint64_t> short_conv_state_add_fusion_count {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
@@ -1676,6 +1934,10 @@ struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
+
+    // BF16 copies of F32 weights in this buffer, keyed by (offset, size); null when the values do not all fit BF16
+    std::mutex bf16_copies_mutex;
+    std::map<std::pair<size_t, size_t>, vk_buffer> bf16_copies;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
@@ -1716,6 +1978,7 @@ struct vk_instance_t {
     uint32_t host_import_failed = 0;  // bitmask by device->idx, guarded by host_allocations_mutex
 
     bool multi_device = false;
+    bool allreduce_disabled = false;
 };
 
 typedef void (*ggml_vk_func_t)(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -1725,6 +1988,9 @@ static constexpr uint32_t kSpvOpCooperativeMatrixLoadTensorNV = 5367;
 static constexpr uint32_t kSpvCapabilityCooperativeMatrixDecodeVectorNV = 5447;
 
 static constexpr uint32_t kSpvTensorAddressingDecodeVectorFuncBit = 0x4;
+
+static constexpr uint32_t kSpvOpCooperativeMatrixLoadKHR  = 4457;
+static constexpr uint32_t kSpvOpCooperativeMatrixStoreKHR = 4458;
 
 struct vk_fa_tuning_params {
     FaCodePath path;
@@ -1736,6 +2002,9 @@ struct vk_fa_tuning_params {
     uint32_t row_split;
     bool shmem_staging;
     bool disable_subgroups;
+    bool q_in_regs;
+    bool flip;
+    bool flip_direct;
     bool qjl_full_proj;
     uint32_t limit_occupancy_shmem;
 
@@ -1743,9 +2012,37 @@ struct vk_fa_tuning_params {
         std::cerr << "path=" << path << " workgroup_size=" << workgroup_size << " subgroup_size=" << subgroup_size <<
                      " block_rows=" << block_rows << " block_cols=" << block_cols << " d_split=" << d_split <<
                      " row_split=" << row_split << " shmem_staging=" << shmem_staging << " disable_subgroups=" << disable_subgroups <<
-                     " qjl_full_proj=" << qjl_full_proj <<
+                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " qjl_full_proj=" << qjl_full_proj <<
                      " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
     }
+};
+
+struct vk_xe_fa_tuning_params {
+    size_t shmem_sz;
+    std::array<uint32_t, 2> workgroup_size;
+    std::array<uint32_t, 2> subgroup_size;
+    uint32_t tm;
+    uint32_t tn;
+    uint32_t tk;
+
+    struct {
+        uint32_t wg_row;
+        uint32_t gqa_fold;
+        uint32_t q_in_reg;
+        uint32_t p_per_iter;
+        uint32_t sg_col;
+        uint32_t acc_count;
+        uint32_t pipeline_flag;
+    } prefill_params;
+
+    struct {
+        uint32_t p_chunk_ph1;
+        uint32_t out_per_wg_ph1;
+        uint32_t split_p_per_iter_ph2;
+        uint32_t out_row_per_wg_ph2;
+        uint32_t out_col_per_wg_ph2;
+        uint32_t pipeline_flag_ph2;
+    } decode_params;
 };
 
 struct GpuPipelineConfig {

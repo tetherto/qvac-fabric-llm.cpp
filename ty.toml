@@ -1,5 +1,5 @@
 [environment]
-extra-paths = ["./gguf-py", "./examples/model-conversion/scripts", "./tools/server/tests", "./scripts/snapdragon/qdc/tests"]
+extra-paths = ["./gguf-py", "./examples/model-conversion/scripts", "./tools/server/tests", "./scripts/snapdragon/qdc/tests", "./ggml/src/ggml-xdna/kernels"]
 python-version = "3.10"
 
 [rules]
@@ -8,7 +8,8 @@ deprecated = "warn"
 [src]
 exclude = [
     "./tools/mtmd/legacy-models/**",
-    "./skills/**",
+    # The speech engines use their own Python environments (torch, coremltools)
+    "./engines/speech/**",
 ]
 
 [[overrides]]
@@ -20,17 +21,9 @@ include = [
 
 [overrides.rules]
 unresolved-reference = "ignore"
-unresolved-import = "ignore"
-unresolved-attribute = "ignore"
-
-[[overrides]]
-include = [
-    "./examples/pydantic_models_to_grammar.py",
-]
-
-[overrides.rules]
-unsupported-operator = "ignore"
-not-subscriptable = "ignore"
+import-not-found = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
 
 # The exporters use the separate, pinned Core ML environment. torch declares
 # Module.forward as a Callable attribute, so ty >= 0.0.88 rejects method overrides.
@@ -41,8 +34,8 @@ include = [
 ]
 
 [overrides.rules]
-unresolved-import = "ignore"
-invalid-mutable-override = "ignore"
+import-not-found = "ignore"
+incompatible-mutable-override = "ignore"
 
 # The XDNA NPU kernel generators build IRON/MLIR-AIE designs. That toolchain
 # (aie.*, pyxrt, ml_dtypes) is not pip-installable and is not in requirements,
@@ -58,8 +51,9 @@ include = [
 ]
 
 [overrides.rules]
-unresolved-import = "ignore"
-unresolved-attribute = "ignore"
+import-not-found = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
 not-subscriptable = "ignore"
 invalid-type-form = "ignore"
 invalid-type-arguments = "ignore"

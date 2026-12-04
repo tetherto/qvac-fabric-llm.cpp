@@ -77,7 +77,8 @@ target_include_directories(
 
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
-target_link_libraries(llama PUBLIC ggml)
+find_package(Threads REQUIRED)
+target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
 if (LLAMA_COREML)
     target_sources(llama PRIVATE llama-coreml.mm)

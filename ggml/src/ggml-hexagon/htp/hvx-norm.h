@@ -7,11 +7,13 @@
 #include "hvx-inverse.h"
 #include "hvx-sqrt.h"
 #include "hvx-repl.h"
+#include "hvx-sigmoid.h"
 
 static inline void hvx_fast_rms_norm_f32(const uint8_t * restrict src,
                                          uint8_t * restrict dst,
                                          const int num_elems,
-                                         float     epsilon) {
+                                         float     epsilon,
+                                         float     scale) {
 
     const HVX_Vector * restrict v_src = (HVX_Vector *) src;
     HVX_Vector * restrict v_dst       = (HVX_Vector *) dst;
@@ -48,6 +50,9 @@ static inline void hvx_fast_rms_norm_f32(const uint8_t * restrict src,
 
     // Scale full vectors
     HVX_Vector scale_v = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(mean_epsilon_v));
+    if (scale != 0.0f) {
+        scale_v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(scale_v, hvx_vec_splat_f32(scale)));
+    }
 
     #pragma unroll(4)
     for (int i = 0; i < nvec; i++) {
@@ -72,7 +77,8 @@ static inline void hvx_fast_rms_norm_mul_f32(const uint8_t * restrict src,
                                              const uint8_t * restrict weight,
                                              uint8_t * restrict dst,
                                              const int num_elems,
-                                             float     epsilon) {
+                                             float     epsilon,
+                                             float     scale) {
     const HVX_Vector * restrict v_src    = (const HVX_Vector *) src;
     const HVX_Vector * restrict v_weight = (const HVX_Vector *) weight;
     HVX_Vector * restrict v_dst          = (HVX_Vector *) dst;
@@ -109,6 +115,9 @@ static inline void hvx_fast_rms_norm_mul_f32(const uint8_t * restrict src,
 
     // Scale and multiply
     HVX_Vector scale_v = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(mean_epsilon_v));
+    if (scale != 0.0f) {
+        scale_v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(scale_v, hvx_vec_splat_f32(scale)));
+    }
 
     #pragma unroll(4)
     for (int i = 0; i < nvec; i++) {
@@ -133,13 +142,77 @@ static inline void hvx_fast_rms_norm_mul_f32(const uint8_t * restrict src,
     }
 }
 
-static inline void hvx_fast_norm_f32(const uint8_t * restrict src,
-                                     uint8_t * restrict dst,
-                                     const int num_elems,
-                                     float     epsilon) {
+static inline void hvx_fast_rms_norm_mul_add_f32(const uint8_t * restrict src,
+                                                 const uint8_t * restrict weight,
+                                                 const uint8_t * restrict add,
+                                                 uint8_t * restrict dst,
+                                                 const int num_elems,
+                                                 float     epsilon,
+                                                 float     scale) {
+    const HVX_Vector * restrict v_src    = (const HVX_Vector *) src;
+    const HVX_Vector * restrict v_weight = (const HVX_Vector *) weight;
+    const HVX_Vector * restrict v_add    = (const HVX_Vector *) add;
+    HVX_Vector * restrict v_dst          = (HVX_Vector *) dst;
 
+    const int nvec = num_elems / VLEN_FP32;
+    const int nloe = num_elems % VLEN_FP32;
+
+    HVX_Vector sum_v     = Q6_V_vsplat_R(0x00000000);
+    HVX_Vector epsilon_v = hvx_vec_splat_f32(epsilon);
+
+    #pragma unroll(4)
+    for (int i = 0; i < nvec; i++) {
+        HVX_Vector v1 = v_src[i];
+        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, v1);
+        sum_v = Q6_Vqf32_vadd_Vqf32Vqf32(sum_v, v2);
+    }
+
+    if (nloe > 0) {
+        HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+        HVX_Vector v1 = Q6_V_vand_QV(bmask, v_src[nvec]);
+        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, v1);
+        sum_v = Q6_Vqf32_vadd_Vqf32Vqf32(sum_v, v2);
+    }
+
+    sum_v = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_v));
+
+    HVX_Vector t_v            = hvx_vec_splat_f32((float) num_elems);
+    HVX_Vector denom_v        = hvx_vec_inverse_f32(t_v);
+    HVX_Vector mean_v         = Q6_Vqf32_vmpy_VsfVsf(sum_v, denom_v);
+    HVX_Vector mean_epsilon_v = Q6_Vqf32_vadd_Vqf32Vsf(mean_v, epsilon_v);
+
+    HVX_Vector scale_v = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(mean_epsilon_v));
+    if (scale != 0.0f) {
+        scale_v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(scale_v, hvx_vec_splat_f32(scale)));
+    }
+
+    #pragma unroll(4)
+    for (int i = 0; i < nvec; i++) {
+        HVX_Vector v1 = v_src[i];
+        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, scale_v);
+        HVX_Vector v3 = Q6_Vsf_equals_Vqf32(v2);
+        HVX_Vector v4 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, v_weight[i]));
+        v_dst[i] = hvx_vec_add_f32_f32(v4, v_add[i]);
+    }
+
+    if (nloe > 0) {
+        HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+        HVX_Vector v1 = Q6_V_vand_QV(bmask, v_src[nvec]);
+        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, scale_v);
+        HVX_Vector v3 = Q6_Vsf_equals_Vqf32(v2);
+        HVX_Vector v4 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, v_weight[nvec]));
+        HVX_Vector res_v = hvx_vec_add_f32_f32(v4, v_add[nvec]);
+
+        hvx_vec_store_a(&v_dst[nvec], nloe * 4, res_v);
+    }
+}
+
+static inline void hvx_norm_moments_f32(const uint8_t * restrict src,
+                                        const int num_elems,
+                                        float     epsilon,
+                                        HVX_Vector * mean,
+                                        HVX_Vector * scale) {
     const HVX_Vector * restrict v_src = (HVX_Vector *) src;
-    HVX_Vector * restrict v_dst       = (HVX_Vector *) dst;
 
     const int nvec = num_elems / VLEN_FP32;    // number of full vectors
     const int nloe = num_elems % VLEN_FP32;    // leftover elements
@@ -178,9 +251,69 @@ static inline void hvx_fast_norm_f32(const uint8_t * restrict src,
     HVX_Vector var_v          = Q6_Vqf32_vsub_Vqf32Vqf32(mean_sq_v, mean_x_sq_v);
     HVX_Vector var_epsilon_v  = Q6_Vqf32_vadd_Vqf32Vsf(var_v, epsilon_v);
 
-    // scale = rsqrt(variance + epsilon),  mean_x broadcast for subtraction
-    HVX_Vector scale_v  = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(var_epsilon_v));
-    HVX_Vector mean_x_b = hvx_vec_repl_f32(Q6_Vsf_equals_Vqf32(mean_x_v));
+    *scale = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(var_epsilon_v));
+    *mean  = Q6_Vsf_equals_Vqf32(mean_x_v);
+}
+
+static inline void hvx_norm_affine_plane_f32(const HVX_Vector * restrict src,
+                                             HVX_Vector * restrict dst,
+                                             const uint32_t n_vectors,
+                                             HVX_Vector mean,
+                                             HVX_Vector gain,
+                                             HVX_Vector shift) {
+    #pragma unroll(4)
+    for (uint32_t i = 0; i < n_vectors; i++) {
+        HVX_Vector centered = Q6_Vqf32_vsub_VsfVsf(src[i], mean);
+        HVX_Vector scaled   = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(centered), gain);
+        dst[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(scaled, shift));
+    }
+}
+
+static inline void hvx_norm_affine_row_f32(const HVX_Vector * restrict src,
+                                           HVX_Vector * restrict dst,
+                                           const uint32_t n_vectors,
+                                           HVX_Vector mean,
+                                           HVX_Vector scale,
+                                           const HVX_Vector * restrict weight,
+                                           const HVX_Vector * restrict bias) {
+    #pragma unroll(4)
+    for (uint32_t i = 0; i < n_vectors; i++) {
+        HVX_Vector centered = Q6_Vqf32_vsub_VsfVsf(src[i], mean);
+        HVX_Vector gain     = Q6_Vqf32_vmpy_VsfVsf(scale, weight[i]);
+        HVX_Vector scaled   = Q6_Vqf32_vmpy_Vqf32Vqf32(centered, gain);
+        dst[i] = Q6_Vsf_equals_Vqf32(bias ? Q6_Vqf32_vadd_Vqf32Vsf(scaled, bias[i]) : scaled);
+    }
+}
+
+static inline void hvx_norm_affine_silu_plane_f32(const HVX_Vector * restrict src,
+                                                  HVX_Vector * restrict dst,
+                                                  const uint32_t n_vectors,
+                                                  HVX_Vector mean,
+                                                  HVX_Vector gain,
+                                                  HVX_Vector shift) {
+    #pragma unroll(4)
+    for (uint32_t i = 0; i < n_vectors; i++) {
+        HVX_Vector centered = Q6_Vqf32_vsub_VsfVsf(src[i], mean);
+        HVX_Vector scaled   = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(centered), gain);
+        dst[i] = hvx_vec_silu_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(scaled, shift)));
+    }
+}
+
+static inline void hvx_fast_norm_f32(const uint8_t * restrict src,
+                                     uint8_t * restrict dst,
+                                     const int num_elems,
+                                     float     epsilon) {
+
+    const HVX_Vector * restrict v_src = (HVX_Vector *) src;
+    HVX_Vector * restrict v_dst       = (HVX_Vector *) dst;
+
+    const int nvec = num_elems / VLEN_FP32;    // number of full vectors
+    const int nloe = num_elems % VLEN_FP32;    // leftover elements
+
+    HVX_Vector mean_x_v;
+    HVX_Vector scale_v;
+    hvx_norm_moments_f32(src, num_elems, epsilon, &mean_x_v, &scale_v);
+    HVX_Vector mean_x_b = hvx_vec_repl_f32(mean_x_v);
 
     #pragma unroll(4)
     for (int i = 0; i < nvec; i++) {

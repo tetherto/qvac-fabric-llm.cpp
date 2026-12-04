@@ -66,14 +66,11 @@ inline void htp_runtime_count_hash(htp_memory_count & count, const Container & v
 
 template <typename Node>
 inline void htp_runtime_count_nodes(htp_memory_count & count, const std::vector<Node> & nodes) {
+    // fused/inputs/outputs are fixed-capacity htp_opvec members stored inline in Node.
     count.array(nodes.capacity(), sizeof(Node));
     for (const auto & node : nodes) {
-        count.array(node.fused.capacity(), sizeof(node.fused[0]));
-        count.array(node.inputs.capacity(), sizeof(node.inputs[0]));
-        count.array(node.outputs.capacity(), sizeof(node.outputs[0]));
         count.array(node.dummy.capacity(), sizeof(node.dummy[0]));
         count.array(node.dummy.size(), sizeof(*node.dummy[0]) + 2 * sizeof(void *));
-        count.add(node.name.capacity() + 1);
     }
 }
 

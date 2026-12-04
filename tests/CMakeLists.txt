@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 llama_add_compile_flags()
 
 # Optional args:
@@ -137,28 +139,29 @@ endfunction()
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
 
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge          ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-command-r         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-command-r.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-coder    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-coder.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-llm      ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-llm.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-falcon            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-gemma-4           ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-gpt-2             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-bpe         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-spm         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-mpt               ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-phi-3             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-phi-3.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen2             ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact            ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
-llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder         ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-command-r       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-command-r.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-coder  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-coder.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-llm    LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-llm.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-falcon          LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-gemma-4         LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf --check-decode)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-gpt-2           LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-bpe       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-llama-spm       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-mpt             LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-phi-3           LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-phi-3.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen2           LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-qwen35          LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-refact          LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
+llama_test(test-tokenizer-0 NAME test-tokenizer-0-starcoder       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
 if (NOT WIN32)
     llama_test_cmd(
         ${CMAKE_CURRENT_SOURCE_DIR}/test-tokenizers-repo.sh
         NAME test-tokenizers-ggml-vocabs
+        LABEL behavior
         WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        ARGS https://huggingface.co/ggml-org/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
+        ARGS https://huggingface.co/ggml-org-dev/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
     )
 endif()
 
@@ -219,7 +222,7 @@ if (TARGET ggml-vector-index)
 endif()
 
 if (LLAMA_LLGUIDANCE)
-    llama_build_and_test(test-grammar-llguidance.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+    llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()
 
 # llama_context state tests: KV and recurrent state save, load, copy, rollback
@@ -236,27 +239,35 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-    llama_build_and_test(test-unicode.cpp LINK llama)
-    llama_build_and_test(test-sampling.cpp LINK llama)
-    llama_build_and_test(test-reasoning-budget.cpp)
-    llama_build_and_test(test-grammar-parser.cpp LINK llama)
-    llama_build_and_test(test-grammar-integration.cpp)
-    llama_build_and_test(test-llama-grammar.cpp LINK llama)
-    llama_build_and_test(test-batch-alloc.cpp LINK llama)
-    llama_build_and_test(test-dflash-draft-vocab.cpp)
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-sampling-argmax.cpp  LABEL behavior)
+    llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
+    llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+    llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+    target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-dflash-draft-vocab.cpp LABEL "main behavior")
     target_include_directories(test-dflash-draft-vocab PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    llama_build_and_test(test-dflash-loader.cpp)
+    llama_build_and_test(test-dflash-loader.cpp LABEL "main behavior")
     target_include_directories(test-dflash-loader PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    llama_build_and_test(test-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    llama_build_and_test(test-dspine.cpp LABEL "main behavior")
+    target_include_directories(test-dspine PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
-    llama_build_and_test(test-server-component.cpp)
+    llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
-    llama_build_and_test(test-server-checkpoint-pool.cpp)
+    llama_build_and_test(test-server-checkpoint-pool.cpp LABEL "main behavior")
     target_include_directories(test-server-checkpoint-pool PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-checkpoint-pool PRIVATE server-context)
-    llama_build_and_test(test-json-schema-to-grammar.cpp)
+    llama_build_and_test(test-server-spec-n-auto.cpp)
+    target_include_directories(test-server-spec-n-auto PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-spec-n-auto PRIVATE server-context)
+    llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
         llama_build(test-quantize-stats.cpp)
@@ -268,119 +279,169 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build(test-tokenizer-1-bpe.cpp)
 
     # TODO: disabled due to slowness
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-aquila    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-aquila.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-falcon    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-2     ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-neox  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-neox.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-llama-bpe ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf --ignore-merges)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-mpt       ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-refact    ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
-    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-starcoder ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-aquila     LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-aquila.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-falcon     LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-falcon.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-2      LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-2.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-gpt-neox   LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gpt-neox.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-llama-bpe  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf --ignore-merges)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-mpt        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-mpt.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-refact     LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-refact.gguf)
+    #llama_test(test-tokenizer-1-bpe NAME test-tokenizer-1-starcoder  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-starcoder.gguf)
 
     # build test-tokenizer-1-spm target once and add many tests
     llama_build(test-tokenizer-1-spm.cpp)
 
-    llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-llama-spm ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
-    #llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-baichuan  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-baichuan.gguf)
+    llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-llama-spm  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+    #llama_test(test-tokenizer-1-spm  NAME test-tokenizer-1-baichuan  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-baichuan.gguf)
 
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
-    # TODO: after `test-llama-archs` is refactored to not link internal symbols, we can move all related tests out of
-    #       this branch and run them on all platforms
-    llama_build(test-llama-archs.cpp)
-    llama_test(test-llama-archs NAME test-glm5-kpool-sequences ARGS --glm5-kpool-sequences)
-    llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-metadata)
+    llama_build_and_test(test-kv-cells.cpp)
+    target_include_directories(test-kv-cells PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # test-kv-cache is registered above (LABEL behavior); it holds both upstream's and the fork's cases
+endif()
+
+llama_build(test-llama-archs.cpp)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # the downstream MTP and Hadamard saver tests reach llama internals that carry no LLAMA_API
+    # (llama_model_saver, llama_model::get_tensor, llama_context::get_sched), which llama.dll does not export
+    target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_INTERNALS)
     llama_test(test-llama-archs NAME test-mtp-shared-cpu ARGS --mtp-shared-cpu)
-    llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
-    llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min)
-    llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
-    llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
-    set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
     if (GGML_CUDA)
         llama_test(test-llama-archs NAME test-mtp-shared ARGS --mtp-shared)
     endif()
-    if (NOT GGML_WEBGPU)
-        llama_test(test-llama-archs NAME test-qsa-unified-multiseq ARGS --qsa-unified-multiseq --seed 1)
-    endif()
-
-    set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
-    file(MAKE_DIRECTORY "${MODEL_DIR}")
-
-    llama_test(
-        test-llama-archs
-        NAME test-generate-models
-        LABEL main
-        ARGS -o "${MODEL_DIR}"
-    )
-    set_tests_properties(test-generate-models PROPERTIES
-        FIXTURES_SETUP generate-models
-    )
-
-    # The dummy-model decode tests below get no benefit from many threads, and a
-    # high thread count makes them collapse on shared CI runners: every graph node
-    # is a threadpool barrier that needs all n_threads scheduled, so under external
-    # CPU contention the wall time degrades superlinearly (measured: the save/load
-    # sweep at 32 threads goes from 41 s idle to ~50 s per model with one competing
-    # 32-thread load — >90 min for the sweep). The CI workflows export
-    # LLAMA_ARG_THREADS=$(nproc); the explicit -t below overrides the env var.
-
-    # Test context state handling across all architectures, using the generated dummy models
-    llama_test(
-        test-llama-context
-        LABEL main
-        ARGS --models "${MODEL_DIR}" -t 4
-    )
-    # abort on graph reallocations that the initial reserve should have covered
-    # TIMEOUT is belt and braces for badly contended runners; the property also
-    # overrides the CTest default and the ctest --timeout values passed by the
-    # workflow jobs.
-    set_tests_properties(test-llama-context PROPERTIES
-        FIXTURES_REQUIRED generate-models
-        ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
-        TIMEOUT 3600
-    )
-
-    # the recurrent-state cases with the deferred gated delta net commit (qwen35, qwen35moe)
-    # its own working directory: the per-model logs would collide with test-llama-context under ctest -j
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred")
-    llama_test(
-        test-llama-context
-        NAME test-llama-context-gdn-deferred
-        LABEL main
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred"
-        ARGS --models "${MODEL_DIR}" -t 4 --test "rollback|replay|shared|swap"
-    )
-    set_tests_properties(test-llama-context-gdn-deferred PROPERTIES
-        FIXTURES_REQUIRED generate-models
-        ENVIRONMENT "LLAMA_GDN_DEFERRED=1;GGML_SCHED_DEBUG_REALLOC=1"
-        TIMEOUT 3600
-    )
-
-    llama_build(test-fit-measured.cpp)
-    llama_test(
-        test-fit-measured
-        LABEL main
-        ARGS "${MODEL_DIR}/llama-dense.gguf"
-    )
-    set_tests_properties(test-fit-measured PROPERTIES FIXTURES_REQUIRED generate-models)
-
-    llama_build(test-fusion.cpp)
-
-    llama_build_and_test(test-kv-cells.cpp)
-    target_include_directories(test-kv-cells PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    llama_build_and_test(test-kv-cache.cpp)
-    target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+endif()
+llama_test(test-llama-archs NAME test-glm5-kpool-sequences ARGS --glm5-kpool-sequences)
+llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-metadata)
+llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
+llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
+llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min)
+llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
+llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
+if (NOT GGML_WEBGPU)
+    llama_test(test-llama-archs NAME test-qsa-unified-multiseq ARGS --qsa-unified-multiseq --seed 1)
+endif()
+if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    llama_build(test-fp8.cpp)
+    set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
+    file(MAKE_DIRECTORY "${FP8_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-models LABEL "main behavior backend"
+        ARGS -a llama -s 1 -o "${FP8_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
+    llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
+        ARGS --models "${FP8_MODEL_DIR}")
+    llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
+        ARGS --models "${FP8_MODEL_DIR}" --kv)
+    set_tests_properties(test-fp8-requantize test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-models)
 endif()
 
-llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
-llama_build_and_test(test-jinja.cpp)
-llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
-llama_build_and_test(test-json-schema.cpp)
-llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-llama_build_and_test(test-chat-template.cpp)
+set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
+file(MAKE_DIRECTORY "${MODEL_DIR}")
+
+llama_test(
+    test-llama-archs
+    NAME test-generate-models
+    LABEL "main behavior backend"
+    ARGS -o "${MODEL_DIR}"
+)
+set_tests_properties(test-generate-models PROPERTIES
+    FIXTURES_SETUP generate-models
+)
+
+# Target model for test-speculative-rejection-sampling
+set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
+file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
+llama_test(
+    test-llama-archs
+    NAME test-generate-speculative-target
+    LABEL main
+    ARGS -a llama -s 999 -o "${SPEC_TARGET_DIR}"
+)
+set_tests_properties(
+    test-generate-speculative-target
+    PROPERTIES FIXTURES_SETUP speculative-model
+)
+
+# To avoid recreating the model use the fixture exclude any option:
+# -FA "^speculative-model$"
+llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+
+# The dummy-model decode tests below get no benefit from many threads, and a
+# high thread count makes them collapse on shared CI runners: every graph node
+# is a threadpool barrier that needs all n_threads scheduled, so under external
+# CPU contention the wall time degrades superlinearly (measured: the save/load
+# sweep at 32 threads goes from 41 s idle to ~50 s per model with one competing
+# 32-thread load — >90 min for the sweep). --models ignores -t and
+# LLAMA_ARG_THREADS: it runs min(hw/2, 4) models at once with (hw/2)/workers
+# threads each, so a 48-thread runner gets 4 x 6. TEST_ARG_HARDWARE_CONCURRENCY=8
+# pins that to 4 x 1.
+
+# Test context state handling across all architectures, using the generated dummy models
+llama_test(
+    test-llama-context
+    LABEL "main behavior backend"
+    ARGS --models "${MODEL_DIR}"
+)
+# abort on graph reallocations that the initial reserve should have covered
+# TIMEOUT is belt and braces for badly contended runners; the property also
+# overrides the CTest default and the ctest --timeout values passed by the
+# workflow jobs.
+set_tests_properties(test-llama-context PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;TEST_ARG_HARDWARE_CONCURRENCY=8"
+    TIMEOUT 3600
+)
+
+# the recurrent-state cases with the deferred gated delta net commit (qwen35, qwen35moe)
+# its own working directory: the per-model logs would collide with test-llama-context under ctest -j
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred")
+llama_test(
+    test-llama-context
+    NAME test-llama-context-gdn-deferred
+    LABEL "main behavior backend"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred"
+    ARGS --models "${MODEL_DIR}" --test "rollback|replay|shared|swap|swap-rollback|deferred-mode"
+)
+set_tests_properties(test-llama-context-gdn-deferred PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "LLAMA_GDN_DEFERRED=1;GGML_SCHED_DEBUG_REALLOC=1;TEST_ARG_HARDWARE_CONCURRENCY=8"
+    TIMEOUT 3600
+)
+
+llama_build(test-fit-measured.cpp)
+llama_test(
+    test-fit-measured
+    LABEL main
+    ARGS "${MODEL_DIR}/llama-dense.gguf"
+)
+set_tests_properties(test-fit-measured PROPERTIES FIXTURES_REQUIRED generate-models)
+
+llama_build(test-fusion.cpp)
+
+llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
+llama_build_and_test(test-jinja.cpp  LABEL behavior)
+llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
+llama_test_cmd(python3
+    NAME test-conversion-fp8
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
+)
+llama_test_cmd(python3
+    NAME test-kv-cache-scales
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
+)
+llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
-llama_build_and_test(test-log.cpp)
+llama_build_and_test(test-log.cpp  LABEL behavior)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
@@ -390,18 +451,20 @@ llama_build_and_test(
     peg-parser/test-python-dict-parser.cpp
     peg-parser/test-unicode.cpp
     peg-parser/tests.h
+    LABEL behavior
 )
 
 if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
-    set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
+    set(MODEL_NAME "stories15M-q4_0.gguf")
     set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")
 else()
-    set(MODEL_NAME "tinyllamas/stories15M-be.Q4_0.gguf")
+    set(MODEL_NAME "stories15M-be.Q4_0.gguf")
     set(MODEL_HASH "SHA256=9aec857937849d976f30397e97eb1cabb53eb9dcb1ce4611ba8247fb5f44c65d")
 endif()
 set(MODEL_DEST "${CMAKE_BINARY_DIR}/${MODEL_NAME}")
 
 add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
+    -DREPO=ggml-org-dev/stories15M
     -DDEST=${MODEL_DEST}
     -DNAME=${MODEL_NAME}
     -DHASH=${MODEL_HASH}
@@ -410,18 +473,18 @@ add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
 
 # the context state cases against a real model, the sweep above uses the generated dummy ones
-llama_test(test-llama-context NAME test-llama-context-model LABEL "model" ARGS -m "${MODEL_DEST}")
+llama_test(test-llama-context  NAME test-llama-context-model  LABEL "model behavior backend"  ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-download-model)
 
-llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
+llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
-
 
 llama_build(test-multi-instance-repro.cpp)
 
-llama_build_and_test(test-arg-parser.cpp)
-llama_build_and_test(test-model-resolution.cpp)
-llama_build_and_test(test-model-load-meta-only.cpp)
+llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
+llama_build_and_test(test-model-load-meta-only.cpp  LABEL behavior)
+llama_build_and_test(test-speculative-draft-mismatch.cpp LABEL behavior)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-mmap-direct-io test-mmap-direct-io.cpp ../src/llama-mmap.cpp ../src/llama-impl.cpp)
@@ -443,11 +506,11 @@ target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
-  llama_build_and_test(test-opt.cpp LINK ggml)
+  llama_build_and_test(test-opt.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
 if (GGML_METAL AND NOT GGML_BACKEND_DL)
     # calls the Metal backend's graph optimizer and fusion table directly
-    llama_build_and_test(test-metal-graph-optimize.cpp LINK ggml ggml-metal)
+    llama_build_and_test(test-metal-graph-optimize.cpp  LABEL "main behavior backend"  LINK ggml ggml-metal)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
@@ -562,11 +625,61 @@ endif()
 add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
-llama_build(test-backend-ops.cpp LINK ggml)
+llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (GGML_VULKAN)
+    # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
+    # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
+    llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -o LOOP_CTRL)
+    set_tests_properties(test-vk-bf16-copy-fail PROPERTIES ENVIRONMENT "GGML_VK_FORCE_BF16_COPY_FAIL=1")
+endif()
+
+llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+
+if (BUILD_SHARED_LIBS)
+    llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
+    target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
+else()
+    llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
+endif()
 
 llama_build_and_test(test-backend-memory.cpp LINK ggml)
+# a synthetic buffer type with a guard; needs the non-public ggml-backend-impl.h
+llama_build_and_test(test-backend-buffer-size.cpp LINK ggml)
+target_include_directories(test-backend-buffer-size PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 
-llama_build_and_test(test-tiled-mulmat.cpp LINK ggml)
+llama_build_and_test(test-vulkan-buffer-capacity.cpp LINK ggml)
+target_include_directories(test-vulkan-buffer-capacity PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
+
+
+llama_build_and_test(test-convrot.cpp LINK ggml)
+
+llama_build(test-im2col-3d.cpp LINK ggml)
+if (GGML_CPU)
+    llama_test(test-im2col-3d NAME test-im2col-3d-cpu LABEL "main behavior backend" ARGS CPU)
+endif()
+if (GGML_CUDA)
+    llama_test(test-im2col-3d NAME test-im2col-3d-cuda LABEL "main behavior backend" ARGS CUDA)
+    set_tests_properties(test-im2col-3d-cuda PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+llama_build(test-hip-scale-residual.cpp LINK ggml)
+llama_test(test-hip-scale-residual NAME test-hip-scale-residual-guards ARGS guards)
+if (GGML_CPU)
+    llama_test(test-hip-scale-residual NAME test-hip-scale-residual-cpu ARGS CPU)
+endif()
+
+llama_build(test-hip-fattn-f32.cpp LINK ggml)
+llama_test(test-hip-fattn-f32 NAME test-hip-fattn-f32-dispatch ARGS dispatch)
+if (GGML_CPU)
+    llama_test(test-hip-fattn-f32 NAME test-hip-fattn-f32-cpu ARGS CPU)
+endif()
+
+
+if (GGML_OPENCL)
+    find_package(Threads REQUIRED)
+    llama_build_and_test(test-opencl-concurrent-upload.cpp LINK ggml Threads::Threads)
+endif()
 
 # Vulkan TBQ/PQ copy-to-quant subgroup-size sweep. Spawns itself with different
 # GGML_VK_TBQ_COPY_SG_SIZE values to exercise the shader's cross-subgroup stitch
@@ -574,6 +687,13 @@ llama_build_and_test(test-tiled-mulmat.cpp LINK ggml)
 # GPU backend is available.
 llama_build_and_test(test-copy-tbq-subgroups.cpp)
 
+llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
+llama_build_and_test(test-model-load-disk.cpp   LABEL "model behavior")
+llama_build_and_test(test-model-load-memory.cpp LABEL "model behavior")
+target_include_directories(test-model-load-memory PRIVATE ${PROJECT_SOURCE_DIR}/common_test)
+llama_build_and_test(test-model-load-memory-split.cpp LABEL "model behavior")
+llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
+llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 # QVAC-21914: ggml-opencl flash-attention q-chunking parity vs the CPU
 # backend. Unconditional and self-skipping at runtime when no OpenCL device is
 # present (like test-copy-tbq-subgroups above), so it exercises chunking
@@ -619,10 +739,6 @@ if (GGML_BACKEND_DL AND NOT EMSCRIPTEN)
         target_include_directories(test-backend-loader-stub-${stub} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
         target_link_libraries(test-backend-loader-stub-${stub} PRIVATE ggml-base)
         target_compile_definitions(test-backend-loader-stub-${stub} PRIVATE STUB_NAME="STUB_${stub_upper}")
-        # Like the real backend modules (ggml_add_backend_library), so the log forwarding checks also run on Windows.
-        if (COMMAND ggml_backend_export_log_functions)
-            ggml_backend_export_log_functions(test-backend-loader-stub-${stub})
-        endif()
     endforeach()
     target_compile_definitions(test-backend-loader-stub-zero PRIVATE STUB_SCORE=0)
     target_compile_definitions(test-backend-loader-stub-ok   PRIVATE STUB_SCORE=5)
@@ -651,16 +767,9 @@ if (GGML_BACKEND_DL AND NOT EMSCRIPTEN)
     endif()
 endif()
 
-llama_build_and_test(test-model-load-cancel.cpp       LABEL "model")
-llama_build_and_test(test-model-load-disk.cpp         LABEL "model")
-llama_build_and_test(test-model-load-memory.cpp       LABEL "model")
-target_include_directories(test-model-load-memory PRIVATE ${PROJECT_SOURCE_DIR}/common_test)
-llama_build_and_test(test-model-load-memory-split.cpp LABEL "model")
-llama_build_and_test(test-autorelease.cpp       LABEL "model")
-llama_build_and_test(test-backend-sampler.cpp   LABEL "model")
 llama_build_and_test(test-laya.cpp)
 
-# XDNA NPU. Self-skipping when no XDNA device is registered.
+# XDNA NPU. Self-skipping when no XDNA device is registered; failing when one is listed but does not open.
 if (GGML_XDNA)
     # Load, run and free a model several times in one process (#293).
     llama_build_and_test(test-xdna-reload.cpp       LABEL "model")
@@ -669,21 +778,51 @@ if (GGML_XDNA)
     llama_build_and_test(test-xdna-graph.cpp)
     # Two llama contexts computing at once (-m model.gguf).
     llama_build_and_test(test-xdna-contexts.cpp     LABEL "model")
-    # A sequence's state saved and restored around other tokens (-m model.gguf).
+    # A sequence's state saved and restored around other tokens, and two
+    # sequences in one unified cache (-m model.gguf).
     llama_build_and_test(test-xdna-state.cpp        LABEL "model")
     # Every thread's CPU mask unchanged by the pinned host decode (-m model.gguf).
     llama_build_and_test(test-xdna-affinity.cpp     LABEL "model")
+    # An embedding model's layer outputs and pooled embeddings against the CPU (-m model.gguf).
+    llama_build_and_test(test-xdna-embedding.cpp    LABEL "model")
+    # A model's recurrent layers, prefill and decode, against the CPU backend
+    # (-m model.gguf; probes/gdn_widen_model.py makes one of 32 value heads).
+    llama_build_and_test(test-xdna-gdn.cpp          LABEL "model")
+    # A fused decode watched through an eval callback against the unwatched
+    # one (-m model.gguf).
+    llama_build_and_test(test-xdna-observe.cpp      LABEL "model")
+    # A context made after another was freed, while a third stays alive, against
+    # the third's tokens (-m model.gguf [-c n_ctx]).
+    llama_build_and_test(test-xdna-kv-reuse.cpp     LABEL "model")
     # The host-only backend tests are built with the backend
     # (ggml/src/ggml-xdna/CMakeLists.txt); they need no model and no device.
-    foreach(t test-xdna-repack test-xdna-head-rows test-xdna-match)
+    foreach(t test-xdna-repack test-xdna-head-rows test-xdna-match test-xdna-mark test-xdna-seq test-xdna-seg-reach
+              test-xdna-pfx-row)
         if (TARGET ${t})
             add_test(NAME ${t} COMMAND ${t} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+        endif()
+    endforeach()
+    # The committed design tag header against the kernel sources at the default gated layout: Python, no IRON, no device.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME test-xdna-design-tag
+                 COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/ggml/src/ggml-xdna/tests/test-xdna-design-tag.py
+                         ${GGML_XDNA_GATED_FMT_DEFAULT})
+    else()
+        message(STATUS "test-xdna-design-tag: no Python 3 interpreter, test not registered")
+    endif()
+    # The FFN pair and the fused attention layer on the device against the
+    # CPU, self-skipping; no model.
+    foreach(t test-xdna-pair test-xdna-att-layer)
+        if (TARGET ${t})
+            add_test(NAME ${t} COMMAND ${t})
         endif()
     endforeach()
 endif()
 
 if (APPLE)
     llama_build(test-rset-release.cpp)
+    llama_build_and_test(test-host-buffer-release.cpp LINK ggml)
 endif()
 
 # Test sequence token-count memory API
@@ -692,39 +831,44 @@ set_tests_properties(test-memory-seq-token-count PROPERTIES FIXTURES_REQUIRED te
 
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
-    llama_build_and_test(test-barrier.cpp LINK ggml)
-    llama_build_and_test(test-quantize-fns.cpp LINK ggml)
+    llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     target_include_directories(test-quantize-fns PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-    llama_build_and_test(test-quantize-perf.cpp LINK ggml)
-    llama_build_and_test(test-rope.cpp LINK ggml)
+    llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-rope-flux.cpp LABEL "main behavior backend" LINK ggml)
     find_package(Threads REQUIRED)
+    llama_build_and_test(test-cpu-affinity.cpp LINK ggml Threads::Threads)
+    set_tests_properties(test-cpu-affinity PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-tbq-init.cpp LINK ggml Threads::Threads)
     target_include_directories(test-tbq-init PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_test(test-tbq-init NAME test-tbq-init-correction)
     set_tests_properties(test-tbq-init PROPERTIES ENVIRONMENT "GGML_TQ_NORM_CORRECTION=0")
     set_tests_properties(test-tbq-init-correction PROPERTIES ENVIRONMENT "GGML_TQ_NORM_CORRECTION=1")
-    llama_build_and_test(test-gdn-deferred.cpp LINK ggml)
-    llama_build_and_test(test-col2im-1d.cpp LINK ggml)
-    llama_build_and_test(test-conv-1d.cpp LINK ggml)
+    llama_build_and_test(test-gdn-deferred.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-graph-leaves.cpp LABEL "main behavior backend" LINK ggml)
+    llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
 
 # libmtmd
 if (LLAMA_MTMD)
-    llama_build_and_test(test-mtmd-c-api.c LINK mtmd)
+    llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
     # QVAC-21914: clip flash-attention AUTO budget arithmetic (pure CPU).
     llama_build_and_test(test-clip-fa-cutoff.cpp LINK mtmd)
     target_include_directories(test-clip-fa-cutoff PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
 
     # QVAC-23075: legacy projector alias resolution, which must stay gated on general.name.
-    # Resolution is inline in clip-impl.h, so this one links on every platform.
+    # Resolution is inline in mtmd-impl.h, so this one links on every platform.
     llama_build_and_test(test-clip-projector-alias.cpp LINK mtmd)
     target_include_directories(test-clip-projector-alias PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
 
     if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
-        # Same reason as the llama tests above, and as the note at clip.h's
-        # clip_fa_effective_min_kv: these reach mtmd_calc_idefics3_sizing, clip_init and
-        # clip_log_set_callback, which carry no MTMD_API decoration and so are not exported
+        # Same reason as the llama tests above, and as the note at mtmd-subcontext.h's
+        # mtmd_fa_effective_min_kv: these reach mtmd_calc_idefics3_sizing and mtmd_model_load,
+        # which carry no MTMD_API decoration and so are not exported
         # across the Windows mtmd.dll boundary. They still run on every other platform, and on
         # Windows itself in a static build.
 
@@ -739,7 +883,7 @@ if (LLAMA_MTMD)
     endif()
 endif()
 
-llama_build_and_test(test-mtmd-impl.cpp LINK mtmd)
+llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -752,10 +896,10 @@ if (TARGET cpp-httplib)
 
         add_executable(test-gguf-model-data test-gguf-model-data.cpp)
         target_link_libraries(test-gguf-model-data PRIVATE gguf-model-data llama-common)
-        llama_test(test-gguf-model-data LABEL "model")
+        llama_test(test-gguf-model-data  LABEL "model behavior")
 
         # test-quant-type-selection requires gguf-model-data for remote model metadata
-        llama_build_and_test(test-quant-type-selection.cpp LABEL "model" LINK llama)
+        llama_build_and_test(test-quant-type-selection.cpp  LABEL "model behavior"  LINK llama)
         target_link_libraries(test-quant-type-selection PRIVATE gguf-model-data)
         target_compile_definitions(test-quant-type-selection PRIVATE
             SNAPSHOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/snapshots")
@@ -771,10 +915,10 @@ llama_build_and_test(test-tensor-name-length.cpp)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
-    llama_build_and_test(test-gguf.cpp LINK ggml)
+    llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
 
     # Needs non-public ggml{,-backend}-impl.h
-    llama_build_and_test(test-alloc.cpp LINK ggml)
+    llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

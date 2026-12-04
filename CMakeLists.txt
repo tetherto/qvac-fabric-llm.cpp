@@ -16,8 +16,8 @@ if (LLAMA_COREML OR LLAMA_COREML_FFN)
 endif()
 
 ### llama.cpp version
-set(LLAMA_VERSION_MAJOR 0)
-set(LLAMA_VERSION_MINOR 7)
+set(LLAMA_VERSION_MAJOR 1)
+set(LLAMA_VERSION_MINOR 0)
 set(LLAMA_VERSION_PATCH 0)
 set(LLAMA_VERSION_BASE "${LLAMA_VERSION_MAJOR}.${LLAMA_VERSION_MINOR}.${LLAMA_VERSION_PATCH}")
 
@@ -63,6 +63,27 @@ endif()
 
 option(LLAMA_USE_SYSTEM_GGML "Use system libggml" OFF)
 option(BUILD_LLAMA "Build, install LLAMA package artifacts as well." ON)
+option(FABRIC_BUILD_SPEECH "fabric: build the speech engines (engines/speech/) against the in-tree ggml" OFF)
+set(FABRIC_SPEECH_COREML_OPTIONS WHISPER_COREML PARAKEET_COREML TTS_CPP_COREML AUDIOGEN_COREML AUDIOGEN_MINIMAX_COREML)
+
+function(fabric_speech_coreml_requested result)
+    set(${result} OFF PARENT_SCOPE)
+    foreach (coreml_option IN LISTS FABRIC_SPEECH_COREML_OPTIONS)
+        if (${coreml_option})
+            set(${result} ON PARENT_SCOPE)
+        endif()
+    endforeach()
+endfunction()
+
+macro(fabric_enable_objc_before_ggml_for_speech_coreml)
+    fabric_speech_coreml_requested(FABRIC_SPEECH_COREML)
+    if (FABRIC_BUILD_SPEECH AND APPLE AND FABRIC_SPEECH_COREML)
+        enable_language(OBJC OBJCXX)
+        message(STATUS "fabric: Objective-C and Objective-C++ enabled before ggml for speech Core ML")
+    endif()
+endmacro()
+
+fabric_enable_objc_before_ggml_for_speech_coreml()
 
 option(LLAMA_WASM_MEM64 "llama: use 64-bit memory in WASM builds" ON)
 
@@ -117,7 +138,7 @@ endif()
 
 # subprocess spawning isn't a supported/sandbox-friendly operation on mobile OSes or in WASM
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "Android" OR ANDROID
-        OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten" OR EMSCRIPTEN)
+        OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten" OR EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "WASI")
     set(LLAMA_SUBPROCESS_DEFAULT OFF)
 else()
     set(LLAMA_SUBPROCESS_DEFAULT ON)
@@ -150,6 +171,7 @@ option(LLAMA_BUILD_SERVER    "llama: build server example"                      
 option(LLAMA_BUILD_APP       "llama: build the unified binary"                                                   ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_UI        "llama: build the embedded Web UI for server"                                       OFF)
 option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI from HF Bucket when available" ON)
+option(LLAMA_CONNECT         "llama: include the llama-connect tool (downloads a prebuilt binary)"               OFF)
 
 option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT})
 option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
@@ -168,6 +190,7 @@ option(FORCE_GGML_VK_PERF_LOGGER "Force vk performance logging in ggml" OFF)
 # Required for relocatable CMake package
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-info.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/common.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/win-app.cmake)
 
 if (NOT DEFINED LLAMA_BUILD_NUMBER)
     set(LLAMA_BUILD_NUMBER        ${BUILD_NUMBER})
@@ -243,6 +266,13 @@ if (NOT TARGET ggml AND NOT LLAMA_USE_SYSTEM_GGML)
     # ... otherwise assume ggml is added by a parent CMakeLists.txt
 endif()
 
+if (FABRIC_BUILD_SPEECH)
+    if (SPEECH_BUILD_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/speech)
+endif()
+
 #
 # build the library
 #
@@ -306,6 +336,15 @@ endif()
 option(LLAMA_BUILD_MTMD "llama: build tools/mtmd library standalone" OFF)
 if (LLAMA_BUILD_MTMD AND NOT (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS))
     add_subdirectory(tools/mtmd)
+endif()
+
+llama_apply_app_manifests()
+
+# qvac: upstream's server-context library alone (no HTTP server, UI, CLI or
+# executable), for the QVAC decision addon. See the file.
+option(QVAC_FABRIC_SERVER_CONTEXT "qvac: build and install the server-context library without the HTTP server" OFF)
+if (QVAC_FABRIC_SERVER_CONTEXT)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/qvac-server-context.cmake)
 endif()
 
 endif() # NOT BUILD_LLAMA
@@ -461,6 +500,10 @@ if (LLAMA_COREML_FFN)
     string(APPEND LLAMA_PC_LIBS_PRIVATE " -framework Metal")
 endif()
 
+set(LLAMA_PC_GGML_LIBS "-lggml -lggml-base")
+if (GGML_BACKEND_DL)
+    set(LLAMA_PC_GGML_LIBS "-lqvac-ggml-1 -lqvac-ggml-base-1")
+endif()
 configure_file(cmake/llama.pc.in
         "${CMAKE_CURRENT_BINARY_DIR}/llama.pc"
         @ONLY)
