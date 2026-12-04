@@ -1,11 +1,14 @@
 #include "models.h"
 
-ggml_cgraph * clip_graph_qwen3vl::build() {
+ggml_cgraph * mtmd_graph_qwen3vl::build() {
     GGML_ASSERT(model.patch_bias != nullptr);
     GGML_ASSERT(model.position_embeddings != nullptr);
     GGML_ASSERT(model.class_embedding == nullptr);
 
-    const int batch_size       = n_batch;
+    // [QWEN_VIDEO] a video batch is a pair of frames merged along the temporal axis
+    // into a single output tile; otherwise the batch holds same-size image tiles.
+    const bool is_video        = img_batch != nullptr && img_batch->is_video;
+    const int batch_size       = is_video ? 1 : n_batch;
     // batch_size > 1 encodes multiple same-size tiles in a single forward pass.
     // QKV/FFN run fully batched; attention is per-tile (each tile attends only to its own tokens).
     // M-RoPE offsets are mathematically inert in the vision encoder: relative attention cancels
@@ -18,13 +21,19 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
 
     int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
 
-    ggml_tensor * inp_raw = build_inp_raw();
-    ggml_tensor * inp = ggml_add(ctx0,
-            ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
-            ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
+    ggml_tensor * inp = nullptr;
+    if (is_video) {
+        inp = build_inp_temporal_merge();
+    } else {
+        // still image tiles: both temporal kernels see the same frame, per tile
+        ggml_tensor * inp_raw = build_inp_raw();
+        inp = ggml_add(ctx0,
+                ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
+                ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
 
-    GGML_ASSERT(img.nx() % (patch_size * 2) == 0);
-    GGML_ASSERT(img.ny() % (patch_size * 2) == 0);
+        GGML_ASSERT(img.nx() % (patch_size * 2) == 0);
+        GGML_ASSERT(img.ny() % (patch_size * 2) == 0);
+    }
 
     // spatial merge
     {

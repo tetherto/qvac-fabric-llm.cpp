@@ -56,8 +56,7 @@ jobs:
       - name: Setup Node.js (build the embedded web UI from source)
         uses: actions/setup-node@v4
         with:
-          node-version: lts/*
-          check-latest: true
+          node-version: 22
 
       - name: Install dependencies
         env:
@@ -108,7 +107,7 @@ jobs:
 
   hip:
     runs-on: ubuntu-22.04
-    container: rocm/dev-ubuntu-22.04:6.1.2
+    container: rocm/dev-ubuntu-22.04:6.3.4
 
     steps:
       - name: Clone
@@ -118,8 +117,7 @@ jobs:
       - name: Setup Node.js (build the embedded web UI from source)
         uses: actions/setup-node@v4
         with:
-          node-version: lts/*
-          check-latest: true
+          node-version: 22
 
       - name: Dependencies
         id: depends
@@ -164,6 +162,10 @@ jobs:
           save: true
 
   musa:
+    # QVAC divergence from upstream
+    # disabled while dl.mthreads.com rejects apt requests (HTTP 403)
+    # upstream fix pending in ggml-org/llama.cpp#32672
+    if: false
     runs-on: ubuntu-22.04
     container: registry.mthreads.com/mcconline/musa_sdk:5.2.0-devel-ubuntu22.04-s5000
 
@@ -175,8 +177,7 @@ jobs:
       - name: Setup Node.js (build the embedded web UI from source)
         uses: actions/setup-node@v4
         with:
-          node-version: lts/*
-          check-latest: true
+          node-version: 22
 
       - name: Dependencies
         id: depends

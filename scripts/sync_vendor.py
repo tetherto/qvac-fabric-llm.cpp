@@ -5,7 +5,11 @@ import os
 import sys
 import subprocess
 
-HTTPLIB_VERSION = "refs/tags/v0.62.0"
+HTTPLIB_VERSION = "refs/tags/v0.66.0"
+JSON_VERSION    = "v3.12.0"
+
+# stb has no release tag, so we pin a commit (stb_image v2.32)
+STB_COMMIT = "9f755b604db3492df2cbeb39bf84b81e3e3932e3"
 
 # used by examples/gguf-hash, these repos have no release tag, so we pin a commit
 XXHASH_COMMIT      = "9f465f1ea932d6ad9a26cd77496311ffa544cd68"
@@ -14,14 +18,14 @@ SHA256_COMMIT      = "5e637272c13f200872d55ff579f7e2ab6c3f252f"
 ROTATE_BITS_COMMIT = "27e784942f67db44abf2115c6638e735b579acd1"
 
 vendor = {
-    "https://github.com/nlohmann/json/releases/latest/download/json.hpp":     "vendor/nlohmann/json.hpp",
-    "https://github.com/nlohmann/json/releases/latest/download/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
+    f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json.hpp":     "vendor/nlohmann/json.hpp",
+    f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
 
-    "https://raw.githubusercontent.com/nothings/stb/refs/heads/master/stb_image.h": "vendor/stb/stb_image.h",
+    f"https://raw.githubusercontent.com/nothings/stb/{STB_COMMIT}/stb_image.h": "vendor/stb/stb_image.h",
 
     # not using latest tag to avoid this issue: https://github.com/ggml-org/llama.cpp/pull/17179#discussion_r2515877926
     # "https://github.com/mackron/miniaudio/raw/refs/tags/0.11.24/miniaudio.h": "vendor/miniaudio/miniaudio.h",
-    "https://github.com/mackron/miniaudio/raw/9634bedb5b5a2ca38c1ee7108a9358a4e233f14d/miniaudio.h": "vendor/miniaudio/miniaudio.h",
+    "https://github.com/mackron/miniaudio/raw/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/miniaudio.h": "vendor/miniaudio/miniaudio.h",
 
     f"https://raw.githubusercontent.com/yhirose/cpp-httplib/{HTTPLIB_VERSION}/httplib.h": "httplib.h",
     f"https://raw.githubusercontent.com/yhirose/cpp-httplib/{HTTPLIB_VERSION}/split.py":  "split.py",
@@ -202,7 +206,7 @@ patches = {
             '            // initial guess for decoded data size to avoid unnecessary reallocs\n'
             '            bpl = (s->img_x * z->depth + 7) / 8; // bytes per line, per component\n'
             '            raw_len = bpl * s->img_y * s->img_n /* pixels */ + s->img_y /* filter mode per row */;\n'
-            '            z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !is_iphone);\n'
+            '            z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !z->is_iphone);\n'
             '            if (z->expanded == NULL) return 0; // zlib should set error\n',
 
             '            if (z->idata == NULL) return stbi__err("no IDAT","Corrupt PNG");\n'
@@ -212,7 +216,7 @@ patches = {
             '            // This also rejects the trailing-zeros files that issue #276 let\n'
             '            // through; refusing is intended here.\n'
             '            if (!stbi__png_raw_len(z, z->depth, interlace, &exact_len)) return 0;\n'
-            '            z->expanded = (stbi_uc *) stbi__zlib_decode_exact_headerflag((char *) z->idata, ioff, exact_len, (int *) &raw_len, !is_iphone);\n'
+            '            z->expanded = (stbi_uc *) stbi__zlib_decode_exact_headerflag((char *) z->idata, ioff, exact_len, (int *) &raw_len, !z->is_iphone);\n'
             '            if (z->expanded == NULL) return 0; // zlib should set error\n'
         ),
     ],

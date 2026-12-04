@@ -42,7 +42,10 @@ Exact search scans every live slot. Filtered search restricts that scan to a
 caller-provided id set, while prepared filters cache the id-to-slot mapping for
 repeated queries. IVF-flat reduces the number of vectors scored by assigning
 vectors and queries to in-memory centroid lists. It is an optional search
-accelerator and does not change the storage format.
+accelerator and does not change the storage format. On a TurboVec index the
+build reorders the stored rows so each list is contiguous: TurboVec scores
+rows in blocks of 32, and a list spread over many blocks costs as much as a
+full scan.
 
 A `.tvim` file is a complete index snapshot. Normal loading materializes the
 index in memory, while mmap loading keeps supported vector sections mapped
@@ -174,7 +177,17 @@ full scan's, the same as upstream, and real embeddings fare better (see
 upstream's measurements). The results match upstream's single-threaded
 staged search bit for bit, ties included, down to the batch query whose
 sampled seed comes up short and is rescanned unseeded (with single-query
-tables under the aarch64 rules, with the batch's own under the x86 rules).
+tables under the aarch64 rules, with the batch's own under the x86 rules),
+with one exception. The statistics that weigh the lower planes in the
+shortlist ranking are counted over every row, where upstream counts the
+first 2,048. Counted that way they do not depend on the row order, so an IVF
+build, which moves the rows into list order, does not change staged
+results, in memory or after a save and load. On an index of more than 2,048
+rows the ids can therefore differ from upstream's; the returned scores are
+still exactly the full scan's. The full count is one pass over the codes,
+paid on the first staged search after a load or promotion; adds and removes
+then update the counts, so results never depend on when the index was
+last searched or saved.
 A batch over an index with no filter and no removed rows scans the sign
 planes for several queries at once (four on aarch64, six on x86).
 Upstream's thread-pool variant refines inside its scan and can return
@@ -182,7 +195,10 @@ different ids; here a lone query over 32,768 or more vectors splits its scan
 across the index's threads without changing any result. An index stays
 staged if it later shrinks below the threshold.
 `ggml_vec_index_turbovec_set_staged(idx, 0)` makes an index scan in full
-instead. On x86, as upstream does, the sign planes are scanned with the
+instead and frees the planes. To load an index that way, pass
+`GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF` to `ggml_vec_index_load_with_flags`
+or `ggml_vec_index_from_bytes_with_flags`: a large index then never builds
+the planes during the load. On x86, as upstream does, the sign planes are scanned with the
 `vpermb` arithmetic, the shortlist is ranked by counting bit masks against the
 query rather than through lookup tables, and a 4-bit shortlist is rescored
 straight from the bit planes. A 2-bit shortlist is rescored row by row
@@ -231,6 +247,17 @@ before search.
   search fewer lists and may return different results from exact search.
   Probing at least the number of built lists searches all lists, so candidate
   coverage matches exact search. IVF state is not persisted in snapshots.
+  On a TurboVec index the build moves the rows into list order. Search
+  returns the same ids and scores, except that a TurboVec 1.x index orders
+  equal scores by row, so tied rows from different lists can swap.
+  `ggml_vec_index_ids` reports the new order, prepared filters become stale,
+  and the next `ggml_vec_index_sync` rewrites the whole file. The move needs
+  memory for one extra copy of the codes, or two when the index also keeps
+  packed rows, as staged search does. Without that memory, or on a read-only
+  mmap, delta-log bound or tombstoned index, the build keeps the rows where
+  they are. Initial centroids are picked in id order and `n_iter` e-means
+  passes refine them, with a fixed shuffle seed, so on the same build
+  rebuilding an unchanged index gives the same lists and moves nothing.
 
 `ggml_vec_index_prepare` is an optional cache warmup for TurboVec rotation and
 codebook state; other storage modes ignore it. New callers should
@@ -238,7 +265,9 @@ use `ggml_vec_index_build_ivf` when approximate-search preparation is needed.
 
 Higher `nprobe` values search more lists and generally improve recall at higher
 cost. IVF uses the same dot-product score as exact search, assigning vectors and
-queries to arithmetic centroids with dot-product scoring. Low `nprobe` values
+queries to centroids with dot-product scoring. The centroids are trained with
+spherical e-means, mini-batch k-means with moving-average centroids, so they
+are unit length after at least one pass. Low `nprobe` values
 are a recall/latency heuristic; probing all built lists gives exact-search
 candidate coverage. For cosine-like IVF behavior, normalize vectors before
 insertion and normalize queries before search.
@@ -297,10 +326,10 @@ interchangeable with turbovec 1.1 and later in both directions; v7 files and
 v8 files in the bit-planes unit layout load too, and positional `.tv` files
 (no ids) are rejected. Removal is upstream's swap-remove (the last row moves
 into the hole), so a snapshot is byte-identical to the one turbovec writes
-for the same history. Like turbovec, an index that would search in stages at
-its current size stores its block units in the bit-planes layout and every
-other index in the sequential one; both forms load in either
-implementation.
+for the same history, until an IVF build reorders the rows. Like turbovec,
+an index that would search in stages at its current size stores its block
+units in the bit-planes layout and every other index in the sequential one;
+both forms load in either implementation.
 Each header slot reserves room for 1024 pending removals, so even a small file
 carries a few hundred KiB of zero padding; the writer leaves it as a file hole
 where the filesystem supports one. v8 carries no checksum over the block
@@ -317,8 +346,8 @@ codes.
 through memory, and `ggml_vec_index_serialized_size` reports its size.
 
 `ggml_vec_index_sync` saves a TurboVec index incrementally, as turbovec's
-`sync` does. The first sync to a path, and the first after a calibrate, writes
-the whole file and claims it with a random nonce. Later syncs write only the
+`sync` does. The first sync to a path, and the first after a calibrate or an
+IVF build, writes the whole file and claims it with a random nonce. Later syncs write only the
 appended or changed block units plus one commit header and make them durable
 with a single fsync; removals inside committed blocks ride the header as redo
 ops. Each header names the units its sync wrote and their digest, so a commit

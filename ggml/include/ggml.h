@@ -1,178 +1,5 @@
 #pragma once
 
-//
-// GGML Tensor Library
-//
-// This documentation is still a work in progress.
-// If you wish some specific topics to be covered, feel free to drop a comment:
-//
-//   https://github.com/ggml-org/whisper.cpp/issues/40
-//
-// ## Overview
-//
-// This library implements:
-//
-//  - a set of tensor operations
-//  - automatic differentiation
-//  - basic optimization algorithms
-//
-// The aim of this library is to provide a minimalistic approach for various machine learning tasks. This includes,
-// but is not limited to, the following:
-//
-//  - linear regression
-//  - support vector machines
-//  - neural networks
-//
-// The library allows the user to define a certain function using the available tensor operations. This function
-// definition is represented internally via a computation graph. Each tensor operation in the function definition
-// corresponds to a node in the graph. Having the computation graph defined, the user can choose to compute the
-// function's value and/or its gradient with respect to the input variables. Optionally, the function can be optimized
-// using one of the available optimization algorithms.
-//
-// For example, here we define the function: f(x) = a*x^2 + b
-//
-//   {
-//       struct ggml_init_params params = {
-//           .mem_size   = 16*1024*1024,
-//           .mem_buffer = NULL,
-//       };
-//
-//       // memory allocation happens here
-//       struct ggml_context * ctx = ggml_init(params);
-//
-//       struct ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-//
-//       ggml_set_param(ctx, x); // x is an input variable
-//
-//       struct ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-//       struct ggml_tensor * b  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-//       struct ggml_tensor * x2 = ggml_mul(ctx, x, x);
-//       struct ggml_tensor * f  = ggml_add(ctx, ggml_mul(ctx, a, x2), b);
-//
-//       ...
-//   }
-//
-// Notice that the function definition above does not involve any actual computation. The computation is performed only
-// when the user explicitly requests it. For example, to compute the function's value at x = 2.0:
-//
-//   {
-//       ...
-//
-//       struct ggml_cgraph * gf = ggml_new_graph(ctx);
-//       ggml_build_forward_expand(gf, f);
-//
-//       // set the input variable and parameter values
-//       ggml_set_f32(x, 2.0f);
-//       ggml_set_f32(a, 3.0f);
-//       ggml_set_f32(b, 4.0f);
-//
-//       ggml_graph_compute_with_ctx(ctx, &gf, n_threads);
-//
-//       printf("f = %f\n", ggml_get_f32_1d(f, 0));
-//
-//       ...
-//   }
-//
-// The actual computation is performed in the ggml_graph_compute() function.
-//
-// The ggml_new_tensor_...() functions create new tensors. They are allocated in the memory buffer provided to the
-// ggml_init() function. You have to be careful not to exceed the memory buffer size. Therefore, you have to know
-// in advance how much memory you need for your computation. Alternatively, you can allocate a large enough memory
-// and after defining the computation graph, call the ggml_used_mem() function to find out how much memory was
-// actually needed.
-//
-// The ggml_set_param() function marks a tensor as an input variable. This is used by the automatic
-// differentiation and optimization algorithms.
-//
-// The described approach allows to define the function graph once and then compute its forward or backward graphs
-// multiple times. All computations will use the same memory buffer allocated in the ggml_init() function. This way
-// the user can avoid the memory allocation overhead at runtime.
-//
-// The library supports multi-dimensional tensors - up to 4 dimensions. The FP16 and FP32 data types are first class
-// citizens, but in theory the library can be extended to support FP8 and integer data types.
-//
-// Each tensor operation produces a new tensor. Initially the library was envisioned to support only the use of unary
-// and binary operations. Most of the available operations fall into one of these two categories. With time, it became
-// clear that the library needs to support more complex operations. The way to support these operations is not clear
-// yet, but a few examples are demonstrated in the following operations:
-//
-//   - ggml_permute()
-//   - ggml_conv_1d_1s()
-//   - ggml_conv_1d_2s()
-//
-// For each tensor operator, the library implements a forward and backward computation function. The forward function
-// computes the output tensor value given the input tensor values. The backward function computes the adjoint of the
-// input tensors given the adjoint of the output tensor. For a detailed explanation of what this means, take a
-// calculus class, or watch the following video:
-//
-//   What is Automatic Differentiation?
-//   https://www.youtube.com/watch?v=wG_nF1awSSY
-//
-//
-// ## Tensor data (struct ggml_tensor)
-//
-// The tensors are stored in memory via the ggml_tensor struct. The structure provides information about the size of
-// the tensor, the data type, and the memory buffer where the tensor data is stored. Additionally, it contains
-// pointers to the "source" tensors - i.e. the tensors that were used to compute the current tensor. For example:
-//
-//   {
-//       struct ggml_tensor * c = ggml_add(ctx, a, b);
-//
-//       assert(c->src[0] == a);
-//       assert(c->src[1] == b);
-//   }
-//
-// The multi-dimensional tensors are stored in row-major order. The ggml_tensor struct contains fields for the
-// number of elements in each dimension ("ne") as well as the number of bytes ("nb", a.k.a. stride). This allows
-// to store tensors that are not contiguous in memory, which is useful for operations such as transposition and
-// permutation. All tensor operations have to take the stride into account and not assume that the tensor is
-// contiguous in memory.
-//
-// The data of the tensor is accessed via the "data" pointer. For example:
-//
-//   {
-//       const int nx = 2;
-//       const int ny = 3;
-//
-//       struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nx, ny);
-//
-//       for (int y = 0; y < ny; y++) {
-//           for (int x = 0; x < nx; x++) {
-//               *(float *) ((char *) a->data + y*a->nb[1] + x*a->nb[0]) = x + y;
-//           }
-//       }
-//
-//       ...
-//   }
-//
-// Alternatively, there are helper functions, such as ggml_get_f32_1d() and ggml_set_f32_1d() that can be used.
-//
-// ## The matrix multiplication operator (ggml_mul_mat)
-//
-// TODO
-//
-//
-// ## Multi-threading
-//
-// TODO
-//
-//
-// ## Overview of ggml.c
-//
-// TODO
-//
-//
-// ## SIMD optimizations
-//
-// TODO
-//
-//
-// ## Debugging ggml
-//
-// TODO
-//
-//
-
 #ifdef GGML_SHARED
 #    if defined(_WIN32) && !defined(__MINGW32__)
 #        ifdef GGML_BUILD
@@ -383,6 +210,8 @@ extern "C" {
     GGML_API void        ggml_fp32_to_bf16_row_ref(const float *, ggml_bf16_t *, int64_t);
     GGML_API void        ggml_fp32_to_bf16_row(const float *, ggml_bf16_t *, int64_t);
 
+    typedef struct { uint8_t bits; } ggml_fp8_e4m3_t;
+
     struct ggml_object;
     struct ggml_context;
     struct ggml_cgraph;
@@ -432,14 +261,16 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_TBQ3_0    = 43, // TurboQuant 3-bit + QJL Stage 2, block=128 (4.25 bpw)
-        GGML_TYPE_TBQ4_0    = 44, // TurboQuant 4-bit + QJL Stage 2, block=128 (5.25 bpw)
-        GGML_TYPE_TBQ3_0_64 = 45, // TurboQuant 3-bit + QJL Stage 2, block=64  (4.5 bpw)
-        GGML_TYPE_TBQ4_0_64 = 46, // TurboQuant 4-bit + QJL Stage 2, block=64  (5.5 bpw)
-        GGML_TYPE_PQ3_0     = 47, // PolarQuant 3-bit (Stage 1 only), block=128 (3.125 bpw)
-        GGML_TYPE_PQ3_0_64  = 48, // PolarQuant 3-bit (Stage 1 only), block=64  (3.25 bpw)
-        GGML_TYPE_PQ4_0     = 49, // PolarQuant 4-bit (Stage 1 only), block=128 (4.125 bpw)
-        GGML_TYPE_PQ4_0_64  = 50, // PolarQuant 4-bit (Stage 1 only), block=64  (4.25 bpw)
+        GGML_TYPE_F8_E4M3 = 43,
+        // fabric KV-cache-only types, moved out of the upstream range (not stored in GGUF files)
+        GGML_TYPE_TBQ3_0    = 52, // TurboQuant 3-bit + QJL Stage 2, block=128 (4.25 bpw)
+        GGML_TYPE_TBQ4_0    = 53, // TurboQuant 4-bit + QJL Stage 2, block=128 (5.25 bpw)
+        GGML_TYPE_TBQ3_0_64 = 54, // TurboQuant 3-bit + QJL Stage 2, block=64  (4.5 bpw)
+        GGML_TYPE_TBQ4_0_64 = 55, // TurboQuant 4-bit + QJL Stage 2, block=64  (5.5 bpw)
+        GGML_TYPE_PQ3_0     = 56, // PolarQuant 3-bit (Stage 1 only), block=128 (3.125 bpw)
+        GGML_TYPE_PQ3_0_64  = 57, // PolarQuant 3-bit (Stage 1 only), block=64  (3.25 bpw)
+        GGML_TYPE_PQ4_0     = 58, // PolarQuant 4-bit (Stage 1 only), block=128 (4.125 bpw)
+        GGML_TYPE_PQ4_0_64  = 59, // PolarQuant 4-bit (Stage 1 only), block=64  (4.25 bpw)
         GGML_TYPE_PQ2_0     = 142,
         GGML_TYPE_PTQ1_0    = 143,
         GGML_TYPE_COUNT     = 144,
@@ -454,7 +285,6 @@ extern "C" {
     // the precision parameters are stored as ggml_tensor.op_params to the respective ops
     enum ggml_prec {
         GGML_PREC_UNDEFINED = 0,
-        GGML_PREC_DEFAULT   = 0,  // note: deprecated, use GGML_PREC_UNDEFINED
         GGML_PREC_F32       = 10,
         GGML_PREC_BF16      = 15,
         GGML_PREC_F16       = 20,
@@ -464,8 +294,11 @@ extern "C" {
 
     // op hint
     enum ggml_op_hint {
-        GGML_HINT_NONE             = 0,
-        GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_NONE                 = 0,
+        GGML_HINT_SRC0_IS_HADAMARD     = 1,
+        // src0 is the dense normalized ConvRot H256 matrix (ggml_convrot with
+        // group_size 256); backends without a native transform run the plain matmul
+        GGML_HINT_SRC0_IS_CONVROT_H256 = 2,
     };
 
     // model file types
@@ -498,6 +331,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
+        GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_PQ2_0  = 141, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0 = 143, // except 1d tensors
     };
@@ -509,7 +343,6 @@ extern "C" {
         GGML_OP_DUP,
         GGML_OP_ADD,
         GGML_OP_ADD_ID,
-        GGML_OP_ADD1,
         GGML_OP_ACC,
         GGML_OP_SUB,
         GGML_OP_MUL,
@@ -558,8 +391,6 @@ extern "C" {
         GGML_OP_GET_ROWS_BACK,
         GGML_OP_SET_ROWS,
         GGML_OP_DIAG,
-        GGML_OP_DIAG_MASK_INF,
-        GGML_OP_DIAG_MASK_ZERO,
         GGML_OP_SOFT_MAX,
         GGML_OP_SOFT_MAX_BACK,
         GGML_OP_ROPE,
@@ -609,6 +440,8 @@ extern "C" {
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
+        GGML_OP_TOP_K_MASK,
+        GGML_OP_TOP_K_ROWS,
 
         GGML_OP_UNARY,
 
@@ -669,6 +502,20 @@ extern "C" {
         // snapshot per draft token. See ggml_gated_delta_net_deferred.
         GGML_OP_GATED_DELTA_NET_DEFERRED,
         GGML_OP_GDN_CONV_DEFERRED,
+
+        // conv and gated delta net over sequences of different lengths in one batch
+        GGML_OP_SSM_CONV_RAGGED,
+        GGML_OP_GATED_DELTA_NET_RAGGED,
+
+        // ConvRot (ComfyUI TensorWise I8 diffusion weights): the I8 linear layer
+        // that rotates each 256-wide scaled weight block, and the activation-side
+        // rotation that lets the same layer run on the standard matmul kernels.
+        GGML_OP_MUL_MAT_CONVROT,
+        GGML_OP_CONVROT,
+
+        // Flux RoPE: rotates each even/odd pair by a precomputed 2x2 matrix and
+        // permutes [d_head, n_head, L, N] into the flash-attention layout.
+        GGML_OP_ROPE_FLUX,
 
         GGML_OP_COUNT,
     };
@@ -853,10 +700,6 @@ extern "C" {
     GGML_API size_t  ggml_type_size(enum ggml_type type);             // size in bytes for all elements in a block
     GGML_API size_t  ggml_row_size (enum ggml_type type, int64_t ne); // size in bytes for all elements in a row
 
-    GGML_DEPRECATED(
-    GGML_API double ggml_type_sizef(enum ggml_type type), // ggml_type_size()/ggml_blck_size() as float
-    "use ggml_row_size() instead");
-
     GGML_API const char * ggml_type_name(enum ggml_type type);
     GGML_API const char * ggml_op_name  (enum ggml_op   op);
     GGML_API const char * ggml_op_symbol(enum ggml_op   op);
@@ -1024,23 +867,12 @@ extern "C" {
             enum   ggml_type      type);
 
     // dst[i0, i1, i2] = a[i0, i1, i2] + b[i0, ids[i1, i2]]
+    // an id of -1 adds nothing: dst[i0, i1, i2] = a[i0, i1, i2]
     GGML_API struct ggml_tensor * ggml_add_id(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
-
-    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_add1(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            struct ggml_tensor  * b),
-        "use ggml_add instead");
-
-    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_add1_inplace(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            struct ggml_tensor  * b),
-        "use ggml_add_inplace instead");
 
     // dst = a
     // view(dst, nb1, nb2, nb3, offset) += b
@@ -1623,6 +1455,16 @@ extern "C" {
             enum ggml_prec       prec,
             int                  idx);
 
+    // [TAG_GGML_PREC]
+    // get the accumulator / src[idx] precision set by the functions above
+    // return GGML_PREC_UNDEFINED when the op does not carry the requested precision
+    GGML_API enum ggml_prec ggml_prec_get_acc(
+            const struct ggml_tensor * a);
+
+    GGML_API enum ggml_prec ggml_prec_get_src(
+            const struct ggml_tensor * a,
+            int                        idx);
+
     // A: k columns, n rows => [ne03, ne02, n, k]
     // B: k columns, m rows  (i.e. we transpose it internally) => [ne03 * x, ne02 * y, m, k]
     // result is n columns, m rows => [ne03 * x, ne02 * y, m, n]
@@ -1631,24 +1473,85 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
-    // change the precision of a matrix multiplication
-    // set to GGML_PREC_F32 for higher precision (useful for phi-2)
-    GGML_DEPRECATED(GGML_API void ggml_mul_mat_set_prec(
-            struct ggml_tensor * a,
-            enum ggml_prec       prec),
-        "use ggml_prec_set_acc() instead");
-
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(
             struct ggml_tensor * a,
             enum ggml_op_hint    hint);
 
+    // ConvRot linear layer on ComfyUI TensorWise I8 weights.
+    //
+    // Each group_size-wide block of a scaled weight row is rotated by the
+    // normalized regular radix-4 Hadamard before the dot product. Only
+    // group_size 256 is accepted.
+    //
+    // activations : F32 or F16 [in_features, batch, ...]
+    // weights     : I8  [in_features, out_features]
+    // scales      : F32 [out_features, 1], one scale per weight row
+    // result      : F32 [out_features, batch, ...]
+    GGML_API struct ggml_tensor * ggml_mul_mat_convrot(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * activations,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * scales,
+            int32_t               group_size);
+
+    // ask the backend for its F16 compatibility arithmetic (F16 operands and
+    // output, as the F16 loaders produce); the weights stay I8 at rest
+    GGML_API void ggml_mul_mat_convrot_set_f16_compat(
+            struct ggml_tensor * a,
+            bool                 enabled);
+
+    // ConvRot rotation of every group_size-wide block along dimension 0.
+    //
+    // a is F32 and a->ne[0] a multiple of group_size. The rotation is
+    // symmetric and orthogonal, so (H*w) . x == w . (H*x): rotating the
+    // activations lets a ConvRot layer run on ggml_mul_mat with weights
+    // repacked by ggml_convrot_repack_q8_0().
+    GGML_API struct ggml_tensor * ggml_convrot(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int32_t               group_size);
+
+    GGML_API struct ggml_tensor * ggml_convrot_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int32_t               group_size);
+
+    // true for a power of four in [4, 1024]
+    GGML_API bool ggml_convrot_group_size_is_valid(int32_t group_size);
+
+    // ggml_mul_mat(weights, ggml_convrot(activations, group_size))
+    //
+    // weights     : [in_features, out_features], any ggml_mul_mat type,
+    //               typically Q8_0 from ggml_convrot_repack_q8_0()
+    // activations : F32 [in_features, batch, ...]
+    GGML_API struct ggml_tensor * ggml_convrot_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * activations,
+            int32_t               group_size);
+
+    // Repack I8 ConvRot weights [in_features, out_features] with one F32 scale
+    // per row into Q8_0 rows. The int8 values are copied verbatim; the only
+    // rounding is the row scale becoming the F16 scale of each block, which
+    // loses relative precision below 2^-14 and cannot represent scales above
+    // the F16 range. in_features must be a multiple of 32. Returns the packed
+    // size in bytes; pass dst == NULL to query it.
+    GGML_API size_t ggml_convrot_repack_q8_0(
+            const int8_t * weights,
+            const float  * scales,
+            int64_t        in_features,
+            int64_t        out_features,
+            void         * dst);
+
     // indirect matrix multiplication
+    // an id of -1 skips the slot and zeroes the matching row of the result
     //
     // [TAG_MUL_MAT_ID_DUPLICATE_ID]
     // note: this op has undefined behaviour if a given `a` is referenced more than once for a given `b`
     //       (i.e. duplicate experts per token are not guaranteed to be supported in all backends)
     // TODO: add backend support: https://github.com/ggml-org/llama.cpp/pull/29998#issuecomment-6153742533
+    // the CPU backend skips negative ids, their rows of the result are zero
     GGML_API struct ggml_tensor * ggml_mul_mat_id(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,
@@ -1923,30 +1826,6 @@ extern "C" {
         struct ggml_context     * ctx,
         struct ggml_tensor      * a);
 
-    // set elements above the diagonal to -INF
-    GGML_API struct ggml_tensor * ggml_diag_mask_inf(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            int                   n_past);
-
-    // in-place, returns view(a)
-    GGML_API struct ggml_tensor * ggml_diag_mask_inf_inplace(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            int                   n_past);
-
-    // set elements above the diagonal to 0
-    GGML_API struct ggml_tensor * ggml_diag_mask_zero(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            int                   n_past);
-
-    // in-place, returns view(a)
-    GGML_API struct ggml_tensor * ggml_diag_mask_zero_inplace(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            int                   n_past);
-
     GGML_API struct ggml_tensor * ggml_clamp(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2150,39 +2029,16 @@ extern "C" {
             float                 beta_fast,
             float                 beta_slow);
 
-    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_rope_custom(
+    // Fused Flux RoPE: rotates every (even, odd) pair of a by the precomputed
+    // matrix b and permutes the result for flash attention.
+    // a: [d_head, n_head, L, N] F32, may be non-contiguous
+    // b: [2, 2, d_head/2, L] F32 with b[i, j] multiplying input component i into
+    //    output component j, or NULL to permute only
+    // result: [d_head, L, N*n_head] F32, contiguous
+    GGML_API struct ggml_tensor * ggml_rope_flux(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
-            struct ggml_tensor  * b,
-            int                   n_dims,
-            int                   mode,
-            int                   n_ctx_orig,
-            float                 freq_base,
-            float                 freq_scale,
-            float                 ext_factor,
-            float                 attn_factor,
-            float                 beta_fast,
-            float                 beta_slow),
-        "use ggml_rope_ext instead");
-
-    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_rope_custom_inplace(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            struct ggml_tensor  * b,
-            int                   n_dims,
-            int                   mode,
-            int                   n_ctx_orig,
-            float                 freq_base,
-            float                 freq_scale,
-            float                 ext_factor,
-            float                 attn_factor,
-            float                 beta_fast,
-            float                 beta_slow),
-        "use ggml_rope_ext_inplace instead");
-
-    // compute correction dims for YaRN RoPE scaling
-    GGML_API void ggml_rope_yarn_corr_dims(
-        int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]);
+            struct ggml_tensor  * b);
 
     // rotary position embedding backward, i.e compute dx from dy
     // a - dy
@@ -2225,6 +2081,11 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_rope_set_offset(
             struct ggml_tensor  * a,
             int                   n_offs);
+
+    // control rounding of YaRN correction bounds (default: true)
+    GGML_API struct ggml_tensor * ggml_rope_set_truncate(
+            struct ggml_tensor * a,
+            bool                 truncate);
 
     // im2col
     // converts data into a format that effectively results in a convolution when combined with matrix multiplication
@@ -2484,7 +2345,7 @@ extern "C" {
         GGML_SCALE_MODE_BILINEAR = 1,
         GGML_SCALE_MODE_BICUBIC  = 2,
 
-        GGML_SCALE_MODE_COUNT
+        GGML_SCALE_MODE_COUNT = 3
     };
 
     enum ggml_scale_flag {
@@ -2499,18 +2360,6 @@ extern "C" {
             struct ggml_tensor  * a,
             int                   scale_factor,
             enum ggml_scale_mode  mode);
-
-    // interpolate
-    // interpolate scale to specified dimensions
-    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_upscale_ext(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            int                   ne0,
-            int                   ne1,
-            int                   ne2,
-            int                   ne3,
-            enum ggml_scale_mode  mode),
-        "use ggml_interpolate instead");
 
     // Up- or downsamples the input to the specified size.
     // 2D scale modes (eg. bilinear) are applied to the first two dimensions.
@@ -2907,6 +2756,7 @@ extern "C" {
     // mask:    [n_kv,     n_batch, ne32,      ne3]
     // kv_rows: [n_kv,     ne3] I32, mask column i of slice i3 uses row kv_rows[i, i3] of k and v
     // negative rows are padding, their mask entries must be -inf
+    // the result is repeatable only for the same order of the list
     GGML_API struct ggml_tensor * ggml_flash_attn_ext_rows(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2917,11 +2767,6 @@ extern "C" {
             float                 scale,
             float                 max_bias,
             float                 logit_softcap);
-
-    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_set_prec(
-            struct ggml_tensor * a,
-            enum ggml_prec       prec),
-        "use ggml_prec_set_acc() instead");
 
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
@@ -2935,6 +2780,16 @@ extern "C" {
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
+
+    // Add table[indices[key, query], head, query] to the mask. The CPU adds in F32; GPU backends round the sum to F16,
+    // as the F16 mask of the dense fallback stores it. Queries from all streams are flattened in stream order.
+    // Indices must be in [0, table->ne[0]).
+    GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * indices);
 
     enum ggml_flash_attn_ext_back_target {
         GGML_FLASH_ATTN_EXT_BACK_STATS = 0, // [2, n_batch, n_head, ne3]: (logsumexp, dot(grad_o, o)) per q row
@@ -3153,6 +3008,40 @@ extern "C" {
             struct ggml_tensor  * a,
             int64_t               K);
 
+    // ragged variants of ggml_ssm_conv and ggml_gated_delta_net: the sequences of a batch may have
+    // different lengths. The tokens of seq s are rows [seq_off[s], seq_off[s + 1]) of the inputs.
+    //
+    // causal depthwise conv, preceded per seq by its conv state:
+    //   x       : [C, n_tokens]
+    //   state   : [d_conv - 1, C, n_seqs] (time-major per channel, as ggml_ssm_conv's conv_x)
+    //   w       : [d_conv, C]
+    //   seq_off : I32 [n_seqs + 1]
+    // result 1D: y [C, n_tokens] (SiLU applied if silu) | new states [d_conv - 1, C, n_seqs]
+    GGML_API struct ggml_tensor * ggml_ssm_conv_ragged(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * seq_off,
+            bool                  silu);
+
+    // gated delta net with K == 1, scalar gate:
+    //   q, k    : [S_k, H_k, n_tokens]
+    //   v       : [S_v, H_v, n_tokens]
+    //   g, beta : [1, H_v, n_tokens]
+    //   state   : [S_v, S_v, H_v, n_seqs]
+    //   seq_off : I32 [n_seqs + 1]
+    // result 1D: attn [S_v, H_v, n_tokens] | new states [S_v, S_v, H_v, n_seqs]
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_ragged(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * seq_off);
+
     GGML_API int64_t ggml_gated_delta_net_rec_size(int64_t S_k, int64_t H_k, int64_t S_v, int64_t H_v, int64_t G, int64_t K);
 
     // causal depthwise conv + SiLU of a gated delta net layer with a deferred conv-state commit, the
@@ -3193,6 +3082,23 @@ extern "C" {
         struct ggml_tensor  * k,
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask);
+
+    // ggml_lightning_indexer over the K rows that k_rows lists, instead of a gathered copy of them
+    //
+    // k:       [n_embd_idx, 1,          n_k,     1   ] rows of a larger storage, read in place
+    // k_rows:  [n_kv] i32, the K row of each score, in [0, n_k)
+    // mask:    [n_kv,       n_batch,    1,       ne33]
+    // res:     [n_kv,       n_batch,    1,       ne3 ]
+    //
+    // the rows are shared by the ne3 slices of q
+    //
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * k_rows);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
@@ -3242,6 +3148,54 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
+    //
+    // mask:   [n_kv,    m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
+    // top_k:  [n_top,   ne1, ne2, ne3] i32, picks of each row
+    // score:  [n_pick,  ne1, ne2, ne3] f32, can be NULL: a pick is live when its score is above -inf, else every pick is live
+    // blocks: [n_blk,   n_pick]        i32, can be NULL: the member cells of each pick, else a pick is a cell
+    // extra:  [n_extra, ne1, ne2, ne3] i32, can be NULL: cells of each row kept without a pick
+    // res:    [n_kv,    ne1, ne2, ne3] same type as mask
+    //
+    // res[c, i] = mask[c, i % m] when c is a cell of a live pick of row i or an extra cell of row i, else -inf
+    // picks and cells out of range are skipped
+    //
+    GGML_API struct ggml_tensor * ggml_top_k_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
+    // the cells that ggml_top_k_mask keeps as one list per group of n_group rows, for ggml_flash_attn_ext_rows
+    //
+    // top_k, score, blocks, extra: as in ggml_top_k_mask
+    // n_group == 1:
+    //   res: [n_res, ne1, ne2, ne3] i32: the cells of the picks in pick order (n_blk per pick), then the extra cells, then padding
+    //        entries of dead picks, cells out of [0, n_kv) and the padding are -1
+    //        f16 or f32: the matching mask, 0 for a listed cell and -inf for a -1 entry
+    // n_group > 1, rows i1 = g*n_group + j form group g, n_grp1 = ceil(ne1/n_group) groups:
+    //   res: i32 [n_res, n_grp1, ne2, ne3]: the cells of the picks that are live in any row of the group, in pick order,
+    //        then the extra cells of each row of the group, then padding
+    //        f16 or f32 [n_res, n_grp1*n_group, ne2, ne3]: the mask of each row over its group's list,
+    //        0 where the entry is a cell of a live pick of the row or one of its own extra cells, else -inf
+    //        the rows past ne1 that complete the last group are -inf
+    //   n_res >= min(n_pick, n_group*n_top)*n_blk + n_group*n_extra
+    //
+    // a cell that is listed twice is attended twice, the picks and the extra cells of a row must not overlap
+    //
+    GGML_API struct ggml_tensor * ggml_top_k_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int64_t               n_kv,
+            int64_t               n_res,
+            int64_t               n_group,
+            enum ggml_type        type);
 
     // custom operators
 
@@ -3429,6 +3383,12 @@ extern "C" {
     GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
 
     GGML_API void   ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor);
+
+    GGML_API struct ggml_tensor *  ggml_graph_leaf   (struct ggml_cgraph * cgraph, int i);
+    GGML_API struct ggml_tensor ** ggml_graph_leafs  (struct ggml_cgraph * cgraph);
+    GGML_API int                   ggml_graph_n_leafs(struct ggml_cgraph * cgraph);
+
+    GGML_API void   ggml_graph_add_leaf(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor);
 
     GGML_API size_t ggml_graph_overhead(void);
     GGML_API size_t ggml_graph_overhead_custom(size_t size, bool grads);

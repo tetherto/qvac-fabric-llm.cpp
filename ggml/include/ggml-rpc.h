@@ -15,37 +15,61 @@ extern "C" {
 // HELLO fields are uint8_t on the wire, so the value must stay <= 255.
 // upstream b11514 owns 8 (fork 108); the fork wire diverged at pick 300
 // (command queue, session ids, acks), so fork majors here run one ahead of
-// the b11259 fork:
-// 109 adds butterfly communicator rounds and round-tagged peer frames
-//     (b11259 fork: 108); 109.1 adds RPC_CMD_SET_TENSOR_2D_HASH.
-// 110 adds cache flags to SET_TENSOR and SET_TENSOR_2D (b11259 fork: 109).
-// 111 widens rpc_tensor::name with GGML_MAX_NAME 128 (temp-11018: 110).
-// 112 adds the speech ops to the ggml_op enum (temp-11018: 111).
-// 113 adds GATED_DELTA_NET_DEFERRED and GDN_CONV_DEFERRED to the ggml_op enum
-//     (temp-11259: 112).
+// the b11259 fork. Upstream b12429 owns 10 (fork base 110), so the b12032
+// fork's majors are rebased two up on this line:
+// 111 adds butterfly communicator rounds and round-tagged peer frames
+//     (b12032 fork: 109, b11259 fork: 108); 111.1 adds RPC_CMD_SET_TENSOR_2D_HASH.
+// 112 adds cache flags to SET_TENSOR and SET_TENSOR_2D (b12032 fork: 110,
+//     b11259 fork: 109).
+// 113 widens rpc_tensor::name with GGML_MAX_NAME 128 (b12032 fork: 111,
+//     temp-11018: 110).
+// 114 adds the speech ops to the ggml_op enum (b12032 fork: 112,
+//     temp-11018: 111).
+// 115 adds GATED_DELTA_NET_DEFERRED and GDN_CONV_DEFERRED to the ggml_op enum
+//     (b12032 fork: 113, temp-11259: 112).
+// 116 is the b12032 fork's 114, which renumbers ops and types for upstream
+//     b12032. b12429 already has those ids, so no id moves on this line; the
+//     number is taken so majors stay two up from the b12032 fork.
+// 117 moves the TBQ/PQ types from 44-51 to 52-59 (b12032 fork: 115).
+// 118 adds SSM_CONV_RAGGED and GATED_DELTA_NET_RAGGED to the ggml_op enum
+//     (b12032 fork: 116, temp-11739: 116).
+// 119 adds MUL_MAT_CONVROT and CONVROT to the ggml_op enum (b12032 fork: 117,
+//     temp-11739: 115).
+// 120 adds ROPE_FLUX to the ggml_op enum (b12032 fork: 118, temp-11739: 117).
+// 121 adds TOP_K_ROWS to the ggml_op enum (b12032 fork: 119, temp-11739: 118).
 // A minor bump is additive: the client still accepts a server with an older
 // minor and must gate every command introduced by a later minor on the minor
 // the server announces at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    113
+#define RPC_PROTO_MAJOR_VERSION    121
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
+// Any change to these ids breaks the wire format, so it needs a major bump.
+// GGML_TYPE_COUNT is pinned by PQ2_0/PTQ1_0 and does not move with the types
+// below it; the TBQ/PQ family can move without changing the count, so check
+// its first id instead.
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 127, "GGML_OP_COUNT has changed - update the RPC protocol version");
+static_assert(GGML_OP_COUNT == 131, "GGML_OP_COUNT has changed - update RPC_PROTO_MAJOR_VERSION");
+static_assert(GGML_TYPE_TBQ3_0 == 52, "GGML_TYPE_TBQ3_0 has moved - update RPC_PROTO_MAJOR_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16
 
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_rpc_init(const char * endpoint, uint32_t device);
+
 GGML_BACKEND_API bool ggml_backend_is_rpc(ggml_backend_t backend);
 
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device);
 
 GGML_BACKEND_API void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, size_t * free, size_t * total);
 
-GGML_BACKEND_API void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
-                                                    size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices);
+GGML_BACKEND_API void ggml_backend_rpc_start_server(
+        const char * endpoint,
+        const char * cache_dir,
+        size_t n_threads,
+        size_t n_devices,
+        ggml_backend_dev_t * devices);
 
 // Managed server lifecycle for in-process hosts such as mobile Bare apps.
 // create() initializes devices and binds the listening socket synchronously;

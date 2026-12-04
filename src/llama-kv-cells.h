@@ -29,8 +29,16 @@
 static inline int ctz64(uint64_t x) {
 #if defined(_MSC_VER)
     unsigned long i;
+#if defined(_WIN64)
     _BitScanForward64(&i, x);
     return (int) i;
+#else
+    if (_BitScanForward(&i, (unsigned long) x)) {
+        return (int) i;
+    }
+    _BitScanForward(&i, (unsigned long) (x >> 32));
+    return (int) i + 32;
+#endif
 #else
     return __builtin_ctzll(x);
 #endif
@@ -55,6 +63,14 @@ struct llama_kv_cell_ext {
 
         *this = llama_kv_cell_ext{};
     }
+};
+
+// the data of one slice of a ubatch, used to build the cell rows of the kv_rows attention (see ggml_flash_attn_ext_rows)
+struct llama_kv_rows_slice {
+    std::vector<llama_seq_id> seq_ids; // the sequences whose cells form the list of the slice
+
+    // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
+    llama_pos p_min = -1;
 };
 
 struct llama_kv_cell_shift {
@@ -82,14 +98,6 @@ struct llama_kv_cell_shift {
     void reset() {
         v = {};
     }
-};
-
-// the data of one slice of a ubatch, used to build the cell rows of the kv_rows attention (see ggml_flash_attn_ext_rows)
-struct llama_kv_rows_slice {
-    std::vector<llama_seq_id> seq_ids; // the sequences whose cells form the list of the slice
-
-    // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
-    llama_pos p_min = -1;
 };
 
 // meta information about KV cells that can be part of multiple sequences at the same time
@@ -469,11 +477,15 @@ public:
     }
 
     // get the lists of the cells that contain any of the sequences of each slice, in cell order
-    // one list of max `n_per_seq` for each slice, padded with -1
+    // one list of max `n_per_seq` for each slice, padded with the cells that follow its last cell, below `n_kv`, then with -1
+    // `n_kv` is the number of rows of the K/V views the lists index
     // the cells of slice s at a position below slices[s].p_min are skipped
     LLAMA_ATTRIBUTE_NOINLINE
-    void get_seq_cells(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq) const {
+    void get_seq_cells(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq, uint32_t n_kv) const {
         assert(slices.size() >= 1);
+
+        // the listed cells are below used_max_p1()
+        GGML_ASSERT(used_max_p1() <= n_kv && n_kv <= size());
 
         const int64_t n_slices = (int64_t) slices.size();
 
@@ -501,6 +513,14 @@ public:
                         *dst++ = i;
                     }
                 }
+            }
+
+            // pad with the cells after the last one: the mask hides them (the list holds every cell the slice attends to, in
+            // cell order), and the end of the list stays consecutive, which backends read like the dense cache; -1 from
+            // n_kv on, as some backends copy only the n_kv rows of the K/V views
+            int32_t next = dst > data + s*n_per_seq ? dst[-1] + 1 : 0;
+            for (; dst < end && next < (int32_t) n_kv; ++dst, ++next) {
+                *dst = next;
             }
 
             std::fill(dst, end, -1);

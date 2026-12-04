@@ -54,7 +54,7 @@ env:
 
 jobs:
   ubuntu-webgpu:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
 
     steps:
       - name: Clone
@@ -71,12 +71,12 @@ jobs:
         run: |
           git clone https://github.com/emscripten-core/emsdk.git
           cd emsdk
-          ./emsdk install latest
-          ./emsdk activate latest
+          ./emsdk install 7.0.0
+          ./emsdk activate 7.0.0
 
       - name: Fetch emdawnwebgpu
         run: |
-          DAWN_TAG="v20260908.214631"
+          DAWN_TAG="v20261125.181839"
           EMDAWN_PKG="emdawnwebgpu_pkg-${DAWN_TAG}.zip"
           echo "Downloading ${EMDAWN_PKG}"
           curl -L -o emdawn.zip \
@@ -88,7 +88,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: webgpu-ubuntu-24.04-arm-wasm
+          key: webgpu-ubuntu-26.04-arm-wasm
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
@@ -101,9 +101,26 @@ jobs:
             -DGGML_WEBGPU=ON \
             -DGGML_OPENMP=OFF \
             -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_WASM_MEM64=OFF \
             -DEMDAWNWEBGPU_DIR=emdawnwebgpu_pkg
 
-          time cmake --build build-wasm --config Release --target test-backend-ops llama-bench -j $(nproc)
+          time cmake --build build-wasm --config Release --target test-backend-ops test-log llama-bench -j $(nproc)
+          "$EMSDK_NODE" --experimental-wasm-jspi build-wasm/bin/test-log.js
+
+      - name: Build WASM Memory64
+        run: |
+          source emsdk/emsdk_env.sh
+          emcmake cmake -B build-wasm64 \
+            -G "Ninja" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_WEBGPU=ON \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_WASM_MEM64=ON \
+            -DEMDAWNWEBGPU_DIR=emdawnwebgpu_pkg
+
+          time cmake --build build-wasm64 --config Release --target test-backend-ops test-log llama-bench -j $(nproc)
+          "$EMSDK_NODE" --experimental-wasm-jspi build-wasm64/bin/test-log.js
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -111,7 +128,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: webgpu-ubuntu-24.04-arm-wasm
+          key: webgpu-ubuntu-26.04-arm-wasm
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache

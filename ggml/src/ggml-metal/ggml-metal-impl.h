@@ -14,7 +14,8 @@
 #define N_MM_SIMD_GROUP_X 2
 #define N_MM_SIMD_GROUP_Y 2
 
-#define N_MM_NPART_AMAX 256
+#define N_ARGMAX_NPART_MAX 256
+#define N_ARGMAX_CHUNK 4096
 
 // kernel parameters for mat-vec threadgroups
 //
@@ -42,6 +43,7 @@
 #define N_SG_Q4_0 2
 // glu holds 2 accs per row, so use fewer rows per simdgroup
 #define N_R0_Q4_0_GLU 1
+#define N_R0_Q4_0_GLU_NORM 2 // the norm variant also reads the norm weight: more rows per simdgroup share both reads
 
 #define N_R0_Q4_1 4
 #define N_SG_Q4_1 2
@@ -57,6 +59,9 @@
 
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 2
+
+#define N_R0_NVFP4 2
+#define N_SG_NVFP4 2
 
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
@@ -135,7 +140,10 @@
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
-#define FC_GATED_DELTA_NET_DEFERRED    2400
+#define FC_TOP_K_MASK                  2400
+#define FC_GROUP_NORM                  2500
+#define FC_GATED_DELTA_NET_DEFERRED    2600
+#define FC_FLASH_ATTN_EXT_BACK_MMA     2700
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -149,6 +157,10 @@
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
 #define OP_FLASH_ATTN_EXT_VEC_NHPTG_MAX 4
+
+#define OP_FLASH_ATTN_EXT_BACK_MMA_NSG 4
+#define OP_FLASH_ATTN_EXT_BACK_MMA_BR  (8 * OP_FLASH_ATTN_EXT_BACK_MMA_NSG)  // outer rows per block
+#define OP_FLASH_ATTN_EXT_BACK_MMA_BC  16                                    // inner columns per tile
 
 #define OP_LIGHTNING_INDEXER_DK    128
 #define OP_LIGHTNING_INDEXER_NHPTG   8
@@ -256,6 +268,38 @@ typedef struct {
     float    min;
     float    max;
 } ggml_metal_kargs_unary;
+
+// situ(gate, up) = s1*tanh(s0*gate)*sigmoid(gate) * s3*tanh(s2*up): the scale and bias of the four SCALE nodes
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    gate_in_scale;
+    float    gate_in_bias;
+    float    gate_out_scale;
+    float    gate_out_bias;
+    float    up_in_scale;
+    float    up_in_bias;
+    float    up_out_scale;
+    float    up_out_bias;
+} ggml_metal_kargs_situ;
+
+// Inkling 2's loop controller: cur and msg [n, n_tokens], the down weight [2n, rank], gain and forget [rank, n]
+typedef struct {
+    int32_t n;
+    int32_t rank;
+    float   eps;
+} ggml_metal_kargs_loop_ctrl;
 
 typedef struct {
     int32_t  ne00;
@@ -412,6 +456,21 @@ typedef struct {
     float    sin_sign;
 } ggml_metal_kargs_rope;
 
+typedef struct {
+    int32_t  d_head;
+    int32_t  n_head;
+    int32_t  L;
+    int32_t  N;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t pe_nb0;
+    uint64_t pe_nb1;
+    uint64_t pe_nb2;
+    uint64_t pe_nb3;
+} ggml_metal_kargs_rope_flux;
+
 // fused RMS_NORM + MUL + ROPE (+ SET_ROWS): the rows are normalized, weighted and rotated over their full width
 typedef struct {
     int32_t  ne00;     // row width: the norm width and the RoPE dims
@@ -522,7 +581,44 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  bias_n_bins;
+    int32_t  bias_n_keys;
+    int32_t  bias_query_stride;
 } ggml_metal_kargs_flash_attn_ext;
+
+typedef struct {
+    int32_t target;    // ggml_flash_attn_ext_back_target
+    int64_t D;         // head size, hsk == hsv
+    int64_t n_q;       // q rows per head
+    int64_t n_kv;      // kv rows per head
+    int64_t n_head;
+    int64_t n_head_kv; // q head h reads kv head h / (n_head/n_head_kv)
+    int64_t ne3;
+    // q [D, n_q, n_head, ne3], k and v [D, n_kv, n_head_kv, ne3]
+    uint64_t nbq1;
+    uint64_t nbq2;
+    uint64_t nbq3;
+    // k [D, n_kv, n_head_kv, ne3]
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    // v [D, n_kv, n_head_kv, ne3] (same as k)
+    uint64_t nbv1;
+    uint64_t nbv2;
+    uint64_t nbv3;
+    // mask [n_kv, >= n_q, nem2, nem3] F16, broadcast over heads and ne3, zero when absent
+    int64_t  nem2;
+    int64_t  nem3;
+    uint64_t nbm1;
+    uint64_t nbm2;
+    uint64_t nbm3;
+    float   scale;
+} ggml_metal_kargs_ext_back_kargs;
+
+typedef struct {
+    int64_t n; // floats of dK and dV, the temp buffer holds nsplit partials of them
+    int32_t nsplit;
+} ggml_metal_kargs_ext_back_sum_splits;
 
 typedef struct {
     int32_t  ne01;
@@ -558,6 +654,9 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  bias_n_bins;
+    int32_t  bias_n_keys;
+    int32_t  bias_query_stride;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -594,6 +693,11 @@ typedef struct {
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
+    int32_t  nsplit;
+    int64_t  ne;
+} ggml_metal_kargs_mul_mm_splitk_reduce;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -615,6 +719,44 @@ typedef struct {
     int16_t  r3;
     float    eps; // fused RMS_NORM (FC_mul_mv_norm)
 } ggml_metal_kargs_mul_mv;
+
+// native mode rotates the activations once before a tiled FP32 I8 matmul;
+// the F16 compatibility mode reconstructs F16 weight tiles
+typedef struct {
+    int32_t  k;
+    int32_t  out_features;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    int32_t  f16_compat;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb20;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_mul_mat_convrot;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    int32_t  group_size;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_convrot;
 
 typedef struct {
     int32_t  ne00;
@@ -648,12 +790,11 @@ typedef struct {
 } ggml_metal_kargs_mul_mm_id_map0;
 
 typedef struct {
-    int32_t  ne00;
-    int32_t  ne01;
-    int32_t  ne02;
-    uint64_t nb01;
-    uint64_t nb02;
-} ggml_metal_kargs_mul_mm_id_amax;
+    int32_t  ne0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb21;
+} ggml_metal_kargs_mul_mm_id_zero;
 
 typedef struct {
     int32_t  ne00;
@@ -859,6 +1000,32 @@ typedef struct {
     float    eps;
 } ggml_metal_kargs_l2_norm;
 
+// the strides of x (nb0*), the weight (nb1*), the row factor (nb2*) and dst; the weight and the factor repeat over x
+typedef struct {
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  ne00;
+    int32_t  ne11;
+    int32_t  ne12;
+    int32_t  ne13;
+    int32_t  ne21;
+    int32_t  ne22;
+    int32_t  ne23;
+    float    eps;   // of the L2_NORM
+    float    scale; // of the SCALE
+    float    bias;  // of the SCALE
+} ggml_metal_kargs_l2_clip;
+
 typedef struct {
     int64_t  ne00;
     int64_t  ne01;
@@ -866,6 +1033,10 @@ typedef struct {
     uint64_t nb00;
     uint64_t nb01;
     uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
     int32_t  ngrp;
     float    eps;
 } ggml_metal_kargs_group_norm;
@@ -984,6 +1155,35 @@ typedef struct {
     int32_t  KW;
     int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
 } ggml_metal_kargs_im2col;
+
+typedef struct {
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  s2;
+    int32_t  p0;
+    int32_t  p1;
+    int32_t  p2;
+    int32_t  d0;
+    int32_t  d1;
+    int32_t  d2;
+    int32_t  IC;
+    int64_t  ID;
+    int64_t  IH;
+    int64_t  IW;
+    int64_t  KD;
+    int64_t  KH;
+    int64_t  KW;
+    int64_t  OD;
+    int64_t  OH;
+    int64_t  ne0;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_im2col_3d;
 
 typedef struct {
     int32_t  IW;
@@ -1119,6 +1319,28 @@ typedef struct {
     int32_t  n_head_log2;
 } ggml_metal_kargs_soft_max;
 
+// the depth mix kernel keeps every (query, state) score in registers; the last state is absent, read, or RMS-normalized
+#define GGML_METAL_DEPTH_MIX_MAX_STATES     8
+#define GGML_METAL_DEPTH_MIX_MAX_QUERIES    4
+#define GGML_METAL_DEPTH_MIX_MAX_SIMDGROUPS 32
+#define GGML_METAL_DEPTH_MIX_LAST_NONE      0
+#define GGML_METAL_DEPTH_MIX_LAST_READ      1
+#define GGML_METAL_DEPTH_MIX_LAST_NORM      2
+
+typedef struct {
+    int32_t  n_embd4;   // float4 channels
+    int32_t  n_stack;   // states read from the stack, before the last state
+    int32_t  n_queries;
+    float    scale;     // of the SOFT_MAX
+    float    eps;       // of the RMS_NORM of the last state
+    uint64_t nbs1;      // stack [n_embd, n_stack, n_tokens] strides
+    uint64_t nbs2;
+    uint64_t nbl2;      // last state [n_embd, 1, n_tokens] token stride
+    uint64_t nbq1;      // queries [n_embd, n_queries] row stride
+    uint64_t nbd1;      // dst [n_embd, n_queries, n_tokens] strides
+    uint64_t nbd2;
+} ggml_metal_kargs_depth_mix;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne00_4;
@@ -1151,6 +1373,48 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
 } ggml_metal_kargs_ssm_conv;
+
+typedef struct {
+    int32_t  C;     // channels
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb11;  // new input [1, C, n_seqs] strides
+    uint64_t nb12;
+    uint64_t nb2;   // dst [C, 1, n_seqs] seq stride
+    uint64_t nbs1;  // new conv state [3*C, n_seqs] row stride
+} ggml_metal_kargs_ssm_conv_state;
+
+typedef struct {
+    int32_t  hd;    // head size (channels per simdgroup), at most 128
+    int32_t  n_q;   // leading heads L2-normalized into dst_q
+    int32_t  n_k;   // next heads L2-normalized into dst_k
+    float    eps;   // of the RMS_NORM
+    float    scale; // of the SCALE
+    float    bias;
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb11;  // new input [1, C, n_seqs] strides
+    uint64_t nb12;
+    uint64_t nb2;   // dst [C, 1, n_seqs] seq stride
+    uint64_t nbs1;  // new conv state [3*C, n_seqs] row stride
+    uint64_t nbq1;  // dst_q [hd, n_q, 1, n_seqs] strides
+    uint64_t nbq3;
+    uint64_t nbk1;  // dst_k [hd, n_k, 1, n_seqs] strides
+    uint64_t nbk3;
+} ggml_metal_kargs_ssm_conv_state_norm;
+
+typedef struct {
+    int32_t  C;     // channels
+    float    scale; // of the SCALE
+    float    bias;
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb11;  // new input [1, C, n_seqs] strides, also the residual
+    uint64_t nb12;
+    uint64_t nb2;   // dst [C, n_seqs] row stride
+    uint64_t nbs1;  // new conv state [3*C, n_seqs] row stride
+    uint64_t nbr;   // trailing residual [C, n_seqs] row stride
+} ggml_metal_kargs_ssm_conv_state_resid;
 
 typedef struct {
     int64_t  d_state;
@@ -1398,12 +1662,6 @@ typedef struct {
 } ggml_metal_kargs_pad;
 
 typedef struct {
-    int32_t ncols;
-    int32_t rows_per_channel;
-    int32_t n_past;
-} ggml_metal_kargs_diag_mask_inf;
-
-typedef struct {
     int64_t  ne00;
     int64_t  ne01;
     int64_t  ne02;
@@ -1519,6 +1777,8 @@ typedef struct {
     uint64_t nb02;
     uint64_t nb03;
     int32_t  top_k;  // k
+    int32_t  chunk;    // columns per chunk of the chunked top-k
+    int32_t  n_chunks; // chunks per row of the chunked top-k
 } ggml_metal_kargs_top_k;
 
 // widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
@@ -1531,6 +1791,7 @@ typedef struct {
     uint64_t nb01;      // logits row stride
     uint64_t nb1_ids;   // ids row stride
     float    clamp;
+    float    bias;
     float    scale;
 } ggml_metal_kargs_topk_moe;
 
@@ -1589,6 +1850,38 @@ typedef struct {
     uint64_t nbm1;
     uint64_t nbm3;
 } ggml_metal_kargs_lightning_indexer;
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  m1;
+    int32_t  m2;
+    int32_t  m3;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int64_t  n_elems;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbm1;
+    uint64_t nbm2;
+    uint64_t nbm3;
+    uint64_t nbk0;
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbs0;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb0;
+    uint64_t nbb1;
+    uint64_t nbe0;
+    uint64_t nbe1;
+    uint64_t nbe2;
+    uint64_t nbe3;
+} ggml_metal_kargs_top_k_mask;
 
 typedef struct {
     int32_t  n_tokens;
@@ -1674,8 +1967,10 @@ typedef struct {
 } ggml_metal_kargs_pool_1d;
 
 typedef struct {
-     int64_t ne00;
+    int64_t ne00;
     uint64_t nb01;
+    int64_t npart;
+    int64_t ne01;
 } ggml_metal_kargs_argmax;
 
 typedef struct {

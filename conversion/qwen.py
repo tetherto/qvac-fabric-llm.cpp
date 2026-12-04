@@ -59,6 +59,10 @@ class Qwen2Model(TextModel):
     model_arch = gguf.MODEL_ARCH.QWEN2
 
     def set_vocab(self):
+        # HuggingFaceBio/Carbon-14B: Qwen3 with the HybridDNATokenizer (Qwen3 BPE plus DNA 6-mers)
+        if self._is_hybriddna():
+            self._set_vocab_hybriddna()
+            return
         try:
             self._set_vocab_sentencepiece()
         except FileNotFoundError:
@@ -78,6 +82,15 @@ class Qwen2Model(TextModel):
 @ModelBase.example("Qwen/Qwen1.5-MoE-A2.7B")
 class Qwen2MoeModel(TextModel):
     model_arch = gguf.MODEL_ARCH.QWEN2MOE
+
+    def _map_fp8_weight_names(self, name: str) -> tuple[str, ...]:
+        if name.removesuffix(".weight").endswith(".mlp.experts.gate_up_proj"):
+            bid = next(int(part) for part in self.map_tensor_name(name).split(".") if part.isdecimal())
+            return (
+                self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_EXP, bid),
+                self.format_tensor_name(gguf.MODEL_TENSOR.FFN_UP_EXP, bid),
+            )
+        return super()._map_fp8_weight_names(name)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -157,7 +170,7 @@ class Qwen2MoeModel(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
-@ModelBase.register("Qwen3ForCausalLM", "Qwen3Model")
+@ModelBase.register("Qwen3ForCausalLM", "Qwen3Model", "LlavaOnevision2ForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3-8B")
 class Qwen3Model(Qwen2Model):
     model_arch = gguf.MODEL_ARCH.QWEN3
@@ -212,12 +225,13 @@ class Qwen3Model(Qwen2Model):
     def _find_rerank_config(self):
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        assert tokenizer is not None
 
         self.is_rerank = True
         self.is_tied_embeddings = self.hparams.get("tie_word_embeddings", False)
-        self.token_false_id = tokenizer.convert_tokens_to_ids("no")  # ty: ignore[unresolved-attribute, invalid-assignment]
-        self.token_true_id = tokenizer.convert_tokens_to_ids("yes")  # ty: ignore[unresolved-attribute, invalid-assignment]
-        self.sep_token_id = tokenizer.convert_tokens_to_ids("|")  # ty: ignore[unresolved-attribute]
+        self.token_false_id = tokenizer.convert_tokens_to_ids("no")  # ty: ignore[invalid-assignment]
+        self.token_true_id = tokenizer.convert_tokens_to_ids("yes")  # ty: ignore[invalid-assignment]
+        self.sep_token_id = tokenizer.convert_tokens_to_ids("|")
 
         assert self.token_false_id is not None and self.token_true_id is not None
 
@@ -316,7 +330,7 @@ class _QwenMtpMixin:
         key = next((k for k in ["n_layers", "num_hidden_layers", "n_layer", "num_layers"] if k in hparams), None)
         type(self)._original_block_count = hparams.get(key)
         type(self).opt_num_mtp_layers = 0
-        return super().index_tensors(remote_hf_model_id=remote_hf_model_id)  # ty: ignore[unresolved-attribute]
+        return super().index_tensors(remote_hf_model_id=remote_hf_model_id)  # ty: ignore[missing-attribute]
 
     @classmethod
     def filter_tensors(cls, item):
@@ -353,7 +367,7 @@ class _QwenMtpMixin:
         return name, gen
 
     def set_gguf_parameters(self):
-        super().set_gguf_parameters()  # ty: ignore[unresolved-attribute]
+        super().set_gguf_parameters()  # ty: ignore[missing-attribute]
         if self.no_mtp:
             return
         if (n := self.block_count - self.hparams["num_hidden_layers"]) > 0:
@@ -361,15 +375,15 @@ class _QwenMtpMixin:
 
     def prepare_metadata(self, vocab_only: bool):
         from_dir = self.fname_out.is_dir()
-        super().prepare_metadata(vocab_only=vocab_only)  # ty: ignore[unresolved-attribute]
+        super().prepare_metadata(vocab_only=vocab_only)  # ty: ignore[missing-attribute]
 
         if not self.mtp_only or not from_dir:
             return
 
-        output_type: str = self.ftype.name.partition("_")[2]  # pyright: ignore[reportAttributeAccessIssue] # ty: ignore[unresolved-attribute]
+        output_type: str = self.ftype.name.partition("_")[2]  # pyright: ignore[reportAttributeAccessIssue] # ty: ignore[missing-attribute]
         fname_default: str = gguf.naming_convention(
-            self.metadata.name, self.metadata.basename, self.metadata.finetune,                  # pyright: ignore[reportAttributeAccessIssue] # ty: ignore[unresolved-attribute]
-            self.metadata.version, size_label=None, output_type=output_type, model_type=None)    # pyright: ignore[reportAttributeAccessIssue] # ty: ignore[unresolved-attribute]
+            self.metadata.name, self.metadata.basename, self.metadata.finetune,                  # pyright: ignore[reportAttributeAccessIssue] # ty: ignore[missing-attribute]
+            self.metadata.version, size_label=None, output_type=output_type, model_type=None)    # pyright: ignore[reportAttributeAccessIssue] # ty: ignore[missing-attribute]
         self.fname_out = self.fname_out.parent / f"mtp-{fname_default}.gguf"
 
 
@@ -377,6 +391,16 @@ class _QwenMtpMixin:
 @ModelBase.example("Qwen/Qwen3-Next-80B-A3B-Instruct")
 class Qwen3NextModel(_QwenMtpMixin, Qwen2MoeModel):
     model_arch = gguf.MODEL_ARCH.QWEN3NEXT
+
+    def _map_fp8_weight_names(self, name: str) -> tuple[str, ...]:
+        if name.endswith(".linear_attn.in_proj_qkvz.weight"):
+            bid = next(int(part) for part in self.map_tensor_name(name).split(".") if part.isdecimal())
+            # Both split projections keep the original per-tensor scales.
+            return (
+                self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, bid),
+                self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_GATE, bid),
+            )
+        return super()._map_fp8_weight_names(name)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -468,6 +492,45 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
     We reorder V heads to tiled order so ggml_repeat can replace the expensive
     interleaved repeat: [G0_v0, G1_v0, ..., G0_v1, G1_v1, ...].
     """
+
+    _SHARED_INPUT_MERGES: tuple[tuple[gguf.MODEL_TENSOR, tuple[gguf.MODEL_TENSOR, gguf.MODEL_TENSOR], bool], ...] = ()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
+
+    # caches one half of a merged weight until the other half arrives, then yields [a | b]
+    def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # a pre-quantized checkpoint carries per-tensor scales, which one merged weight cannot hold
+        if not self._SHARED_INPUT_MERGES or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
+            yield (new_name, data)
+            return
+
+        layer_types = self.hparams.get("layer_types")
+        if layer_types is None:
+            is_linear = bid < self.hparams["num_hidden_layers"] and (bid + 1) % self.hparams.get("full_attention_interval", 4) != 0
+        else:
+            is_linear = bid < len(layer_types) and layer_types[bid] == "linear_attention"
+
+        match = next(((merged, parts.index(part)) for merged, parts, linear_only in self._SHARED_INPUT_MERGES
+                      if merged in gguf.MODEL_TENSORS[self.model_arch]
+                      for part in parts
+                      if (is_linear or not linear_only) and self.match_model_tensor_name(new_name, part, bid)), None)
+        if match is None:
+            yield (new_name, data)
+            return
+
+        merged, idx = match
+        halves = self._merge_parts.setdefault((bid, merged), {})
+        halves[idx] = data
+        if len(halves) == 2:
+            del self._merge_parts[(bid, merged)]
+            yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._merge_parts:
+            raise ValueError(f"merged weights missing a half: {sorted((bid, t.name) for bid, t in self._merge_parts)}")
 
     @staticmethod
     def _reorder_v_heads(tensor: Tensor, dim: int, num_k_heads: int, num_v_per_k: int, head_dim: int) -> Tensor:
@@ -648,7 +711,8 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
                     # Out projection weight: reorder columns (input dimension)
                     data_torch = self._reorder_v_heads(data_torch, 1, num_k_heads, num_v_per_k, head_v_dim)
 
-        yield from super().modify_tensors(data_torch, name, bid)
+        for new_name, data in super().modify_tensors(data_torch, name, bid):
+            yield from self._merge_shared_input(new_name, data, bid)
 
 
 class _Qwen35MRopeMixin:
@@ -662,7 +726,7 @@ class _Qwen35MRopeMixin:
     rope_parameters: dict
 
     def set_gguf_parameters(self):
-        super().set_gguf_parameters()  # ty: ignore[unresolved-attribute]
+        super().set_gguf_parameters()  # ty: ignore[missing-attribute]
         if "mrope_section" not in self.rope_parameters:
             self.gguf_writer.add_rope_dimension_sections(self._QWEN35_DEFAULT_MROPE_SECTION)
 
@@ -671,6 +735,11 @@ class _Qwen35MRopeMixin:
 @ModelBase.example("Qwen/Qwen3.5-9B")
 class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35
+
+    _SHARED_INPUT_MERGES = (
+        (gguf.MODEL_TENSOR.ATTN_QKV_GATE,      (gguf.MODEL_TENSOR.ATTN_QKV, gguf.MODEL_TENSOR.ATTN_GATE), True),
+        (gguf.MODEL_TENSOR.SSM_BETA_ALPHA_CAT, (gguf.MODEL_TENSOR.SSM_BETA, gguf.MODEL_TENSOR.SSM_ALPHA), True),
+    )
 
     def __init__(self, dir_model, *args, **kwargs):
         # Inner TextModel does not own mtp.*. Set no_mtp before mixin bumps block_count.
@@ -684,6 +753,52 @@ class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self._try_set_pooling_type()
+
+
+@ModelBase.register("MiniCPMOCRForSequenceClassification")
+class MiniCPMOCRSeqClsModel(Qwen3_5TextModel):
+    # OCR consistency judge: Qwen3.5 VL trunk with a value head read at the last token
+    # the class scores are [inconsistent, consistent], the softmax temperature is 1
+    model_arch = gguf.MODEL_ARCH.QWEN35
+    no_mtp = True  # the checkpoint has no MTP head
+
+    CLASS_LABELS = ["inconsistent", "consistent"]
+
+    def set_vocab(self):
+        super().set_vocab()
+        self.gguf_writer.add_chat_template([{"name": "systemone", "template": self._systemone_template()}])
+
+    def _systemone_template(self) -> str:
+        # the prompt of the training data, the two images are the original page and the one
+        # rendered from the OCR text; the task is fixed, there is nothing to fill in
+        # the trailing newlines are in an expression, so the template does not drop them
+        return (
+            "<|im_start|>user\n{{ images[0] }}\nOCR文本：\n{{ state }}\n{{ images[1] }}\n"
+            "第一张图是原图，第二张图是上述 OCR 文本渲染得到的图片。\n"
+            "请判断该 OCR 文本及其对应渲染图是否与原图内容一致。\n"
+            "这是一个二分类任务：一致标为 1，不一致标为 0。"
+            "{{ '<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}"
+        )
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        # the config.json of the checkpoint keeps the one of the base model, it has no num_labels / id2label
+        if "score.weight" not in self.model_tensors:
+            raise ValueError("the checkpoint has no score.weight classification head")
+
+        self.gguf_writer.add_pooling_type(gguf.PoolingType.LAST)
+        self.gguf_writer.add_embedding_length_out(len(self.CLASS_LABELS))
+        self.gguf_writer.add_classifier_output_labels(self.CLASS_LABELS)
+        self.gguf_writer.add_decision_type(gguf.DecisionType.MINICPM_OCR_JEV)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name == "score.weight":
+            if data_torch.shape[0] != len(self.CLASS_LABELS):
+                raise ValueError(f"score.weight must have {len(self.CLASS_LABELS)} rows, got {data_torch.shape[0]}")
+            yield (gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.CLS_OUT] + ".weight", data_torch)
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 def _is_openjev_checkpoint(dir_model: Path) -> bool:
@@ -774,7 +889,7 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[unresolved-attribute]
+            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
         else:
             super().set_vocab()
 
@@ -802,6 +917,12 @@ class DFlashModel(Qwen3Model):
             self.gguf_writer.add_conv_group_size(int(dflash_config["conv_group_size"]))
             self.gguf_writer.add_selector_rank(int(dflash_config["selector_rank"]))
             self.gguf_writer.add_selector_top_k(int(dflash_config["selector_top_k"]))
+        # where the selector applies final_logit_softcapping: to the candidate logits, or to the corrected transition scores
+        softcap_mode = dflash_config.get("selector_softcap_mode", "before_correction")
+        if softcap_mode not in ("before_correction", "after_correction"):
+            raise ValueError(f"unsupported DFlash2 selector_softcap_mode {softcap_mode!r}")
+        if softcap_mode == "after_correction":
+            self.gguf_writer.add_selector_softcap_after_correction(True)
 
         output_multiplier = dflash_config.get(
             "output_multiplier", self.hparams.get("output_multiplier")
@@ -827,8 +948,7 @@ class DFlashModel(Qwen3Model):
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
-            extract_layer_ids = [i + 1 for i in target_layer_ids]
-            self.gguf_writer.add_target_layers(extract_layer_ids)
+            self.gguf_writer.add_target_layers(self.extract_layer_ids(target_layer_ids))
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")
@@ -842,6 +962,10 @@ class DFlashModel(Qwen3Model):
         causal = self.hparams.get("is_causal")
         if causal is None:
             causal = dflash_config.get("causal")
+        if (bridge := dflash_config.get("selected_prefix_code_bridge")) is not None:
+            self.gguf_writer.add_dspine_head_topk(self._dspine_head_topk())
+            self.gguf_writer.add_dspine_eps(float(bridge["eps"]))
+            causal = True
         if causal is not None:
             self.gguf_writer.add_causal_attention(bool(causal))
 
@@ -850,6 +974,10 @@ class DFlashModel(Qwen3Model):
         if self._target_uses_mrope():
             head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
             self.gguf_writer.add_rope_dimension_sections([head_dim // 2, 0, 0, 0])
+
+    def extract_layer_ids(self, target_layer_ids: list[int]) -> list[int]:
+        # HF ids name the target layer whose output is tapped, llama.cpp extracts the input of the next one
+        return [i + 1 for i in target_layer_ids]
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         yield from super().generate_extra_tensors()
@@ -907,6 +1035,75 @@ class DFlashModel(Qwen3Model):
         self.hparams["has_embed_tokens"] = True
         yield embedding_name, embeddings
 
+    def _dspine_head_topk(self) -> int:
+        # DSpine: DFlash + a code bridge after every layer + an exact-sender rewrite of the last write
+        cfg = self.hparams["dflash_config"]
+        n_layer = self.block_count
+
+        def require(cond: bool, msg: str) -> None:
+            if not cond:
+                raise ValueError(f"unsupported DSpine draft: {msg}")
+
+        require(cfg.get("draft_block_causal") is True and self.hparams.get("is_causal", True) is True, "the draft must be block-causal")
+        require(cfg.get("selected_prefix_terminal") is False, "terminal-corrected bridges are not supported")
+        require(not cfg.get("selected_prefix_terminal_residual_rank"), "terminal residuals are not supported")
+        require(cfg.get("selected_prefix_decode_mode") == "serial", "only the serial decode mode is supported")
+        require(cfg.get("selected_prefix_feature_writes") is True and cfg.get("selected_prefix_feature_write_mode") == "independent", "only independent feature writes are supported")
+        require(sorted(cfg.get("selected_prefix_feature_layers", [])) == list(range(1, n_layer + 1)), "every layer must write to the bridge")
+        require(not cfg.get("selected_prefix_feature_next_token_rows", False), "next-token rows are not supported")
+        require(cfg.get("selected_prefix_feature_reliability") is None, "reliability probes are not supported")
+        for key in ("selector_rank", "selector_top_k", "projector_type", "attention_sink_bias", "conv_kernel_size", "conv_group_size", "attention_value_scale"):
+            require(cfg.get(key) is None, f"'{key}' is not supported")
+        require(self.rope_parameters.get("rope_type", "default") == "default", "only default RoPE is supported")
+        require(float(self.rope_parameters.get("partial_rotary_factor") or 1.0) == 1.0, "partial RoPE is not supported")
+
+        widths: set[int] = set()
+        if (refine := cfg.get("selected_prefix_last_write_refine")) is not None:
+            require(refine.get("kind") == "exact_sender" and int(refine.get("version", 1)) == 1, "only the exact_sender v1 refinement is supported")
+            widths.add(int(refine["head_topk"]))
+        if (second := self.hparams.get("code_bridge_second_pass")) is not None:
+            require(second.get("mode") == "serial_table" and int(second.get("first_exact", -1)) == n_layer - 1, "only the serial_table second pass of the last layer is supported")
+            widths.add(int(second["head_topk"]))
+        require(len(widths) == 1, f"refinement head_topk is missing or inconsistent: {sorted(widths)}")
+        top_k = widths.pop()
+        require(2 <= top_k <= 64 and top_k & (top_k - 1) == 0, f"head_topk must be a power of two in [2, 64], got {top_k}")
+        return top_k
+
+    def _dspine_modify_tensors(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith("_version"):
+            version = LazyTorchTensor.to_eager(data_torch)
+            if version.numel() != 1 or int(version.item()) != 1:
+                raise ValueError(f"unsupported DSpine checkpoint version {name!r}")
+            return
+
+        bridge = "model.selected_prefix_bridge."
+        short = name.removeprefix(bridge)
+        n_layer = self.block_count
+
+        if short == "out.weight":
+            # the terminal projection is unused by terminal-disabled bridges
+            if torch.count_nonzero(LazyTorchTensor.to_eager(data_torch)) != 0:
+                raise ValueError("DSpine terminal projection must be zero")
+            return
+        if short == "codebook":
+            yield from super().modify_tensors(data_torch, bridge + "codebook.weight", None)
+            return
+
+        # stacked per-layer weights -> one tensor per layer (the last layer reads with read_weight)
+        if short == "read_weight":
+            yield from super().modify_tensors(data_torch, f"model.layers.{n_layer - 1}.selected_prefix_bridge.read.weight", n_layer - 1)
+            return
+        if short in ("early_read_weights", "feature_write_weights"):
+            n_stack = n_layer - 1 if short == "early_read_weights" else n_layer
+            if data_torch.shape[0] != n_stack:
+                raise ValueError(f"DSpine {short} has {data_torch.shape[0]} layers, expected {n_stack}")
+            kind = "read" if short == "early_read_weights" else "write"
+            for il in range(n_stack):
+                yield from super().modify_tensors(data_torch[il], f"model.layers.{il}.selected_prefix_bridge.{kind}.weight", il)
+            return
+
+        yield from super().modify_tensors(data_torch, name, None)
+
     def _target_uses_mrope(self) -> bool:
         if self.target_model_dir is None:
             return False
@@ -938,6 +1135,10 @@ class DFlashModel(Qwen3Model):
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         if name == "model.embed_tokens.weight" and not self.hparams.get("has_embed_tokens", True):
+            return
+
+        if name.startswith("model.selected_prefix_bridge.") or name in ("model.draft_block_causal_version", "model.last_write_refine_version"):
+            yield from self._dspine_modify_tensors(data_torch, name)
             return
 
         # interleaved-rope checkpoints (rope_is_neox_style = false) -> NeoX layout: per head, even dims first then odd

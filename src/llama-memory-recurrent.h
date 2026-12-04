@@ -18,6 +18,7 @@ class llama_memory_recurrent : public llama_memory_i {
 public:
     llama_memory_recurrent(
             const llama_model & model,
+                         bool   no_alloc,
                     ggml_type   type_r,
                     ggml_type   type_s,
                          bool   offload,
@@ -67,6 +68,9 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
+    void state_clear(llama_seq_id seq_id);
+
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
@@ -85,6 +89,14 @@ public:
     // overwrites the slot it replays from. rollback then only changes how many rows get replayed.
     bool    gdn_deferred = false;
     bool    gdn_inplace  = false; // update the base states in place (single cell only)
+
+    // the graph takes ragged ubatches (llama_batch_allocr::split_ragged): the conv and gated delta net ops
+    // get per-sequence token ranges, so one ubatch can mix sequences of different lengths
+    bool    rs_ragged    = false;
+
+    // without rollback snapshots or the deferred commit, a single cell always reads and writes its own row,
+    // so the graphs can use the cache rows in place instead of gathering them
+    bool    rs_inplace   = false;
     int64_t gdn_rec_size = 0; // floats per record slot
 
     int64_t gdn_conv_channels() const { return hparams.ssm_d_inner + 2*hparams.ssm_n_group*hparams.ssm_d_state; }
@@ -108,6 +120,10 @@ public:
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
+
+        // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
+        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
+        uint32_t rs_max = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -143,8 +159,8 @@ private:
 
     const uint32_t n_seq_max = 1;
 
-    // ggml contexts for the KV cache along with the allocated backend buffers:
-    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    // ggml contexts for the RS cache along with the allocated backend buffers:
+    llama_memory_bufs ctxs_bufs;
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;
@@ -220,6 +236,21 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // planes of size rows in the r and s states: 1 + n_rs_seq with rollback snapshots, else 1
+    uint32_t get_n_planes() const;
+
+    // the rollback snapshot rows that the extra states moved out by the ubatch take along (see build_rs); the full
+    // (reserve) context reports every snapshot of every extra state
+    uint32_t get_n_snapshot_rows(uint32_t n_seqs) const;
+
+    // the source and destination rows of those snapshots, get_n_snapshot_rows(n_seqs) of each
+    void set_input_snapshot_rows(uint32_t n_seqs, int32_t * src, int32_t * dst) const;
+
+    // rows [i0, i1) of the ubatch whose state is not in its own cell yet (s_copy(i) != head + i, with the deferred gdn
+    // commit the base state), empty when every state is in place. unlike s_copy, it leaves a pending rollback index
+    // in place. the full (reserve) context reports every row, so the reserved graph sizes the buffers for all of them
+    void get_moved_range(uint32_t n_seqs, uint32_t & i0, uint32_t & i1) const;
+
     void set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, const llama_ubatch & ubatch) const;
 
     // true when the deferred gdn op updates the base states in place instead of gathering them,
@@ -227,6 +258,15 @@ public:
     bool get_s_base_inplace(uint32_t n_seqs) const;
 
 private:
+    // the source of s_copy(i), without consuming the pending rollback index
+    int32_t s_copy_src(int i) const;
+
+    // snapshots 1..rs_max of state i when the ubatch moved its cell out, else none: a rollback reads no other one
+    uint32_t n_moved_snapshots(uint32_t i) const;
+
+    // writes the snapshot rows of state i, returns how many
+    uint32_t set_input_cell_snapshot_rows(uint32_t i, int32_t * src, int32_t * dst) const;
+
     const llama_memory_status status;
 
     llama_memory_recurrent * mem;

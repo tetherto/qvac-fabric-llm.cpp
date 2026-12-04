@@ -132,15 +132,9 @@ endif()
 # POSIX conformance
 #
 
-# clock_gettime came in POSIX.1b (1993)
-# CLOCK_MONOTONIC came in POSIX.1-2001 / SUSv3 as optional
-# posix_memalign came in POSIX.1-2001 / SUSv3
-# M_PI is an XSI extension since POSIX.1-2001 / SUSv3, came in XPG1 (1985)
-
-# Somehow in OpenBSD whenever POSIX conformance is specified
-# some string functions rely on locale_t availability,
-# which was introduced in POSIX.1-2008, forcing us to go higher
-if (CMAKE_SYSTEM_NAME MATCHES "OpenBSD")
+# POSIX.1-2001 with XSI extensions provides clock_gettime, CLOCK_MONOTONIC, posix_memalign and M_PI.
+# OpenBSD needs POSIX.1-2008 for locale_t. FreeBSD needs it for F_DUPFD_CLOEXEC and strnlen.
+if (CMAKE_SYSTEM_NAME MATCHES "OpenBSD|FreeBSD")
     add_compile_definitions(_XOPEN_SOURCE=700)
 elseif (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # Don't define _XOPEN_SOURCE.  We need _ALL_SOURCE, which is the default,
@@ -216,6 +210,12 @@ set_target_properties(ggml-base PROPERTIES
 configure_file(ggml-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h @ONLY)
 
 target_include_directories(ggml-base PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+
+# icx/icpx default to -fp-model=fast, which contracts and reassociates the reference quantizers, so their output
+# depends on the compiler; keep ggml-base IEEE-exact so the CPU reference matches gcc/clang builds
+if (CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
+    target_compile_options(ggml-base PRIVATE -fp-model=precise)
+endif()
 if (GGML_BACKEND_DL)
     target_compile_definitions(ggml-base PUBLIC GGML_BACKEND_DL)
 endif()
@@ -231,7 +231,7 @@ if (GGML_OPENMP_FETCH)
         message(FATAL_ERROR "GGML_OPENMP_FETCH currently requires Clang on Windows")
     endif()
 
-    set(GGML_OPENMP_LLVM_VERSION "20.1.8")
+    set(GGML_OPENMP_LLVM_VERSION "22.1.8")
     string(REGEX MATCH "^[0-9]+" GGML_OPENMP_LLVM_VERSION_MAJOR "${GGML_OPENMP_LLVM_VERSION}")
     string(REGEX MATCH "^[0-9]+" GGML_OPENMP_COMPILER_VERSION_MAJOR "${CMAKE_C_COMPILER_VERSION}")
     if (NOT GGML_OPENMP_COMPILER_VERSION_MAJOR STREQUAL GGML_OPENMP_LLVM_VERSION_MAJOR)
@@ -242,11 +242,11 @@ if (GGML_OPENMP_FETCH)
     if (GGML_OPENMP_SYSTEM_PROCESSOR MATCHES "^(amd64|x86_64)$")
         set(GGML_OPENMP_ARCH "x64")
         set(GGML_OPENMP_INSTALLER_SUFFIX "win64")
-        set(GGML_OPENMP_INSTALLER_SHA256 "3197846a2b19063687dd56e93e34cd941e3548d907f23a6131571321bdf9fe7b")
+        set(GGML_OPENMP_INSTALLER_SHA256 "16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c")
     elseif (GGML_OPENMP_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         set(GGML_OPENMP_ARCH "arm64")
         set(GGML_OPENMP_INSTALLER_SUFFIX "woa64")
-        set(GGML_OPENMP_INSTALLER_SHA256 "7c4ac97eb2ae6b960ca5f9caf3ff6124c8d2a18cc07a7840a4d2ea15537bad8e")
+        set(GGML_OPENMP_INSTALLER_SHA256 "76f44ef1ba6eeb5a65904e9500f042f588fade49952778ce48f0374daa934396")
     else()
         message(FATAL_ERROR "GGML_OPENMP_FETCH does not support ${CMAKE_SYSTEM_PROCESSOR}")
     endif()
@@ -398,18 +398,6 @@ if (GGML_VECTOR_INDEX)
     add_subdirectory(ggml-vector-index)
 endif()
 
-# Windows with a static ggml-base: GGML_API exports nothing, so a backend module does not export the logger
-# functions that the loader uses to forward its log lines (ggml-backend-reg.cpp). Export them with the linker.
-# MinGW ld has no /EXPORT, so it is not covered.
-function(ggml_backend_export_log_functions target)
-    if (WIN32 AND NOT BUILD_SHARED_LIBS AND (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC"))
-        target_link_options(${target} PRIVATE
-            "LINKER:/EXPORT:ggml_log_set"
-            "LINKER:/EXPORT:ggml_log_get"
-            "LINKER:/EXPORT:ggml_log_callback_default")
-    endif()
-endfunction()
-
 function(ggml_add_backend_library backend)
     if (GGML_BACKEND_EMBEDDED)
         # static copy linked into another backend module: not loadable, not installed, not exported
@@ -423,7 +411,6 @@ function(ggml_add_backend_library backend)
 
     if (GGML_BACKEND_DL)
         add_library(${backend} MODULE ${ARGN})
-        ggml_backend_export_log_functions(${backend})
         # write the shared library to the output directory
         # Set output name with qvac- prefix to match backend_filename_prefix() in ggml-backend-reg.cpp
         set_target_properties(${backend} PROPERTIES
@@ -700,6 +687,28 @@ if (GGML_VECTOR_INDEX)
     list(APPEND GGML_CORE_TARGETS ggml-vector-index)
 endif()
 
+if (GGML_BACKEND_DL)
+    if (ANDROID)
+        # CMake suppresses Android INSTALL_RPATH even though API 24+ supports RUNPATH.
+        foreach (target ${GGML_CORE_TARGETS} ${GGML_AVAILABLE_BACKENDS})
+            target_link_options(${target} PRIVATE "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN")
+        endforeach()
+    endif()
+    if (TARGET ggml-vector-index)
+        target_link_libraries(ggml-vector-index PRIVATE ggml-base)
+    endif()
+    foreach (target ${GGML_CORE_TARGETS})
+        # Shared-core linkage generation, not a cross-release ABI guarantee.
+        # See docs/build.md#qvac-shared-core-linkage for naming and lockstep requirements.
+        set_target_properties(${target} PROPERTIES
+            OUTPUT_NAME "qvac-${target}-1"
+            INSTALL_RPATH "$ORIGIN"
+            BUILD_WITH_INSTALL_RPATH ON)
+        set_property(TARGET ${target} PROPERTY VERSION)
+        set_property(TARGET ${target} PROPERTY SOVERSION)
+    endforeach()
+endif()
+
 foreach (target ${GGML_CORE_TARGETS})
     target_include_directories(${target} PUBLIC    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include> $<INSTALL_INTERFACE:include>)
     target_compile_features   (${target} PRIVATE c_std_11 cxx_std_17) # don't bump
@@ -735,4 +744,22 @@ if (BUILD_SHARED_LIBS OR GGML_BACKEND_DL)
             target_compile_definitions(${target} PUBLIC  GGML_SHARED)
         endif()
     endforeach()
+endif()
+
+if (GGML_BACKEND_DL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(linux-cxx-runtime.cmake)
+    qvac_configure_cxx_runtimes()
+    include(shared-core-runtime.cmake)
+    qvac_configure_shared_core_runtime()
+endif()
+
+if (GGML_BACKEND_DL AND WIN32 AND MSVC AND CMAKE_NM)
+    add_custom_command(TARGET ggml-base POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            "-DNM=${CMAKE_NM}"
+            "-DIMPORT_LIBRARY=$<TARGET_LINKER_FILE:ggml-base>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/check-stream-exports.cmake"
+        VERBATIM)
+elseif (GGML_BACKEND_DL AND WIN32 AND MSVC)
+    message(STATUS "ggml: no nm found, skipping the ggml-base stream-export check")
 endif()

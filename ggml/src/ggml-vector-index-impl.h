@@ -332,6 +332,9 @@ using ParallelTaskFn = void (*)(void * ctx, size_t task, size_t worker);
 // A call from inside a task, or after the pool shut down, runs inline.
 void parallel_run(size_t n_tasks, size_t workers, ParallelTaskFn fn, void * ctx);
 
+// Rows per parallel task: large enough to amortize the hand-off.
+constexpr size_t kTurboVecRowsPerTask = 256;
+
 // Runs fn(task, worker) for every task in [0, n_tasks) on up to n_threads
 // threads, the calling thread included; worker is in [0, workers). Tasks
 // are handed out dynamically, so fn must not depend on which worker runs a
@@ -364,6 +367,13 @@ struct TurboVecPlanesStats {
     float beta1 = 0.0f;
 };
 
+// Code counts per level behind TurboVecPlanesStats, over every row. 2-bit
+// codes use the first 4 entries, 4-bit codes all 16.
+inline constexpr size_t kTurboVecMaxLevels = 16;
+struct TurboVecStatCounts {
+    uint64_t level[kTurboVecMaxLevels] = {};
+};
+
 // A TurboVec index's binding to the v8 file it syncs to (upstream
 // `SyncCursor` plus its dirty sets). A 1.x index removes by swap-remove,
 // as upstream does, so its slot order is the file's row order.
@@ -379,8 +389,9 @@ struct TurboVecSyncBinding {
     // File rows whose redo ops ride the last commit, and rows changed since.
     std::unordered_set<size_t> pending;
     std::unordered_set<size_t> fresh;
-    // `fresh` lost a row, so the next sync must rewrite the file, after the
-    // same generation check as an incremental one.
+    // `fresh` lost a row or an IVF build moved the rows, so the next sync
+    // must rewrite the file, after the same generation check as an
+    // incremental one.
     bool rewrite = false;
     // A failed sync may still have landed its commit. These name it, so the
     // next sync can tell its own commit from another writer's: the nonce of
@@ -472,9 +483,12 @@ struct ggml_vec_index {
     bool turbovec_planes = false;
     std::vector<uint8_t> turbovec_sign_blocked;
     // Derived lazily by the first staged search, as upstream does: the
-    // planes statistics (from the cache head, reset only on promotion) and
-    // the per-vector centre term (reset by every mutation).
+    // code counts over every row (counted afresh after a load or promotion,
+    // then kept current by adds and removes), the planes statistics fitted
+    // from them, and the per-vector centre term (reset by every mutation).
     mutable std::mutex turbovec_planes_mutex;
+    mutable bool turbovec_counts_ready = false;
+    mutable TurboVecStatCounts turbovec_stat_counts;
     mutable bool turbovec_stats_ready = false;
     mutable TurboVecPlanesStats turbovec_stats;
     mutable bool turbovec_centre_ready = false;
@@ -748,6 +762,16 @@ void turbovec_force_vm8_2bit_for_test(int mode);
 // small indexes included, so a test reaches the batch kernels.
 void turbovec_force_batches_for_test(int enabled);
 void turbovec_force_planes_for_test(int mode, size_t min_vectors);
+// 1 when the plane popcounts behind the staged statistics count the same
+// levels as decoding every code, over n_rows random rows.
+int turbovec_stat_counts_match_for_test(int bits, int dim, int n_rows, uint32_t seed);
+// 1 when the code counts kept on a promoted index equal a fresh count over
+// its rows, 0 when they differ, -1 when no counts are kept yet.
+int turbovec_stat_counts_current_for_test(const ggml_vec_index_t * idx);
+// Whether the staged-search caches exist, and the bytes the sign planes still
+// hold allocated.
+void turbovec_staged_caches_for_test(
+    const ggml_vec_index_t * idx, bool * planes, bool * packed_rows, size_t * sign_capacity);
 // Staged searches so far whose sampled seed left the shortlist short, and
 // staged batch scan tasks run so far.
 int64_t turbovec_seed_short_count_for_test(void);
@@ -1002,8 +1026,22 @@ bool turbovec_planes_wanted(int bits, int dim, size_t n_vectors);
 // After an add (first new slot), a load or calibrate (0): promotes the
 // index or patches its sign planes.
 void turbovec_planes_refresh(ggml_vec_index & idx, size_t first_slot);
+// Frees the sign planes and centre term, which searches read without the
+// planes mutex: the caller must hold `idx.mutex` exclusively.
 void turbovec_planes_reset(ggml_vec_index & idx);
+// The same, but a promoted index stays promoted and keeps its code counts
+// and statistics (counted over every row, so a move does not change them), for
+// a change that moves every row without changing the codes;
+// the caller then refreshes from slot 0. Same locking rule as
+// turbovec_planes_reset.
+void turbovec_planes_restart(ggml_vec_index & idx);
 void turbovec_planes_swap_remove(ggml_vec_index & idx, size_t slot, size_t last);
+// Keep the code counts of a promoted index current: after an add has
+// written rows [first_slot, n) and refreshed the planes, and before a
+// remove overwrites the row in `slot`. The remove side allocates nothing.
+// Same locking rule as turbovec_planes_reset.
+void turbovec_stats_note_add(ggml_vec_index & idx, size_t first_slot);
+void turbovec_stats_note_remove(ggml_vec_index & idx, size_t slot);
 // How a staged search is run, following upstream's batch bookkeeping.
 struct TurboVecStagedOpts {
     // The call searches one query: on aarch64 its sign tables cap at 31.
@@ -1162,7 +1200,10 @@ struct TurboVecV8LoadInfo {
     // File rows with redo ops in the adopted commit.
     std::vector<size_t> pending;
 };
-ggml_vec_index_t * turbovec_v8_load_image(std::vector<uint8_t> raw, int & error, TurboVecV8LoadInfo * info);
+// `staged` false loads with staged search off and never builds its caches
+// (GGML_VEC_INDEX_LOAD_TURBOVEC_STAGED_OFF).
+ggml_vec_index_t * turbovec_v8_load_image(
+    std::vector<uint8_t> raw, int & error, TurboVecV8LoadInfo * info, bool staged = true);
 
 // Positioned writes made durable together (one fsync per batch).
 using TurboVecWriteBatch = std::vector<std::pair<uint64_t, std::vector<uint8_t>>>;
@@ -1194,6 +1235,14 @@ bool turbovec_rows_in_blocked(const ggml_vec_index & idx);
 // and drops them again once only the blocked cache is needed.
 void turbovec_materialize_packed_rows(ggml_vec_index & idx);
 void turbovec_settle_rows(ggml_vec_index & idx);
+// Moves the rows of a TurboVec index into IVF list order, list 0 first,
+// and rewrites the IVF lists as ranges of the new slots. A block then holds
+// rows of one list, so an IVF search scores few blocks. Returns false and
+// changes nothing when the index cannot be reordered (not TurboVec,
+// read-only, delta-log bound, holds tombstones, or has no current IVF), when
+// the rows are already in list order, or when there is no memory for the
+// reordered copy. The caller holds the write lock.
+bool turbovec_group_rows_by_ivf(ggml_vec_index & idx);
 void turbovec_row_seq(const ggml_vec_index & idx, size_t slot, uint8_t * seq);
 void turbovec_row_packed(const ggml_vec_index & idx, size_t slot, uint8_t * packed);
 // The slot's packed row without copying when the index keeps packed rows (a
@@ -1213,6 +1262,15 @@ void turbovec_blocked_set_row_seq(ggml_vec_index & idx, size_t slot, const uint8
 // `seq_into_native`). The block must lie inside the cache.
 void turbovec_block_seq(const ggml_vec_index & idx, size_t block, uint8_t * seq_blocked);
 void turbovec_blocked_set_block_seq(ggml_vec_index & idx, size_t block, const uint8_t * seq_blocked);
+// Writes blocks [first_block, first_block + n_blocks) of the blocked cache
+// from their packed rows, 32 per block in slot order, with the conversion
+// `repack_turbovec_codes` uses. The blocks must lie inside the cache.
+void turbovec_blocked_set_blocks_packed(
+    ggml_vec_index & idx, size_t first_block, size_t n_blocks, const uint8_t * packed_rows);
+// A new blocked cache whose slot i holds the codes of `order[i]`, read
+// straight from the current rows, so no packed copy is needed.
+void turbovec_blocked_gather(
+    const ggml_vec_index & idx, const std::vector<size_t> & order, std::vector<uint8_t> & blocked, size_t & n_blocks);
 // Writes n_new packed rows into the blocked cache from first_slot on.
 void turbovec_blocked_append(ggml_vec_index & idx, const uint8_t * packed, size_t first_slot, size_t n_new);
 // The sign planes of rows [first_slot, n_vectors) into the sign blocked

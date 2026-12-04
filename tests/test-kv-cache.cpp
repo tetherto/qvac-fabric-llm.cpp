@@ -4,14 +4,15 @@
 
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 static constexpr uint32_t TEST_LAYER     = 0;
 static constexpr uint32_t TEST_KV_SIZE   = 4;
 static constexpr uint32_t TEST_N_SEQ_MAX = 1;
-static constexpr uint32_t TEST_N_PAD     = 1;
 static constexpr uint32_t TEST_N_HEAD    = 2;
 static constexpr uint32_t TEST_N_HEAD_KV = 2;
 static constexpr uint32_t TEST_HEAD_DIM  = 128;
@@ -78,10 +79,10 @@ private:
 
 static std::unique_ptr<llama_model> make_test_model(enum llama_rope_type rope_type = LLAMA_ROPE_TYPE_IMROPE, bool no_alloc = true) {
     llama_model_params params = llama_model_default_params();
+    params.no_alloc = no_alloc;
     auto model = std::make_unique<llama_model>(params);
 
     llama_hparams & hparams = model->hparams;
-    hparams.no_alloc             = no_alloc;
     hparams.n_ctx_train          = 512;
     hparams.n_embd               = TEST_N_HEAD * TEST_HEAD_DIM;
     hparams.n_layer_all          = 1;
@@ -95,12 +96,16 @@ static std::unique_ptr<llama_model> make_test_model(enum llama_rope_type rope_ty
     hparams.rope_freq_scale_train = 1.0f;
     hparams.rope_sections        = { 16, 24, 24, 0 };
 
+    // the cache reads the per-layer FP8 cache scales
+    model->layers.resize(hparams.n_layer_all);
+
     return model;
 }
 
 static llama_kv_cache make_test_cache(const llama_model & model, ggml_type type_k) {
     return llama_kv_cache(
             model,
+            model.no_alloc(),
             model.hparams,
             type_k,
             GGML_TYPE_F16,
@@ -109,7 +114,6 @@ static llama_kv_cache make_test_cache(const llama_model & model, ggml_type type_
             /* unified = */ true,
             TEST_KV_SIZE,
             TEST_N_SEQ_MAX,
-            TEST_N_PAD,
             /* n_swa = */ 0,
             LLAMA_SWA_TYPE_NONE,
             /* mem_other = */ nullptr,
@@ -232,10 +236,117 @@ static void test_sequence_state_roundtrip_preserves_mrope_ext() {
     GGML_ASSERT(resaved == saved);
 }
 
+// upstream (ggml-org/llama.cpp#28392): FP8 KV cache support checks and shared K/V cache scales
+static void init_model(llama_model & model, uint32_t n_layer) {
+    model.hparams = {};
+    model.hparams.n_layer_all = n_layer;
+    model.hparams.n_embd_head_k_full = 4;
+    model.hparams.n_embd_head_v_full = 4;
+    model.hparams.n_head_arr.fill(1);
+    model.hparams.n_head_kv_arr.fill(1);
+    std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
+    model.layers.resize(n_layer);
+}
+
+static void test_fp8_cache_support() {
+    for (int bit = 0; bit < 64; ++bit) {
+        GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
+        GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
+    }
+
+
+    {
+        std::string errors;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                *static_cast<std::string *>(user_data) += text;
+            }
+        }, &errors);
+
+        for (llm_arch arch : { LLM_ARCH_DEEPSEEK2, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
+                LLM_ARCH_DEEPSEEK41, LLM_ARCH_GLM_DSA, LLM_ARCH_GLM5_NEXT, LLM_ARCH_DOTS3NOTE,
+                LLM_ARCH_MISTRAL_LARGE4, LLM_ARCH_HY_V4, LLM_ARCH_MINIMAX_M3, LLM_ARCH_QWEN4EXP,
+                LLM_ARCH_DFLASH }) {
+            std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
+            init_model(*model, 1);
+            if (arch == LLM_ARCH_DEEPSEEK2) {
+                model->hparams.n_embd_head_k_mla_impl = 4;
+                model->hparams.n_embd_head_v_mla_impl = 4;
+            }
+
+            for (ggml_type type_k : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
+                for (ggml_type type_v : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
+                    if (type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16) {
+                        continue;
+                    }
+                    auto params = llama_context_default_params();
+                    params.type_k = type_k;
+                    params.type_v = type_v;
+                    errors.clear();
+                    llama_context * ctx = llama_init_from_model(model.get(), params);
+                    GGML_ASSERT(ctx == nullptr);
+                    if (type_k == type_v || (!model->hparams.is_mla() && arch != LLM_ARCH_DEEPSEEK4 && arch != LLM_ARCH_DEEPSEEK41)) {
+                        GGML_ASSERT(errors.find("FP8 cache is not supported for architecture") != std::string::npos);
+                    } else {
+                        GGML_ASSERT(errors.find("model does not support different K") != std::string::npos);
+                    }
+                }
+            }
+        }
+
+        llama_log_set(nullptr, nullptr);
+    }
+
+    {
+        std::unique_ptr<llama_model> target(llama_model_create(LLM_ARCH_GEMMA4, llama_model_default_params()));
+        std::unique_ptr<llama_model> assistant(llama_model_create(LLM_ARCH_GEMMA4_ASSISTANT, llama_model_default_params()));
+        init_model(*target, 3);
+        init_model(*assistant, 2);
+
+        ggml_context_ptr ctx(ggml_init({ 4096, nullptr, false }));
+        target->layers[2].k_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        target->layers[2].v_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        assistant->layers[0].k_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        assistant->layers[0].v_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        assistant->layers[1].k_cache_s = assistant->layers[0].k_cache_s;
+        assistant->layers[1].v_cache_s = assistant->layers[0].v_cache_s;
+        *static_cast<float *>(target->layers[2].k_cache_s->data) = 0.5f;
+        *static_cast<float *>(target->layers[2].v_cache_s->data) = 0.25f;
+        *static_cast<float *>(assistant->layers[0].k_cache_s->data) = 2.0f;
+        *static_cast<float *>(assistant->layers[0].v_cache_s->data) = 4.0f;
+
+        for (ggml_type type_k : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
+            for (ggml_type type_v : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
+                llama_kv_cache source(*target, false, target->hparams, type_k, type_v,
+                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr,
+                        [](uint32_t il) { return il == 0 ? 2 : -1; }, nullptr);
+                llama_kv_cache shared(*assistant, false, assistant->hparams, type_k, type_v,
+                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, &source, nullptr, nullptr,
+                        [](int32_t il) { return il == 0 ? 2 : 1; });
+
+                GGML_ASSERT(source.get_k_scale(2) == (type_k == GGML_TYPE_F8_E4M3 ? target->layers[2].k_cache_s : nullptr));
+                GGML_ASSERT(source.get_v_scale(2) == (type_v == GGML_TYPE_F8_E4M3 ? target->layers[2].v_cache_s : nullptr));
+                GGML_ASSERT(source.get_k_scale(0) == source.get_k_scale(2));
+                GGML_ASSERT(source.get_v_scale(0) == source.get_v_scale(2));
+                GGML_ASSERT(shared.get_k_storage(0) == source.get_k_storage(2));
+                GGML_ASSERT(shared.get_k_scale(0) == source.get_k_scale(2));
+                GGML_ASSERT(shared.get_v_scale(0) == source.get_v_scale(2));
+                GGML_ASSERT(shared.get_k_scale(1) == nullptr);
+                GGML_ASSERT(shared.get_v_scale(1) == nullptr);
+            }
+        }
+    }
+
+}
+
 int main() {
+    llama_backend_init();
+
     test_mrope_k_shift_input_layout();
     test_quantized_k_shift_width_pads_to_block();
     test_sequence_state_roundtrip_preserves_mrope_ext();
+    test_fp8_cache_support();
 
+    llama_backend_free();
     return 0;
 }
