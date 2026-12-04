@@ -48,8 +48,8 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 54,
-      "basis": "Each charge covers 1.25 x the largest observed phase, rounded up to 1 MiB, with no additional envelope margin. The source measurements are twelve Apple M2 runs on macOS 27.2.1 and forty-two Apple M4 Max CI runs on macOS 26.7.2, all in cpu_and_gpu. Largest increments: prepare 99.9 MiB, load and warm-up 771.6 MiB, steady state over the footprint before load 769.4 MiB, and whole run over the warm ggml baseline 860.7 MiB. Resident charge counts the fp16 weights, twice the function I/O, and measured workspace. The GPU route needs no compiler reserve. CI rechecks these charges with the synchronized sampler."
+      "runs": 57,
+      "basis": "Each charge covers 1.25 x the largest observed phase, rounded up to 1 MiB, with no additional envelope margin. The source measurements are twelve Apple M2 runs on macOS 27.2.1 and forty-five Apple M4 Max CI runs on macOS 26.7.2, all in cpu_and_gpu. Largest increments: prepare 99.9 MiB, load and warm-up 771.6 MiB, steady state over the footprint before load 769.4 MiB, and whole run over the warm ggml baseline 860.7 MiB. Resident charge counts the fp16 weights, twice the function I/O, and measured workspace. The GPU route needs no compiler reserve. CI rechecks these charges with the synchronized sampler."
     }
   },
   "prefer_ggml_on": [],
