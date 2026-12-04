@@ -1742,7 +1742,9 @@ void case_would_block_requeue() {
     s1->request(Priority::now);
     s2->request(Priority::minimal);  // lower priority: runs only because s1 yields the gate
     CHECK(wait_state(s2, SlotState::ready));
-    CHECK(s1->state() == SlotState::queued);
+    // s1 retries while the other process holds the key. Each retry digests, then queues again.
+    // A late look can catch that digest, so wait until s1 is queued.
+    CHECK(wait_state(s1, SlotState::queued));
     CHECK(mgr->stats().requeues >= 1);
     go.send('g');
     CHECK(reap(kid) == 0);
