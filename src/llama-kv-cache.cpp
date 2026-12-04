@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-relative-pos.h"
 
 #include <algorithm>
 #include <cassert>
@@ -2162,18 +2163,40 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
+static std::vector<uint32_t> relative_pos_cells(const llama_kv_cells & cells, int64_t n_kv) {
+    std::vector<uint32_t> cell_pos(n_kv);
+    for (int64_t j = 0; j < n_kv; ++j) {
+        cell_pos[j] = cells.is_empty(j) ? LLAMA_RELATIVE_POS_EMPTY_CELL : (uint32_t) cells.pos_get(j);
+    }
+    return cell_pos;
+}
+
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
-    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
+
+    std::map<uint32_t, std::vector<uint32_t>> stream_cells;
+    std::vector<const uint32_t *> cell_pos(ubatch->n_tokens);
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
-        for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+        const uint32_t stream = seq_to_stream.at(ubatch->seq_id[i][0]);
+        auto it = stream_cells.find(stream);
+        if (it == stream_cells.end()) {
+            it = stream_cells.emplace(stream, relative_pos_cells(v_cells.at(stream), n_kv)).first;
         }
+        cell_pos[i] = it->second.data();
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+
+    // a host buffer is filled in place, other buffers through a copy
+    const bool is_host = ggml_backend_buffer_is_host(dst->buffer);
+    std::vector<int32_t> staged;
+    if (!is_host) {
+        staged.resize(n_kv * ubatch->n_tokens);
+    }
+    const llama_relative_pos_rows rows = { ubatch->pos, &cell_pos, ubatch->n_tokens, extent, n_kv, is_host ? (int32_t *) dst->data : staged.data() };
+    llama_relative_pos_fill_parallel(rows, llama_relative_pos_thread_count(rows));
+    if (!is_host) {
+        ggml_backend_tensor_set(dst, staged.data(), 0, ggml_nbytes(dst));
+    }
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
