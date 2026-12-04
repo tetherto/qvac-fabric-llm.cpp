@@ -961,15 +961,6 @@ struct case_short_ubatch_rollback : ctx_test {
     }
 };
 
-// archs whose graphs read recurrent states in place through s_copy_moved (build_rs with in_place), so that their
-// topology depends on the moved range of the ubatch
-static bool arch_reads_states_in_place(const llama_model * model) {
-    char arch_name[64] = {};
-    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
-    const llm_arch arch = llama_arch_from_string(arch_name);
-    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE;
-}
-
 // a partial rollback restores the state of the seq from a snapshot cell, which changes the moved range of the next
 // ubatch while its shape stays the same. a graph that gathers the states through s_copy fits any moved range and is
 // reused, a graph that reads them in place is rebuilt. both replay like a context that never rolled back
@@ -990,9 +981,10 @@ struct case_rollback_graph_reuse : ctx_test {
         constexpr llama_pos n_keep    = 2; // tokens of the last step kept by the rollback
         constexpr double    nmse_eps  = 1e-4; // the reference splits the history into other ubatches
 
-        // with the deferred gdn commit the moved range only looks at plane 0, where the rolled back seq keeps its own
-        // cell, so the rollback leaves the range empty and the graph is reused
-        const bool in_place = arch_reads_states_in_place(mr.model) && !gdn_deferred_requested(mr.model);
+        // b12859's build_rs gathers the states, and the deferred gdn base states are read in place (s_copy_moved) only
+        // when the context keeps one cell per seq (s_base_inplace). this case keeps n_rs_seq cells, so no arch reads
+        // the states in place here and every graph must be reused
+        const bool in_place = false;
 
         // a graph that reads the states in place is rebuilt after the rollback for a non-empty moved range, which the
         // reservation (made with an empty range) does not cover: the scheduler grows its buffers there, by an amount
