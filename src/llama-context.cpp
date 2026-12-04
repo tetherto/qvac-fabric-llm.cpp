@@ -18,6 +18,7 @@
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "llama-cpp.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -2206,7 +2207,15 @@ bool llama_context::run_coreml_probe(llama_coreml_embedding * candidate) {
         params.no_perf = true;
         // Use a separate context so setup cannot replace the caller's outputs or adapters.
         auto probe = std::make_unique<llama_context>(model, params);
-        if (probe->encode(llama_batch_get_one(tokens, sequence.n_tokens)) != 0) {
+        llama_batch_ext_ptr batch(llama_batch_ext_init(probe.get()));
+        for (int32_t i = 0; i < sequence.n_tokens; ++i) {
+            const llama_pos pos = i;
+            const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, &pos) || !llama_batch_ext_set_output_embd(batch.get(), idx, true)) {
+                throw std::runtime_error("could not build the ggml sidecar compatibility probe batch");
+            }
+        }
+        if (probe->encode(*batch) != 0) {
             throw std::runtime_error("ggml sidecar compatibility probe failed");
         }
         const float * expected = llama_get_embeddings_seq(probe.get(), 0);
