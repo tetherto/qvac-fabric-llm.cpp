@@ -140,6 +140,44 @@ checks that a ggml encoder request is refused rather than reading unallocated
 weights, and checks that `PARAKEET_COREML_ONLY=1` skips the encoder weights of
 the full GGUF.
 
+### Generated Core ML encoder
+
+On a Core ML build, `PARAKEET_TEST_GENERATED_ENCODER_GGUFS` names GGUFs whose
+encoder the device tests generate from the GGUF alone: semicolon-separated
+`<family>=<path>` entries, each GGUF in a directory with no
+`-encoder.mlmodelc` beside it. The only family this library has an encoder
+template for is `eou` (the EOU 120M GGUF; CI stages the registry's f16 one).
+Configure fails on an entry that is not `<family>=<path>` with a lower-case
+identifier as the family, or that names another family. The `eou` entry
+registers (label `coreml-generated`, never skipped):
+
+- `test-parakeet-coreml-stream-window-gate-generated-eou`: a default
+  StreamSession over the 160 s `abcba.wav` runs every full window on the
+  encoder this run generated from `parakeet-eou-120m-f1301` (the encoder
+  stage's route must be `generated`), with the tokens of a ggml stream and
+  its end-of-utterance boundaries on the same chunks, at most one differing;
+- `test-parakeet-coreml-stream-wer-generated-eou`: the same gate on the
+  pinned WER clip (`jfk.wav`, 11 s, too short to fill a 13 s window on its
+  own) played three times, its reference transcript three times; the Core ML
+  word error rate must be within 0.1 of ggml's;
+- `test-fit-coreml-generated-eou-encoder`: `fit_params` charges the
+  template's envelope with `encoder_route: "generate"`, the same with an empty
+  cache, a populated one and a fresh or stale hint; an Engine whose budget is
+  one byte under the Core ML-inclusive total (or between it and the ggml-only
+  total) resolves Core ML off for memory and generates nothing, one at the
+  total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
+  charge nothing.
+
+Each gate removes and recreates its own cache directory under the build tree
+(`coreml-generated-encoder-cache/`) before it runs.
+`test-parakeet-eou-encoder-template-match` (`-L coreml-runtime`, model-free)
+checks the template's match on twins of its reference GGUF: the reference
+geometry, mixed q8_0 / q4_0 matrices and the registry's recorded
+`subsampling_freq_bins` match; another model type, layer count, a TDT
+0.6B-shaped GGUF, or an EOU GGUF holding an optional encoder bias get
+`no_template`; every matrix source accepts each block type ggml reads. With
+the `eou` entry set, the staged GGUF itself must match too.
+
 ### Hexagon NPU tests
 
 The Hexagon arms are registered on every build and exit with the skip code

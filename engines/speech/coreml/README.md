@@ -178,8 +178,10 @@ route `generate`:
 
 1. `generation::probe(ids, gguf, resolved)` looks the templates up (embedded,
    or under the development override) and matches each against the GGUF:
-   `general.architecture`, `match.metadata` and every recipe `source` (name,
-   allowed type, shape). It reads the GGUF's header only, never the cache. A
+   `general.architecture`, `match.metadata`, every recipe `source` (name,
+   allowed type, shape) and `match.absent_tensors`, the optional weights the
+   traced graph folded to a constant (a bias the exported model never had),
+   none of which the GGUF may hold. It reads the GGUF's header only, never the cache. A
    `Candidate` carries the template, its match result and its `memory` section.
 2. `plan()` gets `generation_built`, `template_available`,
    `template_matched` and the template's `validated_for` units in its
@@ -417,7 +419,9 @@ script).
 3. Complete `recipe.txt` by hand (the recipe language: `include/qvac_coreml/recipe.h`
    and the vocabulary below).
 4. Write `template.json` with the fields only the author knows (`family`,
-   `stage`, `export_kind`, `match.metadata`, `exporter` with `{gguf}` and
+   `stage`, `export_kind`, `match.metadata`, `match.absent_tensors` for the
+   optional tensors the engine would use but the export folded away (a name the
+   recipe reads is refused), `exporter` with `{gguf}` and
    `{out}` in its `args`, `default_compute_units`, `memory`), then extract:
 
    ```sh
@@ -541,10 +545,10 @@ permute take concat`, `let` bindings, and:
 | `meta_s("key")` | a GGUF metadata string (`meta "key" str`); only the value of a `patch ... str` line or a `provided()` dependency |
 | `provided("key", [deps...])` | an f32 array of the shape `template.json` `provided` declares for `key` (`{"key", "shape"}`), computed by the C++ function the engine registered under `key` (`recipe::register_provided`). `deps` lists what it reads, each `t("name")`, `meta_f("key")` or `meta_s("key")` of a declared `source` or `meta` line, so the source digest covers it; the function sees only those. A blob that uses it is `ulp` |
 | `tile(x, axis, n)` | `n` copies of `x` one after the other along `axis` (`np.tile` on that axis); on a 1-D array, torch's `x.repeat(n)`: `[a,b,c]` → `[a,b,c,a,b,c]`, not NumPy's element-wise `repeat` |
-| `exp(x)` | `exp` computed in f64 by libm, rounded to `x`'s dtype |
+| `exp(x)`, `sin(x)`, `cos(x)` | the function computed in f64 by libm, element-wise, rounded to `x`'s dtype |
 | `l2norm(x, [axes...])` | `sqrt` of the sum of squares over the distinct `axes`, which are kept with size 1 (so the result broadcasts against `x`); the squares are summed in f64 in row-major order over the reduced elements and the f64 root is rounded to `x`'s dtype |
 
-A blob whose expression contains `exp`, `l2norm`, or `provided()` is compared in the `ulp`
+A blob whose expression contains `exp`, `sin`, `cos`, `l2norm`, or `provided()` is compared in the `ulp`
 class (at most 1 ulp, or within 2^-10 of the blob's largest magnitude): libm
 and the exporter's own arithmetic (NumPy's `float32` `exp`, a pairwise `f32`
 sum) may round differently in the last place. Every other blob must be

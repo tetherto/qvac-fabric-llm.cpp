@@ -864,6 +864,43 @@ void case_op_exp() {
     CHECK(ulp == std::vector<bool>({true, false}));
 }
 
+// sin and cos as the FastConformer encoders' relative positional table uses
+// them: element-wise libm in f64, rounded to the operand's dtype, and every
+// blob that reads one is `ulp`.
+void case_op_sin_cos() {
+    const std::vector<float> a = {0.0f, 1.0f, -2.0f, 0.5f, 3000.0f, -4999.0f};
+    MemSource s = src_a(a);
+    auto out = run(recipe_text("t", zeros64(), kSrcA,
+                               {blob("fp32", 6, "f32(sin(t(\"a\")))"),
+                                blob("fp32", 6, "f32(cos(t(\"a\")))"),
+                                blob("fp32", 6, "f32(sin(f64(t(\"a\"))))"),
+                                blob("fp32", 6, "f32(mul(t(\"a\"), cos(0)))")}),
+                   s);
+    CHECK(out.size() == 4);
+    if (out.size() != 4) return;
+    const auto sn = f32s(out[0]), cs = f32s(out[1]), s64 = f32s(out[2]), m = f32s(out[3]);
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double x = static_cast<double>(a[i]);
+        CHECK(bits(sn[i]) == bits(static_cast<float>(std::sin(x))));
+        CHECK(bits(cs[i]) == bits(static_cast<float>(std::cos(x))));
+        CHECK(bits(s64[i]) == bits(sn[i]));  // f64 in, f32 out: the same single rounding
+        CHECK(bits(m[i]) == bits(a[i]));     // a weak operand stays weak: cos(0) is 1
+    }
+    CHECK(bits(sn[0]) == 0u && bits(cs[0]) == bits(1.0f));
+
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(sin(t(\"a\"), 1))\nend\n", "takes 1 argument");
+    expect_error(hdr(192, 1) + kSrcA + "blob 64 fp16 6 f16(cos(t(\"a\"), 1))\nend\n", "takes 1 argument");
+    const recipe::Recipe r = recipe::parse(recipe_text(
+        "t", zeros64(), kSrcA,
+        {let_("c = cos(t(\"a\"))"), blob("fp16", 6, "f16(mul(sin(t(\"a\")), 2))"), blob("fp16", 6, "f16(c)"),
+         blob("fp16", 6, "f16(t(\"a\"))")}));
+    std::vector<bool> ulp;
+    for (const recipe::Item & it : r.items) {
+        if (it.kind == recipe::Item::Kind::blob) ulp.push_back(it.ulp);
+    }
+    CHECK(ulp == std::vector<bool>({true, true, false}));
+}
+
 void case_op_l2norm() {
     MemSource s = src_a({1, 2, 3, 4, 5, 6});
     auto out = run(recipe_text("t", zeros64(), kSrcA,
@@ -1645,6 +1682,38 @@ void case_match() {
     m = with({TT{"a", T_F32, {2, 3}, six}},
              {{"general.architecture", "str", "toy"}, {"toy.n", "f32", 7.0}, {"toy.rates", "arr_u32", json::array({8, 4})}});
     CHECK(!m.ok && m.reason.find("not u32") != std::string::npos);  // value equal, declared type differs
+
+    // match.absent_tensors: optional tensors the traced graph folded to a
+    // constant (a bias it never had). A GGUF holding one does not match.
+    TemplateSpec folded = toy_spec();
+    folded.id = "toy-folded";
+    folded.match["absent_tensors"] = {"a.bias", "c.bias"};
+    auto f = make_template(td / "folded", folded);
+    CHECK(f->info().match_absent_tensors == std::vector<std::string>({"a.bias", "c.bias"}));
+    auto with_folded = [&](std::vector<TT> tt) {
+        MemSource s(std::move(tt), meta);
+        return recipe::match(*f, s);
+    };
+    CHECK(with_folded({TT{"a", T_F32, {2, 3}, six}}).ok);
+    m = with_folded({TT{"a", T_F32, {2, 3}, six}, TT{"a.bias", T_F32, {3}, {0.0f, 0.0f, 0.0f}}});
+    CHECK_MSG(!m.ok && m.reason.find("tensor a.bias is present") != std::string::npos, m.reason);
+    m = with_folded({TT{"a", T_F32, {2, 3}, six}, TT{"c.bias", T_F32, {1}, {0.5f}}});
+    CHECK_MSG(!m.ok && m.reason.find("c.bias") != std::string::npos, m.reason);
+    // A name the recipe reads cannot also be required absent, and every entry is a name.
+    for (const json & bad : {json::array({"a"}), json::array({1}), json("a.bias")}) {
+        TemplateSpec s = toy_spec();
+        s.id = "toy-bad-absent";
+        s.match["absent_tensors"] = bad;
+        const std::string dir = td / "bad-absent";
+        fs::remove_all(dir);
+        bool threw = false;
+        try {
+            make_template(dir, s);
+        } catch (const std::exception & e) {
+            threw = std::string(e.what()).find("absent_tensors") != std::string::npos;
+        }
+        CHECK_MSG(threw, "match.absent_tensors " + bad.dump() + " is refused");
+    }
 }
 
 // ---- template names --------------------------------------------------------------------------
@@ -1860,6 +1929,69 @@ void case_gguf_source() {
     CHECK(GgufSource::open(td / "absent.gguf", err) == nullptr && err.cls == ErrorClass::transient);
 }
 
+// Generation from GGUF tensors already encoded in the IQ types that need an
+// importance matrix to quantise (iq2_xxs, iq2_xs, iq1_s, iq1_m; `twin` cannot
+// write them): GgufSource reads each through ggml's to_float, a recipe that
+// lists the type matches, and t() evaluates to those values rounded to f16.
+void case_gguf_iq_blocks() {
+    TempDir td;
+    const int64_t ne0 = 256, ne1 = 4;  // one 256-wide block per row
+    std::vector<float> x(static_cast<size_t>(ne0 * ne1));
+    for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(std::sin(0.37 * static_cast<double>(i)));
+    const std::vector<float> importance(static_cast<size_t>(ne0), 1.0f);
+    for (const ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M}) {
+        const std::string name = ggml_type_name(type);
+        std::vector<uint8_t> q(ggml_row_size(type, ne0) * static_cast<size_t>(ne1));
+        ggml_quantize_chunk(type, x.data(), q.data(), 0, ne1, ne0, importance.data());
+        const std::string path = td / ("iq-" + name + ".gguf");
+        {
+            gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", "toy");
+            ggml_init_params p{ggml_tensor_overhead() * 4 + q.size() + 4096, nullptr, false};
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, type, ne0, ne1);
+            ggml_set_name(t, "w");
+            std::memcpy(t->data, q.data(), q.size());
+            gguf_add_tensor(g, t);
+            CHECK(gguf_write_to_file(g, path.c_str(), false));
+            gguf_free(g);
+            ggml_free(ctx);
+        }
+        Error err;
+        std::unique_ptr<GgufSource> src = GgufSource::open(path, err);
+        CHECK_MSG(src != nullptr, name + ": " + err.message);
+        if (!src) continue;
+        CHECK_MSG(src->tensor("w") && src->tensor("w")->type == static_cast<uint32_t>(type), name);
+        std::vector<float> ref(x.size()), got;
+        ggml_get_type_traits(type)->to_float(q.data(), ref.data(), static_cast<int64_t>(ref.size()));
+        CHECK_MSG(src->read_f32("w", got, nullptr).ok() && got == ref, name + ": GgufSource reads ggml's values");
+        bool finite = true;
+        for (float v : ref) finite = finite && std::isfinite(v);
+        CHECK_MSG(finite, name + ": the encoded blocks decode to finite values");
+
+        TemplateSpec s;
+        s.id = "toy-iq";
+        s.decls = "source \"w\" f32,iq2_xxs,iq2_xs,iq1_s,iq1_m [4,256]\n";
+        s.items = {blob("fp16", static_cast<uint64_t>(x.size()), "f16(t(\"w\"))")};
+        s.match = {{"architecture", "toy"}};
+        const std::string dir = td / ("tpl-" + name);
+        auto t = make_template(dir, s);
+        const recipe::MatchResult m = recipe::match(*t, *src);
+        CHECK_MSG(m.ok, name + ": " + m.reason);
+        std::vector<std::vector<uint8_t>> out;
+        const Error e = recipe::evaluate(t->recipe(), *src, [&](const recipe::BlobOut & b) {
+            out.emplace_back(b.data, b.data + b.bytes);
+            return Error{};
+        });
+        CHECK_MSG(e.ok(), name + ": " + e.message);
+        if (out.size() != 1) continue;
+        const std::vector<uint16_t> h = f16s(out[0]);
+        bool equal = h.size() == ref.size();
+        for (size_t i = 0; equal && i < ref.size(); ++i) equal = h[i] == recipe::f32_to_f16(ref[i]);
+        CHECK_MSG(equal, name + ": the generated blob is f16 of ggml's values");
+    }
+}
+
 // `twin --types`: every encoding it accepts is written, and ggml reads it
 // back. An encoding it cannot write (ggml has no quantiser for f64 or q8_k,
 // and cannot read q8_1 back) is a usage error, exit 2, raised before the
@@ -1886,7 +2018,7 @@ void case_twin_types() {
         log = read_bytes(log_path);
         return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
     };
-    const std::string supported = "f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k, q3_k, q4_k, q5_k, q6_k, iq4_nl, iq4_xs, bf16";
+    const std::string supported = "f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k, q3_k, q4_k, q5_k, q6_k, iq3_xxs, iq4_nl, iq3_s, iq2_s, iq4_xs, bf16";
     std::string log;
     for (size_t b = 0, e; b < supported.size(); b = e + 2) {
         e = std::min(supported.find(", ", b), supported.size());
@@ -1903,7 +2035,7 @@ void case_twin_types() {
         std::vector<float> v;
         CHECK_MSG(src->read_f32("w", v, nullptr).ok() && v.size() == 512, t);
     }
-    for (const std::string types : {"f64", "q8_k", "q8_1", "q8_0,f64"}) {
+    for (const std::string types : {"f64", "q8_k", "q8_1", "q8_0,f64", "iq2_xxs", "iq1_s"}) {
         const std::string out = td / "rejected.gguf";
         const int rc = twin(types, out, log);
         CHECK_MSG(rc == 2, types + ": exit " + std::to_string(rc) + ": " + log);
@@ -1937,6 +2069,7 @@ int main(int argc, char ** argv) {
                          {"op-sub-sqrt", case_op_sub_sqrt},
                          {"op-tile", case_op_tile},
                          {"op-exp", case_op_exp},
+                         {"op-sin-cos", case_op_sin_cos},
                          {"op-l2norm", case_op_l2norm},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},
@@ -1955,6 +2088,7 @@ int main(int argc, char ** argv) {
                          {"template-names", case_template_names},
 #if defined(QVAC_COREML_HAVE_GGML)
                          {"gguf-source", case_gguf_source},
+                         {"gguf-iq-blocks", case_gguf_iq_blocks},
                          {"twin-types", case_twin_types},
 #endif
                      },
