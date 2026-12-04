@@ -14,6 +14,8 @@ template does not match with "no_template: <reason>". Checked here:
 - a GGUF that holds an optional encoder bias (an FF, attention or convolution
   bias the ggml encoder adds when present) gets no_template: the traced graph
   has none, so generating from it would silently drop the bias;
+- every matrix source accepts each block type ggml can read whose block fits
+  the row: the legacy and K-quant types and all nine IQ types;
 - the template is traced at the default stream window (128 x 1301 mel in,
   164 x 512 out);
 - with --gguf, the shipped GGUF matches.
@@ -26,6 +28,7 @@ import argparse
 import copy
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,6 +47,14 @@ OPTIONAL_LAYER_BIASES = [
     "conv.pw1.bias", "conv.dw.bias", "conv.pw2.bias",
     "ff2.linear1.bias", "ff2.linear2.bias",
 ]
+
+# Every block type ggml reads (to_float) whose 32- or 256-wide block divides
+# the matrices' rows (all multiples of 256), besides f32 / f16 / bf16.
+MATRIX_TYPES = {
+    "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1",
+    "q2_k", "q3_k", "q4_k", "q5_k", "q6_k",
+    "iq2_xxs", "iq2_xs", "iq3_xxs", "iq1_s", "iq3_s", "iq2_s", "iq4_nl", "iq4_xs", "iq1_m",
+}
 
 
 def run(cmd):
@@ -139,6 +150,18 @@ class EouTemplateMatch(unittest.TestCase):
                 m["tensors"].append({"name": name, "type": "f32", "n_dims": 1, "ne": [width, 1, 1, 1],
                                      "stats": {"min": -0.1, "max": 0.1, "mean": 0.0, "std": 0.05}})
                 self.assert_refused(self.digest(self.twin("bias", m, types="q4_0")), f"tensor {name} is present")
+
+    def test_matrix_sources_accept_every_readable_block_type(self):
+        matrices = 0
+        for line in self.recipe.splitlines():
+            m = re.fullmatch(r'source "([^"]+)" ([a-z0-9_,]+) \[([0-9,]+)\]', line)
+            if not m or "q8_0" not in m.group(2).split(","):
+                continue
+            matrices += 1
+            with self.subTest(source=m.group(1)):
+                self.assertEqual(set(m.group(2).split(",")), MATRIX_TYPES)
+                self.assertEqual(int(m.group(3).split(",")[-1]) % 256, 0, "the row fits a 256-wide block")
+        self.assertGreater(matrices, 100)
 
     def test_traced_shape_is_the_stream_window(self):
         # The route test derives the default stream window (1301 mel frames)

@@ -1929,6 +1929,69 @@ void case_gguf_source() {
     CHECK(GgufSource::open(td / "absent.gguf", err) == nullptr && err.cls == ErrorClass::transient);
 }
 
+// Generation from GGUF tensors already encoded in the IQ types that need an
+// importance matrix to quantise (iq2_xxs, iq2_xs, iq1_s, iq1_m; `twin` cannot
+// write them): GgufSource reads each through ggml's to_float, a recipe that
+// lists the type matches, and t() evaluates to those values rounded to f16.
+void case_gguf_iq_blocks() {
+    TempDir td;
+    const int64_t ne0 = 256, ne1 = 4;  // one 256-wide block per row
+    std::vector<float> x(static_cast<size_t>(ne0 * ne1));
+    for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(std::sin(0.37 * static_cast<double>(i)));
+    const std::vector<float> importance(static_cast<size_t>(ne0), 1.0f);
+    for (const ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M}) {
+        const std::string name = ggml_type_name(type);
+        std::vector<uint8_t> q(ggml_row_size(type, ne0) * static_cast<size_t>(ne1));
+        ggml_quantize_chunk(type, x.data(), q.data(), 0, ne1, ne0, importance.data());
+        const std::string path = td / ("iq-" + name + ".gguf");
+        {
+            gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", "toy");
+            ggml_init_params p{ggml_tensor_overhead() * 4 + q.size() + 4096, nullptr, false};
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * t = ggml_new_tensor_2d(ctx, type, ne0, ne1);
+            ggml_set_name(t, "w");
+            std::memcpy(t->data, q.data(), q.size());
+            gguf_add_tensor(g, t);
+            CHECK(gguf_write_to_file(g, path.c_str(), false));
+            gguf_free(g);
+            ggml_free(ctx);
+        }
+        Error err;
+        std::unique_ptr<GgufSource> src = GgufSource::open(path, err);
+        CHECK_MSG(src != nullptr, name + ": " + err.message);
+        if (!src) continue;
+        CHECK_MSG(src->tensor("w") && src->tensor("w")->type == static_cast<uint32_t>(type), name);
+        std::vector<float> ref(x.size()), got;
+        ggml_get_type_traits(type)->to_float(q.data(), ref.data(), static_cast<int64_t>(ref.size()));
+        CHECK_MSG(src->read_f32("w", got, nullptr).ok() && got == ref, name + ": GgufSource reads ggml's values");
+        bool finite = true;
+        for (float v : ref) finite = finite && std::isfinite(v);
+        CHECK_MSG(finite, name + ": the encoded blocks decode to finite values");
+
+        TemplateSpec s;
+        s.id = "toy-iq";
+        s.decls = "source \"w\" f32,iq2_xxs,iq2_xs,iq1_s,iq1_m [4,256]\n";
+        s.items = {blob("fp16", static_cast<uint64_t>(x.size()), "f16(t(\"w\"))")};
+        s.match = {{"architecture", "toy"}};
+        const std::string dir = td / ("tpl-" + name);
+        auto t = make_template(dir, s);
+        const recipe::MatchResult m = recipe::match(*t, *src);
+        CHECK_MSG(m.ok, name + ": " + m.reason);
+        std::vector<std::vector<uint8_t>> out;
+        const Error e = recipe::evaluate(t->recipe(), *src, [&](const recipe::BlobOut & b) {
+            out.emplace_back(b.data, b.data + b.bytes);
+            return Error{};
+        });
+        CHECK_MSG(e.ok(), name + ": " + e.message);
+        if (out.size() != 1) continue;
+        const std::vector<uint16_t> h = f16s(out[0]);
+        bool equal = h.size() == ref.size();
+        for (size_t i = 0; equal && i < ref.size(); ++i) equal = h[i] == recipe::f32_to_f16(ref[i]);
+        CHECK_MSG(equal, name + ": the generated blob is f16 of ggml's values");
+    }
+}
+
 // `twin --types`: every encoding it accepts is written, and ggml reads it
 // back. An encoding it cannot write (ggml has no quantiser for f64 or q8_k,
 // and cannot read q8_1 back) is a usage error, exit 2, raised before the
@@ -2025,6 +2088,7 @@ int main(int argc, char ** argv) {
                          {"template-names", case_template_names},
 #if defined(QVAC_COREML_HAVE_GGML)
                          {"gguf-source", case_gguf_source},
+                         {"gguf-iq-blocks", case_gguf_iq_blocks},
                          {"twin-types", case_twin_types},
 #endif
                      },
