@@ -3706,7 +3706,8 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * v_mla,
             float     kq_scale,
             int       il,
-        ggml_tensor * kq_b_idx = nullptr) {
+        ggml_tensor * kq_b_idx = nullptr,
+            int64_t   n_kv_max = 0) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3785,7 +3786,7 @@ static ggml_tensor * build_attn_iswa_impl(
         }
     }
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, kq_b_idx);
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, n_kv_max, kq_scale, il, kq_b_idx);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     gctx.cb(cur, "kqv_out", il);
 
@@ -4524,7 +4525,9 @@ ggml_tensor * llm_graph_context::build_attn(
 
     // flash attention adds the bias by index: no mask per head
     if (cparams.flash_attn && cparams.fused_fa_idx_bias) {
-        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, table, attn_mask.raw, nullptr, sinks, nullptr, kq_scale, il, rel_pos);
+        // a query of a sliding-window layer sees at most n_swa cells: backends may attend over those only
+        const int64_t n_kv_max = is_swa ? hparams.n_swa : 0;
+        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, table, attn_mask.raw, nullptr, sinks, nullptr, kq_scale, il, rel_pos, n_kv_max);
     }
 
     // gather the bias by distance: [n_kv, n_tokens/n_stream, n_head, n_stream]

@@ -1488,6 +1488,8 @@ struct test_case {
     virtual uint64_t fusion_count(ggml_backend_t backend) { GGML_UNUSED(backend); return 0; }
     virtual bool expect_fusion() { return false; }
     virtual bool expect_no_fusion() { return false; }
+    // runs of the fused path that expect_fusion() asks for: more than one when every replay of the graph has to take it
+    virtual uint64_t min_fusion_runs() { return 1; }
     virtual bool use_weight_context() { return false; }
     virtual bool use_weight_context_sentinels() { return true; }
     virtual ggml_backend_buffer_type_t weight_buffer_type(ggml_backend_t backend) {
@@ -1822,7 +1824,7 @@ struct test_case {
 
         // Create test result
         const uint64_t final_fusion_count = fusion_count(backend1);
-        const bool fusion_ran = !expect_fusion() || final_fusion_count > initial_fusion_count;
+        const bool fusion_ran = !expect_fusion() || final_fusion_count >= initial_fusion_count + min_fusion_runs();
         const bool fusion_skipped = !expect_no_fusion() || final_fusion_count == initial_fusion_count;
         bool test_passed = ud.ok && cmp_ok && fusion_ran && fusion_skipped;
         std::string error_msg = !fusion_ran ? "fusion did not run" :
@@ -6662,9 +6664,13 @@ struct test_depth_mix : public test_case {
     mutable bool has_fusion_counter = false;
     mutable bool supported = false;
     mutable bool metal = false;
+    mutable bool cuda = false;
 
     // the Metal kernel takes float4 channels and up to 8 states and 4 queries
     bool metal_fuses() const { return n_embd % 4 == 0 && n_states <= 8 && n_queries <= 4 && layout != depth_mix_layout::cont_reshape; }
+
+    // the CUDA kernel takes up to 16 states and 4 queries, also as the last node
+    bool cuda_fuses() const { return n_states <= 16 && n_queries <= 4 && layout != depth_mix_layout::cont_reshape; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6684,15 +6690,20 @@ struct test_depth_mix : public test_case {
     uint64_t fusion_count(ggml_backend_t backend) override {
         auto metal_counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_metal_depth_mix_fusion_count");
         metal = metal_counter != nullptr;
+        auto cuda_counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_depth_mix_fusion_count");
+        cuda = cuda_counter != nullptr;
+        if (cuda) {
+            return cuda_counter(backend);
+        }
         const uint64_t count = backend_fusion_count(backend, "ggml_backend_vk_depth_mix_fusion_count",
                                                     "ggml_backend_vk_depth_mix_supported", has_fusion_counter, supported);
         return has_fusion_counter ? count : metal ? metal_counter(backend) : 0;
     }
 
-    bool expect_fusion() override { return metal ? metal_fuses() : fuses && has_fusion_counter && supported; }
+    bool expect_fusion() override { return cuda ? cuda_fuses() : metal ? metal_fuses() : fuses && has_fusion_counter && supported; }
 
     // a device the mix does not run on (its norm would sum unlike RMS_NORM there) keeps the nodes separate
-    bool expect_no_fusion() override { return metal ? !metal_fuses() : (!fuses || !supported) && has_fusion_counter; }
+    bool expect_no_fusion() override { return cuda ? !cuda_fuses() : metal ? !metal_fuses() : (!fuses || !supported) && has_fusion_counter; }
 
     test_depth_mix(int64_t n_embd, int64_t n_states, int64_t n_queries, int64_t n_tokens, bool tail = true, bool fuses = true,
                    depth_mix_head head = depth_mix_head::states, bool view_cont = false, depth_mix_shared shared = depth_mix_shared::none,
@@ -6752,6 +6763,41 @@ struct test_depth_mix : public test_case {
         }
         ggml_set_name(out, "out");
         return out;
+    }
+};
+
+// Queries far above one, which make scores far above one, and with large_last a last state far above its RMS-normalized
+// size. RMS_NORM, MUL_MAT and SOFT_MAX keep all of it finite, so a fused mix has to scale the last state before it
+// multiplies and has to subtract the largest score from scores rounded like it. CUDA only: its kernel is the one under test.
+struct test_depth_mix_large : public test_depth_mix {
+    static constexpr float   last_value  = 0x1p56f;
+    static constexpr float   query_value = 0x1p68f;
+    static constexpr int64_t n_channels  = 128;
+
+    const bool large_last;
+
+    test_depth_mix_large(int64_t n_states, int64_t n_queries, int64_t n_tokens, bool large_last)
+        : test_depth_mix(n_channels, n_states, n_queries, n_tokens, true, true, depth_mix_head::norm), large_last(large_last) {}
+
+    std::string vars() override { return test_depth_mix::vars() + ",large_queries=1,large_last=" + std::to_string(large_last); }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "CUDA") != 0;
+    }
+
+    static void fill(ggml_tensor * t, float value) {
+        const std::vector<float> values(ggml_nelements(t), value);
+        ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+    }
+
+    // after the uniform values of every tensor: a view of an input is initialized through the memory of that input
+    void initialize_tensors(ggml_context * ctx) override {
+        test_depth_mix::initialize_tensors(ctx);
+        if (large_last) {
+            fill(ggml_get_tensor(ctx, "cur"), last_value);
+        }
+        fill(ggml_get_tensor(ctx, "query"), query_value);
     }
 };
 
@@ -14002,13 +14048,24 @@ struct test_moe_reduce : public test_case {
     const bool unaligned_experts;
     const bool with_expert_scale;
     const bool interleaved_views_adds;
+    const bool handwritten; // CUDA must run its weighted reduction kernel, also when generated kernels replace nodes
+    mutable bool has_reduction_counter = false;
 
     test_moe_reduce(
             int64_t n_embd, int64_t n_expert_used, int64_t n_tokens,
-            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false) :
+            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false,
+            bool handwritten = false) :
         n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens),
         unaligned_experts(unaligned_experts), with_expert_scale(with_expert_scale),
-        interleaved_views_adds(interleaved_views_adds) {}
+        interleaved_views_adds(interleaved_views_adds), handwritten(handwritten) {}
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_moe_weighted_reduction_count");
+        has_reduction_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return handwritten && has_reduction_counter; }
 
     std::string vars() override {
         return VARS_TO_STR6(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds);
@@ -16251,6 +16308,94 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
     test_flash_attn_ext_indexed_bias_view(size_t off, int64_t nb) : test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17) {
         view_off = off;
     }
+};
+
+// the indexed bias over a sliding window on a ring of K/V cells, as Inkling 2's SWA layers prefill a long prompt:
+// query j sees the n_window cells before its own, and the cells wrap around the K/V view. CUDA compacts the view when the
+// caller gives the window (n_kv_max) and the compact scratch is smaller than the mask per head of the whole view.
+struct test_flash_attn_ext_indexed_bias_window : public test_flash_attn_ext_indexed_bias {
+    const int64_t n_window;
+    const bool    compacts;       // CUDA is expected to take the compact path
+    const int64_t first_bin;      // 1 leaves bin 0 unused and fills it with +inf: a padded slot must not read it
+    mutable bool has_compact_counter = false;
+
+    test_flash_attn_ext_indexed_bias_window(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_window,
+                                            bool hinted = true, bool compacts = true, bool unused_inf_bin = false)
+        : test_flash_attn_ext_indexed_bias(hs, nh, gqa, kv, nb, 1, n_window + (unused_inf_bin ? 2 : 1), false, true, GGML_TYPE_F16, false,
+                                           hinted ? n_window : 0),
+          n_window(n_window), compacts(compacts), first_bin(unused_inf_bin ? 1 : 0) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext_indexed_bias::vars() + ",n_window=" + std::to_string(n_window) + ",first_bin=" + std::to_string(first_bin);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_compact_count");
+        has_compact_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_compact_counter && compacts; }
+
+    bool expect_no_fusion() override { return has_compact_counter && !compacts; }
+
+    // the cell of position p, with the first query at three quarters of the ring
+    int64_t cell_of(int64_t p) const { return (p + 3*kv/4) % kv; }
+
+    void fill_window(std::vector<ggml_fp16_t> & mask, std::vector<int32_t> & idx) const {
+        for (int64_t j = 0; j < nb; ++j) {
+            for (int64_t d = 0; d < n_window; ++d) {
+                const int64_t cell = cell_of(j + n_window - d);
+                mask[j*kv + cell] = ggml_fp32_to_fp16(0.0f);
+                idx[j*kv + cell]  = (int32_t) (d + first_bin);
+            }
+        }
+    }
+
+    void fill_unused_bin(ggml_tensor * table) const {
+        std::vector<float> values(ggml_nelements(table));
+        ggml_backend_tensor_get(table, values.data(), 0, ggml_nbytes(table));
+        for (size_t row = 0; row < values.size(); row += n_bins) {
+            values[row] = INFINITY;
+        }
+        ggml_backend_tensor_set(table, values.data(), 0, ggml_nbytes(table));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
+
+        std::vector<ggml_fp16_t> mask(kv*nb, ggml_fp32_to_fp16(-INFINITY));
+        std::vector<int32_t>     idx(kv*nb, (int32_t) (n_window + first_bin));
+        fill_window(mask, idx);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                ggml_backend_tensor_set(t, mask.data(), 0, mask.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "indices") == 0) {
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "table") == 0 && first_bin > 0) {
+                fill_unused_bin(t);
+            }
+        }
+    }
+};
+
+// The window attention computed again and again with the same shapes, as the ubatches of a long prompt are. A CUDA graph
+// captured from it would record the dense path, since the scan of the mask cannot run under capture.
+struct test_flash_attn_ext_indexed_bias_window_replay : public test_flash_attn_ext_indexed_bias_window {
+    static constexpr int n_replays = 3;
+
+    using test_flash_attn_ext_indexed_bias_window::test_flash_attn_ext_indexed_bias_window;
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias_window::vars() + ",replays=" + std::to_string(n_replays); }
+
+    int graph_replays() override { return n_replays; }
+
+    // the same graph every time: a single-node view of it under the same key would keep the backend from capturing
+    bool run_whole_graph() override { return true; }
+
+    // a replay computes the graph and then compares it, which computes it once more
+    uint64_t min_fusion_runs() override { return 2 * n_replays; }
 };
 
 // Inkling 2's per-query sink values rewritten between the SUB and the attention, which must read the SUB's values: the
@@ -18630,6 +18775,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix(3000, 2, 1, 1));
     // more float4 channels than a Metal threadgroup has threads
     test_cases.emplace_back(new test_depth_mix(8200, 3, 2, 3, true, true, depth_mix_head::norm));
+    // large scores, and a last state whose product with the queries overflows before the RMS scale; one query and several
+    for (bool large_last : {false, true}) {
+        test_cases.emplace_back(new test_depth_mix_large(5, 1, 7, large_last));
+        test_cases.emplace_back(new test_depth_mix_large(3, 4, 2, large_last));
+    }
     // the states as the model builds them, a CONCAT of the stack with the last state, which may be an RMS_NORM
     for (depth_mix_head head : { depth_mix_head::concat, depth_mix_head::norm }) {
         for (int64_t n_states : { 2, 5 }) {
@@ -22230,6 +22380,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, true, 0, true));
         }
     }
+    // the same graph computed several times, which is when CUDA graphs capture it: every run compacts
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window_replay(128, 2, 3, 4096, 1024, 512));
+    // a sliding window that wraps around the K/V view, with a window of whole chunks and one that is not
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 4096, 1024, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 3072,  768, 300));
+    // an unused bias bin of +inf: the padded slots of the compact view stay masked
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 3072,  768, 300, true, true, true));
+    // without the window hint a layer is dense for the backend: no scan of the mask, no compaction
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(128, 2, 3, 4096, 1024, 512, false, false));
+    // wide heads without grouped queries: the K and V copies per chunk would take more scratch than the dense mask
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_window(256, 6, 1, 2048,  512, 768, true, false));
     // the table as Inkling 2 builds it: a SUB of the per-query sink value
     for (bool kv_rows : {false, true}) {
         for (int64_t nb : {1, 7, 65}) {
@@ -22753,6 +22914,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
+    // Inkling 2 Mini's shape: the handwritten reduction owns these nodes, not the generated kernels
+    test_cases.emplace_back(new test_moe_reduce(2304, 8, 512, false, true, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2304, 8, 512, false, false, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
