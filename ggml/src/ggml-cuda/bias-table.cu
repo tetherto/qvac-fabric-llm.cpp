@@ -87,6 +87,42 @@ int ggml_cuda_bias_table_find_sub(const ggml_cgraph * cgraph, const int i) {
     return -1;
 }
 
+static const ggml_tensor * bias_table_buffer_owner(const ggml_tensor * t) {
+    return t->view_src != nullptr ? t->view_src : t;
+}
+
+// an in-place op or a copy computes into the tensor it is a view of, a plain view computes nothing
+static bool bias_table_writes_to_view_src(const ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return false;
+        default:
+            return node->view_src != nullptr;
+    }
+}
+
+static bool bias_table_writes_to_input(const ggml_tensor * node, const ggml_tensor * mm) {
+    if (!bias_table_writes_to_view_src(node)) {
+        return false;
+    }
+    const ggml_tensor * written = bias_table_buffer_owner(node);
+    return written == bias_table_buffer_owner(mm->src[0]) || written == bias_table_buffer_owner(mm->src[1]);
+}
+
+bool ggml_cuda_bias_table_inputs_written(const ggml_cgraph * cgraph, const int i, const int sub) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    for (int n = i + 1; n < sub; ++n) {
+        if (bias_table_writes_to_input(cgraph->nodes[n], mm)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool bias_table_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;

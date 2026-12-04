@@ -16047,6 +16047,7 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     const int64_t n_kv_max; // sparse hint
     const bool sub_sinks;   // the table is SUB(table, per-query value), as Inkling 2 builds it
     size_t view_off = 0;    // table and indices start this many bytes into larger tensors
+    bool prefix_hint = false; // the caller says the batch is causal (ggml_flash_attn_ext_set_causal_prefix)
     mutable bool has_fusion_counter = false;
 
     std::vector<int32_t> rows;
@@ -16131,6 +16132,7 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
         }
         ggml_flash_attn_ext_add_indexed_bias(out, table, indices);
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        ggml_flash_attn_ext_set_causal_prefix(out, prefix_hint);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
 
@@ -16222,12 +16224,15 @@ struct test_flash_attn_ext_indexed_bias_view : public test_flash_attn_ext_indexe
 };
 
 // the indexed bias for a causal batch of one sequence, as a full-attention layer prefills a prompt: the first queries
-// see a shorter prefix of the K/V view than the last ones (CUDA runs the queries in segments over their prefixes)
+// see a shorter prefix of the K/V view than the last ones. The caller says so, and CUDA then runs the queries in
+// segments over their prefixes. The backend has the counter only on the devices that trim prefixes.
 struct test_flash_attn_ext_indexed_bias_prefix : public test_flash_attn_ext_indexed_bias {
     mutable bool has_prefix_counter = false;
 
     test_flash_attn_ext_indexed_bias_prefix(int64_t kv, int64_t nb)
-        : test_flash_attn_ext_indexed_bias(128, 2, 3, kv, nb, 1, 33, false, true, GGML_TYPE_F16, true) {}
+        : test_flash_attn_ext_indexed_bias(128, 2, 3, kv, nb, 1, 33, false, true, GGML_TYPE_F16, true) {
+        prefix_hint = true;
+    }
 
     std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",prefix=1"; }
 
@@ -16238,6 +16243,41 @@ struct test_flash_attn_ext_indexed_bias_prefix : public test_flash_attn_ext_inde
     }
 
     bool expect_fusion() override { return has_prefix_counter; }
+};
+
+// A batch as large as a causal one whose mask leaves every cell visible, as a non-causal layer builds it. Without a
+// window and without the causal hint CUDA must not read the mask back, which would cost a pass over it and a wait for
+// the device only to find that there is nothing to trim. With the hint it reads the mask, finds full prefixes and
+// attends over the whole view.
+struct test_flash_attn_ext_indexed_bias_visible : public test_flash_attn_ext_indexed_bias {
+    mutable bool has_scan_counter = false;
+
+    test_flash_attn_ext_indexed_bias_visible(int64_t kv, int64_t nb, bool hinted)
+        : test_flash_attn_ext_indexed_bias(128, 2, 3, kv, nb, 1, 33) {
+        prefix_hint = hinted;
+    }
+
+    std::string vars() override { return test_flash_attn_ext_indexed_bias::vars() + ",visible=1,prefix_hint=" + std::to_string(prefix_hint); }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_fattn_scan_count");
+        has_scan_counter = counter != nullptr;
+        return counter != nullptr ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_scan_counter && prefix_hint; }
+
+    bool expect_no_fusion() override { return has_scan_counter && !prefix_hint; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_indexed_bias::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                const std::vector<ggml_fp16_t> visible_mask(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(t, visible_mask.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
 };
 
 // the bias table of Inkling 2's attention: MUL_MAT of the padded bias bins with the per-query rows, then the SUB of
@@ -22354,6 +22394,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // a causal batch in two and in three segments
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_prefix(4096, 2048));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_prefix(4096, 3072));
+    // a fully visible mask of that size: read back only when the caller calls the batch causal
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_visible(4096, 2048, false));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias_visible(4096, 2048, true));
     // Inkling 2 Mini's bias table for one token and for a batch, a narrow one, and one with too many rows for the kernel
     test_cases.emplace_back(new test_bias_table(16, 1025, 24, 1));
     test_cases.emplace_back(new test_bias_table(16, 1025, 24, 300));
@@ -24159,6 +24202,151 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+// A bias table whose sinks come from its bins, with three nodes between the MUL_MAT and its SUB. The scheduler lets a
+// backend reorder the graph (CUDA moves the MUL_MAT next to the SUB to run both as one kernel). When one of the nodes
+// in between scales the bins in place, the MUL_MAT must stay in front of it: it reads the bins before they change.
+static constexpr int64_t BIAS_REORDER_N_REL    = 5;
+static constexpr int64_t BIAS_REORDER_N_HEAD   = 3;
+static constexpr int64_t BIAS_REORDER_N_TOKENS = 4;
+static constexpr int64_t BIAS_REORDER_N_BINS   = BIAS_REORDER_N_HEAD*BIAS_REORDER_N_TOKENS; // one sink per bin sum
+static constexpr float   BIAS_REORDER_SCALE    = 2.0f;
+static constexpr float   BIAS_REORDER_MAX_DIFF = 1e-4f;
+static constexpr size_t  BIAS_REORDER_TENSORS  = 16;
+static constexpr size_t  BIAS_REORDER_NODES    = 16;
+
+struct bias_reorder_graph {
+    ggml_context_ptr ctx;
+    ggml_cgraph *    graph = nullptr;
+    ggml_tensor *    bins  = nullptr;
+    ggml_tensor *    rows  = nullptr;
+    ggml_tensor *    out   = nullptr;
+};
+
+static bias_reorder_graph bias_reorder_build(bool scale_in_place) {
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead()*BIAS_REORDER_TENSORS + ggml_graph_overhead_custom(BIAS_REORDER_NODES, false),
+        /* .mem_base = */ NULL,
+        /* .no_alloc = */ true,
+    };
+    bias_reorder_graph g;
+    g.ctx.reset(ggml_init(params));
+    ggml_context * ctx = g.ctx.get();
+
+    g.bins = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, BIAS_REORDER_N_REL, BIAS_REORDER_N_BINS);
+    g.rows = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, BIAS_REORDER_N_REL, BIAS_REORDER_N_HEAD, BIAS_REORDER_N_TOKENS);
+    ggml_set_input(g.bins);
+    ggml_set_input(g.rows);
+
+    ggml_tensor * table  = ggml_mul_mat(ctx, g.bins, g.rows);
+    ggml_tensor * scaled = scale_in_place ? ggml_scale_inplace(ctx, g.bins, BIAS_REORDER_SCALE) : ggml_scale(ctx, g.bins, BIAS_REORDER_SCALE);
+    ggml_tensor * sinks  = ggml_reshape_3d(ctx, ggml_sum_rows(ctx, scaled), 1, BIAS_REORDER_N_HEAD, BIAS_REORDER_N_TOKENS);
+    g.out = ggml_sub(ctx, table, sinks);
+    ggml_set_output(g.out);
+
+    g.graph = ggml_new_graph_custom(ctx, BIAS_REORDER_NODES, false);
+    ggml_build_forward_expand(g.graph, g.out);
+    return g;
+}
+
+static std::vector<float> bias_reorder_values(int64_t n, float first, float step) {
+    std::vector<float> values(n);
+    for (int64_t i = 0; i < n; ++i) {
+        values[i] = first + step*(float) (i % 7);
+    }
+    return values;
+}
+
+static float bias_reorder_dot(const float * bin, const float * row) {
+    float sum = 0.0f;
+    for (int64_t r = 0; r < BIAS_REORDER_N_REL; ++r) {
+        sum += bin[r]*row[r];
+    }
+    return sum;
+}
+
+static float bias_reorder_bin_sum(const float * bin) {
+    float sum = 0.0f;
+    for (int64_t r = 0; r < BIAS_REORDER_N_REL; ++r) {
+        sum += bin[r];
+    }
+    return sum;
+}
+
+// out[b, q] = dot(bins[b], rows[q]) - scale*sum(bins[q]), with the bins as they are before the scale
+static std::vector<float> bias_reorder_expected(const std::vector<float> & bins, const std::vector<float> & rows) {
+    std::vector<float> out(BIAS_REORDER_N_BINS*BIAS_REORDER_N_BINS);
+    for (int64_t q = 0; q < BIAS_REORDER_N_BINS; ++q) {
+        const float sink = BIAS_REORDER_SCALE*bias_reorder_bin_sum(bins.data() + q*BIAS_REORDER_N_REL);
+        for (int64_t b = 0; b < BIAS_REORDER_N_BINS; ++b) {
+            out[q*BIAS_REORDER_N_BINS + b] = bias_reorder_dot(bins.data() + b*BIAS_REORDER_N_REL, rows.data() + q*BIAS_REORDER_N_REL) - sink;
+        }
+    }
+    return out;
+}
+
+static bool bias_reorder_matches(ggml_tensor * out, const std::vector<float> & expected) {
+    std::vector<float> values(ggml_nelements(out));
+    ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
+    if (values.size() != expected.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (std::fabs(values[i] - expected[i]) > BIAS_REORDER_MAX_DIFF*std::max(1.0f, std::fabs(expected[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// without weights on the device the scheduler would leave the nodes to the CPU, and the inputs with them
+static void bias_reorder_pin(ggml_backend_sched_t sched, const bias_reorder_graph & g, ggml_backend_t backend) {
+    ggml_backend_sched_set_tensor_backend(sched, g.bins, backend);
+    ggml_backend_sched_set_tensor_backend(sched, g.rows, backend);
+    for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
+        ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(g.graph, i), backend);
+    }
+}
+
+// computes the graph through the scheduler and compares its output with the values computed here
+static bool bias_reorder_run(ggml_backend_t backend, ggml_backend_t backend_cpu, bool scale_in_place) {
+    ggml_backend_t backends[] = { backend, backend_cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, NULL, 2, GGML_DEFAULT_GRAPH_SIZE, false, true));
+
+    const bias_reorder_graph g = bias_reorder_build(scale_in_place);
+    bias_reorder_pin(sched.get(), g, backend);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), g.graph)) {
+        return false;
+    }
+
+    const std::vector<float> bins = bias_reorder_values(ggml_nelements(g.bins), 0.5f, 0.25f);
+    const std::vector<float> rows = bias_reorder_values(ggml_nelements(g.rows), -1.0f, 0.375f);
+    ggml_backend_tensor_set(g.bins, bins.data(), 0, ggml_nbytes(g.bins));
+    ggml_backend_tensor_set(g.rows, rows.data(), 0, ggml_nbytes(g.rows));
+    if (ggml_backend_sched_graph_compute(sched.get(), g.graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    return bias_reorder_matches(g.out, bias_reorder_expected(bins, rows));
+}
+
+static bool run_bias_table_reorder(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter) {
+    auto fusions = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_bias_table_fusion_count");
+    if (!op_names_filter_selects(op_names_filter, "BIAS_TABLE") || fusions == nullptr) {
+        return true;
+    }
+    printf("Running the bias table reorder test\n");
+
+    const uint64_t before    = fusions(backend);
+    const bool     moved_ok  = bias_reorder_run(backend, backend_cpu, false);
+    const uint64_t n_moved   = fusions(backend) - before;
+    const bool     kept_ok   = bias_reorder_run(backend, backend_cpu, true);
+    const uint64_t n_written = fusions(backend) - before - n_moved;
+
+    const bool ok = moved_ok && n_moved > 0 && kept_ok && n_written == 0;
+    printf("  bias table reorder: %s (bins scaled into a new tensor: result %s, %d in one kernel; bins scaled in place: result %s, %d in one kernel)\n",
+           ok ? "OK" : "FAIL", moved_ok ? "right" : "wrong", (int) n_moved, kept_ok ? "right" : "wrong", (int) n_written);
+    return ok;
+}
+
 static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                          printer * output_printer, const char * test_file_path, int parallel_workers) {
     auto filter_test_cases = [](std::vector<std::unique_ptr<test_case>> & test_cases, const char * params_filter) {
@@ -24297,8 +24485,9 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         output_printer->print_failed_tests(failed_tests);
 
         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter);
+        const bool reorder_ok = run_bias_table_reorder(backend, backend_cpu.get(), op_names_filter);
 
-        return n_ok == tests_run && slice_ok;
+        return n_ok == tests_run && slice_ok && reorder_ok;
     }
 
     if (mode == MODE_GRAD) {

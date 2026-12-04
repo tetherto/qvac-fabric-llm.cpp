@@ -7410,11 +7410,12 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
-// move the MUL_MAT of each bias table right before its SUB, so that both run as one kernel
+// move the MUL_MAT of each bias table right before its SUB, so that both run as one kernel. it stays where it is when
+// a node in between writes to one of its inputs: behind that node it would read the new values
 static void ggml_cuda_bias_table_reorder(ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const int sub = ggml_cuda_bias_table_find_sub(cgraph, i);
-        if (sub > i + 1) {
+        if (sub > i + 1 && !ggml_cuda_bias_table_inputs_written(cgraph, i, sub)) {
             std::rotate(cgraph->nodes + i, cgraph->nodes + i + 1, cgraph->nodes + sub);
             i = sub;
         }
@@ -9010,6 +9011,11 @@ static uint64_t ggml_backend_cuda_bias_table_fusion_count(ggml_backend_t backend
     return ctx->bias_table_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_fattn_scan_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->fattn_scan_count;
+}
+
 static uint64_t ggml_backend_cuda_fattn_prefix_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->fattn_prefix_count;
@@ -9066,6 +9072,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_bias_table_fusion_count") == 0) {
         return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_bias_table_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fattn_scan_count") == 0) {
+        return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_scan_count : nullptr;
     }
     if (strcmp(name, "ggml_backend_cuda_fattn_prefix_count") == 0) {
         return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_prefix_count : nullptr;
