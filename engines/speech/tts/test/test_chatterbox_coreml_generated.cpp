@@ -1224,8 +1224,6 @@ void suppressed_status(const std::string & twin) {
               "the construction group lists the suppressed " + name + " in skipped_route_none");
     }
 }
-#endif
-
 // Stages that policy keeps off Core ML stay in the status and in each
 // group's skipped_route_none, disabled with the reason: generate=never with
 // a matching GGUF and no adjacent sidecar, use = off, and fit's
@@ -1288,6 +1286,7 @@ void policy_disabled_status(const std::string & twin) {
         }
     }
 }
+#endif
 
 int hermetic(const std::vector<std::string> & twins) {
     unset_coreml_env();
