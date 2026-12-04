@@ -1788,7 +1788,7 @@ static bool htp_kparams_solve_unary_impl(
     const uint32_t max_hvx             = (std::max)(1u, src0_nrows / min_rows_per_hvx);
     const size_t   vtcm_size           = htp_session_vtcm_size(sess);
     const uint32_t n_hvx               = htp_unary_fit_row_hvx(op, src0->type, (std::min)(htp_session_n_hvx(sess), max_hvx),
-                                                               vtcm_size, src0->ne[0] * elem_size, dst_data_row_size);
+                                                               vtcm_size, src0->ne[0] * src0_elem_size, dst_data_row_size);
 
     kparams->n_hvx = n_hvx;
 
