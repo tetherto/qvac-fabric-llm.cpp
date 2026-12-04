@@ -24701,9 +24701,11 @@ static bool run_moe_grouped_shared_weights(ggml_backend_t backend, ggml_backend_
 // The scheduler gives a graph a uid, and the backend launches the CUDA graph it captured for that uid without a look at
 // the nodes. The launches must read the inputs written since. A graph with another uid must not be taken for the captured
 // one, although its first node, which is the key of the capture, has the same address: an application builds every graph
-// in the same memory. The changed graph is the smaller one, as the graphs after an application's largest are: it fits
-// the buffers of the first, and a scheduler that had to grow them is what GGML_SCHED_DEBUG_REALLOC aborts on.
+// in the same memory. The changed graph has more nodes as well as other shapes: the scheduler plans the buffers of a
+// graph again when its size changes, while one of the same size is given the plan of the graph before it, which is only
+// right for the same nodes (and a plan that had to grow for it is what GGML_SCHED_DEBUG_REALLOC aborts on).
 static constexpr int64_t GRAPH_REPLAY_SIZE     = 1024;
+static constexpr float   GRAPH_REPLAY_SCALE    = 0.5f;
 static constexpr int     GRAPH_REPLAY_RUNS     = 6;     // two to warm up and capture, then launches of the capture
 static constexpr float   GRAPH_REPLAY_MAX_DIFF = 1e-5f;
 
@@ -24713,12 +24715,18 @@ struct graph_replay_graph {
     ggml_tensor *    a      = nullptr;
     ggml_tensor *    b      = nullptr;
     ggml_tensor *    sum    = nullptr; // a + b, the first node
-    ggml_tensor *    out    = nullptr; // (a + b)*a, or a + b followed by b for inputs of half the size
+    ggml_tensor *    out    = nullptr; // (a + b)*a, or the squares of half of a + b followed by b
     bool             joined = false;
 };
 
 static size_t graph_replay_memory_size() {
     return ggml_tensor_overhead()*SMALL_GRAPH_TENSORS + ggml_graph_overhead_custom(SMALL_GRAPH_NODES, false);
+}
+
+// sum followed by b, halved, negated and squared: four nodes behind the first one
+static ggml_tensor * graph_replay_joined_squares(ggml_context * ctx, ggml_tensor * sum, ggml_tensor * b) {
+    ggml_tensor * halves = ggml_scale(ctx, ggml_concat(ctx, sum, b, 0), GRAPH_REPLAY_SCALE);
+    return ggml_sqr(ctx, ggml_neg(ctx, halves));
 }
 
 // builds the graph in memory, where the tensors of a graph built before were
@@ -24730,12 +24738,11 @@ static graph_replay_graph graph_replay_build(std::vector<uint8_t> & memory, bool
     };
     graph_replay_graph g;
     g.ctx.reset(ggml_init(params));
-    const int64_t n = joined ? GRAPH_REPLAY_SIZE/2 : GRAPH_REPLAY_SIZE;
     g.joined = joined;
-    g.a      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, n);
-    g.b      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, n);
+    g.a      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, GRAPH_REPLAY_SIZE);
+    g.b      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, GRAPH_REPLAY_SIZE);
     g.sum    = ggml_add(g.ctx.get(), g.a, g.b);
-    g.out    = joined ? ggml_concat(g.ctx.get(), g.sum, g.b, 0) : ggml_mul(g.ctx.get(), g.sum, g.a);
+    g.out    = joined ? graph_replay_joined_squares(g.ctx.get(), g.sum, g.b) : ggml_mul(g.ctx.get(), g.sum, g.a);
     ggml_set_input(g.a);
     ggml_set_input(g.b);
     ggml_set_output(g.out);
@@ -24760,12 +24767,18 @@ static std::vector<float> graph_replay_product(const std::vector<float> & a, con
     return product;
 }
 
+static float graph_replay_half_square(float value) {
+    return (GRAPH_REPLAY_SCALE*value)*(GRAPH_REPLAY_SCALE*value);
+}
+
 static std::vector<float> graph_replay_joined(const std::vector<float> & a, const std::vector<float> & b) {
     std::vector<float> joined(a.size());
     for (size_t i = 0; i < a.size(); ++i) {
-        joined[i] = a[i] + b[i];
+        joined[i] = graph_replay_half_square(a[i] + b[i]);
     }
-    joined.insert(joined.end(), b.begin(), b.end());
+    for (const float value : b) {
+        joined.push_back(graph_replay_half_square(value));
+    }
     return joined;
 }
 
