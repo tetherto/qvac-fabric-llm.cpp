@@ -18,8 +18,10 @@
 // hints), the stage's own compute units, strict waits unbounded, no memory
 // budget.
 //
-// Builds without TTS_CPP_COREML still validate options such as compute_units.
-// Audio8 fit honours memory_budget_bytes in those builds.
+// Builds without TTS_CPP_COREML still validate options such as compute_units,
+// and use = require still holds there: Audio8 and CosyVoice fail a unit that
+// needs a sidecar, reporting it as unsupported(build). Audio8 fit honours
+// memory_budget_bytes in those builds.
 
 #include <cstdint>
 #include <optional>

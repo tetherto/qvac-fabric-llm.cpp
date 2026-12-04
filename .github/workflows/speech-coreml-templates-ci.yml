@@ -28,6 +28,9 @@ on:
       - 'engines/speech/tts/scripts/audio8_reference.py'
       - 'engines/speech/tts/test/audio8/check_codec_q8_twin.py'
       - 'engines/speech/tts/test/audio8/decoder-reference-gguf.json'
+      - 'engines/speech/tts/test/check_cosyvoice_tier_twins.py'
+      - 'engines/speech/tts/test/cosyvoice3-flow-reference-gguf.json'
+      - 'engines/speech/tts/scripts/convert-cosyvoice3-*-to-gguf.py'
       - '.github/workflows/speech-coreml-templates-ci.yml'
   pull_request:
     paths:
@@ -39,6 +42,9 @@ on:
       - 'engines/speech/tts/scripts/audio8_reference.py'
       - 'engines/speech/tts/test/audio8/check_codec_q8_twin.py'
       - 'engines/speech/tts/test/audio8/decoder-reference-gguf.json'
+      - 'engines/speech/tts/test/check_cosyvoice_tier_twins.py'
+      - 'engines/speech/tts/test/cosyvoice3-flow-reference-gguf.json'
+      - 'engines/speech/tts/scripts/convert-cosyvoice3-*-to-gguf.py'
       - '.github/workflows/speech-coreml-templates-ci.yml'
   workflow_dispatch:
 
@@ -172,6 +178,16 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           .venv-coreml-templates/bin/python -B tts/test/audio8/check_codec_q8_twin.py --tool "$QVAC_COREML_TOOL"
+
+      # The CosyVoice3 templates on twins laid out like the converters' lower
+      # tiers at production geometry: the front-end on a whole flow GGUF in
+      # the Q8_0 and in the Q4_0 tier (its speaker projection in the block
+      # type), the F0 and HiFT templates on a HiFT GGUF in the F16 tier.
+      - name: CosyVoice3 templates on the converters' Q8_0, Q4_0 and F16 tiers
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B tts/test/check_cosyvoice_tier_twins.py --tool "$QVAC_COREML_TOOL"
 
       - name: Generator tripwire (golden.txt)
         run: python3 -B coreml/python/golden.py check --tool "$QVAC_COREML_TOOL"
