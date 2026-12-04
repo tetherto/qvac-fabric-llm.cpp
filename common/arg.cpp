@@ -4461,6 +4461,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_AUTO"));
     add_opt(common_arg(
+        {"--spec-draft-pad-rows"},
+        {"--no-spec-draft-pad-rows"},
+        string_format("bring the generating slots of a step to one number of rows, so that a model with recurrent state "
+                      "verifies their drafts in one batch; DFlash2 and DSpark drafters only (default: %s)",
+                      params.speculative.draft.pad_rows ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.pad_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_PAD_ROWS"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",
