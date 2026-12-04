@@ -36,6 +36,8 @@ env:
   GH_TOKEN: ${{ github.token }}
   BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
   CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+  # GGML/LLAMA options of the qvac-fabric vcpkg port (qvac-registry-vcpkg ports/qvac-fabric/portfile.cmake), Linux GPU build
+  QVAC_PORT_ARGS: "-DGGML_NATIVE=OFF -DGGML_LLAMAFILE=OFF -DGGML_RPC=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CPU_REPACK=ON -DGGML_OPENMP=OFF -DGGML_VULKAN=ON -DLLAMA_MTMD=ON -DMTMD_VIDEO=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF"
 
 # note: run this workflow one at a time for better cache reuse
 concurrency:
@@ -257,7 +259,7 @@ jobs:
       matrix:
         include:
           - build: 'x64'
-            os: ubuntu-22.04
+            os: ubuntu-24.04
           - build: 'arm64'
             os: ubuntu-24.04-arm
 
@@ -279,17 +281,11 @@ jobs:
       - name: Dependencies
         id: depends
         run: |
-          if [[ "${{ matrix.os }}" =~ "ubuntu-22.04" ]]; then
-            wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
-            sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
-            sudo apt-get update -y
-            sudo apt-get install -y build-essential mesa-vulkan-drivers vulkan-sdk libssl-dev
-          else
-            sudo apt-get update -y
-            sudo apt-get install -y gcc-14 g++-14 build-essential glslc libvulkan-dev spirv-headers libssl-dev ninja-build
-            echo "CC=gcc-14" >> "$GITHUB_ENV"
-            echo "CXX=g++-14" >> "$GITHUB_ENV"
-          fi
+          # the fabric shared core on Linux needs Clang with libc++
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential clang libc++-dev libc++abi-dev glslc libvulkan-dev spirv-headers ninja-build
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
@@ -303,10 +299,7 @@ jobs:
           cmake -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DGGML_BACKEND_DL=ON \
-            -DGGML_NATIVE=OFF \
-            -DGGML_CPU_ALL_VARIANTS=ON \
-            -DGGML_VULKAN=ON \
+            ${{ env.QVAC_PORT_ARGS }} \
             ${{ env.CMAKE_ARGS }}
           cmake --build build --config Release -j $(nproc)
 
@@ -337,22 +330,17 @@ jobs:
         include:
           # label = short version used in artifact names / release body
           # cuda  = full container image tag
-          # CTK >= 13.5 bundles CCCL >= 3.5; omit GGML_CUDA_CCCL_VERSION for those versions.
-          - build: 'x64'
-            os: ubuntu-24.04
-            cuda: '12.8.2'
-            label: '12.8'
-            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          # archs = the qvac-fabric vcpkg port's CMAKE_CUDA_ARCHITECTURES (arm64 = DGX Spark only)
           - build: 'x64'
             os: ubuntu-24.04
             cuda: '13.5.0'
             label: '13.5'
-            defines: ''
+            archs: '75-virtual;80-real;86-real;89-real;90-virtual;120a-real'
           - build: 'arm64'
             os: ubuntu-24.04-arm
             cuda: '13.5.0'
             label: '13.5'
-            defines: ''
+            archs: '121a-real'
 
     runs-on: ${{ matrix.os }}
     container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
@@ -389,14 +377,11 @@ jobs:
         shell: bash
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev jq python3-venv
-          # the container ships GCC 13, which does not know the 'sme' march
-          # feature used by the armv9.2 CPU variant of GGML_CPU_ALL_VARIANTS
-          if [[ "${{ matrix.build }}" == "arm64" ]]; then
-            apt-get install -y --no-install-recommends gcc-14 g++-14
-            echo "CC=gcc-14" >> "$GITHUB_ENV"
-            echo "CXX=g++-14" >> "$GITHUB_ENV"
-          fi
+          # the fabric shared core on Linux needs Clang with libc++; the CUDA module keeps libstdc++
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build jq python3-venv \
+            clang libc++-dev libc++abi-dev glslc libvulkan-dev spirv-headers
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
@@ -407,18 +392,21 @@ jobs:
 
       - name: Build
         id: cmake_build
-        # no CMAKE_CUDA_ARCHITECTURES: use the broad default arch set from
-        # ggml/src/ggml-cuda/CMakeLists.txt so the release binary covers many GPUs
+        # CUDA options of the qvac-fabric vcpkg port; Vulkan is built beside CUDA as in the port
         run: |
           cmake -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DGGML_BACKEND_DL=ON \
-            -DGGML_NATIVE=OFF \
-            -DGGML_CPU_ALL_VARIANTS=ON \
+            ${{ env.QVAC_PORT_ARGS }} \
             -DGGML_CUDA=ON \
+            "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" \
+            -DCMAKE_CUDA_HOST_COMPILER=clang++ \
+            -DGGML_CUDA_GRAPHS=ON \
+            -DGGML_CUDA_FA=ON \
+            -DGGML_CUDA_CUTLASS=ON \
+            -DGGML_CUDA_NVRTC_FUSION=ON \
             -DGGML_CUDA_NCCL=OFF \
-            ${{ env.CMAKE_ARGS }} ${{ matrix.defines }}
+            ${{ env.CMAKE_ARGS }}
           cmake --build build --config Release -j $(nproc)
 
       - name: Pack artifacts
@@ -442,10 +430,13 @@ jobs:
           major="${major%%.*}"
           mkdir -p ./cudart
           # cp -L dereferences the SONAME symlinks into plain files, so the
-          # tarball holds exactly 3 files with no versioned duplicates
+          # tarball holds exactly 5 files with no versioned duplicates
           cp -L /usr/local/cuda/lib64/libcudart.so.${major} ./cudart/
           cp -L /usr/local/cuda/lib64/libcublas.so.${major} ./cudart/
           cp -L /usr/local/cuda/lib64/libcublasLt.so.${major} ./cudart/
+          # NVRTC fusion links libnvrtc, which loads its builtins at run time
+          cp -L /usr/local/cuda/lib64/libnvrtc.so.${major} ./cudart/
+          cp -L /usr/local/cuda/lib64/libnvrtc-builtins.so.${major}.* ./cudart/
           tar -czvf cudart-llama-${{ needs.check-release.outputs.tag_name }}-bin-ubuntu-cuda-${{ matrix.label }}-${{ matrix.build }}.tar.gz --transform "s,^\.,cudart-llama-${{ needs.check-release.outputs.tag_name }}-bin-ubuntu-cuda-${{ matrix.label }}-${{ matrix.build }}," -C ./cudart .
 
       - name: Upload CUDA runtime
