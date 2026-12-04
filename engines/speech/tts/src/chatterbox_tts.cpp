@@ -2891,8 +2891,13 @@ static int s3gen_synthesize_impl(
             std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget));
     }
     // A plan acquired before this call's model was (re)loaded may hold
-    // generated stages made from weights the path no longer holds.
-    if (plan) coreml::plan_bind_to_load(*plan, gguf_path);
+    // generated stages made from weights the path no longer holds. A call
+    // overlapping T3 that lost CFM or HiFT that way runs nothing here: it is
+    // handed back and rendered again in sequence with T3.
+    if (plan && !coreml::plan_bind_to_load(*plan, gguf_path)) {
+        fprintf(stderr, "s3gen: the Core ML CFM or HiFT of this call is gone; rendering the call again in sequence\n");
+        throw coreml_redo{};
+    }
     const bool coreml_strict = plan && coreml::plan_strict(*plan);
     auto stage_label = [&](coreml::s3gen_stage stage, bool served) {
         return served ? coreml::plan_view(*plan, stage).label : std::string(coreml::GGML_STAGE_BACKEND);

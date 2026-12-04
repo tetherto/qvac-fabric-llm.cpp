@@ -60,6 +60,8 @@
 #include "chatterbox_coreml.h"
 #include "chatterbox_fit_internal.h"
 #include "coreml_sidecar_path.h"
+#include "ggml.h"
+#include "gguf.h"
 #include "npy.h"
 #include "test_env_portable.h"
 #include "tts-cpp/chatterbox/engine.h"
@@ -854,6 +856,107 @@ void plan_bound_to_weights(const std::string & twin) {
     cb::coreml_test().placeholder_models = false;
 }
 
+// The twin whose `stage` generates on this host, or "".
+std::string stage_twin(const std::vector<std::string> & twins, cb::s3gen_stage stage) {
+    if (!pcm::generation::built() || !pcm::os_at_least(pcm::Manager::instance()->os_version(), 15, 7)) return {};
+    temp_dir scratch("pick-stage");
+    CoremlOptions o;
+    o.cache_dir = (scratch.path / "cache").string();
+    for (const std::string & t : twins) {
+        for (const auto & c : cb::coreml_stage_charges(t, o)) {
+            if (c.stage == (int) stage && c.route == "generate") return t;
+        }
+    }
+    return {};
+}
+
+// One GGUF holding the metadata and tensors of both twins (their tensors
+// are disjoint): a file from which CFM and HiFT both generate.
+void merge_twins(const std::string & a, const std::string & b, const fs::path & out) {
+    ggml_context * ca = nullptr, * cbx = nullptr;
+    gguf_context * ga = gguf_init_from_file(a.c_str(), {/*no_alloc=*/false, &ca});
+    gguf_context * gb = gguf_init_from_file(b.c_str(), {/*no_alloc=*/false, &cbx});
+    require(ga && gb, "read the twins to merge");
+    gguf_context * g = gguf_init_empty();
+    gguf_set_kv(g, ga);
+    gguf_set_kv(g, gb);
+    for (gguf_context * src : {ga, gb}) {
+        ggml_context * ctx = src == ga ? ca : cbx;
+        for (int64_t i = 0; i < gguf_get_n_tensors(src); ++i) {
+            const char * name = gguf_get_tensor_name(src, i);
+            if (gguf_find_tensor(g, name) < 0) gguf_add_tensor(g, ggml_get_tensor(ctx, name));
+        }
+    }
+    require(gguf_write_to_file(g, out.c_str(), false), "write the merged GGUF");
+    gguf_free(g);
+    gguf_free(ga);
+    gguf_free(gb);
+    ggml_free(ca);
+    ggml_free(cbx);
+}
+
+// A sentence handed to a worker overlapping T3 runs no ggml stage. Engine
+// A's plan holds a generated CFM and HiFT, so the overlap decision hands
+// the sentence to a worker (failures deferred); before the worker renders,
+// another Engine's load evicts A's model and A's file is replaced, so the
+// worker's reload drops both generated stages. The binding then tells the
+// worker to hand the sentence back (nothing rendered there) instead of
+// running CFM and HiFT on ggml next to T3; the dispatching thread's replay
+// (failures no longer deferred) runs them on ggml in sequence.
+void overlap_lost_on_replacement(const std::string & cfm_twin, const std::string & hift_twin) {
+    std::fprintf(stderr, "overlap lost on replaced weights: %s + %s\n", cfm_twin.c_str(), hift_twin.c_str());
+    temp_dir scratch("overlap");
+    const fs::path merged = scratch.path / "merged.gguf";
+    merge_twins(cfm_twin, hift_twin, merged);
+    const fs::path a = scratch.path / "a" / "s3gen.gguf", b = scratch.path / "b" / "s3gen.gguf";
+    fs::create_directories(a.parent_path());
+    fs::create_directories(b.parent_path());
+    fs::copy_file(merged, a);
+    fs::copy_file(merged, b);
+    const fs::path cache = scratch.path / "cache";
+    const std::string cfm_id = generated_template(a.string(), cb::s3gen_stage::cfm, cache);
+    const std::string hift_id = generated_template(a.string(), cb::s3gen_stage::hift, cache);
+    require(!cfm_id.empty() && !hift_id.empty(), "the merged GGUF generates CFM and HiFT");
+    require(prime_cache(a.string(), cfm_id, cache).has_value() && prime_cache(a.string(), hift_id, cache).has_value(),
+            "published CFM and HiFT artifacts");
+    mark_loaded(a.string());  // Engine A's load
+    cb::coreml_test().placeholder_models = true;
+    auto engine_a = cb::s3gen_sidecars::create(a.string(), construct_all(cache));
+    require(engine_a != nullptr && engine_a->has(cb::s3gen_stage::cfm) && engine_a->has(cb::s3gen_stage::hift),
+            "Engine A's set with a generated CFM and HiFT");
+    engine_a->start_construction();
+    const cb::s3gen_call_shape shape{10, 20};
+    const auto worker = engine_a->acquire(shape, std::chrono::steady_clock::now());
+    const auto inline_plan = engine_a->acquire(shape, std::chrono::steady_clock::now());
+    require(worker && inline_plan && s3gen_coreml_plan_offloads(*worker),
+            "the overlap decision hands Engine A's sentence to a worker");
+    cb::defer_coreml_failures(*worker);
+    check(cb::plan_bind_to_load(*worker, a.string()) && s3gen_coreml_plan_offloads(*worker),
+          "on the weights it was made from, the worker renders the sentence on Core ML");
+    mark_loaded(b.string());  // Engine B's load evicts A's model
+    const fs::path other = scratch.path / "other.gguf";
+    fs::copy_file(merged, other);
+    {
+        std::fstream f(other, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(-64, std::ios::end);
+        const char bytes[4] = {0x11, 0x22, 0x33, 0x44};
+        f.write(bytes, sizeof(bytes));
+    }
+    fs::rename(other, a);
+    mark_loaded(a.string());  // the worker reloads A's path: other weights
+    check(!cb::plan_bind_to_load(*worker, a.string()),
+          "after the reload dropped CFM and HiFT, the worker hands the sentence back instead of running ggml");
+    check(!cb::plan_view(*worker, cb::s3gen_stage::cfm).model && !cb::plan_view(*worker, cb::s3gen_stage::hift).model,
+          "the handed-back plan holds neither generated stage");
+    const auto replay = cb::replay_plan(worker);
+    check(cb::plan_bind_to_load(*replay, a.string()) && !s3gen_coreml_plan_offloads(*replay),
+          "the replay on the dispatching thread runs CFM and HiFT on ggml, in sequence with T3");
+    check(cb::plan_bind_to_load(*inline_plan, a.string()),
+          "a sentence rendered in sequence runs its dropped stages on ggml where it is");
+    engine_a.reset();
+    cb::coreml_test().placeholder_models = false;
+}
+
 // The status entry of one function, or null.
 Json slot_entry(const Json & status, const std::string & stage, const std::string & function) {
     for (const Json & st : status.at("stages")) {
@@ -1108,6 +1211,9 @@ int hermetic(const std::vector<std::string> & twins) {
         plan_bound_to_weights(h);
         resource_failure_keeps_artifact(h);
         if (const std::string e = encoder_twin_of(twins); !e.empty()) first_demand_adopts(e, h);
+        if (const std::string c = stage_twin(twins, cb::s3gen_stage::cfm); !c.empty()) {
+            overlap_lost_on_replacement(c, h);
+        }
     }
 #endif
     if (g_failures) {

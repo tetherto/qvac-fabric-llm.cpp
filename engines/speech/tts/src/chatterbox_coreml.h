@@ -382,7 +382,11 @@ plan_stage_view plan_view(const S3genCoremlPlan & plan, s3gen_stage stage);
 // with): when the path was loaded since from other weights (an Engine whose
 // GGUF was replaced while another Engine held the S3Gen cache), the plan
 // drops its generated stages and they run on ggml. Prebuilt stages stay.
-void plan_bind_to_load(const S3genCoremlPlan & plan, const std::string & s3gen_gguf);
+// Returns false when the call must not run where it is: its failures are
+// deferred (a worker overlapping T3, which runs no ggml stage) and CFM or
+// HiFT is no longer on the plan, so the caller hands the call back to be
+// rendered in sequence with T3.
+bool plan_bind_to_load(const S3genCoremlPlan & plan, const std::string & s3gen_gguf);
 // A plan without Core ML models: every stage of the call runs on ggml and
 // the call acquires nothing itself. An Engine whose options left Core ML off
 // at construction passes it, so its calls never fall back to a plan of their
