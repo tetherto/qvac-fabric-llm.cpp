@@ -840,23 +840,69 @@ static void test_device_alloc_deps_keep_tensor_alive() {
     GGML_ASSERT(device_alloc_deps_calls == 1);
 }
 
+struct reuse_chains {
+    test_context_with_graph sqr;
+    test_context_with_graph scale;
+    ggml_tensor *           sqr_x[4];
+    ggml_tensor *           x[4];
+};
+
+static reuse_chains build_reuse_chains() {
+    reuse_chains chains{ make_context(), make_context(), {}, {} };
+    build_chain(chains.sqr.ctx, chains.sqr.graph, chains.sqr_x, ggml_sqr);
+    build_scale_chain(chains.scale.ctx, chains.scale.graph, chains.x);
+    return chains;
+}
+
 static void test_device_alloc_deps_checked_before_layout_reuse() {
-    auto [sqr_ctx, sqr_graph, sqr_ctx_ptr] = make_context();
-    ggml_tensor * sqr_x[4];
-    build_chain(sqr_ctx, sqr_graph, sqr_x, ggml_sqr);
+    reuse_chains     chains  = build_reuse_chains();
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_reg reg{};
+    attach_alloc_deps_reg(backend, reg);
+
+    device_alloc_deps_calls = 0;
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.sqr.graph));
+    GGML_ASSERT(chains.sqr_x[1]->data == chains.sqr_x[2]->data);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
+    GGML_ASSERT(chains.x[1]->data != chains.x[2]->data);
+    GGML_ASSERT(device_alloc_deps_calls == 2);
+}
+
+static void test_device_alloc_deps_checked_before_multi_buffer_reuse() {
+    reuse_chains     chains  = build_reuse_chains();
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_reg reg{};
+    attach_alloc_deps_reg(backend, reg);
+
+    ggml_backend_buffer_type_t bufts[] = { &backend.buffer_type, &backend.buffer_type };
+    ggml_gallocr_ptr           galloc(ggml_gallocr_new_n(bufts, 2));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), chains.sqr.graph, nullptr, nullptr));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.sqr.graph));
+    GGML_ASSERT(chains.sqr_x[1]->data == chains.sqr_x[2]->data);
+    GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), chains.scale.graph, nullptr, nullptr));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
+    GGML_ASSERT(chains.x[1]->data != chains.x[2]->data);
+}
+
+static void test_device_alloc_deps_skip_device_rejecting_buft() {
     auto [ctx, graph, ctx_ptr] = make_context();
     ggml_tensor * x[4];
     build_scale_chain(ctx, graph, x);
 
     dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    dummy_backend    owner   = dummy_backend_init(SIZE_MAX);
     ggml_backend_reg reg{};
-    attach_alloc_deps_reg(backend, reg);
+    attach_alloc_deps_reg(owner, reg);
+    backend.buffer_type.device = &owner.context->device;
+    GGML_ASSERT(!ggml_backend_dev_supports_buft(backend.buffer_type.device, &backend.buffer_type));
 
+    device_alloc_deps_calls = 0;
     ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
-    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), sqr_graph));
-    GGML_ASSERT(sqr_x[1]->data == sqr_x[2]->data);
     GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
-    GGML_ASSERT(x[1]->data != x[2]->data);
+    GGML_ASSERT(device_alloc_deps_calls == 0);
+    GGML_ASSERT(x[1]->data == x[2]->data);
 }
 
 static void test_device_alloc_deps_not_used_by_sched() {
@@ -879,6 +925,8 @@ static const char * const FUSION_COUNTER_PROC = "ggml_backend_cuda_nvrtc_fusion_
 static const char * const FUSION_CACHE_PROC   = "ggml_backend_cuda_nvrtc_alloc_deps_cache_stats";
 static const int64_t      FUSION_REPLAY_WIDE_ROWS   = 48;
 static const int64_t      FUSION_REPLAY_NARROW_ROWS = 12;
+static const int64_t      FUSION_CACHE_KEPT_ROWS    = 1000;
+static const int64_t      FUSION_CACHE_FILL_ROWS    = 2000;
 static const int64_t      FUSION_ROW_SIZE     = 64;
 static const int64_t      FUSION_WIDE_ROWS    = 64;
 static const int64_t      FUSION_NARROW_ROWS  = 8;
@@ -889,7 +937,7 @@ static const float        FUSION_VALUE_STEP   = 0.37f;
 static const float        FUSION_VALUE_SCALE  = 2.0f;
 
 using fusion_counter_fn     = uint64_t (*)(ggml_backend_t);
-using fusion_cache_stats_fn = void (*)(uint64_t *, uint64_t *);
+using fusion_cache_stats_fn = void (*)(uint64_t *, uint64_t *, uint64_t *);
 
 struct fusion_device {
     ggml_backend_ptr      backend;
@@ -898,8 +946,9 @@ struct fusion_device {
 };
 
 struct fusion_cache_stats {
-    uint64_t hits   = 0;
-    uint64_t misses = 0;
+    uint64_t hits     = 0;
+    uint64_t misses   = 0;
+    uint64_t capacity = 0;
 };
 
 struct fusion_inputs {
@@ -943,12 +992,17 @@ static void fill_fusion_tensor(ggml_tensor * t, float offset) {
     ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
 }
 
-static fusion_inputs make_fusion_inputs(const fusion_device & dev, int64_t rows) {
+static fusion_inputs make_unallocated_fusion_inputs(int64_t rows) {
     ggml_init_params params = { 2 * ggml_tensor_overhead(), nullptr, true };
     fusion_inputs in;
-    in.ctx    = ggml_context_ptr(ggml_init(params));
-    in.main   = ggml_new_tensor_2d(in.ctx.get(), GGML_TYPE_F32, FUSION_ROW_SIZE, rows);
-    in.side   = ggml_new_tensor_2d(in.ctx.get(), GGML_TYPE_F32, FUSION_ROW_SIZE, FUSION_SIDE_ROWS);
+    in.ctx  = ggml_context_ptr(ggml_init(params));
+    in.main = ggml_new_tensor_2d(in.ctx.get(), GGML_TYPE_F32, FUSION_ROW_SIZE, rows);
+    in.side = ggml_new_tensor_2d(in.ctx.get(), GGML_TYPE_F32, FUSION_ROW_SIZE, FUSION_SIDE_ROWS);
+    return in;
+}
+
+static fusion_inputs make_fusion_inputs(const fusion_device & dev, int64_t rows) {
+    fusion_inputs in = make_unallocated_fusion_inputs(rows);
     in.buffer = ggml_backend_buffer_ptr(ggml_backend_alloc_ctx_tensors(in.ctx.get(), dev.backend.get()));
     fill_fusion_tensor(in.main, 0.0f);
     fill_fusion_tensor(in.side, 1.0f);
@@ -957,7 +1011,7 @@ static fusion_inputs make_fusion_inputs(const fusion_device & dev, int64_t rows)
 
 static fusion_cache_stats read_cache_stats(const fusion_device & dev) {
     fusion_cache_stats stats;
-    dev.cache_stats(&stats.hits, &stats.misses);
+    dev.cache_stats(&stats.hits, &stats.misses, &stats.capacity);
     return stats;
 }
 
@@ -1046,6 +1100,41 @@ static void test_device_alloc_deps_fusion_layout_after_other_deps() {
     const fusion_run        reused = run_narrow_after_wide(dev, graphs);
     const fusion_run        fresh  = run_narrow_fresh(dev, narrow);
     expect_same_fused_run(reused, fresh);
+}
+
+static void plan_fusion_rows(ggml_gallocr_t galloc, int64_t rows) {
+    const fusion_inputs in = make_unallocated_fusion_inputs(rows);
+    const fusion_graph  g  = build_fusion_graph(in);
+    size_t              size = 0;
+    ggml_gallocr_reserve_n_size(galloc, g.graph, nullptr, nullptr, &size);
+}
+
+static void plan_fusion_row_range(ggml_gallocr_t galloc, int64_t first_rows, int64_t count) {
+    for (int64_t i = 0; i < count; ++i) {
+        plan_fusion_rows(galloc, first_rows + i);
+    }
+}
+
+static bool fusion_rows_cached(const fusion_device & dev, ggml_gallocr_t galloc, int64_t rows) {
+    const fusion_cache_stats before = read_cache_stats(dev);
+    plan_fusion_rows(galloc, rows);
+    const fusion_cache_stats after = read_cache_stats(dev);
+    return after.hits == before.hits + 1 && after.misses == before.misses;
+}
+
+static void test_device_alloc_deps_cache_keeps_recent_entries() {
+    fusion_device dev = find_fusion_device();
+    if (fusion_device_missing(dev)) {
+        return;
+    }
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(dev.backend.get())));
+    const int64_t    capacity = (int64_t) read_cache_stats(dev).capacity;
+    plan_fusion_rows(galloc.get(), FUSION_CACHE_KEPT_ROWS);
+    plan_fusion_row_range(galloc.get(), FUSION_CACHE_FILL_ROWS, capacity - 1);
+    GGML_ASSERT(fusion_rows_cached(dev, galloc.get(), FUSION_CACHE_KEPT_ROWS));
+    plan_fusion_rows(galloc.get(), FUSION_CACHE_FILL_ROWS + capacity - 1);
+    GGML_ASSERT(fusion_rows_cached(dev, galloc.get(), FUSION_CACHE_KEPT_ROWS));
+    GGML_ASSERT(!fusion_rows_cached(dev, galloc.get(), FUSION_CACHE_FILL_ROWS));
 }
 
 static void test_device_alloc_deps_replayed_for_new_graphs() {
@@ -1613,6 +1702,8 @@ int main() {
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_device_alloc_deps_keep_tensor_alive", test_device_alloc_deps_keep_tensor_alive);
     run("test_device_alloc_deps_checked_before_layout_reuse", test_device_alloc_deps_checked_before_layout_reuse);
+    run("test_device_alloc_deps_checked_before_multi_buffer_reuse", test_device_alloc_deps_checked_before_multi_buffer_reuse);
+    run("test_device_alloc_deps_skip_device_rejecting_buft", test_device_alloc_deps_skip_device_rejecting_buft);
     run("test_device_alloc_deps_not_used_by_sched", test_device_alloc_deps_not_used_by_sched);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
@@ -1638,5 +1729,6 @@ int main() {
     run("test_device_alloc_deps_fusion_layout", test_device_alloc_deps_fusion_layout);
     run("test_device_alloc_deps_fusion_layout_after_other_deps", test_device_alloc_deps_fusion_layout_after_other_deps);
     run("test_device_alloc_deps_replayed_for_new_graphs", test_device_alloc_deps_replayed_for_new_graphs);
+    run("test_device_alloc_deps_cache_keeps_recent_entries", test_device_alloc_deps_cache_keeps_recent_entries);
     return 0;
 }
