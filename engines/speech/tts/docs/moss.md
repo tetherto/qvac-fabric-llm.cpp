@@ -1400,11 +1400,15 @@ only when the stage has a hint (a previous load on this host) and the hinted
 load ends within the unit's estimated ggml time (about 4 ms per kept latent
 frame for the VAE, so 6 s for a 30 s request, and 250 ms for a full tokenizer
 segment, which is below a tokenizer load); a cold or unhinted load is never
-waited on, nor is a preparation. So with an adjacent bundle a new process,
-`moss-cli --mode sfx` included, decodes its first request on Core ML once the
-bundle has loaded on this host before. A generated sidecar in a primed cache
-is first adopted from the cache, a preparation, so a new process's first
-request still decodes on ggml while it loads. `SpeechResult::coreml_pending` (some full segment of the response) and
+waited on, nor is a preparation. So with an adjacent bundle that has loaded
+on this host before, a new process, `moss-cli --mode sfx` included, decodes
+its first request on Core ML. A unit adopts a generated sidecar that an
+earlier process left in the cache, with its hint, before deciding the wait,
+so with `prewarm = none` a new process on a primed cache also decodes its
+first request on Core ML. Under the other prewarm scopes the construction
+group has already queued that adoption as a preparation, so the first request
+decodes on ggml while the cached sidecar loads.
+`SpeechResult::coreml_pending` (some full segment of the response) and
 `SoundEffectResult::coreml_pending` (the request's VAE) are true when that
 unit ran on ggml only because the stage was not ready yet, and are never set
 for a unit that was cancelled before it ran; `tokenizer_backend` and

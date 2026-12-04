@@ -611,6 +611,11 @@ make_coreml_stage(GeneratedStage stage, const std::string & gguf,
             spec.prepare = cm::generation::prepare_request(candidate, source,
                                                            out->options);
             spec.prepare_fn = cm::generation::prepare;
+            // A unit adopts an artifact a previous process left in the cache
+            // (and its warm hint) before deciding the bounded wait, so a new
+            // process's first unit can wait for the cached load. A prewarm
+            // group queues a preparation first, which is never waited on.
+            spec.lookup_fn = cm::generation::lookup;
             spec.ane_compile_reserve_bytes =
                 cm::generation::ane_compile_reserve_bytes(candidate.memory,
                                                           spec.units);
