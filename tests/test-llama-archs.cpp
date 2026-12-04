@@ -2940,6 +2940,153 @@ static void add_tokens_last_output(llama_batch_ext * batch, const std::vector<ll
     }
 }
 
+static constexpr uint32_t STREAM_RUNS_N_SEQ_MAX = 6;
+static constexpr uint32_t STREAM_RUNS_N_CTX_SEQ = 64;
+static constexpr int32_t  STREAM_RUNS_N_CONTEXT = 4;
+static constexpr int32_t  STREAM_RUNS_N_BLOCK   = 3;
+static constexpr double   STREAM_RUNS_NMSE_MAX  = 1e-6;
+
+// the cache streams of the first sequences are one run, those of the second ones the runs { 0 }, { 2, 3 } and { 5 }
+static const std::vector<llama_seq_id> STREAM_RUNS_NEIGHBORS = { 0, 1, 2, 3 };
+static const std::vector<llama_seq_id> STREAM_RUNS_GAPS      = { 0, 2, 3, 5 };
+
+static bool count_mul_mat_nodes(ggml_tensor * t, bool ask, void * user_data) {
+    if (ask && t->op == GGML_OP_MUL_MAT) {
+        ++*(int *) user_data;
+    }
+    return false;
+}
+
+static llama_context_ptr get_stream_runs_draft_ctx(llama_model * draft, llama_context * target, int * n_mul_mat) {
+    auto cp = llama_context_default_params();
+    cp.n_ctx      = STREAM_RUNS_N_CTX_SEQ * STREAM_RUNS_N_SEQ_MAX;
+    cp.n_batch    = cp.n_ubatch = STREAM_RUNS_N_CTX_SEQ;
+    cp.n_seq_max  = STREAM_RUNS_N_SEQ_MAX;
+    cp.kv_unified = false;
+    cp.n_threads  = cp.n_threads_batch = 2;
+    cp.ctx_other  = target;
+    cp.cb_eval    = count_mul_mat_nodes;
+    cp.cb_eval_user_data = n_mul_mat;
+    llama_context_ptr ctx(llama_init_from_model(draft, cp));
+    GGML_ASSERT(ctx);
+    llama_set_causal_attn(ctx.get(), false);
+    return ctx;
+}
+
+struct stream_runs_input {
+    std::vector<float>       features; // [sequences, STREAM_RUNS_N_CONTEXT, n_embd_enc]
+    std::vector<llama_token> blocks;   // [sequences, STREAM_RUNS_N_BLOCK]
+    size_t                   n_embd_enc;
+    uint32_t                 n_vocab;
+};
+
+static std::vector<float> get_stream_runs_features(size_t n_seqs, size_t n_embd_enc, size_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> distribution(0.0f, 0.1f);
+    std::vector<float> features(n_seqs * STREAM_RUNS_N_CONTEXT * n_embd_enc);
+    for (float & value : features) {
+        value = distribution(rng);
+    }
+    return features;
+}
+
+static void add_stream_runs_context(common_batch & batch, const stream_runs_input & input, size_t i_seq, llama_seq_id seq_id) {
+    for (int32_t row = 0; row < STREAM_RUNS_N_CONTEXT; ++row) {
+        const llama_pos pos[GGML_MROPE_SECTIONS] = { row, row, row, 0 };
+        const float *   data = input.features.data() + (i_seq * STREAM_RUNS_N_CONTEXT + row) * input.n_embd_enc;
+        batch.add_embd({ data, 1, input.n_embd_enc }, pos, seq_id, false);
+    }
+}
+
+static void add_stream_runs_contexts(common_batch & batch, const stream_runs_input & input, const std::vector<llama_seq_id> & seq_ids) {
+    for (size_t i_seq = 0; i_seq < seq_ids.size(); ++i_seq) {
+        add_stream_runs_context(batch, input, i_seq, seq_ids[i_seq]);
+    }
+}
+
+static void add_stream_runs_block(common_batch & batch, const stream_runs_input & input, size_t i_seq, llama_seq_id seq_id) {
+    for (int32_t i = 0; i < STREAM_RUNS_N_BLOCK; ++i) {
+        batch.add(input.blocks[i_seq * STREAM_RUNS_N_BLOCK + i], STREAM_RUNS_N_CONTEXT + i, seq_id, true);
+    }
+}
+
+static void add_stream_runs_blocks(common_batch & batch, const stream_runs_input & input, const std::vector<llama_seq_id> & seq_ids) {
+    for (size_t i_seq = 0; i_seq < seq_ids.size(); ++i_seq) {
+        add_stream_runs_block(batch, input, i_seq, seq_ids[i_seq]);
+    }
+}
+
+static std::vector<float> get_logits_rows(llama_context * ctx, int32_t n_rows, uint32_t n_vocab) {
+    std::vector<float> logits;
+    for (int32_t i = 0; i < n_rows; ++i) {
+        const float * row = llama_get_logits_ith(ctx, i);
+        GGML_ASSERT(row);
+        logits.insert(logits.end(), row, row + n_vocab);
+    }
+    return logits;
+}
+
+struct stream_runs_result {
+    std::vector<float> logits;
+    int                n_mul_mat_context = 0;
+    int                n_mul_mat_block   = 0;
+};
+
+// the context rows of the sequences in one decode, then their blocks in another
+static stream_runs_result decode_stream_runs(llama_model * draft, llama_context * target, const stream_runs_input & input,
+        const std::vector<llama_seq_id> & seq_ids) {
+    int n_mul_mat = 0;
+    llama_context_ptr ctx = get_stream_runs_draft_ctx(draft, target, &n_mul_mat);
+    stream_runs_result result;
+
+    common_batch batch(ctx.get());
+    add_stream_runs_contexts(batch, input, seq_ids);
+    n_mul_mat = 0;
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    result.n_mul_mat_context = n_mul_mat;
+
+    batch.clear();
+    add_stream_runs_blocks(batch, input, seq_ids);
+    n_mul_mat = 0;
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    result.n_mul_mat_block = n_mul_mat;
+    result.logits = get_logits_rows(ctx.get(), (int32_t) seq_ids.size() * STREAM_RUNS_N_BLOCK, input.n_vocab);
+    return result;
+}
+
+// A drafter with a cache stream per sequence takes sequences whose ids are not neighbors in one graph: as many passes
+// over its weights as for neighbors, one for the context rows and one for the blocks, and the same logits.
+static int test_dflash_stream_runs() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f);
+
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false);
+    auto target   = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    llama_model_ptr draft = get_borrowing_dflash(seed);
+
+    const size_t n_seqs = STREAM_RUNS_GAPS.size();
+    GGML_ASSERT(STREAM_RUNS_NEIGHBORS.size() == n_seqs);
+
+    stream_runs_input input;
+    input.n_embd_enc = (size_t) llama_model_target_layer_ids_n(draft.get()) * llama_model_n_embd(target.first.get());
+    input.n_vocab    = llama_vocab_n_tokens(llama_model_get_vocab(target.first.get()));
+    input.features   = get_stream_runs_features(n_seqs, input.n_embd_enc, seed);
+    input.blocks     = get_tokens(n_seqs * STREAM_RUNS_N_BLOCK, input.n_vocab, seed);
+
+    const auto neighbors = decode_stream_runs(draft.get(), target.second.get(), input, STREAM_RUNS_NEIGHBORS);
+    const auto gaps      = decode_stream_runs(draft.get(), target.second.get(), input, STREAM_RUNS_GAPS);
+
+    const double error = nmse(neighbors.logits, gaps.logits);
+    LOG_INF("%s: logits nmse %g, matmuls of the context rows %d with gaps and %d without, of the blocks %d and %d\n", __func__,
+            error, gaps.n_mul_mat_context, neighbors.n_mul_mat_context, gaps.n_mul_mat_block, neighbors.n_mul_mat_block);
+
+    GGML_ASSERT(neighbors.n_mul_mat_context > 0 && neighbors.n_mul_mat_block > 0);
+    GGML_ASSERT(gaps.n_mul_mat_context == neighbors.n_mul_mat_context);
+    GGML_ASSERT(gaps.n_mul_mat_block == neighbors.n_mul_mat_block);
+    GGML_ASSERT(error < STREAM_RUNS_NMSE_MAX);
+    return 0;
+}
+
 // only the last ubatch has an output, so the last MoE layer runs on 0 tokens in the others;
 // ctest sets GGML_SCHED_DEBUG_REALLOC=1, which aborts on a re-plan at an unchanged graph size
 static int test_moe_no_output_ubatches() {
@@ -3006,6 +3153,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
+    }
+    if (argc == 2 && strcmp(argv[1], "--dflash-stream-runs") == 0) {
+        return test_dflash_stream_runs();
     }
     std::random_device rd;
 

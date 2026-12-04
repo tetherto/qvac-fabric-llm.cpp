@@ -93,6 +93,15 @@ public:
 
     using slot_info_vec_t = std::vector<slot_info>;
 
+    // n streams of a ubatch that are neighbors in the cache, from index i0 of slot_info::strm on
+    struct stream_run {
+        uint32_t i0;
+        uint32_t n;
+    };
+
+    // the streams of a ubatch as runs of neighbors, in the order of slot_info::strm: one view of the cache per run
+    static std::vector<stream_run> get_stream_runs(const slot_info & sinfo);
+
     // TODO: refactor the memory instances to not depend on `llama_model`
     //       instead pass all necessary info (e.g. hparams, dev layers, arch, etc.) directly
     //       likely through `struct llama_memory_params`
@@ -136,6 +145,12 @@ public:
     bool get_can_shift() const override;
 
     bool get_any_seqs() const override;
+
+    // The graphs of the model attend the streams of a ubatch run by run (llama_kv_cache_context::get_stream_runs),
+    // so with a stream per sequence a ubatch takes sequences whatever their ids are.
+    void set_stream_runs(bool value);
+
+    uint32_t get_n_segments_max() const override;
 
     void clear(bool data) override;
 
@@ -206,9 +221,11 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
-    // get views of the current state of the cache
+    // get views of the current state of the cache: of all streams of the ubatch, which have to be one run, or of a run
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, const stream_run & run) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, const stream_run & run) const;
 
     // width of the K-cache view used by the K-shift graph for this model layer
     int64_t get_k_shift_width(uint32_t il) const;
@@ -294,6 +311,13 @@ private:
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
+
+    // see set_stream_runs()
+    bool stream_runs = false;
+
+    // views of n_stream_view streams of the cache from stream on
+    ggml_tensor * view_k(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t stream, uint32_t n_stream_view) const;
+    ggml_tensor * view_v(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t stream, uint32_t n_stream_view) const;
 
     // SWA
     const uint32_t n_swa = 0;
@@ -433,6 +457,11 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    // the streams of the current ubatch as runs of neighbors and the views of one run, see llama_kv_cache::stream_run
+    std::vector<llama_kv_cache::stream_run> get_stream_runs() const;
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, const llama_kv_cache::stream_run & run) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, const llama_kv_cache::stream_run & run) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

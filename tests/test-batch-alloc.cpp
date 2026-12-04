@@ -651,6 +651,35 @@ static void test_split(testing & t) {
         t.assert_equal(1u, ub.n_seqs_unq);
     });
 
+    // whole sequences of one length whose ids are not neighbors share a ubatch when the split is not sequential
+    t.test("split_seq_packs_seqs_that_are_not_neighbors", [&](testing & t) {
+        const llama_seq_id seq_ids[] = { 0, 2, 3 };
+        batch_builder bb;
+        for (const llama_seq_id s : seq_ids) {
+            for (int i = 0; i < 4; ++i) {
+                bb.add(i, {s}, false);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        ba.set_pack_full_seqs(true);
+
+        llama_ubatch ub = ba.split_seq(16);
+        t.assert_equal("a sequential split stops at the gap", 4u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seqs_unq);
+
+        ba.split_reset();
+        ub = ba.split_seq(16, false);
+        t.assert_equal("the three sequences in one ubatch", 12u, ub.n_tokens);
+        t.assert_equal(3u, ub.n_seqs_unq);
+        t.assert_true(ub.equal_seqs());
+        t.assert_equal(0, ub.seq_id_unq[0]);
+        t.assert_equal(2, ub.seq_id_unq[1]);
+        t.assert_equal(3, ub.seq_id_unq[2]);
+        t.assert_equal("batch is consumed", 0u, ba.split_seq(16, false).n_tokens);
+    });
+
     // sequences of different lengths keep one ubatch each, also when packing is on
     t.test("split_seq_keeps_unequal_seqs_apart", [&](testing & t) {
         batch_builder bb;

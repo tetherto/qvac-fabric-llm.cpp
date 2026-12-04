@@ -67,6 +67,11 @@ public:
 
     bool get_any_seqs() const override;
 
+    // see llama_kv_cache::set_stream_runs()
+    void set_stream_runs(bool value);
+
+    uint32_t get_n_segments_max() const override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;

@@ -1475,6 +1475,12 @@ bool llm_arch_decodes_blocks(const llm_arch & arch) {
     return arch == LLM_ARCH_DFLASH;
 }
 
+// the graphs of these models read a cache with a stream per sequence only through llm_graph_context::build_attn, which
+// attends streams that are not neighbors run by run (llama_kv_cache::set_stream_runs)
+bool llm_arch_attends_stream_runs(const llm_arch & arch) {
+    return arch == LLM_ARCH_DFLASH;
+}
+
 // these models pick weights, routing or input meaning per ubatch based on token vs embd input
 bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     switch (arch) {
