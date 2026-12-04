@@ -1657,7 +1657,8 @@ int warm_calls(const std::string & gguf, const std::string & cache, int calls, i
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     int ready = 0, slots = 0;
     std::map<std::string, int> routes;
-    for (const Json & st : Json::parse(set->status_json()).at("stages")) {
+    const Json status = Json::parse(set->status_json());
+    for (const Json & st : status.at("stages")) {
         ++slots;
         ready += st.at("state") == "ready" ? 1 : 0;
         ++routes[st.at("route").get<std::string>()];
@@ -1666,6 +1667,7 @@ int warm_calls(const std::string & gguf, const std::string & cache, int calls, i
     for (const auto & [r, n] : routes) route_text += r + "=" + std::to_string(n) + " ";
     std::fprintf(stderr, "[ready] %d of %d functions ready %.1f s after construction; routes %s\n", ready, slots, secs,
                  route_text.c_str());
+    if (ready != slots || slots != 15) std::fprintf(stderr, "  status: %s\n", status.dump().c_str());
     require(ready == slots && slots == 15, "every function ready before the timed calls");
     const std::vector<int32_t> speech = fixture_tokens(tokens);
     for (int i = -1; i < calls; ++i) {
