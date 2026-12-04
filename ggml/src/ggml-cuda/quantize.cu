@@ -242,7 +242,6 @@ static __global__ void quantize_mmq_nvfp4(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int n_expert_used, uint8_t * block_scales = nullptr) {
-    static_assert(!scatter || !cutlass_layout);
 #if defined(BLACKWELL_MMA_AVAILABLE)
 
     int64_t base_idx;
@@ -377,7 +376,16 @@ static __global__ void quantize_mmq_nvfp4(
         }
 #endif // CUDART_VERSION >= 12080
 
-        if constexpr (scatter) {
+        if constexpr (scatter && cutlass_layout) {
+#pragma unroll
+            for (int slot = 0; slot < n_expert_used; ++slot) {
+                const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
+                uint32_t * yqs = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(vy) + i * (ne0 / 2) + isb * (QK_NVFP4_SUB / 2));
+                yqs[0] = q0;
+                yqs[1] = q1;
+                block_scales[ggml_cuda_cutlass_blockscaled_scale_offset(i, isb, ne0 / QK_NVFP4_SUB)] = fp8_code;
+            }
+        } else if constexpr (scatter) {
 #pragma unroll
             for (int slot = 0; slot < n_expert_used; ++slot) {
                 const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
@@ -1063,6 +1071,10 @@ void quantize_mmq_fp4_cuda(
 }
 
 #ifdef GGML_CUDA_CUTLASS
+static constexpr int64_t CUTLASS_NVFP4_COLS_PAD = 128;   // the K tile of the CUTLASS kernels
+static constexpr float   NVFP4_VALUE_MAX        = 6.0f;   // largest E2M1 magnitude
+static constexpr float   NVFP4_BLOCK_SCALE_MAX  = 448.0f; // largest UE4M3 block scale
+
 // gate, up and glu rows must be 16-byte aligned and n_cols a multiple of 16
 static __global__ void quantize_cutlass_nvfp4_swiglu_bf16(const nv_bfloat16 * __restrict__ gate,
                                                           const nv_bfloat16 * __restrict__ up,
@@ -1219,6 +1231,148 @@ void quantize_cutlass_nvfp4_cuda(
         quantize_mmq_nvfp4<false, false, true><<<num_blocks, block_size, 0, stream>>>(
             x, nullptr, vy, row_scales, n_cols, stride_row, 0, 0, n_cols_padded, n_rows, 1, 0, block_scales);
     }
+}
+
+void quantize_scatter_cutlass_nvfp4_cuda(
+        const float * x, const int32_t * slot_rows, void * vy, uint8_t * block_scales, float * row_scales, const bool use_aligned_float8,
+        const int64_t n_cols, const int64_t stride_token, const int64_t n_tokens, const int n_slots, cudaStream_t stream) {
+    GGML_ASSERT(n_cols > 0 && n_cols % CUTLASS_NVFP4_COLS_PAD == 0);
+    const dim3 num_blocks(n_tokens, 1, 1);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    if (use_aligned_float8) {
+        quantize_mmq_nvfp4<true, true, true><<<num_blocks, block_size, 0, stream>>>(
+            x, slot_rows, vy, row_scales, n_cols, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, n_cols, /*ne1=*/0, /*ne2=*/1, n_slots, block_scales);
+    } else {
+        quantize_mmq_nvfp4<true, false, true><<<num_blocks, block_size, 0, stream>>>(
+            x, slot_rows, vy, row_scales, n_cols, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, n_cols, /*ne1=*/0, /*ne2=*/1, n_slots, block_scales);
+    }
+}
+
+#    if defined(BLACKWELL_MMA_AVAILABLE)
+static __device__ __forceinline__ float situ_single(const float gate, const float up, const ggml_cuda_situ_params & params) {
+    const float gate_act = (tanhf(gate * params.gate_in) * params.gate_out) * (1.0f / (1.0f + expf(-gate)));
+    return gate_act * (tanhf(up * params.up_in) * params.up_out);
+}
+
+// writes the SITU of one row of [gate, up] to shared memory, returns the largest magnitude this thread wrote
+static __device__ __forceinline__ float situ_row_to_shared(
+        const nv_bfloat16 * __restrict__ gate_up, const float factor, const int64_t n_ff, const ggml_cuda_situ_params & params,
+        float * __restrict__ row) {
+    float amax = 0.0f;
+    for (int64_t col = threadIdx.x; col < n_ff; col += blockDim.x) {
+        const float gate  = __bfloat162float(gate_up[col]) * factor;
+        const float up    = __bfloat162float(gate_up[n_ff + col]) * factor;
+        const float value = situ_single(gate, up, params);
+        row[col]          = value;
+        amax              = fmaxf(amax, fabsf(value));
+    }
+    return amax;
+}
+
+// the row scale of a block from the largest magnitude each thread saw, every thread gets it
+static __device__ __forceinline__ float nvfp4_block_row_scale(float amax, float * __restrict__ warp_amax) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+
+    amax = warp_reduce_max<WARP_SIZE>(amax);
+    if (lane == 0) {
+        warp_amax[warp] = amax;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        amax = threadIdx.x < int(CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE) ? warp_amax[lane] : 0.0f;
+        amax = warp_reduce_max<WARP_SIZE>(amax);
+        if (lane == 0) {
+            warp_amax[0] = amax / (NVFP4_VALUE_MAX * NVFP4_BLOCK_SCALE_MAX);
+        }
+    }
+    __syncthreads();
+    return warp_amax[0];
+}
+
+// one sub-block as 8 bytes in the value order of the CUTLASS kernels
+static __device__ __forceinline__ void nvfp4_pack_cutlass(
+        const float vals[QK_NVFP4_SUB], const float inv_row_scale, const float subblock_scale, uint32_t & q0, uint32_t & q1) {
+    const float inv_scale = subblock_scale > 0.0f ? 0.5f / subblock_scale : 0.0f;
+#        if CUDART_VERSION >= 12080
+    const float           s = inv_row_scale * inv_scale;
+    const __nv_fp4x4_e2m1 q0_lo(make_float4(vals[0] * s, vals[1] * s, vals[2] * s, vals[3] * s));
+    const __nv_fp4x4_e2m1 q0_hi(make_float4(vals[4] * s, vals[5] * s, vals[6] * s, vals[7] * s));
+    const __nv_fp4x4_e2m1 q1_lo(make_float4(vals[8] * s, vals[9] * s, vals[10] * s, vals[11] * s));
+    const __nv_fp4x4_e2m1 q1_hi(make_float4(vals[12] * s, vals[13] * s, vals[14] * s, vals[15] * s));
+    q0 = uint32_t(q0_lo.__x) | (uint32_t(q0_hi.__x) << 16);
+    q1 = uint32_t(q1_lo.__x) | (uint32_t(q1_hi.__x) << 16);
+#        else
+    q0 = 0;
+    q1 = 0;
+#            pragma unroll
+    for (int k = 0; k < QK_NVFP4_SUB / 4; ++k) {
+        q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 0] * inv_row_scale, inv_scale)) << (8 * k);
+        q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 8] * inv_row_scale, inv_scale)) << (8 * k + 4);
+        q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 4] * inv_row_scale, inv_scale)) << (8 * k);
+        q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 12] * inv_row_scale, inv_scale)) << (8 * k + 4);
+    }
+#        endif  // CUDART_VERSION >= 12080
+}
+
+static __device__ __forceinline__ void nvfp4_load_subblock(const float * __restrict__ row, float vals[QK_NVFP4_SUB]) {
+#        pragma unroll
+    for (int k = 0; k < QK_NVFP4_SUB; ++k) {
+        vals[k] = row[k];
+    }
+}
+
+// quantizes a row held in shared memory to row dst_row of the CUTLASS layout
+static __device__ __forceinline__ void nvfp4_quantize_shared_row(
+        const float * __restrict__ row, const float row_scale, const int64_t n_cols, const int64_t dst_row,
+        uint8_t * __restrict__ values, uint8_t * __restrict__ block_scales) {
+    const float   inv_row_scale = row_scale > 0.0f ? 1.0f / row_scale : 0.0f;
+    const int64_t n_subblocks   = n_cols / QK_NVFP4_SUB;
+    for (int64_t subblock = threadIdx.x; subblock < n_subblocks; subblock += blockDim.x) {
+        float vals[QK_NVFP4_SUB];
+        nvfp4_load_subblock(row + subblock * QK_NVFP4_SUB, vals);
+
+        uint8_t fp8_code;
+        float   subblock_scale;
+        nvfp4_select_subblock_scale(vals, inv_row_scale, fp8_code, subblock_scale);
+
+        uint32_t * packed = reinterpret_cast<uint32_t *>(values + dst_row * (n_cols / 2) + subblock * (QK_NVFP4_SUB / 2));
+        nvfp4_pack_cutlass(vals, inv_row_scale, subblock_scale, packed[0], packed[1]);
+        block_scales[ggml_cuda_cutlass_blockscaled_scale_offset(dst_row, subblock, n_subblocks)] = fp8_code;
+    }
+}
+#    endif  // defined(BLACKWELL_MMA_AVAILABLE)
+
+// one block per entry of rows: row rows[i] of gate_up, scaled by factors[i], becomes its SITU as NVFP4 row rows[i]
+static __global__ void quantize_cutlass_nvfp4_situ(
+        const nv_bfloat16 * __restrict__ gate_up, const int32_t * __restrict__ rows, const float * __restrict__ factors,
+        uint8_t * __restrict__ values, uint8_t * __restrict__ block_scales, float * __restrict__ row_scales,
+        const int64_t n_ff, const ggml_cuda_situ_params params) {
+#    if defined(BLACKWELL_MMA_AVAILABLE)
+    extern __shared__ float situ_row[];
+    __shared__ float        warp_amax[CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE];
+
+    const int64_t row  = rows[blockIdx.x];
+    const float   amax = situ_row_to_shared(gate_up + row * 2 * n_ff, factors[blockIdx.x], n_ff, params, situ_row);
+
+    const float row_scale = nvfp4_block_row_scale(amax, warp_amax);
+    if (threadIdx.x == 0) {
+        row_scales[row] = row_scale;
+    }
+    nvfp4_quantize_shared_row(situ_row, row_scale, n_ff, row, values, block_scales);
+#    else
+    GGML_UNUSED_VARS(gate_up, rows, factors, values, block_scales, row_scales, n_ff, params);
+    NO_DEVICE_CODE;
+#    endif  // defined(BLACKWELL_MMA_AVAILABLE)
+}
+
+void quantize_cutlass_nvfp4_situ_cuda(
+        const nv_bfloat16 * gate_up, const int32_t * rows, const float * factors, uint8_t * values, uint8_t * block_scales,
+        float * row_scales, const int64_t n_ff, const int64_t n_rows, const ggml_cuda_situ_params & params, cudaStream_t stream) {
+    GGML_ASSERT(n_ff > 0 && n_ff % CUTLASS_NVFP4_COLS_PAD == 0 && n_ff <= CUDA_QUANTIZE_SITU_MAX_COLS);
+    quantize_cutlass_nvfp4_situ<<<(unsigned) n_rows, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, n_ff * sizeof(float), stream>>>(
+        gate_up, rows, factors, values, block_scales, row_scales, n_ff, params);
 }
 
 bool quantize_cutlass_nvfp4_swiglu_bf16_cuda(const nv_bfloat16 * gate,

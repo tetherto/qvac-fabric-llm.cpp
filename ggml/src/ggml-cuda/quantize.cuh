@@ -106,10 +106,33 @@ void quantize_scatter_mmq_q8_1_cuda(const float *   x,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
 
+// situ(gate, up) = gate_out*tanh(gate_in*gate)*sigmoid(gate) * up_out*tanh(up_in*up)
+struct ggml_cuda_situ_params {
+    float gate_in;
+    float gate_out;
+    float up_in;
+    float up_out;
+};
+
 #ifdef GGML_CUDA_CUTLASS
 void quantize_cutlass_nvfp4_cuda(
         const float * x, void * vy, uint8_t * block_scales, float * row_scales, bool use_aligned_float8,
         int64_t n_cols, int64_t n_cols_padded, int64_t stride_row, int64_t n_rows, cudaStream_t stream);
+
+// Quantizes each token once and writes it to the rows slot_rows[token*n_slots + slot] of the CUTLASS layout, with one
+// scale per row. n_cols is a multiple of 128.
+void quantize_scatter_cutlass_nvfp4_cuda(
+        const float * x, const int32_t * slot_rows, void * vy, uint8_t * block_scales, float * row_scales, bool use_aligned_float8,
+        int64_t n_cols, int64_t stride_token, int64_t n_tokens, int n_slots, cudaStream_t stream);
+
+// a row of n_ff values is held in shared memory
+static constexpr int64_t CUDA_QUANTIZE_SITU_MAX_COLS = 8192;
+
+// For each i < n_rows: row rows[i] of gate_up holds n_ff gate values, then n_ff up values. Both are scaled by factors[i]
+// and their SITU is written as row rows[i] of the CUTLASS layout, with its scale in row_scales[rows[i]].
+void quantize_cutlass_nvfp4_situ_cuda(
+        const nv_bfloat16 * gate_up, const int32_t * rows, const float * factors, uint8_t * values, uint8_t * block_scales,
+        float * row_scales, int64_t n_ff, int64_t n_rows, const ggml_cuda_situ_params & params, cudaStream_t stream);
 
 // returns whether glu was written, which happens only when a row does not fit in shared memory
 bool quantize_cutlass_nvfp4_swiglu_bf16_cuda(const nv_bfloat16 * gate,

@@ -7,12 +7,13 @@
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
-    bool use_sigmoid;
-    bool use_sqrt_softplus;
-    bool with_norm;
-    bool delayed_softmax;
-    int  n_groups;
-    int  n_group_used;
+    bool  use_sigmoid;
+    bool  use_sqrt_softplus;
+    bool  with_norm;
+    bool  delayed_softmax;
+    int   n_groups;
+    int   n_group_used;
+    float sum_bias; // added to the clamped weight sum
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -316,7 +317,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum(wt_sum);
-        wt_sum              = max(wt_sum, clamp_val);
+        wt_sum              = max(wt_sum, clamp_val) + config.sum_bias;
         const float inv_sum = 1.0f / wt_sum;
 
         for (int i = 0; i < experts_per_thread; i++) {
@@ -448,7 +449,10 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const bool with_norm = clamp != nullptr;
 
     float clamp_val = -INFINITY;
-    if (clamp) {
+    float sum_bias  = 0.0f;
+    if (clamp != nullptr && clamp->op == GGML_OP_SCALE) {
+        sum_bias = ggml_get_op_params_f32(clamp, 1);
+    } else if (clamp != nullptr) {
         clamp_val = ggml_get_op_params_f32(clamp, 0);
     }
 
@@ -459,6 +463,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.delayed_softmax   = args.delayed_softmax;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
+    config.sum_bias          = sum_bias;
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,

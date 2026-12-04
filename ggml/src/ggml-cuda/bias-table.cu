@@ -35,16 +35,17 @@ static __device__ __forceinline__ void bias_table_write_bin(
     }
 }
 
-// one block per query
+// one block per query and BIAS_TABLE_BLOCK_SIZE bins, so that the table of a single query is spread over the device too
 static __global__ void k_bias_table(
         const float * __restrict__ bins, const float * __restrict__ rows, const float * __restrict__ sinks, float * __restrict__ dst,
         const int n_rel, const int n_bins, const int n_head) {
     __shared__ float shared_rows[BIAS_TABLE_MAX_ROWS];
 
     const int64_t q = blockIdx.x;
+    const int     b = blockIdx.y * blockDim.x + threadIdx.x;
     bias_table_load_rows(rows + q * n_head * n_rel, shared_rows, n_head * n_rel);
     __syncthreads();
-    for (int b = threadIdx.x; b < n_bins; b += blockDim.x) {
+    if (b < n_bins) {
         bias_table_write_bin(bins, shared_rows, sinks + q * n_head, dst + q * n_head * n_bins, b, n_rel, n_bins, n_head);
     }
 }
@@ -148,7 +149,8 @@ bool ggml_cuda_match_bias_table(const ggml_cgraph * cgraph, const int i, ggml_cu
 }
 
 void ggml_cuda_op_bias_table(ggml_backend_cuda_context & ctx, const ggml_cuda_bias_table_match & m) {
-    const dim3 grid((unsigned int) m.rows->ne[2], 1, 1);
+    const int64_t n_bins = m.bins->ne[1];
+    const dim3    grid((unsigned int) m.rows->ne[2], (unsigned int) ((n_bins + BIAS_TABLE_BLOCK_SIZE - 1) / BIAS_TABLE_BLOCK_SIZE), 1);
     k_bias_table<<<grid, BIAS_TABLE_BLOCK_SIZE, 0, ctx.stream()>>>(
         (const float *) m.bins->data, (const float *) m.rows->data, (const float *) m.sinks->data, (float *) m.dst->data,
         (int) m.bins->ne[0], (int) m.bins->ne[1], (int) m.rows->ne[1]);

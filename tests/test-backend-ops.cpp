@@ -11337,6 +11337,180 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// The expert block of Inkling 2 with NVFP4 experts: gate_up MUL_MAT_ID scaled per expert, SITU of its two halves, down
+// MUL_MAT_ID scaled per expert, sum of the experts of a token by the router weights. With enough rows per expert CUDA on
+// Blackwell keeps the rows sorted by expert through the block and runs each matmul as one grouped GEMM.
+struct test_moe_situ_block : public test_case {
+    static constexpr float situ_beta        = 4.0f;
+    static constexpr float situ_linear_beta = 3.0f;
+    // two matmuls on 4 bit activations with the SITU between them
+    static constexpr double max_nmse_err_fp4 = 5e-2;
+
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int n_expert;
+    const int n_expert_used;
+    const int64_t n_tokens;
+    const bool grouped; // whether the sizes are those the grouped GEMMs take
+    bool has_grouped_counter = false;
+    bool grouped_supported = false; // the backend runs the block as grouped GEMMs at all: build, device and environment
+
+    // the weights of the block: the experts of the two matmuls and their scale per expert
+    struct block_weights {
+        ggml_tensor * gate_up       = nullptr;
+        ggml_tensor * gate_up_scale = nullptr;
+        ggml_tensor * down          = nullptr;
+        ggml_tensor * down_scale    = nullptr;
+    };
+    block_weights block; // of the graph built last
+
+    test_moe_situ_block(int64_t n_embd, int64_t n_ff, int n_expert, int n_expert_used, int64_t n_tokens, bool grouped)
+        : n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_expert_used(n_expert_used), n_tokens(n_tokens), grouped(grouped) {}
+
+    std::string vars() override { return VARS_TO_STR6(n_embd, n_ff, n_expert, n_expert_used, n_tokens, grouped); }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_SITU_BLOCK";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        return backend_has_feature(backend, "BLACKWELL_NATIVE_FP4") ? max_nmse_err_fp4 : max_nmse_err();
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_cuda_moe_grouped_count", "ggml_backend_cuda_moe_grouped_supported",
+                                    has_grouped_counter, grouped_supported);
+    }
+
+    bool expect_fusion() override { return has_grouped_counter && grouped_supported && grouped; }
+
+    bool expect_no_fusion() override { return has_grouped_counter && !(grouped_supported && grouped); }
+
+    block_weights new_weights(ggml_context * ctx_weights) {
+        block_weights w;
+        w.gate_up       = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_NVFP4, n_embd, 2 * n_ff, n_expert);
+        w.gate_up_scale = ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_expert);
+        w.down          = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_NVFP4, n_ff, n_embd, n_expert);
+        w.down_scale    = ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, n_expert);
+        ggml_set_name(w.gate_up, "gate_up_exps");
+        ggml_set_name(w.gate_up_scale, "gate_up_scale");
+        ggml_set_name(w.down, "down_exps");
+        ggml_set_name(w.down_scale, "down_scale");
+        return w;
+    }
+
+    ggml_tensor * expert_scale_rows(ggml_context * ctx, ggml_tensor * scale, ggml_tensor * ids) {
+        ggml_tensor * rows = ggml_reshape_3d(ctx, scale, 1, n_expert, 1);
+        rows = ggml_repeat_4d(ctx, rows, 1, n_expert, n_tokens, 1);
+        return ggml_get_rows(ctx, rows, ids);
+    }
+
+    ggml_tensor * scaled_experts(ggml_context * ctx, ggml_tensor * weight, ggml_tensor * scale, ggml_tensor * x, ggml_tensor * ids) {
+        ggml_tensor * out = ggml_mul_mat_id(ctx, weight, x, ids);
+        return ggml_mul(ctx, out, expert_scale_rows(ctx, scale, ids));
+    }
+
+    ggml_tensor * situ(ggml_context * ctx, ggml_tensor * gate_up) {
+        ggml_tensor * gate = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+        ggml_tensor * up   = ggml_view_3d(
+            ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f / situ_beta)), situ_beta);
+        act               = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
+        up                = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f / situ_linear_beta)), situ_linear_beta);
+        return ggml_mul(ctx, act, up);
+    }
+
+    std::vector<ggml_tensor *> expert_views(ggml_context * ctx, ggml_tensor * weighted) {
+        std::vector<ggml_tensor *> views(n_expert_used);
+        for (int expert = 0; expert < n_expert_used; ++expert) {
+            views[expert] = ggml_view_2d(ctx, weighted, weighted->ne[0], n_tokens, weighted->nb[2], expert * weighted->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[expert]);
+            }
+        }
+        return views;
+    }
+
+    ggml_tensor * sum_views(ggml_context * ctx, const std::vector<ggml_tensor *> & views) {
+        ggml_tensor * out = views[0];
+        for (int expert = 1; expert < n_expert_used; ++expert) {
+            out = ggml_add(ctx, out, views[expert]);
+        }
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        block = new_weights(ctx_weights);
+        return build_block(ctx, block);
+    }
+
+    // the block over weights that may belong to another context
+    ggml_tensor * build_block(ggml_context * ctx, const block_weights & w) {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_expert_used, n_tokens, ids->nb[1], 0);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
+        ggml_set_name(weights, "weights");
+
+        ggml_tensor * gate_up = scaled_experts(ctx, w.gate_up, w.gate_up_scale, x, ids);
+        ggml_tensor * down    = scaled_experts(ctx, w.down, w.down_scale, situ(ctx, gate_up), ids);
+        ggml_tensor * out     = sum_views(ctx, expert_views(ctx, ggml_mul(ctx, down, weights)));
+        ggml_set_name(out, "moe_out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override { init_mul_mat_id_tensors(ctx, n_expert); }
+};
+
+// CUDA keeps a copy of both expert weights of the block in the layout of its grouped GEMM and reserves the two together.
+// With a budget that holds the copy of gate_up, the larger one, but not the copy of down as well, it must keep neither:
+// the block runs node by node and no copy stays behind.
+struct test_moe_situ_block_budget : public test_moe_situ_block {
+    using set_copy_budget_fn = void (*)(ggml_backend_t, size_t);
+    using has_copy_fn        = bool (*)(const ggml_tensor *);
+    bool budget_set = false;
+
+    test_moe_situ_block_budget() : test_moe_situ_block(256, 128, 8, 2, 512, true) {}
+
+    std::string vars() override { return test_moe_situ_block::vars() + ",budget=gate_up"; }
+
+    // the bytes of gate_up and half of those of down, which is half the size of gate_up
+    size_t budget() const { return ggml_nbytes(block.gate_up) + ggml_nbytes(block.down) / 2; }
+
+    bool copy_kept(ggml_backend_t backend) const {
+        auto has_copy = backend_proc<has_copy_fn>(backend, "ggml_backend_cuda_moe_grouped_has_copy");
+        return has_copy != nullptr && (has_copy(block.gate_up) || has_copy(block.down));
+    }
+
+    // called before the graph is computed and after it: sets the budget, then takes it back and counts a copy that was
+    // kept as a fusion, which fails the test
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const uint64_t count = test_moe_situ_block::fusion_count(backend);
+        auto set_budget = backend_proc<set_copy_budget_fn>(backend, "ggml_backend_cuda_moe_grouped_set_copy_budget");
+        if (set_budget == nullptr) {
+            return count;
+        }
+        budget_set = !budget_set;
+        set_budget(backend, budget_set ? budget() : SIZE_MAX);
+        return budget_set || !copy_kept(backend) ? count : count + 1;
+    }
+
+    bool expect_fusion() override { return false; }
+
+    bool expect_no_fusion() override { return has_grouped_counter; }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -21422,6 +21596,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
+    // the expert block through grouped GEMMs: experts of about one tile of rows, more experts with uneven rows, experts
+    // of several tiles, experts of a few rows; then too few rows per expert and a hidden size that is no whole K tile,
+    // which run node by node
+    test_cases.emplace_back(new test_moe_situ_block(256, 128,  8, 2,  512, true));
+    test_cases.emplace_back(new test_moe_situ_block(128, 256, 16, 4,  300, true));
+    test_cases.emplace_back(new test_moe_situ_block(384, 128,  4, 2, 1000, true));
+    test_cases.emplace_back(new test_moe_situ_block(256, 128, 32, 4,   64, true));
+    test_cases.emplace_back(new test_moe_situ_block(256, 128, 32, 4,   48, false));
+    test_cases.emplace_back(new test_moe_situ_block(256, 192,  8, 2,  512, false));
+    test_cases.emplace_back(new test_moe_situ_block_budget());
+
     // TODO: disabled until CUDA backend support is added [TAG_MUL_MAT_ID_DUPLICATE_ID]
 #if 0
     // repeated expert ids within a row
@@ -24418,6 +24603,305 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+// ---- MoE grouped block (CUDA): two contexts that read one weights buffer ----
+// The copies of the expert weights in the layout of the grouped GEMM are shared by the contexts of a device. Both contexts
+// compute the block for the first time at once: the one that does not make the copies must not read them before they
+// are packed.
+static constexpr size_t   SMALL_GRAPH_NODES    = 256;
+static constexpr size_t   SMALL_GRAPH_TENSORS  = 128;
+static constexpr int      MOE_SHARED_CONTEXTS  = 2;
+static constexpr uint32_t MOE_SHARED_SEED      = 0x5EED;
+
+struct moe_shared_run {
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buffer;
+    ggml_cgraph *           graph = nullptr;
+    ggml_tensor *           out   = nullptr;
+};
+
+// a context without data for the tensors of a small test and n_graphs graphs of SMALL_GRAPH_NODES nodes
+static ggml_context_ptr new_small_context(size_t n_graphs) {
+    ggml_init_params params = {
+        /* .mem_size = */ ggml_tensor_overhead()*SMALL_GRAPH_TENSORS + n_graphs*ggml_graph_overhead_custom(SMALL_GRAPH_NODES, false),
+        /* .mem_base = */ NULL,
+        /* .no_alloc = */ true,
+    };
+    return ggml_context_ptr(ggml_init(params));
+}
+
+static void moe_shared_fill_ids(ggml_tensor * t, int n_expert, std::mt19937 & rng) {
+    std::vector<int32_t> ids(t->ne[0]);
+    for (int64_t row = 0; row < ggml_nrows(t); ++row) {
+        for (int64_t i = 0; i < t->ne[0]; ++i) {
+            ids[i] = (int32_t) (i % n_expert);
+        }
+        std::shuffle(ids.begin(), ids.end(), rng);
+        ggml_backend_tensor_set(t, ids.data(), row*t->nb[1], ids.size()*sizeof(int32_t));
+    }
+}
+
+static void moe_shared_fill_values(ggml_tensor * t, std::mt19937 & rng) {
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> values(ggml_nelements(t));
+    for (float & value : values) {
+        value = dist(rng);
+    }
+    ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+}
+
+// the same inputs for every context: the leafs are filled in the order they were made, from one seed
+static void moe_shared_set_inputs(ggml_context * ctx, int n_expert) {
+    std::mt19937 rng(MOE_SHARED_SEED);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->op != GGML_OP_NONE) {
+            continue;
+        }
+        if (t->type == GGML_TYPE_I32) {
+            moe_shared_fill_ids(t, n_expert, rng);
+        } else {
+            moe_shared_fill_values(t, rng);
+        }
+    }
+}
+
+static moe_shared_run moe_shared_build(test_moe_situ_block & tc, ggml_backend_t backend) {
+    moe_shared_run run;
+    run.ctx   = new_small_context(1);
+    run.graph = ggml_new_graph_custom(run.ctx.get(), SMALL_GRAPH_NODES, false);
+    tc.mode   = MODE_TEST;
+    tc.gf     = run.graph;
+    run.out   = tc.build_block(run.ctx.get(), tc.block);
+    ggml_build_forward_expand(run.graph, run.out);
+    run.buffer.reset(ggml_backend_alloc_ctx_tensors(run.ctx.get(), backend));
+    moe_shared_set_inputs(run.ctx.get(), tc.n_expert);
+    return run;
+}
+
+static bool moe_shared_compute_together(ggml_backend_t * backends, moe_shared_run * runs) {
+    std::atomic<bool> start{ false };
+    ggml_status status[MOE_SHARED_CONTEXTS];
+    std::vector<std::thread> threads;
+    for (int i = 0; i < MOE_SHARED_CONTEXTS; ++i) {
+        threads.emplace_back([&, i]() {
+            while (!start.load()) {
+                std::this_thread::yield();
+            }
+            status[i] = ggml_backend_graph_compute(backends[i], runs[i].graph);
+        });
+    }
+    start.store(true);
+    for (std::thread & thread : threads) {
+        thread.join();
+    }
+    return std::all_of(status, status + MOE_SHARED_CONTEXTS, [](ggml_status st) { return st == GGML_STATUS_SUCCESS; });
+}
+
+static std::vector<uint8_t> moe_shared_output(const moe_shared_run & run) {
+    std::vector<uint8_t> bytes(ggml_nbytes(run.out));
+    ggml_backend_tensor_get(run.out, bytes.data(), 0, bytes.size());
+    return bytes;
+}
+
+static bool run_moe_grouped_shared_weights(ggml_backend_t backend, ggml_backend_dev_t dev, const char * op_names_filter) {
+    auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_cuda_moe_grouped_supported");
+    auto counter   = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_moe_grouped_count");
+    if (!op_names_filter_selects(op_names_filter, "MOE_SITU_BLOCK") || supported == nullptr || counter == nullptr || !supported(backend)) {
+        return true;
+    }
+    printf("Running the MoE grouped block on two contexts that share their weights\n");
+
+    ggml_backend_ptr second(ggml_backend_dev_init(dev, NULL));
+    ggml_backend_t   backends[MOE_SHARED_CONTEXTS] = { backend, second.get() };
+
+    // large experts, so that packing their copies takes long enough for the other context to arrive meanwhile
+    test_moe_situ_block tc(1024, 512, 64, 8, 512, true);
+    ggml_context_ptr ctx_weights = new_small_context(0);
+    tc.block = tc.new_weights(ctx_weights.get());
+    ggml_backend_buffer_ptr weights(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
+    ggml_backend_buffer_set_usage(weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    init_mul_mat_id_tensors(ctx_weights.get(), tc.n_expert);
+
+    moe_shared_run runs[MOE_SHARED_CONTEXTS];
+    uint64_t       counts[MOE_SHARED_CONTEXTS];
+    for (int i = 0; i < MOE_SHARED_CONTEXTS; ++i) {
+        runs[i]   = moe_shared_build(tc, backends[i]);
+        counts[i] = counter(backends[i]);
+    }
+
+    bool ok = moe_shared_compute_together(backends, runs);
+    const std::vector<uint8_t> first  = moe_shared_output(runs[0]);
+    const std::vector<uint8_t> other  = moe_shared_output(runs[1]);
+    // once more with the copies long packed: what both contexts had to compute
+    ok = ok && ggml_backend_graph_compute(backend, runs[0].graph) == GGML_STATUS_SUCCESS;
+    const std::vector<uint8_t> settled = moe_shared_output(runs[0]);
+
+    const bool grouped = counter(backends[0]) > counts[0] && counter(backends[1]) > counts[1];
+    ok = ok && grouped && first == settled && other == settled;
+    printf("  MoE grouped block, shared weights: %s\n", ok ? "OK" : !grouped ? "FAIL (not grouped)" : "FAIL (outputs differ)");
+    return ok;
+}
+
+// ---- CUDA graphs: a captured graph launched again by its uid ----
+// The scheduler gives a graph a uid, and the backend launches the CUDA graph it captured for that uid without a look at
+// the nodes. The launches must read the inputs written since. A graph with another uid must not be taken for the captured
+// one, although its first node, which is the key of the capture, has the same address: an application builds every graph
+// in the same memory. The changed graph has more nodes as well as other shapes: the scheduler plans the buffers of a
+// graph again when its size changes, while one of the same size is given the plan of the graph before it, which is only
+// right for the same nodes (and a plan that had to grow for it is what GGML_SCHED_DEBUG_REALLOC aborts on).
+static constexpr int64_t GRAPH_REPLAY_SIZE     = 1024;
+static constexpr float   GRAPH_REPLAY_SCALE    = 0.5f;
+static constexpr int     GRAPH_REPLAY_RUNS     = 6;     // two to warm up and capture, then launches of the capture
+static constexpr float   GRAPH_REPLAY_MAX_DIFF = 1e-5f;
+
+struct graph_replay_graph {
+    ggml_context_ptr ctx;
+    ggml_cgraph *    graph  = nullptr;
+    ggml_tensor *    a      = nullptr;
+    ggml_tensor *    b      = nullptr;
+    ggml_tensor *    sum    = nullptr; // a + b, the first node
+    ggml_tensor *    out    = nullptr; // (a + b)*a, or the squares of half of a + b followed by b
+    bool             joined = false;
+};
+
+static size_t graph_replay_memory_size() {
+    return ggml_tensor_overhead()*SMALL_GRAPH_TENSORS + ggml_graph_overhead_custom(SMALL_GRAPH_NODES, false);
+}
+
+// sum followed by b, halved, negated and squared: four nodes behind the first one
+static ggml_tensor * graph_replay_joined_squares(ggml_context * ctx, ggml_tensor * sum, ggml_tensor * b) {
+    ggml_tensor * halves = ggml_scale(ctx, ggml_concat(ctx, sum, b, 0), GRAPH_REPLAY_SCALE);
+    return ggml_sqr(ctx, ggml_neg(ctx, halves));
+}
+
+// builds the graph in memory, where the tensors of a graph built before were
+static graph_replay_graph graph_replay_build(std::vector<uint8_t> & memory, bool joined) {
+    ggml_init_params params = {
+        /* .mem_size = */ memory.size(),
+        /* .mem_base = */ memory.data(),
+        /* .no_alloc = */ true,
+    };
+    graph_replay_graph g;
+    g.ctx.reset(ggml_init(params));
+    g.joined = joined;
+    g.a      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, GRAPH_REPLAY_SIZE);
+    g.b      = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, GRAPH_REPLAY_SIZE);
+    g.sum    = ggml_add(g.ctx.get(), g.a, g.b);
+    g.out    = joined ? graph_replay_joined_squares(g.ctx.get(), g.sum, g.b) : ggml_mul(g.ctx.get(), g.sum, g.a);
+    ggml_set_input(g.a);
+    ggml_set_input(g.b);
+    ggml_set_output(g.out);
+    g.graph = ggml_new_graph_custom(g.ctx.get(), SMALL_GRAPH_NODES, false);
+    ggml_build_forward_expand(g.graph, g.out);
+    return g;
+}
+
+static std::vector<float> graph_replay_values(int64_t n, int run, float step) {
+    std::vector<float> values(n);
+    for (int64_t i = 0; i < n; ++i) {
+        values[i] = (float) (run + 1) + step*(float) i;
+    }
+    return values;
+}
+
+static std::vector<float> graph_replay_product(const std::vector<float> & a, const std::vector<float> & b) {
+    std::vector<float> product(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        product[i] = (a[i] + b[i])*a[i];
+    }
+    return product;
+}
+
+static float graph_replay_half_square(float value) {
+    return (GRAPH_REPLAY_SCALE*value)*(GRAPH_REPLAY_SCALE*value);
+}
+
+static std::vector<float> graph_replay_joined(const std::vector<float> & a, const std::vector<float> & b) {
+    std::vector<float> joined(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        joined[i] = graph_replay_half_square(a[i] + b[i]);
+    }
+    for (const float value : b) {
+        joined.push_back(graph_replay_half_square(value));
+    }
+    return joined;
+}
+
+static bool graph_replay_matches(ggml_tensor * t, const std::vector<float> & expected) {
+    std::vector<float> values(ggml_nelements(t));
+    ggml_backend_tensor_get(t, values.data(), 0, ggml_nbytes(t));
+    if (values.size() != expected.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (std::fabs(values[i] - expected[i]) > GRAPH_REPLAY_MAX_DIFF*std::fabs(expected[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// without weights on the device the scheduler would leave the nodes to the CPU
+static bool graph_replay_alloc(ggml_backend_sched_t sched, const graph_replay_graph & g, ggml_backend_t backend) {
+    for (ggml_tensor * node : { g.sum, g.out }) {
+        ggml_backend_sched_set_tensor_backend(sched, node, backend);
+    }
+    return ggml_backend_sched_alloc_graph(sched, g.graph);
+}
+
+// computes the graph with the inputs of this run and compares its output with the values computed here
+static bool graph_replay_run(ggml_backend_sched_t sched, const graph_replay_graph & g, int run) {
+    const std::vector<float> a = graph_replay_values(ggml_nelements(g.a), run, 0.25f);
+    const std::vector<float> b = graph_replay_values(ggml_nelements(g.b), run, -0.125f);
+    ggml_backend_tensor_set(g.a, a.data(), 0, ggml_nbytes(g.a));
+    ggml_backend_tensor_set(g.b, b.data(), 0, ggml_nbytes(g.b));
+    if (ggml_backend_sched_graph_compute(sched, g.graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    return graph_replay_matches(g.out, g.joined ? graph_replay_joined(a, b) : graph_replay_product(a, b));
+}
+
+static bool graph_replay_runs(ggml_backend_sched_t sched, const graph_replay_graph & g) {
+    for (int run = 0; run < GRAPH_REPLAY_RUNS; ++run) {
+        if (!graph_replay_run(sched, g, run)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool run_cuda_graph_replay(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter) {
+    auto replays = backend_proc<backend_counter_fn>(backend, "ggml_backend_cuda_graph_replay_count");
+    if (!op_names_filter_selects(op_names_filter, "CUDA_GRAPH_REPLAY") || replays == nullptr || getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr) {
+        return true;
+    }
+    printf("Running the CUDA graph replay test\n");
+
+    ggml_backend_t backends[] = { backend, backend_cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, NULL, 2, GGML_DEFAULT_GRAPH_SIZE, false, true));
+    std::vector<uint8_t> memory(graph_replay_memory_size());
+
+    // one allocation, so one uid: the later runs launch the captured graph and must read the inputs of their own run
+    graph_replay_graph captured = graph_replay_build(memory, false);
+    const void *       key      = captured.sum;
+    const uint64_t     before   = replays(backend);
+    const bool replayed_ok = graph_replay_alloc(sched.get(), captured, backend) && graph_replay_runs(sched.get(), captured);
+    const uint64_t launched = replays(backend) - before;
+
+    // another graph in the same memory, with a new uid and other shapes: it is computed from its nodes
+    ggml_backend_sched_reset(sched.get());
+    captured.ctx.reset();
+    const graph_replay_graph changed = graph_replay_build(memory, true);
+    const bool same_key   = changed.sum == key;
+    const bool changed_ok = graph_replay_alloc(sched.get(), changed, backend) && graph_replay_run(sched.get(), changed, GRAPH_REPLAY_RUNS);
+    const bool recomputed = replays(backend) - before == launched;
+
+    const bool ok = replayed_ok && launched > 0 && same_key && changed_ok && recomputed;
+    printf("  CUDA graph replay: %s (replayed graph %s, %d launches of the capture, changed graph %s under %s key, %s)\n",
+           ok ? "OK" : "FAIL", replayed_ok ? "right" : "wrong", (int) launched, changed_ok ? "right" : "wrong",
+           same_key ? "the same" : "another", recomputed ? "computed from its nodes" : "taken for the captured one");
+    return ok;
+}
+
 // A bias table whose sinks come from its bins, with three nodes between the MUL_MAT and its SUB. The scheduler lets a
 // backend reorder the graph (CUDA moves the MUL_MAT next to the SUB to run both as one kernel). When one of the nodes
 // in between scales the bins in place, the MUL_MAT must stay in front of it: it reads the bins before they change.
@@ -24700,10 +25184,12 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         output_printer->print_summary(test_summary_info(n_ok, tests_run, false));
         output_printer->print_failed_tests(failed_tests);
 
-        const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter);
+        const bool slice_ok   = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter);
+        const bool shared_ok  = run_moe_grouped_shared_weights(backend, dev, op_names_filter);
+        const bool replay_ok  = run_cuda_graph_replay(backend, backend_cpu.get(), op_names_filter);
         const bool reorder_ok = run_bias_table_reorder(backend, backend_cpu.get(), op_names_filter);
 
-        return n_ok == tests_run && slice_ok && reorder_ok;
+        return n_ok == tests_run && slice_ok && shared_ok && replay_ok && reorder_ok;
     }
 
     if (mode == MODE_GRAD) {

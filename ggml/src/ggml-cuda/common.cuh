@@ -1761,6 +1761,9 @@ struct ggml_backend_cuda_context {
     // bias tables that were not written because the attention that reads them multiplies their factors itself
     std::vector<const ggml_tensor *> fattn_folded_tables;
     uint64_t bias_table_fusion_count = 0;
+    uint64_t moe_grouped_count = 0;
+    size_t   moe_grouped_copy_budget = SIZE_MAX; // bytes that new copies of expert weights may take, see moe-grouped.cuh
+    uint64_t graph_replay_count = 0;             // captured CUDA graphs launched again without a look at the nodes
     uint64_t nvrtc_fusion_count = 0; // generated kernels launched by the NVRTC fusion pass
 
 #ifdef USE_CUDA_GRAPH
