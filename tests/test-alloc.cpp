@@ -859,9 +859,24 @@ static void * test_reg_get_proc_address(ggml_backend_reg_t /*reg*/, const char *
     return strcmp(name, GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS) == 0 ? (void *) test_device_graph_alloc_deps : nullptr;
 }
 
-static void attach_alloc_deps_reg(dummy_backend & backend, ggml_backend_reg & reg) {
+static void test_device_graph_alloc_deps_per_chain(ggml_backend_dev_t /*dev*/, ggml_cgraph * graph,
+                                                   ggml_backend_graph_optimize_params * params) {
+    device_alloc_deps_calls++;
+    GGML_ASSERT(graph->n_nodes == 3 && graph->n_leafs == 1);
+    ggml_tensor * kept = graph->nodes[1]->op == GGML_OP_SCALE ? graph->nodes[0] : graph->leafs[0];
+    params->add_alloc_dep(params->user_data, kept, graph->nodes[2]);
+}
+
+static void * test_reg_get_per_chain_proc_address(ggml_backend_reg_t /*reg*/, const char * name) {
+    return strcmp(name, GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS) == 0 ? (void *) test_device_graph_alloc_deps_per_chain : nullptr;
+}
+
+typedef void * (*reg_proc_lookup)(ggml_backend_reg_t, const char *);
+
+static void attach_alloc_deps_reg(dummy_backend & backend, ggml_backend_reg & reg,
+                                  reg_proc_lookup get_proc_address = test_reg_get_proc_address) {
     reg.iface.get_name         = test_reg_get_name;
-    reg.iface.get_proc_address = test_reg_get_proc_address;
+    reg.iface.get_proc_address = get_proc_address;
     backend.context->device.reg = &reg;
 }
 
@@ -952,6 +967,59 @@ static void test_device_alloc_deps_checked_before_multi_buffer_reuse() {
     GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), chains.scale.graph, nullptr, nullptr));
     GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
     GGML_ASSERT(chains.x[1]->data != chains.x[2]->data);
+}
+
+static void test_device_alloc_deps_alternating_graphs_keep_layout() {
+    reuse_chains     chains  = build_reuse_chains();
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_reg reg{};
+    attach_alloc_deps_reg(backend, reg, test_reg_get_per_chain_proc_address);
+
+    test_context_with_graph sqr_again = make_context();
+    ggml_tensor *           sqr_again_x[4];
+    build_chain(sqr_again.ctx, sqr_again.graph, sqr_again_x, ggml_sqr);
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.sqr.graph));
+    GGML_ASSERT(chains.sqr_x[1]->data == chains.sqr_x[2]->data);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
+    GGML_ASSERT(chains.x[1]->data != chains.x[2]->data);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), sqr_again.graph));
+    GGML_ASSERT(sqr_again_x[1]->data != sqr_again_x[2]->data);
+}
+
+static void test_device_alloc_deps_alternating_graphs_keep_multi_buffer_layout() {
+    reuse_chains     chains  = build_reuse_chains();
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_reg reg{};
+    attach_alloc_deps_reg(backend, reg, test_reg_get_per_chain_proc_address);
+
+    ggml_backend_buffer_type_t bufts[] = { &backend.buffer_type, &backend.buffer_type };
+    ggml_gallocr_ptr           galloc(ggml_gallocr_new_n(bufts, 2));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), chains.sqr.graph, nullptr, nullptr));
+    GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), chains.scale.graph, nullptr, nullptr));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.sqr.graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), chains.scale.graph));
+}
+
+static void test_device_alloc_deps_called_once_per_reg() {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    ggml_tensor * x[4];
+    build_scale_chain(ctx, graph, x);
+
+    dummy_backend    first  = dummy_backend_init(SIZE_MAX);
+    dummy_backend    second = dummy_backend_init(SIZE_MAX);
+    ggml_backend_reg reg{};
+    attach_alloc_deps_reg(first, reg);
+    attach_alloc_deps_reg(second, reg);
+
+    ggml_backend_buffer_type_t bufts[] = { &first.buffer_type, &second.buffer_type };
+    ggml_gallocr_ptr           galloc(ggml_gallocr_new_n(bufts, 2));
+    device_alloc_deps_calls = 0;
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, nullptr, nullptr));
+    GGML_ASSERT(device_alloc_deps_calls == 1);
 }
 
 static void test_device_alloc_deps_skip_device_rejecting_buft() {
@@ -1772,6 +1840,9 @@ int main() {
     run("test_device_alloc_deps_keep_tensor_alive", test_device_alloc_deps_keep_tensor_alive);
     run("test_device_alloc_deps_checked_before_layout_reuse", test_device_alloc_deps_checked_before_layout_reuse);
     run("test_device_alloc_deps_checked_before_multi_buffer_reuse", test_device_alloc_deps_checked_before_multi_buffer_reuse);
+    run("test_device_alloc_deps_alternating_graphs_keep_layout", test_device_alloc_deps_alternating_graphs_keep_layout);
+    run("test_device_alloc_deps_alternating_graphs_keep_multi_buffer_layout", test_device_alloc_deps_alternating_graphs_keep_multi_buffer_layout);
+    run("test_device_alloc_deps_called_once_per_reg", test_device_alloc_deps_called_once_per_reg);
     run("test_device_alloc_deps_skip_device_rejecting_buft", test_device_alloc_deps_skip_device_rejecting_buft);
     run("test_device_alloc_deps_not_used_by_sched", test_device_alloc_deps_not_used_by_sched);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
