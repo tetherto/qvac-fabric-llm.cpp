@@ -19,7 +19,9 @@ compare the raw measurement, since those totals already carry the margin.
     its compile), against the template's prepare transient
     generation_peak_bytes + 8 MiB + compile_peak_bytes;
   - each load and warm increment, against load_peak_bytes for the resolved
-    compute units;
+    compute units. An encoder's load has no warm-up prediction: its first
+    prediction runs on the first Core ML pass, which the report measures
+    separately (first_coreml_pass) and which is held to the same charge;
   - each capacity's resident step (the settled footprint once it is ready,
     less the level before it), against the template's resident part
     runtime_weight_bytes + 2 x I/O + state_bytes + workspace_bytes, and the
@@ -247,6 +249,15 @@ def check_run(path, r, templates):
         inc = max((s["increment"] for s in loads), default=0)
         row["load"] = max(row["load"], inc)
         failures.append(over(path, f"{stage} load", inc, margin, l_lim))
+        if stage == "encoder":
+            first = r.get("first_coreml_pass")
+            if not first:
+                failures.append(f"{path}: no first_coreml_pass (an older tool's report): the encoder's first "
+                                f"prediction, its warm-up, is not measured")
+            else:
+                inc = int(first.get("increment", 0))
+                row["first_pass"] = max(row.get("first_pass", 0), inc)
+                failures.append(over(path, f"{stage} first Core ML prediction", inc, margin, l_lim))
         if any("resident_increment" not in s for s in loads):
             failures.append(f"{path}: {stage} load segment without resident_increment (an older tool's report)")
         # Every load in a cold generated schedule is a cold ANE load: the
@@ -321,9 +332,10 @@ def main(argv=None):
     rows = []
     print(f"host: {host}")
     print("| Run | Units | Peak increment (MiB) | Fit charge (MiB) | Largest prepare (MiB) | Charged prepare (MiB) "
-          "| Largest load+warm (MiB) | Charged load (MiB) | Largest resident step (MiB) | Charged resident (MiB) "
+          "| Largest load or load+warm (MiB) | First encoder prediction (MiB) | Charged load (MiB) "
+          "| Largest resident step (MiB) | Charged resident (MiB) "
           "| Steady growth (MiB) | ANECompilerService growth (MiB) | Reserve (MiB) |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for path in a.runs:
         row, f = check_run(path, json.loads(Path(path).read_text()), templates)
         failures += f
@@ -332,6 +344,7 @@ def main(argv=None):
         rows.append(row)
         print(f"| {Path(path).name} | {row['units']} | {mib(row['increment'])} | {mib(row['envelope'])} | "
               f"{mib(row['prepare'])} | {mib(row['prepare_lim'] or 0)} | {mib(row['load'])} | "
+              f"{mib(row['first_pass']) if 'first_pass' in row else '-'} | "
               f"{mib(row['load_lim'] or 0)} | {mib(row['resident'])} | {mib(row['resident_lim'] or 0)} | "
               f"{mib(row['steady'])} | {mib(row['ane_growth'])} (peak {mib(row['ane_peak'])}, "
               f"{row['ane_baseline']} baseline) | "
@@ -339,8 +352,11 @@ def main(argv=None):
     if rows:
         worst = {k: max(r[k] for r in rows) for k in ("increment", "prepare", "load", "resident", "steady",
                                                        "ane_growth")}
+        first = [r["first_pass"] for r in rows if "first_pass" in r]
         print(f"maxima: peak increment {mib(worst['increment'])} MiB, prepare {mib(worst['prepare'])} MiB, "
-              f"load+warm {mib(worst['load'])} MiB, resident step {mib(worst['resident'])} MiB, "
+              f"load (+warm) {mib(worst['load'])} MiB, "
+              + (f"first encoder prediction {mib(max(first))} MiB, " if first else "")
+              + f"resident step {mib(worst['resident'])} MiB, "
               f"steady growth {mib(worst['steady'])} MiB, ANECompilerService growth {mib(worst['ane_growth'])} MiB")
     for f in failures:
         print(f"FAIL {f}")

@@ -356,10 +356,41 @@ class CheckerTest(unittest.TestCase):
         r["segments"] = [dict(s, stage="encoder") for s in r["segments"] if s["stage"] == "diarizer-358"]
         r["status"]["stages"] = [{"stage": "encoder", "compute_units": "cpu_and_ane", "state": "ready"}]
         r["coreml_passes_by_capacity"] = {"256": 3}
+        r["first_coreml_pass"] = {"t0": 9.0, "t1": 9.1, "before": 105 * MIB, "peak": 115 * MIB,
+                                  "increment": 10 * MIB}
         rc, out = self.check(r)
         self.assertEqual(rc, 0, out)
         r["coreml_passes_by_capacity"] = {"358": 3}
         self.assertFails(r, "encoder served no Core ML pass after every capacity was ready")
+
+    def encoder_report(self, first_increment):
+        self.templates = [template("encoder")]
+        r = run_report()
+        r["segments"] = [dict(s, stage="encoder") for s in r["segments"] if s["stage"] == "diarizer-358"]
+        r["status"]["stages"] = [{"stage": "encoder", "compute_units": "cpu_and_ane", "state": "ready"}]
+        r["coreml_passes_by_capacity"] = {"256": 3}
+        if first_increment is not None:
+            r["first_coreml_pass"] = {"t0": 9.0, "t1": 9.1, "before": 105 * MIB,
+                                      "peak": 105 * MIB + first_increment, "increment": first_increment}
+        return r
+
+    def test_an_encoder_first_prediction_is_held_to_the_load_charge(self):
+        # The encoder's load has no warm-up: its first Core ML prediction is
+        # measured on its own and held to load_peak_bytes (30 MiB) with the
+        # 1.25 margin, as a warm-up in the load phase would be.
+        rc, out = self.check(self.encoder_report(24 * MIB))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("| 24.0 |", out)
+        self.assertIn("first encoder prediction 24.0 MiB", out)
+        self.assertFails(self.encoder_report(25 * MIB), "encoder first Core ML prediction +25.0 MiB")
+
+    def test_an_encoder_report_without_its_first_prediction_fails(self):
+        self.assertFails(self.encoder_report(None), "no first_coreml_pass")
+
+    def test_diarizer_reports_need_no_first_prediction(self):
+        rc, out = self.check(run_report())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("first_coreml_pass", out)
 
     def test_a_compile_without_a_generate_before_it_fails(self):
         r = run_report()
