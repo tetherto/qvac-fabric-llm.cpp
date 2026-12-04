@@ -358,8 +358,8 @@ example the 1101-frame one from the `jfk.wav` export example) to use the
 generated encoder. Its memory envelope is validated for the default `all`
 compute units on an M2 and an M4 Max; other units report
 `unsupported(unvalidated_units)` and keep the encoder on ggml. The measured
-envelope is 798 MiB: 384 MiB resident plus a 414 MiB load allowance, set by
-the M4 Max, where the settled footprint grew by up to 307 MiB (in most runs
+envelope is 807 MiB: 393 MiB resident plus a 414 MiB load allowance, set by
+the M4 Max, where the settled footprint grew by up to 314 MiB (in most runs
 more than the fp16 weights) against at most 63 MiB on the M2. See
 [docs/backends.md](docs/backends.md#generated-encoders).
 
