@@ -126,6 +126,15 @@ class Driver(unittest.TestCase):
         self.assertIn("no cold_generate vs Metal comparison", v["errors"])
         self.assertIn("no warm generated vs prebuilt comparison", v["errors"])
 
+    def test_metal_and_cold_runs_alternate(self):
+        order = bench.run_order(bench.ARMS, 2)
+        self.assertEqual(order[:6], [("metal", 0), ("cold_prebuilt", 0), ("cold_generate", 0),
+                                     ("metal", 1), ("cold_prebuilt", 1), ("cold_generate", 1)])
+        self.assertEqual(order[6:], [("time_to_ready", 0)])
+        self.assertEqual(bench.run_order(["metal", "cold_generate"], 2),
+                         [("metal", 0), ("cold_generate", 0), ("metal", 1), ("cold_generate", 1)])
+        self.assertEqual(bench.run_order(["warm"], 3), [])
+
     def test_verdict(self):
         def r(arm, first, stages=None, work=None, errors=()):
             return dict(arm=arm, tag=arm, first_call_ms=first, coreml_stages_ms=stages, work=work or {"a": 1},

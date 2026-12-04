@@ -23,8 +23,11 @@ vocoder, the stages Core ML serves), seed 42, ggml on Metal.
                   the generated sidecars against the exporter's sidecars
                   of the same GGUFs (and Metal)                           N=5
 
-Each cold run waits until ANECompilerService stays below 5 % CPU, uses its own
-codesign identity (scripts/coreml/fresh-host.sh) and deletes it and its e5rt
+The Metal and cold runs alternate round by round (Metal, cold prebuilt, cold
+generated), so a change in the machine's load during the benchmark reaches the
+baseline and the cold arms alike. Each Metal and cold run waits until
+ANECompilerService stays below 5 % CPU; each cold run uses its own codesign
+identity (scripts/coreml/fresh-host.sh) and deletes it and its e5rt
 cache afterwards. Every run records the power source, its
 --coreml-status-json (route and state per stage; a stage disabled for memory
 fails the run, so memory-degrade never makes a Core ML run measure ggml) and
@@ -298,6 +301,16 @@ def verdict_of(summary, rows, expected_counts, arms):
     return verdict
 
 
+def run_order(arms, runs):
+    """The Metal and cold runs, one round at a time (Metal, cold prebuilt, cold
+    generated), so drift in the machine's load over the benchmark reaches the
+    Metal baseline and the cold arms alike; then the time-to-ready runs."""
+    order = [(arm, i) for i in range(runs) for arm in ("metal", "cold_prebuilt", "cold_generate") if arm in arms]
+    if "time_to_ready" in arms:
+        order += [("time_to_ready", i) for i in range(max(1, runs // 2))]
+    return order
+
+
 def check_fixture(fixture):
     """The voice and tokens must be the manifest's pinned workload."""
     manifest = json.loads((SPEECH / "scripts" / "coreml" / "bench-manifest.json").read_text())
@@ -345,36 +358,32 @@ def main():
         print(json.dumps(row), flush=True)
 
     plain = model_dir(a, out, "ggml", prebuilt=False)
-    if "metal" in arms:
-        for i in range(a.runs):
+    for arm, i in run_order(arms, a.runs):
+        wait_compiler_idle()
+        if arm == "metal":
             record("metal", run_bench(a.bench, a, plain, out, f"metal-{i}",
                                       env_extra={"COSYVOICE_COREML_DISABLE": "1"}))
-    for arm in ("cold_prebuilt", "cold_generate", "time_to_ready"):
-        if arm not in arms:
             continue
-        n = small if arm == "time_to_ready" else a.runs
-        for i in range(n):
-            wait_compiler_idle()
-            binary, e5rt = fresh_identity(a.bench, hosts)
-            cache = Path(tempfile.mkdtemp(prefix=f"cosyvoice3-{arm}-cache-", dir=out))
-            extra = ["--coreml-cache-dir", str(cache)]
-            mdir, scratch = plain, None
-            if arm == "cold_prebuilt":
-                scratch = mdir = model_dir(a, out, f"{arm}-{i}", prebuilt=True)
-            else:
-                extra.append("--coreml-ignore-prebuilt")
-            if arm == "time_to_ready":
-                extra += ["--coreml-wait", "construct", "--coreml-prewarm", "all"]
-            try:
-                row = run_bench(binary, a, mdir, out, f"{arm}-{i}", extra)
-                row["cache_bytes"] = tree_bytes(cache)
-                row["e5rt_bytes"] = tree_bytes(e5rt)
-                record(arm, row)
-            finally:
-                drop_identity(binary, hosts)
-                shutil.rmtree(cache, ignore_errors=True)
-                if scratch:
-                    shutil.rmtree(scratch, ignore_errors=True)
+        binary, e5rt = fresh_identity(a.bench, hosts)
+        cache = Path(tempfile.mkdtemp(prefix=f"cosyvoice3-{arm}-cache-", dir=out))
+        extra = ["--coreml-cache-dir", str(cache)]
+        mdir, scratch = plain, None
+        if arm == "cold_prebuilt":
+            scratch = mdir = model_dir(a, out, f"{arm}-{i}", prebuilt=True)
+        else:
+            extra.append("--coreml-ignore-prebuilt")
+        if arm == "time_to_ready":
+            extra += ["--coreml-wait", "construct", "--coreml-prewarm", "all"]
+        try:
+            row = run_bench(binary, a, mdir, out, f"{arm}-{i}", extra)
+            row["cache_bytes"] = tree_bytes(cache)
+            row["e5rt_bytes"] = tree_bytes(e5rt)
+            record(arm, row)
+        finally:
+            drop_identity(binary, hosts)
+            shutil.rmtree(cache, ignore_errors=True)
+            if scratch:
+                shutil.rmtree(scratch, ignore_errors=True)
     if "cached_startup" in arms or "warm" in arms:
         binary, e5rt = fresh_identity(a.bench, hosts)
         cache = Path(tempfile.mkdtemp(prefix="cosyvoice3-primed-cache-", dir=out))
