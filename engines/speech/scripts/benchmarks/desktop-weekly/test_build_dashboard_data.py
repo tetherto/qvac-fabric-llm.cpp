@@ -101,6 +101,12 @@ class WeeklyRowsTest(unittest.TestCase):
         self.assertEqual(row["pins"], "qvac abcdef1234 (2026-11-01), ggml fedcba0987 (2026-11-01)")
         self.assertEqual(row["caveats"], "note parakeet-tdt")
 
+    def test_engine_and_ggml_of_one_checkout_print_one_commit(self):
+        in_tree = dict(self.newer)
+        in_tree["pins"] = dict(self.newer["pins"], ggml=dict(self.newer["pins"]["engine"]))
+        row = build.weekly_row(in_tree, result("cuda", "parakeet-tdt", 12.0), FAMILIES, "2026-11-08")
+        self.assertEqual(row["pins"], "qvac and ggml abcdef1234 (2026-11-01)")
+
     def test_a_cell_measured_under_load_carries_the_flag_a_caveat_and_a_comment(self):
         contended = dict(result("cuda", "parakeet-tdt", 12.0), contended=True, busy_before_pct=35.2)
         row = build.weekly_row(self.newer, contended, FAMILIES, "2026-11-08")
