@@ -158,6 +158,32 @@ jobs:
             --template-dir parakeet/coreml-templates/sortformer-diar-f410 \
             --quant-types q8_0,q4_0 --json template-gates-sortformer.json
 
+      # The EOU encoder's matrices accept every block type ggml reads. Its
+      # twin Q mixes two legacy types (q8_0 and q4_0), then a K-quant and an
+      # IQ type (q4_k and iq4_xs; twin writes no type that needs an
+      # importance matrix to quantise). Each step also fails unless the twin
+      # really held both types.
+      - name: Cross-seed gates, EOU encoder twin Q in q8_0 + q4_0 and in q4_k + iq4_xs
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          for types in q8_0,q4_0 q4_k,iq4_xs; do
+            out="template-gates-eou-${types/,/-}.json"
+            .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py report \
+              --template-dir parakeet/coreml-templates/parakeet-eou-120m-f1301 \
+              --quant-types "$types" --json "$out"
+            python3 - "$out" "$types" <<'PY'
+          import json, sys
+          results, types = json.load(open(sys.argv[1])), sys.argv[2].split(",")
+          held = next((r.get("verified_types", "") for r in results if r.get("twin") == "Q"), "")
+          missing = [t for t in types if f"{t} x" not in held]
+          if missing:
+              sys.exit(f"twin Q holds {held or 'nothing'}: no tensor in {', '.join(missing)}")
+          print(f"twin Q holds {held}")
+          PY
+          done
+
       - name: Generator tripwire (golden.txt)
         run: python3 -B coreml/python/golden.py check --tool "$QVAC_COREML_TOOL"
 
@@ -169,5 +195,6 @@ jobs:
           path: |
             engines/speech/template-gates.json
             engines/speech/template-gates-sortformer.json
+            engines/speech/template-gates-eou-*.json
             engines/speech/template-py.log
           if-no-files-found: ignore
