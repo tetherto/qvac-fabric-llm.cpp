@@ -2243,11 +2243,11 @@ static SidecarRequest encoder_sidecar_request(const char * stage, const std::str
                            minimal, &load_encoder_sidecar, generated, source);
 }
 
-// The model types whose encoder has generation templates (offline CTC,
-// RNN-T and TDT at a fixed capacity, EOU at its streaming window).
+// The model types whose encoder this library has a generation template
+// for: EOU, at its streaming window. Every other model's encoder slot stays
+// prebuilt-only, as before generation, and its GGUF is never probed.
 static bool encoder_template_family(const ParakeetCtcModel & model) {
-    return model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT ||
-           model.model_type == ParakeetModelType::TDT || model.model_type == ParakeetModelType::EOU;
+    return model.model_type == ParakeetModelType::EOU;
 }
 
 // Registers the encoder sidecar slots. Presence-driven and additive, as
