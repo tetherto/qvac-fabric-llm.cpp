@@ -61,16 +61,30 @@ jobs:
     if: needs.authorize.outputs.allowed == 'true'
     # runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
 
-    # upstream pins the test thread counts for its hf-jobs runner only:
     # note: this runner has 8 CPUs, but std::thread::hardware_concurrency reports the cores of the
     #   host (https://github.com/ggml-org/llama.cpp/pull/31439#issuecomment-6683386059)
-    # env:
-    #   TEST_ARG_HARDWARE_CONCURRENCY: 8
-    #   TEST_ARG_PARALLEL_WORKERS: 4
+    # qvac-ubuntu2204-x64 reports 48 cores and shares the machine with other runners.
+    # Pin the tests and the tools to 8, same as upstream. At 48 threads the ggml pool
+    # stalls on a busy host, and a 0.6B model hits the 180 minute limit (PR 671).
+    env:
+      TEST_ARG_HARDWARE_CONCURRENCY: 8
+      TEST_ARG_PARALLEL_WORKERS: 4
     runs-on: qvac-ubuntu2204-x64
     timeout-minutes: 180
 
     steps:
+      # checkout fails with EACCES when it cannot remove a leftover like .ccache/0 (PR 671).
+      # Make our own files writable, and print anything owned by another user.
+      - name: Make the workspace removable
+        shell: bash
+        run: |
+          chmod -R u+rwX . 2>/dev/null || true
+          other=$(find . -mindepth 1 ! -user "$(id -u)" -print -quit 2>/dev/null || true)
+          if [ -n "$other" ]; then
+            echo "::warning::$PWD on $RUNNER_NAME holds entries of another user; checkout fails if it cannot remove them"
+            find . -mindepth 1 ! -user "$(id -u)" -printf '%u:%g %m %p\n' 2>/dev/null | head -n 20 || true
+          fi
+
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
@@ -94,7 +108,7 @@ jobs:
         id: ggml-ci
         run: |
           git lfs install
-          LLAMA_ARG_THREADS=$(nproc) GG_BUILD_HIGH_PERF=1 GG_BUILD_EXTRA_TESTS_0=1 bash ./ci/run.sh ~/results/llama.cpp/$RUNNER_NAME ~/mnt/llama.cpp
+          LLAMA_ARG_THREADS=8 GG_BUILD_HIGH_PERF=1 GG_BUILD_EXTRA_TESTS_0=1 bash ./ci/run.sh ~/results/llama.cpp/$RUNNER_NAME ~/mnt/llama.cpp
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
