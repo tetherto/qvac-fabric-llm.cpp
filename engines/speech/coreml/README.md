@@ -646,6 +646,9 @@ template stay the same: a generator change that alters output must bump
 `GENERATOR_VERSION` (`include/qvac_coreml/recipe.h`). A version or template
 change, a template without a line or a line without a template also fail
 until `golden.py update` is run and `golden.txt` committed.
+The ctest runs `check --skip-palettized`: a template with palettized weights
+(minutes of k-means) must have its line but is not regenerated there; the
+templates CI job's full `check` regenerates it.
 
 ### Toy templates
 
