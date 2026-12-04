@@ -95,10 +95,10 @@ constexpr uint64_t DAC_WEIGHTS = 108316032;                    // weight.bin
 constexpr uint64_t DAC_IO = 2 * 393472;                        // latent, valid and pcm, twice
 constexpr uint64_t DAC_PREPARE = 557 * MIB;                    // generation_peak 216 + 8 + compile_peak 333
 constexpr uint64_t DAC_LOAD = 411 * MIB;                       // load_peak_bytes.all
-constexpr uint64_t DAC_RESIDENT = 411 * MIB;                   // runtime weights + 2 x I/O + workspace
+constexpr uint64_t DAC_RESIDENT = 412 * MIB;                   // runtime weights + 2 x I/O + workspace
 constexpr uint64_t DAC_WORKSPACE = DAC_RESIDENT - DAC_WEIGHTS - DAC_IO;
 constexpr uint64_t DAC_ANE_RESERVE = 1436 * MIB;               // ane_compile_reserve_bytes
-constexpr uint64_t DAC_ENVELOPE = DAC_RESIDENT + DAC_PREPARE;  // margin 1.0: 968 MiB
+constexpr uint64_t DAC_ENVELOPE = DAC_RESIDENT + DAC_PREPARE;  // margin 1.0: 969 MiB
 
 void template_charges(const parler_dac_route & r) {
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__) && TARGET_OS_OSX

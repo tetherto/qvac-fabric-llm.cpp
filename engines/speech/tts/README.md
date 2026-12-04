@@ -202,6 +202,14 @@ its start. The step stays on `cpu_and_gpu` (an explicit `cpu_and_ane` is
 refused when options are resolved) and the decoder on `cpu_and_ane`. See
 [Pocket TTS generated sidecars](docs/pocket-tts.md#generated-sidecars-and-background-loading).
 
+Audio8 uses the same background loader and holds the selected codec backend
+for the entire synthesis or stream. Its embedded 64-frame generation template
+is validated for `compute_units = all` (measured on an M2 and on the M4 Max CI
+runners); fit adds its envelope for a generated codec. `audio8-cli
+--coreml-ignore-prebuilt` measures the generated route on a decoder that ships
+a prebuilt sidecar, and `--coreml-status-json` writes the per-stage timings. See the
+[Audio8 codec options and status](docs/audio8.md#generated-sidecar-and-background-loading).
+
 CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
 CosyVoice3 or prebuilt Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.

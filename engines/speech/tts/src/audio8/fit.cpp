@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,13 @@ FitResult fit_params(const FitOptions & opts) {
         return r;
     }
 
+    try {
+        detail::validate_codec_coreml_options(opts.coreml);
+    } catch (const std::invalid_argument &) {
+        r.reason = "invalid-arguments";
+        return r;
+    }
+
     if (!opts.backends_dir.empty()) {
         ::tts_cpp::detail::set_backends_directory(opts.backends_dir);
     }
@@ -150,7 +158,8 @@ FitResult fit_params(const FitOptions & opts) {
         }
     }
 
-    if (m.decoder.synthesis_on_coreml) {
+    if (detail::codec_plans_prebuilt(opts.codec_decoder_gguf_path, opts.coreml,
+                                     opts.coreml_ignore_prebuilt)) {
         r.reason = "coreml-memory-estimate-unavailable";
         r.report = "Core ML codec memory cannot be projected by the ggml fit estimator.\n";
         return r;
@@ -393,7 +402,15 @@ FitResult fit_params(const FitOptions & opts) {
     if (r.device_shares_host_memory) {
         required = sat_add(required, r.host_bytes);
     }
-    r.fits   = required <= r.device_free_bytes;
+    r.coreml = detail::fit_codec_coreml(
+        opts.codec_decoder_gguf_path, opts.coreml, required,
+        r.device_free_bytes, codec_frames, m.decoder,
+        opts.coreml_ignore_prebuilt);
+    if (r.coreml.disabled_reason != "memory") {
+        required = sat_add(required, r.coreml.bytes);
+    }
+    const auto capacity = detail::codec_fit_capacity(opts.coreml, r.device_free_bytes);
+    r.fits   = required <= capacity;
     r.status = r.fits ? FitStatus::Success : FitStatus::Failure;
     r.reason = r.fits ? "fits" : "does-not-fit";
 
@@ -441,12 +458,20 @@ FitResult fit_params(const FitOptions & opts) {
         std::snprintf(line, sizeof(line), "margin:          %14s\n",
                       fmt_mib(opts.margin_bytes).c_str());
         s += line;
+        if (r.coreml.route != "none" || !r.coreml.disabled_reason.empty()) {
+            s += "Core ML:         " + r.coreml.route + ", " +
+                 fmt_mib(r.coreml.bytes);
+            if (!r.coreml.disabled_reason.empty()) {
+                s += ", disabled (" + r.coreml.disabled_reason + ")";
+            }
+            s += "\n";
+        }
         if (r.fits) {
             std::snprintf(line, sizeof(line), "verdict: FITS (headroom %s)\n",
-                          fmt_mib(r.device_free_bytes - required).c_str());
+                          fmt_mib(capacity - required).c_str());
         } else {
             std::snprintf(line, sizeof(line), "verdict: DOES NOT FIT (short by %s)\n",
-                          fmt_mib(required - r.device_free_bytes).c_str());
+                          fmt_mib(required - capacity).c_str());
         }
         s += line;
         r.report = std::move(s);
