@@ -75,13 +75,16 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             # For all other paths under the context root
             else:
                 # Check if this is a request to a file in whisper.wasm
-                potential_file = os.path.join(DIRECTORY, 'whisper.wasm', actual_path.lstrip('/'))
-                if os.path.exists(potential_file) and not os.path.isdir(potential_file):
+                safe_actual_path = urllib.parse.unquote(actual_path).split('?', 1)[0].split('#', 1)[0]
+                whisper_root = os.path.realpath(os.path.join(DIRECTORY, 'whisper.wasm'))
+                potential_file = os.path.realpath(os.path.join(whisper_root, safe_actual_path.lstrip('/')))
+                if os.path.commonpath([whisper_root, potential_file]) == whisper_root and os.path.exists(potential_file) and not os.path.isdir(potential_file):
                     self.path = '/whisper.wasm' + actual_path
                 else:
                     # Try to resolve the file from the base directory
-                    potential_file = os.path.join(DIRECTORY, actual_path.lstrip('/'))
-                    if os.path.exists(potential_file):
+                    base_root = os.path.realpath(DIRECTORY)
+                    potential_file = os.path.realpath(os.path.join(base_root, safe_actual_path.lstrip('/')))
+                    if os.path.commonpath([base_root, potential_file]) == base_root and os.path.exists(potential_file):
                         self.path = actual_path
 
         # For direct requests to worker files (without context root as these
