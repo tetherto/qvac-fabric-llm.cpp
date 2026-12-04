@@ -1753,6 +1753,7 @@ struct ggml_backend_cuda_context {
     uint64_t mlp_fusion_count = 0;
     uint64_t moe_weighted_reduction_count = 0;
     uint64_t depth_mix_fusion_count = 0;
+    uint64_t fattn_scan_count = 0; // masks read back to find the cells that the queries of a batch can see
     uint64_t fattn_compact_count = 0;
     uint64_t fattn_prefix_count = 0;
     uint64_t fattn_kernel_bias_count = 0;

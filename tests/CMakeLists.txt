@@ -294,6 +294,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build_and_test(test-kv-cells.cpp)
     target_include_directories(test-kv-cells PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-relative-pos.cpp)
+    target_include_directories(test-relative-pos PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kv-cache.cpp)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
