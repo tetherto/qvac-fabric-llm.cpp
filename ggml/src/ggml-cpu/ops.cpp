@@ -1668,7 +1668,7 @@ void ggml_compute_forward_farthest_point_sample(
         for (int point = 0; point < n; ++point) {
             const float * xyz = points + point * 3;
             eligible[point] = xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2] > minimum;
-            nearest[point] = 1.0e10f;
+            nearest[point] = INFINITY;
         }
         indices[0] = 0;
         for (int i = 1; i < samples; ++i) {

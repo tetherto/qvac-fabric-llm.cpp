@@ -3682,7 +3682,9 @@ struct test_farthest_point_sample : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         ggml_tensor * input = ggml_get_tensor(ctx, "points");
         std::vector<float> xyz(ggml_nelements(input));
-        if (points == 6) {
+        if (points == 3) {
+            xyz = {0, 0, 0, 300000, 0, 0, 200000, 0, 0};
+        } else if (points == 6) {
             xyz = {0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0.01f, 0, 0, -2, 0, 0};
         } else {
             std::mt19937 rng(42);
@@ -3697,6 +3699,10 @@ struct test_farthest_point_sample : public test_case {
     }
 
     double err(const float * a, const float * b, size_t n) override {
+        if (points == 3 && n == 2) {
+            const float expected[] = {0, 1};
+            return std::equal(expected, expected + n, a) && std::equal(expected, expected + n, b) ? 0.0 : 1.0;
+        }
         if (points == 6 && n == size_t(samples)) {
             const float expected[] = {0, 2, 1, 5, 3, 2};
             return std::equal(expected, expected + n, a) && std::equal(expected, expected + n, b) ? 0.0 : 1.0;
@@ -19646,6 +19652,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_count_equal_masked(GGML_TYPE_F32, {4,  500, 1, 1}));
     test_cases.emplace_back(new test_count_equal_masked(GGML_TYPE_F32, {4, 5000, 1, 1}));
 
+    test_cases.emplace_back(new test_farthest_point_sample(3, 2, 1));
     test_cases.emplace_back(new test_farthest_point_sample(6, 5, 1));
     test_cases.emplace_back(new test_farthest_point_sample(6, 6, 1));
     test_cases.emplace_back(new test_farthest_point_sample(100, 1, 3));

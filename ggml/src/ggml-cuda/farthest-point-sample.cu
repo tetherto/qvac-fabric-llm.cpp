@@ -40,7 +40,7 @@ __global__ void farthest_point_sample(
         coordinates[i * 3] = x;
         coordinates[i * 3 + 1] = y;
         coordinates[i * 3 + 2] = z;
-        nearest[i] = x*x + y*y + z*z > minimum ? 1.0e10f : -1.0f;
+        nearest[i] = x*x + y*y + z*z > minimum ? INFINITY : -1.0f;
     }
     if (tid == 0) {
         selected = 0;

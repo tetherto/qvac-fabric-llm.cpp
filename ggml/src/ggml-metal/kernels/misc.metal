@@ -17,7 +17,7 @@ kernel void kernel_farthest_point_sample(
 
     for (uint i = tid; i < args.points; i += group_size) {
         float3 xyz(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]);
-        nearest[i] = dot(xyz, xyz) > args.minimum ? 1.0e10f : -1.0f;
+        nearest[i] = dot(xyz, xyz) > args.minimum ? INFINITY : -1.0f;
     }
     if (tid == 0) {
         selected = 0;
