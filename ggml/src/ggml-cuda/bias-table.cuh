@@ -14,6 +14,10 @@ struct ggml_cuda_bias_table_match {
 // index of the SUB that reads the MUL_MAT at node i and forms a bias table with it, or -1; reads no tensor data
 int ggml_cuda_bias_table_find_sub(const ggml_cgraph * cgraph, int i);
 
+// Whether a node between the MUL_MAT at i and its SUB at sub writes into the buffer of an input of the MUL_MAT (an
+// in-place op on it or on a view of it). The MUL_MAT must then stay in front of that node.
+bool ggml_cuda_bias_table_inputs_written(const ggml_cgraph * cgraph, int i, int sub);
+
 // matches the MUL_MAT at node i with the SUB right after it
 bool ggml_cuda_match_bias_table(const ggml_cgraph * cgraph, int i, ggml_cuda_bias_table_match & m);
 
