@@ -1363,12 +1363,12 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<int, webgpu_pipeline> timestep_embedding_pipelines;  // key is fixed, no variants yet
     std::unordered_map<int, webgpu_pipeline> pool1d_pipelines;
     std::unordered_map<int, webgpu_pipeline> pool2d_pipelines;              // key is ggml_op_pool
-    std::unordered_map<int, webgpu_pipeline> opt_step_pipelines;       // key is op
-    std::unordered_map<int, webgpu_pipeline> out_prod_pipelines;       // key is src0 type
+    std::unordered_map<int, webgpu_pipeline> opt_step_pipelines;            // key is op
+    std::unordered_map<int, webgpu_pipeline> out_prod_pipelines;            // key is src0 type
     std::unordered_map<ggml_webgpu_back_pipeline_key, webgpu_pipeline, ggml_webgpu_back_pipeline_key_hash>
-                                             back_pipelines;           // op/inplace/overlap
-    std::unordered_map<int, webgpu_pipeline> repeat_back_pipelines;    // key is fixed, no variants yet
-    std::unordered_map<int, webgpu_pipeline> get_rows_back_pipelines;  // key is fixed, no variants yet
+                                             back_pipelines;                // op/inplace/overlap
+    std::unordered_map<int, webgpu_pipeline> repeat_back_pipelines;         // key is fixed, no variants yet
+    std::unordered_map<int, webgpu_pipeline> get_rows_back_pipelines;       // key is fixed, no variants yet
     std::unordered_map<ggml_webgpu_row_norm_pipeline_key, webgpu_pipeline, ggml_webgpu_row_norm_pipeline_key_hash>
         row_norm_pipelines;                                                 // op/inplace
 
