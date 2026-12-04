@@ -1580,6 +1580,11 @@ int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
+    // A repeated expert id gets the same rank in quantize_mmq_few_id_q8_1, so one row is never written.
+    // Only use few-row MMQ when each token picks one expert. MMQ and MMVQ handle the rest.
+    if (ids && ids->ne[0] > 1) {
+        return false;
+    }
     const int64_t ncols     = ids ? ids->ne[1] : src1->ne[1];
     const int     min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr);
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
