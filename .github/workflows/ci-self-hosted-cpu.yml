@@ -69,8 +69,19 @@ jobs:
     #   TEST_ARG_PARALLEL_WORKERS: 4
     runs-on: qvac-ubuntu2204-x64
     timeout-minutes: 180
+    env:
+      RECLAIM_IMAGE: busybox:1.37
 
     steps:
+      - name: Reclaim workspace ownership
+        shell: bash
+        run: |
+          foreign=$(find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print -quit 2>/dev/null || true)
+          if [ -z "$foreign" ]; then
+            exit 0
+          fi
+          docker run --rm -v "$GITHUB_WORKSPACE:/workspace" "$RECLAIM_IMAGE" chown -R "$(id -u):$(id -g)" /workspace
+
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
