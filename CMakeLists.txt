@@ -64,6 +64,7 @@ endif()
 option(LLAMA_USE_SYSTEM_GGML "Use system libggml" OFF)
 option(BUILD_LLAMA "Build, install LLAMA package artifacts as well." ON)
 option(FABRIC_BUILD_SPEECH "fabric: build the speech engines (engines/speech/) against the in-tree ggml" OFF)
+option(FABRIC_BUILD_TRANSLATION "fabric: build the translation engines (engines/translation/) against the shared ggml" OFF)
 set(FABRIC_SPEECH_COREML_OPTIONS WHISPER_COREML PARAKEET_COREML TTS_CPP_COREML AUDIOGEN_COREML AUDIOGEN_MINIMAX_COREML)
 
 function(fabric_speech_coreml_requested result)
@@ -271,6 +272,13 @@ if (FABRIC_BUILD_SPEECH)
         enable_testing()
     endif()
     add_subdirectory(engines/speech)
+endif()
+
+if (FABRIC_BUILD_TRANSLATION)
+    if (LLAMA_BUILD_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/translation)
 endif()
 
 #
