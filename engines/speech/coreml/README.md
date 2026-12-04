@@ -481,9 +481,9 @@ script).
    coremltools' k-means in parallel: every `OpPalettizerConfig` it makes
    defaults to `QVAC_COREML_KMEANS_WORKERS` worker processes (default: the
    host's cores, at most 8). coremltools clusters each channel group on its
-   own, so the package is the same as in one process; a 0.6B encoder's
-   palettization takes minutes instead of half an hour. `extract` and `real`
-   run the exporter the same way.
+   own, so the package is the same as in one process; only the run time
+   changes (about half an hour of k-means for a 0.6B encoder in one
+   process). `extract` and `real` run the exporter the same way.
 
    On a production GGUF the same comparison is the real-weights gate:
 
