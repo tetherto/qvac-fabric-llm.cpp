@@ -23,6 +23,12 @@ struct server_spec_n_auto {
     std::vector<double>  t_samples; // [n_rows_max + 1][t_window]
     std::vector<int32_t> n_timed;   // [n_rows_max + 1]
 
+    // the same per (generating slots, k), which the picks read first: a row count alone mixes steps of other shapes,
+    // e.g. one slot with an 8-token draft and 4 slots with 1-token drafts (4 drafter blocks, other experts), so a slot
+    // left alone at the end of a run read the 4-slot time for its long drafts and fell back to no draft
+    std::vector<double>  t_samples_gk; // [n_seq][n_max + 1][t_window]
+    std::vector<int32_t> n_timed_gk;   // [n_seq][n_max + 1]
+
     // per n_gen: steps taken (for the probe) and the last k picked
     std::vector<int64_t> n_steps;
     std::vector<int32_t> k_last;
@@ -46,6 +52,8 @@ struct server_spec_n_auto {
         n_rows_max = n_seq * (n_max + 1);
         t_samples    .assign((size_t) (n_rows_max + 1) * t_window, 0.0);
         n_timed      .assign((size_t) (n_rows_max + 1), 0);
+        t_samples_gk .assign((size_t) n_seq * (n_max + 1) * t_window, 0.0);
+        n_timed_gk   .assign((size_t) n_seq * (n_max + 1), 0);
         n_steps      .assign(n_seq, 0);
         k_last       .assign(n_seq, -1);
         n_reached    .assign(n_max, 0.0);
@@ -74,6 +82,27 @@ struct server_spec_n_auto {
             t = t > 0.0 ? std::min(t, ts) : ts;
         }
         return t;
+    }
+
+    // 0 if not measured
+    double t_meas_gk(int32_t n_gen, int32_t k) const {
+        if (n_gen < 1 || n_gen > n_seq || k < 0 || k > n_max) {
+            return 0.0;
+        }
+        const size_t  i = (size_t) (n_gen - 1) * (n_max + 1) + k;
+        const int32_t n = std::min(n_timed_gk[i] - 1, t_window);
+        double t = 0.0;
+        for (int32_t s = 0; s < n; ++s) {
+            const double ts = t_samples_gk[i * t_window + s];
+            t = t > 0.0 ? std::min(t, ts) : ts;
+        }
+        return t;
+    }
+
+    // the step time of k on n_gen slots, else the row-count estimate
+    double t_est_gk(int32_t n_gen, int32_t k) const {
+        const double t = t_meas_gk(n_gen, k);
+        return t > 0.0 ? t : t_est(n_gen * (k + 1));
     }
 
     // unmeasured: the time of the nearest measured step with fewer rows (optimistic, so that it gets tried once)
@@ -113,8 +142,9 @@ struct server_spec_n_auto {
             return 0;
         }
 
+        // a k not yet timed on this many slots is tried (twice: the first step of a shape is not timed)
         for (int32_t k = 0; k <= n_max; ++k) {
-            if (allowed(k) && t_est(n_gen * (k + 1)) <= 0.0) {
+            if (allowed(k) && t_meas_gk(n_gen, k) <= 0.0) {
                 return k;
             }
         }
@@ -125,7 +155,7 @@ struct server_spec_n_auto {
             if (!allowed(k)) {
                 continue;
             }
-            const double r = len(seqs, k) / t_est(n_gen * (k + 1));
+            const double r = len(seqs, k) / t_est_gk(n_gen, k);
             if (r > r_best) {
                 r_best = r;
                 k_best = k;
@@ -134,12 +164,12 @@ struct server_spec_n_auto {
 
         // steps in the same row tiles cost about the same, do not flip between them on noise
         int32_t & k_prev = k_last[n_gen - 1];
-        if (k_prev >= 0 && k_prev != k_best && len(seqs, k_prev) / t_est(n_gen * (k_prev + 1)) >= r_keep * r_best) {
+        if (k_prev >= 0 && k_prev != k_best && len(seqs, k_prev) / t_est_gk(n_gen, k_prev) >= r_keep * r_best) {
             k_best = k_prev;
         }
         if (k_best != k_prev) {
             SRV_INF("draft length for %d generating slots: %d (%.2f tokens per step in %.1f ms)\n",
-                    n_gen, k_best, len(seqs, k_best), 1e3 * t_est(n_gen * (k_best + 1)));
+                    n_gen, k_best, len(seqs, k_best), 1e3 * t_est_gk(n_gen, k_best));
             k_prev = k_best;
         }
 
@@ -157,10 +187,16 @@ struct server_spec_n_auto {
         return k_best;
     }
 
-    // rows: the rows of a step that ran exactly the picked k on every generating slot
-    void observe_step(int32_t rows, double t) {
+    // rows: the rows of a step that ran exactly the picked k on every generating slot, n_gen of them (0: unknown)
+    void observe_step(int32_t rows, double t, int32_t n_gen = 0) {
         if (rows < 1 || rows > n_rows_max) {
             return;
+        }
+        if (n_gen >= 1 && n_gen <= n_seq && rows % n_gen == 0 && rows / n_gen - 1 <= n_max) {
+            const size_t i = (size_t) (n_gen - 1) * (n_max + 1) + (rows / n_gen - 1);
+            if (n_timed_gk[i]++ > 0) {
+                t_samples_gk[i * t_window + (n_timed_gk[i] - 2) % t_window] = t;
+            }
         }
         if (n_timed[rows]++ == 0) {
             return;

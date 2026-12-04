@@ -24,11 +24,11 @@ static std::vector<int32_t> seqs_of(int32_t n_gen) {
     return seqs;
 }
 
-// the first sample of a row count is dropped
+// the first sample of a row count is dropped (steps of one slot)
 static void time_rows(server_spec_n_auto & sa, int32_t rows, double t) {
-    sa.observe_step(rows, t);
+    sa.observe_step(rows, t, 1);
     if (sa.n_timed[rows] == 1) {
-        sa.observe_step(rows, t);
+        sa.observe_step(rows, t, 1);
     }
 }
 
@@ -48,7 +48,7 @@ static std::map<int32_t, int32_t> simulate(server_spec_n_auto & sa, int32_t n_ge
         }
         const int32_t k = k_pick < n_min ? 0 : k_pick;
         if (k == k_pick) {
-            sa.observe_step(n_gen * (k + 1), t_m3(n_gen * (k + 1)));
+            sa.observe_step(n_gen * (k + 1), t_m3(n_gen * (k + 1)), n_gen);
         }
         for (const int32_t seq : seqs) {
             int32_t n_acc = 0;
@@ -83,11 +83,11 @@ static bool check_first_pick() {
     if (sa.pick(seqs) != 0) {
         return false;
     }
-    sa.observe_step(1, 0.025);
+    sa.observe_step(1, 0.025, 1);
     if (sa.t_meas(1) != 0.0 || sa.pick(seqs) != 0) {
         return false;
     }
-    sa.observe_step(1, 0.025);
+    sa.observe_step(1, 0.025, 1);
     return sa.t_meas(1) == 0.025;
 }
 
@@ -159,7 +159,7 @@ static bool check_hysteresis() {
     if (sa.pick(seqs) != 1) {
         return false;
     }
-    sa.observe_step(3, 0.033); // 53.0
+    sa.observe_step(3, 0.033, 1); // 53.0
     return sa.pick(seqs) == 2;
 }
 
@@ -177,6 +177,24 @@ static bool check_reset_seq() {
     }
     sa.reset_seq(0);
     return std::fabs(sa.p_accept(0, 0) - p_all) < 1e-12 && sa.p_accept(1, 0) > p_all;
+}
+
+// a slot left alone reads the times of its own shape: 8 rows of 4 slots with 1-token drafts (4 drafter blocks) are slower
+// than 8 rows of one slot with a 7-token draft, and the row count alone would pick no draft
+static bool check_shape() {
+    server_spec_n_auto sa;
+    sa.init(4, 7, 0);
+    const auto seqs = seqs_of(1);
+    for (int32_t k = 0; k <= 7; ++k) {
+        for (int32_t i = 0; i < 2; ++i) {
+            sa.observe_step(k + 1, k == 0 ? 0.010 : k == 7 ? 0.018 : 0.030, 1);
+        }
+    }
+    for (int32_t i = 0; i < 5; ++i) {
+        sa.observe_step(8, 0.050, 4);
+    }
+    // prior acceptance 0.5 per position: k = 7 gives 1.99 tokens in 18 ms against 1 in 10 ms
+    return sa.t_meas(8) == 0.050 && sa.t_meas_gk(1, 7) == 0.018 && sa.pick(seqs) == 7;
 }
 
 // on the M3 cost model with p = 0.7 per position: 7 drafts for one slot, 1 for four, 0 or 1 for eight (within 5%)
@@ -210,6 +228,7 @@ int main() {
         { check_n_min,        "drafts shorter than n_min are never picked" },
         { check_hysteresis,   "the last k stays within r_keep of the best" },
         { check_reset_seq,    "a new task drops the slot's acceptance" },
+        { check_shape,        "a (slots, k) time wins over the row count's" },
         { check_converges,    "converges on the M3 cost model" },
     };
 
