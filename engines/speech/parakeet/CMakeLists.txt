@@ -2528,7 +2528,10 @@ if (PARAKEET_BUILD_TESTS)
         # empty cache and fails unless the encoder stage was generated into it:
         #   - the stream-window gate on the 160 s sample;
         #   - the same gate on the pinned WER clip (jfk.wav) played three times
-        #     with its reference transcript three times.
+        #     with its reference transcript three times;
+        #   - fit: the generated encoder's charge through fit_params, fit-stable
+        #     with an empty and a full cache and with fresh and stale hints, and
+        #     the memory-degrade of an Engine near the budget.
         if (PARAKEET_COREML AND _qvp_gen_eou_gguf)
             set(_qvp_gen_cache_root "${CMAKE_CURRENT_BINARY_DIR}/coreml-generated-encoder-cache")
             set(_qvp_gen_eou_template parakeet-eou-120m-f1301)
@@ -2551,6 +2554,20 @@ if (PARAKEET_BUILD_TESTS)
                     LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400
                     ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gate_cache}")
             endforeach()
+
+            add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
+            target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
+            target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
+                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+            # The expected charge is recomputed from the embedded template's memory section.
+            target_compile_definitions(test-fit-coreml-generated-encoder PRIVATE
+                PARAKEET_TEST_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
+            parakeet_apply_ccache(test-fit-coreml-generated-encoder)
+            add_test(NAME test-fit-coreml-generated-eou-encoder
+                COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_eou_gguf}"
+                        "${_qvp_gen_cache_root}/eou-fit" ${_qvp_gen_eou_template})
+            set_tests_properties(test-fit-coreml-generated-eou-encoder PROPERTIES
+                LABELS "fixture;coreml;coreml-generated" TIMEOUT 1800)
         endif()
 
         add_executable(test-diarize-coreml-short-parity

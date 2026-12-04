@@ -422,7 +422,8 @@ jobs:
             --require test-sortformer-diarizer-coreml-source \
             --require test-sortformer-diarizer-coreml-require \
             --require test-parakeet-coreml-stream-window-gate-generated-eou \
-            --require test-parakeet-coreml-stream-wer-generated-eou
+            --require test-parakeet-coreml-stream-wer-generated-eou \
+            --require test-fit-coreml-generated-eou-encoder
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on
       # the staged GGUF dequantised by ggml against the C++ generator on the
