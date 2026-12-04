@@ -344,10 +344,11 @@ The generated Sortformer v2.1 capacity's measured envelope is 259 MiB: 137 MiB
 resident plus a 122 MiB preparation allowance. Its stage constants retain the
 25% measurement margin, including the latest M4 Max CI runs.
 
-The EOU encoder is the only generated encoder. An offline CTC, RNN-T or TDT
-GGUF with no adjacent bundle reports `no_template` for its encoder and runs it
-on ggml: a full fp16 0.6B or 1.1B encoder does not place on the Neural Engine,
-so those families need compressed weights before they are generated.
+The EOU encoder is the only generated encoder. The encoder of an offline CTC,
+RNN-T or TDT GGUF is not probed for a template and, with no adjacent bundle,
+runs on ggml as before: a full fp16 0.6B or 1.1B encoder does not place on the
+Neural Engine, so those families need compressed weights before they are
+generated.
 
 The EOU encoder template's capacity is the window of a default EOU stream
 (10 s left context, 1 s chunk, 2 s lookahead: 1301 mel frames), so every
@@ -360,8 +361,13 @@ compute units on an M2 and an M4 Max; other units report
 `unsupported(unvalidated_units)` and keep the encoder on ggml. The measured
 envelope is 807 MiB: 393 MiB resident plus a 414 MiB load allowance, set by
 the M4 Max, where the settled footprint grew by up to 314 MiB (in most runs
-more than the fp16 weights) against at most 63 MiB on the M2. See
-[docs/backends.md](docs/backends.md#generated-encoders).
+more than the fp16 weights) against at most 63 MiB on the M2. The template
+matches only the EOU geometry it was traced from and refuses a GGUF that
+holds an optional encoder bias its graph has not (`no_template`); its
+matrices may use any block type ggml reads, including every IQ type. See
+[docs/backends.md](docs/backends.md#generated-encoders), and
+[docs/testing.md](docs/testing.md#generated-core-ml-encoder) for the device
+tests (`PARAKEET_TEST_GENERATED_ENCODER_GGUFS`).
 
 ## Backend selection
 

@@ -101,8 +101,8 @@
 #include "encoder_route.h"
 #include "long_form.h"
 #include "parakeet/streaming.h"
-#include "streaming_defaults.h"
 #include "qvac_coreml/generation.h"
+#include "streaming_defaults.h"
 
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "ggml.h"
