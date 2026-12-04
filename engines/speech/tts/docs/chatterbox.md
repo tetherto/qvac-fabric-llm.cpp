@@ -118,7 +118,8 @@ included), for the compute units the templates' memory was validated for
 A prebuilt sidecar next to the GGUF still wins, stage by stage. A stage whose
 template matches but which cannot generate stays on ggml and says why in the
 status and in the request groups' `skipped_route_none`: `unsupported(os)`
-below macOS 15.7, `unsupported(unvalidated_units)` for other compute units
+below macOS 15.7 (`generation.supported` is then false, reason `os`),
+`unsupported(unvalidated_units)` for other compute units
 (`all`, `cpu_and_gpu`, `cpu_only`; `generation.reason` is then
 `unvalidated_units` when no stage generates), `no_template` when the GGUF
 differs from the template (for instance another `s3gen.layer_norm_eps`,
@@ -145,21 +146,34 @@ generated sidecar equals the exporter's byte for byte, except those tables,
 which differ by at most one fp16 ulp. Generation reads only the file the ggml
 S3Gen streamed its weights from: the loader reads every weight through one
 descriptor, and a GGUF replaced after that load fails the stages with
-`source_changed` (they stay on ggml). A set of generated sidecars is bound to
-the process's latest S3Gen load through its path (a symlink retargeted later
-keeps the file that was loaded): the `Engine` makes it after its preload,
-`tts-cli` right after its S3Gen load (its construction group, and with
-`--coreml-wait construct` the wait, follow that load, also for
-`--tokens-file` without a T3), and a direct `s3gen_synthesize_to_wav` caller
-gets a new set once the path is loaded again from other weights. After a
-failed S3Gen load the generated stages fail at once instead of waiting.
+`source_changed` (they stay on ggml). A set of generated sidecars, or one
+whose templates refused the GGUF, is planned from one snapshot of the
+process's latest S3Gen load through its path and bound to it: the templates
+are matched against, and generated from, the file that load streamed (a
+symlink retargeted later keeps it; the path itself only names adjacent
+sidecars). The `Engine` makes its set after its preload, `tts-cli` right
+after its S3Gen load (its construction group, and with `--coreml-wait
+construct` the wait, follow that load, also for `--tokens-file` without a
+T3), and a direct `s3gen_synthesize_to_wav` caller gets a new set once the
+path is loaded again from other weights (a GGUF the templates refused, then
+replaced by one they match, generates from then on). Each S3Gen call also
+checks the weights its generated models were made from against the model it
+renders with: when the path was reloaded from other weights since its set was
+made (an `Engine` whose GGUF was replaced while another `Engine` held the
+one-entry S3Gen cache), those stages run on ggml. After a failed S3Gen load
+the generated stages fail at once instead of waiting. Every generated slot
+takes the artifact the cache already holds before its first request (in the
+construction group, a prediction or a call's demand), so a call's bounded
+wait reads its warm hint at once.
 
 A Core ML load error is transient, with the framework's error domain and code
 (an interrupted XPC connection or a memory shortage must not count against a
 valid artifact; only the same failure in another process makes it
-deterministic); only a model whose inputs, outputs or state this engine cannot
-use is rejected, which quarantines a generated artifact and regenerates it
-once.
+deterministic); only a model whose declared inputs, outputs or state this
+engine cannot bind is rejected, which quarantines a generated artifact and
+regenerates it once. A loaded model whose feature or state buffers Core ML
+cannot allocate is a transient memory shortage, never a rejection: the
+artifact stays published.
 
 The seven widths are the exporter's default and the prebuilt set: three
 widths compile about 2.5 times faster, but long Multilingual sentences then
@@ -417,9 +431,16 @@ initial noise that its Core ML integration keeps (`[80, 1536]` float32). With
 Engine resolves `use = off` (`coreml.disabled_reason` is `memory`); without a
 generated route the budget leaves today's ggml verdict alone. The Engine
 measures fit for this only on a generated route with a budget, after its
-backend configuration. `chatterbox-fit-params` takes the same `--coreml-*`
-options as `tts-cli` (`--coreml-memory-budget-mib` too) and its JSON reports
-`coreml` (route, fits, bytes, validated, disabledReason) and `ggmlOnly`. The
+backend configuration. `tts-cli --coreml-memory-budget-mib` applies the same
+decision before any sidecar slot is made: with `--model` on fit's T3 and
+S3Gen projection, and on speech tokens alone (`--s3gen-gguf` with
+`--tokens-file`) on the projection of that one S3Gen call on the S3Gen
+backend; a degraded run prints `memory-degrade` and every stage runs on
+ggml. `chatterbox-fit-params` takes the same `--coreml-*` options as
+`tts-cli` and its JSON reports `coreml` (route, fits, bytes, validated,
+disabledReason) and `ggmlOnly`; on an error (status 2, for instance
+`coreml-memory-estimate-unavailable`) neither was assessed and both `fits`
+are `null`. The
 verdict depends only on the sidecars' presence, the templates' match and the
 options, never on what has loaded or been generated, so it is the same before
 and after the first load. `FitOptions::coreml.use = off` or

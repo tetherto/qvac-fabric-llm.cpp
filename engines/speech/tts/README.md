@@ -228,7 +228,9 @@ Generated Pocket TTS sidecars are projected the same way: both resident parts pl
 Generated Chatterbox S3Gen sidecars are projected the same way: every stage's resident part (CFM
 three weight copies, seven with `prewarm: all`) plus the largest transient, 1054 MiB for Turbo and
 1029 MiB for Multilingual on `cpu_and_ane` (1.25 times the largest values measured on an M2 and on
-the M4 Max CI runner); see [Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars). `pocket-cli
+the M4 Max CI runner); see [Chatterbox generated sidecars](docs/chatterbox.md#generated-sidecars). With a
+memory budget (`coreml.memory_budget_bytes`, `tts-cli --coreml-memory-budget-mib`) that only the ggml
+projection fits, the `Engine` and `tts-cli` (also on `--tokens-file` alone) run every S3Gen stage on ggml. `pocket-cli
 --coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
 feedback on macOS 15 and 26; see [CosyVoice3 Core ML](docs/cosyvoice3.md#core-ml-sidecars).
