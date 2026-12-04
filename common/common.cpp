@@ -1317,6 +1317,26 @@ static bool common_use_argmax_samplers(const common_params & params) {
 
 common_init_result::common_init_result() : pimpl(new impl{}) {}
 
+static void common_apply_op_offload_default(const common_params & params, const llama_model * model,
+                                            llama_context_params & cparams) {
+    if (!cparams.op_offload || params.op_offload_explicit || params.n_gpu_layers == 0 ||
+            llama_model_n_devices(model) != 1) {
+        return;
+    }
+
+    const auto reg = ggml_backend_dev_backend_reg(llama_model_get_device(model, 0));
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "HTP") != 0) {
+        return;
+    }
+
+    char arch[32];
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+            std::strcmp(arch, "inkling2_loop") == 0) {
+        cparams.op_offload = false;
+        COM_INF("%s", "disabling automatic host operation offload for Inkling 2 Mini on Hexagon\n");
+    }
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
@@ -1342,6 +1362,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (model_only) {
         return;
     }
+
+    common_apply_op_offload_default(params, model, cparams);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -1682,6 +1704,7 @@ common_init_result_ptr common_init_from_model_and_params(llama_model * model, co
     pimpl->model.reset(model);
 
     auto cparams = common_context_params_to_llama(params);
+    common_apply_op_offload_default(params, model, cparams);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     for (auto & la : params.lora_adapters) {
