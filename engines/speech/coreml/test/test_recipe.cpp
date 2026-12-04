@@ -1682,6 +1682,38 @@ void case_match() {
     m = with({TT{"a", T_F32, {2, 3}, six}},
              {{"general.architecture", "str", "toy"}, {"toy.n", "f32", 7.0}, {"toy.rates", "arr_u32", json::array({8, 4})}});
     CHECK(!m.ok && m.reason.find("not u32") != std::string::npos);  // value equal, declared type differs
+
+    // match.absent_tensors: optional tensors the traced graph folded to a
+    // constant (a bias it never had). A GGUF holding one does not match.
+    TemplateSpec folded = toy_spec();
+    folded.id = "toy-folded";
+    folded.match["absent_tensors"] = {"a.bias", "c.bias"};
+    auto f = make_template(td / "folded", folded);
+    CHECK(f->info().match_absent_tensors == std::vector<std::string>({"a.bias", "c.bias"}));
+    auto with_folded = [&](std::vector<TT> tt) {
+        MemSource s(std::move(tt), meta);
+        return recipe::match(*f, s);
+    };
+    CHECK(with_folded({TT{"a", T_F32, {2, 3}, six}}).ok);
+    m = with_folded({TT{"a", T_F32, {2, 3}, six}, TT{"a.bias", T_F32, {3}, {0.0f, 0.0f, 0.0f}}});
+    CHECK_MSG(!m.ok && m.reason.find("tensor a.bias is present") != std::string::npos, m.reason);
+    m = with_folded({TT{"a", T_F32, {2, 3}, six}, TT{"c.bias", T_F32, {1}, {0.5f}}});
+    CHECK_MSG(!m.ok && m.reason.find("c.bias") != std::string::npos, m.reason);
+    // A name the recipe reads cannot also be required absent, and every entry is a name.
+    for (const json & bad : {json::array({"a"}), json::array({1}), json("a.bias")}) {
+        TemplateSpec s = toy_spec();
+        s.id = "toy-bad-absent";
+        s.match["absent_tensors"] = bad;
+        const std::string dir = td / "bad-absent";
+        fs::remove_all(dir);
+        bool threw = false;
+        try {
+            make_template(dir, s);
+        } catch (const std::exception & e) {
+            threw = std::string(e.what()).find("absent_tensors") != std::string::npos;
+        }
+        CHECK_MSG(threw, "match.absent_tensors " + bad.dump() + " is refused");
+    }
 }
 
 // ---- template names --------------------------------------------------------------------------

@@ -1329,6 +1329,14 @@ void Template::init(bool hash_files) {
             if (!m->is_object()) throw std::runtime_error("template.json: match.metadata must be an object");
             info_.match_metadata_json = m->dump();
         }
+        if (auto a = it->find("absent_tensors"); a != it->end()) {
+            const char * what = "template.json: match.absent_tensors must be an array of tensor names";
+            if (!a->is_array()) throw std::runtime_error(what);
+            for (const auto & n : *a) {
+                if (!n.is_string() || n.get<std::string>().empty()) throw std::runtime_error(what);
+                info_.match_absent_tensors.push_back(n.get<std::string>());
+            }
+        }
     }
     if (auto it = j.find("names"); it != j.end()) {
         auto pair_of = [](const nlohmann::json & v, const char * what) {
@@ -1448,6 +1456,14 @@ void Template::init(bool hash_files) {
     if (info_.weight_bin_size != recipe_.weight_bin_size) {
         throw std::runtime_error("template.json weight_bin_size differs from the recipe's");
     }
+    for (const std::string & name : info_.match_absent_tensors) {
+        for (const Source & s : recipe_.sources) {
+            if (s.name == name) {
+                throw std::runtime_error("template.json: match.absent_tensors names " + name +
+                                         ", a tensor the recipe reads");
+            }
+        }
+    }
     if (to_hex(spec->sha256) != recipe_.spec_sha256) {
         throw std::runtime_error("model.mlmodel sha256 differs from the recipe's spec_sha256");
     }
@@ -1498,6 +1514,14 @@ MatchResult match(const Template & t, const TensorSource & src) {
             m.reason = "tensor " + s.name + " has ne [" + std::to_string(ti->ne[0]) + "," + std::to_string(ti->ne[1]) +
                        "," + std::to_string(ti->ne[2]) + "," + std::to_string(ti->ne[3]) + "], the recipe needs " +
                        shape_str(s.shape) + " (numpy order)";
+            return m;
+        }
+    }
+    // Optional weights the traced graph folded to a constant (a bias it never
+    // had): generating from a GGUF that holds one would drop it silently.
+    for (const std::string & name : info.match_absent_tensors) {
+        if (src.tensor(name) != nullptr) {
+            m.reason = "tensor " + name + " is present: the template's graph has no such weight";
             return m;
         }
     }

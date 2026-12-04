@@ -698,6 +698,25 @@ if (PARAKEET_BUILD_TESTS)
         set(_qvp_gen_eou_gguf "${CMAKE_MATCH_2}")
     endforeach()
 
+    # The EOU encoder template matches the GGUFs its traced graph computes
+    # (the reference geometry, mixed q8_0 / q4_0 matrices, the registry's
+    # recorded subsampling_freq_bins) and refuses another model type, layer
+    # count or a GGUF holding an optional encoder bias the graph has not; its
+    # matrix sources accept every block type ggml reads. With the staged EOU
+    # GGUF, that file matches. No skip path.
+    if (TARGET qvac-coreml-tool AND Python3_Interpreter_FOUND)
+        set(_qvp_eou_match_args --tool $<TARGET_FILE:qvac-coreml-tool>
+            --template-dir "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-eou-120m-f1301")
+        if (_qvp_gen_eou_gguf)
+            list(APPEND _qvp_eou_match_args --gguf "${_qvp_gen_eou_gguf}")
+        endif()
+        add_test(NAME test-parakeet-eou-encoder-template-match
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_eou_encoder_template_match.py"
+                    ${_qvp_eou_match_args})
+        set_tests_properties(test-parakeet-eou-encoder-template-match PROPERTIES
+            LABELS "unit;coreml-runtime" TIMEOUT 600)
+    endif()
+
     # Helper: register a built test target with CTest. Same shape as
     # the standard llama-style `llama_test()` macro: every harness
     # ends up surfaced via `ctest` against the build dir, with labels
