@@ -984,6 +984,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.output_argmax != other.cparams.output_argmax) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1026,6 +1030,7 @@ public:
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_argmax()      const { return t_argmax; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1067,6 +1072,7 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_argmax      = nullptr; // I32 [n_outputs] arg-max of each logits row (cparams.output_argmax)
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1620,6 +1626,9 @@ struct llm_graph_context {
     //
 
     void build_logits() const;
+
+    // the arg-max of each logits row, with cparams.output_argmax
+    void build_argmax() const;
 
     //
     // sampling (backend sampling)

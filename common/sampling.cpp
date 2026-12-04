@@ -6,6 +6,7 @@
 #include "reasoning-budget.h"
 
 #include "ggml.h"
+#include "../src/llama-ext.h" // staging API: llama_get_argmax_ith
 
 #include <algorithm>
 #include <cctype>
@@ -213,7 +214,11 @@ struct common_sampler {
 
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
 
-        const llama_token id = argmax_unique(logits, n_vocab);
+        // the arg-max the backend computed with the logits (llama_set_output_argmax), else a pass over the row here
+        // (which also defers ties and NaN rows to the chain)
+        const int32_t id_backend = llama_get_argmax_ith(ctx, idx);
+
+        const llama_token id = id_backend >= 0 && id_backend < n_vocab ? id_backend : argmax_unique(logits, n_vocab);
         if (id < 0 || std::find(greedy_lowered.begin(), greedy_lowered.end(), id) != greedy_lowered.end()) {
             return LLAMA_TOKEN_NULL;
         }

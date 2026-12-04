@@ -1353,6 +1353,21 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+int32_t llama_context::get_argmax_ith(int32_t i) {
+    if (!output_argmax_ok) {
+        return -1;
+    }
+
+    output_reorder();
+
+    try {
+        const int64_t j = output_resolve_row(i);
+        return j < (int64_t) output_argmax.size() ? output_argmax[j] : -1;
+    } catch (const std::exception &) {
+        return -1;
+    }
+}
+
 float * llama_context::get_embeddings() {
     output_reorder();
 
@@ -1729,6 +1744,13 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
         }
     }
     return nullptr;
+}
+
+void llama_context::set_output_argmax(bool value) {
+    if (cparams.output_argmax != value) {
+        cparams.output_argmax = value;
+        sched_need_reserve    = true;
+    }
 }
 
 bool llama_context::set_draft_vocab(const int32_t * ranges, int32_t n_ranges) {
@@ -2784,6 +2806,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
+    // the arg-max of each output row, filled by the ubatches below
+    output_argmax_ok = cparams.output_argmax && n_outputs_all > 0;
+    if (output_argmax_ok && output_argmax.size() < (size_t) n_outputs_all) {
+        // no copy of an earlier batch is still in flight into the buffer
+        synchronize();
+        output_argmax.resize(n_outputs_all);
+    }
+
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -2905,6 +2935,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+            }
+        }
+
+        // extract the arg-max of the logits rows
+        if (output_argmax_ok && n_outputs > 0) {
+            ggml_tensor * t_argmax = res->get_argmax();
+            if (t_argmax && t_argmax->ne[0] == n_outputs && n_outputs_prev + n_outputs <= (int64_t) output_argmax.size()) {
+                ggml_backend_t backend_am = ggml_backend_sched_get_tensor_backend(get_sched_ubatch(), t_argmax);
+                GGML_ASSERT(backend_am != nullptr);
+                ggml_backend_tensor_get_async(backend_am, t_argmax, output_argmax.data() + n_outputs_prev, 0, n_outputs*sizeof(int32_t));
+            } else {
+                output_argmax_ok = false;
             }
         }
 
@@ -3354,6 +3396,10 @@ void llama_context::output_reorder() {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
+        }
+
+        if (output_argmax_ok) {
+            std::swap(output_argmax[i0], output_argmax[i1]);
         }
 
         if (embd.size > 0) {
@@ -5651,6 +5697,16 @@ void llama_set_embeddings_layer_inp_pos_min(llama_context * ctx, llama_seq_id se
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_output_argmax(llama_context * ctx, bool value) {
+    ctx->set_output_argmax(value);
+}
+
+int32_t llama_get_argmax_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_argmax_ith(i);
 }
 
 bool llama_set_draft_vocab(llama_context * ctx, const int32_t * ranges, int32_t n_ranges) {

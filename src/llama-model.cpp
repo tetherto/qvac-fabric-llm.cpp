@@ -3892,6 +3892,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add the LM head (if the context outputs logits)
     llm->build_logits();
 
+    // the arg-max of each logits row (if the context asks for it)
+    llm->build_argmax();
+
     // add backend sampling layers (if any)
     llm->build_sampling();
 

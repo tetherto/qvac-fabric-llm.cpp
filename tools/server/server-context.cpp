@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "../../src/llama-ext.h" // staging API: llama_set_output_argmax
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -1402,6 +1403,10 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+
+                // a verify batch has an output per draft row, which a greedy slot takes the arg-max of: the backend
+                // computes it beside the logits instead of a CPU pass over the vocabulary per row
+                llama_set_output_argmax(ctx_tgt, true);
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
