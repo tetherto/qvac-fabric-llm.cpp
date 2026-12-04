@@ -16,5 +16,14 @@ struct ResolvedRequest {
 
 ResolvedRequest resolve_sfx_request(const SfxConfig & config, const SoundEffectRequest & request);
 inline constexpr int SFX_DECODE_WINDOW_FRAMES = 256;
+inline constexpr int SFX_MAX_STEPS = 1000;
 
+// The projection SoundEffectEngine assesses a memory budget against: the
+// worst-case request's ggml requirement with options.fit_margin_bytes, and the
+// device's free memory, read as fit_params reads them.
+struct SfxBudgetBaseline {
+    uint64_t ggml_bytes = 0;
+    uint64_t free_bytes = 0;
+};
+SfxBudgetBaseline sfx_ggml_budget_baseline(const SoundEffectOptions & options);
 }

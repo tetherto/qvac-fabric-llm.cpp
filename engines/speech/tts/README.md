@@ -210,6 +210,25 @@ runners); fit adds its envelope for a generated codec. `audio8-cli
 a prebuilt sidecar, and `--coreml-status-json` writes the per-stage timings. See the
 [Audio8 codec options and status](docs/audio8.md#generated-sidecar-and-background-loading).
 
+The [MOSS-Speech speech tokenizer and the MOSS-SoundEffect VAE](docs/moss.md#moss-on-device-generation)
+are generated the same way (`SpeechOptions::coreml`, `SoundEffectOptions::coreml`,
+with a cache directory): with no bundle next to the GGUF, the engine builds
+the sidecar from an embedded template, compiles it for the GPU
+(`cpu_and_gpu`) and loads it in the background, and the stage runs on ggml
+until it is ready. A compiled bundle next to the GGUF loads the same way, in
+the background. A request waits for a load in progress only when the stage has
+a hint and the hinted load ends within the request's estimated ggml time, so a
+new process with a previously loaded adjacent bundle (or, with
+`prewarm = none`, on a primed cache) runs its first request on Core ML. Each
+result's `coreml_pending` says when a stage ran on ggml only because its model
+was not ready yet, and both engines expose `coreml_status()`,
+`coreml_prewarm()` and `coreml_wait()`. SoundEffect `fit_params` adds the VAE's
+measured Core ML envelope (for a generated VAE or an adjacent copy of it) and,
+with a memory budget, drops Core ML when the longest request with the margin
+(`SoundEffectOptions::fit_margin_bytes`) would not fit beside it. `moss-cli` keeps the generated models under
+`~/Library/Application Support/qvac-speech/coreml` unless
+`QVAC_COREML_CACHE_DIR` is set.
+
 CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
 CosyVoice3 or prebuilt Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
