@@ -1226,6 +1226,69 @@ void suppressed_status(const std::string & twin) {
 }
 #endif
 
+// Stages that policy keeps off Core ML stay in the status and in each
+// group's skipped_route_none, disabled with the reason: generate=never with
+// a matching GGUF and no adjacent sidecar, use = off, and fit's
+// memory-degrade (reason "memory"). The groups stay successful and empty.
+void policy_disabled_status(const std::string & twin) {
+    std::fprintf(stderr, "policy-disabled stages are reported: %s\n", twin.c_str());
+    temp_dir scratch("policy");
+    CoremlOptions base;
+    base.cache_dir = (scratch.path / "cache").string();
+    const std::string name = cb::to_string(cb::s3gen_stage::hift);
+    struct variant {
+        const char * what;
+        CoremlOptions options;
+        bool memory_degraded;
+        std::string reason;
+    };
+    CoremlOptions never = base, off = base;
+    never.generate = CoremlOptions::Generate::never;
+    off.use = CoremlOptions::Use::off;
+    CoremlOptions no_cache;
+    const variant variants[] = {{"generate=never", never, false, "generate=never"},
+                                {"use=off", off, false, "use=off"},
+                                {"memory-degrade", off, true, "memory"},
+                                {"memory-degrade, options on", base, true, "memory"},
+                                {"no cache directory", no_cache, false, "no_cache_dir"}};
+    for (const variant & v : variants) {
+        auto set = cb::s3gen_sidecars::create(twin, v.options, v.memory_degraded);
+        check(set != nullptr, std::string(v.what) + ": a set reports the stages");
+        if (!set) continue;
+        check(!set->has(cb::s3gen_stage::hift) && !set->generates(), std::string(v.what) + ": no slot is made");
+        set->start_construction();
+        const std::string want_state = v.reason == "no_cache_dir" ? "unsupported" : "disabled";
+        auto lists = [&](const Json & entries) {
+            for (const Json & st : entries) {
+                if (st.at("stage").get<std::string>() == name && st.at("route").get<std::string>() == "none" &&
+                    st.at("state").get<std::string>().rfind(want_state, 0) == 0 &&
+                    st.at("reason").get<std::string>() == v.reason) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const Json status = Json::parse(set->status_json());
+        check(lists(status.at("stages")), std::string(v.what) + ": the status lists " + name + " " + want_state +
+                                              " (" + v.reason + ")");
+        const Json construction = Json::parse(set->construction_json());
+        check(lists(construction.at("skipped_route_none")) && construction.at("success").get<bool>() &&
+                  construction.at("nothing_to_prepare").get<bool>() && construction.at("slots").empty(),
+              std::string(v.what) + ": the construction group succeeds, empty, and lists " + name);
+        const Json prewarm = Json::parse(set->prewarm(CoremlOptions::Prewarm::all, true));
+        check(lists(prewarm.at("skipped_route_none")) && prewarm.at("success").get<bool>() &&
+                  prewarm.at("slots").empty(),
+              std::string(v.what) + ": the prewarm group succeeds, empty, and lists " + name);
+        check(set->wait(0, nullptr), std::string(v.what) + ": waiting for the empty construction group succeeds");
+        if (!lists(status.at("stages"))) std::fprintf(stderr, "  status: %s\n", status.dump().c_str());
+        if (std::string(v.what) == "use=off" || v.memory_degraded) {
+            int disabled = 0;
+            for (const Json & st : status.at("stages")) disabled += st.at("reason") == v.reason ? 1 : 0;
+            check(disabled == cb::S3GEN_STAGES, std::string(v.what) + ": every S3Gen stage is listed disabled");
+        }
+    }
+}
+
 int hermetic(const std::vector<std::string> & twins) {
     unset_coreml_env();
     check_template_ids();
@@ -1238,6 +1301,7 @@ int hermetic(const std::vector<std::string> & twins) {
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__)
     for (const std::string & t : twins) cached_minimal_set(t);
     for (const std::string & t : twins) suppressed_status(t);
+    if (const std::string h = hift_twin(twins); !h.empty()) policy_disabled_status(h);
     for (const std::string & t : twins) os_floor(t);
     for (const std::string & t : twins) cfm_rollback_charge(t);
     for (const std::string & t : twins) epsilon_match(t);
@@ -1424,7 +1488,16 @@ void near_budget(const std::string & t3, const std::string & s3gen, const fs::pa
         tts_cpp::chatterbox::Engine engine(e);
         const Json status = Json::parse(engine.coreml_status());
         std::printf("[fit] near-budget Engine status: %s\n", status.dump().c_str());
-        require(!status.contains("stages") || status.at("stages").empty(), "the degraded Engine has no sidecar slots");
+        size_t memory = 0, slots = 0;
+        for (const Json & st : status.at("stages")) {
+            slots += st.at("route") != "none" ? 1 : 0;
+            memory += st.at("state") == "disabled" && st.value("reason", "") == "memory" ? 1 : 0;
+        }
+        require(slots == 0, "the degraded Engine has no sidecar slots");
+        require(memory == (size_t) cb::S3GEN_STAGES, "the degraded Engine lists every S3Gen stage disabled (memory)");
+        const Json group = Json::parse(engine.coreml_construction());
+        require(group.at("success").get<bool>() && group.at("skipped_route_none").size() == (size_t) cb::S3GEN_STAGES,
+                "the degraded Engine's construction group succeeds and lists the stages it skipped");
         require(probed() == 1, "an Engine with a budget on the generated route measures fit once");
     }
     s3gen_unload();

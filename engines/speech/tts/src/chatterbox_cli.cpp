@@ -1159,11 +1159,17 @@ struct cli_coreml_set {
 
     // Issues the construction group of a set made now, unless it must wait for
     // the S3Gen weights.
-    void start(const std::string & s3gen_gguf, const tts_cpp::CoremlOptions & o) {
+    void start(const std::string & s3gen_gguf, const tts_cpp::CoremlOptions & o, bool memory_degraded = false) {
         started = std::chrono::steady_clock::now();
         gguf = s3gen_gguf;
         options = o;
-        auto early = tts_cpp::chatterbox::detail::s3gen_sidecars::get(gguf, options);
+        namespace cb = tts_cpp::chatterbox::detail;
+        // Core ML off (use = off, the environment, memory-degrade): a set of
+        // statuses only, so --coreml-status-json lists each stage, disabled,
+        // with the reason.
+        auto early = cb::coreml_resolves_off(options) || memory_degraded
+            ? cb::s3gen_sidecars::create(gguf, options, memory_degraded)
+            : cb::s3gen_sidecars::get(gguf, options);
         if (!early) return;
         wait_construct = early->waits_at_construction();
         std::lock_guard<std::mutex> lock(mu);
@@ -1323,6 +1329,7 @@ int tts_cpp_cli_main(int argc, char ** argv) {
         // fits it, Core ML is off (use = off) and every S3Gen stage runs on
         // ggml. Without --model (speech tokens alone) the projection is the
         // one S3Gen call on those tokens.
+        bool coreml_memory_degraded = false;
         if (params.coreml.memory_budget_bytes && !params.s3gen_gguf.empty()) {
             tts_cpp::chatterbox::FitOptions fit;
             fit.t3_gguf_path = params.model;
@@ -1337,6 +1344,7 @@ int tts_cpp_cli_main(int argc, char ** argv) {
             const int speech_tokens = tokens_only ? (int) read_token_file(params.tokens_file).size() : -1;
             if (tts_cpp::chatterbox::detail::coreml_memory_degrades(fit, speech_tokens)) {
                 params.coreml.use = tts_cpp::CoremlOptions::Use::off;
+                coreml_memory_degraded = true;
                 fprintf(stderr, "chatterbox: memory-degrade: the Core ML memory budget fits only the ggml "
                                 "projection; every S3Gen stage runs on ggml\n");
             }
@@ -1344,7 +1352,7 @@ int tts_cpp_cli_main(int argc, char ** argv) {
         tts_cpp::chatterbox::detail::coreml_test().load_delay_ms = params.coreml_slow_load_ms;
         tts_cpp::chatterbox::detail::coreml_test().fail_stage = params.coreml_fail_stage;
         cli_coreml_set coreml_set;
-        if (!params.s3gen_gguf.empty()) coreml_set.start(params.s3gen_gguf, params.coreml);
+        if (!params.s3gen_gguf.empty()) coreml_set.start(params.s3gen_gguf, params.coreml, coreml_memory_degraded);
         const coreml_status_on_exit coreml_status_guard{&coreml_set, params.coreml_status_json, params.out_wav};
 
         // Early preflight: if the user supplied --reference-audio, make sure

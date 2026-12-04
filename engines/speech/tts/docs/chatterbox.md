@@ -123,7 +123,13 @@ below macOS 15.7 (`generation.supported` is then false, reason `os`),
 (`all`, `cpu_and_gpu`, `cpu_only`; `generation.reason` is then
 `unvalidated_units` when no stage generates), `no_template` when the GGUF
 differs from the template (for instance another `s3gen.layer_norm_eps`,
-which the encoder's program bakes in). The library embeds five weight-free
+which the encoder's program bakes in), `unsupported(no_cache_dir)` without a
+cache directory and `disabled` with `generate: never`. Options that turn Core
+ML off list every S3Gen stage `disabled`: `use: off` (or
+`CHATTERBOX_COREML_DISABLE`) and fit's memory-degrade under
+`memory_budget_bytes` (reason `memory`). Each such entry carries the reason
+(`"reason": "generate=never"`, `"use=off"`, `"memory"`, ...), and the groups
+stay successful and empty (`nothing_to_prepare`). The library embeds five weight-free
 templates made from the unchanged exporter (its default seven widths,
 `--window 128`):
 

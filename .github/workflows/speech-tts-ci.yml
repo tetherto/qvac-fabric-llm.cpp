@@ -760,7 +760,8 @@ jobs:
             grep '\[hift_decode\]' "$1"
             grep -q '\[hift_decode\].*(ggml)' "$1"
             if grep -q '(coreml-' "$1"; then return 1; fi
-            python3 -c "import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if not s.get('stages') else 1)" "$2"
+            # No slot; every S3Gen stage listed disabled, reason memory.
+            python3 -c "import json,sys; st=json.load(open(sys.argv[1]))['stages']; sys.exit(0 if len(st) == 3 and all(e['route'] == 'none' and e['state'] == 'disabled' and e.get('reason') == 'memory' for e in st) else 1)" "$2"
           }
           t3=chatterbox-turbo-fixture/chatterbox-t3-turbo-q8_0.gguf
           budget=$(./build/test-chatterbox-coreml-generated --degrade-budget "$cli/g/chatterbox-s3gen-q8_0.gguf" \

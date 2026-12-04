@@ -77,6 +77,9 @@ struct Engine::Impl {
     // The slots load in the background; dropping them never waits.
     CoremlOptions        coreml;
     std::shared_ptr<detail::s3gen_sidecars> sidecars;
+    // Fit's memory-degrade turned Core ML off at construction (the status
+    // reports every S3Gen stage disabled with reason "memory").
+    bool coreml_memory_degraded = false;
     // S3Gen stage backends reported by every s3gen_synthesize_to_wav call of
     // the current synthesize(); folded into SynthesisResult::s3gen_backend.
     std::set<std::string> s3gen_backends;
@@ -148,7 +151,10 @@ struct Engine::Impl {
             fit.n_predict = opts.n_predict;
             fit.coreml = coreml;
             detail::coreml_test().trace("engine fit probe");
-            if (detail::coreml_memory_degrades(fit)) coreml.use = CoremlOptions::Use::off;
+            if (detail::coreml_memory_degrades(fit)) {
+                coreml.use = CoremlOptions::Use::off;
+                coreml_memory_degraded = true;
+            }
         }
 
         // Note: we deliberately do NOT call ggml_log_set here.  The
@@ -276,7 +282,7 @@ struct Engine::Impl {
         // Engines never share or clobber each other's requests, predictions
         // or groups (the runtime still shares their loads and models), and
         // dropping this Engine cancels its unstarted loads.
-        sidecars = detail::s3gen_sidecars::create(opts.s3gen_gguf_path, coreml);
+        sidecars = detail::s3gen_sidecars::create(opts.s3gen_gguf_path, coreml, coreml_memory_degraded);
         if (sidecars) sidecars->start_construction(&cancel_flag);
     }
 

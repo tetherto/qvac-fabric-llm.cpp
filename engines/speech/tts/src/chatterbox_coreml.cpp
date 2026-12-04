@@ -561,6 +561,15 @@ bool coreml_prebuilt_route(const std::string & s3gen_gguf, const CoremlOptions &
     return false;
 }
 
+bool coreml_resolves_off(const CoremlOptions & options) {
+    validate_coreml_options(options);
+#ifdef TTS_CPP_USE_COREML
+    return !pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX).enabled();
+#else
+    return false;
+#endif
+}
+
 std::vector<std::string> coreml_template_ids(int stage) {
     switch ((s3gen_stage) stage) {
     case s3gen_stage::encoder: return {"chatterbox-enc"};
@@ -1289,10 +1298,10 @@ stage_plan plan_stage(const std::string & gguf, const std::string & source, int 
     in.generation_built = pcm::generation::built();
     in.prebuilt_present =
         !ignore_prebuilt && ::tts_cpp::detail::coreml_sidecar_exists(out.prebuilt_path);
-    // Without a cache directory, or with generation off, nothing can be
-    // generated: the GGUF is not opened.
-    if (in.generation_built && !in.prebuilt_present && r.enabled() && !r.cache_dir.empty() &&
-        r.generate != pcm::Generate::never) {
+    // The templates are matched also without a cache directory or with
+    // generation off: the stage then reports why it is not generated
+    // (no_cache_dir, generate=never) instead of disappearing.
+    if (in.generation_built && !in.prebuilt_present && r.enabled()) {
 #ifdef QVAC_COREML_GENERATE
         pcm::chatterbox_provided::register_all();
 #endif
@@ -1337,13 +1346,19 @@ pcm::SourceStat generation_source(const load_snapshot & snap) {
 
 } // namespace
 
-std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen_gguf, const CoremlOptions & options) {
+std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen_gguf, const CoremlOptions & options,
+                                                      bool memory_degraded) {
     validate_coreml_options(options);
     if (s3gen_gguf.empty()) return nullptr;
     auto p = std::make_unique<impl>();
     p->gguf = s3gen_gguf;
     p->resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
-    if (!p->resolved.enabled()) return nullptr;
+    if (memory_degraded) {
+        p->resolved.use = pcm::Use::off;
+        p->resolved.disabled_reason = "memory";
+    }
+    // Off (use = off, the environment, memory-degrade): every stage plans
+    // none, disabled with the reason, and the set holds only those statuses.
     p->units = p->resolved.units_or(pcm::ComputeUnits::cpu_and_ane);
     p->manager = pcm::Manager::instance();
     // One snapshot of the S3Gen load: the set plans from, is bound to and
@@ -1359,7 +1374,8 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
         p->probed = p->probed || sp.probed;
         any = any || sp.plan.route != pcm::Route::none;
         auto & st = p->stages[s];
-        if (sp.plan.route == pcm::Route::none && sp.candidate && sp.candidate->available) {
+        if (sp.plan.route == pcm::Route::none &&
+            ((sp.candidate && sp.candidate->available) || sp.plan.none_state == pcm::SlotState::disabled)) {
             // The stage stays on ggml; its state says why.
             pcm::SlotStatus none;
             none.stage = STAGE_NAMES[s];
@@ -1736,7 +1752,7 @@ struct s3gen_sidecars::impl {
     s3gen_gguf_facts facts;
 };
 
-std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string &, const CoremlOptions & options) {
+std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string &, const CoremlOptions & options, bool) {
     validate_coreml_options(options);
     return nullptr;
 }

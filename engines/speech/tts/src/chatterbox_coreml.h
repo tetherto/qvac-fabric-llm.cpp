@@ -107,6 +107,10 @@ std::string coreml_stage_path(const std::string & s3gen_gguf, const char * suffi
 // loaded or cached.
 bool coreml_prebuilt_route(const std::string & s3gen_gguf, const CoremlOptions & options);
 
+// True when this build has Core ML and the options (with the environment)
+// turn it off: s3gen_sidecars::get() makes no set, create() a status-only one.
+bool coreml_resolves_off(const CoremlOptions & options);
+
 // Template ids of the generated route, per stage (s3gen_stage value). The
 // encoder template serves both variants; the CFM templates differ in batch
 // (b1: Turbo's meanflow, b2: Multilingual's classifier-free guidance) and the
@@ -274,8 +278,14 @@ public:
     // function still makes a set (its stage runs on ggml, or use = require
     // refuses the call).
     static std::shared_ptr<s3gen_sidecars> get(const std::string & s3gen_gguf, const CoremlOptions & options);
-    // A set of the caller's own (an Engine), or null as for get().
-    static std::shared_ptr<s3gen_sidecars> create(const std::string & s3gen_gguf, const CoremlOptions & options);
+    // A set of the caller's own (an Engine), or null as for get(), except
+    // that options which turn Core ML off (use = off, the disable
+    // environment, or `memory_degraded`: fit's memory-degrade) still make a
+    // set without slots whose stages report disabled with the reason
+    // ("use=off", "memory") in the status and in every group's
+    // skipped_route_none, so the status says why nothing runs on Core ML.
+    static std::shared_ptr<s3gen_sidecars> create(const std::string & s3gen_gguf, const CoremlOptions & options,
+                                                  bool memory_degraded = false);
     // Drops every shared set (the S3Gen cache release).
     static void release_all();
 
