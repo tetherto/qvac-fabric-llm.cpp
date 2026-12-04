@@ -4818,8 +4818,36 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
         return 1;
     }
 
+    // qwen-vl temporal merge counts two images as one frame pair, so the merged chunk
+    // reports half the tokens and the output buffer is too small. Encode each image chunk on its own.
+    // Audio stays on the merged path: the copy still reports the first chunk's stored count.
+    const size_t n_tokens_merged = mtmd_input_chunk_get_n_tokens(batch_chunk.get());
+    const size_t n_tokens_sum    = (size_t) batch->n_tokens();
+    if (batch_chunk->tokens_image && n_tokens_merged != n_tokens_sum) {
+        LOG_DBG("%s: merged batch counts %zu tokens, its %zu chunks %zu; encoding the chunks one by one\n",
+                __func__, n_tokens_merged, batch->entries.size(), n_tokens_sum);
+        const size_t n_embd = batch->ctx->n_embd_out();
+        batch->output_embd.resize(n_tokens_sum * n_embd);
+        std::vector<float> chunk_embd;
+        size_t offset = 0;
+        for (const auto * chunk : batch->entries) {
+            int32_t res = mtmd_encode_chunk_impl(batch->ctx, chunk, chunk_embd);
+            if (res != 0) {
+                return res;
+            }
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk) * n_embd;
+            if (chunk_embd.size() != n || offset + n > batch->output_embd.size()) {
+                LOG_ERR("%s: chunk encoded to %zu values, expected %zu\n", __func__, chunk_embd.size(), n);
+                return 1;
+            }
+            std::copy(chunk_embd.begin(), chunk_embd.end(), batch->output_embd.begin() + offset);
+            offset += n;
+        }
+        return 0;
+    }
+
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
-            __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
+            __func__, batch->entries.size(), n_tokens_merged);
     int32_t res = mtmd_encode_chunk_impl(
         batch->ctx,
         batch_chunk.get(),
