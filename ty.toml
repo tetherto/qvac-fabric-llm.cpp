@@ -10,6 +10,7 @@ exclude = [
     "./tools/mtmd/legacy-models/**",
     # The speech engines use their own Python environments (torch, coremltools)
     "./engines/speech/**",
+    "./engines/diffusion/**",
 ]
 
 [[overrides]]

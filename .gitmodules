@@ -1,0 +1,9 @@
+[submodule "engines/diffusion/examples/server/frontend"]
+	path = engines/diffusion/examples/server/frontend
+	url = https://github.com/leejet/sdcpp-webui.git
+[submodule "engines/diffusion/thirdparty/libwebm"]
+	path = engines/diffusion/thirdparty/libwebm
+	url = https://github.com/webmproject/libwebm.git
+[submodule "engines/diffusion/thirdparty/libwebp"]
+	path = engines/diffusion/thirdparty/libwebp
+	url = https://github.com/webmproject/libwebp.git
