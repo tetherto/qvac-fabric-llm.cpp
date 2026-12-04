@@ -502,15 +502,15 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
     const SfxLayout layout{TablePlacement::Device, AttentionLayout::Automatic, WeightPacking::Plain};
     SfxModel model(gguf, backend(), THREADS, false, layout);
     const auto & config = model.config();
-    const auto stage = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), options,
-                                         vae_geometry(config), std::nullopt);
+    auto stage = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), options,
+                                   vae_geometry(config), std::nullopt);
     // A request while its model generates runs on ggml, pending: a cold
     // route is never waited on, whatever the estimate.
     const StageCall cold = stage->acquire(nullptr, sfx_vae_acquire_budget(config.latent_frames()));
     check(!cold.model && cold.pending, "VAE: a request while its model generates runs on ggml with coreml_pending");
     check(stage->wait(-1, nullptr), "VAE: the demanded model becomes ready");
     check_ready(*stage, "generated", "VAE");
-    const StageCall call = stage->acquire(nullptr);
+    StageCall call = stage->acquire(nullptr);
     check(call.model && !call.pending && call.model->window() == GENERATED_VAE_WINDOW,
           "VAE: the next request acquires its generated decoder");
     if (call.model) {
@@ -531,6 +531,26 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
     const auto after = sfx_vae_coreml_fit(gguf, options, GGML_BYTES, FREE_BYTES, GGML_BYTES);
     check(after.route == before.route && after.bytes == before.bytes && after.fits == before.fits,
           "VAE: fit is the same with the populated cache and its hint");
+
+    // A new process's first request (here a new stage once the first one's
+    // model is released) adopts the cached artifact and its warm hint before
+    // deciding the bounded wait, so it waits for the cached load within its
+    // ggml estimate instead of decoding on ggml.
+    const std::string artifact = status_of(*stage)["path"];
+    call = {};
+    stage.reset();
+    {
+        const auto restarted = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), options,
+                                                 vae_geometry(config), std::nullopt);
+        const auto start = std::chrono::steady_clock::now();
+        const StageCall first = restarted->acquire(nullptr, sfx_vae_acquire_budget(config.latent_frames()));
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::printf("VAE: the cached load was waited on for %.1f ms\n", ms);
+        check(first.model && !first.pending && status_of(*restarted)["route"] == "cached",
+              "VAE: a new stage's first request waits for the cached artifact's load (" +
+                  status_of(*restarted).dump() + ")");
+    }
     auto wait_call = options;
     wait_call.wait = CoremlOptions::Wait::call;
     const auto cached = make_coreml_stage(GeneratedStage::sfx_vae, gguf, GgufSample(gguf), wait_call,
@@ -543,9 +563,9 @@ void run_vae(const std::string & gguf, const fs::path & cache_root) {
           "VAE: fit is the same with a stale hint");
 
     check_vae_budgets(gguf, config, wait_call, before.bytes);
-    check_adjacent_bundle(GeneratedStage::sfx_vae, gguf, status_of(*stage)["path"], vae_geometry(config),
-                          cache_root, "VAE", sfx_vae_acquire_budget(config.latent_frames()));
-    check_adjacent_vae_pricing(gguf, status_of(*stage)["path"], config, cache_root, before.bytes);
+    check_adjacent_bundle(GeneratedStage::sfx_vae, gguf, artifact, vae_geometry(config), cache_root, "VAE",
+                          sfx_vae_acquire_budget(config.latent_frames()));
+    check_adjacent_vae_pricing(gguf, artifact, config, cache_root, before.bytes);
 }
 
 // ---- memory schedule -------------------------------------------------------
