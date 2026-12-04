@@ -629,7 +629,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_seqs_max) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -666,7 +666,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
             last_seq_id = batch.seq_id[i][0];
 
-            if (cur_seq_set.size() > n_ubatch) {
+            if (cur_seq_set.size() > n_ubatch || cur_seq_set.size() >= n_seqs_max) {
                 break;
             }
         }
@@ -836,10 +836,41 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     return ubatch_add(idxs, n_seqs, true);
 }
 
-llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch) {
+// Tokens of a sequence set that a ragged ubatch with room for n_room takes: all n_left of them, or so many that the
+// ones left for the next ubatch are at least n_keep_tail, which then hold the rollback snapshots of the sequence.
+static uint32_t llama_ragged_take(uint32_t n_left, uint32_t n_room, uint32_t n_keep_tail) {
+    if (n_left <= n_room) {
+        return n_left;
+    }
+    if (n_left - n_room >= n_keep_tail) {
+        return n_room;
+    }
+    return n_left > n_keep_tail ? n_left - n_keep_tail : 0;
+}
+
+// marks the first n_take unused tokens of the sequence set as used and returns them
+llama_batch_allocr::idx_vec_t llama_batch_allocr::take_unused(const idx_vec_t & seq_idxs, uint32_t n_take) {
+    idx_vec_t idxs;
+    for (const int32_t idx : seq_idxs) {
+        if (idxs.size() == n_take) {
+            break;
+        }
+        if (used[idx]) {
+            continue;
+        }
+
+        idxs.push_back(idx);
+
+        used[idx] = true;
+        ++n_used;
+    }
+    return idxs;
+}
+
+llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_seqs_max, uint32_t n_keep_tail) {
     if (has_cpl) {
         // coupled sequences keep the equal split
-        return split_equal(n_ubatch, false, 0);
+        return split_equal(n_ubatch, false, n_keep_tail, n_seqs_max);
     }
 
     std::vector<seq_set_t> cur_seq_set;
@@ -848,7 +879,7 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch) {
     uint32_t n_added = 0;
 
     // take the sequence sets in the order of their first unused token, each with as many of its tokens as fit
-    for (int32_t i = 0; i < batch.n_tokens && n_added < n_ubatch; ++i) {
+    for (int32_t i = 0; i < batch.n_tokens && n_added < n_ubatch && cur_seq_set.size() < n_seqs_max; ++i) {
         if (used[i]) {
             continue;
         }
@@ -864,25 +895,16 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch) {
             continue;
         }
 
-        cur_seq_set.push_back(seq_set[i]);
-
-        idx_vec_t idxs;
-        for (const int32_t idx : seq_set_map[seq_set[i]]) {
-            if (n_added >= n_ubatch) {
-                break;
-            }
-            if (used[idx]) {
-                continue;
-            }
-
-            idxs.push_back(idx);
-
-            used[idx] = true;
-            ++n_used;
-            ++n_added;
+        const idx_vec_t & seq_idxs = seq_set_map[seq_set[i]];
+        const uint32_t    n_take   = llama_ragged_take(count_unused(seq_idxs), n_ubatch - n_added, n_keep_tail);
+        if (n_take == 0) {
+            continue;
         }
 
-        idxs_per_seq.push_back(std::move(idxs));
+        cur_seq_set.push_back(seq_set[i]);
+        idxs_per_seq.push_back(take_unused(seq_idxs, n_take));
+
+        n_added += n_take;
     }
 
     const uint32_t n_seqs = cur_seq_set.size();
@@ -1666,4 +1688,88 @@ llama_batch_compat::llama_batch_compat(llama_context * ctx, const llama_batch & 
 
 llama_batch_compat::~llama_batch_compat() {
     delete batch_ext;
+}
+
+//
+// llama_ubatch_segment
+//
+
+static llama_seq_id llama_ubatch_seq_id(const llama_ubatch & ubatch, uint32_t s) {
+    return ubatch.seq_id[ubatch.seq_start(s)][0];
+}
+
+// number of sequence sets from s_first on that form one segment
+static uint32_t llama_ubatch_segment_seqs(const llama_ubatch & ubatch, uint32_t s_first) {
+    uint32_t n_seqs = 1;
+    while (s_first + n_seqs < ubatch.n_seqs &&
+           ubatch.seq_len(s_first + n_seqs) == ubatch.seq_len(s_first) &&
+           llama_ubatch_seq_id(ubatch, s_first + n_seqs) == llama_ubatch_seq_id(ubatch, s_first) + (llama_seq_id) n_seqs) {
+        ++n_seqs;
+    }
+    return n_seqs;
+}
+
+// the positions of the rows [i_first, i_first + n_tokens), one section per position input
+static void llama_ubatch_slice_pos(const llama_ubatch & ubatch, uint32_t i_first, uint32_t n_tokens, std::vector<llama_pos> & pos) {
+    pos.resize((size_t) n_tokens*ubatch.n_pos);
+    for (uint32_t j = 0; j < ubatch.n_pos; ++j) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            pos[(size_t) j*n_tokens + i] = ubatch.pos[(size_t) j*ubatch.n_tokens + i_first + i];
+        }
+    }
+}
+
+static void llama_ubatch_slice_seqs(const llama_ubatch & ubatch, uint32_t s_first, uint32_t n_seqs, llama_ubatch::data_t & data) {
+    data.seq_idx.assign(LLAMA_MAX_SEQ, -1);
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        const llama_seq_id seq_id = llama_ubatch_seq_id(ubatch, s_first + s);
+        data.seq_idx[seq_id] = (int32_t) data.seq_id_unq.size();
+        data.seq_id_unq.push_back(seq_id);
+    }
+}
+
+// the sequence sets [s_first, s_first + n_seqs) of the ubatch, which have one length
+static llama_ubatch llama_ubatch_slice(const llama_ubatch & ubatch, uint32_t s_first, uint32_t n_seqs) {
+    const uint32_t i_first      = ubatch.seq_start(s_first);
+    const uint32_t n_seq_tokens = ubatch.seq_len(s_first);
+    const uint32_t n_tokens     = n_seqs*n_seq_tokens;
+
+    auto data = std::make_shared<llama_ubatch::data_t>();
+    llama_ubatch_slice_pos (ubatch, i_first, n_tokens, data->pos);
+    llama_ubatch_slice_seqs(ubatch, s_first, n_seqs, *data);
+
+    return llama_ubatch {
+        /*.b_equal_seqs =*/ true,
+        /*.n_tokens     =*/ n_tokens,
+        /*.n_seq_tokens =*/ n_seq_tokens,
+        /*.n_seqs       =*/ n_seqs,
+        /*.n_seqs_unq   =*/ n_seqs,
+        /*.n_pos        =*/ ubatch.n_pos,
+
+        /*.token        =*/ ubatch.token ? ubatch.token + i_first : nullptr,
+        /*.embd         =*/ nullptr,
+        /*.embd_state   =*/ nullptr,
+        /*.pos          =*/ data->pos.data(),
+        /*.n_seq_id     =*/ ubatch.n_seq_id + i_first,
+        /*.seq_id       =*/ ubatch.seq_id + i_first,
+        /*.seq_id_unq   =*/ data->seq_id_unq.data(),
+        /*.seq_idx      =*/ data->seq_idx.data(),
+        /*.output       =*/ ubatch.output + i_first,
+        /*.type         =*/ ubatch.type ? ubatch.type + i_first : nullptr,
+        /*.decision_order =*/ ubatch.decision_order ? ubatch.decision_order + i_first : nullptr,
+        /*.seq_off      =*/ nullptr,
+        /*.data         =*/ std::move(data),
+    };
+}
+
+std::vector<llama_ubatch_segment> llama_ubatch_split_segments(const llama_ubatch & ubatch) {
+    GGML_ASSERT(ubatch.n_seqs_unq == ubatch.n_seqs);
+
+    std::vector<llama_ubatch_segment> segments;
+    uint32_t n_seqs = 0;
+    for (uint32_t s = 0; s < ubatch.n_seqs; s += n_seqs) {
+        n_seqs = llama_ubatch_segment_seqs(ubatch, s);
+        segments.push_back({ ubatch.seq_start(s), llama_ubatch_slice(ubatch, s, n_seqs) });
+    }
+    return segments;
 }

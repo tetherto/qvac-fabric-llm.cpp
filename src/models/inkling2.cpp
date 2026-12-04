@@ -236,6 +236,7 @@ static int32_t conv_lag_column(int32_t t, int32_t i, int32_t s, int32_t lag, int
     return s*n_past + n_past + i - lag;
 }
 
+// One class per kind of column list of a ragged ubatch, each filled from the sequence offsets of the ubatch.
 class llm_graph_input_inkling2_conv_lags : public llm_graph_input_i {
 public:
     llm_graph_input_inkling2_conv_lags(int32_t n_past) : n_past(n_past) {}
@@ -252,6 +253,54 @@ public:
 private:
     void set_seq(std::vector<int32_t> & data, const llama_ubatch * ubatch, int32_t s) const;
 };
+
+// The columns of the conv states that a rollback of the last tokens of each sequence restores: for sequence s and
+// window w of n_slots, the n_past inputs that end n_slots - 1 - w tokens before the end of the sequence. A sequence
+// with fewer tokens in the ubatch repeats its earliest window, in slots that the memory never reads.
+class llm_graph_input_inkling2_conv_snapshots : public llm_graph_input_i {
+public:
+    llm_graph_input_inkling2_conv_snapshots(int32_t n_past, int32_t n_slots) : n_past(n_past), n_slots(n_slots) {}
+    virtual ~llm_graph_input_inkling2_conv_snapshots() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * columns = nullptr; // I32 [n_past*n_slots*n_seqs]
+
+    const int32_t n_past;
+    const int32_t n_slots; // n_rs_seq + 1
+
+private:
+    void set_seq(std::vector<int32_t> & data, const llama_ubatch * ubatch, int32_t s) const;
+};
+
+void llm_graph_input_inkling2_conv_snapshots::set_seq(std::vector<int32_t> & data, const llama_ubatch * ubatch, int32_t s) const {
+    const int32_t n_seqs  = ubatch->n_seqs;
+    const int32_t i_first = ubatch->seq_off[s];
+    const int32_t n_new   = ubatch->seq_off[s + 1] - i_first;
+    for (int32_t w = 0; w < n_slots; ++w) {
+        const int32_t n_back = std::min(n_slots - 1 - w, n_new - 1);
+        const int32_t i_end  = n_new - n_back;
+        for (int32_t j = 0; j < n_past; ++j) {
+            data[((size_t) s*n_slots + w)*n_past + j] = conv_lag_column(i_first + i_end, i_end, s, n_past - j, n_past, n_seqs);
+        }
+    }
+}
+
+void llm_graph_input_inkling2_conv_snapshots::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch->is_ragged() && ggml_nelements(columns) == (int64_t) n_past*n_slots*ubatch->n_seqs);
+
+    std::vector<int32_t> data((size_t) n_past*n_slots*ubatch->n_seqs);
+    for (int32_t s = 0; s < (int32_t) ubatch->n_seqs; ++s) {
+        set_seq(data, ubatch, s);
+    }
+    ggml_backend_tensor_set(columns, data.data(), 0, ggml_nbytes(columns));
+}
+
+bool llm_graph_input_inkling2_conv_snapshots::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.is_ragged() && ggml_nelements(columns) == (int64_t) n_past*n_slots*params.ubatch.n_seqs;
+}
 
 void llm_graph_input_inkling2_conv_lags::set_seq(std::vector<int32_t> & data, const llama_ubatch * ubatch, int32_t s) const {
     const int32_t n_tokens = ubatch->n_tokens;
@@ -291,22 +340,70 @@ ggml_tensor * llama_model_inkling2::graph::build_conv_lag_idx() {
     return lag_idx;
 }
 
+ggml_tensor * llama_model_inkling2::graph::build_conv_snapshot_columns() {
+    const int64_t n_past  = hparams.n_shortconv_l_cache - 1;
+    const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
+
+    auto inp = std::make_unique<llm_graph_input_inkling2_conv_snapshots>((int32_t) n_past, (int32_t) n_slots);
+
+    inp->columns = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_past*n_slots*ubatch.n_seqs);
+    ggml_set_input(inp->columns);
+    ggml_set_name(inp->columns, "conv_snapshot_columns");
+
+    ggml_tensor * columns = inp->columns;
+    res->add_input(std::move(inp));
+    return columns;
+}
+
+// [n_channels, (n_conv - 1)*n_seqs + n_tokens]: the conv inputs of every sequence before the ubatch, oldest first,
+// then the tokens. The sequences of a ragged ubatch have no common grid, so what lies a number of tokens back from a
+// token is gathered from these columns.
+ggml_tensor * llama_model_inkling2::graph::conv_ragged_inputs(ggml_tensor * cur, ggml_tensor * past) {
+    const int64_t n_past     = hparams.n_shortconv_l_cache - 1;
+    const int64_t n_channels = cur->ne[0];
+
+    ggml_tensor * before = ggml_cont(ctx0, ggml_permute(ctx0, past, 1, 0, 2, 3));
+    before = ggml_reshape_2d(ctx0, before, n_channels, n_past*ubatch.n_seqs);
+    return ggml_concat(ctx0, before, cur, 1);
+}
+
+// The states that a rollback restores, with n_rs_seq > 0: the equal split stores sliding windows of its grid, here
+// the windows are gathered per sequence and stored in the same slot order, the latest one in slot 0.
+void llama_model_inkling2::graph::store_conv_ragged_snapshots(ggml_tensor * inputs, ggml_tensor * state, llm_graph_input_rs * inp, int64_t offset) {
+    const int64_t n_past     = hparams.n_shortconv_l_cache - 1;
+    const int64_t n_slots    = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t n_channels = inputs->ne[0];
+    const int64_t n_seqs     = ubatch.n_seqs;
+
+    if (!conv_snapshot_columns) {
+        conv_snapshot_columns = build_conv_snapshot_columns();
+    }
+
+    ggml_tensor * windows = ggml_get_rows(ctx0, inputs, conv_snapshot_columns);
+    windows = ggml_reshape_4d(ctx0, windows, n_channels, n_past, n_slots, n_seqs);
+    windows = ggml_cont(ctx0, ggml_permute(ctx0, windows, 2, 0, 1, 3));
+
+    ggml_tensor * slot_order = ggml_arange(ctx0, 0.0f, (float) n_slots, 1.0f);
+    slot_order = ggml_cast(ctx0, ggml_scale_bias(ctx0, slot_order, -1.0f, (float) (n_slots - 1)), GGML_TYPE_I32);
+
+    const size_t row_size = state->nb[1];
+    ggml_tensor * slots = ggml_view_4d(ctx0, state, n_past, n_slots, n_channels, n_seqs,
+            (size_t) inp->mctx->get_size()*row_size, ggml_row_size(state->type, n_past), row_size,
+            inp->mctx->get_head()*row_size + offset*n_past*ggml_element_size(state));
+
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+}
+
 // The input-dependent taps of a ragged ubatch, summed over the lags: the conv inputs `lag` tokens back are gathered
-// from the states of the sequences followed by the tokens, as the sequences have no common grid to slide over.
-ggml_tensor * llama_model_inkling2::graph::convolve_ragged_taps(ggml_tensor * cur, ggml_tensor * dynamic, ggml_tensor * past) {
+// from the states of the sequences followed by the tokens.
+ggml_tensor * llama_model_inkling2::graph::convolve_ragged_taps(ggml_tensor * cur, ggml_tensor * dynamic, ggml_tensor * inputs) {
     const int64_t n_conv     = hparams.n_shortconv_l_cache;
     const int64_t n_channels = cur->ne[0];
-    const int64_t n_seqs     = ubatch.n_seqs;
     const int64_t n_heads    = dynamic->ne[0]/n_conv;
 
     if (!conv_lag_idx) {
         conv_lag_idx = build_conv_lag_idx();
     }
-
-    // [n_channels, (n_conv - 1)*n_seqs] ahead of the tokens: the inputs of a sequence before the ubatch, oldest first
-    ggml_tensor * before = ggml_cont(ctx0, ggml_permute(ctx0, past, 1, 0, 2, 3));
-    before = ggml_reshape_2d(ctx0, before, n_channels, (n_conv - 1)*n_seqs);
-    ggml_tensor * inputs = ggml_concat(ctx0, before, cur, 1);
 
     dynamic = ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens);
 
@@ -328,7 +425,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve_ragged_taps(ggml_tensor * cu
 }
 
 // The causal conv of a ragged ubatch: the op walks every sequence from its own state and returns the new states
-// behind the result. They go to the cells of the ubatch, where the equal split stores the last columns of its grid.
+// behind the result. Without rollback they go to the cells of the ubatch, where the equal split stores the last
+// columns of its grid; with it the snapshots hold them, see store_conv_ragged_snapshots.
 ggml_tensor * llama_model_inkling2::graph::convolve_ragged(ggml_tensor * cur, ggml_tensor * weight, ggml_tensor * past,
         ggml_tensor * state, llm_graph_input_rs * inp, int64_t offset) {
     const int64_t n_conv     = hparams.n_shortconv_l_cache;
@@ -336,16 +434,18 @@ ggml_tensor * llama_model_inkling2::graph::convolve_ragged(ggml_tensor * cur, gg
     const int64_t n_seqs     = ubatch.n_seqs;
     const int64_t n_state    = (n_conv - 1)*n_channels;
 
-    GGML_ASSERT(inp->seq_off != nullptr && cparams.n_rs_seq == 0);
+    GGML_ASSERT(inp->seq_off != nullptr);
 
     ggml_tensor * conv = ggml_ssm_conv_ragged(ctx0, cur, past, weight, inp->seq_off, false);
 
     const size_t row_size = ggml_row_size(conv->type, n_channels);
 
-    ggml_tensor * states_new = ggml_view_2d(ctx0, conv, n_state, n_seqs, ggml_row_size(conv->type, n_state), n_tokens*row_size);
-    ggml_tensor * cells      = ggml_view_2d(ctx0, state, n_state, n_seqs, state->nb[1],
-            inp->mctx->get_head()*state->nb[1] + offset*(n_conv - 1)*ggml_element_size(state));
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, states_new, cells));
+    if (cparams.n_rs_seq == 0) {
+        ggml_tensor * states_new = ggml_view_2d(ctx0, conv, n_state, n_seqs, ggml_row_size(conv->type, n_state), n_tokens*row_size);
+        ggml_tensor * cells      = ggml_view_2d(ctx0, state, n_state, n_seqs, state->nb[1],
+                inp->mctx->get_head()*state->nb[1] + offset*(n_conv - 1)*ggml_element_size(state));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, states_new, cells));
+    }
 
     return ggml_view_2d(ctx0, conv, n_channels, n_tokens, row_size, 0);
 }
@@ -375,9 +475,16 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     if (ubatch.is_ragged()) {
         past = ggml_cont(ctx0, past);
 
+        const bool with_rollback = cparams.n_rs_seq > 0;
+
+        ggml_tensor * inputs = dynamic || with_rollback ? conv_ragged_inputs(cur, past) : nullptr;
+        if (with_rollback) {
+            store_conv_ragged_snapshots(inputs, state, inp, offset);
+        }
+
         ggml_tensor * out = convolve_ragged(cur, weight, past, state, inp, offset);
         if (dynamic) {
-            out = ggml_add(ctx0, out, convolve_ragged_taps(cur, dynamic, past));
+            out = ggml_add(ctx0, out, convolve_ragged_taps(cur, dynamic, inputs));
         }
 
         out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));

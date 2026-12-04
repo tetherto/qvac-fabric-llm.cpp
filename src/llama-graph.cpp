@@ -1354,8 +1354,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     return res;
 }
 
-void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
-    const auto * attn_ctx = mctx->get_attn();
+void llm_graph_input_mem_hybrid_iswa_rel::set_segment_input(
+        const segment & seg, const llama_kv_cache_iswa_context * attn_ctx, const llama_ubatch * ubatch) const {
+    const auto * inp_attn = seg.inp_attn.get();
 
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
@@ -1367,8 +1368,8 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos->buffer) {
-        attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+    if (seg.self_rel_pos->buffer) {
+        attn_ctx->get_base()->set_input_relative_pos(seg.self_rel_pos, ubatch, extent);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1381,11 +1382,54 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos_swa->buffer) {
-        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+    if (seg.self_rel_pos_swa->buffer) {
+        attn_ctx->get_swa()->set_input_relative_pos(seg.self_rel_pos_swa, ubatch, extent_swa);
+    }
+}
+
+void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
+    for (uint32_t i = 0; i < (uint32_t) segments.size(); ++i) {
+        const llama_ubatch * ubatch_seg = mctx->get_segment_ubatch(i);
+        set_segment_input(segments[i], mctx->get_attn(i), ubatch_seg ? ubatch_seg : ubatch);
     }
 
     llm_graph_set_input_rs(inp_rs.get(), mctx->get_recr(), ubatch);
+}
+
+// is_segment: the ubatch is a segment of the ubatch of the graph, so its sequence decides the stream of the K/V views
+bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse_segment(
+        const segment & seg, const llama_kv_cache_iswa_context * attn_ctx, const llama_ubatch & ubatch, bool is_segment,
+        const llama_cparams & cparams) const {
+    const auto * inp_attn = seg.inp_attn.get();
+
+    bool res = true;
+
+    res &= seg.n_tokens == ubatch.n_tokens;
+    res &= !is_segment || seg.seq_id == ubatch.seq_id_unq[0];
+
+    // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
+
+    // base tensors may not be allocated if there are no non-SWA attention layers
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        res &= inp_attn->self_k_idxs->ne[0] == ubatch.n_tokens;
+    }
+
+    res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), ubatch, cparams);
+
+    res &= seg.self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+    res &= seg.self_rel_pos->ne[1] == ubatch.n_tokens;
+
+    // swa tensors may not be allocated if there are no SWA attention layers
+    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+        res &= inp_attn->self_k_idxs_swa->ne[0] == ubatch.n_tokens;
+    }
+
+    res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), ubatch, cparams);
+
+    res &= seg.self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+    res &= seg.self_rel_pos_swa->ne[1] == ubatch.n_tokens;
+
+    return res;
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -1393,31 +1437,14 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     this->mctx = mctx;
 
-    bool res = true;
+    bool res = segments.size() == mctx->get_n_segments();
 
-    const auto * attn_ctx = mctx->get_attn();
-
-    // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
-
-    // base tensors may not be allocated if there are no non-SWA attention layers
-    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
-        res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    for (uint32_t i = 0; res && i < (uint32_t) segments.size(); ++i) {
+        const llama_ubatch * ubatch_seg = mctx->get_segment_ubatch(i);
+        res &= segments[i].i_token == mctx->get_segment_row(i);
+        res &= can_reuse_segment(segments[i], mctx->get_attn(i), ubatch_seg ? *ubatch_seg : params.ubatch, ubatch_seg != nullptr,
+                params.cparams);
     }
-
-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
-
-    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
-
-    // swa tensors may not be allocated if there are no SWA attention layers
-    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
-        res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
-    }
-
-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
-
-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -4412,31 +4439,26 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
     return (llm_graph_input_mem_hybrid_iswa *) res->add_input(std::move(inp));
 }
 
-llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_iswa_rel(
-        uint32_t extent,
-        uint32_t extent_swa) const {
-    const auto * mctx_cur = static_cast<const llama_memory_hybrid_iswa_context *>(mctx);
-
-    auto inp_rs = build_rs_inp_impl(ctx0, ubatch, mctx_cur->get_recr());
-
-    const auto * attn_ctx = mctx_cur->get_attn();
-
+llm_graph_input_mem_hybrid_iswa_rel::segment llm_graph_context::build_inp_mem_hybrid_iswa_rel_segment(
+        const llama_kv_cache_iswa_context * attn_ctx,
+        const llama_ubatch & ubatch_seg,
+        uint32_t i_token) const {
     auto inp_attn = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, attn_ctx);
 
     // dense masks: the bias is gathered by the distance to each cell of the K/V view
     {
-        inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
-        inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
+        inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch_seg);
+        inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch_seg);
 
-        inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch_seg, cparams);
         inp_attn->self_attn_mask.cnv = inp_attn->self_attn_mask.raw;
     }
 
     {
-        inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
-        inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
+        inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch_seg);
+        inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch_seg);
 
-        inp_attn->self_attn_mask_swa.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        inp_attn->self_attn_mask_swa.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch_seg, cparams);
         inp_attn->self_attn_mask_swa.cnv = inp_attn->self_attn_mask_swa.raw;
     }
 
@@ -4446,21 +4468,43 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
 
-    auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
+    llm_graph_input_mem_hybrid_iswa_rel::segment seg;
+    seg.inp_attn = std::move(inp_attn);
+    seg.i_token  = i_token;
+    seg.n_tokens = ubatch_seg.n_tokens;
+    seg.seq_id   = ubatch_seg.n_seqs_unq > 0 ? ubatch_seg.seq_id_unq[0] : 0;
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos);
-    ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+    seg.self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch_seg.n_tokens);
+    ggml_set_input(seg.self_rel_pos);
+    ggml_set_name(seg.self_rel_pos, "attn_inp_rel_pos");
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos_swa);
-    ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+    seg.self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch_seg.n_tokens);
+    ggml_set_input(seg.self_rel_pos_swa);
+    ggml_set_name(seg.self_rel_pos_swa, "attn_inp_rel_pos_swa");
+
+    return seg;
+}
+
+llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_iswa_rel(
+        uint32_t extent,
+        uint32_t extent_swa) const {
+    const auto * mctx_cur = static_cast<const llama_memory_hybrid_iswa_context *>(mctx);
+
+    auto inp_rs = build_rs_inp_impl(ctx0, ubatch, mctx_cur->get_recr());
+
+    auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_rs), mctx_cur, extent, extent_swa);
+
+    for (uint32_t i = 0; i < mctx_cur->get_n_segments(); ++i) {
+        const llama_ubatch * ubatch_seg = mctx_cur->get_segment_ubatch(i);
+        inp->segments.push_back(build_inp_mem_hybrid_iswa_rel_segment(
+                mctx_cur->get_attn(i), ubatch_seg ? *ubatch_seg : ubatch, mctx_cur->get_segment_row(i)));
+    }
 
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
 
-ggml_tensor * llm_graph_context::build_attn(
-        llm_graph_input_mem_hybrid_iswa_rel * inp,
+ggml_tensor * llm_graph_context::build_attn_segment(
+        const llm_graph_input_mem_hybrid_iswa_rel::segment & seg,
         ggml_tensor * wo,
         ggml_tensor * wo_b,
         ggml_tensor * wo_s,
@@ -4473,7 +4517,7 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
 
-    auto * inp_attn = inp->get_attn();
+    auto * inp_attn = seg.inp_attn.get();
 
     const auto & attn_mask = is_swa ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask;
 
@@ -4481,7 +4525,7 @@ ggml_tensor * llm_graph_context::build_attn(
     //       needs a kv_rows flash attention with a per-head mask (CUDA has none)
     GGML_ASSERT(attn_mask.rows == nullptr);
 
-    ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+    ggml_tensor * rel_pos = is_swa ? seg.self_rel_pos_swa : seg.self_rel_pos;
 
     // flash attention adds the bias by index: no mask per head
     if (cparams.flash_attn && cparams.fused_fa_idx_bias) {
@@ -4490,13 +4534,13 @@ ggml_tensor * llm_graph_context::build_attn(
         return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, table, attn_mask.raw, nullptr, sinks, nullptr, kq_scale, il, rel_pos, n_kv_max);
     }
 
-    // gather the bias by distance: [n_kv, n_tokens/n_stream, n_head, n_stream]
+    // gather the bias by distance: [n_kv, n_tokens/n_stream, n_head, n_stream], for the tokens of the segment
     const int64_t n_head   = table->ne[1];
     const int64_t n_stream = attn_mask.raw->ne[3];
     const int64_t n_kv     = rel_pos->ne[0];
 
     ggml_tensor * kq_b = ggml_get_rows(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3)), rel_pos);
-    kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
+    kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, seg.n_tokens/n_stream, n_stream);
     kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
     cb(kq_b, "kq_b", il);
 
@@ -4512,6 +4556,50 @@ ggml_tensor * llm_graph_context::build_attn(
     cb(kq_mask, "kq_mask_rel_pos", il);
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
+}
+
+// the rows [i_token, i_token + n_tokens) of a [.., .., n_tokens of the ubatch] tensor
+static ggml_tensor * llm_graph_segment_rows(ggml_context * ctx, ggml_tensor * cur, int64_t i_token, int64_t n_tokens) {
+    return ggml_view_3d(ctx, cur, cur->ne[0], cur->ne[1], n_tokens, cur->nb[1], cur->nb[2], i_token*cur->nb[2]);
+}
+
+// joins the results [first, last) along the tokens, halving the range so that a row is copied a logarithmic number of times
+static ggml_tensor * llm_graph_join_rows(ggml_context * ctx, const std::vector<ggml_tensor *> & parts, size_t first, size_t last) {
+    if (last - first == 1) {
+        return parts[first];
+    }
+    const size_t mid = first + (last - first)/2;
+    return ggml_concat(ctx, llm_graph_join_rows(ctx, parts, first, mid), llm_graph_join_rows(ctx, parts, mid, last), 1);
+}
+
+// The attention of a ubatch: of all its rows at once, or segment by segment where the memory takes sequences in one
+// ubatch that its cache streams cannot attend as one block. The projections around it see all rows either way.
+ggml_tensor * llm_graph_context::build_attn(
+        llm_graph_input_mem_hybrid_iswa_rel * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * wo_s,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * table,
+        ggml_tensor * sinks,
+            float     kq_scale,
+            int       il) const {
+    if (inp->segments.size() == 1) {
+        return build_attn_segment(inp->segments[0], wo, wo_b, wo_s, q_cur, k_cur, v_cur, table, sinks, kq_scale, il);
+    }
+
+    std::vector<ggml_tensor *> parts;
+    for (const auto & seg : inp->segments) {
+        parts.push_back(build_attn_segment(seg, wo, wo_b, wo_s,
+                llm_graph_segment_rows(ctx0, q_cur, seg.i_token, seg.n_tokens),
+                llm_graph_segment_rows(ctx0, k_cur, seg.i_token, seg.n_tokens),
+                llm_graph_segment_rows(ctx0, v_cur, seg.i_token, seg.n_tokens),
+                llm_graph_segment_rows(ctx0, table, seg.i_token, seg.n_tokens),
+                sinks, kq_scale, il));
+    }
+    return llm_graph_join_rows(ctx0, parts, 0, parts.size());
 }
 
 void llm_graph_context::build_dense_out(

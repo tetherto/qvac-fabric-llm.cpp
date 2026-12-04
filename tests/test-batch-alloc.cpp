@@ -1362,6 +1362,96 @@ static void test_mtp_embd_width(testing & t) {
     });
 }
 
+// tokens per seq, a seq with none is left out of the batch: its id is a gap between its neighbors
+static void add_seqs(batch_builder & bb, std::initializer_list<int> n_tokens) {
+    llama_seq_id s = 0;
+    for (int n : n_tokens) {
+        for (int i = 0; i < n; ++i) {
+            bb.add(i, {s}, i == n - 1);
+        }
+        ++s;
+    }
+}
+
+static void assert_segment(testing & t, const llama_ubatch_segment & seg, uint32_t i_token, uint32_t n_seqs, uint32_t n_seq_tokens,
+        llama_seq_id seq_first) {
+    t.assert_equal(i_token, seg.i_token);
+    t.assert_equal(n_seqs, seg.ubatch.n_seqs);
+    t.assert_equal(n_seqs, seg.ubatch.n_seqs_unq);
+    t.assert_equal(n_seq_tokens, seg.ubatch.n_seq_tokens);
+    t.assert_equal(n_seqs*n_seq_tokens, seg.ubatch.n_tokens);
+    t.assert_true(seg.ubatch.equal_seqs());
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        t.assert_equal(seq_first + (llama_seq_id) s, seg.ubatch.seq_id_unq[s]);
+        t.assert_equal((int32_t) s, seg.ubatch.seq_idx[seq_first + s]);
+        for (uint32_t i = 0; i < n_seq_tokens; ++i) {
+            t.assert_equal(seq_first + (llama_seq_id) s, seg.ubatch.seq_id[s*n_seq_tokens + i][0]);
+            t.assert_equal((llama_pos) i, seg.ubatch.pos[s*n_seq_tokens + i]);
+        }
+    }
+}
+
+static void test_segments(testing & t) {
+    llama_vocab vocab;
+
+    t.test("neighbors_of_one_length_share_a_segment", [&](testing & t) {
+        batch_builder bb(2, nullptr, 8);
+        add_seqs(bb, {3, 3, 0, 3, 5, 5});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        const llama_ubatch ub = ba.split_ragged(32);
+        t.assert_equal(19u, ub.n_tokens);
+        t.assert_true(ub.is_ragged());
+
+        // seq 2 has no tokens, so seq 3 does not follow seq 1; seqs 4 and 5 are longer
+        const auto segments = llama_ubatch_split_segments(ub);
+        t.assert_equal((size_t) 3, segments.size());
+        assert_segment(t, segments[0], 0, 2, 3, 0);
+        assert_segment(t, segments[1], 6, 1, 3, 3);
+        assert_segment(t, segments[2], 9, 2, 5, 4);
+    });
+
+    t.test("equal_split_without_sequential_ids_has_a_segment_per_run", [&](testing & t) {
+        batch_builder bb(2, nullptr, 8);
+        add_seqs(bb, {2, 2, 0, 2});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        const llama_ubatch ub = ba.split_equal(32, false, 0);
+        t.assert_equal(6u, ub.n_tokens);
+        t.assert_true(ub.equal_seqs());
+
+        const auto segments = llama_ubatch_split_segments(ub);
+        t.assert_equal((size_t) 2, segments.size());
+        assert_segment(t, segments[0], 0, 2, 2, 0);
+        assert_segment(t, segments[1], 4, 1, 2, 3);
+    });
+
+    t.test("splits_take_at_most_n_seqs", [&](testing & t) {
+        batch_builder bb(2, nullptr, 8);
+        add_seqs(bb, {2, 3, 4, 5});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        llama_ubatch ub = ba.split_ragged(32, 3);
+        t.assert_equal("three seqs of the four", 3u, ub.n_seqs);
+        t.assert_equal(9u, ub.n_tokens);
+
+        ub = ba.split_ragged(32, 3);
+        t.assert_equal("the last seq", 1u, ub.n_seqs);
+        t.assert_equal(5u, ub.n_tokens);
+
+        ba.split_reset();
+        ub = ba.split_equal(32, false, 0, 2);
+        t.assert_equal("two seqs with the tokens of the shorter", 2u, ub.n_seqs);
+        t.assert_equal(4u, ub.n_tokens);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1383,6 +1473,7 @@ int main(int argc, char ** argv) {
     t.test("compat",         test_compat);
     t.test("split",          test_split);
     t.test("keep_tail",      test_keep_tail);
+    t.test("segments",       test_segments);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
 

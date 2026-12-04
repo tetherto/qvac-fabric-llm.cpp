@@ -8,6 +8,16 @@
 // llama_memory_hybrid_iswa
 //
 
+// the archs whose graphs build the attention of a ubatch per segment
+static bool llama_attn_segments_arch(llm_arch arch) {
+    return arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+}
+
+static bool llama_attn_segments_off() {
+    const char * env = getenv("LLAMA_ATTN_SEGMENTS");
+    return env && atoi(env) == 0;
+}
+
 llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         const llama_model & model,
                       bool   no_alloc,
@@ -30,6 +40,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr) :
+    segmented(llama_attn_segments_arch(model.arch) && !llama_attn_segments_off()),
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
@@ -64,41 +75,101 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
             : filter_recr
     )) {}
 
+llama_ubatch llama_memory_hybrid_iswa::split_next(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all, bool any_seqs, uint32_t n_seqs_max) const {
+    if (embd_all) {
+        // if all tokens are output, split by sequence
+        return balloc.split_seq(n_ubatch);
+    }
+
+    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+    // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+    //   so that the rollback snapshots remain valid
+    const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+
+    const uint32_t n_keep_tail = n_rs_seq > 0 ? n_rs_seq + 1 : 0;
+
+    if (any_seqs && mem_recr->rs_ragged) {
+        // sequences of different lengths share a ubatch
+        return balloc.split_ragged(n_ubatch, n_seqs_max, n_keep_tail);
+    }
+
+    // sequential sequence ids only where the attention cache needs them for its streams
+    return balloc.split_equal(n_ubatch, !any_seqs, n_keep_tail, n_seqs_max);
+}
+
+// any_seqs: the attention takes any sequences in a ubatch (a unified cache, or segments)
+// n_seqs_max: most sequence sets of a ubatch
+std::vector<llama_ubatch> llama_memory_hybrid_iswa::split(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all, bool any_seqs, uint32_t n_seqs_max) const {
+    balloc.split_reset();
+
+    std::vector<llama_ubatch> ubatches;
+    while (true) {
+        llama_ubatch ubatch = split_next(balloc, n_ubatch, embd_all, any_seqs, n_seqs_max);
+        if (ubatch.n_tokens == 0) {
+            break;
+        }
+        ubatches.push_back(std::move(ubatch)); // NOLINT
+    }
+    return ubatches;
+}
+
+// a segment holds sequence sets with one sequence id each
+static bool llama_ubatches_segmentable(const std::vector<llama_ubatch> & ubatches) {
+    for (const llama_ubatch & ubatch : ubatches) {
+        if (ubatch.n_seqs_unq != ubatch.n_seqs) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<std::vector<llama_ubatch_segment>> llama_ubatches_split_segments(const std::vector<llama_ubatch> & ubatches) {
+    std::vector<std::vector<llama_ubatch_segment>> segments;
+    for (const llama_ubatch & ubatch : ubatches) {
+        segments.push_back(llama_ubatch_split_segments(ubatch));
+    }
+    return segments;
+}
+
+// A segment adds the nodes of one attention to every layer of the graph. A ubatch with more segments than this is
+// split again with at most as many sequence sets, which bounds the nodes of its graph: llama_context::graph_max_nodes
+// budgets them from get_n_segments_max.
+static constexpr uint32_t LLAMA_ATTN_SEGMENTS_MAX = 16;
+
+static bool llama_segments_fit(const std::vector<std::vector<llama_ubatch_segment>> & segments) {
+    for (const auto & of_ubatch : segments) {
+        if (of_ubatch.size() > LLAMA_ATTN_SEGMENTS_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<llama_ubatch> llama_segment_ubatches(const std::vector<std::vector<llama_ubatch_segment>> & segments) {
+    std::vector<llama_ubatch> ubatches;
+    for (const auto & of_ubatch : segments) {
+        for (const llama_ubatch_segment & segment : of_ubatch) {
+            ubatches.push_back(segment.ubatch);
+        }
+    }
+    return ubatches;
+}
+
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
-        balloc.split_reset();
-
         // follow the recurrent pattern for creating the ubatch splits
-        std::vector<llama_ubatch> ubatches;
+        // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+        const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
 
-        while (true) {
-            llama_ubatch ubatch;
+        bool in_segments = segmented && !unified;
 
-            if (embd_all) {
-                // if all tokens are output, split by sequence
-                ubatch = balloc.split_seq(n_ubatch);
-            } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
-
-                // [TAG_RECURRENT_ROLLBACK_SPLITS]
-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                //   so that the rollback snapshots remain valid
-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
-
-                if (unified && mem_recr->rs_ragged) {
-                    // sequences of different lengths share a ubatch (the attention cache takes any ubatch when unified)
-                    ubatch = balloc.split_ragged(n_ubatch);
-                } else {
-                    ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
-                }
-            }
-
-            if (ubatch.n_tokens == 0) {
-                break;
-            }
-
-            ubatches.push_back(std::move(ubatch)); // NOLINT
+        std::vector<llama_ubatch> ubatches = split(balloc, n_ubatch, embd_all, unified || in_segments, UINT32_MAX);
+        if (in_segments && !llama_ubatches_segmentable(ubatches)) {
+            in_segments = false;
+            ubatches    = split(balloc, n_ubatch, embd_all, unified, UINT32_MAX);
+        }
+        if (in_segments && !llama_segments_fit(llama_ubatches_split_segments(ubatches))) {
+            ubatches = split(balloc, n_ubatch, embd_all, true, LLAMA_ATTN_SEGMENTS_MAX);
         }
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
@@ -113,17 +184,29 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
+        // the attention cache takes the ubatches, or the segments of all of them in their order
+        std::vector<std::vector<llama_ubatch_segment>> segments;
+        if (in_segments) {
+            segments = llama_ubatches_split_segments(ubatches);
+        }
+        const std::vector<llama_ubatch> ubatches_attn = in_segments ? llama_segment_ubatches(segments) : ubatches;
+
         // prepare the attention cache (iswa version returns both base and swa slot infos)
-        auto sinfos_base = mem_attn->get_base()->prepare(ubatches);
+        auto sinfos_base = mem_attn->get_base()->prepare(ubatches_attn);
         if (sinfos_base.empty()) {
             LLAMA_LOG_ERROR("%s: failed to prepare attention base ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
-        auto sinfos_swa = mem_attn->get_swa()->prepare(ubatches);
+        auto sinfos_swa = mem_attn->get_swa()->prepare(ubatches_attn);
         if (sinfos_swa.empty()) {
             LLAMA_LOG_ERROR("%s: failed to prepare attention swa ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+
+        if (in_segments) {
+            return std::make_unique<llama_memory_hybrid_iswa_context>(
+                    this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(segments));
         }
 
         return std::make_unique<llama_memory_hybrid_iswa_context>(
@@ -141,9 +224,18 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_update(llama_context * l
     return std::make_unique<llama_memory_hybrid_iswa_context>(this, lctx, optimize);
 }
 
+bool llama_memory_hybrid_iswa::get_any_seqs() const {
+    return mem_attn->get_base()->get_n_stream() == 1 || segmented;
+}
+
+uint32_t llama_memory_hybrid_iswa::get_n_segments_max() const {
+    const bool unified = mem_attn->get_base()->get_n_stream() == 1;
+    return segmented && !unified ? LLAMA_ATTN_SEGMENTS_MAX : 1;
+}
+
 bool llama_memory_hybrid_iswa::get_ragged() const {
-    // see init_batch: the ragged split needs a unified attention cache
-    return mem_attn->get_base()->get_n_stream() == 1 && mem_recr->rs_ragged;
+    // see init_batch: the ragged split needs an attention that takes any sequences in a ubatch
+    return get_any_seqs() && mem_recr->rs_ragged;
 }
 
 bool llama_memory_hybrid_iswa::get_can_shift() const {
@@ -268,10 +360,33 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
 
+llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
+                         llama_memory_hybrid_iswa * mem,
+                                  slot_info_vec_t   sinfos_base,
+                                  slot_info_vec_t   sinfos_swa,
+                        std::vector<llama_ubatch>   ubatches,
+    std::vector<std::vector<llama_ubatch_segment>>  ubatch_segments) :
+    ubatches(std::move(ubatches)),
+    ctx_recr(new llama_memory_recurrent_context(mem->get_mem_recr(), this->ubatches)),
+    status(ctx_recr->get_status()) {
+    size_t i_sinfo = 0;
+    for (auto & of_ubatch : ubatch_segments) {
+        segments.emplace_back();
+        for (llama_ubatch_segment & seg : of_ubatch) {
+            segments.back().push_back({ seg.i_token, seg.ubatch, std::make_unique<llama_kv_cache_iswa_context>(
+                    mem->get_mem_attn(), slot_info_vec_t { sinfos_base[i_sinfo] }, slot_info_vec_t { sinfos_swa[i_sinfo] },
+                    std::vector<llama_ubatch> { seg.ubatch }) });
+            ++i_sinfo;
+        }
+    }
+}
+
 bool llama_memory_hybrid_iswa_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
-    ctx_attn->next();
+    if (ctx_attn) {
+        ctx_attn->next();
+    }
     ctx_recr->next();
 
     if (++i_next >= ubatches.size()) {
@@ -281,12 +396,24 @@ bool llama_memory_hybrid_iswa_context::next() {
     return true;
 }
 
+bool llama_memory_hybrid_iswa_context::apply_attn() {
+    if (ctx_attn) {
+        return ctx_attn->apply();
+    }
+
+    bool res = true;
+    for (segment & seg : segments[i_next]) {
+        res = res & seg.ctx->apply();
+    }
+    return res;
+}
+
 bool llama_memory_hybrid_iswa_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 
     bool res = true;
 
-    res = res & ctx_attn->apply();
+    res = res & apply_attn();
     res = res & ctx_recr->apply();
 
     return res;
@@ -302,7 +429,26 @@ const llama_ubatch & llama_memory_hybrid_iswa_context::get_ubatch() const {
 }
 
 const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn() const {
-    return static_cast<const llama_kv_cache_iswa_context *>(ctx_attn.get());
+    return get_attn(0);
+}
+
+uint32_t llama_memory_hybrid_iswa_context::get_n_segments() const {
+    return segments.empty() ? 1 : (uint32_t) segments[i_next].size();
+}
+
+const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn(uint32_t i) const {
+    if (segments.empty()) {
+        return static_cast<const llama_kv_cache_iswa_context *>(ctx_attn.get());
+    }
+    return segments[i_next][i].ctx.get();
+}
+
+const llama_ubatch * llama_memory_hybrid_iswa_context::get_segment_ubatch(uint32_t i) const {
+    return segments.empty() ? nullptr : &segments[i_next][i].ubatch;
+}
+
+uint32_t llama_memory_hybrid_iswa_context::get_segment_row(uint32_t i) const {
+    return segments.empty() ? 0 : segments[i_next][i].i_token;
 }
 
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {

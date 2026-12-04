@@ -1362,6 +1362,11 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 }
 
+// a unified cache has no streams that need neighboring sequence ids
+bool llama_kv_cache::get_any_seqs() const {
+    return n_stream == 1;
+}
+
 bool llama_kv_cache::get_can_shift() const {
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     const int n_pos_per_embd = hparams.n_pos_per_embd();

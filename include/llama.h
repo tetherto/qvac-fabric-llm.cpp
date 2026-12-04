@@ -849,6 +849,14 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Check if a ubatch of the memory takes sequences whatever their ids are. A batch then costs one ubatch per group
+    // of sequences with the same number of tokens, otherwise one per run of neighboring sequence ids with it.
+    LLAMA_API bool llama_memory_takes_any_seqs(llama_memory_t mem);
+
+    // Check if a ubatch of the memory takes sequences with different numbers of tokens. A batch is then one ubatch
+    // while it fits, whatever its sequences hold.
+    LLAMA_API bool llama_memory_takes_any_lengths(llama_memory_t mem);
+
     //
     // State / sessions
     //

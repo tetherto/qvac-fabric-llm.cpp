@@ -254,6 +254,11 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
     return std::make_unique<llama_kv_cache_iswa_context>(this, lctx, optimize);
 }
 
+// a unified cache has no streams that need neighboring sequence ids
+bool llama_kv_cache_iswa::get_any_seqs() const {
+    return kv_base->get_n_stream() == 1;
+}
+
 bool llama_kv_cache_iswa::get_can_shift() const {
     return kv_base->get_can_shift() &&
            kv_swa->get_can_shift() &&
