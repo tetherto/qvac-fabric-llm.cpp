@@ -570,15 +570,17 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
         uint32_t new_head = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
-            }
+        // the cells of the sequence at positions [p0, p1), from its position index instead of a pass over every cell
+        // (with several sequences in one large cache the server removes drafts of each sequence every step)
+        seq_rm_idxs.clear();
+        const auto & sp = cells.seq_pos_get(seq_id);
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
+            seq_rm_idxs.push_back(it->second);
+        }
 
-            if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-                if (new_head == cells.size()) {
-                    new_head = i;
-                }
+        for (const uint32_t i : seq_rm_idxs) {
+            if (cells.seq_rm(i, seq_id)) {
+                new_head = std::min(new_head, i);
             }
         }
 
