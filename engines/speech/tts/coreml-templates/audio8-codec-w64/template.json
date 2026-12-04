@@ -35,7 +35,7 @@
     "ane_compile_reserve_bytes": 1029701632,
     "load_peak_bytes": {
       "cpu_and_ane": null,
-      "all": 359661568,
+      "all": 360710144,
       "cpu_and_gpu": null,
       "cpu_only": null
     },
@@ -55,9 +55,9 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 22,
+      "runs": 25,
       "resident_bytes": 372244480,
-      "basis": "Each constant is 1.25 x the largest value measured over 22 overlapped generated-schedule runs on the validated_for hosts (10 on the M2, macOS 27.2.1; 12 on the M4 Max CI runners, macOS 26.7.2), rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers 345.5 MiB (M2); load_peak_bytes.all the load and warm-up, 274.2 MiB (M4 Max); the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes) with fit's 4 MiB of stream buffers the steady state, 286.9 MiB (M4 Max, where `all` keeps the GPU's copy of the weights in the process; the M2 settles within 21.7 MiB); and ane_compile_reserve_bytes ANECompilerService's size while loading and warming, 784.8 MiB (M4 Max)"
+      "basis": "Each constant is 1.25 x the largest value measured over 25 overlapped generated-schedule runs on the validated_for hosts (10 on the M2, macOS 27.2.1; 15 on the M4 Max CI runners, macOS 26.7.2), rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers 345.5 MiB (M2); load_peak_bytes.all the load and warm-up, 274.8 MiB (M4 Max); the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes) with fit's 4 MiB of stream buffers the steady state, 286.9 MiB (M4 Max, where `all` keeps the GPU's copy of the weights in the process; the M2 settles within 21.7 MiB); and ane_compile_reserve_bytes ANECompilerService's size while loading and warming, 784.8 MiB (M4 Max)"
     }
   },
   "patches": [
