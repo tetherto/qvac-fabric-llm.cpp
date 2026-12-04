@@ -685,6 +685,19 @@ def coinciding_tensors(twin_a, twin_b):
     return sorted(n for n in a if n in b and a[n] == b[n])
 
 
+def tensor_digests(path):
+    """name -> sha256 of each tensor's bytes, so twins can be compared after they are deleted."""
+    import gguf
+
+    return {t.name: hashlib.sha256(np.asarray(t.data).tobytes()).hexdigest()
+            for t in gguf.GGUFReader(str(path)).tensors}
+
+
+def coinciding_digests(a, b):
+    """coinciding_tensors() of two twins from their tensor_digests()."""
+    return sorted(n for n in a if n in b and a[n] == b[n])
+
+
 def check_twins_differ(twin_a, twin_b, what):
     same = coinciding_tensors(twin_a, twin_b)
     if same:
@@ -709,8 +722,42 @@ def expand_args(args, gguf, out):
     return res
 
 
+# Runs an exporter script (argv[1], then its own arguments) with every
+# OpPalettizerConfig it makes defaulting to QVAC_COREML_KMEANS_WORKERS k-means
+# worker processes. coremltools clusters each channel group of a palettized
+# weight on its own, with the same function in one process or in a pool, so
+# the workers change the exporter's run time (about half an hour for a 0.6B
+# encoder in one process), not its output.
+KMEANS_BOOTSTRAP = """
+import os, runpy, sys
+import coremltools.optimize.coreml as cto_coreml
+_config = cto_coreml.OpPalettizerConfig
+def _with_workers(*args, **kwargs):
+    kwargs.setdefault("num_kmeans_workers", int(os.environ["QVAC_COREML_KMEANS_WORKERS"]))
+    return _config(*args, **kwargs)
+cto_coreml.OpPalettizerConfig = _with_workers
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+# The exporter flag that turns on coremltools k-means palettization.
+PALETTIZE_FLAGS = ("--palettize-bits",)
+
+
+def kmeans_workers():
+    """Worker processes for a palettizing exporter: $QVAC_COREML_KMEANS_WORKERS, else up to 8."""
+    env = os.environ.get("QVAC_COREML_KMEANS_WORKERS")
+    if env:
+        return max(1, int(env))
+    return max(1, min(8, os.cpu_count() or 1))
+
+
 def run_exporter(exporter, gguf, out_dir, python=None, root=None):
-    """Runs template.json-style `exporter` {path, args[, gguf_name]} on `gguf`; returns the .mlpackage."""
+    """Runs template.json-style `exporter` {path, args[, gguf_name]} on `gguf`; returns the .mlpackage.
+
+    An exporter whose args palettize weights runs under KMEANS_BOOTSTRAP with
+    kmeans_workers() worker processes (the same package, sooner)."""
     root = Path(root or repo_root())
     script = Path(exporter["path"])
     if not script.is_absolute():
@@ -730,8 +777,15 @@ def run_exporter(exporter, gguf, out_dir, python=None, root=None):
             feed.unlink()
         feed.symlink_to(Path(gguf).resolve())
         gguf = feed
-    cmd = [python or sys.executable, str(script)] + expand_args(exporter.get("args", []), gguf, out_dir)
-    run(cmd, f"exporter {script.name}")
+    args = expand_args(exporter.get("args", []), gguf, out_dir)
+    env = None
+    workers = kmeans_workers()
+    if workers > 1 and any(a in PALETTIZE_FLAGS for a in args):
+        cmd = [python or sys.executable, "-c", KMEANS_BOOTSTRAP, str(script)] + args
+        env = dict(os.environ, QVAC_COREML_KMEANS_WORKERS=str(workers))
+    else:
+        cmd = [python or sys.executable, str(script)] + args
+    run(cmd, f"exporter {script.name}", env=env)
     pkgs = sorted(p for p in out_dir.rglob("*.mlpackage") if p.is_dir())
     if len(pkgs) != 1:
         raise TemplateError(f"exporter {script.name} left {len(pkgs)} .mlpackage under {out_dir}, expected 1")
@@ -993,6 +1047,15 @@ def _export_twin(tool, tdir_manifest, exporter, seed, types, work, python, root,
     return twin, pkg
 
 
+def free_twin(work, label):
+    """Deletes what _export_twin() and compare_packages() wrote for twin `label` under `work`."""
+    work = Path(work)
+    for f in (work / f"twin-{label}.gguf", work / f"twin-{label}-f32.gguf"):
+        f.unlink(missing_ok=True)
+    for d in (work / f"export-{label}", work / f"export-{label}-input", work / f"gen-{label}.mlpackage"):
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def extract_literals(declared, blobs_a, blobs_b):
     """literals.bin bytes and the template.json `literals` entries, or None when none is declared.
 
@@ -1220,13 +1283,12 @@ def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=
     owned = work is None
     work = Path(work or tempfile.mkdtemp(prefix="qvac-coreml-report-"))
     try:
-        twins = {}
+        digests = {}
         for label, seed, types in cases:
             r = {"template": tj.get("id", tdir.name), "twin": label, "seed": seed, "types": types}
             forced = q_types if label == "Q" else None
             twin, pkg = _export_twin(tool, tdir / "reference-gguf.json", exporter, seed, types, work, python, root,
                                      label.lower(), twin_sets(manifest, str_keys, label.lower()), forced)
-            twins[label] = twin
             # The types the twin really holds, checked against the plan: a
             # gate that claims a precision must have exercised it.
             held = verified_types(twin)
@@ -1238,12 +1300,17 @@ def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=
             if wrong:
                 r["wrong_types"] = wrong
                 r["pass"] = False
+            if label in ("A", "B"):
+                digests[label] = tensor_digests(twin)
             if label == "B":
                 # A tensor equal in twins A and B is one these gates cannot
                 # check (the exporter may fold it into the program).
-                r["coinciding"] = coinciding_tensors(twins["A"], twin)
+                r["coinciding"] = coinciding_digests(digests["A"], digests["B"])
                 r["pass"] = r["pass"] and not r["coinciding"]
             results.append(r)
+            # A 0.6B encoder's f32 twin alone is 2.4 GB: free each twin's
+            # files before the next one is made.
+            free_twin(work, label.lower())
     finally:
         if owned:
             shutil.rmtree(work, ignore_errors=True)

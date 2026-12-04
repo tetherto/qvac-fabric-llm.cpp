@@ -472,7 +472,18 @@ script).
    package with the C++ generator (`qvac-coreml-tool generate`), compares its
    `weight.bin` blob by blob with the exporter's (`qvac-coreml-tool verify`)
    and its spec, patches applied, with the exporter's. `--all` checks every
-   template under `engines/*/coreml-templates/`.
+   template under `engines/*/coreml-templates/`. Each twin's files (the twin,
+   its f32 expansion, both packages) are deleted once it is checked, and
+   twins A and B are compared by per-tensor digests, so a 0.6B encoder's
+   report holds one f32 twin (2.4 GB) at a time.
+
+   An exporter whose arguments include `--palettize-bits` runs with
+   coremltools' k-means in parallel: every `OpPalettizerConfig` it makes
+   defaults to `QVAC_COREML_KMEANS_WORKERS` worker processes (default: the
+   host's cores, at most 8). coremltools clusters each channel group on its
+   own, so the package is the same as in one process; a 0.6B encoder's
+   palettization takes minutes instead of half an hour. `extract` and `real`
+   run the exporter the same way.
 
    On a production GGUF the same comparison is the real-weights gate:
 
