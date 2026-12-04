@@ -1537,6 +1537,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_argmax      = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -4795,6 +4796,20 @@ void llm_graph_context::build_h_nextn_dev() const {
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
 
     res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_argmax() const {
+    // a greedy caller reads the arg-max of each output row instead of scanning its logits on the CPU
+    if (!cparams.output_argmax || res->t_logits == nullptr || res->t_logits->type != GGML_TYPE_F32 ||
+            ggml_n_dims(res->t_logits) > 2 || n_outputs == 0) {
+        return;
+    }
+
+    ggml_tensor * cur = ggml_argmax(ctx0, res->t_logits);
+    cb(cur, "result_argmax", -1);
+    res->t_argmax = cur;
+
+    ggml_build_forward_expand(gf, cur);
 }
 
 static uint32_t sampling_row_elements(const ggml_tensor * t) {

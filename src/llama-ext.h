@@ -143,6 +143,11 @@ LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// Also compute the arg-max of every logits row on the backend (a greedy sampler then skips its pass over the vocabulary)
+LLAMA_API void    llama_set_output_argmax(struct llama_context * ctx, bool value);
+// The arg-max of the logits row of output i of the last batch, -1 when the context did not compute it
+LLAMA_API int32_t llama_get_argmax_ith   (struct llama_context * ctx, int32_t i);
+
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0

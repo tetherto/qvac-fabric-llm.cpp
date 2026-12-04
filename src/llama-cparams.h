@@ -20,6 +20,7 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    bool     output_argmax      = false; // also output the arg-max of every logits row (llama_get_argmax_ith)
 
     std::vector<int32_t> draft_vocab; // [begin, end) token id pairs a DFlash2 drafter may propose, empty = all
 
