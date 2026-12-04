@@ -108,9 +108,9 @@ class CheckerTest(unittest.TestCase):
                          (30 * MIB, 30 * MIB, 300 * MIB, RESIDENT))
 
     def test_sortformer_prepare_charge_covers_recorded_ci_peaks(self):
-        # M4 Max CI, macOS 26.7.2: the two largest (2026-11-23) and both
-        # overlapped runs recorded on 2026-11-25.
-        recorded_prepare_peaks = (106365336, 104481032, 101990880, 98582960)
+        # M4 Max CI, macOS 26.7.2: the largest (2026-12-03), the two largest
+        # of 2026-11-23 and both overlapped runs recorded on 2026-11-25.
+        recorded_prepare_peaks = (108020168, 106365336, 104481032, 101990880, 98582960)
         measured_template = json.loads(SORTFORMER_TEMPLATE.read_text())
         margin = checker.margin_of(measured_template)
         self.assertEqual(margin, 1.25)
