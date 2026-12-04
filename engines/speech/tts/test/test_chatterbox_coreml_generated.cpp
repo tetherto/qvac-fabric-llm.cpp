@@ -1067,6 +1067,49 @@ void status_os_floor(const std::string & twin) {
     }
 }
 
+// --coreml-ignore-prebuilt belongs to the invocation that passes it: after
+// a CLI in this process parsed it, an ordinary fit and an ordinary shared set
+// still take the prebuilt sidecar next to the GGUF, while options carrying
+// the override plan (and share) the generated route.
+void ignore_prebuilt_scoped(const std::string & twin) {
+    std::fprintf(stderr, "ignore-prebuilt is per invocation: %s\n", twin.c_str());
+    temp_dir scratch("ignore");
+    const fs::path gguf = scratch.path / "s3gen.gguf";
+    fs::copy_file(twin, gguf);
+    fs::create_directories(cb::coreml_stage_path(gguf.string(), cb::COREML_HIFT_SUFFIX));
+    CoremlOptions ordinary;
+    ordinary.cache_dir = (scratch.path / "cache").string();
+    CoremlOptions overridden = ordinary;
+    overridden.ignore_prebuilt = true;
+    check(cb::coreml_route_for_fit(gguf.string(), ordinary).route == "prebuilt", "an ordinary fit takes the prebuilt");
+    check(cb::coreml_route_for_fit(gguf.string(), overridden).route == "generate",
+          "the overridden fit plans the generated route");
+    std::vector<std::string> args = {"chatterbox-fit-params", "--coreml-ignore-prebuilt", "--help"};
+    std::vector<char *> argv;
+    for (auto & a : args) argv.push_back(a.data());
+    std::fflush(stdout);
+    const int saved = ::dup(1);
+    const int null_fd = ::open("/dev/null", O_WRONLY);
+    require(saved >= 0 && null_fd >= 0, "redirect stdout");
+    ::dup2(null_fd, 1);
+    ::close(null_fd);
+    chatterbox_fit_cli_main((int) argv.size(), argv.data());
+    std::fflush(stdout);
+    ::dup2(saved, 1);
+    ::close(saved);
+    check(cb::coreml_route_for_fit(gguf.string(), ordinary).route == "prebuilt",
+          "after a CLI parsed --coreml-ignore-prebuilt, an ordinary fit still takes the prebuilt");
+    mark_loaded(gguf.string());
+    auto generated = cb::s3gen_sidecars::get(gguf.string(), overridden);
+    auto prebuilt = cb::s3gen_sidecars::get(gguf.string(), ordinary);
+    check(generated && generated->generates(), "the overridden shared set generates");
+    check(prebuilt && prebuilt != generated && !prebuilt->generates(),
+          "an ordinary shared set on the same path takes the prebuilt, never the overridden set");
+    generated.reset();
+    prebuilt.reset();
+    cb::s3gen_sidecars::release_all();
+}
+
 // chatterbox-fit-params --json on an assessment that ends in an error (an
 // adjacent prebuilt sidecar, whose memory is not priced, and a missing T3):
 // status 2, coreml-memory-estimate-unavailable, and both component verdicts
@@ -1206,6 +1249,7 @@ int hermetic(const std::vector<std::string> & twins) {
     }
     if (const std::string e = encoder_twin_of(twins); !e.empty()) facts_follow_replacement(e);
     if (const std::string h = hift_twin(twins); !h.empty()) {
+        ignore_prebuilt_scoped(h);
         bound_to_load(h);
         rebound_on_replacement(h);
         plan_bound_to_weights(h);
@@ -1816,9 +1860,9 @@ int memory_schedule(const std::string & gguf, const fs::path & cache, bool prewa
 // Each call ends with a line "[call i] ms=... backend=...".
 int warm_calls(const std::string & gguf, const std::string & cache, int calls, int tokens, bool ignore_prebuilt) {
     if (auto skip = skip_unless_generation()) return *skip;
-    cb::coreml_test().ignore_prebuilt = ignore_prebuilt;
     require(s3gen_preload(gguf, 99, "") == 0, "S3Gen preload");
     CoremlOptions o;
+    o.ignore_prebuilt = ignore_prebuilt;
     o.cache_dir = cache;
     o.prewarm = CoremlOptions::Prewarm::all;
     o.wait = CoremlOptions::Wait::construct;

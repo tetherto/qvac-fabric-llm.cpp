@@ -112,7 +112,7 @@ inline int parse_cli_coreml_option(int argc, char ** argv, int & i, CoremlOption
         return 1;
     }
     if (a == "--coreml-ignore-prebuilt") {
-        coreml_test().ignore_prebuilt = true;
+        o.ignore_prebuilt = true;
         return 1;
     }
     return 0;

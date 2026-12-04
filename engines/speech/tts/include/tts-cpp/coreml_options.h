@@ -72,6 +72,11 @@ struct CoremlOptions {
     std::optional<int64_t> strict_wait_ms;
     // Bytes fit was assessed against; unset -> no memory-degrade.
     std::optional<int64_t> memory_budget_bytes;
+    // Development, Chatterbox only: plan every S3Gen stage as if no prebuilt
+    // sidecar sat next to the GGUF (the generated route), in fit and in
+    // synthesis, so a benchmark measures generated sidecars beside the
+    // exporter's. Only the options that set it are affected.
+    bool ignore_prebuilt = false;
 };
 
 }  // namespace tts_cpp

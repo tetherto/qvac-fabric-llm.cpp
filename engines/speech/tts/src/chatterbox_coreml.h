@@ -480,11 +480,6 @@ struct coreml_test_hooks {
     // The host's macOS version as major * 10000 + minor * 100 + patch, for
     // planning and the status (0: the real one).
     std::atomic<int> os_override{0};
-    // Development (--coreml-ignore-prebuilt): every stage plans as if no
-    // prebuilt sidecar sat next to the S3Gen GGUF, in fit and in synthesis
-    // alike, so a benchmark measures the generated route beside the
-    // exporter's own sidecars.
-    std::atomic<bool> ignore_prebuilt{false};
     // While `tracing` (below), loads started, as "<stage>/<function>", in
     // order. Nothing is recorded otherwise.
     std::vector<std::string> loads() const;

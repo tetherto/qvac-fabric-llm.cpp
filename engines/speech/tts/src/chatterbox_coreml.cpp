@@ -551,7 +551,7 @@ bool coreml_prebuilt_route(const std::string & s3gen_gguf, const CoremlOptions &
     if (s3gen_gguf.empty()) return false;
     const pcm::Resolved resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
     if (!resolved.enabled()) return false;
-    if (coreml_test().ignore_prebuilt.load()) return false;
+    if (options.ignore_prebuilt) return false;
     for (const char * suffix : STAGE_SUFFIXES) {
         if (::tts_cpp::detail::coreml_sidecar_exists(coreml_stage_path(s3gen_gguf, suffix))) return true;
     }
@@ -1253,10 +1253,10 @@ std::map<std::string, std::shared_ptr<s3gen_sidecars>> & sets() {
     return *table;
 }
 
-std::string set_key(const std::string & gguf, const pcm::Resolved & r) {
+std::string set_key(const std::string & gguf, const pcm::Resolved & r, bool ignore_prebuilt) {
     std::ostringstream key;
-    key << gguf << '\n' << (int) r.use << '/' << (int) r.generate << '/' << (int) r.wait << '/' << (int) r.prewarm
-        << '/' << (r.compute_units ? (int) *r.compute_units : -1) << '/'
+    key << gguf << '\n' << (ignore_prebuilt ? "generated-only/" : "") << (int) r.use << '/' << (int) r.generate << '/'
+        << (int) r.wait << '/' << (int) r.prewarm << '/' << (r.compute_units ? (int) *r.compute_units : -1) << '/'
         << (r.strict_wait_ms ? *r.strict_wait_ms : -1) << '\n' << r.cache_dir;
     return key.str();
 }
@@ -1281,14 +1281,14 @@ pcm::OsVersion host_os(const pcm::Manager & manager) {
 // `gguf` names the adjacent sidecars; `source` is the file the templates
 // are matched against (the loaded file, load_snapshot).
 stage_plan plan_stage(const std::string & gguf, const std::string & source, int s, const pcm::Resolved & r,
-                      pcm::ComputeUnits units, const pcm::Manager & manager) {
+                      pcm::ComputeUnits units, const pcm::Manager & manager, bool ignore_prebuilt) {
     stage_plan out;
     out.prebuilt_path = coreml_stage_path(gguf, STAGE_SUFFIXES[s]);
     pcm::PlanInput in;
     in.coreml_built = true;
     in.generation_built = pcm::generation::built();
     in.prebuilt_present =
-        !coreml_test().ignore_prebuilt.load() && ::tts_cpp::detail::coreml_sidecar_exists(out.prebuilt_path);
+        !ignore_prebuilt && ::tts_cpp::detail::coreml_sidecar_exists(out.prebuilt_path);
     // Without a cache directory, or with generation off, nothing can be
     // generated: the GGUF is not opened.
     if (in.generation_built && !in.prebuilt_present && r.enabled() && !r.cache_dir.empty() &&
@@ -1354,7 +1354,8 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::create(const std::string & s3gen
     bool any = false, candidate = false, unvalidated = true;
     for (int s = 0; s < S3GEN_STAGES; ++s) {
         stage_plan & sp = plans[s];
-        sp = plan_stage(s3gen_gguf, snap.source_path, s, p->resolved, p->units, *p->manager);
+        sp = plan_stage(s3gen_gguf, snap.source_path, s, p->resolved, p->units, *p->manager,
+                        options.ignore_prebuilt);
         p->probed = p->probed || sp.probed;
         any = any || sp.plan.route != pcm::Route::none;
         auto & st = p->stages[s];
@@ -1479,7 +1480,7 @@ std::shared_ptr<s3gen_sidecars> s3gen_sidecars::get(const std::string & s3gen_gg
     if (s3gen_gguf.empty()) return nullptr;
     const pcm::Resolved resolved = pcm::resolve_coreml(to_runtime_options(options), COREML_ENV_PREFIX);
     if (!resolved.enabled()) return nullptr;
-    const std::string key = set_key(s3gen_gguf, resolved);
+    const std::string key = set_key(s3gen_gguf, resolved, options.ignore_prebuilt);
     const std::string bound = bound_identity(s3gen_gguf);
     std::shared_ptr<s3gen_sidecars> dropped;  // released outside the lock
     std::lock_guard<std::mutex> lock(sets_mu());
@@ -1785,7 +1786,8 @@ std::vector<coreml_stage_charge> coreml_stage_charges(const std::string & s3gen_
     const pcm::ComputeUnits units = resolved.units_or(pcm::ComputeUnits::cpu_and_ane);
     const std::shared_ptr<pcm::Manager> manager = pcm::Manager::instance();
     for (int s = 0; s < S3GEN_STAGES; ++s) {
-        const stage_plan sp = plan_stage(s3gen_gguf, s3gen_gguf, s, resolved, units, *manager);
+        const stage_plan sp =
+            plan_stage(s3gen_gguf, s3gen_gguf, s, resolved, units, *manager, options.ignore_prebuilt);
         coreml_stage_charge c;
         c.stage = s;
         c.route = pcm::to_string(sp.plan.route);

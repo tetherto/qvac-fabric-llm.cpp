@@ -192,8 +192,11 @@ the route `generated` (made by this process) or `cached` (adopted from the
 cache) and the artifact's path.
 
 `--coreml-ignore-prebuilt` (`tts-cli` and `chatterbox-fit-params`, a
-development flag for benchmarks) plans every stage as if no prebuilt sidecar
-sat next to the GGUF, in fit and in synthesis alike.
+development flag for benchmarks; `CoremlOptions::ignore_prebuilt` in the
+library) plans every stage as if no prebuilt sidecar sat next to the GGUF, in
+fit and in synthesis alike. It travels with the options that set it: other
+fits, Engines and shared sidecar sets in the same process keep the prebuilt
+sidecars.
 
 Parity of the generated sidecars against ggml (q8_0, every function
 generated from the GGUF alone, then each stage on its own and all three
