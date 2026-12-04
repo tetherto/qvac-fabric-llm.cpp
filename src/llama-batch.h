@@ -214,9 +214,9 @@ public:
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // with set_pack_full_seqs: every unused sequence set, when they have one length and fit n_ubatch together (taken
-    // as split_equal takes them, with increasing sequential sequence ids)
+    // as split_equal takes them: only sets with increasing sequential sequence ids if sequential == true)
     // TODO: extend to full sequences of different lengths
-    llama_ubatch split_seq(uint32_t n_ubatch);
+    llama_ubatch split_seq(uint32_t n_ubatch, bool sequential = true);
 
     // for graphs that decode the equal-length sequences of a ubatch together although outputs are wanted for all tokens
     void set_pack_full_seqs(bool value);

@@ -3410,6 +3410,71 @@ static ggml_tensor * build_attn_scale_kv_output(
     return cur;
 }
 
+// the rows [i_token, i_token + n_tokens) of a [.., .., n_tokens of the ubatch] tensor
+static ggml_tensor * llm_graph_segment_rows(ggml_context * ctx, ggml_tensor * cur, int64_t i_token, int64_t n_tokens) {
+    return ggml_view_3d(ctx, cur, cur->ne[0], cur->ne[1], n_tokens, cur->nb[1], cur->nb[2], i_token*cur->nb[2]);
+}
+
+// joins the results [first, last) along the tokens, halving the range so that a row is copied a logarithmic number of times
+static ggml_tensor * llm_graph_join_rows(ggml_context * ctx, const std::vector<ggml_tensor *> & parts, size_t first, size_t last) {
+    if (last - first == 1) {
+        return parts[first];
+    }
+    const size_t mid = first + (last - first)/2;
+    return ggml_concat(ctx, llm_graph_join_rows(ctx, parts, first, mid), llm_graph_join_rows(ctx, parts, mid, last), 1);
+}
+
+// the attention of the tokens of one run of neighboring cache streams, which reads the view of the cache of the run
+static ggml_tensor * build_attn_mha_stream_run(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx,
+        const llama_kv_cache::stream_run & run,
+        ggml_tensor * q,
+        ggml_tensor * kq_mask,
+        ggml_tensor * sinks,
+            int64_t   n_kv_max,
+              float   kq_scale,
+                int   il) {
+    ggml_context * ctx0 = gctx.ctx0;
+
+    const int64_t n_tps = q->ne[2]/kq_mask->ne[3];
+
+    ggml_tensor * k = mctx->get_k(ctx0, il, run);
+    ggml_tensor * v = mctx->get_v(ctx0, il, run);
+
+    const int64_t n_kv = k->ne[2];
+    GGML_ASSERT(n_kv <= kq_mask->ne[0]);
+
+    ggml_tensor * kq_mask_run = ggml_view_4d(ctx0, kq_mask, n_kv, kq_mask->ne[1], kq_mask->ne[2], run.n,
+            kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], run.i0*kq_mask->nb[3]);
+    if (n_kv != kq_mask->ne[0]) {
+        kq_mask_run = ggml_cont(ctx0, kq_mask_run);
+    }
+
+    return gctx.build_attn_mha(llm_graph_segment_rows(ctx0, q, run.i0*n_tps, run.n*n_tps), k, v, nullptr, kq_mask_run,
+            nullptr, sinks, nullptr, n_kv_max, kq_scale, il);
+}
+
+// The attention of a ubatch whose cache streams are not all neighbors (llama_kv_cache::set_stream_runs): one
+// attention per run of neighbors, as only neighboring streams are one view of the cache. The projections around the
+// attention see all rows.
+static ggml_tensor * build_attn_mha_stream_runs(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx,
+        const std::vector<llama_kv_cache::stream_run> & runs,
+        ggml_tensor * q,
+        ggml_tensor * kq_mask,
+        ggml_tensor * sinks,
+            int64_t   n_kv_max,
+              float   kq_scale,
+                int   il) {
+    std::vector<ggml_tensor *> parts;
+    for (const auto & run : runs) {
+        parts.push_back(build_attn_mha_stream_run(gctx, mctx, run, q, kq_mask, sinks, n_kv_max, kq_scale, il));
+    }
+    return llm_graph_join_rows(gctx.ctx0, parts, 0, parts.size());
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3449,8 +3514,11 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_build_forward_expand(gf, k_cur);
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k;
-    ggml_tensor * v;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+
+    const auto runs    = cparams.training ? std::vector<llama_kv_cache::stream_run>() : mctx_cur->get_stream_runs();
+    const bool by_runs = runs.size() > 1;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -3466,23 +3534,31 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
+        if (!by_runs) {
+            k = mctx_cur->get_k(ctx0, il);
+            v = mctx_cur->get_v(ctx0, il);
+        }
     }
 
     ggml_tensor * kq_mask = inp->self_attn_mask.cnv;
     ggml_tensor * kv_rows = inp->self_attn_mask.rows;
 
-    // with kv_rows the mask columns follow the row lists, not the cells
-    if (!kv_rows && kq_mask->ne[0] != k->ne[2]) {
-        GGML_ASSERT(k->ne[2] <= kq_mask->ne[0]);
-        kq_mask = ggml_view_4d(ctx0, kq_mask,
-                k->ne[2], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
-                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], 0);
-        kq_mask = ggml_cont(ctx0, kq_mask);
-    }
+    ggml_tensor * cur = nullptr;
+    if (by_runs) {
+        GGML_ASSERT(kq_b == nullptr && kv_rows == nullptr && v_mla == nullptr);
+        cur = build_attn_mha_stream_runs(*this, mctx_cur, runs, q, kq_mask, sinks, 0, kq_scale, il);
+    } else {
+        // with kv_rows the mask columns follow the row lists, not the cells
+        if (!kv_rows && kq_mask->ne[0] != k->ne[2]) {
+            GGML_ASSERT(k->ne[2] <= kq_mask->ne[0]);
+            kq_mask = ggml_view_4d(ctx0, kq_mask,
+                    k->ne[2], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                    kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], 0);
+            kq_mask = ggml_cont(ctx0, kq_mask);
+        }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+        cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    }
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     cb(cur, "kqv_out", il);
 
@@ -3786,24 +3862,33 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+    const auto runs    = use_kv_cur ? std::vector<llama_kv_cache::stream_run>() : mctx_cur->get_stream_runs();
+    const bool by_runs = runs.size() > 1;
 
-    // Same rationale as above for the ISWA path.
-    if (!kv_rows && kq_mask->ne[0] != k->ne[2]) {
-        GGML_ASSERT(k->ne[2] <= kq_mask->ne[0]);
-        kq_mask = ggml_view_4d(ctx0, kq_mask,
-                k->ne[2], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
-                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], 0);
-        kq_mask = ggml_cont(ctx0, kq_mask);
-        // the indices of an indexed bias follow the mask columns
-        if (kq_b_idx) {
-            kq_b_idx = ggml_cont(ctx0, ggml_view_2d(ctx0, kq_b_idx, k->ne[2], kq_b_idx->ne[1], kq_b_idx->nb[1], 0));
+    ggml_tensor * q   = q_cur;
+    ggml_tensor * cur = nullptr;
+    if (by_runs) {
+        GGML_ASSERT(kq_b == nullptr && kq_b_idx == nullptr && kv_rows == nullptr && v_mla == nullptr);
+        cur = build_attn_mha_stream_runs(gctx, mctx_cur, runs, q, kq_mask, sinks, n_kv_max, kq_scale, il);
+    } else {
+        ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+        ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+
+        // Same rationale as above for the ISWA path.
+        if (!kv_rows && kq_mask->ne[0] != k->ne[2]) {
+            GGML_ASSERT(k->ne[2] <= kq_mask->ne[0]);
+            kq_mask = ggml_view_4d(ctx0, kq_mask,
+                    k->ne[2], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                    kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], 0);
+            kq_mask = ggml_cont(ctx0, kq_mask);
+            // the indices of an indexed bias follow the mask columns
+            if (kq_b_idx) {
+                kq_b_idx = ggml_cont(ctx0, ggml_view_2d(ctx0, kq_b_idx, k->ne[2], kq_b_idx->ne[1], kq_b_idx->nb[1], 0));
+            }
         }
-    }
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, n_kv_max, kq_scale, il, kq_b_idx);
+        cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, n_kv_max, kq_scale, il, kq_b_idx);
+    }
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     gctx.cb(cur, "kqv_out", il);
 
@@ -4558,20 +4643,6 @@ ggml_tensor * llm_graph_context::build_attn_segment(
     cb(kq_mask, "kq_mask_rel_pos", il);
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
-}
-
-// the rows [i_token, i_token + n_tokens) of a [.., .., n_tokens of the ubatch] tensor
-static ggml_tensor * llm_graph_segment_rows(ggml_context * ctx, ggml_tensor * cur, int64_t i_token, int64_t n_tokens) {
-    return ggml_view_3d(ctx, cur, cur->ne[0], cur->ne[1], n_tokens, cur->nb[1], cur->nb[2], i_token*cur->nb[2]);
-}
-
-// joins the results [first, last) along the tokens, halving the range so that a row is copied a logarithmic number of times
-static ggml_tensor * llm_graph_join_rows(ggml_context * ctx, const std::vector<ggml_tensor *> & parts, size_t first, size_t last) {
-    if (last - first == 1) {
-        return parts[first];
-    }
-    const size_t mid = first + (last - first)/2;
-    return ggml_concat(ctx, llm_graph_join_rows(ctx, parts, first, mid), llm_graph_join_rows(ctx, parts, mid, last), 1);
 }
 
 // The attention of a ubatch: of all its rows at once, or segment by segment where the memory takes sequences in one

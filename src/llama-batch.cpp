@@ -959,9 +959,9 @@ bool llama_batch_allocr::unused_seqs_fit(uint32_t n_ubatch) const {
     return n_total > 0 && n_total <= n_ubatch;
 }
 
-llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch, bool sequential) {
     if (pack_full_seqs && unused_seqs_fit(n_ubatch)) {
-        return split_equal(n_ubatch, true, 0);
+        return split_equal(n_ubatch, sequential, 0);
     }
 
     // find the first unused token

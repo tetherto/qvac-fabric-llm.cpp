@@ -234,8 +234,32 @@ static void test_sequence_state_roundtrip_preserves_mrope_ext() {
     GGML_ASSERT(resaved == saved);
 }
 
+static llama_kv_cache::slot_info make_stream_slot_info(const std::vector<llama_seq_id> & streams) {
+    llama_kv_cache::slot_info sinfo;
+    sinfo.resize(streams.size());
+    sinfo.strm = streams;
+    return sinfo;
+}
+
+// streams that are neighbors in the cache form one run, in the order of the ubatch
+static void test_stream_runs() {
+    const auto neighbors = llama_kv_cache::get_stream_runs(make_stream_slot_info({ 4, 5, 6 }));
+    GGML_ASSERT(neighbors.size() == 1);
+    GGML_ASSERT(neighbors[0].i0 == 0 && neighbors[0].n == 3);
+
+    const auto gaps = llama_kv_cache::get_stream_runs(make_stream_slot_info({ 0, 2, 3, 5 }));
+    GGML_ASSERT(gaps.size() == 3);
+    GGML_ASSERT(gaps[0].i0 == 0 && gaps[0].n == 1);
+    GGML_ASSERT(gaps[1].i0 == 1 && gaps[1].n == 2);
+    GGML_ASSERT(gaps[2].i0 == 3 && gaps[2].n == 1);
+
+    const auto descending = llama_kv_cache::get_stream_runs(make_stream_slot_info({ 3, 2 }));
+    GGML_ASSERT(descending.size() == 2);
+}
+
 int main() {
     test_mrope_k_shift_input_layout();
+    test_stream_runs();
     test_quantized_k_shift_width_pads_to_block();
     test_sequence_state_roundtrip_preserves_mrope_ext();
 

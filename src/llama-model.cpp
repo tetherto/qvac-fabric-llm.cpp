@@ -3667,7 +3667,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     reuse,
                                     share);
                         } else {
-                            res = new llama_kv_cache_iswa(
+                            auto * kv = new llama_kv_cache_iswa(
                                     *this,
                                     params.no_alloc,
                                     params.type_k,
@@ -3683,11 +3683,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     filter,
                                     reuse,
                                     share);
+                            kv->set_stream_runs(llm_arch_attends_stream_runs(arch));
+                            res = kv;
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 
-                        res = new llama_kv_cache(
+                        auto * kv = new llama_kv_cache(
                                 *this,
                                 params.no_alloc,
                                 hparams,
@@ -3704,6 +3706,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 filter,
                                 nullptr,
                                 nullptr);
+                        kv->set_stream_runs(llm_arch_attends_stream_runs(arch));
+                        res = kv;
                     }
                 }
             }

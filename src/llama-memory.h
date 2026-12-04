@@ -158,7 +158,8 @@ struct llama_memory_i {
     // a ubatch takes sequences whatever their ids are: no memory does that needs neighboring ids for its cache streams
     virtual bool get_any_seqs() const { return false; }
 
-    // the most segments that the attention of one ubatch is built in, see llama_ubatch_split_segments
+    // the most segments that the attention of one ubatch is built in, see llama_ubatch_split_segments, or the most
+    // runs of cache streams, see llama_kv_cache::stream_run
     virtual uint32_t get_n_segments_max() const { return 1; }
 
     //

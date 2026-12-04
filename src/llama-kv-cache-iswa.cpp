@@ -210,7 +210,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            auto ubatch = embd_all ? balloc.split_seq(n_ubatch, !get_any_seqs()) : balloc.split_equal(n_ubatch, !get_any_seqs(), 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -254,9 +254,18 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
     return std::make_unique<llama_kv_cache_iswa_context>(this, lctx, optimize);
 }
 
-// a unified cache has no streams that need neighboring sequence ids
+// a unified cache has no streams that need neighboring sequence ids, nor do streams that are attended run by run
 bool llama_kv_cache_iswa::get_any_seqs() const {
-    return kv_base->get_n_stream() == 1;
+    return kv_base->get_any_seqs();
+}
+
+void llama_kv_cache_iswa::set_stream_runs(bool value) {
+    kv_base->set_stream_runs(value);
+    kv_swa->set_stream_runs(value);
+}
+
+uint32_t llama_kv_cache_iswa::get_n_segments_max() const {
+    return kv_base->get_n_segments_max();
 }
 
 bool llama_kv_cache_iswa::get_can_shift() const {

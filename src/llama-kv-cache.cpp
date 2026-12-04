@@ -884,7 +884,7 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch, !stream_runs) : balloc.split_equal(n_ubatch, !stream_runs, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -1364,7 +1364,29 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
 // a unified cache has no streams that need neighboring sequence ids
 bool llama_kv_cache::get_any_seqs() const {
-    return n_stream == 1;
+    return n_stream == 1 || stream_runs;
+}
+
+void llama_kv_cache::set_stream_runs(bool value) {
+    stream_runs = value;
+}
+
+// every other stream in a ubatch: as many runs as a ubatch can have
+uint32_t llama_kv_cache::get_n_segments_max() const {
+    return stream_runs ? (n_stream + 1)/2 : 1;
+}
+
+std::vector<llama_kv_cache::stream_run> llama_kv_cache::get_stream_runs(const slot_info & sinfo) {
+    std::vector<stream_run> runs;
+    for (uint32_t i = 0; i < sinfo.n_stream(); ++i) {
+        const bool is_neighbor = i > 0 && sinfo.strm[i] == sinfo.strm[i - 1] + 1;
+        if (is_neighbor) {
+            ++runs.back().n;
+        } else {
+            runs.push_back({ i, 1 });
+        }
+    }
+    return runs;
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -1574,7 +1596,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(GGML_PAD(n_max, n_pad_cur), get_size());
 }
 
-ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::view_k(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t stream, uint32_t n_stream_view) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -1584,17 +1606,15 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
 
-    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
-
     return ggml_view_4d(ctx, k,
-            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
+            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, n_stream_view,
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*stream);
 }
 
-ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::view_v(ggml_context * ctx, int32_t il, uint32_t n_kv, uint32_t stream, uint32_t n_stream_view) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -1605,25 +1625,45 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
 
-    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
-
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]
         return ggml_view_4d(ctx, v,
-                hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns,
+                hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, n_stream_view,
                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*stream);
     }
 
     // note: v->nb[1] > v->nb[2]
     return ggml_view_4d(ctx, v,
-            n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v(il), ns,
+            n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v(il), n_stream_view,
             ggml_row_size(v->type, kv_size*hparams.n_embd_head_v(il)),  // v->nb[1]
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
-            ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+            ggml_row_size(v->type, kv_size*n_embd_v_gqa)*stream);
+}
+
+ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    GGML_ASSERT(sinfo.n_stream() == ns && "the streams of the ubatch are not neighbors: attend them run by run");
+
+    return view_k(ctx, il, n_kv, sinfo.s0, ns);
+}
+
+ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    GGML_ASSERT(sinfo.n_stream() == ns && "the streams of the ubatch are not neighbors: attend them run by run");
+
+    return view_v(ctx, il, n_kv, sinfo.s0, ns);
+}
+
+ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, const stream_run & run) const {
+    return view_k(ctx, il, n_kv, sinfo.strm[run.i0], run.n);
+}
+
+ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, const stream_run & run) const {
+    return view_v(ctx, il, n_kv, sinfo.strm[run.i0], run.n);
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
@@ -3317,6 +3357,18 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+std::vector<llama_kv_cache::stream_run> llama_kv_cache_context::get_stream_runs() const {
+    return llama_kv_cache::get_stream_runs(sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il, const llama_kv_cache::stream_run & run) const {
+    return kv->get_k(ctx, il, n_kv, sinfos[i_cur], run);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il, const llama_kv_cache::stream_run & run) const {
+    return kv->get_v(ctx, il, n_kv, sinfos[i_cur], run);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
