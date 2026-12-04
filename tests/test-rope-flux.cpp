@@ -1,8 +1,10 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "ggml-backend.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -47,25 +49,26 @@ void fill_pe(ggml_tensor * pe) {
     }
 }
 
-float expected_value(int64_t d, int64_t l, int64_t bh, bool with_pe) {
+float expected_value(int64_t d, int64_t l, int64_t bh, bool with_pe, bool split_half = false) {
     const int64_t h = bh % kNHead;
     const int64_t n = bh / kNHead;
     if (!with_pe) {
         return input_value(d, h, l, n);
     }
-    const int64_t pair  = d / 2;
+    const int64_t half  = kDHead / 2;
+    const int64_t pair  = split_half ? d % half : d / 2;
     const float   theta = angle(l, pair);
-    const float   x0    = input_value(2*pair, h, l, n);
-    const float   x1    = input_value(2*pair + 1, h, l, n);
-    return d % 2 == 0 ? cosf(theta)*x0 - sinf(theta)*x1 : sinf(theta)*x0 + cosf(theta)*x1;
+    const float   x0    = input_value(split_half ? pair : 2*pair, h, l, n);
+    const float   x1    = input_value(split_half ? pair + half : 2*pair + 1, h, l, n);
+    return (split_half ? d < half : d % 2 == 0) ? cosf(theta)*x0 - sinf(theta)*x1 : sinf(theta)*x0 + cosf(theta)*x1;
 }
 
-double max_error(const ggml_tensor * out, bool with_pe) {
+double max_error(const ggml_tensor * out, bool with_pe, bool split_half = false) {
     double err = 0.0;
     int64_t d, l, bh, unused;
     for (int64_t i = 0; i < ggml_nelements(out); ++i) {
         ggml_unravel_index(out, i, &d, &l, &bh, &unused);
-        err = fmax(err, fabs(ggml_get_f32_nd(out, d, l, bh, 0) - expected_value(d, l, bh, with_pe)));
+        err = fmax(err, fabs(ggml_get_f32_nd(out, d, l, bh, 0) - expected_value(d, l, bh, with_pe, split_half)));
     }
     return err;
 }
@@ -78,11 +81,13 @@ ggml_tensor * new_input(ggml_context * ctx, int64_t batch, bool permuted) {
     return ggml_permute(ctx, storage, 0, 2, 1, 3);
 }
 
-ggml_tensor * new_pe(ggml_context * ctx, bool with_pe) {
+ggml_tensor * new_pe(ggml_context * ctx, bool with_pe, bool permuted = false) {
     if (!with_pe) {
         return nullptr;
     }
-    ggml_tensor * pe = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, kDHead/2, kLength);
+    ggml_tensor * pe = permuted ?
+        ggml_permute(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kDHead/2, kLength, 2, 2), 2, 3, 0, 1) :
+        ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, kDHead/2, kLength);
     fill_pe(pe);
     return pe;
 }
@@ -98,18 +103,19 @@ bool shape_matches(const ggml_tensor * out, int64_t batch) {
            ggml_is_contiguous(out);
 }
 
-bool run_case(const char * name, bool with_pe, bool permuted) {
+bool run_case(const char * name, bool with_pe, bool permuted, bool split_half = false) {
     ggml_init_params params = { kContextSize, nullptr, false };
     ggml_context * ctx = ggml_init(params);
 
     ggml_tensor * x = new_input(ctx, kBatch, permuted);
     fill_input(x);
 
-    ggml_tensor * out = ggml_rope_flux(ctx, x, new_pe(ctx, with_pe));
+    ggml_tensor * out = split_half ? ggml_rope_flux_ext(ctx, x, new_pe(ctx, with_pe, permuted), true) :
+                                     ggml_rope_flux(ctx, x, new_pe(ctx, with_pe, permuted));
     compute(ctx, out);
 
     const bool   shape_ok = shape_matches(out, kBatch);
-    const double err      = max_error(out, with_pe);
+    const double err      = max_error(out, with_pe, split_half);
     ggml_free(ctx);
 
     const bool ok = shape_ok && err <= kTolerance;
@@ -117,11 +123,11 @@ bool run_case(const char * name, bool with_pe, bool permuted) {
     return ok;
 }
 
-bool run_empty_batch_case(const char * name, bool with_pe) {
+bool run_empty_batch_case(const char * name, bool with_pe, bool split_half = false) {
     ggml_init_params params = { kContextSize, nullptr, false };
     ggml_context * ctx = ggml_init(params);
 
-    ggml_tensor * out = ggml_rope_flux(ctx, new_input(ctx, kEmptyBatch, false), new_pe(ctx, with_pe));
+    ggml_tensor * out = ggml_rope_flux_ext(ctx, new_input(ctx, kEmptyBatch, false), new_pe(ctx, with_pe), split_half);
     compute(ctx, out);
 
     const bool ok = shape_matches(out, kEmptyBatch) && ggml_is_empty(out);
@@ -131,15 +137,57 @@ bool run_empty_batch_case(const char * name, bool with_pe) {
     return ok;
 }
 
+bool check_device_support(ggml_backend_dev_t device, ggml_tensor * legacy, ggml_tensor * split) {
+    const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
+    const bool rejects_split = std::strcmp(name, "MTL") == 0 || std::strcmp(name, "Vulkan") == 0;
+    const bool supports_split = std::strcmp(name, "CPU") == 0 || std::strcmp(name, "CUDA") == 0 ||
+                                std::strcmp(name, "ROCm") == 0 || std::strcmp(name, "MUSA") == 0;
+    if (!rejects_split && !supports_split) {
+        return true;
+    }
+    const bool ok = ggml_backend_dev_supports_op(device, legacy) &&
+                    ggml_backend_dev_supports_op(device, split) == supports_split;
+    printf("%s support contract: %s\n", ggml_backend_dev_name(device), ok ? "ok" : "FAILED");
+    return ok;
+}
+
+bool check_available_devices(ggml_tensor * legacy, ggml_tensor * split) {
+    bool ok = true;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ok &= check_device_support(ggml_backend_dev_get(i), legacy, split);
+    }
+    return ok;
+}
+
+bool run_support_case(bool with_pe) {
+    ggml_init_params params = { kContextSize, nullptr, false };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * x = new_input(ctx, kBatch, false);
+    ggml_tensor * pe = new_pe(ctx, with_pe);
+    ggml_tensor * legacy = ggml_rope_flux(ctx, x, pe);
+    ggml_tensor * split = ggml_rope_flux_ext(ctx, x, pe, true);
+    const bool ok = check_available_devices(legacy, split);
+    ggml_free(ctx);
+    return ok;
+}
+
 } // namespace
 
 int main() {
-    bool ok = true;
+    ggml_backend_load_all();
+    bool ok = run_support_case(true);
+    ok &= run_support_case(false);
     ok &= run_case("rotate", true, false);
     ok &= run_case("permute only", false, false);
     ok &= run_case("rotate strided input", true, true);
     ok &= run_case("permute only strided input", false, true);
     ok &= run_empty_batch_case("rotate empty batch", true);
     ok &= run_empty_batch_case("permute only empty batch", false);
+    ok &= run_case("split rotate", true, false, true);
+    ok &= run_case("split permute only", false, false, true);
+    ok &= run_case("split rotate strided input", true, true, true);
+    ok &= run_case("split permute only strided input", false, true, true);
+    ok &= run_empty_batch_case("split rotate empty batch", true, true);
+    ok &= run_empty_batch_case("split permute only empty batch", false, true);
     return ok ? 0 : 1;
 }
