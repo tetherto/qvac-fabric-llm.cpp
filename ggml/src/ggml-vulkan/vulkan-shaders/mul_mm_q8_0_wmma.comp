@@ -69,7 +69,8 @@ void zero_acc() {
 
 void fetch_weights(const uint block, const uint m0, out WeightBlock raw) {
     const uint tid = WEIGHT_LANE;
-    const uint m = m0 + tid / BLOCKS_PER_ROW;
+    // the rows of a ragged last tile past M read the last row again and are never stored
+    const uint m = min(m0 + tid / BLOCKS_PER_ROW, p.M - 1);
     const uint b = (m * (p.stride_a / QUANT_K) + block + tid % BLOCKS_PER_ROW) * BLOCK_BYTES;
     // Eight aligned dwords inside this block; the remaining halfword is at its head or tail.
     const uint first = (b + 2) >> 2;
@@ -253,17 +254,26 @@ void store_tile(const uint d_base, const uint m0, const uint n0) {
             const uint m = m0 + wave_m() + r * F + lane % F;
             [[unroll]] for (uint e = 0; e < F / 2; ++e) {
                 const uint n = n0 + t * F + 2 * e + lane / F;
-                if (n < p.N) { data_d[d_base + n * p.stride_d + m] = acc[t][r][e]; }
+                if (n < p.N && m < p.M) { data_d[d_base + n * p.stride_d + m] = acc[t][r][e]; }
             }
         }
     }
 }
 
+// gfx1151: column-first wins from 8192 x 2048 weights at 512 columns, loses at 2048 x 4096 (512) and 3072 x 2304 (2048)
+const uint COLUMNS_FIRST_MIN_WEIGHTS = 16u * 1024u * 1024u;
+
 void main() {
-    const uint m_tiles = p.M / BM;
-    const uint split = gl_WorkGroupID.x / m_tiles;
-    const uint m0 = gl_WorkGroupID.x % m_tiles * BM;
-    const uint n0 = gl_WorkGroupID.y * BN + gl_SubgroupID / (BM / WM) * WN;
+    const uint m_tiles = (p.M + BM - 1) / BM;
+    uvec2 wg = gl_WorkGroupID.xy;
+    // a large weight runs the column tiles of each weight tile back to back
+    if (p.M * p.K >= COLUMNS_FIRST_MIN_WEIGHTS) {
+        const uint lin = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        wg = uvec2(lin / gl_NumWorkGroups.y, lin % gl_NumWorkGroups.y);
+    }
+    const uint split = wg.x / m_tiles;
+    const uint m0 = wg.x % m_tiles * BM;
+    const uint n0 = wg.y * BN + gl_SubgroupID / (BM / WM) * WN;
     const uint batch = p.base_work_group_z + gl_WorkGroupID.z;
     const uint k0 = split * p.k_split;
     const uint slabs = min(p.k_split, p.K - min(k0, p.K)) / BK;

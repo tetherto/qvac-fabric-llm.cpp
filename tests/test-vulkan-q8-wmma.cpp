@@ -15,6 +15,14 @@ static constexpr size_t tensor_count = 1 + 2 * product_count;
 static constexpr uint32_t input_seed = 0x51ab;
 // --device exits with this status when there is no Vulkan0, so the CTest driver can skip.
 static constexpr int no_device_status = 2;
+// Mirrors of the dense Q8_0 WMMA tile bounds in ggml-vulkan.cpp.
+static constexpr int dense_min_m = 128;
+static constexpr int dense_max_m = 16384;
+static constexpr int dense_min_k = 256;
+static constexpr int dense_k_step = 64;
+static constexpr int dense_min_n = 17;
+static constexpr int dense_wide_n = 32;
+static constexpr int dense_narrow_min_m = 2048;
 
 static void fill_values(std::vector<float> & data, std::mt19937 & rng) {
     std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
@@ -32,6 +40,11 @@ static void upload_weights(ggml_tensor * weights, std::mt19937 & rng) {
         quantize(row.data(), packed.data() + i * weights->nb[1], weights->ne[0]);
     }
     ggml_backend_tensor_set(weights, packed.data(), 0, packed.size());
+}
+
+static bool expects_dense_tile(int m, int k, int n) {
+    return m >= dense_min_m && m <= dense_max_m && k >= dense_min_k && k % dense_k_step == 0 &&
+           (n >= dense_wide_n || (n >= dense_min_n && m >= dense_narrow_min_m));
 }
 
 static bool save_outputs(const std::array<ggml_tensor *, product_count> & outputs, const char * path) {
@@ -94,7 +107,7 @@ static bool run_case(ggml_backend_t vk, int m, int k, int n, const char * path) 
         std::fprintf(stderr, "Vulkan graph compute failed\n");
         return false;
     }
-    const bool expect_dense = m <= 8192 && (n >= 32 || (n >= 17 && m >= 2048));
+    const bool expect_dense = expects_dense_tile(m, k, n);
     const uint64_t dense = dense_count(vk) - before;
     if (expect_dense ? dense < product_count : dense != 0) {
         std::fprintf(stderr, "unexpected base route: dense Q8_0 WMMA expected=%d count=%llu\n",

@@ -77,10 +77,10 @@ function(run_full_sweep)
 endfunction()
 
 # Both sides of each bound: PW at N 33 and 64 but not 32 or 65, PW only at M 4096/6912, the dense tile from N 17
-# for M 2048-8192 but from N 32 below that, and no dense tile above M 8192 at any width.
+# for M 2048-16384 but from N 32 below that, and no dense tile above M 16384 at any width.
 function(run_bound_cases)
     foreach(shape IN ITEMS 4096:2304:33 4096:2304:64 6912:6912:56 4096:2304:32 4096:2304:65 2304:2304:56
-                           4096:2304:17 1024:2304:32 1024:2304:31 8192:2304:128 8320:2304:128)
+                           4096:2304:17 1024:2304:32 1024:2304:31 16384:2304:128 16512:2304:128)
         string(REPLACE ":" ";" mkn "${shape}")
         check_case(${mkn})
     endforeach()
