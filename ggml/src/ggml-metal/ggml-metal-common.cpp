@@ -224,9 +224,13 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
         ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
           src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
 
+    // M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M (down: 512 inputs, q5_K/q6_K): an 8-token step 17.87 -> 16.95 ms, 6 tokens
+    // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%
+    const int64_t min_tokens = src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
+
     return type_ok &&
         src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
-        src0->ne[2] <= 1024 && ne21 >= GGML_METAL_MMID_SRT_MIN && ne21 <= GGML_METAL_MMID_SRT_MAX &&
+        src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= GGML_METAL_MMID_SRT_MAX &&
         ids->nb[0] == sizeof(int32_t) &&
         src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
         op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
