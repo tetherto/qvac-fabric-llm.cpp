@@ -20116,6 +20116,7 @@ static bool ggml_vk_is_gdn_cache_view(const ggml_tensor * gdn, const ggml_tensor
 
 // GATED_DELTA_NET (or _DEFERRED), views, then the CPY of its state tail into the cache (the CUDA checks, plus the tail
 // having no other reader): the CPY offset from node_idx, or 0. Reads no address, so graph_optimize gates its ordering on it.
+// It must not depend on the ubatch size either, or the node order and the reserved allocation change with it.
 static int ggml_vk_gdn_cache_cpy_offset(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the fused shader leaves the state tail unwritten, so the gdn must not be a graph output
@@ -20123,11 +20124,6 @@ static int ggml_vk_gdn_cache_cpy_offset(const ggml_backend_vk_context * ctx, con
         gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
-    // the coopmat pipelines have no state output binding (the deferred op has no coopmat variant)
-    if (gdn->op == GGML_OP_GATED_DELTA_NET && ggml_vk_gdn_uses_cm(ctx, gdn)) {
-        return 0;
-    }
-
     const int offset = ggml_vk_next_compute_node_offset(cgraph, node_idx, vk_gdn_cache_max_cpy_offset);
     if (offset == 0) {
         return 0;
@@ -20183,6 +20179,11 @@ static int ggml_vk_can_fuse_gdn_cache(const ggml_backend_vk_context * ctx, const
     }
     const ggml_tensor * gdn   = cgraph->nodes[node_idx];
     const ggml_tensor * cache = cgraph->nodes[node_idx + offset]->src[1];
+    // the coopmat pipelines have no state output binding (the deferred op has no coopmat variant); they run from
+    // cm_min_tokens on, so the check stays out of ggml_vk_gdn_cache_cpy_offset
+    if (gdn->op == GGML_OP_GATED_DELTA_NET && ggml_vk_gdn_uses_cm(ctx, gdn)) {
+        return 0;
+    }
     // the state binding indexes the cache with 32 bits from its descriptor offset
     const bool in_range = cache->data != nullptr && cache->buffer != nullptr &&
         ggml_nbytes(cache) + get_misalign_bytes(ctx, cache) <= ctx->device->properties.limits.maxStorageBufferRange;
