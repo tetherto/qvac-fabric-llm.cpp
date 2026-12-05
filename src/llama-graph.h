@@ -100,6 +100,7 @@ struct llama_cross {
 };
 
 struct llm_graph_params;
+struct llama_coreml_ffn;
 
 //
 // llm_graph_input
@@ -321,8 +322,8 @@ public:
 
     // views of s_copy, computed once per graph
     // and shared across layers which use build_rs
-    ggml_tensor * s_copy_main; // I32 [n_seqs]
-    ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
+    ggml_tensor * s_copy_main;  // I32 [n_seqs]
+    ggml_tensor * s_copy_tail;  // I32 [n_rs - 1]
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
@@ -337,6 +338,18 @@ public:
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
 
+    // deferred gated delta net commit (see llama_memory_recurrent::gdn_deferred), else null:
+    // the ssm base states always live in plane 0, so they get their own copy indices
+    ggml_tensor * s_copy_base       = nullptr; // I32 [n_rs]
+    ggml_tensor * s_copy_base_main  = nullptr; // I32 [n_seqs]
+    ggml_tensor * s_copy_base_extra = nullptr; // I32 [n_rs - n_seqs]
+    ggml_tensor * rec_idx           = nullptr; // I32 [3, n_seqs] {pending, read_row, write_row}
+    bool          s_base_inplace    = false;   // the base states are read and written in place (s_copy_moved)
+    ggml_tensor * s_copy_moved      = nullptr; // I32 [n_rs - i0], view of s_copy_base from i0, see mv0
+
+    // ragged ubatches (llama_ubatch::seq_off), else null
+    ggml_tensor * seq_off = nullptr; // I32 [n_seqs + 1]
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse
@@ -348,6 +361,11 @@ public:
 
     // rows to gather, shared by all layers; empty when rs_in_place
     ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
+
+    // rows [mv0, mv1) of the ubatch whose deferred gdn base state is not in its own cell yet. with s_base_inplace,
+    // build_rs_ssm gathers the base states from i0 = mv0 (n_seqs when the range is empty) through the extra states
+    uint32_t mv0 = 0;
+    uint32_t mv1 = 0;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -371,6 +389,10 @@ struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
     uint32_t      n_kv = 0;
+
+    // false if the mask is never built over kv_rows, so it is reused like a dense mask
+    // (masks built with build_attn_inp_kq_mask)
+    bool allow_rows = false;
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
@@ -837,14 +859,15 @@ public:
 
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
-    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-        samplers(std::move(samplers)) { }
+    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers, std::set<llama_seq_id> samplers_paused) :
+        samplers(std::move(samplers)), samplers_paused(std::move(samplers_paused)) { }
     virtual ~llm_graph_input_sampling() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    std::set<llama_seq_id>                  samplers_paused;
 };
 
 //
@@ -880,13 +903,21 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    llama_coreml_ffn * coreml_ffn = nullptr;
+
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    // the context's Hadamard maps: the model's plus a target's whose tensors are borrowed through ctx_other
+    // nullptr: the model's own
+    const llama_hadamard * hdmd = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    // the chains of paused samplers are in the graph but not computed
+    std::set<llama_seq_id> samplers_paused;
 
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
@@ -950,7 +981,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (!samplers_equal(samplers, other.samplers)) {
+        if (!samplers_equal(samplers, other.samplers) || samplers_paused != other.samplers_paused) {
             return false;
         }
 
@@ -973,6 +1004,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.draft_vocab != other.cparams.draft_vocab) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -986,7 +1021,8 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            coreml_ffn == other.coreml_ffn;
     }
 };
 
@@ -994,6 +1030,13 @@ struct llm_graph_fused_node {
     llm_fused_op op;
     ggml_tensor * tensor;
     int il;
+};
+
+// elements per output row of the backend sampling outputs, the largest over the sampler chains of a graph
+struct llm_sampling_row_size {
+    uint32_t logits     = 0;
+    uint32_t probs      = 0;
+    uint32_t candidates = 0;
 };
 
 class llm_graph_result {
@@ -1060,6 +1103,8 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+
+    llm_sampling_row_size sampling_row_size;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
@@ -1155,6 +1200,8 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    llama_coreml_ffn * coreml_ffn;
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
@@ -1164,6 +1211,7 @@ struct llm_graph_context {
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    std::set<llama_seq_id>                  samplers_paused;
 
     const llm_graph_cb & cb_func;
 

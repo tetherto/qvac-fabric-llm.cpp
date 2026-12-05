@@ -12,10 +12,11 @@ static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk 
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
 // x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
-
+// layout: see ggml_cuda_q8_1_layout_for() in common.cuh. The caller must pass the same layout the
+// consuming mat-vec kernel expects for (type_src0, ncols_dst, ids).
 void quantize_row_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy,
-        int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        ggml_cuda_q8_1_layout layout, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 void quantize_mmq_q8_1_cuda(
@@ -34,13 +35,18 @@ void quantize_mmq_few_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
-// MUL_MAT_ID: a pair is an expert and one column group of up to MMQ_FEW_NCOLS of its (token, slot) entries. The src1 of pair p is channel p above, its columns past the entries are not written.
+// MUL_MAT_ID: a pair is an expert and one column group of up to MMQ_FEW_NCOLS of its (token, slot) entries. The src1 of pair p is channel p above, its columns past the entries are zero.
 // A pair is MMQ_FEW_PAIR_INTS ints: expert, number of entries (0 for an unused pair), then the entries token*n_expert_used + slot.
 static constexpr int MMQ_FEW_PAIR_INTS = 2 + MMQ_FEW_NCOLS;
 
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max, cudaStream_t stream);
+
+// The same layout with e4m3 values and a float scale (D4) per 32 values, for F8_E4M3 weights.
+void quantize_mmq_few_fp8_cuda(
+        const void * x, ggml_type type_src1, void * vy, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 // src1 of the few-row MMQ for RDNA3 WMMA, which multiplies 16 src1 columns and needs the same A and B data in both half-warps.
 // Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:
@@ -98,3 +104,23 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
+
+#ifdef GGML_CUDA_CUTLASS
+void quantize_cutlass_nvfp4_cuda(
+        const float * x, void * vy, uint8_t * block_scales, float * row_scales, bool use_aligned_float8,
+        int64_t n_cols, int64_t n_cols_padded, int64_t stride_row, int64_t n_rows, cudaStream_t stream);
+
+// returns whether glu was written, which happens only when a row does not fit in shared memory
+bool quantize_cutlass_nvfp4_swiglu_bf16_cuda(const nv_bfloat16 * gate,
+                                             const nv_bfloat16 * up,
+                                             const float *       gate_scale,
+                                             const float *       up_scale,
+                                             float *             glu,
+                                             void *              vy,
+                                             uint8_t *           block_scales,
+                                             float *             row_scales,
+                                             int64_t             n_cols,
+                                             int64_t             n_cols_padded,
+                                             int64_t             n_rows,
+                                             cudaStream_t        stream);
+#endif

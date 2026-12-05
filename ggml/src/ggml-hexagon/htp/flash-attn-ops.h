@@ -432,6 +432,11 @@ static inline size_t hvx_fa_compute_vtcm_usage(const struct hvx_fa_layout_params
 }
 
 #define FA_MIN_KV_BLOCKS 3
+#define FA_MIN_THREADED_Q_ROWS (FA_MIN_KV_BLOCKS * HMX_FP16_TILE_N_COLS * 2)
+
+static inline bool hmx_fa_runs_threaded(size_t kv_blocks, size_t q_rows, size_t n_hvx) {
+    return n_hvx >= 2 && (kv_blocks >= FA_MIN_KV_BLOCKS || q_rows >= FA_MIN_THREADED_Q_ROWS);
+}
 
 // Cost-based (Br, Bc) search for flash attention with pipeline constraint.
 static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
@@ -483,7 +488,7 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
                 // This Bc fits for this Br!
                 const size_t q_blocks       = (qo_len + Br - 1) / Br;
                 const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_hvx     = (kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+                const size_t actual_hvx     = hmx_fa_runs_threaded(kv_blocks, gqa_factor * qo_len, n_hvx) ? n_hvx : 1;
                 const size_t n_rows_g       = Br * gqa_factor;
                 const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
                 const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;
