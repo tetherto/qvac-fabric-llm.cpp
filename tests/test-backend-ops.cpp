@@ -27155,6 +27155,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 512, 2048), taken));
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 520, 2048),
                                                 mmid_prefetch_check::not_taken));
+    // register-prefetch epilogue: vec4 stores on a ragged last row tile (M % 4 == 0), scalar stores for M % 4 != 0
+    for (int64_t m : {2308, 2306}) {
+        test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 8, false, m, 512, 1152), taken));
+        test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id_fusion(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 8, false, m, 512, 1152, 1, true), taken));
+    }
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 960, 512, 2048),
                                                 mmid_prefetch_check::not_taken));
     for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_Q8_0}) {
