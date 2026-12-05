@@ -1242,8 +1242,8 @@ static bool check_fused_encoder() {
 }
 
 static bool extraction_enabled(const llama_context * ctx) {
-    const std::vector<bool> & layers = ctx->get_cparams().embeddings_layer_inp;
-    return std::find(layers.begin(), layers.end(), true) != layers.end();
+    const auto & layers = ctx->get_cparams().embeddings_layer_inp;
+    return std::any_of(layers.begin(), layers.end(), [](llama_layer_input l) { return l != LLAMA_LAYER_INPUT_NONE; });
 }
 
 static bool spec_init_rejects(common_params_speculative & params) {

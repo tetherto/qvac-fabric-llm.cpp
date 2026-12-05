@@ -61,7 +61,7 @@ class SpecialVocab:
     def __init__(
         self, path: str | os.PathLike[str], load_merges: bool = False,
         special_token_types: Iterable[str] | None = None,
-        n_vocab: int | None = None,
+        n_vocab: int | None = None, *, config_dir: Path | None = None,
     ):
         self.special_token_ids = {}
         self.add_special_token = {}
@@ -79,6 +79,8 @@ class SpecialVocab:
         else:
             self.special_token_types = ('bos', 'eos', 'unk', 'sep', 'pad', 'cls', 'mask')
         self._load(Path(path))
+        if config_dir is not None and config_dir != Path(path):
+            self._fill_missing_from_config_json(config_dir)
 
     def __repr__(self) -> str:
         return '<SpecialVocab with {} merges, special tokens {}, add special tokens {}>'.format(
@@ -398,6 +400,20 @@ class SpecialVocab:
             )
             self._set_special_token(typ, maybe_token_id)
         return True
+
+    # the tokenizer directory wins: the model config only fills the special tokens it left unset, and an unset id there
+    # (negative, as some configs write it) is skipped instead of rejected
+    def _fill_missing_from_config_json(self, path: Path) -> None:
+        config_file = path / 'config.json'
+        if not config_file.is_file():
+            return
+        with open(config_file, encoding = 'utf-8') as f:
+            config = json.load(f)
+        text_config = config.get('text_config', {})
+        for typ in self.special_token_types:
+            token_id = config.get(f'{typ}_token_id', text_config.get(f'{typ}_token_id'))
+            if typ not in self.special_token_ids and isinstance(token_id, int) and token_id >= 0:
+                self._set_special_token(typ, token_id)
 
     def _try_load_from_config_json(self, path: Path) -> bool:
         config_file = path / 'config.json'
