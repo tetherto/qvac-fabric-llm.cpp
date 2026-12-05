@@ -1160,6 +1160,75 @@ static bool ggml_metal_fusion_check_cont_fwht(
     return mode != GGML_METAL_FUSION_FULL || !ggml_metal_fusion_overlap(src, mm);
 }
 
+// [SCALE] + UNARY (sigmoid) + SCALE + DSV4_HC_POST: the trailing hc_post kernel folds the gate
+// chain into its post weights, so the element-wise nodes are elided
+// without the leading SCALE the input scale is 1: qwen4exp scales its merged hc_down/hc_inject
+// matmul before the inject view, so that scale is shared with the hc_down rows and stays
+static bool ggml_metal_fusion_check_hc_post_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const int n_ops = (int) fusion->ops.size();
+    GGML_ASSERT(n_ops == 3 || n_ops == 4);
+
+    const ggml_tensor * scale_in  = n_ops == 4 ? nodes[0] : nullptr;
+    const ggml_tensor * sigmoid   = nodes[n_ops - 3];
+    const ggml_tensor * scale_out = nodes[n_ops - 2];
+    const ggml_tensor * hc_post   = nodes[n_ops - 1];
+
+    // the chain must feed hc_post->src[2]; a bias on either scale is not handled
+    if ((scale_in && (scale_in->op != GGML_OP_SCALE || scale_in->src[1] || sigmoid->src[0] != scale_in)) ||
+        sigmoid->op   != GGML_OP_UNARY ||
+        scale_out->op != GGML_OP_SCALE || scale_out->src[1] || scale_out->src[0] != sigmoid ||
+        hc_post->op   != GGML_OP_DSV4_HC_POST || hc_post->src[2] != scale_out) {
+        return false;
+    }
+
+    const ggml_tensor * post = scale_in ? scale_in->src[0] : sigmoid->src[0];
+
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
+        (scale_in && ggml_get_op_params_f32(scale_in, 1) != 0.0f) ||
+        ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
+        post->type != GGML_TYPE_F32 || scale_out->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(post, scale_out)) {
+        return false;
+    }
+
+    // the fused kernel runs in place of DSV4_HC_POST, so it has to satisfy the op's own
+    // support constraints, which ggml_metal_device_supports_op never gets to evaluate here
+    const ggml_tensor * x        = hc_post->src[0];
+    const ggml_tensor * residual = hc_post->src[1];
+    const ggml_tensor * comb     = hc_post->src[3];
+
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || hc_post->type != GGML_TYPE_F32 ||
+        (comb && comb->type != GGML_TYPE_F32) ||
+        residual->ne[1] != 4 || post->ne[0] != 4 ||
+        (comb && (comb->ne[0] != 4 || comb->ne[1] != 4)) ||
+        !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(residual) ||
+        !ggml_is_contiguous_rows(post) || (comb && !ggml_is_contiguous_rows(comb))) {
+        return false;
+    }
+
+    const int raw_count = (int) fusion->ops_all.size();
+    const int outputs[1] = { node_idxs[idx + n_ops - 1] };
+
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, raw_count, fusion->ops_all.data(), outputs, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!post->data || !hc_post->data) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
 #define GGML_METAL_TOPK_MOE_MAX_EXPERTS 1024
 
 static const std::vector<ggml_op> ops_topk_moe = {
@@ -2219,6 +2288,14 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+static const std::vector<ggml_op> ops_hc_post_gate = {
+    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST
+};
+
+static const std::vector<ggml_op> ops_hc_post_gate_noscale = {
+    GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST
+};
+
 static const std::vector<ggml_op> ops_mul_mv_id_mul = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL };
 
 // MUL_MAT_ID + routing-weight MUL on the mat-vec path. the MUL is also the head of the
@@ -2804,6 +2881,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_PERMUTE), {}, true, ggml_metal_fusion_check_depth_mix },
     { GGML_METAL_FUSION_DEPTH_MIX, ops_depth_mix(GGML_METAL_DEPTH_MIX_HEAD_STATES, true, GGML_METAL_DEPTH_MIX_TAIL_NONE), {}, true, ggml_metal_fusion_check_depth_mix },
     { GGML_METAL_FUSION_LOOP_CTRL,       ops_loop_ctrl,             {},     true,  ggml_metal_fusion_check_loop_ctrl },
+    { GGML_METAL_FUSION_HC_POST_GATE,    ops_hc_post_gate,          {},     true,  ggml_metal_fusion_check_hc_post_gate },
+    { GGML_METAL_FUSION_HC_POST_GATE,    ops_hc_post_gate_noscale,  {},     true,  ggml_metal_fusion_check_hc_post_gate },
 };
 
 ggml_metal_fusion_id ggml_metal_fusion_id_at(int idx) {

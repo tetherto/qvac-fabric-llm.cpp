@@ -546,8 +546,10 @@ qwen4exp            ,0   ,any     ,GATED_DELTA_NET+CPY         ,      1
 qwen4exp            ,0   ,any     ,MUL+ADD                     ,      4
 qwen4exp            ,0   ,any     ,RMS_NORM+MUL                ,     12
 qwen4exp            ,0   ,any     ,RMS_NORM+SCALE              ,      2
+qwen4exp            ,0   ,any     ,SCALE+UNARY+SCALE+DSV4_HC_POST,      3
 qwen4exp            ,0   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 qwen4exp            ,0   ,any     ,SSM_CONV+UNARY              ,      1
+qwen4exp            ,0   ,any     ,UNARY+SCALE+DSV4_HC_POST    ,      1
 qwen4exp            ,0   ,any     ,UNARY+MUL                   ,      4
 refact              ,0   ,prefill ,MUL_MAT+ADD                 ,      2
 refact              ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
