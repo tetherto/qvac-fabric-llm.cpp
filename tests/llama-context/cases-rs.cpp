@@ -215,10 +215,18 @@ struct case_rollback : ctx_test {
         const llama_vocab * vocab   = llama_model_get_vocab(mr.model);
         const int           n_vocab = llama_vocab_n_tokens(vocab);
 
+        // the deferred gdn commit restores the state only to rounding (see nmse_eps below); F16 K/V, in the cache or
+        // the flash attention cast, can round one element differently and lift the logits nmse to 1e-12 - 1e-8
+        const bool gdn_deferred = gdn_deferred_requested(mr.model);
         const auto make_rs_ctx = [&]() {
             ctx_opts opts;
             opts.n_seq_max = 1;
             opts.n_rs_seq  = 8;
+            if (gdn_deferred) {
+                opts.type_k = GGML_TYPE_F32;
+                opts.type_v = GGML_TYPE_F32;
+                opts.fa     = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            }
             return mr.ctx(opts);
         };
 
@@ -272,7 +280,7 @@ struct case_rollback : ctx_test {
         // exact match - the same context configuration replaying the same tokens.
         // the deferred gdn commit saves the state through a host replay that sums in another order
         // than the op, so the restored state matches the source only to rounding
-        const float nmse_eps = gdn_deferred_requested(mr.model) ? 1e-10f : 0.0f;
+        const float nmse_eps = gdn_deferred ? 1e-10f : 0.0f;
 
         std::vector<std::vector<float>> logits_src_replay(n_rollback);
         for (uint32_t i = 0; i < n_rollback; ++i) {
