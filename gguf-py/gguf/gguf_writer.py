@@ -1106,6 +1106,9 @@ class GGUFWriter:
     def add_selector_softcap_after_correction(self, value: bool) -> None:
         self.add_bool(Keys.LLM.SELECTOR_SOFTCAP_AFTER_CORRECTION.format(arch=self.arch), value)
 
+    def add_target_hidden_reduction(self, value: str) -> None:
+        self.add_string(Keys.LLM.TARGET_HIDDEN_REDUCTION.format(arch=self.arch), value)
+
     def add_sample_from_anchor(self, value: bool) -> None:
         self.add_bool(Keys.LLM.SAMPLE_FROM_ANCHOR.format(arch=self.arch), value)
 

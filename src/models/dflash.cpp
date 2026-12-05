@@ -40,6 +40,20 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_selector_softcap_after, false);
 
+    // how a hyper-connected target's streams become the rows the draft reads (see llama_model_target_hidden_next_mix):
+    // next_layer_mix, the mix of them each tapped layer's mixer reads, or stream_mean (also without the key), their mean.
+    // The converter writes the same two values (DFlashModel.TARGET_HIDDEN_REDUCTIONS).
+    {
+        std::string reduction;
+        if (ml.get_key(LLM_KV_DFLASH_TARGET_HIDDEN_REDUCTION, reduction, false)) {
+            if (reduction == "next_layer_mix") {
+                target_hidden_next_mix = true;
+            } else if (reduction != "stream_mean") {
+                throw std::runtime_error("unknown DFlash target_hidden_reduction '" + reduction + "'");
+            }
+        }
+    }
+
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);

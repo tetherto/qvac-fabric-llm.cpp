@@ -500,7 +500,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        // a layer's input for DFlash drafts: the mean of the streams entering it, or with embeddings_layer_inp_mix the
+        // mix of them its mixer reads (RadixArk's Qwen4 drafts, as SGLang captures them at the attention input)
+        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap && !cparams.embeddings_layer_inp_mix) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -520,6 +523,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_tensor * cur = attn_mix.cur;
 
         ggml_build_forward_expand(gf, cur);
+
+        if (tap && cparams.embeddings_layer_inp_mix) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+        }
 
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
