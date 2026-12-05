@@ -837,6 +837,10 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
 }
 
+uint32_t llama_memory_hybrid_idx_context::get_n_kpool_ub() const {
+    return kpool_cur().n_pool_ub;
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }

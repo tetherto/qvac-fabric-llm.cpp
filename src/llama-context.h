@@ -497,6 +497,9 @@ private:
     // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones)
     bool sched_ragged = false;
 
+    // the last graph replaced the worst-case plan (llm_graph_result::replaces_plan)
+    bool sched_plan_replaced = false;
+
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 

@@ -1082,6 +1082,10 @@ public:
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
 
+    // the graph is not of the kind sched_reserve planned for (qwen4exp dense QSA): its allocation replaces the
+    // worst-case plan, which the next graph of the planned kind restores, so the larger graphs after it are not re-planned one by one
+    bool replaces_plan = false;
+
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
     ggml_context_ptr ctx_compute;
