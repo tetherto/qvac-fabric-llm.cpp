@@ -1,8 +1,7 @@
 #version 450
 
-// Inkling 2's depth mix in one pass, one workgroup per token: for each query, softmax over the states of
-// scale * dot(state, query), then the weighted sum of the states, written as [n_embd, n_queries, n_tokens].
-// The states are a stack and an optional last state, which the pass can RMS-normalize as rms_norm.comp does.
+// One workgroup per token computes Inkling 2's depth mix in one pass. Each query sums the states weighted by
+// softmax(scale * dot(state, query)); the result is stored at the requested strides.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
@@ -25,7 +24,10 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer S { float stack[]; };    // [n_embd, n_stack, n_tokens]
 layout(binding = 1) readonly buffer L { float last[]; };     // [n_embd, 1, n_tokens]
 layout(binding = 2) readonly buffer Q { float queries[]; };  // [n_embd, n_queries]
-layout(binding = 3) writeonly buffer D { float dst[]; };     // [n_embd, n_queries, n_tokens]
+layout(binding = 3) writeonly buffer D { float dst[]; };     // channels contiguous, query and token strides in floats
+#ifdef NORM_TAIL
+layout(binding = 4) readonly buffer W { float norm_w[]; };   // [n_embd]
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint n_embd;
@@ -33,6 +35,9 @@ layout(push_constant) uniform PushConstants {
     uint n_queries;
     float scale;
     float eps;
+    float tail_eps;
+    uint q_stride;
+    uint t_stride;
 };
 
 shared float partial[MAX_QUERIES * MAX_STATES * NUM_SUBGROUPS];
@@ -72,9 +77,10 @@ float last_sum_of_squares(const float x[CACHED_STEPS], const uint l_base, const 
     return sum;
 }
 
-// rms_norm.comp's subgroup path: the same sums in the same order, then the same scale
-float last_norm_scale(const float x[CACHED_STEPS], const uint l_base, const uint tid) {
-    float sum = subgroupAdd(last_sum_of_squares(x, l_base, tid));
+// rms_norm.comp's subgroup path: the invocations' sums of squares added in the same order, then the same scale.
+// A second call must follow a barrier after the first's reads of norm_partial.
+float rms_scale(const float sum_of_squares, const float norm_eps) {
+    float sum = subgroupAdd(sum_of_squares);
     if (subgroupElect()) {
         norm_partial[gl_SubgroupID] = sum;
     }
@@ -91,8 +97,27 @@ float last_norm_scale(const float x[CACHED_STEPS], const uint l_base, const uint
         sum = subgroupAdd(sum);
     }
     const float mean = sum / float(n_embd);
-    return inversesqrt(mean + eps);
+    return inversesqrt(mean + norm_eps);
 }
+
+float last_norm_scale(const float x[CACHED_STEPS], const uint l_base, const uint tid) {
+    return rms_scale(last_sum_of_squares(x, l_base, tid), eps);
+}
+
+#ifdef NORM_TAIL
+// rms_norm.comp's sum of squares of the mix, all of whose channels are cached
+float mix_sum_of_squares(const float o[CACHED_STEPS], const uint tid) {
+    float sum = 0.0f;
+    [[unroll]] for (uint i = 0; i < CACHED_STEPS; ++i) {
+        float xi = 0.0f;
+        if (i * BLOCK_SIZE + tid < n_embd) {
+            xi = o[i];
+        }
+        sum += xi * xi;
+    }
+    return sum;
+}
+#endif
 
 float last_value(const float x, const float norm_scale) {
     return LAST_MODE == LAST_NORM ? norm_scale * x : x;
@@ -199,18 +224,22 @@ void all_weights(out float p[MAX_QUERIES][MAX_STATES], out float p_last[MAX_QUER
 }
 
 // the stack terms in state order, then the last state's: the stack's zero slots add nothing
+float mix_value(const float s[MAX_STATES], const float v, const float p[MAX_STATES], const float p_last) {
+    float o = 0.0f;
+    [[unroll]] for (uint n = 0; n < MAX_STATES; ++n) {
+        o += p[n] * s[n];
+    }
+    if (LAST_MODE != LAST_NONE) {
+        o += p_last * v;
+    }
+    return o;
+}
+
 void store_mix(const float s[MAX_STATES], const float v, const float p[MAX_QUERIES][MAX_STATES], const float p_last[MAX_QUERIES],
                const uint d_base, const uint e) {
     [[unroll]] for (uint q = 0; q < MAX_QUERIES; ++q) {
         if (q < n_queries) {
-            float o = 0.0f;
-            [[unroll]] for (uint n = 0; n < MAX_STATES; ++n) {
-                o += p[q][n] * s[n];
-            }
-            if (LAST_MODE != LAST_NONE) {
-                o += p_last[q] * v;
-            }
-            dst[d_base + q * n_embd + e] = o;
+            dst[d_base + q * q_stride + e] = mix_value(s, v, p[q], p_last[q]);
         }
     }
 }
@@ -290,9 +319,28 @@ void store_all(const Token k, const float norm_scale, const float s[CACHED_STEPS
     }
 }
 
+#ifdef NORM_TAIL
+// the one-query mix stays in registers for its norm; dst gets (scale * mix) * weight, as rms_norm.comp's RMS_NORM_MUL.
+// main's barrier after the last state's norm lets rms_scale reuse norm_partial.
+void store_norm_tail(const Token k, const float s[CACHED_STEPS][MAX_STATES], const float x[CACHED_STEPS],
+                     const float p[MAX_QUERIES][MAX_STATES], const float p_last[MAX_QUERIES]) {
+    float o[CACHED_STEPS];
+    [[unroll]] for (uint i = 0; i < CACHED_STEPS; ++i) {
+        o[i] = mix_value(s[i], x[i], p[0], p_last[0]);
+    }
+    const float scale = rms_scale(mix_sum_of_squares(o, k.tid), tail_eps);
+    [[unroll]] for (uint i = 0; i < CACHED_STEPS; ++i) {
+        const uint e = i * BLOCK_SIZE + k.tid;
+        if (e < n_embd) {
+            dst[k.d_base + e] = scale * o[i] * norm_w[e];
+        }
+    }
+}
+#endif
+
 void main() {
     const uint t = gl_WorkGroupID.x;
-    const Token k = Token(t * n_stack * n_embd, t * n_embd, t * n_queries * n_embd, gl_LocalInvocationID.x);
+    const Token k = Token(t * n_stack * n_embd, t * n_embd, t * t_stride, gl_LocalInvocationID.x);
 
     float s[CACHED_STEPS][MAX_STATES];
     float x[CACHED_STEPS];
@@ -319,5 +367,9 @@ void main() {
     float p[MAX_QUERIES][MAX_STATES];
     float p_last[MAX_QUERIES];
     all_weights(p, p_last);
+#ifdef NORM_TAIL
+    store_norm_tail(k, s, x, p, p_last);
+#else
     store_all(k, norm_scale, s, x, p, p_last);
+#endif
 }

@@ -6,13 +6,21 @@
 #define MMQ
 #define NEEDS_IQ1S_GRID_GPU
 #define KVALUES_IQ4NL_I8
+#ifdef Q2_K_HALF_SUMS
+#define B_TYPE block_q8_k16x4
+#else
 #define B_TYPE block_q8_1_x4
 #define B_TYPEV2 block_q8_1_x4_packed64
 #define B_TYPEV4 block_q8_1_x4_packed128
+#endif
 
 #include "mul_mat_vec_base.glsl"
 
+#ifdef Q2_K_TILE
+layout(local_size_x_id = 0, local_size_y_id = 3, local_size_z = 1) in;
+#else
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 #if defined(DATA_A_Q2_0) || defined(DATA_A_PQ2_0) || defined(DATA_A_QUANT_K)
 #define K_PER_ITER 16
@@ -31,6 +39,127 @@ vec2 cache_b_ds;
 
 #include "mul_mat_vecq_funcs.glsl"
 
+#ifdef Q2_K_HALF_SUMS
+struct q2_slice {
+    ivec4 scaled_q;
+    int min_q;
+    vec2 dm;
+};
+
+q2_slice load_q2_slice(const uint ib, const uint half_idx) {
+    const uint iqs = half_idx * 4;
+    const uint scale = uint(get_scale(ib, iqs));
+    // Each byte is at most 3 * 15: multiplying the packed word cannot carry between bytes.
+    return q2_slice(repack4(ib, iqs) * int(scale & 15), int(scale >> 4), get_dm(ib));
+}
+
+#ifdef Q2_K_TILE
+// Same (scale, sum) pair as the packer, with the exact integer sum converted once by the producer wave.
+struct q2_tile_ds { float x; int y; };
+#define Q2_DS q2_tile_ds
+#else
+#define Q2_DS vec2
+#endif
+
+float dot_q2_slice(const q2_slice a, const ivec4 b, const Q2_DS ds) {
+    int dot = dotPacked4x8EXT(a.scaled_q.x, b.x);
+    dot = dotPacked4x8AccSatEXT(a.scaled_q.y, b.y, dot);
+    dot = dotPacked4x8AccSatEXT(a.scaled_q.z, b.z, dot);
+    dot = dotPacked4x8AccSatEXT(a.scaled_q.w, b.w, dot);
+    return ds.x * (a.dm.x * float(dot) - a.dm.y * float(a.min_q * int(ds.y)));
+}
+#endif
+
+#ifdef Q2_K_TILE
+const uint slices_per_block = QUANT_K / K_PER_ITER;
+const uint slices_per_pack = 4;
+shared ivec4 tile_q[NUM_COLS][BLOCK_SIZE];
+shared q2_tile_ds tile_ds[NUM_COLS][BLOCK_SIZE];
+
+void stage_activations(const uint base_block, const uint lane) {
+    const uint slice = lane % slices_per_pack;
+    const uint pack = b_offset / (slices_per_pack * K_PER_ITER) +
+                      base_block * (slices_per_block / slices_per_pack) + lane / slices_per_pack;
+    const uint packs_per_col = p.batch_stride_b / (slices_per_pack * K_PER_ITER);
+    for (uint j = gl_SubgroupID; j < NUM_COLS; j += gl_WorkGroupSize.y) {
+        const uint i = j * packs_per_col + pack;
+        tile_q[j][lane] = data_b[i].qs[slice];
+        const vec2 ds = vec2(data_b[i].ds[slice]);
+        tile_ds[j][lane] = q2_tile_ds(ds.x, int(ds.y));
+    }
+}
+
+void accumulate_tile(inout float temp[NUM_COLS][NUM_ROWS], const uint first_row,
+                     const uint block, const uint lane) {
+    const uint pairs_per_block = QUANT_K / QUANT_K_Q8_1;
+    const uint pair = (lane % slices_per_block) / 2;
+    q2_slice a[NUM_ROWS];
+    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+        const uint row = min(first_row + r, p.stride_d - 1);
+        // Keep the reference's uint element offset, including its wrap, before converting to Q256 blocks.
+        const uint ib = a_offset + (row * p.ncols + block * QUANT_K) / QUANT_K;
+        a[r] = load_q2_slice(ib * pairs_per_block + pair, lane % 2);
+    }
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const ivec4 b = tile_q[j][lane];
+        const q2_tile_ds ds = tile_ds[j][lane];
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] += dot_q2_slice(a[r], b, ds);
+        }
+    }
+}
+
+void main() {
+    const uint tile = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z;
+    const uint first = tile * gl_WorkGroupSize.y * NUM_ROWS;
+    if (first >= p.stride_d) {
+        return;
+    }
+    get_offsets(a_offset, b_offset, d_offset);
+    const uint first_row = first + gl_SubgroupID * NUM_ROWS;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_blocks = p.ncols / QUANT_K;
+    const uint blocks_per_wave = BLOCK_SIZE / slices_per_block;
+    float temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] = 0.0;
+        }
+    }
+    for (uint base = 0; base < row_blocks; base += blocks_per_wave) {
+        const uint block = base + lane / slices_per_block;
+        if (base != 0) {
+            barrier(); // All readers must finish before the next slab overwrites LDS.
+        }
+        if (block < row_blocks) {
+            stage_activations(base, lane);
+        }
+        barrier();
+        if (block < row_blocks && first_row < p.stride_d) {
+            accumulate_tile(temp, first_row, block, lane);
+        }
+    }
+    reduce_result(temp, d_offset, first_row, NUM_ROWS, lane);
+}
+#else
+#ifdef Q2_K_HALF_SUMS
+
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint half_idx) {
+    q2_slice a[NUM_ROWS];
+    [[unroll]] for (uint r = 0; r < num_rows; ++r) {
+        const uint ib = ((first_row + r) * p.ncols + col) / QUANT_K_Q8_1 + a_offset;
+        a[r] = load_q2_slice(ib, half_idx);
+    }
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint slice = (j * p.batch_stride_b + col) / K_PER_ITER + 2 * b_offset;
+        const ivec4 b = data_b[slice / 4].qs[slice % 4];
+        const vec2 ds = vec2(data_b[slice / 4].ds[slice % 4]);
+        [[unroll]] for (uint r = 0; r < num_rows; ++r) {
+            temp[j][r] += dot_q2_slice(a[r], b, ds);
+        }
+    }
+}
+#else
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         // Preload data_b block
@@ -79,6 +208,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         }
     }
 }
+#endif
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;
@@ -146,3 +276,4 @@ void main() {
         compute_outputs(first_row, p.stride_d - first_row);
     }
 }
+#endif

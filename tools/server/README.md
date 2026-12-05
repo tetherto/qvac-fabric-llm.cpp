@@ -167,6 +167,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--kv-unified-per-slot N` | context limit per parallel slot (default: unset, behavior unchanged).<br/>when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N<br/>(env: LLAMA_ARG_KV_UNIFIED_PER_SLOT) |
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
+| `--shared-prefix-min N` | min prompt tokens a request must save to wait for a concurrent request that is processing the same prompt prefix and copy its state (default: 512, 0 = off)<br/>(env: LLAMA_ARG_SHARED_PREFIX_MIN) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
@@ -270,17 +271,19 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-override-tensor, -otd, --override-tensor-draft <tensor name pattern>=<buffer type>,...` | override tensor buffer type for draft model |
 | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
 | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
-| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, 5 with --spec-type draft-dflash, draft-dflash2 or draft-lilicorr)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
+| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, 5 with --spec-type draft-dflash, draft-dflash2 or draft-lilicorr,<br/>up to 7 with a greedy DFlash2 drafter and no other draft width option)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding; greedy drafts only, a draft sampled with<br/>--spec-draft-sampling probabilistic is kept at any length (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
 | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
 | `--spec-synth-len L` | target mean synthetic acceptance length, including the target token (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_LEN) |
 | `--spec-synth-rates P0,P1,...` | comma-separated unconditional per-position synthetic acceptance probabilities (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_RATES) |
 | `--spec-draft-p-split, --draft-p-split P` | speculative decoding split probability (default: 0.10)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT) |
 | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
+| `--spec-draft-p-cum-min P` | lattice drafters (DFlash2, DSpine, LiliCorr): stop a draft before the<br/>token that takes the product of its draft probabilities below P;<br/>greedy drafts only (default: 0.00, 0 = off)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_CUM_MIN) |
 | `--spec-draft-n-short N` | lattice drafters (DFlash2, DSpine, LiliCorr): keep only N drafts in a step unless the expected accepted tokens of<br/>the full draft pay for --spec-draft-long-cost; greedy drafts only, a DFlash2 draft sampled with<br/>--spec-draft-sampling probabilistic is never shortened (default: 0, 0 = off)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_SHORT) |
 | `--spec-draft-long-cost R` | time of a step with more than --spec-draft-n-short drafts relative to one with --spec-draft-n-short drafts<br/>(default: 1.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_LONG_COST) |
 | `--spec-draft-vocab B:E[,B:E...]` | token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary<br/>(default: full vocabulary)<br/>(env: LLAMA_ARG_SPEC_DRAFT_VOCAB) |
-| `--spec-draft-n-auto, --no-spec-draft-n-auto` | pick the draft length (up to --spec-draft-n-max) per step from measured step times and acceptance, so that slots draft less when many generate at once (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO) |
+| `--spec-draft-head-shortlist, --no-spec-draft-head-shortlist` | a DFlash2 drafter that shares the target's head ranks the vocabulary with a Q2_K copy of the head (made at start-up) and rescores the best rows with the exact head (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_HEAD_SHORTLIST) |
+| `--spec-draft-n-auto, --no-spec-draft-n-auto` | pick the draft length (up to --spec-draft-n-max) per step from measured step times and acceptance (with a lattice drafter, the drafts' own probabilities), so that slots draft less when many generate at once (default: disabled, enabled with a greedy DFlash2 drafter and no other draft width option)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
 | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
@@ -353,6 +356,19 @@ services:
       LLAMA_ARG_ENDPOINT_METRICS: 1
       LLAMA_ARG_PORT: 8080
 ```
+
+### Batch scheduling and speculative decoding
+
+Completion and infill prompts posted while the server is building a batch can join that batch if it has room and a compatible slot is available. They are taken in queue order, without passing other client tasks. With `--no-cont-batching`, prompts are still not added to a batch that already contains generation tokens. The debug log `processing front task` identifies requests taken during batch construction.
+
+`--spec-draft-n-auto` chooses one draft-length cap per step for all generating slots. It is off by default except for a greedy DFlash2 drafter with no explicit width option. In that case the cap is the trained block minus its anchor, up to seven draft tokens, and can shrink to fit the draft batch. Setting `--spec-draft-n-max`, `--spec-draft-p-min`, `--spec-draft-p-cum-min`, `--spec-draft-n-short` or either form of `--spec-draft-n-auto` (including via its environment variable) overrides this automatic policy.
+
+The `draft length per step: picked ...` INFO line identifies how the server chooses the cap:
+
+- **Before drafting:** use measured step times and acceptance at each draft position.
+- **After drafting:** use the greedy lattice drafts' token probabilities. Until two distinct batch row counts have been timed, use the longest prefix among the drafts whose cumulative probability is at least 0.5. Thereafter, weigh expected accepted tokens against measured step cost. If a draft does not report probabilities, use acceptance by position instead.
+
+A slot finishing before its peers can draft the shared width, but still returns no tokens beyond its `n_predict` limit. With two or more slots ready for ordinary draft verification, the server verifies them on up to eight CPU threads (seven reusable workers plus the caller). Each slot uses its own sampler. Synthetic acceptance and rejection sampling, including rejection replays, remain serial. For draft model options, see [Speculative decoding](../../docs/speculative.md).
 
 ### Multimodal support
 
@@ -609,6 +625,8 @@ These words will not be included in the completion, so make sure to add them to 
 `id_slot`: Assign the completion task to an specific slot. If is -1 the task will be assigned to a Idle slot.  Default: `-1`
 
 `cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: `true`
+
+With `cache_prompt`, concurrent completion and infill requests can also share a prompt prefix. A request waits for a peer that is still processing the same prefix when that saves it at least `--shared-prefix-min` tokens (default: 512; 0 turns sharing off), or a single token when the peer restores more of its prompt from its own cache. When the peer reaches the shared prefix, the request copies its target and draft state and context checkpoints and processes only the rest of its prompt, always at least its last token, so requests with identical prompts start from identical states. A shared request logs `shared prefix: copied N prompt tokens from slot S` and counts the copied tokens in `timings.cache_n`. If the peer stops before the shared prefix, the request starts from its own cache and logs `stopped leading`.
 
 `return_tokens`: Return the raw generated token ids in the `tokens` field. Otherwise `tokens` remains empty. Default: `false`
 
@@ -1293,6 +1311,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 *Options:*
 
 `filename`: Name of the file to restore the slot's prompt cache from. The file should be located in the directory specified by the `--slot-save-path` server parameter.
+
+A later request that cannot reuse a restored checkpoint reprocesses the prompt instead. Check `timings.cache_n` on the completion to see how many tokens were reused.
 
 **Response format**
 

@@ -10,6 +10,7 @@
 
 #include <array>
 #include <list>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -347,11 +348,17 @@ struct common_params_speculative_draft {
     // than 3 on CUDA and Metal (both fastest at 7), and 2-7% slower than 3 on Vulkan coopmat1
     static constexpr int32_t n_max_dflash = 5;
 
+    // a greedy DFlash2 drafter with no draft width flag (auto_width): its trained block up to n_max_dflash2 drafts,
+    // and the cumulative cut for callers that do not pick the width per step
+    static constexpr int32_t n_max_dflash2     = 7;
+    static constexpr float   p_cum_min_dflash2 = 0.5f;
+
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding; greedy drafts only, a draft
                        // sampled with probabilistic is kept at any length
 
     bool n_max_explicit = false; // n_max was set by --spec-draft-n-max or its environment variable
+    bool width_explicit = false; // --spec-draft-n-max, -p-min, -p-cum-min, -n-short or -n-auto (or their variables) was set
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -362,12 +369,20 @@ struct common_params_speculative_draft {
     int32_t n_short   = 0;
     float   long_cost = 1.0f;
 
+    // lattice drafters: stop a greedy draft before the token that takes the product of its draft probabilities below
+    // p_cum_min (0 = off)
+    float p_cum_min = 0.0f;
+
     bool n_auto = false; // server: pick the draft length (up to n_max) per step
+
+    // set by common_speculative_set_default_n_max: the server turns n_auto on, other callers cut at p_cum_min_dflash2
+    bool auto_width = false;
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
     std::vector<int32_t> vocab_ranges; // [begin, end) token id pairs a DFlash2 drafter may propose (empty = all)
+    bool head_shortlist = false; // a DFlash2 drafter sharing the target head shortlists candidates with a Q2_K copy
 
     common_params_model mparams;
 
@@ -701,6 +716,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t shared_prefix_min   = 512;   // min prompt tokens a request saves by copying a peer's prefill; 0 = off
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 

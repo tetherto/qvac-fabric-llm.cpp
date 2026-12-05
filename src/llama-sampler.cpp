@@ -499,10 +499,6 @@ static void llama_sampler_empty_backend_apply(
     GGML_UNUSED(data);
 }
 
-static void llama_sampler_empty_backend_set_input(struct llama_sampler * smpl) {
-    GGML_UNUSED(smpl);
-}
-
 static struct llama_sampler_i llama_sampler_empty_i = {
     /* .name              = */ llama_sampler_empty_name,
     /* .accept            = */ llama_sampler_empty_accept,
@@ -513,7 +509,7 @@ static struct llama_sampler_i llama_sampler_empty_i = {
     /* .backend_init      = */ llama_sampler_empty_backend_init,
     /* .backend_accept    = */ llama_sampler_empty_backend_accept,
     /* .backend_apply     = */ llama_sampler_empty_backend_apply,
-    /* .backend_set_input = */ llama_sampler_empty_backend_set_input,
+    /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
 };
@@ -906,6 +902,17 @@ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
     GGML_ASSERT(chain->is_init);
 
     return chain->n_nodes;
+}
+
+bool llama_sampler_backend_needs_single_graph(const llama_sampler * sampler) {
+    if (sampler->iface != &llama_sampler_chain_i) {
+        // These callbacks operate on the sampler's bindings to the last graph it built.
+        return sampler->iface->backend_set_input || sampler->iface->backend_reset;
+    }
+    const auto * chain = static_cast<const llama_sampler_chain *>(sampler->ctx);
+    return std::any_of(chain->samplers.begin(), chain->samplers.end(), [](const auto & entry) {
+        return entry.is_backend && llama_sampler_backend_needs_single_graph(entry.ptr);
+    });
 }
 
 llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_context * ctx, int32_t idx) {

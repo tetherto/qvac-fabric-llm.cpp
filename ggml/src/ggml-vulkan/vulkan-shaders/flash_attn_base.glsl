@@ -53,7 +53,11 @@ const uint32_t HSV_pad = (HSV + 15) & ~15;
 const bool KV_bounds_check = Clamp != 0;
 
 layout (push_constant) uniform parameter {
+#ifdef FA_MERGED
+    uint32_t tokens_per_wg;
+#else
     uint32_t N;
+#endif
     uint32_t KV;
 
     uint32_t ne1;
@@ -125,7 +129,8 @@ layout (binding = 10) readonly buffer BS {float data_bias_sub[];};
 
 #include "fa_types.glsl"
 
-#if defined(BFLOAT16)
+// f32 output tile: BF16 has no bf16 accumulator, FA_O_F32 is the f32-accumulation coopmat1 variant
+#if defined(BFLOAT16) || defined(FA_O_F32)
 #define O_TYPE float
 #define O_TYPEV4 vec4
 #else
@@ -153,11 +158,22 @@ layout (binding = 10) readonly buffer BS {float data_bias_sub[];};
 #define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
 
 
+#ifdef FA_MERGED
+// Relative to the first token's base; a split partial strides over all splits of the token.
+uint gqa_output_row(uint r, uint token_stride) {
+    return p.tokens_per_wg == 1 ? r : (r / p.gqa_ratio) * token_stride + r % p.gqa_ratio;
+}
+
+#endif
 // Store column zero. This is used to save per-row m and L values for split_k.
 ACC_TYPE perElemOpStoreCol0(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t o_offset, const in uint32_t iq2, const in uint32_t N)
 {
     if (r < N && c == 0) {
+#ifdef FA_MERGED
+        uint32_t offset = iq2 + gqa_output_row(r, 2 * p.ne1 * p.k_num);
+#else
         uint32_t offset = iq2 + r;
+#endif
         data_o[o_offset + offset] = D_TYPE(elem);
     }
     return elem;
@@ -190,7 +206,11 @@ uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
 
 void init_indices()
 {
+#ifdef FA_MERGED
+    N = p.ne2;
+#else
     N = p.N;
+#endif
     KV = p.KV;
 
     if (p.k_num > 1) {
@@ -213,6 +233,12 @@ void init_indices()
         gqa_iq1 = 0;
         split_k_index = 0;
     }
+#ifdef FA_MERGED
+    if (p.gqa_ratio > 1) {
+        gqa_iq1 *= p.tokens_per_wg;
+        N = min(p.tokens_per_wg, p.ne2 - gqa_iq1) * p.gqa_ratio;
+    }
+#endif
 
     Tr = CEIL_DIV(N, Br);
 
@@ -245,14 +271,22 @@ void init_indices()
     q_stride = p.gqa_ratio > 1 ? (p.nb02 / 4) : p.nb01;
     k_stride = p.nb11;
     v_stride = p.nb21;
+#ifdef FA_MERGED
+    // Legacy GQA broadcasts one mask; packed cm1 resolves its token stride per row.
+#else
     // When using grouped query attention, all rows use the same mask (stride 0).
+#endif
     // "p.gqa_ratio >> 16" is just a roundabout way of writing zero
     // that prevents the compiler from folding the "&" through the select
     // and breaking the alignment detection.
     m_stride = (p.gqa_ratio > 1) ? (p.gqa_ratio >> 16) : KV;
 
+#ifdef FA_MERGED
+    // First token's compact list; packed cm1 selects a list before each sparse pass.
+#else
     // Sparse: the tile shares one mask row (gqa heads, or Br==1). split_k
     // partitions the n_kv_max blocks.
+#endif
     if (USE_SPARSE) {
         uint32_t qrow = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br);
         sparse_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 + qrow) * p.split_kv;
@@ -343,15 +377,27 @@ uint32_t fa_bias_bin(const int32_t idx) {
     return uint32_t(clamp(idx, 0, int32_t(BiasBins) - 1));
 }
 
+#ifdef FA_MERGED
+// Indexed bias of a live (token, head) at mask column m_col.
+#else
 // Indexed bias of tile row r at mask column m_col, 0 for padding rows. With the GQA collapse the rows are Q heads.
+#endif
 float fa_bias(const uint32_t r, const uint32_t m_col) {
     const bool gqa = p.gqa_ratio > 1;
+#ifdef FA_MERGED
+    const uint32_t row = gqa ? gqa_iq1 + r / p.gqa_ratio : i * Br + r;
+#else
     const uint32_t row = gqa ? gqa_iq1 : i * Br + r;
+#endif
     if ((gqa ? r : row) >= N) {
         return 0.0;
     }
     const uint32_t query = iq3 * p.nem1 + row;
+#ifdef FA_MERGED
+    const uint32_t head  = gqa ? iq2 + r % p.gqa_ratio : iq2;
+#else
     const uint32_t head  = gqa ? iq2 + r : iq2;
+#endif
     const uint32_t bin   = fa_bias_bin(data_bias_idx[query * KV + m_col]);
     const float t = data_bias_table[(query * p.neq2 + head) * BiasBins + bin];
     if (!BIAS_SUB) {
@@ -416,9 +462,17 @@ float fa_add_bias(const float m, const uint32_t r, const uint32_t m_col) {
 const float FATTN_KQ_MAX_OFFSET = 3.0f*0.6931f;
 
 // Store the output when doing grouped query attention.
+#ifdef FA_MERGED
+// The caller guards the tail; the base already includes the first token and split.
+#else
 // Rows index by Q's dimension 2, and the first N rows are valid.
+#endif
 void gqaStore(const in uint32_t r, const in uint32_t c, const in O_TYPEV4 elems, const in uint32_t o_offset, const in uint32_t iq2, const in uint32_t N)
 {
+#ifdef FA_MERGED
+    uint32_t offset = (iq2 + gqa_output_row(r, p.ne1 * max(1u, p.k_num))) * HSV / 4 + c;
+#else
     uint32_t offset = (iq2 + r) * HSV / 4 + c;
+#endif
     data_ov4[o_offset + offset] = D_TYPEV4(elems);
 }

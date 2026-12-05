@@ -81,7 +81,8 @@ jobs:
           cmake -B build \
             -G "Ninja" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_VULKAN=ON
+            -DGGML_VULKAN=ON \
+            -DGGML_VULKAN_TEST_HOOKS=ON
 
       - name: Build
         id: cmake_build
@@ -149,7 +150,8 @@ jobs:
           source ./vulkan_sdk/setup-env.sh
           cmake -B build \
             -DGGML_NATIVE=OFF \
-            -DGGML_VULKAN=ON
+            -DGGML_VULKAN=ON \
+            -DGGML_VULKAN_TEST_HOOKS=ON
           cmake --build build --config Release -j $(nproc)
 
       - name: ccache-buckets-save
@@ -259,6 +261,7 @@ jobs:
             -DGGML_BACKEND_DL=ON `
             -DGGML_CPU_ALL_VARIANTS=${{ matrix.arch == 'x64' && 'ON' || 'OFF' }} `
             -DGGML_VULKAN=ON `
+            -DGGML_VULKAN_TEST_HOOKS=ON `
             -DLLAMA_BUILD_BORINGSSL=ON
           cmake --build build --config Release -j ${env:NUMBER_OF_PROCESSORS}
 

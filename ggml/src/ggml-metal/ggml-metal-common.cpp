@@ -5,6 +5,8 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
+#include <iterator>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -37,25 +39,35 @@ struct ggml_metal_fwht_operands ggml_metal_fwht_signed_operands(const struct ggm
     return { x_first ? mul->src[0] : mul->src[1], x_first ? mul->src[1] : mul->src[0] };
 }
 
+bool ggml_metal_op_mul_mat_full_f32(const struct ggml_tensor * op) {
+    return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+           ggml_prec_get_src(op, 1) == GGML_PREC_F32;
+}
+
 bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne11 = op->src[1]->ne[1];
 
-    const bool full_f32 = op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                          ggml_get_op_params_i32(op, 3) == GGML_PREC_F32;
-
-    return !full_f32 &&
-           !ggml_is_transposed(op->src[0]) &&
+    return !ggml_is_transposed(op->src[0]) &&
            !ggml_is_transposed(op->src[1]) &&
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
+}
+
+// must stay in sync with the kernel_mul_mm_id_map0_ne20_<N> instantiations in mul_mm.metal
+static constexpr int64_t GGML_METAL_MUL_MM_ID_MAP0_NE20[] = { 1, 2, 4, 5, 6, 8, 9, 10, 16, 22 };
+
+static bool ggml_metal_mul_mm_id_has_map0(int64_t ne20) {
+    return std::find(std::begin(GGML_METAL_MUL_MM_ID_MAP0_NE20), std::end(GGML_METAL_MUL_MM_ID_MAP0_NE20), ne20) !=
+           std::end(GGML_METAL_MUL_MM_ID_MAP0_NE20);
 }
 
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mul_mm_id_has_map0(ne20);
 }
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels

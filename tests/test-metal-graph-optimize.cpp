@@ -321,13 +321,39 @@ static int run_norm_alloc_deps_cases() {
     return failures;
 }
 
+static int check_norm_pack(ggml_cgraph * graph, ggml_tensor * out, const char * name, int expected) {
+    ggml_graph_clear(graph);
+    ggml_build_forward_expand(graph, out);
+    const int count = ggml_metal_fusion_max(graph, 0);
+    std::printf("%s %s: packed %d (expected %d)\n", ggml_op_name(ggml_graph_node(graph, 0)->op), name, count, expected);
+    return count != expected;
+}
+
+static int check_norm_side_operands(ggml_op op) {
+    ggml_context * ctx = graph_ctx();
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_k, n_rows);
+    ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_k);
+    ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_k);
+    ggml_tensor * norm = op == GGML_OP_NORM ? ggml_norm(ctx, x, norm_eps) : ggml_rms_norm(ctx, x, norm_eps);
+    ggml_tensor * mul = ggml_mul(ctx, norm, w);
+
+    int failures = check_norm_pack(graph, ggml_mul(ctx, norm, norm), "norm * norm", 1);
+    failures += check_norm_pack(graph, ggml_add(ctx, mul, norm), "mul + norm", 1);
+    failures += check_norm_pack(graph, ggml_add(ctx, mul, mul), "mul + mul", 2);
+    failures += check_norm_pack(graph, ggml_add(ctx, mul, b), "mul + bias", 3);
+    ggml_free(ctx);
+    return failures;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1) + run_norm_alloc_deps_cases();
+        (check_encoder_skips_weight_residual() ? 0 : 1) + run_norm_alloc_deps_cases() +
+        check_norm_side_operands(GGML_OP_NORM) + check_norm_side_operands(GGML_OP_RMS_NORM);
 
     return failures == 0 ? 0 : 1;
 }

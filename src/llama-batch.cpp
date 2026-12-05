@@ -1,4 +1,5 @@
 #include "llama-batch.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -10,6 +11,7 @@
 #include <cassert>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <sstream>
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
@@ -35,6 +37,7 @@ bool llama_batch_allocr::init(
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
     this->n_embd_state = batch_inp.n_embd_state;
     this->n_seq_max    = batch_inp.n_seq_max;
+    borrowed_embd_rows = batch_inp.fixed_embd_rows;
 
     const int32_t n_tok = (int32_t) batch_inp.tokens.size();
 
@@ -153,7 +156,7 @@ bool llama_batch_allocr::init(
                 std::copy(src, src + n_embd, embd_vec.data() + (size_t) i*n_embd);
             }
         }
-    } else if (has_embd) {
+    } else if (has_embd && !borrowed_embd_rows) {
         embd_vec = batch_inp.embd;
     }
 
@@ -261,13 +264,11 @@ bool llama_batch_allocr::init(
         }
     }
 
-    //
-    // set up the internal llama_batch to point to our owned arrays
-    //
+    // The legacy batch uses float * even for input. The allocator never writes borrowed rows.
 
     batch.n_tokens = n_tok;
     batch.token    = has_token ? token_vec.data() : nullptr;
-    batch.embd     = has_embd  ? embd_vec.data()  : nullptr;
+    batch.embd     = borrowed_embd_rows ? batch_inp.fixed_embd.get() : (has_embd ? embd_vec.data() : nullptr);
     batch.pos      = pos.data();
     batch.n_seq_id = n_seq_id.data();
     batch.seq_id   = seq_id.data();
@@ -277,8 +278,8 @@ bool llama_batch_allocr::init(
     // compute stats
     //
 
-    if (batch.embd && ubatch_embd.size() < (size_t) batch.n_tokens*n_embd) {
-        ubatch_embd.resize((size_t) batch.n_tokens*n_embd);
+    if (has_embd && !borrowed_embd_rows) {
+        reserve_ubatch_embd(n_tok);
     }
 
     // count the outputs in this batch
@@ -669,6 +670,13 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
+void llama_batch_allocr::release(const std::vector<int32_t> & idxs) {
+    for (const int32_t idx : idxs) {
+        used[idx] = false;
+        --n_used;
+    }
+}
+
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
@@ -676,12 +684,52 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         return {};
     }
 
-    std::vector<seq_set_t> cur_seq_set;
+    return split_equal_prefix(n_ubatch, sequential, n_keep_tail, std::numeric_limits<uint32_t>::max());
+}
 
-    llama_seq_id last_seq_id = -1;
+std::vector<int32_t> llama_batch_allocr::first_unused_per_seq() const {
+    std::vector<int32_t> first(n_seq_max, -1);
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const llama_seq_id s = batch.seq_id[i][0];
+
+        if (!used[i] && first[s] < 0) {
+            first[s] = i;
+        }
+    }
+
+    return first;
+}
+
+std::vector<llama_batch_allocr::seq_set_t> llama_batch_allocr::consecutive_seq_sets(uint32_t n_ubatch, uint32_t n_seqs_max) const {
+    const std::vector<int32_t> first = first_unused_per_seq();
+
+    std::vector<seq_set_t> sets;
+
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        if (first[s] < 0) {
+            if (!sets.empty()) {
+                break;
+            }
+            continue;
+        }
+
+        sets.push_back(seq_set[first[s]]);
+
+        if (sets.size() > n_ubatch || sets.size() >= n_seqs_max) {
+            break;
+        }
+    }
+
+    return sets;
+}
+
+llama_ubatch llama_batch_allocr::split_equal_prefix(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_seqs_max) {
+    // sequential: the ids follow each other from the lowest one with tokens left, wherever they sit in the batch
+    std::vector<seq_set_t> cur_seq_set = sequential ? consecutive_seq_sets(n_ubatch, n_seqs_max) : std::vector<seq_set_t>();
 
     // determine the non-overlapping sequence sets participating in this ubatch
-    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+    for (int32_t i = 0; !sequential && i < batch.n_tokens; ++i) {
         if (used[i]) {
             continue;
         }
@@ -696,17 +744,10 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             }
         }
 
-        // accept only increasing sequence ids
-        if (sequential) {
-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
-        }
-
         if (add) {
             cur_seq_set.push_back(seq_set[i]);
 
-            last_seq_id = batch.seq_id[i][0];
-
-            if (cur_seq_set.size() > n_ubatch) {
+            if (cur_seq_set.size() > n_ubatch || cur_seq_set.size() >= n_seqs_max) {
                 break;
             }
         }
@@ -786,23 +827,47 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             n_keep++;
         }
 
-        // all seqs violate the constraint - resolve the first one directly and emit it alone
+        // the deferred seqs capped the equal take of the kept ones: give every token back and split the kept prefix alone,
+        // or a long seq next to a short one would advance one token per ubatch
+        if (n_keep > 0 && n_keep < n_seqs) {
+            for (const auto & idxs : idxs_per_seq) {
+                release(idxs);
+            }
+
+            return split_equal_prefix(n_ubatch, sequential, n_keep_tail, n_keep);
+        }
+
+        // the first seq violates the constraint: it finishes in this ubatch together with the next seqs that have as many
+        // tokens left, or it does not fit and is emitted alone, truncated
         if (n_keep == 0) {
             auto & idxs = idxs_per_seq[0];
 
-            const auto & seq_idxs = seq_set_map[cur_seq_set[0]];
+            const uint32_t n_left = (uint32_t) idxs.size() + n_remaining(0);
 
-            if (idxs.size() + n_remaining(0) <= n_ubatch) {
-                // extend the seq to completion
-                while (n_remaining(0) > 0) {
-                    const int32_t idx = seq_idxs[cur_idx[0]];
+            auto extend_to_completion = [&](uint32_t s) {
+                const auto & seq_idxs = seq_set_map[cur_seq_set[s]];
 
-                    idxs.push_back(idx);
+                while (n_remaining(s) > 0) {
+                    const int32_t idx = seq_idxs[cur_idx[s]];
+
+                    idxs_per_seq[s].push_back(idx);
 
                     used[idx] = true;
                     ++n_used;
 
-                    ++cur_idx[0];
+                    ++cur_idx[s];
+                }
+            };
+
+            if (n_left <= n_ubatch) {
+                n_keep = 1;
+                while (n_keep < n_seqs && idxs_per_seq[n_keep].size() + n_remaining(n_keep) == n_left &&
+                        (n_keep + 1)*n_left <= n_ubatch) {
+                    n_keep++;
+                }
+
+                for (uint32_t s = 0; s < n_keep; ++s) {
+                    extend_to_completion(s);
                 }
             } else {
                 // truncate the seq so that at least n_keep_tail tokens remain
@@ -814,17 +879,14 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
                     --cur_idx[0];
                 }
-            }
 
-            n_keep = 1;
+                n_keep = 1;
+            }
         }
 
         // return the tokens of the deferred seqs back to the pool
         for (uint32_t s = n_keep; s < n_seqs; ++s) {
-            for (const int32_t idx : idxs_per_seq[s]) {
-                used[idx] = false;
-                --n_used;
-            }
+            release(idxs_per_seq[s]);
         }
 
         n_seqs = n_keep;
@@ -955,6 +1017,7 @@ void llama_batch_allocr::clear() {
     n_outputs = 0;
 
     batch = {};
+    borrowed_embd_rows = 0;
 
     token_vec   .clear();
     embd_vec    .clear();
@@ -985,6 +1048,17 @@ void llama_batch_allocr::clear() {
     std::fill(seq_idx.begin(), seq_idx.end(), -1);
 }
 
+void llama_batch_allocr::reserve_ubatch_embd(size_t n_rows) {
+    const size_t size = n_rows*n_embd;
+    if (ubatch_embd.size() < size) {
+        ubatch_embd.resize(size);
+    }
+}
+
+static bool rows_are_contiguous(const std::vector<int32_t> & idxs) {
+    return std::adjacent_find(idxs.begin(), idxs.end(), [](int32_t a, int32_t b) { return b != a + 1; }) == idxs.end();
+}
+
 llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs,
         const std::vector<uint32_t> * seq_lens) {
     const uint32_t n_tokens = idxs.size();
@@ -1013,8 +1087,13 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
 
     // the ubatches of one split take disjoint rows of ubatch_embd: n_used already counts the rows of this ubatch
+    const bool view = use_embd && borrowed_embd_rows && rows_are_contiguous(idxs);
     float * embd = nullptr;
-    if (use_embd) {
+    if (use_embd && !view) {
+        // Reserve the full capacity on the first gather so later gathers cannot invalidate earlier ones.
+        if (borrowed_embd_rows) {
+            reserve_ubatch_embd(borrowed_embd_rows);
+        }
         GGML_ASSERT((size_t) n_used*n_embd <= ubatch_embd.size());
         embd = ubatch_embd.data() + (size_t) (n_used - n_tokens)*n_embd;
     }
@@ -1053,7 +1132,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (use_embd) {
+        if (embd) {
             memcpy(embd + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -1118,7 +1197,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
-        /*.embd         =*/ embd,
+        /*.embd         =*/ view ? batch.embd + (size_t) idxs.front()*n_embd : embd,
         /*.embd_state   =*/ has_state ? udata->embd_state.data() : nullptr,
         /*.embd_row     =*/ has_row   ? udata->embd_row.data()   : nullptr,
         /*.pos          =*/ udata->pos.data(),
@@ -1172,7 +1251,7 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
         ss_seq_idx    << "]";
 
         LLAMA_LOG_DEBUG("%s:   token      = %p\n", __func__, (void *) ubatch.token);
-        LLAMA_LOG_DEBUG("%s:   embd       = %p\n", __func__, (void *) ubatch.embd);
+        LLAMA_LOG_DEBUG("%s:   embd       = %p\n", __func__, (const void *) ubatch.embd);
         LLAMA_LOG_DEBUG("%s:   embd_state = %p\n", __func__, (void *) ubatch.embd_state);
         LLAMA_LOG_DEBUG("%s:   embd_row   = %p\n", __func__, (void *) ubatch.embd_row);
         LLAMA_LOG_DEBUG("%s:   pos        = %p\n", __func__, (void *) ubatch.pos);
@@ -1224,6 +1303,49 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
             LLAMA_LOG_DEBUG("%s:   ]\n", __func__);
         }
     }
+}
+
+bool llama_ubatch_is_owned_tokens(const llama_ubatch & ubatch) {
+    return ubatch.data && ubatch.token && !ubatch.embd && !ubatch.embd_state && !ubatch.is_mixed() && !ubatch.is_ragged();
+}
+
+static void move_positions(std::vector<llama_pos> & pos, llama_pos delta) {
+    for (llama_pos & p : pos) {
+        p += delta;
+    }
+}
+
+// the sequence ids of token i start after those of the tokens before it
+static void point_seq_ids(llama_ubatch::data_t & data) {
+    llama_seq_id * seq_id = data.seq_id_data.data();
+    for (size_t i = 0; i < data.seq_id.size(); ++i) {
+        data.seq_id[i] = seq_id;
+        seq_id += data.n_seq_id[i];
+    }
+}
+
+llama_pos llama_ubatch_pos_min(const llama_ubatch & ubatch) {
+    return *std::min_element(ubatch.pos, ubatch.pos + ubatch.n_tokens);
+}
+
+llama_ubatch llama_ubatch_move_pos(const llama_ubatch & ubatch, llama_pos delta) {
+    GGML_ASSERT(llama_ubatch_is_owned_tokens(ubatch));
+
+    auto data = std::make_shared<llama_ubatch::data_t>(*ubatch.data);
+    move_positions(data->pos, delta);
+    point_seq_ids(*data);
+
+    llama_ubatch res = ubatch;
+    res.token          = data->token.data();
+    res.pos            = data->pos.data();
+    res.n_seq_id       = data->n_seq_id.data();
+    res.seq_id         = data->seq_id.data();
+    res.seq_id_unq     = data->seq_id_unq.data();
+    res.seq_idx        = data->seq_idx.data();
+    res.output         = data->output.data();
+    res.decision_order = ubatch.decision_order ? data->decision_order.data() : nullptr;
+    res.data           = std::move(data);
+    return res;
 }
 
 //
@@ -1349,12 +1471,31 @@ void llama_batch_ext::clear() {
     tokens.clear();
     embd  .clear();
     state .clear();
-    n_embd = 0;
+    if (!fixed_embd) {
+        n_embd = 0;
+    }
+}
+
+bool llama_batch_ext::accepts_embd_width(size_t width) const {
+    return width == n_embd_inp || width == n_embd_inp_enc;
+}
+
+bool llama_batch_ext::init_fixed_embd(size_t n_rows, size_t width) {
+    GGML_ASSERT(!fixed_embd);
+    if (!n_rows || n_rows > n_tokens_max || !width || !accepts_embd_width(width) ||
+            n_rows > std::numeric_limits<size_t>::max()/sizeof(float)/width) {
+        return false;
+    }
+    fixed_embd = std::make_unique<float[]>(n_rows*width);
+    fixed_embd_rows = n_rows;
+    n_embd = width;
+    tokens.reserve(n_rows);
+    return true;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
-    if (tokens.size() >= n_tokens_max) {
-        return -1; // size limit reached
+    if (fixed_embd_rows || tokens.size() >= n_tokens_max) {
+        return -1; // fixed batches start rows together; ordinary batches cannot exceed their size limit
     }
     if (seq_id < 0 || seq_id >= n_seq_max) {
         return -3; // invalid sequence id
@@ -1405,7 +1546,7 @@ bool llama_batch_ext::set_token_embd(int32_t idx, llama_embd embd_in) {
 
     const size_t n_total = embd_in.n_rows * embd_in.n_embd;
     if (n_embd == 0) {
-        if (n_total != n_embd_inp && n_total != n_embd_inp_enc) {
+        if (!accepts_embd_width(n_total)) {
             LLAMA_LOG_ERROR("%s: embedding size mismatch, got %zu rows x %zu = %zu, expected %zu or %zu\n",
                     __func__, embd_in.n_rows, embd_in.n_embd, n_total, n_embd_inp, n_embd_inp_enc);
             return false;
@@ -1538,6 +1679,50 @@ bool llama_batch_ext::set_decision_order(int32_t idx, int32_t order) {
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
     return new llama_batch_ext(ctx);
+}
+
+llama_batch_ext * llama_batch_ext_init_embd_rows(llama_context * ctx, size_t n_rows, size_t n_embd) {
+    if (!ctx) {
+        return nullptr;
+    }
+
+    auto batch = std::make_unique<llama_batch_ext>(ctx);
+    return batch->init_fixed_embd(n_rows, n_embd) ? batch.release() : nullptr;
+}
+
+// n_used rows are already started; ordinary batches have no fixed rows
+static bool fixed_embd_rows_fit(const llama_batch_ext * batch, llama_seq_id seq_id, size_t n_rows, size_t n_used) {
+    return n_rows > 0 && n_used <= batch->fixed_embd_rows && n_rows <= batch->fixed_embd_rows - n_used &&
+        seq_id >= 0 && seq_id < batch->n_seq_max;
+}
+
+static float * add_fixed_embd_rows(llama_batch_ext * batch, llama_seq_id seq_id, size_t n_rows) {
+    const size_t first = batch->tokens.size();
+    batch->tokens.resize(first + n_rows);
+    for (size_t i = first; i < first + n_rows; ++i) {
+        auto & token = batch->tokens[i];
+        token.seq_ids.insert(seq_id);
+        token.has_embd = true;
+        token.embd_off = i*batch->n_embd;
+    }
+    return batch->fixed_embd.get() + first*batch->n_embd;
+}
+
+float * llama_batch_ext_embd_rows_begin(llama_batch_ext * batch, llama_seq_id seq_id, size_t n_rows) {
+    if (!batch || !fixed_embd_rows_fit(batch, seq_id, n_rows, 0)) {
+        return nullptr;
+    }
+
+    batch->clear();
+    return add_fixed_embd_rows(batch, seq_id, n_rows);
+}
+
+float * llama_batch_ext_embd_rows_append(llama_batch_ext * batch, llama_seq_id seq_id, size_t n_rows) {
+    if (!batch || !fixed_embd_rows_fit(batch, seq_id, n_rows, batch->tokens.size())) {
+        return nullptr;
+    }
+
+    return add_fixed_embd_rows(batch, seq_id, n_rows);
 }
 
 void llama_batch_ext_free(llama_batch_ext * batch) {

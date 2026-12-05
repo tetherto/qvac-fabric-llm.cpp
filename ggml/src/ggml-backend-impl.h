@@ -10,6 +10,20 @@ extern "C" {
 
     #define GGML_BACKEND_API_VERSION 3
 
+    // Like alloc_graph, but report a missing multi-backend reservation without replacing it.
+    // A split graph is single-use: rebuild it before reserving or allocating it again.
+    GGML_API bool ggml_backend_sched_try_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool * needs_reserve);
+
+    // Reset before building, then set any manual placements. A refused split consumes the graph; discard it.
+    // Both calls bind the existing plan without synchronizing, reserving or replacing backend buffers.
+    GGML_API bool ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    GGML_API bool ggml_gallocr_alloc_graph_fit(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
+
+    // Cheap prefilter for a saved reservation; totals alone do not prove that each chunk fits.
+    GGML_API bool ggml_backend_sched_has_buffer_sizes(ggml_backend_sched_t sched, const size_t * sizes);
+    // With needs_growth, refuse to replace or detach any compute buffer. Other failures leave it false.
+    GGML_API bool ggml_backend_sched_try_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool * needs_growth);
+
     //
     // Backend buffer type
     //
@@ -109,6 +123,8 @@ extern "C" {
     __attribute__((visibility("hidden")))
 #endif
     bool ggml_gallocr_share_buffers(struct ggml_gallocr * dst, struct ggml_gallocr * src);
+    bool ggml_gallocr_reserve_n_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph,
+            const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc, bool * needs_growth);
 
     //
     // Backend (meta)

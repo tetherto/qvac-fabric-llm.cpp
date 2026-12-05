@@ -1,0 +1,33 @@
+#version 450
+
+#define TILE 16
+layout(local_size_x = TILE, local_size_y = TILE, local_size_z = 1) in;
+
+// Copy f32 bit patterns; adjacent lanes read adjacent k and write adjacent channels.
+layout(binding = 0) readonly buffer WG { uint gain[]; };
+layout(binding = 1) readonly buffer WF { uint forget[]; };
+layout(binding = 2) writeonly buffer W { uint weights[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+};
+
+shared uvec2 tile[TILE][TILE + 1];
+
+void main() {
+    const uint c0 = gl_WorkGroupID.x * TILE;
+    const uint k0 = gl_WorkGroupID.y * TILE;
+    const uint x = gl_LocalInvocationID.x;
+    const uint y = gl_LocalInvocationID.y;
+    if (c0 + y < n && k0 + x < rank) {
+        const uint src = (c0 + y) * rank + k0 + x;
+        tile[y][x] = uvec2(gain[src], forget[src]);
+    }
+    barrier();
+    if (c0 + x < n && k0 + y < rank) {
+        const uint dst = (k0 + y) * n + c0 + x;
+        weights[dst] = tile[x][y].x;
+        weights[rank * n + dst] = tile[x][y].y;
+    }
+}

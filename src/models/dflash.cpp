@@ -7,6 +7,26 @@
 
 #include <cmath>
 
+static constexpr const char * SELECTOR_SOFTCAP_AFTER_CORRECTION  = "after_correction";
+static constexpr const char * SELECTOR_SOFTCAP_BEFORE_CORRECTION = "before_correction";
+
+// the selector softcap placement: the bool key, or the mode string that some DFlash2 converters write instead
+static void load_selector_softcap_placement(llama_model_loader & ml, llama_hparams & hparams) {
+    const bool has_flag = ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_selector_softcap_after, false);
+    std::string mode;
+    if (!ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_MODE, mode, false)) {
+        return;
+    }
+    if (mode != SELECTOR_SOFTCAP_AFTER_CORRECTION && mode != SELECTOR_SOFTCAP_BEFORE_CORRECTION) {
+        throw std::runtime_error("unsupported DFlash2 selector_softcap_mode: " + mode);
+    }
+    const bool after = mode == SELECTOR_SOFTCAP_AFTER_CORRECTION;
+    if (has_flag && after != hparams.dflash_selector_softcap_after) {
+        throw std::runtime_error("DFlash2 selector_softcap_mode contradicts selector_softcap_after_correction");
+    }
+    hparams.dflash_selector_softcap_after = after;
+}
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -38,7 +58,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
-    ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_selector_softcap_after, false);
+    load_selector_softcap_placement(ml, hparams);
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
@@ -134,7 +154,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
         case VARIANT_LILICORR: load_tensors_lilicorr();            break;
-        case VARIANT_DFLASH:                                       break;
+        case VARIANT_DFLASH:   load_tensors_dflash2_conv();        break;
     }
 
     if (hparams.dspine_head_topk > 0) {
@@ -803,14 +823,14 @@ static ggml_tensor * build_inp_draft_vocab(llm_graph_context & g, const std::vec
 
 // build_draft_vocab_logits views row ranges of the stored head: its owner must keep the row layout, and the view
 // skips the input rotation and LoRA delta of build_lora_mm
-static bool dflash_head_rows_viewable(const llm_graph_context & g, const llama_model & owner, ggml_tensor * output) {
+bool llama_model_dflash::graph_base::head_rows_viewable(const llama_model & owner, ggml_tensor * output) const {
     if (owner.has_backend_layout(output)) {
         return false;
     }
-    if (g.hdmd && g.hdmd->rot.count(output) > 0) {
+    if (hdmd && hdmd->rot.count(output) > 0) {
         return false;
     }
-    for (const auto & lora : *g.loras) {
+    for (const auto & lora : *loras) {
         if (lora.first->get_weight(output) != nullptr) {
             return false;
         }
@@ -845,6 +865,19 @@ static ggml_tensor * build_vocab_scatter(ggml_context * ctx, ggml_tensor * logit
     return ggml_reshape_2d(ctx, full, n_vocab, n_rows);
 }
 
+// the target's output transforms, which the DFlash2 selector's logits need; with a scale >= 0 they keep the top-k
+ggml_tensor * llama_model_dflash::graph_base::build_selector_transforms(ggml_tensor * logits) {
+    if (hparams.f_logit_scale != 0.0f) {
+        logits = ggml_scale(ctx0, logits, hparams.f_logit_scale);
+    }
+    if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_selector_softcap_after) {
+        logits = ggml_scale(ctx0, logits, 1.0f / hparams.f_final_logit_softcapping);
+        logits = ggml_tanh(ctx0, logits);
+        logits = ggml_scale(ctx0, logits, hparams.f_final_logit_softcapping);
+    }
+    return logits;
+}
+
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     const auto [output, output_s] = get_lm_head(*this, model);
     const llama_model * head_owner = model.output ? &model : llama_get_model(cparams.ctx_other);
@@ -859,7 +892,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     }
 
     // DFlash2 draft vocabulary: logits over row ranges of the head only
-    const bool use_draft_vocab = !cparams.draft_vocab.empty() && dflash_head_rows_viewable(*this, *head_owner, output);
+    const bool use_draft_vocab = !cparams.draft_vocab.empty() && head_rows_viewable(*head_owner, output);
     draft_ids = use_draft_vocab ? build_inp_draft_vocab(*this, cparams.draft_vocab) : nullptr;
 
     cur = use_draft_vocab ? build_draft_vocab_logits(ctx0, output, output_s, cur, cparams.draft_vocab) : build_lora_mm(output, cur, output_s);
@@ -869,17 +902,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
     }
 
-    // DFlash2 feeds these logits to the selector, so they need the target's output
-    // transforms; DFlash1 and DSpark read them through the sampler instead
+    // DFlash2 feeds these logits to the selector; DFlash1 and DSpark read them through the sampler instead
     if (model.dflash_selector_hidden) {
-        if (hparams.f_logit_scale != 0.0f) {
-            cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
-        }
-        if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_selector_softcap_after) {
-            cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
-            cur = ggml_tanh(ctx0, cur);
-            cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
-        }
+        cur = build_selector_transforms(cur);
     }
 
     logits_draft = cur;

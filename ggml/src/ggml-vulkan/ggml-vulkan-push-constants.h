@@ -1,6 +1,8 @@
 #pragma once
 #include "ggml-vulkan-types.h"
 
+#include <cstddef>
+
 uint32_t get_misalign_bytes(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
 
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
@@ -94,7 +96,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
-    uint32_t fusion_flags; // int8 MMQ cm1 only: bit 0 scales rows by the router weights
+    uint32_t fusion_flags; // bit 0: first scale; bit 1: second scale; bit 2: stage SITU as f16; bit 3: first scale is per expert
 };
 
 struct vk_mat_vec_id_push_constants {
@@ -113,7 +115,7 @@ struct vk_mat_vec_id_push_constants {
 };
 
 struct vk_flash_attn_push_constants {
-    uint32_t N;
+    uint32_t N; // FA_MERGED shaders interpret this slot as tokens per workgroup.
     uint32_t KV;
 
     uint32_t ne1;
@@ -577,11 +579,39 @@ struct vk_op_binary_push_constants {
 };
 
 // the scale and bias of the four SCALE nodes of situ_pattern, in graph order
-struct vk_op_situ_push_constants {
-    vk_op_binary_push_constants bin;
+struct vk_situ_params {
     float gate_in_scale; float gate_in_bias; float gate_out_scale; float gate_out_bias;
     float up_in_scale;   float up_in_bias;   float up_out_scale;   float up_out_bias;
 };
+
+struct vk_op_situ_push_constants {
+    vk_op_binary_push_constants bin;
+    vk_situ_params situ;
+};
+
+// generic_binary_head.glsl: 29 scalar words, followed by the eight SITU floats.
+static_assert(sizeof(vk_situ_params) == 32);
+static_assert(offsetof(vk_op_situ_push_constants, situ) == 116);
+static_assert(sizeof(vk_op_situ_push_constants) == 148);
+
+template <typename Base>
+struct vk_mmid_situ_push_constants {
+    Base base;
+    vk_situ_params situ;
+};
+
+struct vk_count_experts_situ_push_constants {
+    vk_op_count_experts_push_constants base;
+    vk_situ_params situ;
+    uint32_t fusion_flags;
+};
+
+using vk_mat_mat_id_situ_push_constants = vk_mmid_situ_push_constants<vk_mat_mat_id_push_constants>;
+static_assert(offsetof(vk_mat_mat_id_situ_push_constants, situ) == 64);
+static_assert(sizeof(vk_mat_mat_id_situ_push_constants) == 96); // within Vulkan's guaranteed 128 bytes
+static_assert(offsetof(vk_count_experts_situ_push_constants, situ) == 52);
+static_assert(offsetof(vk_count_experts_situ_push_constants, fusion_flags) == 84);
+static_assert(sizeof(vk_count_experts_situ_push_constants) == 88);
 
 struct vk_op_concat_push_constants : vk_op_binary_push_constants {};
 
@@ -1002,33 +1032,65 @@ struct vk_op_short_conv_state_add_push_constants {
     uint32_t res2_nb1;
 };
 
+// short_conv.comp ROLLBACK: the last n_win tokens each store one window to a rollback slot slot_nb elements apart
+struct vk_op_short_conv_rollback {
+    uint32_t n_win;
+    uint32_t slot_nb;
+};
+
+template <typename T> struct vk_op_short_conv_rollback_push_constants {
+    T                         conv;
+    vk_op_short_conv_rollback rollback;
+};
+
 // control_mix.comp: every tensor is contiguous with the shape [ne0, nrows]
 struct vk_op_control_mix_push_constants {
     uint32_t ne0;
     uint32_t nrows;
 };
 
-// loop_ctrl_down.comp: cur and msg [n, n_tokens], the down weights [2n, rank], the gate [rank, n_tokens]
+// loop_ctrl_down.comp: cur and msg [n, n_tokens] with rows cur_stride and msg_stride floats apart, the down weights
+// [2n, rank], the gate [rank, n_tokens]
 struct vk_op_loop_ctrl_down_push_constants {
     uint32_t n;
     uint32_t rank;
     float eps;
+    uint32_t cur_stride;
+    uint32_t msg_stride;
 };
 
-// loop_ctrl_up.comp: the gain and forget weights [rank, n]
+// loop_ctrl_up.comp: the gain and forget weights [rank, n]; one workgroup covers its channels of all n_tokens
 struct vk_op_loop_ctrl_up_push_constants {
     uint32_t n;
     uint32_t rank;
+    uint32_t n_tokens;
+    uint32_t cur_stride;
+    uint32_t msg_stride;
+};
+
+// loop_ctrl_down_tiled.comp and loop_ctrl_up_tiled.comp: the two passes for more tokens than the few-token passes take
+struct vk_op_loop_ctrl_tiled_push_constants {
+    uint32_t n;
+    uint32_t rank;
+    uint32_t n_tokens;
+    float eps;
+    uint32_t cur_stride;
+    uint32_t msg_stride;
+    uint32_t k_chunk;   // columns of cur or msg per down-pass workgroup
+    uint32_t n_splits;  // chunks per half (cur, msg)
 };
 
 // depth_mix.comp: contiguous stack [n_embd, n_stack, n_tokens], last state [n_embd, 1, n_tokens], queries [n_embd, n_queries]
-// and dst [n_embd, n_queries, n_tokens]; eps is the RMS_NORM's of the last state
+// and dst with contiguous channels; eps is the last state's RMS_NORM epsilon, tail_eps the norm tail's.
 struct vk_op_depth_mix_push_constants {
     uint32_t n_embd;
     uint32_t n_stack;
     uint32_t n_queries;
     float    scale;
     float    eps;
+    float    tail_eps;
+    uint32_t q_stride; // dst floats between queries of one token
+    uint32_t t_stride; // dst floats between tokens of one query
 };
 
 // l2_clip.comp: contiguous x and dst [ncols, ne1, ne2, ne3], the weight [ncols, w_rows] and the factor [1, 1, f_ne2, f_ne3]
@@ -1045,6 +1107,8 @@ struct vk_op_l2_clip_push_constants {
     float    eps;
     float    t;
     float    t_bias;
+    uint32_t d_row_stride;
+    uint32_t row_lanes; // read by the ROW_GROUPS pipelines only
 };
 
 struct vk_op_gru_push_constants {
@@ -1254,6 +1318,11 @@ struct vk_quantize_q8_1_push_constants {
     uint32_t num_blocks;
 };
 
+struct vk_gate_mul_f16_push_constants {
+    uint32_t ne;
+    uint32_t zero; // always 0, an opaque no-op for the shader
+};
+
 struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t D;
     uint32_t ne1;
@@ -1273,6 +1342,13 @@ struct vk_op_flash_attn_mask_opt_push_constants {
     uint32_t nbd1;
     uint32_t nbd2;
     uint32_t nbd3;
+};
+
+struct vk_op_flash_attn_bias_opt_push_constants {
+    uint32_t KV;
+    uint32_t N;
+    uint32_t nem1;
+    uint32_t bias_bins;
 };
 
 struct vk_op_flash_attn_sparse_compact_push_constants {

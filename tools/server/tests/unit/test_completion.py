@@ -811,3 +811,109 @@ def test_completion_checkpoint_kept_after_restore():
     for suffix in suffixes[1:]:
         assert len(suffix) > server.n_ubatch + 4
         assert cache_n(prefix + suffix) == len(prefix) - 1
+
+
+# hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away
+def test_completion_checkpoint_hybrid_swa():
+    global server
+    server = ServerPreset.tinylfm3omni()
+    server.n_slots = 1
+    server.n_batch = 16
+    # one token per ubatch, like the generated tokens: the runs with and without the cache go through the same kernels
+    server.n_ubatch = 1
+    server.cache_ram = 0
+    server.temperature = 0.0
+    server.start()
+
+    def complete(prompt, cache_prompt=True, n_predict=4):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "n_probs": 5,
+            "cache_prompt": cache_prompt,
+            "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    def top_logprobs(body):
+        return [(p["id"], p["logprob"]) for p in body["completion_probabilities"][0]["top_logprobs"]]
+
+    def assert_same_output(actual, expected):
+        assert actual["tokens"] == expected["tokens"]
+        assert top_logprobs(actual) == top_logprobs(expected)
+
+    # shorter than n_swa (256), so that every checkpoint is within the SWA window of the prompt end
+    prefix = [1000 + i for i in range(200)]
+    suffix = [5000 + i for i in range(20)]
+
+    # the new prompt drops the generated tokens: the state is rolled back to the checkpoint 4 tokens before the end
+    expected = complete(prefix + suffix, cache_prompt=False)
+    complete(prefix)
+    actual = complete(prefix + suffix)
+    assert actual["timings"]["cache_n"] == len(prefix) - 4
+    assert_same_output(actual, expected)
+
+    # the new prompt continues after the generated tokens: the state is used as it is
+    first = complete(prefix)
+    prompt = prefix + first["tokens"] + suffix
+    expected = complete(prompt, cache_prompt=False)
+    first = complete(prefix)
+    assert prefix + first["tokens"] + suffix == prompt
+    actual = complete(prompt)
+    # the last generated token was sampled, but never processed
+    assert actual["timings"]["cache_n"] == len(prefix) + len(first["tokens"]) - 1
+    assert actual["timings"]["prompt_n"] == len(suffix) + 1
+    assert_same_output(actual, expected)
+
+
+@pytest.mark.parametrize("dflash2,n_slots,kv_unified,n_batches,ctk", [
+    (True, 1, False, 1, "f16"), (True, 1, False, 1, "q8_0"), (False, 1, False, 2, "f16"),
+    (True, 2, True, 2, "f16"), (True, 2, False, 2, "f16"),
+])
+def test_completion_checkpoint_tail_from_batch(tmp_path, dflash2, n_slots, kv_unified, n_batches, ctk):
+    server = checkpoint_server(tmp_path, n_slots=n_slots, n_ctx=1024, draft=dflash2)
+    server.kv_unified = kv_unified
+    server.ctk = ctk
+    server.start()
+
+    def complete(prompts, cache):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompts[0] if n_slots == 1 else prompts,
+            "n_predict": 4, "cache_prompt": cache, "return_tokens": True, "ignore_eos": True,
+        })
+        assert res.status_code == 200
+        replies = [res.body] if n_slots == 1 else res.body
+        assert {r["id_slot"] for r in replies} == set(range(n_slots))
+        assert all(len(r["tokens"]) == 4 for r in replies)
+        return replies
+
+    def assert_tail(events, cut):
+        slot = r"\bid +(\d+) \| task \d+ \| "
+        batches = re.findall(slot + "main/do_checkpoint = ", events)
+        assert sorted(map(int, batches)) == [i for i in range(n_slots) for _ in range(n_batches)]
+        checkpoints = re.findall(slot + rf"created context checkpoint .*?n_tokens = {cut},", events)
+        assert sorted(map(int, checkpoints)) == list(range(n_slots))
+
+    # Distinct prefixes let both slots share the batch but restore their own checkpoint.
+    prefixes = [list(range(start, start + 24)) for start in (10, 110)[:n_slots]]
+    cut = len(prefixes[0]) - CHECKPOINT_TAIL_TOKENS
+    forks = [p[:cut] + list(range(300, 308)) for p in prefixes]
+    next_cut = len(forks[0]) - CHECKPOINT_TAIL_TOKENS
+    next_forks = [p[:next_cut] + list(range(400, 408)) for p in forks]
+    expected = [complete(prompts, cache=False) for prompts in (forks, next_forks)]
+
+    with open(server.log_path, errors="replace") as log:
+        log.seek(0, os.SEEK_END)
+        complete(prefixes, cache=False)
+        assert_tail(log.read(), cut)
+
+        restored = complete(forks, cache=True)
+        assert [r["timings"]["cache_n"] for r in restored] == [cut] * n_slots
+        assert [r["tokens"] for r in restored] == [r["tokens"] for r in expected[0]]
+        # A plain restore can produce the right tokens but cannot certify another bounded read.
+        assert_tail(log.read(), next_cut)
+
+    restored = complete(next_forks, cache=True)
+    assert [r["timings"]["cache_n"] for r in restored] == [next_cut] * n_slots
+    assert [r["tokens"] for r in restored] == [r["tokens"] for r in expected[1]]

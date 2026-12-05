@@ -22,6 +22,7 @@ struct llama_cparams {
     int32_t  nextn_layer_offset = 0;
 
     std::vector<int32_t> draft_vocab; // [begin, end) token id pairs a DFlash2 drafter may propose, empty = all
+    ggml_tensor * head_shortlist = nullptr; // coarse copy of the shared target head, see llama-head-shortlist.h
 
     float rope_freq_base;
     float rope_freq_scale;

@@ -7,6 +7,9 @@
 // the conv input, and the last 3 columns of each channel go to the recurrent state, as the concat's copy would.
 // DYNAMIC (with WITH_STATE): the conv also adds window column 3 - lag times the per-head tap lag, for lag 0..3.
 // WITH_ADD (with WITH_STATE): dst is res2 + the scaled conv, the residual ADD the graph builds behind the SCALE.
+// MOE_TAIL (with WITH_STATE and WITH_ADD): res is the packed [nr, 8, n_t * n_s] slot tensor, not its sum.
+// ROLLBACK (with WITH_STATE): the speculative rollback store, as its SET_ROWS would write it: each of the last n_win
+// tokens stores the 3 columns behind it to the state slot the slot order names.
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
 layout(constant_id = 1) const uint TOKENS_PER_WG = 16;
@@ -30,9 +33,16 @@ layout(binding = 5) readonly buffer DY { float taps[]; };
 #ifdef WITH_ADD
 layout(binding = 5) readonly buffer R2 { float res2[]; };
 #endif
+#ifdef ROLLBACK
+#if defined(DYNAMIC) || defined(WITH_ADD)
+layout(binding = 6) readonly buffer SO { int slot_order[]; };
+#else
+layout(binding = 5) readonly buffer SO { int slot_order[]; };
+#endif
+#endif
 
 // strides in elements: x is the concat [3 + n_t, nr, n_s] (WITH_STATE: past [3, nr, n_s]), w [4, nr],
-// res and dst [nr, n_t * n_s], state [3 * nr, n_s]
+// res and dst [nr, n_t * n_s], state [3 * nr, n_s] (ROLLBACK: one such block per slot, slot_nb apart)
 layout(push_constant) uniform PushConstants {
     uint x_nb1; uint x_nb2;
     uint w_nb1;
@@ -51,6 +61,11 @@ layout(push_constant) uniform PushConstants {
 #ifdef WITH_ADD
     uint res2_nb1;
 #endif
+#ifdef ROLLBACK
+    // the windows stored, and the stride of the state slots (elements)
+    uint n_win;
+    uint slot_nb;
+#endif
 };
 
 // the same dot() as SSM_CONV's width-4 path over the concat; a function, so the precise sum below does not mark it
@@ -65,7 +80,45 @@ float scaled(const float sum) {
 }
 #endif
 
-#ifdef WITH_STATE
+#ifdef MOE_TAIL
+const uint HISTORY = 3;
+
+// Like multi_add's num_srcs, specialize the loop bound after glslc optimization; the host keeps the eight-slot default.
+layout(constant_id = 2) const uint MOE_SLOTS = 8;
+shared float columns[TOKENS_PER_WG + HISTORY][BLOCK_SIZE];
+
+// Match multi_add.comp, including the positive-zero seed before slot zero.
+float slot_sum(const uint base) {
+    float sum = 0.0;
+    [[unroll]] for (uint slot = 0; slot < MOE_SLOTS; ++slot) {
+        sum += res[base + slot * nr];
+    }
+    return sum;
+}
+
+// column j of channel c in the concat [past, res^T] the graph would build
+float concat_at(const uint c, const uint s, const uint j) {
+    if (j < HISTORY) {
+        return past[s * x_nb2 + c * x_nb1 + j];
+    }
+    const uint base = (s * n_t + j - HISTORY) * res_nb1 + c;
+    return slot_sum(base);
+}
+
+// Stage each column once per tile, including the history (or the preceding tile's last three slot sums).
+void stage_columns(const uint c, const uint s, const uint first) {
+    const uint count = HISTORY + min(n_t - first, TOKENS_PER_WG);
+    for (uint row = gl_LocalInvocationID.y; row < count; row += TOKENS_PER_WG) {
+        columns[row][gl_LocalInvocationID.x] = concat_at(c, s, first + row);
+    }
+}
+
+void store_history(const uint base, const vec4 window) {
+    [[unroll]] for (uint p = 0; p < HISTORY; ++p) {
+        state[base + p] = window[p + 1];
+    }
+}
+#elif defined(WITH_STATE)
 // column j of channel c in the concat [past, res^T] the graph would build
 float concat_at(const uint c, const uint s, const uint j) {
     return j < 3 ? past[s * x_nb2 + c * x_nb1 + j] : res[(s * n_t + j - 3) * res_nb1 + c];
@@ -77,11 +130,21 @@ void main() {
     const uint t = gl_WorkGroupID.y * TOKENS_PER_WG + gl_LocalInvocationID.y;
     const uint s = gl_WorkGroupID.z;
 
+#ifdef MOE_TAIL
+    const uint first = gl_WorkGroupID.y * TOKENS_PER_WG;
+    if (c < nr && s < n_s && first < n_t) {
+        stage_columns(c, s, first);
+    }
+    barrier(); // even inactive token lanes can supply the prefix of a short tile
+#endif
     if (c >= nr || t >= n_t || s >= n_s) {
         return;
     }
 
-#ifdef WITH_STATE
+#ifdef MOE_TAIL
+    const uint x = gl_LocalInvocationID.x, y = gl_LocalInvocationID.y;
+    const vec4 window = vec4(columns[y][x], columns[y + 1][x], columns[y + 2][x], columns[y + 3][x]);
+#elif defined(WITH_STATE)
     const vec4 window = vec4(concat_at(c, s, t), concat_at(c, s, t + 1), concat_at(c, s, t + 2), concat_at(c, s, t + 3));
 #else
     const uint xb = s * x_nb2 + c * x_nb1 + t;
@@ -103,6 +166,8 @@ void main() {
     precise float t3 = window[0] * taps[tb + 3];
     o = o + t3;
     precise float sum = res[tok * res_nb1 + c] + o;
+#elif defined(MOE_TAIL)
+    precise float sum = window.w + conv4(window, c * w_nb1);
 #else
     // precise: the residual ADD rounds on its own, as the separate ADD pass does; the scale matches scale.comp
     precise float sum = res[tok * res_nb1 + c] + conv4(window, c * w_nb1);
@@ -115,12 +180,28 @@ void main() {
     dst[tok * dst_nb1 + c] = sum * scale + bias;
 #endif
 
-#ifdef WITH_STATE
+#if defined(WITH_STATE) && defined(ROLLBACK)
+    // window w = t - (n_t - n_win) holds concat columns t + 1 .. t + 3; the last one is the state the next ubatch reads
+    if (t + n_win >= n_t) {
+        const uint slot = uint(slot_order[t + n_win - n_t]);
+#ifdef MOE_TAIL
+        store_history(s * state_nb1 + slot * slot_nb + c * HISTORY, window);
+#else
+        [[unroll]] for (uint p = 0; p < 3; ++p) {
+            state[s * state_nb1 + slot * slot_nb + c * 3 + p] = concat_at(c, s, t + 1 + p);
+        }
+#endif
+    }
+#elif defined(WITH_STATE)
     // the last token's thread stores the state the next ubatch starts from: concat columns n_t .. n_t + 2
     if (t == n_t - 1) {
+#ifdef MOE_TAIL
+        store_history(s * state_nb1 + c * HISTORY, window);
+#else
         [[unroll]] for (uint p = 0; p < 3; ++p) {
             state[s * state_nb1 + c * 3 + p] = concat_at(c, s, n_t + p);
         }
+#endif
     }
 #endif
 }

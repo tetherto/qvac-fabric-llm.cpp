@@ -275,8 +275,8 @@ uint32_t llama_kv_cache_msa_context::get_n_pos() const {
     // pad the value so that the graph remains constant across batches and can be reused
     const uint32_t n_pad = 256;
 
-    llama_pos pos_max = -1;
-
+    // A reserve must cover a full stream as well as any higher absolute positions already in use.
+    llama_pos pos_max = ubatches.empty() ? (llama_pos) kv->get_base()->get_size() - 1 : -1;
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) kv->get_n_seq_max(); ++seq_id) {
         pos_max = std::max(pos_max, kv->seq_pos_max(seq_id));
     }

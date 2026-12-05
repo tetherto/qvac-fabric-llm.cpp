@@ -105,8 +105,9 @@ void main() {
 
     uint result = 0;
 
-    // Fast path for fully in-bounds blocks where we can do f16vec4 loads
-    if ((nem0 % Bc) == 0 && (nem1 % Br) == 0 &&
+    // f16vec4 loads for a row strip that lies inside the mask; the partial last strip and rows that are not
+    // whole Bc blocks take the scalar path
+    if ((nem0 % Bc) == 0 && (i1 + 1) * Br <= nem1 &&
         ((Br * Bc) % (BLOCK_SIZE * 4)) == 0) {
         if ((i0 + 1) * 16 * Bc <= nem0) {
             loadvec4(result, i0, i1, i2, i3, false);

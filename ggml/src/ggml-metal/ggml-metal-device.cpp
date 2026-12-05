@@ -1280,8 +1280,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
     const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor;
+    const bool full_f32   = ggml_metal_op_mul_mat_full_f32(op);
+    // the tensor kernel rounds float operands, so full-F32 requests take the simdgroup kernel on every device
+    const bool tensor_kernel = has_tensor && !full_f32;
 
-    const bool bc_out = has_tensor
+    const bool bc_out = tensor_kernel
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
         : (op->ne[0] % 64  != 0 || op->ne[1] % 32  != 0);
 
@@ -1291,7 +1294,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
-    snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    snprintf(base, 256, "kernel_mul_mm_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), full_f32 ? "_full" : "");
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d_ns=%d",
              base, bc_inp, bc_out, ne12, ne13, r2, r3, nsplit);
 
@@ -1312,7 +1315,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_metal_cv_free(cv);
     }
 
-    if (has_tensor) {
+    if (tensor_kernel) {
         res.nr0 = NRA;
         res.nr1 = NRB;
 
@@ -1322,7 +1325,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.nr0 = 64;
         res.nr1 = 32;
 
-        res.smem = bc_out ? 8192 : (4096 + 2048);
+        // the A and B tiles of one K step, staged half or float (full F32), and with output bounds checks the float output
+        // tile staged over them
+        const size_t elt = full_f32 ? sizeof(float) : sizeof(ggml_fp16_t);
+        constexpr size_t NK = 32; // K step of the simdgroup kernel
+        const size_t smem_ab  = (size_t) (res.nr0 + res.nr1) * NK * elt;
+        const size_t smem_out = (size_t) res.nr0 * res.nr1 * sizeof(float);
+        res.smem = bc_out ? std::max(smem_ab, smem_out) : smem_ab;
     }
 
     res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;

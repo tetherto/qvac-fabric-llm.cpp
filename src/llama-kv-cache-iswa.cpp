@@ -254,6 +254,16 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
     return std::make_unique<llama_kv_cache_iswa_context>(this, lctx, optimize);
 }
 
+llama_memory_context_ptr llama_kv_cache_iswa::init_plan(const llama_ubatch & ubatch, uint32_t n_back) {
+    auto ctx_base = kv_base->init_plan(ubatch, n_back);
+    auto ctx_swa  = ctx_base ? kv_swa->init_plan(ubatch, n_back) : nullptr;
+    if (!ctx_swa) {
+        return nullptr;
+    }
+
+    return std::make_unique<llama_kv_cache_iswa_context>(std::move(ctx_base), std::move(ctx_swa), std::vector<llama_ubatch>{ ubatch });
+}
+
 bool llama_kv_cache_iswa::get_can_shift() const {
     return kv_base->get_can_shift() &&
            kv_swa->get_can_shift() &&
@@ -263,6 +273,10 @@ bool llama_kv_cache_iswa::get_can_shift() const {
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);
+}
+
+bool llama_kv_cache_iswa::state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const {
+    return kv_base->state_write_at(io, seq_id, flags, pos_end) && kv_swa->state_write_at(io, seq_id, flags, pos_end);
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -322,6 +336,16 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
     ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
     ctx_swa (new llama_kv_cache_context(kv->get_swa (), std::move(sinfos_swa),  this->ubatches)),
     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+}
+
+llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
+        llama_memory_context_ptr ctx_base,
+        llama_memory_context_ptr ctx_swa,
+        std::vector<llama_ubatch> ubatches) :
+    ubatches(std::move(ubatches)),
+    ctx_base(std::move(ctx_base)),
+    ctx_swa (std::move(ctx_swa)),
+    status(llama_memory_status_combine(this->ctx_base->get_status(), this->ctx_swa->get_status())) {
 }
 
 llama_kv_cache_iswa_context:: ~llama_kv_cache_iswa_context() = default;

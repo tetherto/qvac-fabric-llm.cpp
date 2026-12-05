@@ -10,6 +10,9 @@
 
 #include "types.glsl"
 #include "utils.glsl"
+#ifdef MMID_SITU
+#include "situ_funcs.glsl"
+#endif
 
 layout (push_constant) uniform parameter
 {
@@ -26,6 +29,10 @@ layout (push_constant) uniform parameter
     uint32_t ne0_dst;
     uint32_t stride_dst;
     uint32_t batch_stride_dst;
+#ifdef MMID_SITU
+    situ_params situ;
+    uint32_t fusion_flags;
+#endif
 } p;
 
 #define BLOCK_SIZE 256
@@ -36,6 +43,10 @@ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly buffer A {uint data_a[];};
 layout (binding = 1) writeonly buffer D {uint data_d[];};
 layout (binding = 2) writeonly buffer DST {float data_dst[];};
+#ifdef MMID_SITU
+layout (binding = 3) readonly buffer Scale {float data_scale[];};
+layout (binding = 4) writeonly buffer Stage {float16_t data_stage[];};
+#endif
 
 shared uint vals[EXPERTS_PER_CHUNK];
 shared uint offsets[EXPERTS_PER_CHUNK];
@@ -53,10 +64,16 @@ void write_tiles(uint expert, uint count, uint tile_begin, uint n_tiles) {
     }
 }
 
-// The matmul does not write skipped rows, so collect their offsets and zero them cooperatively.
-void zero_skipped_rows() {
+// Skipped slots never enter the GEMM. Fill their final rows here, including any SITU biases.
+void fill_skipped_rows() {
     const uint num_elements = p.ne00 * p.ne01;
     const uint tid = gl_LocalInvocationID.x;
+#ifdef MMID_SITU
+    const bool scaled = (p.fusion_flags & SITU_FLAG_SCALE) != 0;
+    const bool stage_f16 = (p.fusion_flags & SITU_FLAG_STAGE_F16) != 0;
+#else
+    const float fill_value = 0.0f;
+#endif
 
     // Reuse offsets[] as a queue, so each batch must fit in EXPERTS_PER_CHUNK.
     for (uint base = 0; base < num_elements; base += EXPERTS_PER_CHUNK) {
@@ -73,6 +90,11 @@ void zero_skipped_rows() {
             if (int(data_a[p.a_offset + i01 * p.nb01 + i00 * p.nb00]) == -1) {
                 const uint slot = atomicAdd(skip_count, 1);
                 offsets[slot] = i00 * p.stride_dst + i01 * p.batch_stride_dst;
+#ifdef MMID_SITU
+                // Scales are contiguous in (token, slot) order. The scatter is done with cursors[].
+                precise float scaled_zero = scaled ? 0.0f * data_scale[idx] : 0.0f;
+                cursors[slot] = floatBitsToUint(situ(scaled_zero, scaled_zero, p.situ));
+#endif
             }
         }
         barrier();
@@ -80,8 +102,16 @@ void zero_skipped_rows() {
         const uint n_skipped = skip_count;
         for (uint r = 0; r < n_skipped; ++r) {
             const uint d_off = offsets[r];
+#ifdef MMID_SITU
+            const float fill_value = uintBitsToFloat(cursors[r]);
+#endif
             for (uint i = tid; i < p.ne0_dst; i += BLOCK_SIZE) {
-                data_dst[d_off + i] = 0.0f;
+                data_dst[d_off + i] = fill_value;
+#ifdef MMID_SITU
+                if (stage_f16) {
+                    data_stage[d_off + i] = float16_t(fill_value);
+                }
+#endif
             }
         }
         barrier();
@@ -182,6 +212,6 @@ void main() {
     }
 
     if (skipped_rows != 0) {
-        zero_skipped_rows();
+        fill_skipped_rows();
     }
 }

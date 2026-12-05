@@ -63,6 +63,8 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    llama_memory_context_ptr init_plan(const llama_ubatch & ubatch, uint32_t n_back) override;
+
     bool get_can_shift() const override;
 
     void clear(bool data) override;
@@ -83,6 +85,8 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    bool state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const override;
 
     //
     // llama_kv_cache_iswa specific API
@@ -123,6 +127,12 @@ public:
             llama_kv_cache_iswa * kv,
             slot_info_vec_t sinfos_base,
             slot_info_vec_t sinfos_swa,
+            std::vector<llama_ubatch> ubatches);
+
+    // used to create a plan context from the plan contexts of both caches
+    llama_kv_cache_iswa_context(
+            llama_memory_context_ptr ctx_base,
+            llama_memory_context_ptr ctx_swa,
             std::vector<llama_ubatch> ubatches);
 
     virtual ~llama_kv_cache_iswa_context();

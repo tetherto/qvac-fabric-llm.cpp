@@ -1,6 +1,7 @@
 // the VMA implementation is compiled in this file only
 #define VMA_IMPLEMENTATION
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-capacity.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -458,7 +459,7 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
     }
 }
 
-bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging) {
+bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, VkDeviceSize offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d_async(" << width << ", " << height << ")");
     // Check if src is pinned memory
     vk_buffer buf = nullptr;
@@ -531,7 +532,7 @@ bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset
     return ggml_vk_buffer_write_2d_async(subctx, dst, offset, src, size, size, size, 1, sync_staging);
 }
 
-void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {
+void ggml_vk_buffer_write_2d(vk_buffer& dst, VkDeviceSize offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d(" << width << ", " << height << ")");
     // Buffer is already mapped
     if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
@@ -554,7 +555,7 @@ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, si
     }
 }
 
-void ggml_vk_buffer_write(vk_buffer& dst, size_t offset, const void * src, size_t size) {
+void ggml_vk_buffer_write(vk_buffer& dst, VkDeviceSize offset, const void * src, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_write(" << size << ")");
     ggml_vk_buffer_write_2d(dst, offset, src, size, size, size, 1);
 }
@@ -687,7 +688,7 @@ void ggml_vk_buffer_read(vk_buffer& src, size_t offset, void * dst, size_t size)
     ggml_vk_buffer_read_2d(src, offset, dst, size, size, size, 1);
 }
 
-void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
+void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, VkDeviceSize dst_offset, vk_buffer& src, VkDeviceSize src_offset, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_copy_async(" << size << ")");
     // Make sure both buffers are on same device
     GGML_ASSERT(src->device == dst->device);
@@ -697,7 +698,7 @@ void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t dst_offse
     vkCmdCopyBuffer(ctx->s->buffer->buf, (VkBuffer)src->buffer, (VkBuffer)dst->buffer, 1, &bc);
 }
 
-void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
+void ggml_vk_buffer_copy(vk_buffer& dst, VkDeviceSize dst_offset, vk_buffer& src, VkDeviceSize src_offset, size_t size) {
     if (src->device == dst->device) {
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
         VK_LOG_DEBUG("ggml_vk_buffer_copy(SINGLE_DEVICE, " << size << ")");
@@ -750,8 +751,7 @@ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t siz
 }
 
 static size_t ggml_vk_staging_size_n(const vk_device & device, const std::vector<vk_buffer_region> & regions) {
-    size_t total = 0;
-    size_t max   = 0;
+    ggml_vk_staging_size staging_size(device->max_buffer_size, device->suballocation_block_size);
     for (const auto & r : regions) {
         vk_buffer pinned;
         size_t pinned_offset;
@@ -759,10 +759,9 @@ static size_t ggml_vk_staging_size_n(const vk_device & device, const std::vector
         if (pinned != nullptr) {
             continue;
         }
-        total += r.size;
-        max = std::max(max, r.size);
+        staging_size.add(r.size);
     }
-    return std::max(max, std::min(total, (size_t) device->suballocation_block_size));
+    return staging_size.size();
 }
 
 // returns number of regions recorded, stops when staging is full
@@ -783,7 +782,7 @@ size_t ggml_vk_buffer_write_n_async(vk_context& subctx, const vk_buffer_region *
             continue;
         }
 
-        if (staging == nullptr || *staging_offset + r.size > (*staging)->size) {
+        if (staging == nullptr || !ggml_vk_staging_fits((*staging)->size, *staging_offset, r.size)) {
             break;
         }
 
@@ -812,7 +811,7 @@ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region * 
             continue;
         }
 
-        if (staging == nullptr || *staging_offset + r.size > (*staging)->size) {
+        if (staging == nullptr || !ggml_vk_staging_fits((*staging)->size, *staging_offset, r.size)) {
             break;
         }
 
@@ -823,13 +822,52 @@ size_t ggml_vk_buffer_read_n_async(vk_context& subctx, const vk_buffer_region * 
     return i;
 }
 
+// A bounding interval per buffer and access kind avoids scanning all earlier transfers.
+struct vk_copy_span {
+    VkDeviceSize begin = UINT64_MAX;
+    VkDeviceSize end = 0;
+
+    bool overlaps(VkDeviceSize offset, size_t size) const {
+        return offset < end && begin < offset + size;
+    }
+
+    void include(VkDeviceSize offset, size_t size) {
+        begin = std::min(begin, offset);
+        end = std::max(end, offset + size);
+    }
+};
+
+struct vk_copy_access {
+    vk_copy_span reads;
+    vk_copy_span writes;
+};
+
+using vk_copy_accesses = std::unordered_map<const vk_buffer_struct *, vk_copy_access>;
+
+static bool ggml_vk_copy_needs_barrier(const vk_copy_accesses & pending, const vk_buffer_copy_region & r) {
+    const auto src = pending.find(r.src.get());
+    const auto dst = pending.find(r.dst.get());
+    return (src != pending.end() && src->second.writes.overlaps(r.src_offset, r.size)) ||
+           (dst != pending.end() && (dst->second.reads.overlaps(r.dst_offset, r.size) ||
+                                     dst->second.writes.overlaps(r.dst_offset, r.size)));
+}
+
 void ggml_vk_buffer_copy_n_async(vk_context& subctx, const vk_buffer_copy_region * regions, size_t n) {
     VK_LOG_DEBUG("ggml_vk_buffer_copy_n_async(" << n << ")");
     ggml_vk_sync_buffers(nullptr, subctx);
 
+    vk_copy_accesses pending;
     for (size_t i = 0; i < n; i++) {
         const vk_buffer_copy_region & r = regions[i];
-        GGML_ASSERT(r.src->device == r.dst->device);
+        GGML_ASSERT(r.src->device == regions[0].dst->device && r.dst->device == regions[0].dst->device);
+        if (i > 0 && ggml_vk_copy_needs_barrier(pending, r)) {
+            ggml_vk_sync_buffers(nullptr, subctx);
+            pending.clear();
+        }
+        if (i + 1 < n) {
+            pending[r.src.get()].reads.include(r.src_offset, r.size);
+            pending[r.dst.get()].writes.include(r.dst_offset, r.size);
+        }
         subctx->s->buffer->buf.copyBuffer(r.src->buffer, r.dst->buffer, { vk::BufferCopy{ r.src_offset, r.dst_offset, r.size } });
     }
 }
@@ -934,32 +972,34 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
     }
 }
 
-void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n) {
-    VK_LOG_DEBUG("ggml_vk_buffer_copy_n(" << n << ")");
-    std::vector<vk_buffer_copy_region> same_device;
-
-    for (size_t i = 0; i < n; i++) {
-        vk_buffer_copy_region r = regions[i];
-        if (r.size == 0) {
-            continue;
-        }
-        if (r.src->device != r.dst->device) {
-            ggml_vk_buffer_copy(r.dst, r.dst_offset, r.src, r.src_offset, r.size);
-            continue;
-        }
-        GGML_ASSERT(same_device.empty() || r.dst->device == same_device[0].dst->device);
-        same_device.push_back(std::move(r));
-    }
-
-    if (same_device.empty()) {
-        return;
-    }
-
-    vk_device device = same_device[0].dst->device;
+static void ggml_vk_submit_local_copies(const vk_buffer_copy_region * regions, size_t n) {
+    vk_device device = regions[0].dst->device;
     std::lock_guard<std::recursive_mutex> guard(device->mutex);
     vk_context subctx = ggml_vk_begin_sync_ctx(device, device->transfer_queue->cmd_pool);
-    ggml_vk_buffer_copy_n_async(subctx, same_device.data(), same_device.size());
+    ggml_vk_buffer_copy_n_async(subctx, regions, n);
     ggml_vk_submit_sync(device, subctx);
+}
+
+void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n) {
+    VK_LOG_DEBUG("ggml_vk_buffer_copy_n(" << n << ")");
+    size_t first = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        const vk_buffer_copy_region & r = regions[i];
+        if (r.src->device == r.dst->device) {
+            continue;
+        }
+        if (i > first) {
+            ggml_vk_submit_local_copies(regions + first, i - first);
+        }
+        vk_buffer src = r.src, dst = r.dst;
+        ggml_vk_buffer_copy(dst, r.dst_offset, src, r.src_offset, r.size);
+        first = i + 1;
+    }
+
+    if (first < n) {
+        ggml_vk_submit_local_copies(regions + first, n - first);
+    }
 }
 
 ggml_backend_buffer_i ggml_backend_vk_buffer_interface = {

@@ -156,6 +156,16 @@ static int ggml_metal_fusion_raw_span(
 
 // ---- pattern checks ------------------------------------------------------
 
+// The norm kernel loads each weight or bias from memory but writes only the last node.
+static bool ggml_metal_fusion_reads_elided_operand(const ggml_tensor * const * nodes, int step) {
+    for (int i = 0; i < step; ++i) {
+        if (nodes[step]->src[1] == nodes[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // NORM/RMS_NORM + MUL + ADD: the weight/bias of each fused step must match the norm input
 // width, be contiguous rows, and the fused outputs must stay F32
 static bool ggml_metal_fusion_check_norm(
@@ -185,8 +195,7 @@ static bool ggml_metal_fusion_check_norm(
     }
 
     for (int j = 1; j < (int) fusion->ops.size(); j++) {
-        // the fused MUL/ADD must read the previous node as src0
-        if (nodes[j]->src[0] != nodes[j - 1]) {
+        if (nodes[j]->src[0] != nodes[j - 1] || ggml_metal_fusion_reads_elided_operand(nodes, j)) {
             return false;
         }
 
@@ -2528,8 +2537,8 @@ static bool ggml_metal_depth_mix_core_ok(const ggml_metal_depth_mix_nodes & m) {
     return m.out->src[0] == m.soft_max && m.out->src[1] == m.cont && ggml_is_contiguous(m.out);
 }
 
-// the last node holds the mix as [n_embd, n_queries, n_tokens] with contiguous channels: the one-query output itself,
-// the CONT of its permute, or the CONT of a whole contiguous view of the one-query output
+// channels must be contiguous: a permute puts them first in either output layout; a one-query mix can also
+// use the output directly or copy a whole contiguous view of it
 static bool ggml_metal_depth_mix_tail_ok(const ggml_metal_depth_mix_nodes & m) {
     const int64_t n_queries = m.out->ne[0];
     if (!m.tail) {
@@ -2541,8 +2550,9 @@ static bool ggml_metal_depth_mix_tail_ok(const ggml_metal_depth_mix_nodes & m) {
         return false;
     }
     if (v->op == GGML_OP_PERMUTE) {
-        const int32_t * axes = (const int32_t *) v->op_params;
-        return v->src[0] == m.out && axes[0] == 1 && axes[1] == 0 && axes[2] == 2 && axes[3] == 3;
+        const int32_t * axes = v->op_params;
+        const bool swap01 = axes[0] == 1 && axes[1] == 0 && axes[2] == 2 && axes[3] == 3;
+        return v->src[0] == m.out && ggml_are_same_shape(v, m.tail) && (swap01 || ggml_metal_depth_mix_is_query_major(v));
     }
     return v->op == GGML_OP_VIEW && n_queries == 1 && v->src[0]->op == GGML_OP_RESHAPE && v->src[0]->src[0] == m.out &&
         v->view_offs == 0 && ggml_is_contiguous(v) && ggml_nelements(v) == ggml_nelements(m.out);

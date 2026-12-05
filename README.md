@@ -150,9 +150,21 @@ TurboQuant adds low-bit KV-cache quantization formats for long-context inference
 
 Quality checks on Qwen3.5-4B Q8_0 show `tbq4_0/pq4_0` at -0.03% perplexity delta versus `f16/f16`, with 94.8% RULER main score and 37.04 LongBench average versus 37.52 for `f16/f16`. See the full [TurboQuant benchmark report](docs/turboquant-benchmarks.md) for all measured models, contexts, and quality results.
 
+### Speculative Decoding and Server Batching
+
+With a greedy DFlash2 drafter and no width override, `llama-server` and the local `llama-cli` choose how many tokens to draft at each step, up to the trained width or 7 tokens, whichever is smaller. A drafter that shares the target's output head can use `--spec-draft-head-shortlist` to rank candidates cheaply before rescoring them with the exact head. See the [speculative decoding guide](docs/speculative.md) for width settings, model requirements and fallbacks.
+
+Completion and infill requests posted to the [server](tools/server/README.md) can join a batch while it is being built if there is room.
+
+For compute-graph reuse and prewarming, see [Reusing decode graphs](docs/development/token_generation_performance_tips.md#reusing-decode-graphs). For native integrations, [llama-ext.h](src/llama-ext.h) exposes fixed embedding rows and bounded sequence-state export.
+
 ### Weight Prefetch for Offloaded Models
 
 `-pw/--prefetch-weights 0|1|auto` overlaps CPU-to-GPU weight transfers with compute when only part of a model fits in VRAM. `auto` (the default) enables it for fitted dense models. The scheduler also exposes prefetch, reserve-size and shared-compute-buffer APIs (`ggml_backend_sched_*`) for embedding applications.
+
+### Shared Prompt Prefixes in the Server
+
+Concurrent `llama-server` requests that share a long prompt prefix compute it once: a request waits for the peer that is processing the prefix, then copies its state and processes only the rest of its prompt. Requests with identical prompts then start from identical states. `--shared-prefix-min N` sets the minimum saving (default 512 tokens, 0 = off). See the [server README](tools/server/README.md).
 
 ### Mobile GPU Optimization
 

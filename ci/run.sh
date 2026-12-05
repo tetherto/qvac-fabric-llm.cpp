@@ -125,7 +125,7 @@ if [ ! -z ${GG_BUILD_SYCL} ]; then
 fi
 
 if [ ! -z ${GG_BUILD_VULKAN} ]; then
-    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_VULKAN=1"
+    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_VULKAN=1 -DGGML_VULKAN_TEST_HOOKS=ON"
 
     if [[ "$OSTYPE" == "darwin"* ]]; then
         MACOS_RUNNER_CUSTOM_VULKAN_CMAKE_LOCATION="/usr/local/lib/cmake/vulkan"

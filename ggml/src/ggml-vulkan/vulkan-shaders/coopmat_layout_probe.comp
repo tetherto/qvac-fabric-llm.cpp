@@ -1,0 +1,55 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+#include "flash_attn_shared.h"
+
+layout(local_size_x = FA_SHARED_PROBE_LANES) in;
+layout(binding = 0, std430) writeonly buffer Readback { uint words[]; };
+const uint TILE = FA_SHARED_PROBE_TILE;
+const uint LANES = gl_WorkGroupSize.x;
+const uint UNUSED = FA_SHARED_PROBE_UNUSED;
+shared float16_t half_tile[TILE * TILE];
+shared float float_tile[TILE * TILE];
+
+#define AMAT coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA>
+#define BMAT coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB>
+#define CMAT coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+
+void fill_tiles() {
+    for (uint code = gl_LocalInvocationIndex; code < TILE * TILE; code += LANES) {
+        half_tile[code] = float16_t(code);
+        float_tile[code] = float(code);
+    }
+}
+
+// Each matrix/lane record starts with its actual length, even if it exceeds the slots we inspect.
+void record_fragments(AMAT a, BMAT b, CMAT acc) {
+    const uint stride = LANES * (1 + TILE);
+    uint base = gl_SubgroupInvocationID * (1 + TILE);
+    words[base] = a.length();
+    words[base + stride] = b.length();
+    words[base + 2 * stride] = acc.length();
+    for (uint i = 0; i < TILE; ++i) {
+        uint slot = base + 1 + i;
+        words[slot] = i < a.length() ? uint(a[i]) : UNUSED;
+        words[slot + stride] = i < b.length() ? uint(b[i]) : UNUSED;
+        words[slot + 2 * stride] = i < acc.length() ? uint(acc[i]) : UNUSED;
+    }
+}
+
+void main() {
+    fill_tiles();
+    barrier();
+    AMAT a;
+    BMAT b;
+    CMAT acc;
+    coopMatLoad(a, half_tile, 0, TILE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, half_tile, 0, TILE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(acc, float_tile, 0, TILE, gl_CooperativeMatrixLayoutRowMajor);
+    record_fragments(a, b, acc);
+}

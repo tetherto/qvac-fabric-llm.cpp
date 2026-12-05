@@ -2,6 +2,7 @@
 
 #include "llama-cpp.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 
 #include "common.h"
 
@@ -89,6 +90,11 @@ bool get_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, std
 // llama_state_seq_set_data_ext, with the length verified
 bool set_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, const std::vector<uint8_t> & state);
 
+// llama_state_seq_get_size_at + get_data_at, false when the state before pos_end cannot be read
+bool get_seq_state_at(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, llama_pos pos_end, std::vector<uint8_t> & state);
+
+constexpr auto tail_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_CHECKPOINT;
+
 // a seq state with the bytes the memory writes itself apart from its tensor values
 struct seq_state {
     std::vector<uint8_t> meta;
@@ -108,6 +114,36 @@ bool load_state_replay_last(llama_context * ctx, const std::string & path, const
 
 // false when the sizes differ or any byte differs, the first difference is logged
 bool blobs_equal(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b);
+
+struct tensor_state_diff {
+    size_t n_tensors   = 0;
+    size_t n_diff      = 0;
+    size_t n_nonfinite = 0;
+
+    std::string worst_name;
+    double max_diff = 0.0;
+    double max_abs  = 0.0;
+
+    double relative() const;
+    bool within(double limit) const;
+    std::string describe(const char * type, double limit) const;
+};
+
+struct conv_state_diff {
+    static constexpr double half_tol = 1.0 / 256; // 2^-8
+    static constexpr double f32_tol  = 1e-4;
+
+    tensor_state_diff half;
+    tensor_state_diff f32;
+    bool   equal            = false;
+    bool   exact_fallback   = false;
+    size_t n_exact_diff     = 0; // differing bytes in exact spans (whole blobs in fallback)
+    size_t first_exact_diff = 0; // meaningful only when n_exact_diff > 0
+};
+
+// Compare host PARTIAL_ONLY blobs using the unchanged stopped context's writer as the layout.
+conv_state_diff compare_conv_state(const llama_context * stopped, llama_seq_id seq_id,
+        const std::vector<uint8_t> & a, const std::vector<uint8_t> & b);
 
 // overwrite the tensor data with 0xff bytes (NaN when read as f16/f32), so that the restore fails
 bool corrupt_state(std::vector<uint8_t> & data);
@@ -139,13 +175,28 @@ struct ctx_opts {
     // depend on the backend
     bool realloc_check = true;
 
+    // the number of graph slots (LLAMA_GRAPH_SLOTS) of the context, -1 = the default
+    int32_t graph_slots = -1;
+
+    // LLAMA_GRAPH_SLOT_PREWARM of the context: off by default, so that a case counting graph reuses does not depend on
+    // whether the backend computes asynchronously
+    const char * graph_slot_prewarm = "0";
+
+    // false creates the context with LLAMA_GRAPH_REUSE_DISABLE=1: every step builds its graph again, on the main scheduler
+    bool graph_reuse = true;
+
     // a scheduler eval callback, for a case that inspects the graph nodes (null = none)
     ggml_backend_sched_eval_callback cb_eval           = nullptr;
     void *                           cb_eval_user_data = nullptr;
 };
 
-llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check = true);
+llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check = true,
+                           int32_t graph_slots = -1, const char * graph_slot_prewarm = "0", bool graph_reuse = true);
 llama_context_ptr make_ctx(llama_model * model, const common_params & params, const ctx_opts & opts);
+
+// gives every variable that ctx_opts override per context its unset meaning, when it is not set: call it before the
+// models start on their threads, so that a context override only replaces a value (see scoped_env)
+void seed_ctx_env();
 
 llama_sampler_ptr make_dist_sampler(uint32_t seed);
 

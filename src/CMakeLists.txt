@@ -19,6 +19,7 @@ set(LLAMA_CORE_SOURCES
     llama-cparams.cpp
     llama-grammar.cpp
     llama-graph.cpp
+    llama-head-shortlist.cpp
     llama-hparams.cpp
     llama-impl.cpp
     llama-io.cpp

@@ -1,0 +1,135 @@
+#version 450
+
+// Inkling 2 loop controller, pass 1 for many tokens: a workgroup projects TILE tokens on TILE rank rows over one K chunk of
+// cur (z < n_splits) or msg, without the RMS norm, and writes its partial sums and each token's sum of squares over the
+// chunk. The rows and the weight columns pass through shared memory K_STEP columns at a time; each thread keeps SPAN x SPAN
+// sums.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer C { float cur[]; };    // [n, n_tokens], rows cur_stride apart
+layout(binding = 1) readonly buffer M { float msg[]; };    // [n, n_tokens], rows msg_stride apart
+layout(binding = 2) readonly buffer W { float w[]; };      // [2n, rank]
+layout(binding = 3) writeonly buffer P { float part[]; };  // [2 n_splits, n_tokens, rank] sums, then [2 n_splits, n_tokens] squares
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+    uint n_tokens;
+    float eps;
+    uint cur_stride;
+    uint msg_stride;
+    uint k_chunk;
+    uint n_splits;
+};
+
+const uint TILE   = 64;
+const uint K_STEP = 32;
+const uint LANES  = 16;           // threads along each side of the tile
+const uint SPAN   = TILE / LANES;
+
+shared float ws[TILE][K_STEP + 1];
+shared float xs[TILE][K_STEP + 1];
+
+// a token past the end repeats the last one and is never written
+float input_at(const uint t0, const uint tk, const uint k, const uint k_end, const bool is_msg) {
+    const uint t = min(t0 + tk, n_tokens - 1);
+    if (k >= k_end) {
+        return 0.0f;
+    }
+    return is_msg ? msg[t * msg_stride + k] : cur[t * cur_stride + k];
+}
+
+void load_step(const uint t0, const uint r0, const uint k0, const uint k_end, const bool is_msg, const uint tid) {
+    const uint w_col = is_msg ? n : 0;
+    for (uint i = tid; i < TILE * K_STEP; i += BLOCK_SIZE) {
+        const uint row = i / K_STEP;
+        const uint kk  = i % K_STEP;
+        const uint r   = r0 + row;
+        const uint k   = k0 + kk;
+        ws[row][kk] = r < rank && k < k_end ? w[r * 2 * n + w_col + k] : 0.0f;
+        xs[row][kk] = input_at(t0, row, k, k_end, is_msg);
+    }
+}
+
+void accumulate_step(inout float acc[SPAN][SPAN], const uint tr, const uint tt) {
+    [[unroll]] for (uint kk = 0; kk < K_STEP; ++kk) {
+        float wv[SPAN];
+        float xv[SPAN];
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            wv[i] = ws[tr + LANES * i][kk];
+            xv[i] = xs[tt + LANES * i][kk];
+        }
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+                acc[i][j] += wv[i] * xv[j];
+            }
+        }
+    }
+}
+
+// thread tid < TILE owns token row tid of the tile
+float add_squares(float ss, const uint tid) {
+    if (tid < TILE) {
+        [[unroll]] for (uint kk = 0; kk < K_STEP; ++kk) {
+            ss += xs[tid][kk] * xs[tid][kk];
+        }
+    }
+    return ss;
+}
+
+void store_sums(const float acc[SPAN][SPAN], const uint split, const uint t0, const uint r0, const uint tr, const uint tt) {
+    [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+        const uint t = t0 + tt + LANES * j;
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            const uint r = r0 + tr + LANES * i;
+            if (t < n_tokens && r < rank) {
+                part[(split * n_tokens + t) * rank + r] = acc[i][j];
+            }
+        }
+    }
+}
+
+void store_squares(const float ss, const uint split, const uint t0, const uint tid) {
+    const uint t = t0 + tid;
+    if (tid < TILE && t < n_tokens) {
+        part[2 * n_splits * n_tokens * rank + split * n_tokens + t] = ss;
+    }
+}
+
+void main() {
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint t0     = gl_WorkGroupID.x * TILE;
+    const uint r0     = gl_WorkGroupID.y * TILE;
+    const uint split  = gl_WorkGroupID.z;
+    const bool is_msg = split >= n_splits;
+    const uint k_beg  = (is_msg ? split - n_splits : split) * k_chunk;
+    const uint k_end  = min(k_beg + k_chunk, n);
+    const uint tr     = tid % LANES;
+    const uint tt     = tid / LANES;
+
+    float acc[SPAN][SPAN];
+    [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+        [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+
+    float ss = 0.0f;
+    for (uint k0 = k_beg; k0 < k_end; k0 += K_STEP) {
+        barrier();
+        load_step(t0, r0, k0, k_end, is_msg, tid);
+        barrier();
+        accumulate_step(acc, tr, tt);
+        ss = add_squares(ss, tid);
+    }
+
+    store_sums(acc, split, t0, r0, tr, tt);
+    if (gl_WorkGroupID.y == 0) {
+        store_squares(ss, split, t0, tid);
+    }
+}

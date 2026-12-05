@@ -900,10 +900,13 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
-static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
+static bool ggml_gallocr_buffers_need_grow(ggml_gallocr_t galloc) {
     for (int i = 0; i < galloc->n_buffers; ++i) {
+        if (!galloc->buffers[i]) {
+            return true;
+        }
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; ++c) {
-            const size_t current = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
+            const size_t current = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
             if (ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > current) {
                 return true;
             }
@@ -912,8 +915,9 @@ static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
     return false;
 }
 
-static bool ggml_gallocr_reserve_n_impl(
-        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+bool ggml_gallocr_reserve_n_impl(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids,
+        bool no_alloc, bool * needs_growth) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
     // add 25% margin to avoid hash collisions
     min_hash_size += min_hash_size / 4;
@@ -936,6 +940,12 @@ static bool ggml_gallocr_reserve_n_impl(
 
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+
+    const bool would_grow = (needs_growth || galloc->shared_buffers) && ggml_gallocr_buffers_need_grow(galloc);
+    if (needs_growth && would_grow) {
+        *needs_growth = true;
+        return false;
+    }
 
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
@@ -994,7 +1004,7 @@ static bool ggml_gallocr_reserve_n_impl(
     }
 
     // Never resize storage still referenced by another gallocr.
-    if (galloc->shared_buffers != NULL && ggml_gallocr_shared_buffers_need_grow(galloc)) {
+    if (galloc->shared_buffers != NULL && would_grow) {
         GGML_LOG_DEBUG("%s: detaching shared compute buffers for a larger reservation\n", __func__);
         struct vbuffer ** buffers = calloc(galloc->n_buffers, sizeof(*buffers));
         GGML_ASSERT(buffers != NULL);
@@ -1054,7 +1064,7 @@ static bool ggml_gallocr_reserve_n_impl(
 
 void ggml_gallocr_reserve_n_size(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
-    GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true));
+    GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true, NULL));
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
@@ -1064,7 +1074,7 @@ void ggml_gallocr_reserve_n_size(
 }
 
 bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false, NULL);
 }
 
 bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
@@ -1098,7 +1108,16 @@ static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor *
     }
 }
 
-static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_tensor * node, struct tensor_alloc * talloc) {
+static bool ggml_gallocr_address_fits(ggml_gallocr_t galloc, const struct tensor_alloc * talloc, size_t size) {
+    struct vbuffer * buffer = galloc->buffers[talloc->buffer_id];
+    if (buffer == NULL || buffer->chunks[talloc->addr.chunk] == NULL) {
+        return false;
+    }
+    const size_t capacity = ggml_vbuffer_chunk_size(buffer, talloc->addr.chunk);
+    return talloc->addr.offset <= capacity && size <= capacity - talloc->addr.offset;
+}
+
+static bool ggml_gallocr_node_fits(ggml_gallocr_t galloc, struct ggml_tensor * node, struct tensor_alloc * talloc, bool require_buffer) {
     size_t node_size = 0;
     if (!node->data && !node->view_src) {
         // If we previously had data but don't now then reallocate
@@ -1106,11 +1125,15 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
             return false;
         }
         node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], node);
+        // A size-only reservation supplies offsets but does not guarantee their chunks exist.
+        if (require_buffer && !ggml_gallocr_address_fits(galloc, talloc, node_size)) {
+            return false;
+        }
     }
     return talloc->size_max >= node_size;
 }
 
-static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph, bool require_buffer) {
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
@@ -1129,7 +1152,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
 
-        if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+        if (!ggml_gallocr_node_fits(galloc, node, &node_alloc->dst, require_buffer)) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
@@ -1141,7 +1164,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             if (src == NULL) {
                 continue;
             }
-            if (!ggml_gallocr_node_needs_realloc(galloc, src, &node_alloc->src[j])) {
+            if (!ggml_gallocr_node_fits(galloc, src, &node_alloc->src[j], require_buffer)) {
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif
@@ -1154,7 +1177,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
         struct leaf_alloc * leaf_alloc = &galloc->leaf_allocs[i];
-        if (!ggml_gallocr_node_needs_realloc(galloc, leaf, &leaf_alloc->leaf)) {
+        if (!ggml_gallocr_node_fits(galloc, leaf, &leaf_alloc->leaf, require_buffer)) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: leaf %s is not valid\n", __func__, leaf->name);
 #endif
@@ -1165,23 +1188,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     return false;
 }
 
-bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (ggml_gallocr_needs_realloc(galloc, graph)) {
-        if (galloc->n_buffers == 1) {
-#ifndef NDEBUG
-            GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
-#endif
-            if (!ggml_gallocr_reserve(galloc, graph)) {
-                return false;
-            }
-        } else {
-#ifndef NDEBUG
-            GGML_LOG_DEBUG("%s: cannot reallocate multi buffer graph automatically, call reserve\n", __func__);
-#endif
-            return false;
-        }
-    }
-
+static void ggml_gallocr_bind_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     // reset buffers
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] != NULL) {
@@ -1209,7 +1216,35 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         }
         ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
     }
+}
 
+bool ggml_gallocr_alloc_graph_fit(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (ggml_gallocr_needs_realloc(galloc, graph, /*require_buffer=*/true)) {
+        return false;
+    }
+
+    ggml_gallocr_bind_graph(galloc, graph);
+    return true;
+}
+
+bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    if (ggml_gallocr_needs_realloc(galloc, graph, /*require_buffer=*/false)) {
+        if (galloc->n_buffers == 1) {
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
+#endif
+            if (!ggml_gallocr_reserve(galloc, graph)) {
+                return false;
+            }
+        } else {
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: cannot reallocate multi buffer graph automatically, call reserve\n", __func__);
+#endif
+            return false;
+        }
+    }
+
+    ggml_gallocr_bind_graph(galloc, graph);
     return true;
 }
 

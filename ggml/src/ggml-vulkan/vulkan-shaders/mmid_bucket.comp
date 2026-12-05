@@ -1,0 +1,281 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifdef BUCKET_MMQ
+// B is pre-quantized to q8_1 and A is integer-dotted per lane like mul_mat_vecq.comp
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#include "integer_dot.glsl"
+#define B_TYPE block_q8_1_x4
+#define B_TYPEV2 block_q8_1_x4_packed64
+#include "mul_mat_vec_iface.glsl"
+int32_t cache_b_qs[2];
+vec2 cache_b_ds;
+#include "mul_mat_vecq_funcs.glsl"
+#else
+#include "mul_mat_vec_iface.glsl"
+#include "dequant_funcs.glsl"
+#endif
+#include "mmid_bucket_table.glsl"
+
+layout(local_size_x = BUCKET_LANES, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 5) readonly buffer Table { BucketTable bucket; };
+layout(push_constant) uniform Parameters {
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint fusion_flags;
+    uint nei0;
+    uint ne11;
+    uint expert_i1;
+    uint nbi1;
+} p;
+
+// each lane takes 8 consecutive values of every 512, like the per-token mat-vec it replaces
+const uint K_PER_LANE = 8u;
+const uint K_STEP = K_PER_LANE * BUCKET_LANES;
+uint b_base[TILE_PAIRS];
+float temp[TILE_PAIRS][BUCKET_ROWS];
+
+#ifdef BUCKET_MMQ
+const uint B_UNIT = QUANT_K_Q8_1; // b_base counts q8_1 blocks
+const uint A_BLOCKS_PER_QUANT = QUANT_K / QUANT_K_Q8_1;
+int32_t b_qs[TILE_PAIRS][2];
+vec2 b_ds[TILE_PAIRS];
+
+#if defined(DATA_A_NVFP4)
+const float UE4M3_HALF_FACTOR = 128.0; // UE4M3 u as f16 bits u << 7 is worth u x 2^-8; times 2^8, halved for kvalues
+
+// the lane's 8 weights of q8_1 block a_block as int8 (twice their E2M1 value); returns the group scale, halved
+float nvfp4_int8x8(uint a_block, uint b_qs_idx, out int32_t a_qs[2]) {
+    const uint ib = a_block / A_BLOCKS_PER_QUANT;
+    const uint group = (a_block % A_BLOCKS_PER_QUANT) * 2u + b_qs_idx / 2u;
+    const uint shift = (b_qs_idx % 2u) * 4u;
+    [[unroll]] for (uint w = 0; w < 2u; ++w) {
+        const u8vec4 n = unpack8((data_a_packed32[ib].qs[group * 2u + w] >> shift) & 0x0F0F0F0Fu);
+        a_qs[w] = pack32(i8vec4(kvalues_mxfp4[n.x], kvalues_mxfp4[n.y], kvalues_mxfp4[n.z], kvalues_mxfp4[n.w]));
+    }
+    const uint u = uint(data_a[ib].d[group]);
+    return u == 0x7Fu ? 0.0 : unpackHalf2x16(u << 7).x * UE4M3_HALF_FACTOR;
+}
+#endif
+
+void k_step(uint a_offset, uint first_row, uint rows, uint count, uint col) {
+    const uint b_qs_idx = gl_LocalInvocationID.x % (QUANT_K_Q8_1 / K_PER_LANE);
+    [[unroll]] for (uint j = 0; j < TILE_PAIRS; ++j) {
+        [[dont_flatten]] if (j < count) {
+            const uint b_block = col / QUANT_K_Q8_1 + b_base[j];
+            const uint outer = b_block / 4u;
+            const uint inner = b_block % 4u;
+            b_ds[j] = vec2(data_b[outer].ds[inner]);
+            const ivec2 qs2 = data_b_v2[outer].qs[inner * 4u + b_qs_idx];
+            b_qs[j][0] = qs2.x;
+            b_qs[j][1] = qs2.y;
+        }
+    }
+    [[unroll]] for (uint r = 0; r < BUCKET_ROWS; ++r) {
+        if (r < rows) {
+            const uint a_block = ((first_row + r) * p.ncols + col) / QUANT_K_Q8_1 + a_offset;
+#if defined(DATA_A_NVFP4)
+            int32_t a_qs[2];
+            const float a_d = nvfp4_int8x8(a_block, b_qs_idx, a_qs);
+            [[unroll]] for (uint j = 0; j < TILE_PAIRS; ++j) {
+                [[dont_flatten]] if (j < count) {
+                    const int32_t q_sum = dotPacked4x8EXT(a_qs[0], b_qs[j][0]) + dotPacked4x8EXT(a_qs[1], b_qs[j][1]);
+                    temp[j][r] += float(q_sum) * a_d * b_ds[j].x;
+                }
+            }
+#else
+            [[unroll]] for (uint j = 0; j < TILE_PAIRS; ++j) {
+                [[dont_flatten]] if (j < count) {
+                    cache_b_qs[0] = b_qs[j][0];
+                    cache_b_qs[1] = b_qs[j][1];
+                    cache_b_ds = b_ds[j];
+                    temp[j][r] += mmvq_dot_product(a_block, b_qs_idx);
+                }
+            }
+#endif
+        }
+    }
+}
+#else
+const uint B_UNIT = 4u; // b_base counts vec4s
+const uint A_BLOCKS_PER_QUANT = 1u;
+
+void load_raw_rows(uint a_offset, uint first_row, uint col, out uvec3 raw[BUCKET_ROWS]) {
+    const uint iqs = col % QUANT_K;
+    const uint sub = iqs >> 4;
+    const uint word = (sub * 8u + (iqs & 7u)) / 4u;
+    [[unroll]] for (uint r = 0; r < BUCKET_ROWS; ++r) {
+        const uint block = a_offset + ((first_row + r) * p.ncols + col) / QUANT_K;
+        raw[r] = uvec3(uint(data_a[block].d[sub]), data_a_packed32[block].qs[word], data_a_packed32[block].qs[word + 1u]);
+    }
+}
+
+void decode_raw_rows(uint a_offset, uint first_row, uint col, uvec3 raw[BUCKET_ROWS],
+                     out vec4 v[BUCKET_ROWS], out vec4 v2[BUCKET_ROWS], out vec2 dm[BUCKET_ROWS]) {
+    const uint shift = ((col % QUANT_K) & 8u) >> 1;
+    [[unroll]] for (uint r = 0; r < BUCKET_ROWS; ++r) {
+        const uint ib = ((first_row + r) * p.ncols + col) / QUANT_K;
+        // nvfp4_scale maps 0x7f to +0. Select the bits before unpacking to avoid a per-row branch.
+        const uint u = mix(raw[r].x, 0u, raw[r].x == 0x7fu);
+        const float d = unpackHalf2x16(u << 7).x * NVFP4_BIT_SCALE_FACTOR;
+        v[r] = nvfp4_e2m1x4(raw[r].y >> shift) * d;
+        v2[r] = nvfp4_e2m1x4(raw[r].z >> shift) * d;
+        dm[r] = get_dm(ib, a_offset);
+    }
+}
+
+void accumulate_rows(uint j, vec4 bv0, vec4 bv1, vec4 v[BUCKET_ROWS], vec4 v2[BUCKET_ROWS], vec2 dm[BUCKET_ROWS]) {
+    [[unroll]] for (uint r = 0; r < BUCKET_ROWS; ++r) {
+        float rowtmp = dot(bv0, v[r]);
+        rowtmp += dot(bv1, v2[r]);
+        rowtmp *= dm[r].x;
+        temp[j][r] += rowtmp;
+    }
+}
+
+void accumulate_pairs(uint count, uint col, vec4 v[BUCKET_ROWS], vec4 v2[BUCKET_ROWS], vec2 dm[BUCKET_ROWS]) {
+    [[unroll]] for (uint j = 0; j < TILE_PAIRS; ++j) {
+        [[dont_flatten]] if (j < count) {
+            const uint b = b_base[j] + col / B_UNIT;
+            accumulate_rows(j, data_b_v4[b], data_b_v4[b + 1u], v, v2, dm);
+        }
+    }
+}
+
+void full_step(uint a_offset, uint first_row, uint count, uint col) {
+    uvec3 raw[BUCKET_ROWS];
+    vec4 v[BUCKET_ROWS], v2[BUCKET_ROWS];
+    vec2 dm[BUCKET_ROWS];
+    load_raw_rows(a_offset, first_row, col, raw);
+    decode_raw_rows(a_offset, first_row, col, raw, v, v2, dm);
+    accumulate_pairs(count, col, v, v2, dm);
+}
+
+void k_step(uint a_offset, uint first_row, uint rows, uint count, uint col) {
+    if (rows == BUCKET_ROWS) {
+        full_step(a_offset, first_row, count, col);
+        return;
+    }
+    const uint iqs = col % QUANT_K;
+    [[unroll]] for (uint r = 0; r < BUCKET_ROWS; ++r) {
+        if (r < rows) {
+            const uint ib = ((first_row + r) * p.ncols + col) / QUANT_K;
+            vec4 v, v2;
+            dequantize8(ib, iqs, a_offset, v, v2);
+            const vec2 dm = get_dm(ib, a_offset); // NVFP4: (1, 0); scale is already in v, v2.
+            [[unroll]] for (uint j = 0; j < TILE_PAIRS; ++j) {
+                [[dont_flatten]] if (j < count) {
+                    const uint b = b_base[j] + col / 4u;
+                    const vec4 bv0 = data_b_v4[b];
+                    const vec4 bv1 = data_b_v4[b + 1u];
+                    float rowtmp = dot(bv0, v);
+                    rowtmp += dot(bv1, v2);
+                    rowtmp *= dm.x;
+                    temp[j][r] += rowtmp;
+                }
+            }
+        }
+    }
+}
+#endif
+
+void compute_tile(BucketTile tile, uint first_row, uint rows) {
+    [[unroll]] for (uint j = 0; j < TILE_PAIRS; ++j) {
+        if (j < tile.count) {
+            const uint pair = bucket.pairs[tile.first + j];
+            b_base[j] = ((pair_slot(pair) % p.ne11) * p.stride_b + pair_token(pair) * p.batch_stride_b) / B_UNIT;
+        }
+        [[unroll]] for (uint r = 0; r < BUCKET_ROWS; ++r) {
+            temp[j][r] = 0.0;
+        }
+    }
+
+    const uint a_offset = uint(tile.expert) * (p.batch_stride_a / QUANT_K) * A_BLOCKS_PER_QUANT;
+    const uint lane_col = K_PER_LANE * gl_LocalInvocationID.x;
+    uint iters = p.ncols / K_STEP;
+    if (iters * K_STEP + lane_col < p.ncols) {
+        ++iters;
+    }
+    uint i = 0;
+    while (i < (iters & ~3u)) {
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            k_step(a_offset, first_row, rows, tile.count, i * K_STEP + lane_col);
+            ++i;
+        }
+    }
+    while (i < (iters & ~1u)) {
+        [[unroll]] for (uint k = 0; k < 2; ++k) {
+            k_step(a_offset, first_row, rows, tile.count, i * K_STEP + lane_col);
+            ++i;
+        }
+    }
+    while (i < iters) {
+        k_step(a_offset, first_row, rows, tile.count, i * K_STEP + lane_col);
+        ++i;
+    }
+}
+
+uint scale_index(uint pair, uint per_token_flag) {
+    return pair_slot(pair) + ((p.fusion_flags & per_token_flag) != 0u ? pair_token(pair) * p.nei0 : 0u);
+}
+
+void store_tile(BucketTile tile, uint first_row, uint rows) {
+    const bool skip = tile.expert == -1;
+    [[unroll]] for (uint j = 0; j < TILE_PAIRS; ++j) {
+        if (j < tile.count) {
+            const uint pair = bucket.pairs[tile.first + j];
+            const uint d_offset = pair_slot(pair) * p.stride_d + pair_token(pair) * p.batch_stride_d;
+            [[unroll]] for (uint r = 0; r < BUCKET_ROWS; ++r) {
+                if (r < rows) {
+                    float value = 0.0;
+                    if (!skip) {
+                        value = subgroupAdd(temp[j][r]);
+                    }
+                    if (gl_LocalInvocationID.x == 0u) {
+                        if (!skip && (p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0u) {
+                            value += data_fuse0[uint(tile.expert) * p.stride_d + first_row + r];
+                        }
+                        // The skipped value is +0 before scaling; either scale may change its sign.
+                        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0u) {
+                            value *= data_fuse0[scale_index(pair, MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN)];
+                        }
+                        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0u) {
+                            value *= data_fuse1[scale_index(pair, MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN)];
+                        }
+                        data_d[d_offset + first_row + r] = value;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void main() {
+    const uint first_row = BUCKET_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+#ifdef NEEDS_INIT_IQ_SHMEM
+    if (gl_WorkGroupID.y < bucket.total_tiles) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+#endif
+    const uint rows = min(uint(BUCKET_ROWS), p.stride_d - first_row);
+    // a grid narrower than the tile count walks the tiles
+    for (uint t = gl_WorkGroupID.y; t < bucket.total_tiles; t += gl_NumWorkGroups.y) {
+        const BucketTile tile = bucket.tiles[t];
+        if (tile.expert != -1) {
+            compute_tile(tile, first_row, rows);
+        }
+        store_tile(tile, first_row, rows);
+    }
+}

@@ -136,6 +136,12 @@ struct ggml_metal_depth_mix_nodes {
 
 struct ggml_metal_depth_mix_nodes ggml_metal_fusion_depth_mix_nodes(const struct ggml_tensor * const * nodes, int n);
 
+// the depth-mix PERMUTE that puts [query, channel, token] in [channel, token, query] order
+static inline bool ggml_metal_depth_mix_is_query_major(const struct ggml_tensor * v) {
+    const int32_t * axes = v->op_params;
+    return v->op == GGML_OP_PERMUTE && axes[0] == 2 && axes[1] == 0 && axes[2] == 1 && axes[3] == 3;
+}
+
 // optimize phase: maximum number of nodes starting at idx (a raw sequential graph index) that
 // could be fused on a device with props, chaining patterns back-to-back. returns at least 1.
 int ggml_metal_fusion_max(const struct ggml_cgraph * gf, int idx);

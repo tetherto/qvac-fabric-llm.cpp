@@ -182,6 +182,93 @@ def test_slot_restore_draft_state():
     assert timings[0]["draft_n_accepted"] == timings[1]["draft_n_accepted"]
 
 
+# draft appendix: magic(4) version(4), then two blobs (draft context, speculative state), each size(8) + data
+SLOT_DRAFT_MAGIC = 0x54464453
+
+
+def draft_appendix_offset(data):
+    # the draft appendix closes the file, so its blobs end exactly at the end of the data
+    magic = struct.pack("<I", SLOT_DRAFT_MAGIC)
+    off = data.rfind(magic)
+    while off >= 0:
+        pos = off + 8
+        for _ in range(2):
+            if pos + 8 > len(data):
+                break
+            pos += 8 + struct.unpack_from("<Q", data, pos)[0]
+        if pos == len(data):
+            return off
+        off = data.rfind(magic, 0, off)
+    raise AssertionError("the slot file has no draft appendix")
+
+
+# a draft appendix in an older format is dropped with a warning, and the target state still restores
+def test_slot_restore_drops_old_draft_appendix(tmp_path):
+    server = checkpoint_server(tmp_path)
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    def complete(prompt):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "id_slot": 0, "cache_prompt": True, "n_predict": 4, "ignore_eos": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    prompt = list(range(10, 50))
+    complete(prompt)
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "old_draft.bin"})
+    assert res.status_code == 200
+
+    path = tmp_path / "old_draft.bin"
+    data = bytearray(path.read_bytes())
+    off = draft_appendix_offset(data)
+    struct.pack_into("<I", data, off + 4, 1)
+    path.write_bytes(data)
+
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "old_draft.bin"})
+    assert res.status_code == 200
+    assert res.body["n_read"] == off
+    assert "has format version 1, this build reads version" in checkpoint_log(server)
+
+    assert complete(prompt + [60, 61])["timings"]["cache_n"] > 0
+
+
+# a checkpoint appendix in an older format is dropped with a warning, and the target state still restores
+def test_slot_restore_drops_old_checkpoint_appendix(tmp_path):
+    server = checkpoint_server(tmp_path)
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    def complete(prompt):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "id_slot": 0, "cache_prompt": True, "n_predict": 4, "ignore_eos": True,
+            "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    prompt = list(range(10, 50))
+    generated = complete(prompt)["tokens"]
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "old_ckpt.bin"})
+    assert res.status_code == 200
+
+    path = tmp_path / "old_ckpt.bin"
+    data = bytearray(path.read_bytes())
+    off = data.find(struct.pack("<I", SLOT_CKPT_MAGIC))
+    assert off > 0
+    struct.pack_into("<I", data, off + 4, 1)
+    path.write_bytes(data)
+
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "old_ckpt.bin"})
+    assert res.status_code == 200
+    assert res.body["n_read"] == off
+    assert "has format version 1, this build reads version" in checkpoint_log(server)
+
+    # the last generated token was sampled, but never processed
+    assert complete(prompt + generated + [60])["timings"]["cache_n"] == len(prompt) + len(generated) - 1
+
+
 def test_slot_erase():
     global server
     server.start()
@@ -678,8 +765,12 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
 
 # checkpoint appendix: magic(4) version(4) count(4), then per checkpoint
 # n_tokens(8) pos_min(4) pos_max(4) and three blobs (target, draft, speculative), each size(8) + data
+SLOT_CKPT_MAGIC   = 0x504b4353
+SLOT_CKPT_VERSION = 2
+
+
 def parse_ckpt_appendix(data):
-    off = data.find(struct.pack("<II", 0x504b4353, 1))
+    off = data.find(struct.pack("<II", SLOT_CKPT_MAGIC, SLOT_CKPT_VERSION))
     assert off > 0
     count = struct.unpack_from("<I", data, off + 8)[0]
     ckpts = []

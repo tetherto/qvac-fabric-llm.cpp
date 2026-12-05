@@ -1,0 +1,189 @@
+#version 450
+
+// Like loop_ctrl_down_tiled.comp, but prefetch four adjacent K columns per load and double-buffer them in LDS.
+// The host selects this pass only for n divisible by four; row strides and buffer addresses need no vec4 alignment.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint SPLIT_MAJOR = 1;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer C { float cur[]; };    // [n, n_tokens], rows cur_stride apart
+layout(binding = 1) readonly buffer M { float msg[]; };    // [n, n_tokens], rows msg_stride apart
+layout(binding = 2) readonly buffer W { float w[]; };      // [2n, rank]
+layout(binding = 3) writeonly buffer P { float part[]; };  // [2 n_splits, n_tokens, rank] sums, then [2 n_splits, n_tokens] squares
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+    uint n_tokens;
+    float eps;
+    uint cur_stride;
+    uint msg_stride;
+    uint k_chunk;
+    uint n_splits;
+};
+
+const uint TILE   = 64;
+const uint K_STEP = 32;
+const uint LANES  = 16;           // threads along each side of the tile
+const uint SPAN   = TILE / LANES;
+const uint VEC_WIDTH = 4;
+const uint KV = K_STEP / VEC_WIDTH;
+const uint LOADER_ROWS = LANES * LANES / KV;
+const uint LOADS = TILE / LOADER_ROWS;
+
+shared vec4 ws[2][TILE][KV];
+shared vec4 xs[2][TILE][KV];
+
+// Rotate the starting bank group of each row without padding the double buffer.
+uint lds_col(uint row, uint q) {
+    return q ^ (row % KV);
+}
+
+struct Operands {
+    vec4 weight;
+    vec4 input_row;
+};
+
+void fetch_step(out Operands regs[LOADS], uint tid, uint t0, uint r0, uint k0, uint end, bool is_msg) {
+    const uint k = k0 + (tid % KV) * VEC_WIDTH;
+    const uint stride = is_msg ? msg_stride : cur_stride;
+    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+        const uint row = tid / KV + i * LOADER_ROWS;
+        const uint r = r0 + row;
+        const uint t = t0 + row;
+        regs[i].weight = vec4(0.0f);
+        regs[i].input_row = vec4(0.0f);
+        if (k < end) {
+            if (r < rank) {
+                const uint index = (2 * r + uint(is_msg)) * n + k;
+                regs[i].weight = vec4(w[index], w[index + 1], w[index + 2], w[index + 3]);
+            }
+            if (t < n_tokens) {
+                const uint index = t * stride + k;
+                regs[i].input_row = is_msg ? vec4(msg[index], msg[index + 1], msg[index + 2], msg[index + 3])
+                                           : vec4(cur[index], cur[index + 1], cur[index + 2], cur[index + 3]);
+            }
+        }
+    }
+}
+
+void publish_step(const Operands regs[LOADS], uint tid, uint bank) {
+    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+        const uint row = tid / KV + i * LOADER_ROWS;
+        const uint col = lds_col(row, tid % KV);
+        ws[bank][row][col] = regs[i].weight;
+        xs[bank][row][col] = regs[i].input_row;
+    }
+}
+
+void accumulate_step(inout float acc[SPAN][SPAN], uint tr, uint tt, uint bank) {
+    [[unroll]] for (uint q = 0; q < KV; ++q) {
+        vec4 wv[SPAN];
+        vec4 xv[SPAN];
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            const uint r = tr + LANES * i;
+            const uint t = tt + LANES * i;
+            wv[i] = ws[bank][r][lds_col(r, q)];
+            xv[i] = xs[bank][t][lds_col(t, q)];
+        }
+        [[unroll]] for (uint c = 0; c < VEC_WIDTH; ++c) {
+            [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+                [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+                    acc[i][j] += wv[i][c] * xv[j][c];
+                }
+            }
+        }
+    }
+}
+
+float add_squares(float ss, uint tid, uint bank) {
+    [[unroll]] for (uint q = 0; q < KV; ++q) {
+        const vec4 v = xs[bank][tid][lds_col(tid, q)];
+        [[unroll]] for (uint c = 0; c < VEC_WIDTH; ++c) {
+            ss += v[c] * v[c];
+        }
+    }
+    return ss;
+}
+
+void store_sums(const float acc[SPAN][SPAN], const uint split, const uint t0, const uint r0, const uint tr, const uint tt) {
+    [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+        const uint t = t0 + tt + LANES * j;
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            const uint r = r0 + tr + LANES * i;
+            if (t < n_tokens && r < rank) {
+                part[(split * n_tokens + t) * rank + r] = acc[i][j];
+            }
+        }
+    }
+}
+
+void store_squares(const float ss, const uint split, const uint t0, const uint tid) {
+    const uint t = t0 + tid;
+    if (tid < TILE && t < n_tokens) {
+        part[2 * n_splits * n_tokens * rank + split * n_tokens + t] = ss;
+    }
+}
+
+// Rows a 4 KB multiple apart share a memory channel at the same K offset.
+// Run splits first so concurrent workgroups read different K chunks.
+uvec3 tile_of_workgroup() {
+    if (SPLIT_MAJOR == 0) {
+        return gl_WorkGroupID;
+    }
+    const uvec3 groups = gl_NumWorkGroups;
+    const uint linear = gl_WorkGroupID.x + groups.x * (gl_WorkGroupID.y + groups.y * gl_WorkGroupID.z);
+    const uint rest = linear / groups.z;
+    return uvec3(rest % groups.x, rest / groups.x, linear % groups.z);
+}
+
+void main() {
+    const uvec3 tile  = tile_of_workgroup();
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint t0     = tile.x * TILE;
+    const uint r0     = tile.y * TILE;
+    const uint split  = tile.z;
+    const bool is_msg = split >= n_splits;
+    const uint k_beg  = (is_msg ? split - n_splits : split) * k_chunk;
+    const uint k_end  = min(k_beg + k_chunk, n);
+    const uint tr     = tid % LANES;
+    const uint tt     = tid / LANES;
+
+    float acc[SPAN][SPAN];
+    [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+        [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+
+    float ss = 0.0f;
+    Operands regs[LOADS];
+    uint bank = 0;
+    fetch_step(regs, tid, t0, r0, k_beg, k_end, is_msg);
+    publish_step(regs, tid, bank);
+    for (uint k0 = k_beg; k0 < k_end; k0 += K_STEP) {
+        // The previous bank is now free and this bank is visible to all readers.
+        barrier();
+        const bool has_next = k0 + K_STEP < k_end;
+        if (has_next) {
+            fetch_step(regs, tid, t0, r0, k0 + K_STEP, k_end, is_msg);
+        }
+        accumulate_step(acc, tr, tt, bank);
+        if (r0 == 0 && tid < TILE) {
+            ss = add_squares(ss, tid, bank);
+        }
+        bank ^= 1u;
+        if (has_next) {
+            publish_step(regs, tid, bank);
+        }
+    }
+
+    store_sums(acc, split, t0, r0, tr, tt);
+    if (tile.y == 0) {
+        store_squares(ss, split, t0, tid);
+    }
+}

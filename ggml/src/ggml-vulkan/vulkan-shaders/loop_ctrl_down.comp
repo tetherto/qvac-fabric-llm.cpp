@@ -17,8 +17,8 @@ layout(constant_id = 1) const uint NUM_SUBGROUPS = 4;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-layout(binding = 0) readonly buffer C { float cur[]; };    // [n, n_tokens]
-layout(binding = 1) readonly buffer M { float msg[]; };    // [n, n_tokens]
+layout(binding = 0) readonly buffer C { float cur[]; };    // [n, n_tokens], rows cur_stride apart
+layout(binding = 1) readonly buffer M { float msg[]; };    // [n, n_tokens], rows msg_stride apart
 #ifdef W_BF16
 layout(binding = 2) readonly buffer W { uint16_t w[]; };   // [2n, rank]
 float weight(const uint i) { return uintBitsToFloat(uint(w[i]) << 16); }
@@ -32,6 +32,8 @@ layout(push_constant) uniform PushConstants {
     uint n;
     uint rank;
     float eps;
+    uint cur_stride;
+    uint msg_stride;
 };
 
 // the subgroup sums of squares of cur and msg and of their dot products with the two halves of the weight row
@@ -56,24 +58,24 @@ void store_subgroup_sums(const float cc, const float mm, const float wc, const f
 // the columns a thread loads before it adds any of them; the adds keep the column order
 const uint LOAD_CHUNK = 9;
 
-void accumulate_column(const uint i, const uint x_base, const uint w_base, inout float cc, inout float mm, inout float wc, inout float wm) {
-    const float c = cur[x_base + i];
-    const float m = msg[x_base + i];
+void accumulate_column(const uint i, const uint c_base, const uint m_base, const uint w_base, inout float cc, inout float mm, inout float wc, inout float wm) {
+    const float c = cur[c_base + i];
+    const float m = msg[m_base + i];
     cc += c * c;
     mm += m * m;
     wc += weight(w_base + i) * c;
     wm += weight(w_base + n + i) * m;
 }
 
-void accumulate_chunk(const uint i, const uint x_base, const uint w_base, inout float cc, inout float mm, inout float wc, inout float wm) {
+void accumulate_chunk(const uint i, const uint c_base, const uint m_base, const uint w_base, inout float cc, inout float mm, inout float wc, inout float wm) {
     float c[LOAD_CHUNK];
     float m[LOAD_CHUNK];
     float a[LOAD_CHUNK];
     float b[LOAD_CHUNK];
     [[unroll]] for (uint j = 0; j < LOAD_CHUNK; ++j) {
         const uint k = i + j * BLOCK_SIZE;
-        c[j] = cur[x_base + k];
-        m[j] = msg[x_base + k];
+        c[j] = cur[c_base + k];
+        m[j] = msg[m_base + k];
         a[j] = weight(w_base + k);
         b[j] = weight(w_base + n + k);
     }
@@ -85,17 +87,17 @@ void accumulate_chunk(const uint i, const uint x_base, const uint w_base, inout 
     }
 }
 
-void accumulate_row(const uint tid, const uint x_base, const uint w_base) {
+void accumulate_row(const uint tid, const uint c_base, const uint m_base, const uint w_base) {
     float cc = 0.0f;
     float mm = 0.0f;
     float wc = 0.0f;
     float wm = 0.0f;
     uint i = tid;
     for (; i + (LOAD_CHUNK - 1) * BLOCK_SIZE < n; i += LOAD_CHUNK * BLOCK_SIZE) {
-        accumulate_chunk(i, x_base, w_base, cc, mm, wc, wm);
+        accumulate_chunk(i, c_base, m_base, w_base, cc, mm, wc, wm);
     }
     for (; i < n; i += BLOCK_SIZE) {
-        accumulate_column(i, x_base, w_base, cc, mm, wc, wm);
+        accumulate_column(i, c_base, m_base, w_base, cc, mm, wc, wm);
     }
     store_subgroup_sums(cc, mm, wc, wm);
 }
@@ -105,7 +107,7 @@ void main() {
     const uint r   = gl_WorkGroupID.x;
     const uint t   = gl_WorkGroupID.y;
 
-    accumulate_row(tid, t * n, r * 2 * n);
+    accumulate_row(tid, t * cur_stride, t * msg_stride, r * 2 * n);
     barrier();
 
     if (tid == 0) {

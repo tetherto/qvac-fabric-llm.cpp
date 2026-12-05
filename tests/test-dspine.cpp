@@ -804,8 +804,18 @@ static bool check_spec_ubatch() {
     return rejected_two && !rejected_one;
 }
 
-// --spec-draft-n-short needs a lattice drafter: the DSpine draft takes it, a config without one rejects it
-static bool check_spec_n_short() {
+static constexpr float SPEC_P_CUM_MIN_ON = 0.5f;
+
+static void set_n_short(common_params_speculative_draft & draft, bool on) {
+    draft.n_short = on ? BLOCK_SIZE - 2 : 0;
+}
+
+static void set_p_cum_min(common_params_speculative_draft & draft, bool on) {
+    draft.p_cum_min = on ? SPEC_P_CUM_MIN_ON : 0.0f;
+}
+
+// an option only a lattice drafter reads: the DSpine draft takes it, a config without one rejects it
+static bool check_spec_lattice_option(const char * name, void (*set_option)(common_params_speculative_draft &, bool)) {
     dspine_setup s;
     if (!write_models(N_VOCAB, GGML_TYPE_F32, GGML_TYPE_F32) || !open_setup(s, true, true, BLOCK_SIZE)) {
         return false;
@@ -815,16 +825,16 @@ static bool check_spec_n_short() {
     params.draft.ctx_tgt = s.ctx_tgt;
     params.draft.ctx_dft = s.ctx_dft;
     params.draft.n_max   = BLOCK_SIZE - 1;
-    params.draft.n_short = BLOCK_SIZE - 2;
+    set_option(params.draft, true);
     const bool rejected_dspine = spec_init_rejects(params, 1);
 
     params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
     const bool rejected_ngram = spec_init_rejects(params, 1);
-    params.draft.n_short = 0;
+    set_option(params.draft, false);
     const bool rejected_ngram_off = spec_init_rejects(params, 1);
 
-    printf("%s: DSpine rejected %d, ngram rejected %d, ngram without n_short rejected %d\n", __func__, rejected_dspine,
-           rejected_ngram, rejected_ngram_off);
+    printf("%s: %s: DSpine rejected %d, ngram rejected %d, ngram without it rejected %d\n", __func__, name,
+           rejected_dspine, rejected_ngram, rejected_ngram_off);
     return !rejected_dspine && rejected_ngram && !rejected_ngram_off;
 }
 
@@ -921,6 +931,7 @@ static constexpr int32_t     WALK_TOP_K  = 2;
 static constexpr int32_t     WALK_ROWS   = 3; // the unused anchor row and the two draft steps
 static constexpr size_t      WALK_STRIDE = WALK_TOP_K + WALK_TOP_K * WALK_TOP_K;
 static constexpr float       WALK_P_A    = 0.7f;
+static constexpr float       WALK_P_A2   = 0.95f; // after A
 static constexpr float       WALK_P_MIN  = 0.6f;
 static constexpr llama_token WALK_A      = 10;
 static constexpr llama_token WALK_B      = 11;
@@ -928,6 +939,12 @@ static constexpr llama_token WALK_A2     = 20;
 static constexpr llama_token WALK_B2     = 21;
 static constexpr int         WALK_DRAWS  = 20000;
 static constexpr double      WALK_TOL    = 0.02; // about 7 standard errors of the 70% estimate over WALK_DRAWS drafts
+
+// the greedy path A A2 has probability products 0.7 and 0.665, so a cut-off just above 0.665 stops it after A, which
+// p_min keeps
+static constexpr float WALK_P_PATH    = WALK_P_A * WALK_P_A2;
+static constexpr float WALK_P_CUM_GAP = 0.01f;
+static constexpr float WALK_P_CUM_OFF = 0.0f;
 
 static std::vector<float> walk_lattice() {
     std::vector<float> rows(WALK_ROWS * WALK_STRIDE, 0.0f);
@@ -940,29 +957,55 @@ static std::vector<float> walk_lattice() {
     float * step2 = rows.data() + 2 * WALK_STRIDE;
     step2[0] = WALK_A2;
     step2[1] = WALK_B2;
-    step2[WALK_TOP_K + 0] = std::log(0.95f); // after A
-    step2[WALK_TOP_K + 1] = std::log(0.05f);
+    step2[WALK_TOP_K + 0] = std::log(WALK_P_A2);
+    step2[WALK_TOP_K + 1] = std::log(1.0f - WALK_P_A2);
     step2[2 * WALK_TOP_K + 0] = 0.0f;        // after B, 50/50
     step2[2 * WALK_TOP_K + 1] = 0.0f;
     return rows;
 }
 
-static common_params_speculative_draft walk_params(int32_t n_min, int32_t n_short) {
+static common_params_speculative_draft walk_params(int32_t n_min, int32_t n_short, float p_cum_min) {
     common_params_speculative_draft params;
     params.p_min     = WALK_P_MIN;
+    params.p_cum_min = p_cum_min;
     params.n_min     = n_min;
     params.n_short   = n_short;
     params.long_cost = 100.0f; // no draft pays it, so n_short always shortens a greedy draft
     return params;
 }
 
-static bool expect_greedy_walk(const char * name, int32_t n_min, int32_t n_short, const llama_tokens & expected) {
+static constexpr float WALK_P_TOL = 1e-5f;
+
+// the greedy path's transition probabilities, A then A2
+static bool is_path_p(const std::vector<float> & result_p) {
+    const float path_p[] = { WALK_P_A, WALK_P_A2 };
+    for (size_t i = 0; i < result_p.size(); ++i) {
+        if (i >= std::size(path_p) || std::fabs(result_p[i] - path_p[i]) > WALK_P_TOL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool expect_greedy_walk(const char * name, int32_t n_min, int32_t n_short, float p_cum_min,
+        const llama_tokens & expected) {
     const std::vector<float> rows = walk_lattice();
+    const common_params_speculative_draft params = walk_params(n_min, n_short, p_cum_min);
     llama_tokens result;
-    common_speculative_lattice_walk(rows.data(), WALK_STRIDE, WALK_ROWS, WALK_TOP_K, walk_params(n_min, n_short), nullptr,
-            1.0f, result, nullptr);
+    common_speculative_lattice_walk(rows.data(), WALK_STRIDE, WALK_ROWS, WALK_TOP_K, params, nullptr, 1.0f, result, nullptr);
     if (result != expected) {
         fprintf(stderr, "FAIL: greedy walk, %s: drafted %zu tokens, expected %zu\n", name, result.size(), expected.size());
+        return false;
+    }
+
+    // asking for the probabilities changes no draft, and gives one per kept token
+    llama_tokens       result_with_p;
+    std::vector<float> result_p;
+    common_speculative_lattice_walk(rows.data(), WALK_STRIDE, WALK_ROWS, WALK_TOP_K, params, nullptr, 1.0f, result_with_p,
+            nullptr, &result_p);
+    if (result_with_p != expected || result_p.size() != expected.size() || !is_path_p(result_p)) {
+        fprintf(stderr, "FAIL: greedy walk, %s: with result_p drafted %zu tokens and %zu probabilities, expected %zu of each\n",
+                name, result_with_p.size(), result_p.size(), expected.size());
         return false;
     }
     return true;
@@ -971,9 +1014,9 @@ static bool expect_greedy_walk(const char * name, int32_t n_min, int32_t n_short
 // a sampled draft goes to the target's rejection test, which assumes its first token is A with q = 70%. So among the
 // drafts the walk hands over, A must start 70% of them. A rule that drops or shortens a draft after reading past its
 // sampled tokens, as n_min did by discarding the one-token B drafts, makes A start more of them
-static bool expect_sampled_walk(const char * name, int32_t n_min, int32_t n_short) {
+static bool expect_sampled_walk(const char * name, int32_t n_min, int32_t n_short, float p_cum_min) {
     const std::vector<float> rows = walk_lattice();
-    const common_params_speculative_draft params = walk_params(n_min, n_short);
+    const common_params_speculative_draft params = walk_params(n_min, n_short, p_cum_min);
     std::mt19937 rng(42);
 
     int n_handed = 0;
@@ -983,10 +1026,12 @@ static bool expect_sampled_walk(const char * name, int32_t n_min, int32_t n_shor
     for (int d = 0; d < WALK_DRAWS && ok; ++d) {
         llama_tokens result;
         std::vector<std::vector<llama_token_data>> result_q;
+        std::vector<float> result_p;
         common_speculative_lattice_walk(rows.data(), WALK_STRIDE, WALK_ROWS, WALK_TOP_K, params, &rng, 1.0f, result,
-                &result_q);
-        if (result.size() != result_q.size()) {
-            fprintf(stderr, "FAIL: sampled walk, %s: %zu tokens with %zu distributions\n", name, result.size(), result_q.size());
+                &result_q, &result_p);
+        if (result.size() != result_q.size() || !result_p.empty()) {
+            fprintf(stderr, "FAIL: sampled walk, %s: %zu tokens with %zu distributions and %zu greedy probabilities\n", name,
+                    result.size(), result_q.size(), result_p.size());
             ok = false;
             break;
         }
@@ -1004,7 +1049,7 @@ static bool expect_sampled_walk(const char * name, int32_t n_min, int32_t n_shor
         const bool a_first = result[0] == WALK_A;
         n_a += a_first ? 1 : 0;
         n_b += a_first ? 0 : 1;
-        // n_short never shortens a sampled draft after A, and p_min stops after B before drawing from the coin flip
+        // n_short and p_cum_min never shorten a sampled draft after A, and p_min stops after B before the coin flip
         if (result.size() != (a_first ? 2u : 1u)) {
             fprintf(stderr, "FAIL: sampled walk, %s: a draft starting with %d has %zu tokens\n", name, result[0], result.size());
             ok = false;
@@ -1023,11 +1068,18 @@ static bool expect_sampled_walk(const char * name, int32_t n_min, int32_t n_shor
 
 static int run_walk_cases() {
     int failures = 0;
-    failures += expect_greedy_walk("full path",               2, 0, { WALK_A, WALK_A2 }) ? 0 : 1;
-    failures += expect_greedy_walk("n_min drops a short one", 3, 0, {})                  ? 0 : 1;
-    failures += expect_greedy_walk("n_short shortens it",     1, 1, { WALK_A })          ? 0 : 1;
-    failures += expect_sampled_walk("n_min 2", 2, 0)   ? 0 : 1;
-    failures += expect_sampled_walk("n_short 1", 0, 1) ? 0 : 1;
+    const float cum_keep  = WALK_P_PATH - WALK_P_CUM_GAP;
+    const float cum_cut   = WALK_P_PATH + WALK_P_CUM_GAP;
+    const float cum_first = WALK_P_A + WALK_P_CUM_GAP;
+    failures += expect_greedy_walk("full path",                       2, 0, WALK_P_CUM_OFF, { WALK_A, WALK_A2 }) ? 0 : 1;
+    failures += expect_greedy_walk("n_min drops a short one",         3, 0, WALK_P_CUM_OFF, {})                  ? 0 : 1;
+    failures += expect_greedy_walk("n_short shortens it",             1, 1, WALK_P_CUM_OFF, { WALK_A })          ? 0 : 1;
+    failures += expect_greedy_walk("p_cum_min keeps a path above it", 2, 0, cum_keep,       { WALK_A, WALK_A2 }) ? 0 : 1;
+    failures += expect_greedy_walk("p_cum_min cuts what p_min keeps", 1, 0, cum_cut,        { WALK_A })          ? 0 : 1;
+    failures += expect_greedy_walk("p_cum_min stops at the first",    0, 0, cum_first,      {})                  ? 0 : 1;
+    failures += expect_sampled_walk("n_min 2",   2, 0, WALK_P_CUM_OFF) ? 0 : 1;
+    failures += expect_sampled_walk("n_short 1", 0, 1, WALK_P_CUM_OFF) ? 0 : 1;
+    failures += expect_sampled_walk("p_cum_min", 0, 0, cum_cut)        ? 0 : 1;
     return failures;
 }
 
@@ -1052,7 +1104,10 @@ int main() {
     failures += expect(check_lattice(MAX_BLOCKS, PARTIAL_ROWS), "DSpine lattice of two blocks shorter than the block size does not match the reference");
     failures += expect(check_head_width_rejected(), "a target head wider than the DSpine codebook did not stop the draft context");
     failures += expect(check_spec_ubatch(), "the speculative setup did not check that the DSpine blocks fit one draft ubatch");
-    failures += expect(check_spec_n_short(), "the speculative setup did not check that --spec-draft-n-short has a lattice drafter");
+    failures += expect(check_spec_lattice_option("n_short", set_n_short),
+            "the speculative setup did not check that --spec-draft-n-short has a lattice drafter");
+    failures += expect(check_spec_lattice_option("p_cum_min", set_p_cum_min),
+            "the speculative setup did not check that --spec-draft-p-cum-min has a lattice drafter");
     failures += expect(check_quantized_head(false) && check_quantized_head(true),
             "a quantized target head gave wrong scores, or a repacked one did not stop the draft context");
     failures += expect(check_quantized_draft(), "a repacked quantized DSpine bridge gave another lattice than the plain one");

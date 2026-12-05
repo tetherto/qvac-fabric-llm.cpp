@@ -19,6 +19,14 @@ If you see these lines, then the GPU is being used.
 ## Verifying that the CPU is not oversaturated
 llama accepts a `-t N` (or `--threads N`) parameter. It's extremely important that this parameter is not too large. If your token generation is extremely slow, try setting this number to 1. If this significantly improves your token generation speed, then your CPU is being oversaturated and you need to explicitly set this parameter to the number of the physical CPU cores on your machine (even if you utilize a GPU). If in doubt, start with 1 and double the amount until you hit a performance bottleneck, then scale the number down.
 
+## Reusing decode graphs
+
+A context can keep up to 12 compute graphs for different decode shapes, so alternating speculative verification widths need not rebuild a graph on every step. These graph slots are separate from server request slots. Only eligible microbatches with at most 16 tokens per sequence use them; pipeline-parallel inference does not.
+
+Set `LLAMA_GRAPH_SLOTS` to change the limit, or set it to `0` to compare with ordinary previous-graph reuse. To keep the slots but stop preparing graphs ahead of time, set `LLAMA_GRAPH_SLOT_PREWARM=0`. By default, prewarming requires an asynchronous backend and no RPC backend. It uses part of the estimated device time of a pending decode to prepare a graph for the next step.
+
+At context shutdown, look for the `graph slot prewarm:` INFO line. It reports builds, hits and misses, work skipped, and time spent probing and building. There is no summary if nothing was built, refused or skipped. The warning `the compute buffers cannot be shared, disabling graph slots` means that context has fallen back to ordinary graph reuse.
+
 # Example of runtime flags effect on inference speed benchmark
 These runs were tested on the following machine:
 GPU: A6000 (48GB VRAM)

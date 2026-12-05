@@ -541,7 +541,31 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
-#if defined(DATA_A_NVFP4)
+#if defined(DATA_A_NVFP4) && defined(NVFP4_BIT_DECODE) && !defined(USE_OCP_FP4)
+// NVFP4 without the shared tables: E2M1 nibbles as f16 bits are worth value x 2^-14 and the UE4M3 scale u << 7 is
+// worth scale x 2^-8; every product is exact, so the weights equal the table decode bit for bit
+const float NVFP4_BIT_SCALE_FACTOR = 4194304.0; // 2^22: (2^-14 weight) x (2^-8 scale) x 2^22 = weight x scale
+
+float nvfp4_scale(uint u) {
+    return u == 0x7Fu ? 0.0 : unpackHalf2x16(u << 7).x * NVFP4_BIT_SCALE_FACTOR;
+}
+
+vec4 nvfp4_e2m1x4(uint vui) {
+    const vec2 w02 = unpackHalf2x16(((vui << 9) & 0x0E000E00u) | ((vui << 12) & 0x80008000u));
+    const vec2 w13 = unpackHalf2x16(((vui << 1) & 0x0E000E00u) | ((vui << 4) & 0x80008000u));
+    return vec4(w02.x, w13.x, w02.y, w13.y);
+}
+
+// the 8 weights at iqs and iqs + 4 with one scale read
+void dequantize8(uint ib, uint iqs, uint a_offset, out vec4 v, out vec4 v2) {
+    const uint sub = iqs >> 4;
+    const uint shift = (iqs & 8) >> 1;
+    const uint word = (sub * 8u + (iqs & 7)) / 4u;
+    const float d = nvfp4_scale(uint(data_a[a_offset + ib].d[sub]));
+    v  = nvfp4_e2m1x4(data_a_packed32[a_offset + ib].qs[word] >> shift) * d;
+    v2 = nvfp4_e2m1x4(data_a_packed32[a_offset + ib].qs[word + 1u] >> shift) * d;
+}
+#elif defined(DATA_A_NVFP4)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint sub = iqs >> 4;
     const float d = ue4m3_to_fp32(data_a[a_offset + ib].d[sub]);

@@ -11072,6 +11072,137 @@ static void ggml_flash_attn_ext_reduce_partials(
     }
 }
 
+// Decode only: the keys are split among the threads by live keys, those that any mask head attends to.
+constexpr int64_t fa_live_block = 64;
+
+static void ggml_flash_attn_or_live(const ggml_fp16_t * row, int64_t n, ggml_fp16_t masked, uint8_t * live) {
+    for (int64_t c = 0; c < n; ++c) {
+        live[c] |= (uint8_t) (row[c] != masked);
+    }
+}
+
+static int64_t ggml_flash_attn_sum_flags(const uint8_t * live, int64_t n) {
+    int64_t n_live = 0;
+    for (int64_t c = 0; c < n; ++c) {
+        n_live += live[c];
+    }
+    return n_live;
+}
+
+// Flags the live columns of the block [begin, begin + n), n <= fa_live_block, and returns their count.
+static int64_t ggml_flash_attn_live_flags(const ggml_tensor * mask, int64_t begin, int64_t n, ggml_fp16_t masked, uint8_t * live) {
+    memset(live, 0, n);
+    for (int64_t h = 0; h < mask->ne[2]; ++h) {
+        const auto * row = (const ggml_fp16_t *) ((const char *) mask->data + h*mask->nb[2]) + begin;
+        ggml_flash_attn_or_live(row, n, masked, live);
+    }
+    return ggml_flash_attn_sum_flags(live, n);
+}
+
+// Live keys in the columns [begin, end).
+static int64_t ggml_flash_attn_count_live_keys(const ggml_tensor * mask, int64_t begin, int64_t end, ggml_fp16_t masked) {
+    uint8_t live[fa_live_block];
+    int64_t n_live = 0;
+    for (int64_t b = begin; b < end; b += fa_live_block) {
+        n_live += ggml_flash_attn_live_flags(mask, b, std::min(fa_live_block, end - b), masked, live);
+    }
+    return n_live;
+}
+
+static int64_t ggml_flash_attn_nth_flag(const uint8_t * live, int64_t n, int64_t index) {
+    for (int64_t c = 0; c < n; ++c) {
+        if (live[c] && index-- == 0) {
+            return c;
+        }
+    }
+    return n;
+}
+
+// Column of the live key with this index in the columns [begin, end), or end when they hold fewer live keys.
+static int64_t ggml_flash_attn_live_key_col(const ggml_tensor * mask, int64_t begin, int64_t end, int64_t index, ggml_fp16_t masked) {
+    uint8_t live[fa_live_block];
+    for (int64_t b = begin; b < end; b += fa_live_block) {
+        const int64_t n      = std::min(fa_live_block, end - b);
+        const int64_t n_live = ggml_flash_attn_live_flags(mask, b, n, masked, live);
+        if (index < n_live) {
+            return b + ggml_flash_attn_nth_flag(live, n, index);
+        }
+        index -= n_live;
+    }
+    return end;
+}
+
+// This thread's chunk of live keys [ic_start, ic_end), or split = false when too few keys are live to split.
+struct ggml_flash_attn_kv_split {
+    bool    split      = false;
+    int64_t chunk_size = 0;
+    int64_t ic_start   = 0;
+    int64_t ic_end     = 0;
+};
+
+constexpr int64_t fa_split_kv_min = 512;
+
+// the live keys are split as if padded to the cache's 256-cell granularity, so a cache filled to its padded size
+// splits exactly like the padded key range
+constexpr int64_t fa_split_kv_round = 256;
+
+static ggml_flash_attn_kv_split ggml_flash_attn_split_unmasked(int ith, int nth, int64_t n_kv) {
+    const int64_t chunk_size = (n_kv + nth - 1) / nth;
+    return { true, chunk_size, std::min(ith * chunk_size, n_kv), std::min((ith + 1) * chunk_size, n_kv) };
+}
+
+static int64_t ggml_flash_attn_sum_counts(const int64_t * counts, int n) {
+    int64_t sum = 0;
+    for (int i = 0; i < n; ++i) {
+        sum += counts[i];
+    }
+    return sum;
+}
+
+// Column of the live key with this index, searched in the one slice that holds it, or n_kv past the last live key.
+static int64_t ggml_flash_attn_slice_key_col(const ggml_tensor * mask, int64_t n_kv, int64_t width, const int64_t * counts, int nth,
+                                             int64_t index, ggml_fp16_t masked) {
+    for (int i = 0; i < nth; ++i) {
+        if (index < counts[i]) {
+            const int64_t begin = std::min(i * width, n_kv);
+            return ggml_flash_attn_live_key_col(mask, begin, std::min(begin + width, n_kv), index, masked);
+        }
+        index -= counts[i];
+    }
+    return n_kv;
+}
+
+// Each thread counts the live keys of its own column slice, so no thread scans the whole mask; the barrier publishes
+// the counts and every thread then derives the same split.
+static ggml_flash_attn_kv_split ggml_flash_attn_split_by_slices(const ggml_compute_params * params, const ggml_tensor * mask,
+                                                                int64_t n_kv, ggml_fp16_t masked, int64_t * counts) {
+    const int     ith   = params->ith;
+    const int     nth   = params->nth;
+    const int64_t width = (n_kv + nth - 1) / nth;
+    const int64_t begin = std::min(ith * width, n_kv);
+    counts[ith] = ggml_flash_attn_count_live_keys(mask, begin, std::min(begin + width, n_kv), masked);
+    ggml_barrier(params->threadpool);
+
+    const int64_t n_live = ggml_flash_attn_sum_counts(counts, nth);
+    if (n_live < fa_split_kv_min) {
+        return {};
+    }
+    // chunk 0 starts at column 0, where one_chunk adds the sinks; the masked columns before its first live key are skipped
+    const int64_t chunk_size = (GGML_PAD(n_live, fa_split_kv_round) + nth - 1) / nth;
+    const int64_t ic_start   = ith == 0 ? 0 : ggml_flash_attn_slice_key_col(mask, n_kv, width, counts, nth, ith * chunk_size, masked);
+    return { true, chunk_size, ic_start, ggml_flash_attn_slice_key_col(mask, n_kv, width, counts, nth, (ith + 1) * chunk_size, masked) };
+}
+
+// The split decision and the chunk bounds count live keys, so padding and masked holes never move them. One thread
+// takes every column in order and skips the masked ones, so its sums never depended on padding.
+static ggml_flash_attn_kv_split ggml_flash_attn_plan_kv_split(const ggml_compute_params * params, const ggml_tensor * mask,
+                                                              int64_t n_kv, int64_t * counts) {
+    if (!mask || params->nth == 1) {
+        return ggml_flash_attn_split_unmasked(params->ith, params->nth, n_kv);
+    }
+    return ggml_flash_attn_split_by_slices(params, mask, n_kv, GGML_CPU_FP32_TO_FP16(-INFINITY), counts);
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -11125,17 +11256,20 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    const bool can_split_kv = !use_ref && !kv_rows && neq1 == 1 && neq3 == 1 && kv_is_f32_or_f16 && k->type == v->type && q->type == GGML_TYPE_F32;
 
-    if (use_split_kv_path) {
-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
+    // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ], then the live-key count of each thread's mask slice
+    const int64_t partial_size  = 2 + DV;
+    float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+    auto *        live_counts   = (int64_t *) GGML_PAD((uintptr_t) (partials_base + neq2 * nth * partial_size), sizeof(int64_t));
 
-        // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
-        const int64_t partial_size  = 2 + DV;
-        float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+    const ggml_flash_attn_kv_split kv_split = can_split_kv && nek1 >= fa_split_kv_min ?
+        ggml_flash_attn_plan_kv_split(params, dst->src[3], nek1, live_counts) : ggml_flash_attn_kv_split{};
 
-        const int64_t ic_start = ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+    if (kv_split.split) {
+        const int64_t chunk_size = kv_split.chunk_size;
+        const int64_t ic_start   = kv_split.ic_start;
+        const int64_t ic_end     = kv_split.ic_end;
 
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;

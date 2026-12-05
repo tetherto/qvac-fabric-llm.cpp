@@ -343,8 +343,8 @@ void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_attn_temp::can_reuse(const llm_graph_params & params) {
-    // only the power form opts in; the log form keeps no reuse
-    return attn_temp_pow && attn_scale != nullptr && attn_scale->ne[2] == params.ubatch.n_tokens;
+    // Both temperature formulas refresh the values from ubatch->pos; only the token axis sizes the input.
+    return attn_scale->ne[2] == params.ubatch.n_tokens;
 }
 
 void llm_graph_input_pos_bucket::set_input(const llama_ubatch * ubatch) {
@@ -1376,7 +1376,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
       //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
+    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+        res &= can_reuse_attn_mask(inp_attn->self_attn_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1384,7 +1386,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
       //res &= inp_attn->self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
     }
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
+    if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
+        res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
+    }
 
     res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
@@ -1809,6 +1813,10 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     if (prec_policy) {
         prec_policy->apply(res);
+    }
+
+    if (w->type == GGML_TYPE_Q8_0 && w != model.output && res->ne[1] <= (int64_t) hparams.q8_0_src1_f16_max_cols) {
+        ggml_prec_set_src(res, GGML_PREC_F16, 1);
     }
 
     if (w->type == GGML_TYPE_NVFP4) {
@@ -2407,6 +2415,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
             // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
             ggml_prec_set_acc(logits, GGML_PREC_F32);
+        }
+        // an F32 router also keeps its input in F32: f16-rounded activations move the expert selection
+        if (hparams.expert_router_f32 && gate_inp->type == GGML_TYPE_F32) {
+            ggml_prec_set_src(logits, GGML_PREC_F32, 1);
         }
         cb(logits, "ffn_moe_logits", il);
     } else {
@@ -4383,14 +4395,7 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
-    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
-    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-    cb(s_slot_rev, "s_slot_rev", -1);
-
-    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+    ggml_tensor * slot_order = build_conv_slot_order(K, Kw);
 
     // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
     // consecutive windows start one element apart, so they overlap
@@ -4406,6 +4411,22 @@ void llm_graph_context::build_conv_state_store(
             cell_offs);
 
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+}
+
+ggml_tensor * llm_graph_context::build_conv_slot_order(int64_t K, int64_t Kw) const {
+    if (conv_slot_order == nullptr) {
+        // the size K never depends on the ubatch, so the reserved graph covers every tail {Kw-1, ..., 0}; added before
+        // the first store's concat, so every store's nodes stay consecutive
+        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+        cb(s_slot_rev, "s_slot_rev", -1);
+
+        conv_slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+        ggml_build_forward_expand(gf, conv_slot_order);
+    }
+    GGML_ASSERT(conv_slot_order->ne[0] == Kw && conv_slot_order->view_src->ne[0] == K);
+    return conv_slot_order;
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

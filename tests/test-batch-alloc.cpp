@@ -4,11 +4,15 @@
 
 #include "../src/llama-batch.h"
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-hparams.h"
 #include "../src/llama-memory.h"
+#include "../src/llama-model.h"
 #include "../src/llama-vocab.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -717,6 +721,138 @@ static void test_split(testing & t) {
         assert_embd_rows(t, ub1, bb.n_embd, {2, 3});
     });
 
+    t.test("fixed_embd_rows_begin_bounds_and_reset", [&](testing & t) {
+        constexpr size_t encoder_width = 6;
+        batch_builder bb(2, nullptr, 4, 1, 0, encoder_width);
+        t.assert_true("ordinary batches cannot stage rows", llama_batch_ext_embd_rows_begin(&bb.b, 0, 1) == nullptr);
+        GGML_ASSERT(bb.b.init_fixed_embd(2, encoder_width));
+        float * first = llama_batch_ext_embd_rows_begin(&bb.b, 0, 1);
+        GGML_ASSERT(first);
+        const llama_pos initial_pos = 23;
+        first[0] = -7.5f;
+        GGML_ASSERT(bb.b.set_token_pos(0, &initial_pos));
+        GGML_ASSERT(bb.b.set_output(0, true));
+        t.assert_true("cannot append beyond staged rows", bb.b.add_token(0) < 0);
+        t.assert_true("zero rows", llama_batch_ext_embd_rows_begin(&bb.b, 0, 0) == nullptr);
+        t.assert_true("too many rows", llama_batch_ext_embd_rows_begin(&bb.b, 0, 3) == nullptr);
+        t.assert_true("negative sequence", llama_batch_ext_embd_rows_begin(&bb.b, -1, 1) == nullptr);
+        t.assert_true("sequence past limit", llama_batch_ext_embd_rows_begin(&bb.b, bb.b.n_seq_max, 1) == nullptr);
+
+        llama_batch_allocr ba(1);
+        if (!t.assert_equal(size_t(1), bb.b.tokens.size()) || !t.assert_true(ba.init(bb.b, vocab, false))) {
+            return;
+        }
+        const auto old = ba.split_simple(1);
+        t.assert_equal(initial_pos, old.pos[0]);
+        t.assert_equal(1, (int) old.output[0]);
+        t.assert_equal(-7.5f, old.embd[0]);
+
+        float * next = llama_batch_ext_embd_rows_begin(&bb.b, 1, 2);
+        if (!t.assert_true("growing to capacity preserves the address", next && next == first)) {
+            return;
+        }
+        GGML_ASSERT(ba.init(bb.b, vocab, false));
+        const auto fresh = ba.split_simple(2);
+        if (t.assert_equal(2u, fresh.n_tokens)) {
+            for (size_t i = 0; i < fresh.n_tokens; ++i) {
+                t.assert_equal(0, fresh.pos[i]);
+                t.assert_equal(0, (int) fresh.output[i]);
+                t.assert_equal(1, fresh.n_seq_id[i]);
+                t.assert_equal(1, fresh.seq_id[i][0]);
+            }
+        }
+    });
+
+    t.test("fixed_embd_rows_append_sequences", [&](testing & t) {
+        constexpr size_t width = 2;
+        batch_builder bb(width);
+        t.assert_true("ordinary batches cannot append rows", llama_batch_ext_embd_rows_append(&bb.b, 0, 1) == nullptr);
+        GGML_ASSERT(bb.b.init_fixed_embd(3, width));
+        float * first = llama_batch_ext_embd_rows_append(&bb.b, 0, 2);
+        t.assert_true("zero rows", llama_batch_ext_embd_rows_append(&bb.b, 1, 0) == nullptr);
+        t.assert_true("past capacity", llama_batch_ext_embd_rows_append(&bb.b, 1, 2) == nullptr);
+        t.assert_true("negative sequence", llama_batch_ext_embd_rows_append(&bb.b, -1, 1) == nullptr);
+        t.assert_true("sequence past limit", llama_batch_ext_embd_rows_append(&bb.b, bb.b.n_seq_max, 1) == nullptr);
+        t.assert_equal(size_t(2), bb.b.tokens.size());
+        float * next = llama_batch_ext_embd_rows_append(&bb.b, 1, 1);
+        if (!t.assert_true("appended rows follow the started ones", first && next == first + 2*width)) {
+            return;
+        }
+        t.assert_true("full batch", llama_batch_ext_embd_rows_append(&bb.b, 1, 1) == nullptr);
+
+        const llama_seq_id seqs[] = { 0, 0, 1 };
+        const llama_pos    pos [] = { 5, 6, 0 };
+        for (int32_t i = 0; i < 3; ++i) {
+            const auto r = bb.row(i, width);
+            std::copy(r.begin(), r.end(), first + i*width);
+            GGML_ASSERT(bb.b.set_token_pos(i, &pos[i]));
+        }
+        llama_batch_allocr ba(1);
+        GGML_ASSERT(ba.init(bb.b, vocab, false));
+        const auto ub = ba.split_simple(3);
+        if (t.assert_equal(3u, ub.n_tokens)) {
+            t.assert_true("one view over both sequences", ub.embd == first);
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                t.assert_equal(seqs[i], ub.seq_id[i][0]);
+                t.assert_equal(pos[i], ub.pos[i]);
+            }
+        }
+        t.assert_true("begin restarts at the first row", llama_batch_ext_embd_rows_begin(&bb.b, 1, 1) == first);
+        t.assert_equal(size_t(1), bb.b.tokens.size());
+    });
+
+    t.test("fixed_embd_rows_view_and_gather_bytes", [&](testing & t) {
+        // Two contiguous sequence sets surround two interleaved ones. Every split stays alive for the comparisons.
+        const llama_seq_id seqs[] = { 0, 0, 1, 2, 1, 2, 3, 3 };
+        constexpr size_t n_rows = sizeof(seqs)/sizeof(seqs[0]);
+        constexpr size_t width = 2;
+        batch_builder staged(width, nullptr, 4, 1, 0, /*n_embd_inp_enc*/ 6), copied(width);
+        GGML_ASSERT(staged.b.init_fixed_embd(n_rows, width));
+        float * features = llama_batch_ext_embd_rows_begin(&staged.b, 0, n_rows);
+        GGML_ASSERT(features);
+        llama_pos next_pos[4] = {};
+        for (uint32_t i = 0; i < n_rows; ++i) {
+            const uint32_t bits[] = { 0x7fc00000u + i, 0x80000000u + i }; // NaN payload, signed zero/subnormal
+            std::memcpy(features + i*width, bits, sizeof(bits));
+            const llama_seq_id seq = seqs[i];
+            const llama_pos pos = next_pos[seq]++;
+            staged.b.tokens[i].seq_ids = { seq };
+            GGML_ASSERT(staged.b.set_token_pos(i, &pos));
+            const int32_t idx = copied.b.add_token(seq);
+            GGML_ASSERT(copied.b.set_token_embd(idx, { features + i*width, 1, width }));
+            GGML_ASSERT(copied.b.set_token_pos(idx, &pos));
+        }
+
+        llama_batch_allocr ba(1), ref(1);
+        GGML_ASSERT(ba.init(staged.b, vocab, false) && ref.init(copied.b, vocab, false));
+        t.assert_true("fixed batch borrows its flat rows", ba.get_batch().embd == features);
+        t.assert_true("ordinary batch owns its flat rows", ref.get_batch().embd != copied.b.embd.data());
+        llama_ubatch actual[4], expected[4];
+        for (size_t s = 0; s < 4; ++s) {
+            actual[s]   = ba.split_seq(n_rows);
+            expected[s] = ref.split_seq(n_rows);
+        }
+        for (size_t s = 0; s < 4; ++s) {
+            if (t.assert_equal(2u, actual[s].n_tokens) && t.assert_equal(2u, expected[s].n_tokens)) {
+                t.assert_equal(0, std::memcmp(expected[s].embd, actual[s].embd, 2*width*sizeof(float)));
+            }
+        }
+        t.assert_true("first contiguous view", actual[0].embd == features);
+        t.assert_true("gather rows 2,4", actual[1].embd != features + 2*width);
+        t.assert_true("gather rows 3,5", actual[2].embd != features + 3*width);
+        t.assert_true("contiguous view at nonzero offset", actual[3].embd == features + 6*width);
+
+        // First and last indices span exactly n_rows, but rows 3 and 4 exchange places.
+        ba.split_reset();
+        ref.split_reset();
+        const auto perm = ba.split_equal(n_rows, false, 0);
+        const auto gold = ref.split_equal(n_rows, false, 0);
+        t.assert_true("permutation is not a view", perm.embd != features);
+        if (t.assert_equal(n_rows, (size_t) perm.n_tokens) && t.assert_equal(n_rows, (size_t) gold.n_tokens)) {
+            t.assert_equal(0, std::memcmp(gold.embd, perm.embd, n_rows*width*sizeof(float)));
+        }
+    });
+
     t.test("split_embd_storage_reused", [&](testing & t) {
         batch_builder bb;
         for (int i = 0; i < 3; ++i) {
@@ -787,6 +923,74 @@ static void test_keep_tail(testing & t) {
             ++s;
         }
     };
+
+    // n_tokens[i] tokens of seq seqs[i], in this batch order
+    auto make_batch_ordered = [](batch_builder & bb, const std::vector<llama_seq_id> & seqs, const std::vector<int> & n_tokens) {
+        for (size_t k = 0; k < seqs.size(); ++k) {
+            for (int i = 0; i < n_tokens[k]; ++i) {
+                bb.add(i, {seqs[k]}, i == n_tokens[k] - 1);
+            }
+        }
+    };
+
+    using shape = std::pair<uint32_t, uint32_t>; // n_seqs x n_seq_tokens
+
+    // split the whole batch; every seq of a ubatch must finish there or keep >= n_keep_tail tokens for a later ubatch
+    auto split_all = [](testing & t, llama_batch_allocr & ba, std::map<llama_seq_id, int> left, uint32_t n_ubatch,
+            uint32_t n_keep_tail) {
+        std::vector<shape> shapes;
+        for (llama_ubatch ub = ba.split_equal(n_ubatch, true, n_keep_tail); ub.n_tokens > 0;
+                ub = ba.split_equal(n_ubatch, true, n_keep_tail)) {
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                left[ub.seq_id[i][0]]--;
+            }
+            for (uint32_t s = 0; s < ub.n_seqs_unq; ++s) {
+                const int n = left[ub.seq_id_unq[s]];
+                t.assert_true("seq finishes or keeps its tail", n == 0 || n >= (int) n_keep_tail);
+            }
+            shapes.emplace_back(ub.n_seqs, ub.n_seq_tokens);
+        }
+        return shapes;
+    };
+
+    // all-lane decode steps at the multi-user verify scale: n_ubatch 2048, n_keep_tail = n_rs_seq + 1 = 8, one stream
+    // per seq (sequential ids)
+    auto check_lanes = [&](testing & t, const std::vector<llama_seq_id> & seqs, const std::vector<int> & n_tokens,
+            const std::vector<shape> & expected) {
+        batch_builder bb(2, nullptr, 8);
+        make_batch_ordered(bb, seqs, n_tokens);
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        std::map<llama_seq_id, int> left;
+        for (size_t k = 0; k < seqs.size(); ++k) {
+            left[seqs[k]] = n_tokens[k];
+        }
+        const auto shapes = split_all(t, ba, left, 2048, 8);
+        t.assert_true("ubatch shapes", shapes == expected);
+        t.assert_equal(ba.get_n_tokens(), ba.get_n_used());
+    };
+
+    // seven lanes verify 3 rows, the last drafted 1 token: the 3-row lanes finish together instead of one per ubatch
+    t.test("groups_lanes_with_equal_rows", [&](testing & t) {
+        check_lanes(t, {0, 1, 2, 3, 4, 5, 6, 7}, {3, 3, 3, 3, 3, 3, 3, 2}, {{7, 3}, {1, 2}});
+    });
+
+    // a shorter lane ends a group; the next equal run groups again
+    t.test("groups_runs_between_shorter_lanes", [&](testing & t) {
+        check_lanes(t, {0, 1, 2, 3, 4, 5, 6, 7}, {2, 2, 2, 2, 1, 2, 2, 1}, {{4, 2}, {1, 1}, {2, 2}, {1, 1}});
+    });
+
+    // admission: generating slots 1,2,3,6,7 verify 8 rows, prompt slots 0,4,5 add 4-token tails after them; the groups
+    // follow the slot ids
+    t.test("groups_verify_lanes_at_admission", [&](testing & t) {
+        check_lanes(t, {1, 2, 3, 6, 7, 0, 4, 5}, {8, 8, 8, 8, 8, 4, 4, 4}, {{1, 4}, {3, 8}, {2, 4}, {2, 8}});
+    });
+
+    // a finishing lane mid-run verifies fewer rows and splits the step in three; at the shared draft length it joins
+    t.test("finishing_lane_splits_unless_padded", [&](testing & t) {
+        check_lanes(t, {0, 1, 2, 3, 4, 5, 6, 7}, {3, 3, 3, 3, 3, 3, 1, 3}, {{6, 3}, {1, 1}, {1, 3}});
+        check_lanes(t, {0, 1, 2, 3, 4, 5, 6, 7}, {3, 3, 3, 3, 3, 3, 3, 3}, {{8, 3}});
+    });
 
     t.test("noop_when_seqs_complete", [&](testing & t) {
         batch_builder bb;
@@ -916,6 +1120,223 @@ static void test_keep_tail(testing & t) {
         t.assert_equal(4u, ub.n_tokens);
         t.assert_equal(1, ub.seq_id[0][0]);
         t.assert_equal(7u, ba.get_n_used());
+    });
+
+    // a long prompt next to short seqs: the kept prefix is split again without the deferred seqs, so the long seq is
+    // not capped at the short seqs' token count
+    t.test("kept_prefix_not_capped_by_deferred_seqs", [&](testing & t) {
+        batch_builder bb;
+        make_batch(bb, {20, 23, 4, 1});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        const uint32_t n_expected[] = {20, 23, 4, 1};
+        for (llama_seq_id s = 0; s < 4; ++s) {
+            const llama_ubatch ub = ba.split_equal(32, true, 8);
+            t.assert_equal("one whole seq per ubatch", n_expected[s], ub.n_tokens);
+            t.assert_equal(1u, ub.n_seqs);
+            t.assert_equal(s, ub.seq_id[0][0]);
+        }
+
+        t.assert_equal(48u, ba.get_n_used());
+        t.assert_equal(0u, ba.split_equal(32, true, 8).n_tokens);
+    });
+}
+
+static constexpr llama_seq_id SPLIT_ORDER_N_SEQ_MAX = 8;
+static constexpr uint32_t     SPLIT_ORDER_N_UBATCH  = 2048;
+
+// the seq id and position of each token of a ubatch, in ubatch order
+using ubatch_trace = std::vector<std::pair<llama_seq_id, llama_pos>>;
+
+struct split_trace {
+    std::vector<ubatch_trace> ubatches;
+    int  n_short_tails = 0; // seqs left with 0 < remaining < n_keep_tail tokens after a ubatch
+    bool used_all      = false;
+};
+
+static void add_seq_rows(batch_builder & bb, llama_seq_id s, int n_rows) {
+    for (int i = 0; i < n_rows; ++i) {
+        bb.add(i, {s}, i == n_rows - 1);
+    }
+}
+
+static void add_seqs_in_order(batch_builder & bb, const std::vector<llama_seq_id> & order, const std::vector<int> & rows) {
+    for (const llama_seq_id s : order) {
+        add_seq_rows(bb, s, rows[s]);
+    }
+}
+
+static ubatch_trace trace_ubatch(const llama_ubatch & ub) {
+    ubatch_trace trace;
+    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+        trace.emplace_back(ub.seq_id[i][0], ub.pos[i]);
+    }
+    return trace;
+}
+
+static void take_rows(const llama_ubatch & ub, std::vector<int> & left) {
+    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+        left[ub.seq_id[i][0]]--;
+    }
+}
+
+static int count_short_tails(const llama_ubatch & ub, const std::vector<int> & left, uint32_t n_keep_tail) {
+    int n = 0;
+    for (uint32_t s = 0; s < ub.n_seqs_unq; ++s) {
+        const int remaining = left[ub.seq_id_unq[s]];
+        n += remaining > 0 && remaining < (int) n_keep_tail;
+    }
+    return n;
+}
+
+// the sequential equal split of a batch that holds rows[s] tokens of each seq s, the seqs added in this order
+static split_trace split_in_order(const std::vector<llama_seq_id> & order, const std::vector<int> & rows, uint32_t n_ubatch,
+        uint32_t n_keep_tail) {
+    llama_vocab vocab;
+    batch_builder bb(2, nullptr, SPLIT_ORDER_N_SEQ_MAX);
+    add_seqs_in_order(bb, order, rows);
+
+    split_trace res;
+    llama_batch_allocr ba(1);
+    if (!ba.init(bb.b, vocab, false)) {
+        return res;
+    }
+
+    std::vector<int> left = rows;
+    for (llama_ubatch ub = ba.split_equal(n_ubatch, true, n_keep_tail); ub.n_tokens > 0;
+            ub = ba.split_equal(n_ubatch, true, n_keep_tail)) {
+        take_rows(ub, left);
+        res.n_short_tails += count_short_tails(ub, left, n_keep_tail);
+        res.ubatches.push_back(trace_ubatch(ub));
+    }
+    res.used_all = ba.get_n_used() == ba.get_n_tokens();
+    return res;
+}
+
+// the distinct seqs of a ubatch, in ubatch order
+static std::vector<llama_seq_id> trace_seqs(const ubatch_trace & trace) {
+    std::vector<llama_seq_id> seqs;
+    for (const auto & tok : trace) {
+        if (seqs.empty() || seqs.back() != tok.first) {
+            seqs.push_back(tok.first);
+        }
+    }
+    return seqs;
+}
+
+static std::vector<std::vector<llama_seq_id>> split_seqs(const split_trace & split) {
+    std::vector<std::vector<llama_seq_id>> seqs;
+    for (const auto & ub : split.ubatches) {
+        seqs.push_back(trace_seqs(ub));
+    }
+    return seqs;
+}
+
+// the seqs of the order, n_rows tokens each, other seqs absent
+static std::vector<int> equal_rows(const std::vector<llama_seq_id> & order, int n_rows) {
+    std::vector<int> rows(SPLIT_ORDER_N_SEQ_MAX, 0);
+    for (const llama_seq_id s : order) {
+        rows[s] = n_rows;
+    }
+    return rows;
+}
+
+static constexpr int SPLIT_SWEEP_ROWS[]    = { 1, 3, 8, 9 };
+static constexpr int SPLIT_SWEEP_N_CHOICES = (int) (sizeof(SPLIT_SWEEP_ROWS) / sizeof(SPLIT_SWEEP_ROWS[0]));
+static constexpr int SPLIT_SWEEP_N_SEQ     = 4;
+// a choice of rows for each of the SPLIT_SWEEP_N_SEQ seqs
+static constexpr int SPLIT_SWEEP_N_CONFIGS =
+    SPLIT_SWEEP_N_CHOICES * SPLIT_SWEEP_N_CHOICES * SPLIT_SWEEP_N_CHOICES * SPLIT_SWEEP_N_CHOICES;
+
+// the rows of the sweep's seqs in one configuration, one digit of config per seq
+static std::vector<int> sweep_rows(int config) {
+    std::vector<int> rows(SPLIT_ORDER_N_SEQ_MAX, 0);
+    for (int s = 0; s < SPLIT_SWEEP_N_SEQ; ++s) {
+        rows[s] = SPLIT_SWEEP_ROWS[config % SPLIT_SWEEP_N_CHOICES];
+        config /= SPLIT_SWEEP_N_CHOICES;
+    }
+    return rows;
+}
+
+// the batch orders of the seqs that split differently from the ascending order, leave a short tail or a token unused
+static int count_order_dependent_splits(const std::vector<int> & rows, uint32_t n_ubatch, uint32_t n_keep_tail) {
+    std::vector<llama_seq_id> order = { 0, 1, 2, 3 };
+    const split_trace asc = split_in_order(order, rows, n_ubatch, n_keep_tail);
+    int n = asc.n_short_tails > 0 || !asc.used_all;
+    while (std::next_permutation(order.begin(), order.end())) {
+        const split_trace cur = split_in_order(order, rows, n_ubatch, n_keep_tail);
+        n += cur.ubatches != asc.ubatches || cur.n_short_tails > 0 || !cur.used_all;
+    }
+    return n;
+}
+
+static int count_sweep_order_splits(uint32_t n_ubatch, uint32_t n_keep_tail) {
+    int n = 0;
+    for (int config = 0; config < SPLIT_SWEEP_N_CONFIGS; ++config) {
+        n += count_order_dependent_splits(sweep_rows(config), n_ubatch, n_keep_tail);
+    }
+    return n;
+}
+
+// lanes in one ubatch whatever their batch order, as when slot 0's step lands after the steps of the higher slots
+static void check_joined(testing & t, const std::vector<llama_seq_id> & order, uint32_t n_keep_tail) {
+    std::vector<llama_seq_id> asc = order;
+    std::sort(asc.begin(), asc.end());
+    const std::vector<int> rows = equal_rows(order, 3);
+
+    const split_trace split = split_in_order(order, rows, SPLIT_ORDER_N_UBATCH, n_keep_tail);
+    t.assert_true("every token used", split.used_all);
+    t.assert_equal("one ubatch", (size_t) 1, split.ubatches.size());
+    t.assert_true("the lanes in id order", split_seqs(split) == std::vector<std::vector<llama_seq_id>>{ asc });
+    t.assert_true("the ubatch of the ascending batch",
+            split.ubatches == split_in_order(asc, rows, SPLIT_ORDER_N_UBATCH, n_keep_tail).ubatches);
+}
+
+static void test_split_order(testing & t) {
+    using seq_lists = std::vector<std::vector<llama_seq_id>>;
+
+    t.test("joins_out_of_order_lanes", [&](testing & t) {
+        check_joined(t, { 2, 3, 0, 1 }, 0);
+        check_joined(t, { 2, 3, 0, 1 }, 8);
+        check_joined(t, { 1, 2, 3, 0 }, 8);
+        check_joined(t, { 2, 3, 4, 5, 6, 7, 0, 1 }, 0);
+        check_joined(t, { 2, 3, 4, 5, 6, 7, 0, 1 }, 8);
+    });
+
+    t.test("gap_still_splits", [&](testing & t) {
+        const std::vector<llama_seq_id> order = { 3, 4, 0, 1 };
+        const split_trace split = split_in_order(order, equal_rows(order, 3), SPLIT_ORDER_N_UBATCH, 8);
+        t.assert_true(split.used_all);
+        t.assert_true("ids 0,1 then 3,4", split_seqs(split) == seq_lists{ { 0, 1 }, { 3, 4 } });
+    });
+
+    // generating slots 1,2,3,6,7 verify 8 rows, prompt slots 0,4,5 add 4-token tails after them: whole lanes by id
+    t.test("keeps_tail_on_out_of_order_lanes", [&](testing & t) {
+        const split_trace split = split_in_order({ 1, 2, 3, 6, 7, 0, 4, 5 }, { 4, 8, 8, 8, 4, 4, 8, 8 }, SPLIT_ORDER_N_UBATCH, 8);
+        t.assert_true(split.used_all);
+        t.assert_equal("no short tail", 0, split.n_short_tails);
+        t.assert_true("whole lanes by id", split_seqs(split) == seq_lists{ { 0 }, { 1, 2, 3 }, { 4, 5 }, { 6, 7 } });
+
+        // long lanes split across ubatches keep their tails
+        const split_trace longs = split_in_order({ 1, 0 }, { 26, 26 }, 16, 4);
+        t.assert_true(longs.used_all);
+        t.assert_equal("no short tail across ubatches", 0, longs.n_short_tails);
+        t.assert_true("ids 0,1 until the tails", split_seqs(longs) == seq_lists{ { 0, 1 }, { 0, 1 }, { 0 }, { 1 } });
+    });
+
+    // seq 2 would keep a short tail: the re-split takes the lowest ids, not the first lanes of the batch
+    t.test("re_split_keeps_lowest_ids", [&](testing & t) {
+        const split_trace split = split_in_order({ 1, 0, 2 }, { 4, 4, 8 }, SPLIT_ORDER_N_UBATCH, 8);
+        t.assert_true(split.used_all);
+        t.assert_true("ids 0,1 then 2", split_seqs(split) == seq_lists{ { 0, 1 }, { 2 } });
+    });
+
+    t.test("order_invariant", [&](testing & t) {
+        t.assert_equal("orders that split differently, n_ubatch 4", 0, count_sweep_order_splits(4, 0));
+        t.assert_equal("orders that split differently, n_ubatch 16, keep 8", 0, count_sweep_order_splits(16, 8));
+        t.assert_equal("orders that split differently, n_ubatch 2048, keep 8", 0, count_sweep_order_splits(2048, 8));
     });
 }
 
@@ -1248,6 +1669,7 @@ int main(int argc, char ** argv) {
     t.test("compat",         test_compat);
     t.test("split",          test_split);
     t.test("keep_tail",      test_keep_tail);
+    t.test("split_order",    test_split_order);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
 

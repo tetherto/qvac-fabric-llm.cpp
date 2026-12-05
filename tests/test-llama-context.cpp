@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -109,6 +111,32 @@ struct model_result {
     bool failed = false;
 };
 
+static void print_fixture_regeneration(const std::string & model_path, const model_result & res) {
+    const auto dir = std::filesystem::absolute(model_path).parent_path();
+    std::ifstream seed_file(dir / "test-llama-archs.seed");
+    size_t seed;
+    if (!(seed_file >> seed)) {
+        return;
+    }
+
+    std::string stdev_arg;
+    if (!(seed_file >> std::ws).eof()) {
+        float stdev;
+        if (!(seed_file >> stdev) || !(seed_file >> std::ws).eof()) {
+            return;
+        }
+        stdev_arg = string_format(" -d %.*g", std::numeric_limits<float>::max_digits10, stdev);
+    }
+    std::string path = dir.string();
+    string_replace_all(path, "'", "'\\''");
+    for (const auto & run : res.runs) {
+        if (run.status == test_status::FAIL) {
+            fprintf(stderr, "%s %s: regenerate fixture: test-llama-archs -s %zu -o '%s'%s\n",
+                    res.name.c_str(), run.name.c_str(), seed, path.c_str(), stdev_arg.c_str());
+        }
+    }
+}
+
 // run the selected cases for one model and return one verdict per case
 //
 // safe to call from a worker thread: the log capture and the state file are either per thread or
@@ -180,6 +208,7 @@ static void print_usage(int /* argc */, char ** argv) {
     LOG("\n  %s -m your_model.gguf\n", argv[0]);
     LOG("\n  %s --models tests/test-models\n", argv[0]);
     LOG("\n  %s --models tests/test-models --test 'rollback|replay'\n", argv[0]);
+    LOG("\n  %s -m target.gguf -md draft.gguf --spec-type draft-dflash --test tail_restore\n", argv[0]);
     LOG("\n  %s --models tests/test-models -j 8\n", argv[0]);
     LOG("\n  %s -m your_model.gguf -lv 5\n", argv[0]);
     LOG("\nspecial flags:\n");
@@ -229,6 +258,7 @@ static int test_parallel_workers(int default_workers) {
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
+    seed_ctx_env();
 
     common_params params;
     params.prompt = "";
@@ -354,7 +384,7 @@ int main(int argc, char ** argv) {
         params.model.path = models_dir;
     }
 
-    if (!common_params_parse(fargc, filtered_argv.data(), params, LLAMA_EXAMPLE_COMMON, print_usage)) {
+    if (!common_params_parse(fargc, filtered_argv.data(), params, LLAMA_EXAMPLE_SPECULATIVE, print_usage)) {
         return 1;
     }
 
@@ -393,6 +423,9 @@ int main(int argc, char ** argv) {
 
         const model_result res = run_model(params.model.path, params, cases, logs_dir,
                 true /* report */, !logs_dir.empty());
+        if (res.failed) {
+            print_fixture_regeneration(params.model.path, res);
+        }
 
         size_t n_pass = 0;
         size_t n_skip = 0;
@@ -509,6 +542,7 @@ int main(int argc, char ** argv) {
 
             if (res.failed) {
                 n_model_fail++;
+                print_fixture_regeneration(models[next_print], res);
 
                 // dump the log of a failed model once its row is printed - interleaving it with
                 //   the rows would make the table unreadable

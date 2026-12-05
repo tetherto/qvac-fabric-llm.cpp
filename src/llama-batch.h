@@ -63,7 +63,7 @@ struct llama_ubatch {
 
     //                          // size                     | idx | val
     llama_token  *  token;      // [n_tokens]               | i   | id, token
-    float        *  embd;       // [n_embd, n_tokens]       | i   | embd
+    const float  *  embd;       // [n_embd, n_tokens]       | i   | embd
     float        *  embd_state; // [n_embd_state, n_tokens] | i   | hidden state carried over from a previous stage (e.g. MTP)
     int32_t      *  embd_row;   // [n_tokens]               | i   | embd is this row of ctx_other's layer input device buffer
     llama_pos    *  pos;        // [n_tokens*n_pos]         | i   | pos
@@ -96,12 +96,21 @@ struct llama_ubatch {
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
-    // exception: the embd of a split ubatch points into its llama_batch_allocr, valid until the allocator's next split_reset()
+    // Split embeddings borrow contiguous fixed rows from the input batch; gathered rows live in the allocator until split_reset().
     std::shared_ptr<data_t> data;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
 #define ASSERT_EMBD_OR_TOKEN(ubatch) GGML_ASSERT(!(ubatch).is_mixed() && "mixed token/embd ubatch is not supported here")
+
+// whether a ubatch owns its data and carries only tokens, so that llama_ubatch_move_pos() can copy it
+bool llama_ubatch_is_owned_tokens(const llama_ubatch & ubatch);
+
+// a copy of an owned token ubatch with every position moved by delta
+llama_ubatch llama_ubatch_move_pos(const llama_ubatch & ubatch, llama_pos delta);
+
+// the lowest sequential position of a ubatch
+llama_pos llama_ubatch_pos_min(const llama_ubatch & ubatch);
 
 struct llama_hparams;
 
@@ -122,14 +131,14 @@ struct llama_batch_ext {
     const llama_token n_vocab;     // max token ID that we accept
     const size_t n_pos_per_embd;
 
-    // actual embd row width of this batch, set by the first set_token_embd()
+    // actual embd row width, fixed at allocation or set by the first set_token_embd()
     // must be either n_embd_inp or n_embd_inp_enc; encode/decode verify it against the graph input
     size_t n_embd = 0;
 
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
         bool         has_embd = false; // whether embd_off is set
-        size_t       embd_off = 0; // index offset in the embd array
+        size_t       embd_off = 0; // float offset in embd or fixed_embd
         bool         has_state = false; // whether state_off is set
         size_t       state_off = 0; // index offset in the state array
         int32_t      embd_row = -1; // row of ctx_other's layer input device buffer used as embd, -1 if none
@@ -142,6 +151,10 @@ struct llama_batch_ext {
     std::vector<token> tokens;
     std::vector<float> embd;
     std::vector<float> state;
+
+    // Unlike embd, fixed storage can be viewed by the allocator without risk of reallocation.
+    std::unique_ptr<float[]> fixed_embd;
+    size_t fixed_embd_rows = 0;
 
     llama_batch_ext(llama_context * ctx);
 
@@ -156,6 +169,8 @@ struct llama_batch_ext {
             size_t n_pos_per_embd);
 
     void clear();
+    bool accepts_embd_width(size_t width) const;
+    bool init_fixed_embd(size_t n_rows, size_t width);
 
     // add an entry with an undefined position
     // the caller must set it explicitly via set_token_pos()
@@ -222,12 +237,19 @@ public:
 
 private:
     void clear();
+    void reserve_ubatch_embd(size_t n_rows);
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
     // seq_lens: the token counts of the sequence sets of a ragged ubatch (else null)
     llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs,
                             const std::vector<uint32_t> * seq_lens = nullptr);
+
+    // split_equal over at most the first n_seqs_max sequence sets
+    llama_ubatch split_equal_prefix(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t n_seqs_max);
+
+    // return the tokens at these batch indices to the pool of the current split
+    void release(const std::vector<int32_t> & idxs);
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);
@@ -266,6 +288,7 @@ private:
 
     // embeddings of the ubatches split from the batch, kept across batches so that large rows do not page-fault fresh memory
     std::vector<float> ubatch_embd;
+    size_t borrowed_embd_rows = 0; // capacity of the input batch's fixed storage, or zero for owned flat rows
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;
@@ -282,6 +305,12 @@ private:
     std::vector<seq_set_t> seq_set; // seq_set[i]: the sequence set of token i
 
     std::unordered_map<seq_set_t, idx_vec_t> seq_set_map; // the indices at which the sequence set appears
+
+    // the batch index of the first unused token of each seq, -1 when it has none
+    std::vector<int32_t> first_unused_per_seq() const;
+
+    // the sets of the consecutive seq ids from the lowest one with unused tokens, under the caps of split_equal_prefix
+    std::vector<seq_set_t> consecutive_seq_sets(uint32_t n_ubatch, uint32_t n_seqs_max) const;
 
     // batch indices of the output
     std::vector<int32_t> out_ids;

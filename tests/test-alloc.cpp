@@ -5,9 +5,18 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 //
 // dummy backend with configurable max_buffer_size, tracks allocations
@@ -24,6 +33,15 @@ struct dummy_tensor_extra_pool {
     size_t next = 0;
 };
 
+struct dummy_backend_calls {
+    int  allocs = 0, frees = 0, syncs = 0, reallocs = 0;
+    bool placement_changed = false, size_changed = false;
+
+    void check_idle() const {
+        GGML_ASSERT(allocs == 0 && frees == 0 && syncs == 0 && reallocs == 0);
+    }
+};
+
 struct dummy_backend_context {
     size_t max_buffer_size = 64;
     size_t alignment       = 8;
@@ -33,6 +51,7 @@ struct dummy_backend_context {
     ggml_backend                       backend;
     std::vector<ggml_backend_buffer_t> buffers;
     std::unordered_map<ggml_backend_buffer_t, dummy_tensor_extra_pool> tensor_extras;
+    dummy_backend_calls calls;
 
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
@@ -54,6 +73,7 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+    ++ctx->calls.allocs;
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
     return buffer;
@@ -102,6 +122,7 @@ static bool dummy_backend_buffer_type_is_host(ggml_backend_buffer_type_t /*buft*
 
 static void dummy_backend_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     dummy_backend_context * ctx = (dummy_backend_context *) buffer->context;
+    ++ctx->calls.frees;
 
     auto i = std::find(ctx->buffers.begin(), ctx->buffers.end(), buffer);
     GGML_ASSERT(i != ctx->buffers.end());
@@ -198,6 +219,9 @@ static dummy_backend dummy_backend_init(size_t max_buffer_size, size_t alignment
     b.context->backend.context        = b.context.get();
     b.context->backend.device         = &b.context->device;
     b.context->backend.iface.get_name = dummy_backend_get_name;
+    b.context->backend.iface.synchronize = [](ggml_backend_t backend) {
+        ++static_cast<dummy_backend_context *>(backend->context)->calls.syncs;
+    };
 
     b.buffer_type.device              = &b.context->device;
     b.buffer_type.context             = b.context.get();
@@ -209,10 +233,18 @@ static dummy_backend dummy_backend_init(size_t max_buffer_size, size_t alignment
     return b;
 }
 
-static ggml_backend_sched_ptr dummy_backend_sched_new(dummy_backend & b) {
-    ggml_backend_t             backends[] = { &b.context->backend };
-    ggml_backend_buffer_type_t bufts[]    = { &b.buffer_type };
-    return ggml_backend_sched_ptr(ggml_backend_sched_new(backends, bufts, 1, 64, false, false));
+static ggml_backend_sched_ptr dummy_backend_sched_new(dummy_backend & b, dummy_backend * second = nullptr, bool parallel = false) {
+    ggml_backend_t             backends[] = { &b.context->backend, second ? &second->context->backend : nullptr };
+    ggml_backend_buffer_type_t bufts[]    = { &b.buffer_type, second ? &second->buffer_type : nullptr };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, second ? 2 : 1, 64, parallel, false));
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool placement_changed,
+                                                            bool size_changed, void * user_data) {
+        auto & calls = *static_cast<dummy_backend_calls *>(user_data);
+        ++calls.reallocs;
+        calls.placement_changed = placement_changed;
+        calls.size_changed = size_changed;
+    }, &b.context->calls);
+    return sched;
 }
 
 //
@@ -251,6 +283,28 @@ static ggml_tensor * make_scale_graph(ggml_context * ctx, ggml_cgraph * graph, s
     ggml_set_output(out);
     ggml_build_forward_expand(graph, out);
     return out;
+}
+
+static test_context_with_graph make_scale_graph(size_t size_bytes, int branches = 1) {
+    auto g = make_context();
+    for (int i = 0; i < branches; ++i) {
+        make_scale_graph(g.ctx, g.graph, size_bytes);
+    }
+    return g;
+}
+
+static test_context_with_graph make_neg_graph(size_t size_bytes) {
+    auto g = make_context();
+    ggml_tensor * out = ggml_neg(g.ctx, make_input_with_size(g.ctx, size_bytes));
+    ggml_set_output(out);
+    ggml_build_forward_expand(g.graph, out);
+    return g;
+}
+
+static void place_graph(ggml_backend_sched_t sched, const test_context_with_graph & g, dummy_backend & backend) {
+    for (auto * t = ggml_get_first_tensor(g.ctx); t; t = ggml_get_next_tensor(g.ctx, t)) {
+        ggml_backend_sched_set_tensor_backend(sched, t, &backend.context->backend);
+    }
 }
 
 static void assign_names(ggml_context * ctx, const char * prefix = "x") {
@@ -1193,6 +1247,271 @@ static void test_buft_get_alloc_size_n_does_not_allocate() {
     GGML_ASSERT(x[1]->data == nullptr);
 }
 
+static void test_gallocr_fit_size_only() {
+    constexpr size_t bytes = 16;
+    auto backend = dummy_backend_init(SIZE_MAX);
+    ggml_gallocr_ptr alloc(ggml_gallocr_new(&backend.buffer_type));
+    auto measure = make_scale_graph(bytes);
+    size_t required;
+    ggml_gallocr_reserve_n_size(alloc.get(), measure.graph, nullptr, nullptr, &required);
+    GGML_ASSERT(required > 0);
+
+    // A size-only plan has valid offsets but no backing storage.
+    auto probe = make_scale_graph(bytes);
+    GGML_ASSERT(!ggml_gallocr_alloc_graph_fit(alloc.get(), probe.graph));
+    GGML_ASSERT(!probe.graph->nodes[0]->data && !probe.graph->leafs[0]->data);
+    backend.context->calls.check_idle();
+}
+
+static uintptr_t next_input_offset(bool probe_growth) {
+    constexpr size_t bytes = 16;
+    auto backend = dummy_backend_init(SIZE_MAX);
+    auto sched = dummy_backend_sched_new(backend, nullptr, /* parallel = */ true);
+    auto measure = make_scale_graph(bytes);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), measure.graph));
+    auto first = make_scale_graph(bytes);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), first.graph));
+    ggml_backend_sched_reset(sched.get());
+    backend.context->calls = {};
+
+    if (probe_growth) {
+        // Same topology, larger tensors: ordinary single-buffer gallocr would auto-reserve.
+        auto probe = make_scale_graph(2 * bytes);
+        GGML_ASSERT(!ggml_backend_sched_fit_graph(sched.get(), probe.graph));
+        GGML_ASSERT(!probe.graph->nodes[0]->data && !probe.graph->leafs[0]->data);
+        backend.context->calls.check_idle();
+    }
+
+    // No reset: ordinary allocation requires !is_alloc and must use the same rotating input copy.
+    auto next = make_scale_graph(bytes);
+    GGML_ASSERT(ggml_backend_sched_try_alloc_graph(sched.get(), next.graph, nullptr));
+    check_all_allocated(next.graph);
+    auto * input = next.graph->leafs[0];
+    GGML_ASSERT(input->data && input->buffer);
+    backend.context->calls.check_idle();
+    return (uintptr_t) input->data - (uintptr_t) ggml_backend_buffer_get_base(input->buffer);
+}
+
+static void test_sched_fit_refuses_growth() {
+    const uintptr_t baseline = next_input_offset(false);
+    GGML_ASSERT(next_input_offset(true) == baseline);
+}
+
+static void test_sched_fit_refuses_placement() {
+    constexpr size_t bytes = 16;
+    auto a = dummy_backend_init(SIZE_MAX);
+    auto b = dummy_backend_init(SIZE_MAX);
+    auto sched = dummy_backend_sched_new(a, &b);
+    auto measure = make_scale_graph(bytes);
+    place_graph(sched.get(), measure, a);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), measure.graph));
+    a.context->calls = {};
+    b.context->calls = {};
+
+    auto next = make_scale_graph(bytes);
+    place_graph(sched.get(), next, a);
+    auto probe = make_scale_graph(bytes);
+    auto * output = probe.graph->nodes[0];
+    auto * input  = probe.graph->leafs[0];
+    ggml_backend_sched_set_tensor_backend(sched.get(), output, &b.context->backend);
+    GGML_ASSERT(!ggml_backend_sched_fit_graph(sched.get(), probe.graph));
+    GGML_ASSERT(!output->data && !input->data);
+    a.context->calls.check_idle();
+    b.context->calls.check_idle();
+
+    // The explicit placement survives; the inferred input placement must not leak.
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), output) == &b.context->backend);
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), input) == nullptr);
+    bool needs_reserve;
+    GGML_ASSERT(ggml_backend_sched_try_alloc_graph(sched.get(), next.graph, &needs_reserve) && !needs_reserve);
+    check_all_allocated(next.graph);
+    GGML_ASSERT(next.graph->nodes[0]->buffer->buft == &a.buffer_type);
+    GGML_ASSERT(next.graph->leafs[0]->buffer->buft == &a.buffer_type);
+    a.context->calls.check_idle();
+    b.context->calls.check_idle();
+}
+
+static void test_sched_fit_restores_graph_size() {
+    constexpr size_t bytes = 16;
+    auto a = dummy_backend_init(SIZE_MAX);
+    auto b = dummy_backend_init(SIZE_MAX);
+    auto sched = dummy_backend_sched_new(a, &b);
+    auto measure = make_scale_graph(bytes);
+    place_graph(sched.get(), measure, a);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), measure.graph));
+    a.context->calls = {};
+    b.context->calls = {};
+
+    // Keep placement at backend 0, including the newly added node and leaf.
+    auto probe = make_scale_graph(bytes, 2);
+    place_graph(sched.get(), probe, a);
+    GGML_ASSERT(!ggml_backend_sched_fit_graph(sched.get(), probe.graph));
+    a.context->calls.check_idle();
+    b.context->calls.check_idle();
+
+    auto next = make_scale_graph(bytes, 2);
+    place_graph(sched.get(), next, a);
+    const char * debug = std::getenv("GGML_SCHED_DEBUG_REALLOC");
+    if (debug && std::atoi(debug) > 1) {
+        // Strict mode forbids even legitimate reallocation; request the ordinary bounded result.
+        bool needs_reserve;
+        GGML_ASSERT(!ggml_backend_sched_try_alloc_graph(sched.get(), next.graph, &needs_reserve) && needs_reserve);
+        return;
+    }
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), next.graph));
+    const auto & calls = a.context->calls;
+    GGML_ASSERT(calls.reallocs == 1 && !calls.placement_changed && calls.size_changed);
+    check_all_allocated(next.graph);
+}
+
+// creates a scheduler that aborts on an unexpected reallocation, as GGML_SCHED_DEBUG_REALLOC=1 does
+static ggml_backend_sched_ptr debug_realloc_sched_new(dummy_backend & a, dummy_backend & b) {
+    const char * name = "GGML_SCHED_DEBUG_REALLOC";
+    const char * prev = std::getenv(name);
+    const std::string saved = prev ? prev : "";
+#ifdef _WIN32
+    _putenv_s(name, "1");
+#else
+    setenv(name, "1", 1);
+#endif
+    ggml_backend_sched_ptr sched = dummy_backend_sched_new(a, &b);
+#ifdef _WIN32
+    _putenv_s(name, saved.c_str());
+#else
+    if (prev) {
+        setenv(name, saved.c_str(), 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+    return sched;
+}
+
+#ifndef _WIN32
+[[noreturn]] static void exit_on_unexpected_realloc(const char * message) {
+    std::_Exit(strstr(message, "unexpected graph reallocation") ? EXIT_SUCCESS : EXIT_FAILURE);
+}
+
+// a larger graph of the reserved operations outgrows the reserve; exits with success only from the debug check's abort
+[[noreturn]] static void realloc_after_reserve_child() {
+    ggml_set_abort_callback(exit_on_unexpected_realloc);
+    constexpr size_t bytes = 16;
+    auto a = dummy_backend_init(SIZE_MAX);
+    auto b = dummy_backend_init(SIZE_MAX);
+    auto sched = debug_realloc_sched_new(a, b);
+    auto measure = make_scale_graph(bytes);
+    place_graph(sched.get(), measure, a);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), measure.graph));
+    auto larger = make_scale_graph(2 * bytes);
+    place_graph(sched.get(), larger, a);
+    ggml_backend_sched_alloc_graph(sched.get(), larger.graph);
+    std::_Exit(EXIT_FAILURE);
+}
+
+static int wait_child(pid_t child) {
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0) {
+        GGML_ASSERT(errno == EINTR);
+    }
+    return status;
+}
+#endif
+
+static void test_sched_realloc_after_reserve_aborts() {
+#ifdef _WIN32
+    printf("(skipped: needs fork) ");
+#else
+    fflush(stdout);
+    const pid_t child = fork();
+    GGML_ASSERT(child >= 0);
+    if (child == 0) {
+        realloc_after_reserve_child();
+    }
+    int status = wait_child(child);
+    GGML_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+#endif
+}
+
+static void test_sched_realloc_after_own_plan() {
+    constexpr size_t bytes = 16;
+    auto a = dummy_backend_init(SIZE_MAX);
+    auto b = dummy_backend_init(SIZE_MAX);
+    auto sched = debug_realloc_sched_new(a, b);
+    auto measure = make_scale_graph(bytes);
+    place_graph(sched.get(), measure, a);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), measure.graph));
+    a.context->calls = {};
+
+    // a new topology replaces the reserved plan with a plan for that graph only
+    auto two = make_scale_graph(bytes, 2);
+    place_graph(sched.get(), two, a);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), two.graph));
+    GGML_ASSERT(a.context->calls.reallocs == 1 && a.context->calls.size_changed);
+    ggml_backend_sched_reset(sched.get());
+
+    // larger tensors of the same topology outgrow that plan: a reallocation, not an abort
+    auto larger = make_scale_graph(2 * bytes, 2);
+    place_graph(sched.get(), larger, a);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), larger.graph));
+    GGML_ASSERT(a.context->calls.reallocs == 2 && !a.context->calls.size_changed && !a.context->calls.placement_changed);
+    check_all_allocated(larger.graph);
+}
+
+static void test_sched_realloc_after_reserve_of_other_ops() {
+    constexpr size_t bytes = 16;
+    auto a = dummy_backend_init(SIZE_MAX);
+    auto b = dummy_backend_init(SIZE_MAX);
+    auto sched = debug_realloc_sched_new(a, b);
+    auto measure = make_scale_graph(bytes);
+    place_graph(sched.get(), measure, a);
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), measure.graph));
+    a.context->calls = {};
+
+    // other operations at the same graph size are not the graph the reserve was made for: a reallocation, not an abort
+    auto other = make_neg_graph(2 * bytes);
+    place_graph(sched.get(), other, a);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), other.graph));
+    GGML_ASSERT(a.context->calls.reallocs == 1 && !a.context->calls.size_changed && !a.context->calls.placement_changed);
+    check_all_allocated(other.graph);
+}
+
+static void test_sched_fit_binds_graph() {
+    constexpr size_t bytes = 16;
+    auto backend = dummy_backend_init(SIZE_MAX);
+    backend.context->backend.iface.graph_compute = [](ggml_backend_t, ggml_cgraph * graph) {
+        check_all_allocated(graph);
+        return GGML_STATUS_SUCCESS;
+    };
+    auto sched = dummy_backend_sched_new(backend);
+    auto owner = dummy_backend_sched_new(backend);
+    auto owner_plan = make_scale_graph(bytes);
+    GGML_ASSERT(ggml_backend_sched_reserve(owner.get(), owner_plan.graph));
+    auto measure = make_scale_graph(bytes);
+    size_t required;
+    GGML_ASSERT(ggml_backend_sched_reserve_size(sched.get(), measure.graph, &required));
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(sched.get(), owner.get()));
+    GGML_ASSERT(required == ggml_backend_sched_get_buffer_size(owner.get(), &backend.context->backend));
+    backend.context->calls = {};
+
+    auto fit = make_scale_graph(bytes / 2);
+    GGML_ASSERT(ggml_backend_sched_fit_graph(sched.get(), fit.graph));
+    check_all_allocated(fit.graph);
+    GGML_ASSERT(fit.graph->leafs[0]->buffer && fit.graph->leafs[0]->data);
+    backend.context->calls.check_idle();
+
+    // If is_alloc was not set, compute would split the graph again and replace its uid.
+    const auto uid = fit.graph->uid;
+    GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched.get(), fit.graph) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(fit.graph->uid == uid);
+
+    ggml_backend_sched_reset(sched.get());
+    auto next = make_scale_graph(bytes);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), next.graph));
+    check_all_allocated(next.graph);
+    backend.context->calls.check_idle();
+}
+
 static void test_shared_buffers() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
 
@@ -1240,6 +1559,57 @@ static void test_shared_buffers() {
     GGML_ASSERT(backend.context->allocated_total() == shared_size);
     dst.reset();
     GGML_ASSERT(backend.context->allocated_total() == 0);
+}
+
+static test_context_with_graph make_chunk_graph(size_t first, size_t second) {
+    auto result = make_context();
+    auto * a = make_input_with_size(result.ctx, first);
+    auto * b = make_input_with_size(result.ctx, second);
+    auto * out = ggml_add(result.ctx, ggml_view_1d(result.ctx, a, b->ne[0], 0), b);
+    ggml_set_output(out);
+    ggml_build_forward_expand(result.graph, out);
+    return result;
+}
+
+static void test_bounded_restore(size_t full_first) {
+    constexpr size_t chunk = 32;
+    dummy_backend backend = dummy_backend_init(chunk, 4);
+    auto owner = dummy_backend_sched_new(backend);
+    auto borrower = dummy_backend_sched_new(backend);
+    constexpr size_t full_second = 16;
+    constexpr size_t live_chunk = 20;
+    auto full = make_chunk_graph(full_first, full_second);
+    GGML_ASSERT(ggml_backend_sched_reserve(owner.get(), full.graph));
+    const size_t full_size = backend.context->allocated_total();
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(borrower.get(), owner.get()));
+    GGML_ASSERT(ggml_backend_sched_has_buffer_sizes(borrower.get(), &full_size));
+
+    bool needs_growth;
+    auto same = make_chunk_graph(full_first, full_second);
+    GGML_ASSERT(ggml_backend_sched_try_reserve(borrower.get(), same.graph, &needs_growth) && !needs_growth);
+    GGML_ASSERT(backend.context->allocated_total() == full_size);
+
+    // A wider second chunk would detach. A bounded reserve must leave the borrower on the original storage.
+    auto probe = make_chunk_graph(live_chunk, live_chunk);
+    GGML_ASSERT(!ggml_backend_sched_try_reserve(borrower.get(), probe.graph, &needs_growth) && needs_growth);
+    GGML_ASSERT(backend.context->allocated_total() == full_size);
+    ggml_backend_sched_reset(borrower.get());
+    auto live = make_chunk_graph(live_chunk, live_chunk);
+    GGML_ASSERT(ggml_backend_sched_reserve(borrower.get(), live.graph));
+    const size_t live_size = 2 * live_chunk;
+    GGML_ASSERT(backend.context->allocated_total() == full_size + live_size);
+    GGML_ASSERT(ggml_backend_sched_has_buffer_sizes(borrower.get(), &full_size) == (live_size >= full_size));
+    const auto buffers = backend.context->buffers;
+
+    // Even when the totals match, the original first chunk no longer fits.
+    auto restore = make_chunk_graph(full_first, full_second);
+    GGML_ASSERT(!ggml_backend_sched_try_reserve(borrower.get(), restore.graph, &needs_growth) && needs_growth);
+    GGML_ASSERT(backend.context->buffers == buffers);
+    ggml_backend_sched_reset(borrower.get());
+    auto next = make_chunk_graph(live_chunk, full_second);
+    GGML_ASSERT(ggml_backend_sched_reserve(borrower.get(), next.graph));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(borrower.get(), next.graph));
+    GGML_ASSERT(backend.context->buffers == buffers);
 }
 
 static void test_shared_buffers_tensor_extras(size_t max_buffer_size) {
@@ -1332,7 +1702,17 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override", test_buft_get_alloc_size_n_custom_override);
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
+    run("test_gallocr_fit_size_only", test_gallocr_fit_size_only);
+    run("test_sched_fit_refuses_growth", test_sched_fit_refuses_growth);
+    run("test_sched_fit_refuses_placement", test_sched_fit_refuses_placement);
+    run("test_sched_fit_restores_graph_size", test_sched_fit_restores_graph_size);
+    run("test_sched_realloc_after_reserve_aborts", test_sched_realloc_after_reserve_aborts);
+    run("test_sched_realloc_after_own_plan", test_sched_realloc_after_own_plan);
+    run("test_sched_realloc_after_reserve_of_other_ops", test_sched_realloc_after_reserve_of_other_ops);
+    run("test_sched_fit_binds_graph", test_sched_fit_binds_graph);
     run("test_shared_buffers", test_shared_buffers);
+    run("test_bounded_restore(smaller total)", []() { test_bounded_restore(32); });
+    run("test_bounded_restore(equal total)", []() { test_bounded_restore(24); });
     run("test_shared_buffers_tensor_extras(SIZE_MAX)", []() { test_shared_buffers_tensor_extras(SIZE_MAX); });
     run("test_shared_buffers_tensor_extras(16)", []() { test_shared_buffers_tensor_extras(16); });
     return 0;

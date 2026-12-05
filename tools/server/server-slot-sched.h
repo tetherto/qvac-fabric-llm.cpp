@@ -115,12 +115,24 @@ struct server_prompt_cache {
 // what the scheduler needs to know about a slot
 struct server_slot_info {
     int id = -1;
-    const server_task * task = nullptr; // only for logging
+    const server_task * task = nullptr; // logging, and the prompt a waiting request shares
 
     bool is_processing = false;
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+
+    // shared prompt prefix: the slot can lead while it is still processing a prompt that can be shared
+    bool    can_lead  = false;
+    int32_t n_prefill = 0; // prompt tokens in its memory, or the tokens its start restores
+    int32_t n_cached  = 0; // prompt tokens it restored from its own cache
+    const std::vector<common_adapter_lora_info> * lora = nullptr;
+};
+
+// the slot a request waits for, and how many prompt tokens it then copies from that slot
+struct server_share_plan {
+    int     id_slot  = -1; // -1: no leader
+    int32_t n_shared = 0;
 };
 
 struct server_slot_plan {
@@ -135,8 +147,16 @@ struct server_slot_plan {
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
 
+    // min prompt tokens a request saves by waiting for a peer's prefix, 0 = no sharing
+    int32_t shared_prefix_min = 0;
+
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
     server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task) const;
+
+    // the other slot with the longest shared text prefix that it has not processed yet and that saves the task
+    // shared_prefix_min tokens beyond its n_cached (1 token if that slot restored more than n_cached)
+    server_share_plan select_leader(const std::vector<server_slot_info> & slots, int id_slot, const server_task & task,
+                                    const std::vector<common_adapter_lora_info> & lora, int32_t n_cached) const;
 };

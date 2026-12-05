@@ -567,6 +567,8 @@ Finally, after finishing your build, you should be able to do something like thi
 # ggml_vulkan: Using Intel(R) Graphics (ADL GT2) | uma: 1 | fp16: 1 | warp size: 32
 ```
 
+The Vulkan graph-order tests (`test-vk-graph-order`, `test-vk-moe-tail-order`) and `test-vk-cover-check` need entry points that the library leaves out by default. To build and run them, add `-DGGML_VULKAN_TEST_HOOKS=ON` when you configure, then run `ctest --test-dir build -R 'test-vk-(.*-order|cover-check)'`. The same option lets `test-backend-ops` assert the flash-attention tile counts and output-tile picks on Vulkan. Do not use this option for builds you distribute.
+
 ### For Mac users:
 
 Generally, follow LunarG's [Getting Started with the MacOS Vulkan SDK](https://vulkan.lunarg.com/doc/sdk/latest/mac/getting_started.html) guide for installation and setup of the Vulkan SDK. There are two options of Vulkan drivers on macOS, both of which implement translation layers to map Vulkan to Metal. They can be hot-swapped by setting the `VK_ICD_FILENAMES` environment variable to point to the respective ICD JSON file.

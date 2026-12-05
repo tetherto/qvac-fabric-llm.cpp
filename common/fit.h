@@ -20,6 +20,7 @@ struct common_fit_extra_model {
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    bool head_shortlist = false; // the draft keeps a coarse copy on the device of the borrowed target head
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)

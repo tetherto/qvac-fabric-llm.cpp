@@ -1,0 +1,482 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+#include "types.glsl"
+#include "flash_attn_base.glsl"
+#include "flash_attn_bias_opt.glsl"
+#include "flash_attn_shared.h"
+
+layout(binding = 0) readonly buffer Q4 { vec4 q4[]; };
+layout(binding = 1) readonly buffer K4 { f16vec4 k4[]; };
+layout(binding = 2) readonly buffer V4 { f16vec4 v4[]; };
+layout(binding = 3) readonly buffer Mask { float16_t mask_values[]; };
+layout(binding = 8) readonly buffer W4 { f16vec4 weights4[]; };
+layout(binding = 11) readonly buffer R4 { vec4 inputs4[]; };
+
+const uint TILE = FA_SHARED_WPF_TILE;
+const uint DIM = FA_SHARED_WPF_HS;
+const uint KT = FA_SHARED_WPF_KT;
+const uint FRAGS = DIM / TILE;
+const uint ELEMS = TILE / 2;
+const uint NTT = Br / TILE;
+const uint HEADS = row_split;
+const uint ROW4 = DIM / 4;
+const uint PAIRS = KT / 2 * ROW4;
+const uint COPIES = CEIL_DIV(PAIRS, WorkGroupSize);
+const uint ALL_ELEMS = (1u << ELEMS) - 1;
+const uint ALL_KEYS = (1u << TILE) - 1;
+const uint FOLD_K4 = FA_SHARED_BIAS_FOLD_K / 4;
+const uint WINDOW = FA_SHARED_WPF_WINDOW;
+const bool BIAS_FOLDED = (Flags & FA_SHARED_FLAG_BIAS_FOLD) != 0;
+const bool HAS_BIAS_OPT = (Flags & FA_SHARED_FLAG_BIAS_OPT) != 0;
+const bool WPF_BIAS = USE_BIAS && MASK_ENABLE && BIAS_FOLDED && BIAS_SUB;
+// K and V^T rows padded by 8 halves: unpadded 256 B / 64 B strides put every fragment row on one LDS bank set
+const uint ROW_PAD = FA_SHARED_WPF_ROW_PAD;
+const uint KROW = (DIM + ROW_PAD) / 4;
+const uint VROW = (KT + ROW_PAD) / 2;
+#define NEG_INF uintBitsToFloat(0xff800000u)
+#define LOWEST uintBitsToFloat(0xff7fffffu)
+#define AMAT coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA>
+#define BMAT coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB>
+#define CMAT coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+
+#define HMAT coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+shared float16_t window_sh[WPF_BIAS ? NTT * HEADS * TILE * WINDOW : 1];
+shared f16vec4 sk[2 * KT * KROW];
+shared f16vec2 svt[2 * DIM * VROW];
+BMAT query_frag[FRAGS];
+CMAT output_frag[FRAGS];
+uint tok, head, parity, k_base4, v_base4, mask_row, summary_row;
+bool rows_live;
+float maximum, denominator;
+BMAT bias_r;
+float bias_sub, block_bias;
+uint block_word;
+
+void init_bias() {
+    uint query = gl_WorkGroupID.z * p.N + min(tok, p.N - 1);
+    uint row = query * p.neq2 + head;
+    bias_sub = data_bias_sub[row];
+    [[unroll]] for (uint j = 0; j < FOLD_K4; ++j) {
+        precise f16vec4 r = f16vec4(inputs4[row * FOLD_K4 + j]);
+        [[unroll]] for (uint i = 0; i < 4; ++i) { bias_r[4 * j + i] = r[i]; }
+    }
+}
+
+void init_wave() {
+    uint batch = gl_WorkGroupID.z;
+    uint kv_head = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    parity = lane / TILE;
+    tok = (gl_WorkGroupID.x * NTT + gl_SubgroupID / HEADS) * TILE + lane % TILE;
+    head = kv_head * HEADS + gl_SubgroupID % HEADS;
+    k_base4 = (batch / (p.neq3 / p.nek3) * p.nb13 + kv_head * p.nb12) / 8;
+    v_base4 = (batch / (p.neq3 / p.nev3) * p.nb23 + kv_head * p.nb22) / 8;
+    if (MASK_ENABLE) {
+        uint mask_batch = batch % p.nem3;
+        mask_row = (mask_batch * p.nem1 + min(tok, p.N - 1)) * p.KV;
+        summary_row = (mask_batch * CEIL_DIV(p.nem1, Br) + gl_WorkGroupID.x) * CEIL_DIV(p.KV, FA_SHARED_MASK_OPT_BLOCKS_PER_WORD * Bc);
+    }
+    rows_live = subgroupAll(tok < p.N);
+    maximum = LOWEST;
+    denominator = 0.0;
+}
+
+float fold_dot(uint bin) {
+    float t = 0.0;
+    // unrolled: a variable index into the R fragment would become a select chain over its 16 elements
+    [[unroll]] for (uint j = 0; j < FOLD_K4; ++j) {
+        vec4 r = vec4(bias_r[4*j], bias_r[4*j+1], bias_r[4*j+2], bias_r[4*j+3]);
+        t += dot(vec4(weights4[bin * FOLD_K4 + j]), r);
+    }
+    return t;
+}
+
+float minus_sub(float t) {
+    precise float b = t - bias_sub;
+    return b;
+}
+
+float single_bin_bias(uint bin) {
+    // A real half store/load prevents NIR from cancelling the narrowing and widening.
+    uint slot = gl_SubgroupID * TILE * WINDOW + gl_SubgroupInvocationID;
+    window_sh[slot] = float16_t(fold_dot(bin));
+    subgroupMemoryBarrierShared();
+    return minus_sub(float(window_sh[slot]));
+}
+
+void begin_bias_block(uint key) {
+    uint strip = gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    block_word = HAS_BIAS_OPT ? uint(data_sparse[strip * CEIL_DIV(p.KV, Bc) + key / Bc]) : BIAS_OPT_MIXED;
+    // Scalar dots reuse this wave's table as lane-private half slots after its last affine gathers.
+    if (block_word == BIAS_OPT_MIXED || (block_word & BIAS_OPT_AFFINE) == 0) { subgroupBarrier(); }
+    if ((block_word & BIAS_OPT_AFFINE) == 0) { block_bias = single_bin_bias(block_word); }
+}
+
+// Each half-wave supplies the same 16 A rows; packed W is already in WMMA operand precision.
+AMAT window_weights(uint base) {
+    uint bin = base + gl_SubgroupInvocationID % TILE;
+    AMAT w;
+    [[unroll]] for (uint j = 0; j < FOLD_K4; ++j) {
+        f16vec4 v = bin < BiasBins ? weights4[bin * FOLD_K4 + j] : f16vec4(0.0);
+        [[unroll]] for (uint i = 0; i < 4; ++i) { w[4 * j + i] = v[i]; }
+    }
+    return w;
+}
+
+void refresh_window(uint base) {
+    uint wave = gl_SubgroupID * TILE * WINDOW;
+    subgroupBarrier(); // retire the last gathers before replacing this wave's table
+    [[unroll]] for (uint offset = 0; offset < WINDOW; offset += TILE) {
+        AMAT w = window_weights(base + offset);
+        CMAT t = coopMatMulAdd(w, bias_r, CMAT(0.0));
+        coopMatStore(HMAT(t), window_sh, wave + offset, WINDOW, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void init_fragments() {
+    uint base = (head * p.nb02 + gl_WorkGroupID.z * p.nb03) / 16 + min(tok, p.N - 1) * (p.nb01 / 4);
+    [[unroll]] for (uint f = 0; f < FRAGS; ++f) {
+        output_frag[f] = CMAT(0.0);
+        [[unroll]] for (uint j = 0; j < TILE / 4; ++j) {
+            f16vec4 q = f16vec4(q4[base + f * (TILE / 4) + j]);
+            [[unroll]] for (uint e = 0; e < 4; ++e) {
+                query_frag[f][j * 4 + e] = q[e];
+            }
+        }
+    }
+}
+
+struct KeyTile { uint key; uint mask_kind; };
+
+KeyTile find_block(uint key) {
+    KeyTile t = KeyTile(key, MASK_OPT_ALL_ZERO);
+    if (MASK_ENABLE && USE_MASK_OPT) {
+        while (t.key < p.KV) {
+            uint block = t.key / Bc;
+            uint word = data_mask_opt[summary_row + block / FA_SHARED_MASK_OPT_BLOCKS_PER_WORD];
+            t.mask_kind = (word >> (FA_SHARED_MASK_OPT_STATE_BITS * (block % FA_SHARED_MASK_OPT_BLOCKS_PER_WORD))) &
+                          ((1u << FA_SHARED_MASK_OPT_STATE_BITS) - 1u);
+            if (t.mask_kind != MASK_OPT_ALL_NEG_INF) { break; }
+            t.key += Bc;
+        }
+    } else if (MASK_ENABLE) {
+        t.mask_kind = 0;
+    }
+    return t;
+}
+
+KeyTile next_tile(KeyTile t) {
+    t.key += KT;
+    return t.key % Bc == 0 ? find_block(t.key) : t;
+}
+
+struct CachePair { f16vec4 k0, k1, v0, v1; };
+CachePair prefetched[COPIES];
+
+void prefetch_tile(uint key) {
+    [[unroll]] for (uint j = 0; j < COPIES; ++j) {
+        uint idx = gl_LocalInvocationIndex + j * WorkGroupSize;
+        if (idx < PAIRS) {
+            uint a = min(key + 2 * (idx / ROW4), p.KV - 1);
+            uint b = min(a + 1, p.KV - 1);
+            uint ck = k_base4 + idx % ROW4, cv = v_base4 + idx % ROW4;
+            prefetched[j].k0 = k4[ck + a * (p.nb11 / 4)];
+            prefetched[j].k1 = k4[ck + b * (p.nb11 / 4)];
+            prefetched[j].v0 = v4[cv + a * (p.nb21 / 4)];
+            prefetched[j].v1 = v4[cv + b * (p.nb21 / 4)];
+        }
+    }
+}
+
+void publish_tile(uint slot) {
+    [[unroll]] for (uint j = 0; j < COPIES; ++j) {
+        uint idx = gl_LocalInvocationIndex + j * WorkGroupSize;
+        if (idx < PAIRS) {
+            uint pair = idx / ROW4, col = idx % ROW4;
+            uint dst = (slot * KT + 2 * pair) * KROW + col;
+            sk[dst] = prefetched[j].k0;
+            sk[dst + KROW] = prefetched[j].k1;
+            [[unroll]] for (uint e = 0; e < 4; ++e) {
+                svt[(slot * DIM + 4 * col + e) * VROW + pair] = f16vec2(prefetched[j].v0[e], prefetched[j].v1[e]);
+            }
+        }
+    }
+}
+
+CMAT score_tile(uint key_row) {
+    CMAT score = CMAT(0.0);
+    [[unroll]] for (uint f = 0; f < FRAGS; ++f) {
+        AMAT ka;
+        coopMatLoad(ka, sk, key_row * KROW + f * (TILE / 4), KROW, gl_CooperativeMatrixLayoutRowMajor);
+        score = coopMatMulAdd(ka, query_frag[f], score);
+    }
+    return score;
+}
+
+uint apply_mask(inout CMAT score, uint key, bool read_mask) {
+    uint visible = 0;
+    [[unroll]] for (uint e = 0; e < ELEMS; ++e) {
+        uint col = key + 2 * e + parity;
+        float mask = read_mask && col < p.KV ? float(mask_values[mask_row + col]) : 0.0;
+        bool live = col < p.KV && mask > FA_MASK_DEAD;
+        visible |= uint(live) << e;
+        float scaled = score[e] * p.scale;
+        score[e] = live ? scaled + mask : NEG_INF;
+    }
+    return visible;
+}
+
+uint clamped_bin(int bin) {
+    return uint(clamp(bin, 0, int(BiasBins) - 1));
+}
+
+float affine_bias(int step_base, uint w0, uint k) {
+    uint q = gl_SubgroupInvocationID % TILE;
+    uint j = clamped_bin(step_base + int(q) - int(k)) - w0;
+    uint row = gl_SubgroupID * TILE + q;
+    return minus_sub(float(window_sh[row * WINDOW + j]));
+}
+
+float folded_cell(float score, uint e, uint key, bool read_mask, bool mixed, int step_base, uint w0, inout uint visible) {
+    uint k = 2 * e + parity, col = key + k;
+    if (tok >= p.N || col >= p.KV) { return NEG_INF; }
+    float mask = read_mask ? float(mask_values[mask_row + col]) : 0.0;
+    if (!(mask > FA_MASK_DEAD)) { return NEG_INF; }
+    visible |= 1u << e;
+    float bias;
+    if (mixed) {
+        bias = single_bin_bias(fa_bias_bin(data_bias_idx[mask_row + col]));
+    } else if ((block_word & BIAS_OPT_AFFINE) != 0) {
+        bias = affine_bias(step_base, w0, k);
+    } else {
+        bias = block_bias;
+    }
+    precise float mb = mask + bias;
+    return score * p.scale + mb;
+}
+
+CMAT folded_scores(uint key_row, uint key, bool read_mask, out uint visible) {
+    int step_base = 0;
+    uint w0 = 0;
+    if (block_word != BIAS_OPT_MIXED && (block_word & BIAS_OPT_AFFINE) != 0) {
+        int base = int(block_word ^ BIAS_OPT_AFFINE) - int(Br);
+        step_base = base + int(gl_SubgroupID / HEADS * TILE) - int(key % Bc);
+        w0 = clamped_bin(step_base - int(TILE - 1));
+        refresh_window(w0);
+    }
+    CMAT score = score_tile(key_row);
+    visible = 0;
+    if (block_word == BIAS_OPT_MIXED) {
+        [[dont_unroll]] for (uint e = 0; e < ELEMS; ++e) {
+            score[e] = folded_cell(score[e], e, key, read_mask, true, 0, 0, visible);
+        }
+    } else {
+        [[unroll]] for (uint e = 0; e < ELEMS; ++e) {
+            score[e] = folded_cell(score[e], e, key, read_mask, false, step_base, w0, visible);
+        }
+    }
+    return score;
+}
+
+// A step whose keys are in range, unmasked and in one bias bin for every row of the wave
+bool far_step(uint key, bool read_mask) {
+    return (p.mask_n_head_log2 & FA_SHARED_WPF_FAR_STEP_BIT) != 0 && !read_mask && rows_live && key + TILE <= p.KV &&
+           block_word != BIAS_OPT_MIXED && (block_word & BIAS_OPT_AFFINE) == 0;
+}
+
+// folded_cell's expression with a zero mask, so every key is visible
+CMAT far_scores(uint key_row) {
+    precise float mb = 0.0 + block_bias;
+    CMAT score = score_tile(key_row);
+    [[unroll]] for (uint e = 0; e < ELEMS; ++e) { score[e] = score[e] * p.scale + mb; }
+    return score;
+}
+
+float update_max(CMAT score) {
+    float m = maximum;
+    [[unroll]] for (uint e = 0; e < ELEMS; ++e) { m = max(m, score[e]); }
+    m = max(m, subgroupShuffleXor(m, TILE));
+    float alpha = exp(maximum - m);
+    maximum = m;
+    return alpha;
+}
+
+void probabilities(CMAT score, float alpha, out f16vec2 pairs[ELEMS]) {
+    float partial_sum = 0.0;
+    [[unroll]] for (uint j = 0; j < ELEMS / 2; ++j) {
+        vec2 prob = exp(vec2(score[2*j], score[2*j+1]) - maximum);
+        partial_sum += prob.x + prob.y;
+        uint mine = packFloat2x16(f16vec2(prob));
+        uint other = subgroupShuffleXor(mine, TILE);
+        f16vec2 even = unpackFloat2x16(parity == 0 ? mine : other);
+        f16vec2 odd  = unpackFloat2x16(parity == 0 ? other : mine);
+        pairs[2*j] = f16vec2(even.x, odd.x);
+        pairs[2*j+1] = f16vec2(even.y, odd.y);
+    }
+    denominator = denominator * alpha + partial_sum;
+}
+
+void rescale_output(float alpha) {
+    [[unroll]] for (uint f = 0; f < FRAGS; ++f) {
+        [[unroll]] for (uint e = 0; e < ELEMS; ++e) { output_frag[f][e] *= alpha; }
+    }
+}
+
+BMAT probability_fragment(f16vec2 pairs[ELEMS]) {
+    BMAT pb;
+    [[unroll]] for (uint j = 0; j < ELEMS; ++j) {
+        pb[2*j] = pairs[j].x;
+        pb[2*j+1] = pairs[j].y;
+    }
+    return pb;
+}
+
+void dense_pv(uint vt_pair, BMAT pb) {
+    [[unroll]] for (uint f = 0; f < FRAGS; ++f) {
+        AMAT va;
+        coopMatLoad(va, svt, vt_pair + f * TILE * VROW, VROW, gl_CooperativeMatrixLayoutRowMajor);
+        output_frag[f] = coopMatMulAdd(va, pb, output_frag[f]);
+    }
+}
+
+void zero_dead_keys(inout AMAT va, uint live_keys) {
+    [[unroll]] for (uint i = 0; i < TILE; ++i) {
+        va[i] = ((live_keys >> i) & 1u) != 0 ? va[i] : float16_t(0.0);
+    }
+}
+
+// RDNA3 WMMA rounds a dot product toward -inf when a product term is -0.0, and a key masked in every query of the
+// wave has P = +0: zero its V (the A element of that key) so neither a negative nor a NaN payload reaches the output.
+void masked_pv(uint vt_pair, BMAT pb, uint live_keys) {
+    [[unroll]] for (uint f = 0; f < FRAGS; ++f) {
+        AMAT va;
+        coopMatLoad(va, svt, vt_pair + f * TILE * VROW, VROW, gl_CooperativeMatrixLayoutRowMajor);
+        zero_dead_keys(va, live_keys);
+        output_frag[f] = coopMatMulAdd(va, pb, output_frag[f]);
+    }
+}
+
+// bit k: key k of the 16-key step is live in at least one query of the wave
+uint wave_live_keys(uint visible) {
+    uint even = subgroupOr(parity == 0 ? visible : 0u);
+    uint odd = subgroupOr(parity == 1 ? visible : 0u);
+    uint live_keys = 0;
+    [[unroll]] for (uint e = 0; e < ELEMS; ++e) {
+        live_keys |= ((even >> e) & 1u) << (2 * e);
+        live_keys |= ((odd >> e) & 1u) << (2 * e + 1);
+    }
+    return live_keys;
+}
+
+void attend_step(KeyTile t, uint slot, uint step) {
+    uint key_row = slot * KT + step, key = t.key + step;
+    bool read_mask = MASK_ENABLE && t.mask_kind != MASK_OPT_ALL_ZERO;
+    CMAT score;
+    uint visible;
+    if (WPF_BIAS && far_step(key, read_mask)) {
+        score = far_scores(key_row);
+        visible = ALL_ELEMS;
+    } else if (WPF_BIAS) {
+        score = folded_scores(key_row, key, read_mask, visible);
+        if (subgroupAll(visible == 0)) { return; }
+    } else {
+        score = score_tile(key_row);
+        visible = apply_mask(score, key, read_mask);
+        if (subgroupAll(visible == 0)) { return; }
+    }
+    float alpha = update_max(score);
+    f16vec2 pairs[ELEMS];
+    probabilities(score, alpha, pairs);
+    if (subgroupAny(alpha != 1.0)) { rescale_output(alpha); }
+    uint vt_pair = slot * DIM * VROW + step / 2;
+    BMAT pb = probability_fragment(pairs);
+    uint live_keys = subgroupAll(visible == ALL_ELEMS) ? ALL_KEYS : wave_live_keys(visible);
+    if (live_keys == ALL_KEYS) { dense_pv(vt_pair, pb); } else { masked_pv(vt_pair, pb, live_keys); }
+}
+
+void attend_tiles() {
+    KeyTile t = find_block(0);
+    if (t.key >= p.KV) { return; }
+    uint slot = 0;
+    prefetch_tile(t.key);
+    publish_tile(slot);
+    barrier();
+    while (true) {
+        KeyTile next = next_tile(t);
+        if (next.key < p.KV) {
+            prefetch_tile(next.key);
+        }
+        if (WPF_BIAS && t.key % Bc == 0) { begin_bias_block(t.key); }
+        attend_step(t, slot, 0);
+        attend_step(t, slot, TILE);
+        if (next.key >= p.KV) { break; }
+        slot ^= 1u;
+        publish_tile(slot);
+        barrier();
+        t = next;
+    }
+}
+
+float output_scale() {
+    float mass = denominator + subgroupShuffleXor(denominator, TILE);
+    float factor = 1.0;
+    if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
+        float sink = data_s[head];
+        float m = max(maximum, sink);
+        factor = exp(maximum - m);
+        mass = mass * factor + exp(sink - m);
+    }
+    return mass == 0.0 ? 0.0 : factor / mass;
+}
+
+#ifdef WPF_GATE
+const int GATE_BINDING = FA_SHARED_WPF_GATE_BINDING;
+layout(binding = GATE_BINDING) readonly buffer G { float gate[]; };
+
+float gate_sigmoid(float g) {
+    return 1.0f / (1.0f + exp(-g));
+}
+
+float scale_element(float fragment, float scale) {
+    precise float value = fragment * scale;
+    return value;
+}
+
+void store_element(uint i, float value) {
+    precise float product = gate_sigmoid(gate[i]) * value;
+    // Batch one makes this an opaque zero, preserving the f32 round before the f16 store.
+    data_o[i] = float16_t(uintBitsToFloat(floatBitsToUint(product) | (p.ne3 - 1u)));
+}
+#else
+#define scale_element(fragment, scale) ((fragment) * (scale))
+#define store_element(i, value) data_o[(i)] = (value)
+#endif
+
+void store_output(float scale) {
+    uint base = ((gl_WorkGroupID.z * p.ne2 + tok) * p.ne1 + head) * DIM;
+    [[unroll]] for (uint f = 0; f < FRAGS; ++f) {
+        [[unroll]] for (uint e = 0; e < ELEMS; ++e) {
+            float value = scale_element(output_frag[f][e], scale);
+            if (tok < p.N) { store_element(base + f * TILE + 2 * e + parity, value); }
+        }
+    }
+}
+
+void main() {
+    init_wave();
+    if (WPF_BIAS) { init_bias(); }
+    init_fragments();
+    attend_tiles();
+    store_output(output_scale());
+}

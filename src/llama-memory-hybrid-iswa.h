@@ -56,6 +56,9 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    // the attention caches are planned like init_batch places a ubatch, the recurrent state is the current one
+    llama_memory_context_ptr init_plan(const llama_ubatch & ubatch, uint32_t n_back) override;
+
     bool get_can_shift() const override;
 
     void clear(bool data) override;
@@ -76,6 +79,8 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+
+    bool state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const override;
 
     //
     // llama_memory_hybrid_iswa specific API
@@ -112,6 +117,12 @@ public:
            llama_memory_hybrid_iswa * mem,
                     slot_info_vec_t   sinfos_base,
                     slot_info_vec_t   sinfos_swa,
+          std::vector<llama_ubatch>   ubatches);
+
+    // init plan
+    llama_memory_hybrid_iswa_context(
+           llama_memory_context_ptr   ctx_attn,
+           llama_memory_context_ptr   ctx_recr,
           std::vector<llama_ubatch>   ubatches);
 
     ~llama_memory_hybrid_iswa_context() = default;

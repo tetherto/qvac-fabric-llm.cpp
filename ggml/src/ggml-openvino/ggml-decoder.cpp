@@ -5,6 +5,7 @@
 #include "ggml-openvino.h"
 #include "ggml-quants.h"
 #include "ggml.h"
+#include "permute-dynamic-dim.h"
 #include "utils.h"
 
 #include <algorithm>
@@ -2163,20 +2164,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             }
             break;
         case GGML_OP_PERMUTE:
-            m_node_dynamic_dims[node] = -1;
-            if (m_node_dynamic_dims[node->src[0]] != -1) {
-                auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
-                // auto dynamic_dim_value = node->src[0]->ne[dynamic_dim_idx];
-                for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                    if (node->op_params[i] == dynamic_dim_idx) {
-                        m_node_dynamic_dims[node] = i;
-                        break;
-                    }
-                }
-                // OPENVINO_ASSERT(dynamic_dim_value == node->ne[m_node_dynamic_dims[node]],
-                //                 "Dynamic dim value mismatch for node: " + std::string(node->name) +
-                //                     " and its src[0]: " + std::string(node->src[0]->name));
-            }
+            m_node_dynamic_dims[node] = ggml_openvino_permuted_dynamic_dim(node->op_params, m_node_dynamic_dims[node->src[0]]);
             break;
         case GGML_OP_VIEW: {
             // Use stride-based matching: the stride of a VIEW dimension directly

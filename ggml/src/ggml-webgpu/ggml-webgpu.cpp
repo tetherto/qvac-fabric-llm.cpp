@@ -92,6 +92,7 @@ static inline uint32_t ggml_webgpu_u32_from_f32(float value) {
 #define WEBGPU_RUNTIME_WAIT_TIMEOUT_NS           (WEBGPU_RUNTIME_WAIT_TIMEOUT_MS * 1e6)
 #define WEBGPU_PARAMS_BUF_SIZE_BYTES             256  // enough for 64 parameters
 #define WEBGPU_SET_ROWS_ERROR_BUF_SIZE_BYTES     4
+#define WEBGPU_SET_ROWS_VEC_WIDTH                4u   // elements per vec4 of the vectorized SET_ROWS shader
 #define WEBGPU_STORAGE_BUF_BINDING_MULT          4    // a storage buffer binding size must be a multiple of 4
 
 /* End Constants */
@@ -1501,6 +1502,15 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
     return ggml_backend_webgpu_build(ctx, pipeline, params, entries, h, n_seqs);
 }
 
+// The vectorized shader indexes whole vec4s, so element offsets and row strides must be multiples of its width.
+static bool ggml_webgpu_set_rows_vec4_aligned(webgpu_context & ctx, const ggml_tensor * t) {
+    const size_t type_size = ggml_type_size(t->type);
+    return (ggml_webgpu_tensor_misalignment(ctx, t) / type_size) % WEBGPU_SET_ROWS_VEC_WIDTH == 0 &&
+           (t->nb[1] / type_size) % WEBGPU_SET_ROWS_VEC_WIDTH == 0 &&
+           (t->nb[2] / type_size) % WEBGPU_SET_ROWS_VEC_WIDTH == 0 &&
+           (t->nb[3] / type_size) % WEBGPU_SET_ROWS_VEC_WIDTH == 0;
+}
+
 static std::optional<webgpu_encoded_op> ggml_webgpu_set_rows(webgpu_context & ctx,
                                                              ggml_tensor *    src,
                                                              ggml_tensor *    idx,
@@ -1517,7 +1527,9 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_set_rows(webgpu_context & ct
     shader_lib_ctx.dst                            = dst;
     shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
 
-    webgpu_pipeline pipeline = ctx->shader_lib->get_set_rows_pipeline(shader_lib_ctx);
+    const bool vec4_aligned =
+        ggml_webgpu_set_rows_vec4_aligned(ctx, src) && ggml_webgpu_set_rows_vec4_aligned(ctx, dst);
+    webgpu_pipeline pipeline = ctx->shader_lib->get_set_rows_pipeline(shader_lib_ctx, vec4_aligned);
 
     auto * decisions = static_cast<ggml_webgpu_set_rows_shader_decisions *>(pipeline.context.get());
 
@@ -1886,13 +1898,17 @@ static size_t ggml_webgpu_mul_mat_id_tiles_nbytes(const ggml_tensor * dst) {
     return (1 + 3 * (size_t) ggml_webgpu_mul_mat_id_max_tiles(dst)) * sizeof(uint32_t);
 }
 
+// one token takes the mat-vec kernel (f32 accumulators), more take the tiled kernel (f16 accumulators)
+static bool ggml_webgpu_mul_mat_id_use_vec(const ggml_tensor * dst) {
+    return dst->ne[2] == 1;
+}
+
 static webgpu_encoded_op ggml_webgpu_mul_mat_id(webgpu_context & ctx,
                                                 ggml_tensor *    src0,
                                                 ggml_tensor *    src1,
                                                 ggml_tensor *    src2,
                                                 ggml_tensor *    dst) {
-    // we can use mat-vec fast path
-    if (dst->ne[2] == 1) {
+    if (ggml_webgpu_mul_mat_id_use_vec(dst)) {
         return ggml_webgpu_mul_mat_id_vec(ctx, src0, src1, src2, dst);
     }
 
@@ -5292,6 +5308,9 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                     break;
             }
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                supports_op = false;
+            }
+            if (ggml_prec_get_acc(op) == GGML_PREC_F32 && !ggml_webgpu_mul_mat_id_use_vec(op)) {
                 supports_op = false;
             }
             break;

@@ -321,6 +321,12 @@ struct block_q8_1_x4_packed128
     ivec4 qs[8];
 };
 
+// Private MMVQ scratch: four K16 slices, each with the K32 activation scale and an exact K16 sum.
+struct block_q8_k16x4 {
+    f16vec2 ds[4];
+    ivec4 qs[4];
+};
+
 // K-quants
 #define QUANT_K_Q2_K 256
 
@@ -1992,7 +1998,7 @@ float ue4m3_to_fp32_build(uint u) {
 }
 #endif
 
-#if (defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)) && !defined(USE_OCP_FP4)
+#if (defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)) && !defined(USE_OCP_FP4) && !defined(NVFP4_BIT_DECODE)
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {

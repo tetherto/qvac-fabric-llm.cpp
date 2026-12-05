@@ -453,3 +453,50 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     return { ret->id, update_cache };
 }
+
+//
+// shared prompt prefix
+//
+
+static bool server_tokens_is_text(const server_tokens & tokens, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (tokens[i] == LLAMA_TOKEN_NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the prompt tokens a task can copy from a slot: their common text prefix, leaving the task one token to evaluate
+static int32_t server_share_boundary(const server_slot_info & slot, const server_task & task,
+                                     const std::vector<common_adapter_lora_info> & lora) {
+    if (!slot.can_lead || task.tokens.empty() || !are_lora_equal(lora, *slot.lora)) {
+        return 0;
+    }
+
+    const size_t n_shared = std::min(task.tokens.get_common_prefix(slot.task->tokens), task.tokens.size() - 1);
+
+    return server_tokens_is_text(task.tokens, n_shared) ? (int32_t) n_shared : 0;
+}
+
+server_share_plan server_slot_sched::select_leader(const std::vector<server_slot_info> & slots, int id_slot, const server_task & task,
+                                                   const std::vector<common_adapter_lora_info> & lora, int32_t n_cached) const {
+    server_share_plan best;
+
+    if (shared_prefix_min <= 0) {
+        return best;
+    }
+
+    for (const auto & slot : slots) {
+        const int32_t n_shared = slot.id == id_slot ? 0 : server_share_boundary(slot, task, lora);
+        const int32_t n_gain   = slot.n_cached > n_cached ? 1 : shared_prefix_min;
+
+        if (n_shared <= slot.n_prefill || n_shared < n_cached + n_gain || n_shared <= best.n_shared) {
+            continue;
+        }
+
+        best = { slot.id, n_shared };
+    }
+
+    return best;
+}
