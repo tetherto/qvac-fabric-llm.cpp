@@ -2053,6 +2053,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> gate_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
+    std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<bool> qclip_epilogue_enabled {};
     std::atomic<uint64_t> qclip_epilogue_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
@@ -2133,6 +2134,8 @@ struct ggml_backend_vk_buffer_context {
     // BF16 copies of F32 weights in this buffer, keyed by (offset, size); null when the values do not all fit BF16
     std::mutex bf16_copies_mutex;
     std::map<std::pair<size_t, size_t>, vk_buffer> bf16_copies;
+    // the f16 scale exponent of BF16 weights in this buffer, keyed by (offset, size); empty when f16 cannot hold them
+    std::map<std::pair<size_t, size_t>, std::optional<int32_t>> bf16_f16_exps;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),

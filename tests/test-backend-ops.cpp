@@ -23472,6 +23472,85 @@ struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
     bool expect_no_fusion() override { return has_counter && supported && !takes_wmma(); }
 };
 
+// BF16 values for test_mul_mat_bf16_f16: uniform, one value past the f16 range, or all of them below f16's smallest subnormal
+enum class bf16_f16_values { uniform, big, tiny };
+
+static std::string var_to_str(bf16_f16_values values) {
+    switch (values) {
+        case bf16_f16_values::uniform: return "uniform";
+        case bf16_f16_values::big:     return "big";
+        case bf16_f16_values::tiny:    return "tiny";
+    }
+    return "?";
+}
+
+// A BF16 weight that Vulkan reads as f16 on coopmat1 devices without bf16 coopmat, scaled by a power of two into the f16 range.
+// The weight sits in a weights buffer and is not a parameter; in_buffer=0 keeps it a graph tensor, which stays off the route.
+struct test_mul_mat_bf16_f16 : public test_mul_mat {
+    static constexpr float big_value = 1.0e6f;      // past f16's 65504
+    static constexpr uint32_t tiny_shift = 30;      // below f16's smallest subnormal (2^-24), squares still normal floats
+    static constexpr uint16_t bf16_exp_one = 0x80;  // one step of the BF16 exponent field
+    static constexpr uint16_t bf16_exp_bits = 0x7F80;
+    const bf16_f16_values values;
+    const bool in_buffer;
+    bool has_counter = false;
+    bool supported = false;
+
+    test_mul_mat_bf16_f16(int64_t m, int64_t n, int64_t k, bf16_f16_values values, bool in_buffer = true) :
+        test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, in_buffer),
+        values(values), in_buffer(in_buffer) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",values=" + var_to_str(values) + ",in_buffer=" + std::to_string(in_buffer);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        if (in_buffer) {
+            out->src[0]->flags &= ~GGML_TENSOR_FLAG_PARAM;
+        }
+        return out;
+    }
+
+    static uint16_t scale_down(uint16_t v) {
+        const uint16_t e = (v & bf16_exp_bits) / bf16_exp_one;
+        return e > tiny_shift ? (uint16_t) (v - tiny_shift * bf16_exp_one) : 0;
+    }
+
+    void init_weight(ggml_tensor * a) {
+        init_tensor_uniform(a);
+        std::vector<ggml_bf16_t> w(ggml_nelements(a));
+        ggml_backend_tensor_get(a, w.data(), 0, ggml_nbytes(a));
+        if (values == bf16_f16_values::big) {
+            w[w.size() / 2] = ggml_fp32_to_bf16(big_value);
+        } else if (values == bf16_f16_values::tiny) {
+            for (ggml_bf16_t & v : w) {
+                v.bits = scale_down(v.bits);
+            }
+        }
+        ggml_backend_tensor_set(a, w.data(), 0, ggml_nbytes(a));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_BF16) {
+                init_weight(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_bf16_f16_mm_count", "ggml_backend_vk_bf16_f16_mm_supported",
+                                    has_counter, supported);
+    }
+
+    bool expect_fusion() override { return has_counter && supported && in_buffer; }
+
+    bool expect_no_fusion() override { return has_counter && supported && !in_buffer; }
+};
+
 // Inkling 2's four dense Q8_0 prefill projections (M, K).
 static constexpr int64_t dense_q8_projections[][2] = {{3072, 2304}, {2304, 3072}, {1024, 2304}, {384, 2304}};
 
@@ -26043,6 +26122,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     add_dense_q8_projection_cases(test_cases, {33, 100, 512, 513, 2048});
+    // Qwen4-35B-A3B BF16 weights at prefill widths, an unaligned K tail, and the range edges of the f16 route
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {8192, 256}, {512, 2048}, {64, 2048}, {67, 200}}) {
+        for (int64_t n : {37, 512}) {
+            test_cases.emplace_back(new test_mul_mat_bf16_f16(m, n, k, bf16_f16_values::uniform));
+        }
+    }
+    for (auto values : {bf16_f16_values::big, bf16_f16_values::tiny}) {
+        test_cases.emplace_back(new test_mul_mat_bf16_f16(260, 512, 8192, values));
+        test_cases.emplace_back(new test_mul_mat_bf16_f16(67, 37, 200, values));
+    }
+    test_cases.emplace_back(new test_mul_mat_bf16_f16(260, 512, 8192, bf16_f16_values::uniform, false));
     // the WMMA tile's column bounds on the same projections: 16 stays off it, 17-31 take it on M 2048-8192, 32 on all four
     for (int64_t n : {16, 17, 24, 31, 32}) {
         for (const auto & [m, k] : dense_q8_projections) {
@@ -29228,6 +29318,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
+    }
+
+    // Qwen4-35B-A3B BF16 weights (hc ffn mixers, indexer q/k, ssm_beta_alpha), and F16 weights of the same shapes
+    for (int64_t n : {1, 8, 512}) {
+        for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {8192, 256}, {512, 2048}, {64, 2048}}) {
+            test_cases.emplace_back(new test_mul_mat_bf16_f16(m, n, k, bf16_f16_values::uniform));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1},
+                                                     {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
     }
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches

@@ -26,6 +26,7 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    int32_t a_exp; // BF16 A read as f16: A is scaled by 2^a_exp and the result by 2^-a_exp
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {

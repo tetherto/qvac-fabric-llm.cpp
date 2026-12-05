@@ -4136,6 +4136,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f16",      matmul_f16_cm1_len,      matmul_f16_cm1_data,      sizeof(vk_mat_mat_push_constants), 3);
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f16_f32",  matmul_f16_f32_cm1_len,  matmul_f16_f32_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
         }
+        // BF16 weights read as f16: measured on RADV RDNA3 (gfx1151), where it replaces the scalar BF16 fallback
+        if (device->coopmat_acc_f32_support && !device->coopmat_bf16_support && ggml_vk_is_radv_rdna3(device)) {
+            cm1_create({GGML_TYPE_BF16, GGML_TYPE_F16, false, false}, tc_mm, "matmul_bf16_f16", matmul_bf16_f16_cm1_len, matmul_bf16_f16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+        }
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
         if (device->coopmat_bf16_support) {
             cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", matmul_bf16_cm1_len, matmul_bf16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
@@ -8927,7 +8931,7 @@ void ggml_vk_matmul(
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, const vk_qclip_epilogue * qclip) {
+        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, const vk_qclip_epilogue * qclip, int32_t a_exp) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
     if (stream_k_groups != 0) {
         GGML_ASSERT(batch_stride_d == m * n);
@@ -8950,7 +8954,7 @@ void ggml_vk_matmul(
         vk_mat_mat_push_constants pc1 = {
             m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, padded_n,
             k_units_per_tile, work_units_per_group, groups_with_extra_unit,
-            0, 0, 0, 0, 0, 0, 0, 0
+            0, 0, 0, 0, 0, 0, 0, 0, a_exp
         };
         init_pushconst_fastdiv(pc1, blocks_m, blocks_n);
 
@@ -8992,7 +8996,7 @@ void ggml_vk_matmul(
 
                 vk_mat_mat_push_constants pc = {
                     m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, uint32_t(padded_n - n_base),
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a_exp
                 };
                 init_pushconst_fastdiv(pc);
                 if (qclip) {
@@ -9025,7 +9029,7 @@ void ggml_vk_matmul(
 
         vk_mat_mat_push_constants pc1 = {
             m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, padded_n,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a_exp
         };
         init_pushconst_fastdiv(pc1);
         // Make sure enough workgroups get assigned for split k to work
@@ -9818,7 +9822,7 @@ static void ggml_vk_matmul_tiling(ggml_backend_vk_context *ctx, vk_context& subc
         ggml_type a_type, ggml_type b_type, ggml_type d_type, const uint64_t tile_m, const uint64_t tile_n,
         vk_buffer& d_X, size_t x_buf_offset,
         vk_buffer& d_Y, size_t y_buf_offset,
-        vk_buffer& d_D, size_t d_buf_offset) {
+        vk_buffer& d_D, size_t d_buf_offset, int32_t a_exp) {
     VK_LOG_DEBUG("ggml_vk_matmul_tiling(ne00=" << ne00 << ", ne01=" << ne01 << ", ne10=" << ne10 << ", ne11=" << ne11
         << ", a_type=" << ggml_type_name(a_type) << ", b_type=" << ggml_type_name(b_type) << ", d_type=" << ggml_type_name(d_type) << ")");
 
@@ -9885,7 +9889,7 @@ static void ggml_vk_matmul_tiling(ggml_backend_vk_context *ctx, vk_context& subc
                 tile_stride_a_elems, tile_stride_b_elems, tile_stride_d_elems,
                 tile_stride_a_elems*mt, tile_stride_b_elems*nt, tile_stride_d_elems*nt,
                 1u, 0u, 1u, 1u, 1u, 1u, 1u, padded_n_tile,
-                tile_stride_b_bytes, tile_stride_d_bytes
+                tile_stride_b_bytes, tile_stride_d_bytes, nullptr, a_exp
             );
 
             // copy results back to dst buffer
@@ -9944,12 +9948,24 @@ struct vk_dense_b_route {
     const std::vector<vk_matmul_pipeline_pair> * wmma_map;
 };
 
+static std::optional<int32_t> ggml_vk_bf16_f16_exp(ggml_backend_vk_context * ctx, const ggml_tensor * w);
+
+// BF16 A reads as f16 against B converted to f16 once A's values are known to fit f16 after scaling; f16 B converted right
+// before the GEMM beat f32 B read in place in-model on gfx1151 (bf16 GEMMs of a Qwen4-35B-A3B ubatch 31.6 vs 38.1 ms)
+static ggml_type ggml_vk_bf16_b_type(ggml_backend_vk_context * ctx, const ggml_tensor * w, const ggml_tensor * b, ggml_prec prec) {
+    const bool f16_route = b->type == GGML_TYPE_F32 &&
+                           ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_BF16, GGML_TYPE_F16, prec) != nullptr &&
+                           ggml_vk_bf16_f16_exp(ctx, w).has_value();
+    return f16_route ? GGML_TYPE_F16 : GGML_TYPE_BF16;
+}
+
 static vk_dense_b_route ggml_vk_dense_b_route(ggml_backend_vk_context * ctx, const ggml_tensor * w, const ggml_tensor * b,
                                               const ggml_tensor * dst, ggml_type f16_type, bool x_non_contig, bool glu_pair) {
     const bool f16coopmat = ggml_vk_dense_f16coopmat_route(ctx->device, w->type, w->ne[1], b->ne[1], b->ne[0], glu_pair);
     const bool quantize = ggml_vk_can_quantize_y(ctx, b, dst, x_non_contig) && !f16coopmat;
     const bool prefer_f16 = (ctx->device->coopmat_support || ctx->device->coopmat2) && ggml_is_quantized(w->type) && b->type == GGML_TYPE_F32;
-    const auto type = ggml_vk_mul_mat_b_type(ctx, w->type, b, f16_type, ggml_prec_get_acc(dst), false, quantize, prefer_f16);
+    const auto type = w->type == GGML_TYPE_BF16 ? ggml_vk_bf16_b_type(ctx, w, b, ggml_prec_get_acc(dst)) :
+        ggml_vk_mul_mat_b_type(ctx, w->type, b, f16_type, ggml_prec_get_acc(dst), false, quantize, prefer_f16);
     const auto * map = type == GGML_TYPE_Q8_1 && !glu_pair ? ggml_vk_dense_q8_0_wmma_map(ctx->device, w, b) : nullptr;
     return {map ? GGML_TYPE_F16 : type, map};
 }
@@ -10085,6 +10101,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     GGML_ASSERT(mmp_map != nullptr);
 
+    const bool bf16_as_f16 = mmp_type_a == GGML_TYPE_BF16 && mmp_type_b == GGML_TYPE_F16;
+    const std::optional<int32_t> bf16_a_exp = bf16_as_f16 ? ggml_vk_bf16_f16_exp(ctx, src0) : std::nullopt;
+    GGML_ASSERT(!bf16_as_f16 || bf16_a_exp.has_value());
+    const int32_t a_exp = bf16_a_exp.value_or(0);
+
     const std::vector<vk_matmul_pipeline_pair> * regular_mmp_map = mmp_map;
     bool use_stream_k = ctx->device->coopmat2 && !ctx->device->disable_stream_k && !disable_split_k && !full_f32 &&
                         split_k_override == 0 && src0_override == nullptr && dst_override == nullptr && !ggml_is_tbq(src0->type);
@@ -10124,6 +10145,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
     if (wmma_map != nullptr && mmp_map == wmma_map) {
         ctx->dense_q8_0_wmma_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (bf16_as_f16) {
+        ctx->bf16_f16_mm_count.fetch_add(1, std::memory_order_relaxed);
     }
 
     constexpr uint32_t convrot_small_split_k = 2;
@@ -10420,7 +10444,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ctx, subctx, pipeline,
             ne00, ne01, ne10, ne11, ne20,
             a_type, b_type, d_type, tile_m, tile_n,
-            d_X, x_buf_offset, d_Y, y_buf_offset, d_D, d_buf_offset
+            d_X, x_buf_offset, d_Y, y_buf_offset, d_D, d_buf_offset, a_exp
         );
     } else {
         ggml_vk_matmul(
@@ -10431,7 +10455,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ne01, ne11, ne10,
             ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
             split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-            b_col_bytes, (uint64_t)dst->nb[1], qclip.out ? &qclip : nullptr
+            b_col_bytes, (uint64_t)dst->nb[1], qclip.out ? &qclip : nullptr, a_exp
         );  // NOLINT
 
         // TBQ3_0 / TBQ4_0 QJL (Stage 2) correction pass.
@@ -17700,6 +17724,69 @@ static void ggml_vk_drop_bf16_copies(ggml_backend_buffer_t buffer) {
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
     std::lock_guard<std::mutex> guard(buf_ctx->bf16_copies_mutex);
     buf_ctx->bf16_copies.clear();
+    buf_ctx->bf16_f16_exps.clear();
+}
+
+static constexpr uint32_t vk_bf16_exp_shift     = 7;
+static constexpr uint32_t vk_bf16_exp_mask      = 0xFFu;
+static constexpr int32_t  vk_f16_top_binade     = 142;  // biased exponent of 2^15, the top f16 binade
+static constexpr int32_t  vk_f32_max_scale_exp  = 126;  // 2^-a_exp stays a normal float
+
+// a BF16 weight the host does not write while graphs run, so its values are checked once
+static bool ggml_vk_bf16_f16_eligible(const ggml_backend_vk_context * ctx, const ggml_tensor * w) {
+    return w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) && w->buffer != nullptr && ggml_backend_buffer_is_vk(w->buffer) &&
+           ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           (w->flags & GGML_TENSOR_FLAG_PARAM) == 0 && !ggml_vk_bf16_write_pending(ctx, w->buffer);
+}
+
+// the largest biased exponent of the values, or -1 when one is infinite or NaN
+static int32_t ggml_vk_bf16_max_exp(const std::vector<uint16_t> & values) {
+    uint32_t max_exp = 0;
+    for (const uint16_t v : values) {
+        const uint32_t e = (v >> vk_bf16_exp_shift) & vk_bf16_exp_mask;
+        if (e == vk_bf16_exp_mask) {
+            return -1;
+        }
+        max_exp = std::max(max_exp, e);
+    }
+    return (int32_t) max_exp;
+}
+
+// the 2^a_exp that moves the largest value into the top f16 binade: no value overflows f16, and only values 2^29 below the
+// largest lose bits; empty for non-finite values or a largest value too small to scale back as a normal float
+static std::optional<int32_t> ggml_vk_bf16_f16_scale_exp(const std::vector<uint16_t> & values) {
+    const int32_t max_exp = ggml_vk_bf16_max_exp(values);
+    const int32_t a_exp = vk_f16_top_binade - max_exp;
+    if (max_exp <= 0 || a_exp > vk_f32_max_scale_exp) {
+        return std::nullopt;
+    }
+    return a_exp;
+}
+
+static std::optional<int32_t> ggml_vk_read_bf16_f16_exp(ggml_backend_vk_buffer_context * buf, const std::pair<size_t, size_t> & range) {
+    std::vector<uint16_t> values(range.second / sizeof(uint16_t));
+    ggml_vk_buffer_read(buf->dev_buffer, range.first, values.data(), range.second);
+    return ggml_vk_bf16_f16_scale_exp(values);
+}
+
+// the f16 scale exponent of a BF16 weight, read from its values on first use and kept with its buffer until a write
+static std::optional<int32_t> ggml_vk_bf16_f16_exp(ggml_backend_vk_context * ctx, const ggml_tensor * w) {
+    if (!ggml_vk_bf16_f16_eligible(ctx, w)) {
+        return std::nullopt;
+    }
+    auto * buf = (ggml_backend_vk_buffer_context *) w->buffer->context;
+    const std::pair<size_t, size_t> range { vk_tensor_offset(w) + w->view_offs, ggml_nbytes(w) };
+    {
+        std::lock_guard<std::mutex> guard(buf->bf16_copies_mutex);
+        const auto it = buf->bf16_f16_exps.find(range);
+        if (it != buf->bf16_f16_exps.end()) {
+            return it->second;
+        }
+    }
+    const std::optional<int32_t> a_exp = ggml_vk_read_bf16_f16_exp(buf, range);
+    std::lock_guard<std::mutex> guard(buf->bf16_copies_mutex);
+    buf->bf16_f16_exps[range] = a_exp;
+    return a_exp;
 }
 
 // a write into buffer queued on ctx: the copies go now, and new ones wait until ctx has synchronized
@@ -30496,6 +30583,19 @@ static uint64_t ggml_backend_vk_dense_q8_0_wmma_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_wmma_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_bf16_f16_mm_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->bf16_f16_mm_count.load(std::memory_order_relaxed);
+}
+
+// whether the device reads BF16 weights as f16 on coopmat1
+static bool ggml_backend_vk_bf16_f16_mm_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    const auto it = device->pipeline_matmul.find({ GGML_TYPE_BF16, GGML_TYPE_F16, false, false });
+    return it != device->pipeline_matmul.end() && !it->second.empty();
+}
+
 // whether the device has the dense Q8_0 WMMA tile (GGML_VK_Q8_0_WMMA=0 turns it off)
 static bool ggml_backend_vk_dense_q8_0_wmma_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
@@ -31118,6 +31218,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_supported") == 0) {
         return (void *) ggml_backend_vk_dense_q8_0_wmma_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_bf16_f16_mm_count") == 0) {
+        return (void *) ggml_backend_vk_bf16_f16_mm_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_bf16_f16_mm_supported") == 0) {
+        return (void *) ggml_backend_vk_bf16_f16_mm_supported;
     }
     if (strcmp(name, "ggml_backend_vk_gate_mul_mat_fusion_count") == 0 || strcmp(name, "ggml_backend_vk_gate_b_prep_count") == 0) {
         return (void *) ggml_backend_vk_gate_mul_mat_fusion_count;
