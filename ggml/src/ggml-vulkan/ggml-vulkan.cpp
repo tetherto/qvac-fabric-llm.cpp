@@ -2738,11 +2738,14 @@ static bool ggml_vk_mmid_wmma_device(const vk_device & device) {
 // A shorter K cannot amortise the conversion of B to f16; a narrower N stays on int8 MMQ or the mat-vec shaders.
 static constexpr uint64_t dense_f16coopmat_min_k = 1024;
 static constexpr uint64_t dense_f16coopmat_min_n = 32;
-// on gfx1151 int8 MMQ beats the dense Q8_0 WMMA tile beyond 64 row tiles at any width (80-136 tiles at 512-2047 columns);
-// below 32 columns the tile wins only from 17 columns and 16 row tiles, as fewer leave MMQ's K split ahead
+// below 32 columns the dense Q8_0 WMMA tile beats int8 MMQ only from 17 columns and 16 row tiles, as fewer leave MMQ's
+// K split ahead; walking the column tiles of each weight tile first keeps it ahead up to 128 row tiles (gfx1151, Qwen4
+// 12288 x 512 x 2048: 31.1 -> 23.5 ms)
 static constexpr uint64_t dense_q8_0_wmma_min_n = 17;
 static constexpr uint64_t dense_q8_0_wmma_narrow_min_m = 2048;
-static constexpr uint64_t dense_q8_0_wmma_max_m = 8192;
+static constexpr uint64_t dense_q8_0_wmma_max_m = 16384;
+// the tile beats int8 MMQ from a shorter K than the f16 coopmat route (gfx1151, Qwen4 8192 x 512 x 256: 11.1 -> 8.5 ms)
+static constexpr uint64_t dense_q8_0_wmma_min_k = 256;
 
 static bool ggml_vk_dense_q8_0_wmma_columns_ok(uint64_t m, uint64_t n) {
     if (m > dense_q8_0_wmma_max_m) {
@@ -9936,9 +9939,10 @@ static bool ggml_vk_can_quantize_y(const ggml_backend_vk_context * ctx, const gg
 
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_dense_q8_0_wmma_map(
         const vk_device & device, const ggml_tensor * a, const ggml_tensor * b) {
+    // a ragged last row tile is bounds-checked, but a projection under one whole tile stays on MMQ
     if (a->type != GGML_TYPE_Q8_0 || !ggml_vk_dense_q8_0_wmma_enabled() ||
-        a->ne[1] % wmma_tile_m != 0 || a->ne[0] % wmma_k_step != 0 ||
-        uint64_t(a->ne[0]) < dense_f16coopmat_min_k || !ggml_vk_dense_q8_0_wmma_columns_ok(a->ne[1], b->ne[1])) {
+        a->ne[1] < wmma_tile_m || a->ne[0] % wmma_k_step != 0 ||
+        uint64_t(a->ne[0]) < dense_q8_0_wmma_min_k || !ggml_vk_dense_q8_0_wmma_columns_ok(a->ne[1], b->ne[1])) {
         return nullptr;
     }
     const auto it = device->pipeline_matmul.find(dense_q8_0_wmma_key);

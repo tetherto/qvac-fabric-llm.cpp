@@ -23857,12 +23857,16 @@ static void add_mul_mat_row_trim_cases(std::vector<std::unique_ptr<test_case>> &
     cases.emplace_back(new test_mul_mat_row_trim(GGML_TYPE_Q8_0, 56, "wmma", 1024));
 }
 
-// A dense Q8_0 projection that the Vulkan WMMA tile takes up to 8192 rows: from 32 columns, and from 17 when M is 2048 or more.
+// A dense Q8_0 projection that the Vulkan WMMA tile takes from one 128-row tile (a ragged last tile included) up to
+// 16384 rows and from K 256: from 32 columns, and from 17 when M is 2048 or more.
 struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
     static constexpr int64_t wmma_min_n = 17;
     static constexpr int64_t wmma_wide_n = 32;
     static constexpr int64_t wmma_narrow_min_m = 2048;
-    static constexpr int64_t wmma_max_m = 8192;
+    static constexpr int64_t wmma_min_m = 128;
+    static constexpr int64_t wmma_max_m = 16384;
+    static constexpr int64_t wmma_min_k = 256;
+    static constexpr int64_t wmma_k_step = 64;
     bool has_counter = false;
     bool supported = false;
 
@@ -23877,7 +23881,8 @@ struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
     }
 
     bool takes_wmma() const {
-        return m <= wmma_max_m && (n >= wmma_wide_n || (n >= wmma_min_n && m >= wmma_narrow_min_m));
+        return m >= wmma_min_m && m <= wmma_max_m && k >= wmma_min_k && k % wmma_k_step == 0 &&
+               (n >= wmma_wide_n || (n >= wmma_min_n && m >= wmma_narrow_min_m));
     }
 
     bool expect_fusion() override { return has_counter && supported && takes_wmma(); }
@@ -26572,15 +26577,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     add_dense_q8_producer_wave_cases(test_cases);
-    // the M bounds: 15 row tiles stay on MMQ below 32 columns and 65 at every width; 16 and 64 take the tile
-    for (int64_t m : {1920, 2048, 8192, 8320}) {
+    // the M bounds: 15 row tiles stay on MMQ below 32 columns and 129 at every width; 16 and 128 take the tile, and a
+    // ragged M from one whole tile
+    for (int64_t m : {127, 260, 1920, 2048, 2100, 16384, 16512}) {
         for (int64_t n : {17, 31, 32, 512}) {
             test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(m, n, 2304));
         }
     }
-    // Change only K or M from the 384 x 2304 projection: either tail must leave the dense WMMA tile for int8 MMQ.
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 384, 33, 2336, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 385, 33, 2304, {1, 1}, {1, 1}));
+    // the K bound, and the Qwen4-35B-A3B projections the wider bounds bring onto the tile
+    for (int64_t k : {192, 256}) {
+        test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(8192, 512, k));
+    }
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{12288, 2048}, {8192, 256}, {260, 8192}}) {
+        for (int64_t n : {37, 512}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(m, n, k));
+        }
+    }
+    // Change only K or M from the 384 x 2304 projection: a K tail leaves the dense WMMA tile, a ragged M takes it.
+    test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(384, 33, 2336));
+    test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(385, 33, 2304));
 
     // f16-B register-prefetch coopmat matmul (Vulkan RADV RDNA3, K >= 1024 and N >= 32): whole tiles, ragged M and N tiles
     // (non-prefetch loop), a batch with an odd superblock count per row, and a narrow shape split along k. On 40 CUs the
