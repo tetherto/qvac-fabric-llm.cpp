@@ -736,7 +736,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
     if (coopmat && fp16 && !f16acc && (matmul_id_type == MatMulIdType::NONE || matmul_id_type == MatMulIdType::SUBGROUP)) {
         // type, LOAD_VEC_A
         const std::vector<std::pair<std::string, std::string>> dense_types = {{"q4_k", "4"}, {"q5_k", "4"}, {"q6_k", "8"}, {"iq4_xs", "8"}};
-        const std::vector<std::pair<std::string, std::string>> mmid_types = {{"nvfp4", "16"}, {"q8_0", "8"}};
+        const std::vector<std::pair<std::string, std::string>> mmid_types = {{"nvfp4", "16"}, {"q8_0", "8"}, {"q4_k", "4"}};
         for (const auto & [t, lva] : matmul_id_type == MatMulIdType::NONE ? dense_types : mmid_types) {
             const std::map<std::string, std::string> float_type_dict = {
                 {"FLOAT_TYPE",   FLOAT_TYPE(1, t)},
@@ -745,8 +745,8 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
                 {"FLOAT_TYPEV8", FLOAT_TYPE(8, t)},
             };
             string_to_spv(shader_name + "_" + t + "_f16_pf", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{"DATA_A_" + to_uppercase(t), "1"}, {"MM_PREFETCH", "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
-            // RADV GFX11 MUL_MAT_ID GEMM with activations in WMMA registers
-            if (matmul_id_type == MatMulIdType::SUBGROUP) {
+            // RADV GFX11 MUL_MAT_ID GEMM with activations in WMMA registers (mul_mm_id_wmma.comp decodes NVFP4 and Q8_0)
+            if (matmul_id_type == MatMulIdType::SUBGROUP && t != "q4_k") {
                 const auto wmma_defs = merge_maps(base_dict, {{"DATA_A_" + to_uppercase(t), "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV2", "f16vec2"}, {"FLOAT_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}});
                 const std::string name = "matmul_id_" + t + "_f16_wmma";
                 string_to_spv(name + "_situ", "mul_mm_id_wmma.comp", merge_maps(wmma_defs, {{"MMID_SITU", "1"}}), fp16, coopmat, coopmat2, f16acc);

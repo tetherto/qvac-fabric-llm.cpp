@@ -2627,7 +2627,7 @@ static bool ggml_vk_mmid_prefetch_enabled(const vk_device & device) {
 }
 
 static bool ggml_vk_mmid_prefetch_type(ggml_type type) {
-    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0;
+    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K;
 }
 
 // Dense Q8_0 and expert NVFP4 register-B tiles share the same GFX11 wave and workgroup layout.
@@ -4402,6 +4402,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 sizeof(vk_mat_mat_id_push_constants), mul_mat_id_mmq_cm1_param_count, cm1_spec, false, true, 0, true, true);
             create_mm_pipelines({GGML_TYPE_Q8_0, GGML_TYPE_F16, true, false, false, true}, tc_mmid_pf, "matmul_id_subgroup_q8_0_f16_pf",
                                 matmul_id_subgroup_q8_0_f16_pf_cm1_len, matmul_id_subgroup_q8_0_f16_pf_cm1_data,
+                                sizeof(vk_mat_mat_id_push_constants), mul_mat_id_mmq_cm1_param_count, cm1_spec, false, true, 0, true, true);
+            // Q4_K experts up to 32 rows: four 32x16 waves on 64 weight rows, so up to 16 rows leave only two waves without
+            // WMMAs (gfx1151 Qwen4-35B-A3B experts in-model, 16 rows: 0.83x / 0.92x of int8 MMQ for gate / down)
+            const vk_tile_config tile_q4_k = {{ 128, 64, 32, bk, 32, 16, 2, 16, 16, 16, wave32 }, { 64, 32, 1 }, align};
+            const std::vector<vk_tile_config> tc_mmid_pf_q4_k = { tile_q4_k, tile_64 };
+            create_mm_pipelines({GGML_TYPE_Q4_K, GGML_TYPE_F16, true, false, false, true}, tc_mmid_pf_q4_k, "matmul_id_subgroup_q4_k_f16_pf",
+                                matmul_id_subgroup_q4_k_f16_pf_cm1_len, matmul_id_subgroup_q4_k_f16_pf_cm1_data,
                                 sizeof(vk_mat_mat_id_push_constants), mul_mat_id_mmq_cm1_param_count, cm1_spec, false, true, 0, true, true);
             if (ggml_vk_mmid_wmma_device(device)) {
                 const auto create_wmma = [&](ggml_type type, bool situ, const char * name, size_t len, const void * data) {
@@ -9228,6 +9235,10 @@ static constexpr uint64_t mmid_prefetch_min_k = 1152;
 static constexpr uint64_t mmid_prefetch_max_k = 2304;
 static constexpr uint32_t mmid_prefetch_min_rows_per_expert = 32;
 static constexpr uint32_t mmid_prefetch_max_rows_per_expert = 128;
+// Q4_K beat int8 MMQ at every measured mean width from 1 to 64 rows per expert (gfx1151, 0.72-0.93x at m 512-2048, k 512-2048)
+static constexpr uint32_t mmid_prefetch_q4_k_max_rows_per_expert = 64;
+// the Q4_K tiles decode scales for whole tile rows without an M bound, so experts need whole rows of the 128-row tile
+static constexpr uint32_t mmid_prefetch_q4_k_row_align = 128;
 
 static bool ggml_vk_mmid_prefetch_shape(const ggml_tensor * src0) {
     return (uint64_t) src0->ne[1] >= mmid_prefetch_min_m &&
@@ -9257,11 +9268,18 @@ static vk_mmid_route ggml_vk_mmid_prefetch_route(const ggml_backend_vk_context *
     const ggml_tensor * src0 = mmid->src[0];
     const ggml_tensor * ids  = mmid->src[2];
     if (!ggml_vk_mmid_prefetch_enabled(ctx->device) || !ggml_vk_mmid_prefetch_type(src0->type) ||
-        !ggml_vk_mmid_prefetch_shape(src0) || !ggml_vk_dim01_contiguous(src0) ||
+        !ggml_vk_dim01_contiguous(src0) ||
         !ggml_vk_mmid_can_quantize_y(ctx, mmid) || !ggml_vk_get_mmid_prefetch_pipeline_map(ctx->device, src0->type)) {
         return vk_mmid_route::none;
     }
     const uint32_t rows = ggml_vk_mul_mat_id_rows_per_expert(src0->ne[2], ids->ne[0], ids->ne[1]);
+    if (src0->type == GGML_TYPE_Q4_K) {
+        const bool whole_rows = src0->ne[1] % mmid_prefetch_q4_k_row_align == 0;
+        return whole_rows && rows <= mmid_prefetch_q4_k_max_rows_per_expert ? vk_mmid_route::register_prefetch : vk_mmid_route::none;
+    }
+    if (!ggml_vk_mmid_prefetch_shape(src0)) {
+        return vk_mmid_route::none;
+    }
     if (rows >= mmid_wmma_min_rows_per_expert && ggml_vk_mmid_wmma_shape(ctx->device, src0)) {
         return vk_mmid_route::wmma;
     }

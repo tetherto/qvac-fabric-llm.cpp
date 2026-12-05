@@ -14146,6 +14146,25 @@ struct test_mul_mat_id_ragged : public test_mul_mat_id {
     }
 };
 
+// Every token sends its first route to expert 0 and spreads the second over the others: one multi-tile expert among
+// experts with a few rows each.
+struct test_mul_mat_id_skewed : public test_mul_mat_id {
+    test_mul_mat_id_skewed(ggml_type type, int n_mats, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat_id(type, GGML_TYPE_F32, n_mats, 2, false, m, n, k) {}
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",skewed=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
+        std::vector<int32_t> data(ggml_nelements(ids));
+        for (int64_t t = 0; t < ids->ne[1]; t++) {
+            data[t * ids->ne[0] + 1] = 1 + int32_t(t % (n_mats - 1));
+        }
+        ggml_backend_tensor_set(ids, data.data(), 0, ggml_nbytes(ids));
+    }
+    void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
+};
+
 // NVFP4 decode checked exactly: every nibble value under a different legal UE4M3 scale per 16-value group, and F32
 // one-hot activations Q8_0 holds exactly. Products carry up to 13 significant bits: exact only with F32 accumulation
 static constexpr float nvfp4_onehot_amplitude = 127.0f;
@@ -26589,6 +26608,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 4, false, 2304, 512, 1152, 2432), taken));
     }
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id_fusion(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, 1024, 2304, 1, true), taken));
+    // Q4_K register prefetch up to 64 rows per expert: Qwen4-35B-A3B gate/up (broadcast B) and router-weighted down at a
+    // prompt tail and a full ubatch, a skewed load, the 64-row tile; 65 rows and experts of 960 rows stay on int8 MMQ
+    for (int n : {100, 512}) {
+        test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true, 512, n, 2048), taken));
+        test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id_fusion(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512, 1, true), taken));
+    }
+    test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id_skewed(GGML_TYPE_Q4_K, 16, 512, 64, 2048), taken));
+    test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 512, 2048), taken));
+    test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 520, 2048),
+                                                mmid_prefetch_check::not_taken));
+    test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 960, 512, 2048),
+                                                mmid_prefetch_check::not_taken));
     for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_Q8_0}) {
         add_mmid_wmma_cases(test_cases, type);
     }
@@ -29541,6 +29572,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, bs, k));
             }
         }
+    }
+
+    // Qwen4-35B-A3B experts (256 experts, 8 used, ffn 512): gate/up (broadcast B, k 2048) and down (k 512)
+    for (int bs : {16, 32, 64, 192, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true, 512, bs, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512));
     }
 
     // Inkling 2 Mini experts: gate + up (k 2304) and down (k 1152)
