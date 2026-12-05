@@ -4922,6 +4922,12 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         return 0;
     }
 
+    // a prompt batch over a cache of up to 3x the selection runs faster on the tiled kernels over the whole masked
+    // cache: they do up to 3x the work, at several times the throughput of the vec kernels (M3 Ultra, QSA prefill)
+    if (op->src[0]->ne[1] > 32 && op->src[1]->ne[1] <= 3*(int64_t) n_kv_max) {
+        return 0;
+    }
+
     return std::min<int32_t>(n_kv_max, op->src[3]->ne[0]);
 }
 
@@ -5142,11 +5148,17 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 }
 
 // grouping the heads pays off when the K/V reads dominate: a single tile of query rows over an F16 cache
-// the sparse index lists live past a head's shared memory, so they rule it out
+// with sparse indices, for a prompt batch: each query row gathers its own scattered K/V rows, which the grouped heads
+// then read while they are cached. a few query rows split their lists over workgroups and simdgroups instead, which
+// the grouping would undo (GGML_METAL_FA_SPARSE_GROUP=0 turns this off)
 // with kv_rows, only for a single slice: concurrent sequences decode into interleaved cells, and scattered row lists run faster without grouping
 static bool ggml_metal_op_flash_attn_ext_vec_can_group_heads(const ggml_tensor * op, bool use_sparse, bool has_rows, int nqptg) {
-    return !use_sparse && (!has_rows || op->src[0]->ne[3] == 1) &&
-        op->src[0]->ne[1] <= nqptg &&
+    static const bool sparse_group_env = !getenv("GGML_METAL_FA_SPARSE_GROUP") || atoi(getenv("GGML_METAL_FA_SPARSE_GROUP")) != 0;
+    if (use_sparse && !sparse_group_env) {
+        return false;
+    }
+    return (!has_rows || op->src[0]->ne[3] == 1) &&
+        (use_sparse ? op->src[0]->ne[1] > 32 : op->src[0]->ne[1] <= nqptg) &&
         op->src[1]->type == GGML_TYPE_F16 &&
         op->src[2]->type == GGML_TYPE_F16;
 }
