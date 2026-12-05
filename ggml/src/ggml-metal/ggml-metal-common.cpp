@@ -1,4 +1,5 @@
 #include "ggml-metal-common.h"
+#include "ggml-metal-impl.h"
 #include "ggml-metal-fusion.h"
 
 #include "ggml.h"
@@ -209,6 +210,28 @@ int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
 
 // MUL_MAT_ID on the matrix units grouped by expert (kernel_mul_mm_id_grp), for the devices with has_tensor_mmid: iq4_nl, at
 // most 256 (token, slot) pairs, fewer tokens than mul_mm_id takes
+// the grouped matrix-unit kernel over the expert-sorted list of kernel_mul_mm_id_map0: only the active (expert, 16-pair)
+// tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
+// expert to 32 tokens
+bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+
+    const int64_t ne21 = ids->ne[1]; // n_tokens
+
+    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL ||
+        ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+          src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
+
+    return type_ok &&
+        src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
+        src0->ne[2] <= 1024 && ne21 >= GGML_METAL_MMID_SRT_MIN && ne21 <= GGML_METAL_MMID_SRT_MAX &&
+        ids->nb[0] == sizeof(int32_t) &&
+        src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
+        op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
+}
+
 bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -222,9 +245,13 @@ bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
     // used) from 6 tokens
     const bool shared = 8*ne20*ne21 >= 3*src0->ne[2];
 
-    // q8_0 loads twice the quant bytes per value of a lane, which on an M5 Ultra made its experts slower than on the
-    // few-row MMA kernels
-    return src0->type == GGML_TYPE_IQ4_NL &&
+    // iq4_nl, and the K-quants and iq4_xs (K steps of 32 inside 256-value super-blocks); q8_0 loads twice the quant bytes
+    // per value of a lane, which on an M5 Ultra made its experts slower than on the few-row MMA kernels
+    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL ||
+        ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+          src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
+
+    return type_ok &&
         src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
         ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX && !ggml_metal_op_mul_mat_id_use_mm(op, true) &&
         ids->nb[0] == sizeof(int32_t) &&

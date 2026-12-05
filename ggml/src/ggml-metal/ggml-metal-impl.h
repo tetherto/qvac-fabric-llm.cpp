@@ -107,6 +107,10 @@
 #define N_R0_IQ3_S_SPLIT 8
 
 #define N_R0_IQ4_NL 2
+// token range of the sorted grouped MUL_MAT_ID (ggml_metal_op_mul_mat_id_use_srt) and its entries per tile
+#define GGML_METAL_MMID_SRT_MIN   16
+#define GGML_METAL_MMID_SRT_MAX   1024
+#define GGML_METAL_MMID_SRT_NTILE 16
 #define N_SG_IQ4_NL 2
 
 #define N_R0_IQ4_XS 2

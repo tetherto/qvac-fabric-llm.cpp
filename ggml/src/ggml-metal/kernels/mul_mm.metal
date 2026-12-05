@@ -10,6 +10,10 @@ constant short FC_mul_mm_r3    [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 constant short FC_mul_mm_nsplit [[function_constant(FC_MUL_MM + 8)]];
 
+// kernel_mul_mm_id_map0: entries per tile of the list (32 for kernel_mul_mm_id, 16 for the sorted grouped kernel)
+constant short FC_mul_mm_id_map0_ntile_v [[function_constant(FC_MUL_MM + 6)]];
+constant short FC_mul_mm_id_map0_ntile = is_function_constant_defined(FC_mul_mm_id_map0_ntile_v) ? FC_mul_mm_id_map0_ntile_v : 32;
+
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
 template<
@@ -429,7 +433,7 @@ kernel void kernel_mul_mm_id_map0(
     // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
     // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
     if (tpitg == 0) {
-        constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+        const uint32_t NTILE = FC_mul_mm_id_map0_ntile; // NR1 of kernel_mul_mm_id, or NC of the sorted grouped kernel
 
         uint32_t base = 0;
         uint32_t tile = 0;
@@ -542,6 +546,7 @@ typedef decltype(kernel_mul_mm_id_map0<1>) kernel_mul_mm_id_map0_t;
 
 template [[host_name("kernel_mul_mm_id_map0_ne20_1" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<1>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_2" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<2>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_3" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<3>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_4" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<4>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_5" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<5>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_6" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<6>;
@@ -1088,7 +1093,8 @@ struct mmid_mm_iq4_nl {
         ushort q1;
     };
 
-    static raw load(device const uchar * blk, short kb) {
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 18*ib;
         raw r;
         r.d  = *((device const half   *) (blk));
         r.q0 = *((device const ushort *) (blk + 2 + kb));
@@ -1107,13 +1113,152 @@ struct mmid_mm_iq4_nl {
     }
 };
 
-template<typename Q>
+// the K-quants and iq4_xs: K step ib is the 32 values j = ib%8 of super-block ib/8 (256 values), and load gives a lane
+// the scale of its values kb + e and 16 + kb + e of that step and their quants, one byte each, in qlo and qhi
+
+// q4_K: x = d*sc*q - dmin*m, sub-block j's 6-bit sc and m packed in scales[12]; its values are the nibbles j%2 of bytes
+// 32*(j/2) .. 32*(j/2) + 31 of qs
+static inline uchar2 mmid_mm_scale_min_k4(device const uchar * q, short j) {
+    return j < 4 ? uchar2(q[j] & 63, q[j + 4] & 63)
+                 : uchar2((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+}
+
+struct mmid_mm_q4_K {
+    enum { lut = 0 };
+
+    struct raw {
+        float dl;
+        float ml;
+        uint  qlo;
+        uint  qhi;
+    };
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 144*(ib/8);
+        const short j = ib%8;
+        const uchar2 sm = mmid_mm_scale_min_k4(blk + 4, j);
+        device const uchar * qs = blk + 16 + 32*(j/2);
+        const short sh = 4*(j%2);
+        raw r;
+        r.dl  = (float) *((device const half *) (blk))*sm.x;
+        r.ml  = (float) *((device const half *) (blk + 2))*sm.y;
+        r.qlo = (*((device const uint *) (qs + kb))      >> sh) & 0x0F0F0F0F;
+        r.qhi = (*((device const uint *) (qs + 16 + kb)) >> sh) & 0x0F0F0F0F;
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, thread half4 & lo, thread half4 & hi) {
+        FOR_UNROLL (short e = 0; e < 4; ++e) {
+            lo[e] = (half) (r.dl*(float) ((r.qlo >> 8*e) & 0xFF) - r.ml);
+            hi[e] = (half) (r.dl*(float) ((r.qhi >> 8*e) & 0xFF) - r.ml);
+        }
+    }
+};
+
+// q5_K: as q4_K with a fifth bit, bit j of qh[32] byte i for value i of sub-block j
+struct mmid_mm_q5_K {
+    enum { lut = 0 };
+
+    using raw = mmid_mm_q4_K::raw;
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 176*(ib/8);
+        const short j = ib%8;
+        const uchar2 sm = mmid_mm_scale_min_k4(blk + 4, j);
+        device const uchar * qh = blk + 16;
+        device const uchar * qs = blk + 48 + 32*(j/2);
+        const short sh = 4*(j%2);
+        raw r;
+        r.dl  = (float) *((device const half *) (blk))*sm.x;
+        r.ml  = (float) *((device const half *) (blk + 2))*sm.y;
+        r.qlo = ((*((device const uint *) (qs + kb))      >> sh) & 0x0F0F0F0F) | (((*((device const uint *) (qh + kb))      >> j) & 0x01010101) << 4);
+        r.qhi = ((*((device const uint *) (qs + 16 + kb)) >> sh) & 0x0F0F0F0F) | (((*((device const uint *) (qh + 16 + kb)) >> j) & 0x01010101) << 4);
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, thread half4 & lo, thread half4 & hi) {
+        mmid_mm_q4_K::decode(r, tab, lo, hi);
+    }
+};
+
+// q6_K: x = d*sc*(q - 32), 16 int8 scales of 16 values; sub-block j = 4*n + i (n the 128-value half) takes ql bytes
+// 64*n + 32*(i%2) + l (nibble i/2), qh bytes 32*n + l (bits 2*i), and scales 8*n + 2*i (l < 16) and 8*n + 2*i + 1. A
+// block is 210 bytes, so the loads are 2-byte ones
+struct mmid_mm_q6_K {
+    enum { lut = 0 };
+
+    struct raw {
+        float dlo;
+        float dhi;
+        uint  qlo;
+        uint  qhi;
+    };
+
+    static uint ld2x2(device const uchar * p) {
+        return (uint) *((device const ushort *) p) | ((uint) *((device const ushort *) (p + 2)) << 16);
+    }
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 210*(ib/8);
+        const short j = ib%8;
+        const short n = j/4;
+        const short i = j%4;
+        device const uchar * ql = blk + 64*n + 32*(i%2);
+        device const uchar * qh = blk + 128 + 32*n;
+        device const char  * sc = (device const char *) (blk + 192 + 8*n + 2*i);
+        const float d = (float) *((device const half *) (blk + 208));
+        const short sl = 4*(i/2);
+        const short sh = 2*i;
+        raw r;
+        r.dlo = d*sc[0];
+        r.dhi = d*sc[1];
+        r.qlo = ((ld2x2(ql + kb)      >> sl) & 0x0F0F0F0F) | (((ld2x2(qh + kb)      >> sh) & 0x03030303) << 4);
+        r.qhi = ((ld2x2(ql + 16 + kb) >> sl) & 0x0F0F0F0F) | (((ld2x2(qh + 16 + kb) >> sh) & 0x03030303) << 4);
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, thread half4 & lo, thread half4 & hi) {
+        FOR_UNROLL (short e = 0; e < 4; ++e) {
+            lo[e] = (half) (r.dlo*(float) ((int) ((r.qlo >> 8*e) & 0xFF) - 32));
+            hi[e] = (half) (r.dhi*(float) ((int) ((r.qhi >> 8*e) & 0xFF) - 32));
+        }
+    }
+};
+
+// iq4_xs: the iq4_nl values with the scale d*(ls - 32) of sub-block j (6 bits in scales_l and scales_h); value i and
+// 16 + i of sub-block j are the low and high nibbles of qs byte 16*j + i
+struct mmid_mm_iq4_xs {
+    enum { lut = 1 };
+
+    using raw = mmid_mm_iq4_nl::raw;
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 136*(ib/8);
+        const short j = ib%8;
+        const ushort sh = *((device const ushort *) (blk + 2));
+        const int ls = ((blk[4 + j/2] >> 4*(j%2)) & 0xF) | (((sh >> 2*j) & 3) << 4);
+        device const uchar * qs = blk + 8 + 16*j + kb;
+        raw r;
+        r.d  = (half) ((float) *((device const half *) (blk))*(ls - 32));
+        r.q0 = *((device const ushort *) (qs));
+        r.q1 = *((device const ushort *) (qs + 2));
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, thread half4 & lo, thread half4 & hi) {
+        mmid_mm_iq4_nl::decode(r, tab, lo, hi);
+    }
+};
+
+template<typename Q, bool SORTED>
 kernel void kernel_mul_mm_id_grp(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
         device const char * src2,
+        device const char * htpe,
+        device const char * hids,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -1124,7 +1269,23 @@ kernel void kernel_mul_mm_id_grp(
     constexpr short NR0 = 32; // src0 rows per threadgroup
     constexpr short NK  = 32; // K per matmul, one block
 
-    const mmid_grp g = mmid_grp_init<NC>(src2, args.nbi1, args.nei0, args.nei1, tgpig.z, tiisg);
+    // SORTED: threadgroup z takes tile z of the kernel_mul_mm_id_map0 list (expert, first entry, up to NC entries); the
+    // others scan the ids for the group of pair z
+    mmid_grp g;
+    uint ent0 = 0;
+    device const int32_t * ents = (device const int32_t *) hids;
+    if (SORTED) {
+        device const uint32_t * tpe = (device const uint32_t *) htpe;
+        if (tgpig.z >= tpe[0]) {
+            return;
+        }
+        g.ex    = (int) tpe[1 + 3*tgpig.z];
+        ent0    = tpe[1 + 3*tgpig.z + 1];
+        g.nc    = (int) tpe[1 + 3*tgpig.z + 2];
+        g.first = true;
+    } else {
+        g = mmid_grp_init<NC>(src2, args.nbi1, args.nei0, args.nei1, tgpig.z, tiisg);
+    }
 
     const int r0 = tgpig.x*NR0;
 
@@ -1167,7 +1328,7 @@ kernel void kernel_mul_mm_id_grp(
     device const float4 * y[2];
     FOR_UNROLL (short c = 0; c < 2; ++c) {
         bv[c] = m0 + 8*c < g.nc;
-        const int p = mmid_grp_pair(g, m0 + 8*c);
+        const int p = SORTED ? ents[ent0 + min(m0 + 8*c, g.nc - 1)] : mmid_grp_pair(g, m0 + 8*c);
         y[c] = (device const float4 *) (src1 + (uint64_t) ((p%args.nei0)%args.ne11)*args.nb11 + (uint64_t) (p/args.nei0)*args.nb12) + kb/4;
     }
 
@@ -1184,7 +1345,7 @@ kernel void kernel_mul_mm_id_grp(
     typename Q::raw w[4];
     if (sgitg < n_blk) {
         FOR_UNROLL (short t = 0; t < 4; ++t) {
-            w[t] = Q::load(x[t] + Q::block_bytes*sgitg, kb);
+            w[t] = Q::load(x[t], sgitg, kb);
         }
     }
 
@@ -1196,7 +1357,7 @@ kernel void kernel_mul_mm_id_grp(
 
         if (ib + nsg < n_blk) {
             FOR_UNROLL (short t = 0; t < 4; ++t) {
-                w[t] = Q::load(x[t] + Q::block_bytes*(ib + nsg), kb);
+                w[t] = Q::load(x[t], ib + nsg, kb);
             }
         }
 
@@ -1250,7 +1411,7 @@ kernel void kernel_mul_mm_id_grp(
             continue;
         }
 
-        const int p = mmid_grp_pair(g, j);
+        const int p = SORTED ? ents[ent0 + j] : mmid_grp_pair(g, j);
         device float * dj = (device float *) dst + ((uint64_t) (p/args.nei0)*args.ne1 + p%args.nei0)*args.ne0 + r0;
 
         FOR_UNROLL (short h = 0; h < 2; ++h) {
@@ -1277,7 +1438,16 @@ kernel void kernel_mul_mm_id_grp(
     }
 }
 
-typedef decltype(kernel_mul_mm_id_grp<mmid_mm_iq4_nl>) mul_mm_id_grp_t;
+typedef decltype(kernel_mul_mm_id_grp<mmid_mm_iq4_nl, false>) mul_mm_id_grp_t;
 
-template [[host_name("kernel_mul_mm_id_grp_iq4_nl_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_nl>;
+template [[host_name("kernel_mul_mm_id_grp_iq4_nl_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_nl, false>;
+template [[host_name("kernel_mul_mm_id_srt_iq4_nl_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_nl, true >;
+template [[host_name("kernel_mul_mm_id_grp_iq4_xs_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_xs, false>;
+template [[host_name("kernel_mul_mm_id_srt_iq4_xs_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_xs, true >;
+template [[host_name("kernel_mul_mm_id_grp_q4_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, false>;
+template [[host_name("kernel_mul_mm_id_srt_q4_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, true >;
+template [[host_name("kernel_mul_mm_id_grp_q5_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, false>;
+template [[host_name("kernel_mul_mm_id_srt_q5_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, true >;
+template [[host_name("kernel_mul_mm_id_grp_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, false>;
+template [[host_name("kernel_mul_mm_id_srt_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, true >;
 #endif // GGML_METAL_HAS_TENSOR
