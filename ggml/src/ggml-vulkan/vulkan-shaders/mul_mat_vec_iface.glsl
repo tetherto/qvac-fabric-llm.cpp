@@ -6,6 +6,7 @@
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
 #define MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN 0x10
 #define MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN 0x20
+#define MAT_VEC_FUSION_FLAGS_K_ROTATE 0x40
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)
