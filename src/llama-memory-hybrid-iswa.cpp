@@ -132,6 +132,17 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_full() {
     return std::make_unique<llama_memory_hybrid_iswa_context>(this);
 }
 
+llama_memory_context_ptr llama_memory_hybrid_iswa::init_plan(const llama_ubatch & ubatch, uint32_t n_back) {
+    auto ctx_attn = mem_attn->init_plan(ubatch, n_back);
+    if (!ctx_attn) {
+        return nullptr;
+    }
+
+    std::vector<llama_ubatch> ubatches = { ubatch };
+    llama_memory_context_ptr ctx_recr(new llama_memory_recurrent_context(mem_recr.get(), ubatches, true));
+    return std::make_unique<llama_memory_hybrid_iswa_context>(std::move(ctx_attn), std::move(ctx_recr), std::move(ubatches));
+}
+
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_memory_hybrid_iswa_context>(this, lctx, optimize);
 }
@@ -204,6 +215,10 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
     mem_recr->state_write(io, seq_id, flags);
 }
 
+bool llama_memory_hybrid_iswa::state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const {
+    return mem_attn->state_write_at(io, seq_id, flags, pos_end) && mem_recr->state_write_at(io, seq_id, flags, pos_end);
+}
+
 void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     try {
         mem_attn->state_read(io, seq_id, flags);
@@ -256,6 +271,16 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
     ctx_attn(new llama_kv_cache_iswa_context(mem->get_mem_attn(), std::move(sinfos_base), std::move(sinfos_swa), this->ubatches)),
     ctx_recr(new llama_memory_recurrent_context(mem->get_mem_recr(), this->ubatches)),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
+}
+
+llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
+           llama_memory_context_ptr   ctx_attn,
+           llama_memory_context_ptr   ctx_recr,
+          std::vector<llama_ubatch>   ubatches) :
+    ubatches(std::move(ubatches)),
+    ctx_attn(std::move(ctx_attn)),
+    ctx_recr(std::move(ctx_recr)),
+    status(llama_memory_status_combine(this->ctx_attn->get_status(), this->ctx_recr->get_status())) {
 }
 
 bool llama_memory_hybrid_iswa_context::next() {

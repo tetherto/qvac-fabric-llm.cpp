@@ -93,6 +93,16 @@ struct llama_memory_context_i {
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 
+    // Can this ubatch use the stream dimensions of an init_full() graph?
+    virtual bool has_full_graph_streams(const llama_cparams & cparams) const {
+        return cparams.kv_unified || get_ubatch().n_seqs_unq == cparams.n_seq_max;
+    }
+
+    // Does the init_full() graph of any ubatch of this shape fit this ubatch's graph?
+    virtual bool full_graph_covers_ubatch() const {
+        return true;
+    }
+
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
 };
@@ -129,6 +139,15 @@ struct llama_memory_i {
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
 
+    // a context to build (never apply) the graph of the next ubatch of a single sequence, placed after the sequence's
+    // last position; nullptr unless every placement after up to n_back of those last positions are removed gives the
+    // same graph sizes, or if the memory cannot plan
+    virtual llama_memory_context_ptr init_plan(const llama_ubatch & ubatch, uint32_t n_back) {
+        GGML_UNUSED(ubatch);
+        GGML_UNUSED(n_back);
+        return nullptr;
+    }
+
     // getters
     virtual bool get_can_shift() const = 0;
 
@@ -160,6 +179,11 @@ struct llama_memory_i {
     //
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
+
+    // the state_write() blob of seq_id as if no position >= pos_end had been decoded, false when it cannot be rebuilt
+    virtual bool state_write_at(llama_io_write_i & /*io*/, llama_seq_id /*seq_id*/, llama_state_seq_flags /*flags*/, llama_pos /*pos_end*/) const {
+        return false;
+    }
 
     // when one part of a composite memory fails to restore, seq_id is dropped from every part, the parts not read yet included
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;

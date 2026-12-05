@@ -1,0 +1,125 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef WPF_BIAS_OPT
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
+
+#include "flash_attn_bias_opt.glsl"
+#include "flash_attn_shared.h"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout (constant_id = 1) const uint Br = 64;
+layout (constant_id = 2) const uint Bc = 64;
+
+layout (binding = 0) readonly buffer BI {int data_bias_idx[];};
+layout (binding = 1) writeonly buffer BO {uint data_bias_opt[];};
+#ifdef WPF_BIAS_OPT
+layout (constant_id = 3) const bool WpfSummary = false;
+layout (binding = 2) readonly buffer Mask {float16_t data_mask[];};
+layout (binding = 3) readonly buffer W {vec4 weights[];};
+layout (binding = 4) writeonly buffer WH {f16vec4 packed_weights[];};
+#endif
+
+layout (push_constant) uniform parameter {
+    uint KV;
+    uint N;
+    uint nem1;
+    uint BiasBins;
+} p;
+
+// The workgroup is one subgroup, so these reductions cover every valid cell in the block.
+uint block_summary(const uvec3 block) {
+    const uint tok0 = block.y * Br;
+    const uint query0 = block.z * p.nem1 + tok0;
+    const uint key0 = block.x * Bc;
+    const uint cells = min(Br, p.N - tok0) * Bc;
+    uint lo = BIAS_OPT_MIXED;
+    uint hi = 0;
+    for (uint e = gl_LocalInvocationIndex; e < cells; e += gl_WorkGroupSize.x) {
+        const uint key = key0 + e % Bc;
+        if (key < p.KV) {
+            const int raw_bin = data_bias_idx[(query0 + e / Bc) * p.KV + key];
+            const uint bin = uint(clamp(raw_bin, 0, int(p.BiasBins) - 1));
+            lo = min(lo, bin);
+            hi = max(hi, bin);
+        }
+    }
+    lo = subgroupMin(lo);
+    hi = subgroupMax(hi);
+    return lo == hi ? lo : BIAS_OPT_MIXED;
+}
+
+#ifdef WPF_BIAS_OPT
+uint live_block_summary(const uvec3 block) {
+    const float mask_dead = -65504.0; // FA_MASK_DEAD in flash_attn_base.glsl.
+    const uint tok0 = block.y * Br;
+    const uint query0 = block.z * p.nem1 + tok0;
+    const uint key0 = block.x * Bc;
+    const uint cells = min(Br, p.N - tok0) * Bc;
+    const int last = int(p.BiasBins) - 1;
+    int lo = int(p.BiasBins), hi = -1;
+    int lower = -int(Br), upper = last + int(Bc);
+    bool interior = false;
+    for (uint e = gl_LocalInvocationIndex; e < cells; e += gl_WorkGroupSize.x) {
+        const uint dq = e / Bc, dk = e % Bc;
+        if (key0 + dk >= p.KV) { continue; }
+        const uint cell = (query0 + dq) * p.KV + key0 + dk;
+        if (!(float(data_mask[cell]) > mask_dead)) { continue; }
+        const int bin = clamp(data_bias_idx[cell], 0, last);
+        lo = min(lo, bin);
+        hi = max(hi, bin);
+        // Intersect each cell's allowed B: an interior bin fixes both bounds, a saturated bin just one.
+        const int bound = bin - int(dq) + int(dk);
+        if (bin > 0)    { lower = max(lower, bound); }
+        if (bin < last) { upper = min(upper, bound); }
+        interior = interior || (bin > 0 && bin < last);
+    }
+    lo = subgroupMin(lo);
+    hi = subgroupMax(hi);
+    if (hi < 0) { return 0u; }
+    if (lo == hi) { return uint(lo); }
+    lower = subgroupMax(lower);
+    upper = subgroupMin(upper);
+    return subgroupAny(interior) && lower == upper ? BIAS_OPT_AFFINE | uint(lower + int(Br)) : BIAS_OPT_MIXED;
+}
+
+void pack_weights(const uint group) {
+    const uint fold_k = FA_SHARED_BIAS_FOLD_K;
+    const uint vectors = p.BiasBins * (fold_k / 4);
+    const uint chunks = (vectors + gl_WorkGroupSize.x - 1) / gl_WorkGroupSize.x;
+    const uint groups = gl_NumWorkGroups.x * gl_NumWorkGroups.y * gl_NumWorkGroups.z;
+    for (uint chunk = group; chunk < chunks; chunk += groups) {
+        const uint i = chunk * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+        if (i < vectors) { packed_weights[i] = f16vec4(weights[i]); }
+    }
+}
+#endif
+
+uint summarize(const uvec3 block, const uint group) {
+#ifdef WPF_BIAS_OPT
+    if (WpfSummary) {
+        pack_weights(group);
+        return live_block_summary(block);
+    }
+#endif
+    return block_summary(block);
+}
+
+void main() {
+    const uvec3 block = gl_WorkGroupID;
+    const uint group = (block.z * gl_NumWorkGroups.y + block.y) * gl_NumWorkGroups.x + block.x;
+#ifdef WPF_BIAS_OPT
+    // An empty query grid requests only the current layer's weight pack.
+    if (WpfSummary && p.N == 0u) {
+        pack_weights(group);
+        return;
+    }
+#endif
+    const uint word = summarize(block, group);
+    if (subgroupElect()) {
+        data_bias_opt[group] = word;
+    }
+}

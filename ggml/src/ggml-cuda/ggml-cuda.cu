@@ -3325,7 +3325,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, cc)) {
         return false;
     }
-    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
+    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0, ggml_prec_get_src(up, 1))) {
         return false;
     }
 
@@ -3416,7 +3416,7 @@ static void ggml_cuda_mul_mat_canonical(
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
         return;
     }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0, ggml_prec_get_src(dst, 1))) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, nullptr, shared_src1);
         return;
     }
@@ -3528,7 +3528,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return false;
     }
 
-    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
+    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2], ggml_prec_get_src(dst, 1))) {
         return false;
     }
 
@@ -3581,7 +3581,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02, ggml_prec_get_src(dst, 1))) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             return;
         }
@@ -6556,7 +6556,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
                                                ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                                src0->view_src;
                 if (!use_mmvq && !bad_padding_clear &&
-                        ggml_cuda_should_use_mmq(src0->type, cc, ncols, /*n_experts =*/ is_id ? src0->ne[2] : 0)) {
+                        ggml_cuda_should_use_mmq(src0->type, cc, ncols, /*n_experts =*/ is_id ? src0->ne[2] : 0, ggml_prec_get_src(mm_node, 1))) {
                     fusion_data.prec_src1 = ggml_prec_get_src(mm_node, 1);
                     ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);
                     return n_ops - 1;
@@ -7088,7 +7088,7 @@ static bool ggml_cuda_mmq_src1_shareable(const ggml_backend_cuda_context & ctx, 
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts =*/ 0) ||
+    if (!ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts =*/ 0, ggml_prec_get_src(node, 1)) ||
         ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) || ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc)) {
         return false;
     }

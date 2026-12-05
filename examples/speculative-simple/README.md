@@ -2,6 +2,8 @@
 
 Demonstration of basic greedy speculative decoding
 
+With a greedy DFlash2 drafter and no explicit width setting, this example drafts up to 7 tokens and stops before their cumulative probability falls below 0.5. Unlike `llama-server`, it does not choose the width from measured step times. See [Speculative decoding](../../docs/speculative.md) for overrides.
+
 ```bash
 # spec-type draft-simple
 ./bin/llama-speculative-simple \

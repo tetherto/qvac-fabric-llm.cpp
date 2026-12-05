@@ -108,6 +108,7 @@ class ServerProcess:
     spec_draft_n_max: int | None = None
     spec_draft_n_ubatch: int | None = None
     spec_draft_n_gpu_layer: int | None = None
+    spec_draft_n_auto: bool | None = None
     spec_synth_len: float | None = None
     spec_synth_rates: List[float] | None = None
     no_ui: bool | None = None
@@ -122,6 +123,7 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    shared_prefix_min: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
@@ -240,6 +242,8 @@ class ServerProcess:
             server_args.extend(["--ctx-size", self.n_ctx])
         if self.n_slots:
             server_args.extend(["--parallel", self.n_slots])
+        if self.shared_prefix_min is not None:
+            server_args.extend(["--shared-prefix-min", self.shared_prefix_min])
         if self.ctk:
             server_args.extend(["-ctk", self.ctk])
         if self.ctv:
@@ -277,6 +281,8 @@ class ServerProcess:
             server_args.extend(["--spec-draft-n-ubatch", self.spec_draft_n_ubatch])
         if self.spec_draft_n_gpu_layer:
             server_args.extend(["--spec-draft-ngl", self.spec_draft_n_gpu_layer])
+        if self.spec_draft_n_auto:
+            server_args.append("--spec-draft-n-auto")
         if self.spec_synth_len is not None:
             server_args.extend(["--spec-synth-len", self.spec_synth_len])
         if self.spec_synth_rates is not None:
@@ -564,6 +570,48 @@ class ServerProcess:
 
 
 server_instances: Set[ServerProcess] = set()
+
+
+# the server keeps a checkpoint this many tokens before the prompt end (checkpoint_offsets in server-context.cpp)
+CHECKPOINT_TAIL_TOKENS = 4
+
+
+def checkpoint_server(tmp_path, *, n_slots=1, n_ctx=512, draft=True):
+    from synthetic_gguf import write_dflash2_draft, write_lfm2_target
+
+    server = ServerProcess()
+    server.model_hf_repo = server.model_hf_file = None
+    server.model_file = str(tmp_path / "lfm2.gguf")
+    server.offline = True
+    server.n_slots = n_slots
+    server.n_ctx = n_ctx
+    server.n_batch = server.n_ubatch = 64
+    server.cache_ram = 0
+    server.temperature = 0.0
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
+    write_lfm2_target(server.model_file, server.n_ctx)
+    if draft:
+        server.model_draft = str(tmp_path / "dflash2.gguf")
+        server.spec_type = "draft-dflash"
+        write_dflash2_draft(server.model_draft, server.n_ctx)
+    return server
+
+
+def checkpoint_complete(server, prompt, *, cache=True, id_slot=0):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "id_slot": id_slot, "cache_prompt": cache,
+        "n_predict": 4, "ignore_eos": True, "return_tokens": True,
+    })
+    assert res.status_code == 200
+    assert res.body["id_slot"] == id_slot
+    assert len(res.body["tokens"]) == 4
+    return res.body
+
+
+def checkpoint_log(server):
+    with open(server.log_path, errors="replace") as f:
+        return f.read()
 
 
 class ServerPreset:

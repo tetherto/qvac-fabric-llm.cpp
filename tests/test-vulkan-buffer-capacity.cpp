@@ -54,6 +54,20 @@ void check_vulkan_capacity_limits() {
           "Vulkan capacity exceeds size_t");
 }
 
+void check_loop_controller_strided_binding() {
+    constexpr int64_t row_width = 32, tokens = 2, rows_per_token = 4;
+    constexpr size_t row_bytes = row_width * sizeof(float);
+    ggml_context * ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+    auto * rows = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, row_width, rows_per_token, tokens);
+    auto * view = ggml_view_2d(ctx, rows, row_width, tokens, rows->nb[2], row_bytes);
+    auto * cont = ggml_cont(ctx, view);
+    const size_t span = (rows_per_token + 1) * row_bytes;
+    check(!ggml_vk_loop_ctrl_view_fits(cont, ggml_nbytes(cont)), "strided message bound as a compact CONT");
+    check(!ggml_vk_loop_ctrl_view_fits(cont, span - 1), "message view exceeds the binding by one byte");
+    check(ggml_vk_loop_ctrl_view_fits(cont, span), "message view exactly fits the binding");
+    ggml_free(ctx);
+}
+
 struct warning_capture {
     std::string text;
 
@@ -145,6 +159,7 @@ void check_vulkan_provider() {
 int main() try {
     configure_test_limits();
     check_vulkan_capacity_limits();
+    check_loop_controller_strided_binding();
     check_vulkan_provider();
     std::puts("test-vulkan-buffer-capacity: all checks passed");
     return 0;

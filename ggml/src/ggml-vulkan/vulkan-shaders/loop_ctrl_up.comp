@@ -1,7 +1,7 @@
 #version 450
 
 // Inkling 2 loop controller, pass 2: the gain and forget projections of the gate and the combine
-// (cur - tanh(forget) * cur) + tanh(gain) * msg. One subgroup owns one output channel.
+// (cur - tanh(forget) * cur) + tanh(gain) * msg. One subgroup owns one output channel of every token.
 
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
@@ -15,8 +15,8 @@ layout(constant_id = 1) const uint NUM_SUBGROUPS = 4;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-layout(binding = 0) readonly buffer C  { float cur[]; };   // [n, n_tokens]
-layout(binding = 1) readonly buffer M  { float msg[]; };   // [n, n_tokens]
+layout(binding = 0) readonly buffer C  { float cur[]; };   // [n, n_tokens], rows cur_stride apart
+layout(binding = 1) readonly buffer M  { float msg[]; };   // [n, n_tokens], rows msg_stride apart
 layout(binding = 2) readonly buffer G  { float gate[]; };  // [rank, n_tokens]
 #ifdef W_BF16
 // BF16 copies that hold the same values as the F32 weights
@@ -35,6 +35,9 @@ layout(binding = 5) writeonly buffer D { float dst[]; };   // [n, n_tokens]
 layout(push_constant) uniform PushConstants {
     uint n;
     uint rank;
+    uint n_tokens;
+    uint cur_stride;
+    uint msg_stride;
 };
 
 // unary.comp's op_tanh; a function, so the precise terms below do not mark its operations
@@ -42,15 +45,8 @@ float op_tanh(float x) {
     return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
 }
 
-void main() {
-    const uint ch = gl_WorkGroupID.x * NUM_SUBGROUPS + gl_SubgroupID;
-    const uint t  = gl_WorkGroupID.y;
-
-    // the whole subgroup is past the end together, and no barrier follows
-    if (ch >= n) {
-        return;
-    }
-
+// channel ch of token t; the rows of the weights stay in the cache for the next token
+void mix_token(const uint ch, const uint t) {
     float gain   = 0.0f;
     float forget = 0.0f;
     for (uint k = gl_SubgroupInvocationID; k < rank; k += gl_SubgroupSize) {
@@ -62,12 +58,24 @@ void main() {
     forget = subgroupAdd(forget);
 
     if (subgroupElect()) {
-        const uint i = t * n + ch;
-        const float c = cur[i];
+        const float c = cur[t * cur_stride + ch];
         // each product and sum rounds on its own, as the separate MUL, SUB and ADD passes do
         precise float forget_c = op_tanh(forget) * c;
-        precise float gain_m   = op_tanh(gain) * msg[i];
+        precise float gain_m   = op_tanh(gain) * msg[t * msg_stride + ch];
         precise float mixed    = (c - forget_c) + gain_m;
-        dst[i] = mixed;
+        dst[t * n + ch] = mixed;
+    }
+}
+
+void main() {
+    const uint ch = gl_WorkGroupID.x * NUM_SUBGROUPS + gl_SubgroupID;
+
+    // the whole subgroup is past the end together, and no barrier follows
+    if (ch >= n) {
+        return;
+    }
+
+    for (uint t = 0; t < n_tokens; ++t) {
+        mix_token(ch, t);
     }
 }

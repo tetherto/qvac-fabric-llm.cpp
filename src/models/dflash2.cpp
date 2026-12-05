@@ -1,6 +1,16 @@
 #include "models.h"
 
+#include "llama-head-shortlist.h"
 #include "llama-impl.h"
+
+// selector codebooks may cover a padded vocabulary; candidates are tokens, so the rows past n_vocab are never read
+static int64_t dflash_codebook_rows(llama_model_loader & ml, const std::string & name, int64_t n_vocab) {
+    ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+    if (!meta && ml.incremental_splits_tensor_load) {
+        ml.incremental_splits_tensor_load->load_tensor_metadata(ml, name.c_str(), &meta);
+    }
+    return meta && meta->ne[1] > n_vocab ? meta->ne[1] : n_vocab;
+}
 
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
@@ -16,8 +26,10 @@ void llama_model_dflash::load_tensors_dflash2() {
         throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
     }
 
-    dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
-    dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
+    const auto prev_tn = tn(LLM_TENSOR_DFLASH_SELECTOR_PREV, "weight");
+    const auto next_tn = tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT, "weight");
+    dflash_selector_prev   = create_tensor(prev_tn, { rank, dflash_codebook_rows(*ml, prev_tn.str(), n_vocab) }, 0);
+    dflash_selector_next   = create_tensor(next_tn, { rank, dflash_codebook_rows(*ml, next_tn.str(), n_vocab) }, 0);
     dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
 
     load_tensors_dflash2_conv();
@@ -113,10 +125,33 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     return result;
 }
 
+// with draft_ids, the logit columns are the draft vocabulary and draft_ids maps them to token ids
+static llama_head_candidates dflash2_top_k(ggml_context * ctx, ggml_tensor * logits, ggml_tensor * draft_ids, int64_t top_k) {
+    const int64_t n_tokens = logits->ne[1];
+
+    llama_head_candidates cand = llama_build_top_k(ctx, logits, top_k);
+    if (draft_ids) {
+        cand.ids = ggml_reshape_2d(ctx,
+                ggml_get_rows(ctx, ggml_reshape_2d(ctx, draft_ids, 1, draft_ids->ne[0]), ggml_reshape_1d(ctx, cand.ids, top_k * n_tokens)),
+                top_k, n_tokens);
+    }
+    return cand;
+}
+
+static ggml_tensor * dflash2_block_tail(ggml_context * ctx, ggml_tensor * hidden, int64_t rows, int64_t blocks) {
+    const size_t stride = hidden->nb[1];
+    if (blocks == 1) {
+        return ggml_view_2d(ctx, hidden, hidden->ne[0], rows - 1, stride, stride);
+    }
+    // Block position varies fastest. Close the gaps between blocks once for both projections.
+    ggml_tensor * tail = ggml_view_3d(ctx, hidden, hidden->ne[0], rows - 1, blocks, stride, rows*stride, stride);
+    return ggml_cont_2d(ctx, tail, hidden->ne[0], (rows - 1)*blocks);
+}
+
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
 static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
-        ggml_tensor * logits, ggml_tensor * draft_ids) {
+        ggml_tensor * head_input, const llama_head_candidates & cand) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -128,30 +163,28 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(logits->ne[1] == n_tokens);
+    GGML_ASSERT(cand.ids->ne[0] == top_k && cand.ids->ne[1] == head_input->ne[1]);
     if (!tokens) {
         return;
     }
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
+    // the head rows are every block row, or only the draft rows after each anchor (the block tail)
+    const int64_t first_draft_row = cand.ids->ne[1] == n_tokens ? 1 : 0;
+    const int64_t head_rows = tokens_per_block - 1 + first_draft_row;
+    GGML_ASSERT(cand.ids->ne[1] == head_rows*n_blocks);
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * cand_cols   = ggml_top_k(ctx0, logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, cand_cols), top_k, n_tokens);
-    // with draft_ids, the logit columns are the draft vocabulary and draft_ids maps them to token ids
-    ggml_tensor * candidates  = !draft_ids ? cand_cols : ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, draft_ids, 1, draft_ids->ne[0]), ggml_reshape_1d(ctx0, cand_cols, top_k * n_tokens)),
-            top_k, n_tokens);
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    ggml_tensor * candidates  = cand.ids;
+    ggml_tensor * unary       = cand.logits;
+    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, head_input);
 
-    // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+    // Everything below indexes [.., head_rows, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
-    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
+    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, head_rows, n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, head_rows, n_blocks);
+    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  head_rows, n_blocks);
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
@@ -200,14 +233,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         // sequence rather than a candidate set.
         ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
                 ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
+        packed = ggml_concat(ctx0, packed, score_run(first_draft_row, 1, anchor_ids), 1);
     }
     if (block_size > 2) {
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                        cand_blk->nb[1], cand_blk->nb[2], first_draft_row*cand_blk->nb[1])),
                 top_k * (block_size - 2) * n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+        packed = ggml_concat(ctx0, packed, score_run(first_draft_row + 1, block_size - 2, prev_ids), 1);
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
@@ -226,7 +259,44 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
+    const int64_t top_k = hparams.dflash_selector_top_k;
+
+    // a draft step that reads no logits only needs the head rows the selector ranks
+    const bool lattice_only = n_outputs == 0 && samplers.empty() && !model.dspine_codebook && cparams.draft_vocab.empty() && !model.d2t;
+    const int64_t n_blocks   = ubatch.n_seqs_unq;
+    const int64_t n_blk_rows = n_blocks > 0 ? n_tokens / n_blocks : 0;
+    // An anchor-only block packs a single zero row, with neither projection reachable.
+    ggml_tensor * head_input = lattice_only && n_blk_rows > 1 ? dflash2_block_tail(ctx0, cur, n_blk_rows, n_blocks) : cur;
+
+    const auto [output, output_s] = get_lm_head(*this, model);
+    const llama_model * head_owner = model.output ? &model : llama_get_model(cparams.ctx_other);
+
+    // a draft step that reads no logits ranks the vocabulary with the coarse head copy and rescores its shortlist
+    const bool use_head_shortlist = cparams.head_shortlist && !dspine_anchor_codes && cparams.draft_vocab.empty() &&
+            !model.d2t && n_outputs == 0 && output_s == nullptr && hparams.f_logit_scale >= 0.0f &&
+            n_tokens <= LLAMA_HEAD_SHORTLIST_MAX_ROWS && top_k <= LLAMA_HEAD_SHORTLIST_SIZE &&
+            head_rows_viewable(*head_owner, output);
+    if (use_head_shortlist) {
+        llama_head_candidates cand = llama_build_head_shortlist_top_k(ctx0, output, cparams.head_shortlist, head_input,
+                LLAMA_HEAD_SHORTLIST_SIZE, top_k);
+        cand.logits = build_selector_transforms(cand.logits);
+        build_dflash2_selector(*this, model, inp_tokens, head_input, cand);
+        return;
+    }
+
+    if (lattice_only) {
+        ggml_tensor * logits = build_lora_mm(output, head_input, output_s);
+        // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+        if (logits->ne[0] > (int64_t) model.vocab.n_tokens()) {
+            logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, model.vocab.n_tokens(), logits->ne[1], logits->nb[1], 0));
+        }
+        logits = build_selector_transforms(logits);
+        build_dflash2_selector(*this, model, inp_tokens, head_input, dflash2_top_k(ctx0, logits, nullptr, top_k));
+        return;
+    }
+
     build_logits(cur);
 
-    build_dflash2_selector(*this, model, inp_tokens, draft_ids ? logits_draft : res->t_logits, draft_ids);
+    build_dflash2_selector(*this, model, inp_tokens, cur,
+            dflash2_top_k(ctx0, draft_ids ? logits_draft : res->t_logits, draft_ids, top_k));
 }

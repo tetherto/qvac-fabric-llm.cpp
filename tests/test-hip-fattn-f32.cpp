@@ -3,9 +3,13 @@
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-cuda/fattn-tile-precision.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -196,6 +200,150 @@ bool run_cases(ggml_backend_t backend) {
     }
     return passed;
 }
+
+// The keys in [begin, begin + count).
+std::vector<int> key_span(int begin, int count) {
+    std::vector<int> cols(count);
+    for (int i = 0; i < count; ++i) {
+        cols[i] = begin + i;
+    }
+    return cols;
+}
+
+std::vector<int> join_keys(std::vector<int> head, const std::vector<int> & tail) {
+    head.insert(head.end(), tail.begin(), tail.end());
+    return head;
+}
+
+// Head one attends to live_cols; the first half of them carry large values, which make F16 partial sums round.
+void fill_live_keys(const std::vector<int> & live_cols, int keys, std::vector<ggml_fp16_t> & values, std::vector<ggml_fp16_t> & masks) {
+    for (size_t i = 0; i < live_cols.size(); ++i) {
+        masks[keys + live_cols[i]] = ggml_fp32_to_fp16(0.0f);
+        if (i < live_cols.size() / 2) {
+            std::fill_n(values.begin() + (size_t) head_size * live_cols[i], head_size, ggml_fp32_to_fp16(16.0f));
+        }
+    }
+}
+
+// Head zero is completely masked, head one attends to live_cols. Both heads carry a sink of the given value.
+bool run_masked_decode(ggml_backend_t backend, const std::vector<int> & live_cols, int keys, std::array<float, 2 * head_size> & result,
+                       float sink = 0.0f) {
+    ggml_context * ctx = ggml_init({context_bytes, nullptr, true});
+    if (!ctx) { return false; }
+    auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_size, 1, 2);
+    auto * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, head_size, keys);
+    auto * v = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, head_size, keys);
+    auto * mask = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, keys, 1, 2);
+    auto * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2);
+    auto * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+    ggml_flash_attn_ext_add_sinks(out, sinks);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buffer) {
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_backend_buffer_clear(buffer, 0);
+
+    std::vector<ggml_fp16_t> values((size_t) head_size * keys, ggml_fp32_to_fp16(0.25f));
+    std::vector<ggml_fp16_t> masks(2 * (size_t) keys, ggml_fp32_to_fp16(-INFINITY));
+    fill_live_keys(live_cols, keys, values, masks);
+    const float sink_values[2] = { sink, sink };
+    ggml_backend_tensor_set(v, values.data(), 0, ggml_nbytes(v));
+    ggml_backend_tensor_set(mask, masks.data(), 0, ggml_nbytes(mask));
+    ggml_backend_tensor_set(sinks, sink_values, 0, sizeof(sink_values));
+    const bool ok = ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
+    if (ok) {
+        ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
+struct masked_layout {
+    std::vector<int> live_cols;
+    int              keys;
+};
+
+// Two layouts of the same live keys must decode to the same bytes.
+bool same_masked_decode(ggml_backend_t backend, const masked_layout & a, const masked_layout & b) {
+    std::array<float, 2 * head_size> ra, rb;
+    const bool live = !a.live_cols.empty();
+    if (!run_masked_decode(backend, a.live_cols, a.keys, ra) || !run_masked_decode(backend, b.live_cols, b.keys, rb) ||
+        ra != rb || ra[0] != 0.0f || !(live ? ra[head_size] > 0.0f : ra[head_size] == 0.0f)) {
+        std::fprintf(stderr, "CPU decode differs with %zu live keys in %d and %d columns\n", a.live_cols.size(), a.keys, b.keys);
+        return false;
+    }
+    return true;
+}
+
+bool same_decodes_across_padding(ggml_backend_t backend) {
+    const auto raw_300 = key_span(0, 300);
+    const auto raw_600 = key_span(0, 600);
+    // Trailing padding: cross the split threshold, change the partition, mask every key.
+    // Masked holes between two key ranges, as in a window cache joined to compressed keys: under and over the threshold.
+    const std::pair<masked_layout, masked_layout> cases[] = {
+        { { key_span(0, 384), 384 },   { key_span(0, 384), 512 } },
+        { { key_span(0, 1536), 1536 }, { key_span(0, 1536), 2048 } },
+        { { {}, 1 },                   { {}, 512 } },
+        { { join_keys(raw_300, key_span(384, 3)), 512 },  { join_keys(raw_300, key_span(768, 3)), 1024 } },
+        { { join_keys(raw_600, key_span(768, 3)), 1024 }, { join_keys(raw_600, key_span(1024, 3)), 1536 } },
+    };
+    for (const auto & [a, b] : cases) {
+        if (!same_masked_decode(backend, a, b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// one thread, 2 threads and an odd count whose mask slices are not block aligned
+constexpr int padding_thread_counts[] = { 1, 2, 5 };
+
+constexpr int   sink_thread_counts[] = { 1, 4, 16 };
+constexpr float sink_value           = 1.0f;
+
+// Enough live keys to split, with the masked gap before them that a unified cache leaves when its first cells belong
+// to another sequence. The sink must count once, as with the same keys at column 0.
+bool same_decode_with_leading_gap(ggml_backend_t backend) {
+    std::array<float, 2 * head_size> ra, rb;
+    if (!run_masked_decode(backend, key_span(0, 600), 1024, ra, sink_value) ||
+        !run_masked_decode(backend, key_span(64, 600), 1024, rb, sink_value)) {
+        return false;
+    }
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < ra.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(ra[i] - rb[i]));
+    }
+    std::printf("sink %.1f, 600 live keys at column 0 vs column 64: max diff %g\n", sink_value, max_diff);
+    return ra == rb;
+}
+
+bool run_on_thread_counts(ggml_backend_t backend, ggml_backend_set_n_threads_t set_threads, const int * counts, size_t n,
+                          bool (*check)(ggml_backend_t)) {
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        set_threads(backend, counts[i]);
+        if (!check(backend)) {
+            std::fprintf(stderr, "with %d threads\n", counts[i]);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool test_cpu_decode_padding(ggml_backend_t backend) {
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+    if (!set_threads) { return false; }
+    const bool padding = run_on_thread_counts(backend, set_threads, padding_thread_counts, std::size(padding_thread_counts),
+                                              same_decodes_across_padding);
+    const bool sinks   = run_on_thread_counts(backend, set_threads, sink_thread_counts, std::size(sink_thread_counts),
+                                              same_decode_with_leading_gap);
+    return padding && sinks;
+}
 }
 
 int main(int argc, char ** argv) {
@@ -205,7 +353,8 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && std::strcmp(argv[1], "dispatch") == 0) { return 0; }
     ggml_backend_load_all();
-    const char * name = argc == 2 ? argv[1] : "CPU";
+    const bool cpu_padding = argc == 2 && std::strcmp(argv[1], "cpu-padding") == 0;
+    const char * name = argc == 2 && !cpu_padding ? argv[1] : "CPU";
     auto * device = ggml_backend_dev_by_name(name);
     if (!device) {
         std::printf("SKIP: backend %s unavailable\n", name);
@@ -213,7 +362,7 @@ int main(int argc, char ** argv) {
     }
     auto * backend = ggml_backend_dev_init(device, nullptr);
     if (!backend) { return 1; }
-    const bool passed = run_cases(backend);
+    const bool passed = cpu_padding ? test_cpu_decode_padding(backend) : run_cases(backend);
     ggml_backend_free(backend);
     return passed ? 0 : 1;
 }

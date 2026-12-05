@@ -2441,3 +2441,26 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
 
     return reserve_plan_lid;
 }
+
+// the reserve plan bounds the block and persist counts of a ubatch whose sequences hold contiguous positions only
+static bool dsv4_plan_within_reserve(
+        const llama_kv_cache_dsv4_context::comp_plan & plan,
+        const llama_ubatch & ubatch,
+        const llama_dsv4_comp_state * state,
+        uint32_t kv_size) {
+    const auto reserve = dsv4_build_reserve_comp_plan(
+            ubatch, state->get_ratio(), state->is_overlap(),
+            state->get_state_size(), kv_size, state->get_n_stream(), state->get_n_rs_seq());
+
+    return plan.state_persist_src_idxs.size() <= reserve.state_persist_src_idxs.size() &&
+           plan.state_read_idxs.size()        <= reserve.state_read_idxs.size() &&
+           plan.state_write_idxs.size()       <= reserve.state_write_idxs.size();
+}
+
+bool llama_kv_cache_dsv4_context::full_graph_covers_ubatch() const {
+    const llama_ubatch & ubatch = get_ubatch();
+
+    return dsv4_plan_within_reserve(get_csa_plan(), ubatch, csa_state, get_csa()->get_n_kv()) &&
+           dsv4_plan_within_reserve(get_hca_plan(), ubatch, hca_state, get_hca()->get_n_kv()) &&
+           dsv4_plan_within_reserve(get_lid_plan(), ubatch, lid_state, get_lid()->get_n_kv());
+}

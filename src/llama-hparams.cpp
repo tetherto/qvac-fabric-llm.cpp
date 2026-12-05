@@ -37,16 +37,6 @@ void llama_hparams::set_recr_pattern(uint32_t n_pattern, bool dense_first) {
     }
 }
 
-bool llama_hparams::is_swa_any() const {
-    for (uint32_t il = 0; il < n_layer_all; ++il) {
-        if (is_swa_impl[il]) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 bool llama_hparams::is_swa_all() const {
     for (uint32_t il = 0; il < n_layer_all; ++il) {
         if (!is_swa_impl[il]) {

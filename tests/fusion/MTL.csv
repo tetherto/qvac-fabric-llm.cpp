@@ -254,14 +254,25 @@ inkling2            ,0   ,any     ,MUL+ADD                     ,      6
 inkling2            ,0   ,any     ,MUL+L2_NORM+SCALE           ,      4
 inkling2            ,0   ,any     ,MUL+L2_NORM+SCALE+MUL       ,      2
 inkling2            ,0   ,any     ,MUL_MAT_ID+MUL              ,      3
-inkling2            ,0   ,decode  ,RMS_NORM+CONCAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT,      4
-inkling2            ,0   ,decode  ,RMS_NORM+CONCAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT+CONT,      2
-inkling2            ,0   ,prefill ,RMS_NORM+CONCAT+REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT,      4
-inkling2            ,0   ,prefill ,RMS_NORM+CONCAT+REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT+CONT,      2
+inkling2            ,0   ,any     ,RMS_NORM+CONCAT+REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT,      5
+inkling2            ,0   ,any     ,RMS_NORM+CONCAT+REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT+CONT,      1
 inkling2            ,0   ,any     ,RMS_NORM+MUL                ,     10
 inkling2            ,0   ,any     ,SCALE+UNARY+SCALE+UNARY+MUL+SCALE+UNARY+SCALE+MUL,      3
 inkling2            ,0   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+SCALE+DIV+SCALE,      3
 inkling2            ,0   ,any     ,UNARY+MUL                   ,      3
+inkling2_loop       ,0   ,any     ,CONCAT+REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT+CONT,      2
+inkling2_loop       ,0   ,decode  ,CONCAT+RMS_NORM+MUL_MAT+MUL_MAT+UNARY+MUL+SUB+MUL_MAT+UNARY+MUL+ADD,      4
+inkling2_loop       ,0   ,any     ,L2_NORM+SCALE               ,      4
+inkling2_loop       ,0   ,any     ,MUL+ADD                     ,      8
+inkling2_loop       ,0   ,any     ,MUL+L2_NORM+SCALE           ,      4
+inkling2_loop       ,0   ,any     ,MUL+L2_NORM+SCALE+MUL       ,      4
+inkling2_loop       ,0   ,any     ,MUL_MAT_ID+MUL              ,      4
+inkling2_loop       ,0   ,any     ,REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT+CONT,      1
+inkling2_loop       ,0   ,any     ,RMS_NORM+CONCAT+REPEAT+MUL_MAT+SOFT_MAX+CONT+MUL_MAT,      6
+inkling2_loop       ,0   ,any     ,RMS_NORM+MUL                ,     14
+inkling2_loop       ,0   ,any     ,SCALE+UNARY+SCALE+UNARY+MUL+SCALE+UNARY+SCALE+MUL,      4
+inkling2_loop       ,0   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+SCALE+DIV+SCALE,      4
+inkling2_loop       ,0   ,any     ,UNARY+MUL                   ,      4
 internlm2           ,0   ,prefill ,MUL_MAT+ADD                 ,      2
 internlm2           ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
 internlm2           ,0   ,any     ,RMS_NORM+MUL                ,      5
@@ -424,8 +435,7 @@ muse-glimmer        ,0   ,any     ,RMS_NORM+MUL                ,      8
 muse-glimmer        ,0   ,any     ,RMS_NORM+MUL+ADD            ,      3
 muse-glimmer        ,0   ,any     ,RMS_NORM+MUL+ROPE           ,      2
 muse-glimmer        ,0   ,any     ,UNARY+MUL                   ,      2
-muse-spark          ,0   ,prefill ,MUL+ADD                     ,      2
-muse-spark          ,0   ,decode  ,MUL+ADD                     ,      4
+muse-spark          ,0   ,any     ,MUL+ADD                     ,      2
 muse-spark          ,0   ,decode  ,MUL_MAT_ID+MUL              ,      2
 muse-spark          ,0   ,decode  ,MUL_MAT_ID+MUL_MAT_ID+GLU   ,      2
 muse-spark          ,0   ,any     ,RMS_NORM+MUL                ,     12

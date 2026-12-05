@@ -901,9 +901,9 @@ static int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     const int last_mode = m.norm ? GGML_METAL_DEPTH_MIX_LAST_NORM : m.concat ? GGML_METAL_DEPTH_MIX_LAST_READ : GGML_METAL_DEPTH_MIX_LAST_NONE;
 
-    // dst holds [n_embd, n_queries, n_tokens] with contiguous channels: the one-query out [1, n_embd, n_tokens], the CONT
-    // of its permute, or the CONT of a whole view of the one-query out, n_embd floats per token whatever the view's rank
-    const bool dst_copy = m.tail && m.tail->src[0]->op == GGML_OP_VIEW;
+    // A whole view of the one-query output can have any rank; it still packs n_embd floats per token.
+    const bool dst_copy    = m.tail && m.tail->src[0]->op == GGML_OP_VIEW;
+    const bool query_major = m.tail && ggml_metal_depth_mix_is_query_major(m.tail->src[0]);
 
     ggml_metal_kargs_depth_mix args = {
         /*.n_embd4   =*/ (int32_t) (states->ne[0]/4),
@@ -915,8 +915,8 @@ static int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
         /*.nbs2      =*/ stack->nb[2],
         /*.nbl2      =*/ last->nb[2],
         /*.nbq1      =*/ query->nb[1],
-        /*.nbd1      =*/ m.tail && !dst_copy ? dst->nb[1] : 0,
-        /*.nbd2      =*/ dst_copy ? states->ne[0]*sizeof(float) : dst->nb[2],
+        /*.nbd1      =*/ m.tail && !dst_copy ? dst->nb[query_major ? 2 : 1] : 0,
+        /*.nbd2      =*/ dst_copy ? states->ne[0]*sizeof(float) : dst->nb[query_major ? 1 : 2],
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, last_mode);
@@ -4022,10 +4022,11 @@ static int64_t ggml_metal_op_mul_mat_splitk_steps(const ggml_tensor * op) {
     return (op->src[0]->ne[0] + N_MM_NK_TOTAL - 1)/N_MM_NK_TOTAL;
 }
 
-// the partial sums need the tensor API, and a Hadamard mat-mul never splits: the FWHT kernels take it
+// the partial sums need the tensor kernel, which full-F32 requests do not take, and a Hadamard mat-mul never splits: the
+// FWHT kernels take it
 static bool ggml_metal_op_mul_mat_splitk_allowed(const ggml_tensor * op, bool has_tensor) {
     return has_tensor && op->op == GGML_OP_MUL_MAT && op->type == GGML_TYPE_F32 &&
-           ggml_get_op_params_i32(op, 1) != GGML_HINT_SRC0_IS_HADAMARD;
+           ggml_get_op_params_i32(op, 1) != GGML_HINT_SRC0_IS_HADAMARD && !ggml_metal_op_mul_mat_full_f32(op);
 }
 
 int ggml_metal_op_mul_mat_splitk(const ggml_tensor * op, bool has_tensor) {

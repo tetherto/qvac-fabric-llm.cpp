@@ -1708,6 +1708,8 @@ struct llama_model_dflash : public llama_model_base {
         ggml_tensor * build_inp_tokens();
         ggml_tensor * build_layers(ggml_tensor * inp_tokens);
         ggml_tensor * build_logits(ggml_tensor * cur);
+        ggml_tensor * build_selector_transforms(ggml_tensor * logits);
+        bool          head_rows_viewable(const llama_model & owner, ggml_tensor * output) const;
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
     };
 
@@ -2622,6 +2624,7 @@ struct llama_model_inkling2 : public llama_model_base {
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
 
         std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+        std::map<const ggml_tensor *, ggml_tensor *> rel_bias_padded; // by attn_rel_bias weight
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

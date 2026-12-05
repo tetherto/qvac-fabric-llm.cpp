@@ -1268,6 +1268,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.head_shortlist =*/ params.speculative.draft.head_shortlist,
     };
 
     const int64_t fit_start_us = llama_time_us();

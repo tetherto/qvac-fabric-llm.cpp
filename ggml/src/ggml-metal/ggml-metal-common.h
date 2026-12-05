@@ -53,6 +53,8 @@ void ggml_graph_optimize(struct ggml_cgraph * gf);
 // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
 bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+// F32 x F32 with an F32 src1 precision: mul_mm stages its operands in float instead of half
+bool ggml_metal_op_mul_mat_full_f32 (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);

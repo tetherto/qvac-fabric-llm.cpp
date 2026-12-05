@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -147,9 +148,63 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Allocate 1..llama_n_batch(ctx) fixed embedding rows. Returns nullptr for invalid capacity or input width.
+// The batch owns the rows until llama_batch_ext_free(); do not modify or free them while llama_process() uses them.
+LLAMA_API llama_batch_ext * llama_batch_ext_init_embd_rows(llama_context * ctx, size_t n_rows, size_t n_embd);
+
+// Start 1..capacity embedding tokens for one sequence; invalid input returns nullptr without changing the batch.
+// Fill all returned rows and set each position with llama_batch_ext_set_pos() before calling llama_process().
+LLAMA_API float * llama_batch_ext_embd_rows_begin(llama_batch_ext * batch, llama_seq_id seq_id, size_t n_rows);
+
+// Like llama_batch_ext_embd_rows_begin(), but keeps the rows already started and adds the new ones after them.
+LLAMA_API float * llama_batch_ext_embd_rows_append(llama_batch_ext * batch, llama_seq_id seq_id, size_t n_rows);
+
+
+// Let a DFlash2 drafter that borrows the target's head rank candidates on a Q2_K copy of it and rescore the best rows on
+// the real head. Returns false, with the context unchanged, when the drafter or the head cannot use such a copy.
+LLAMA_API bool llama_enable_head_shortlist(struct llama_context * ctx);
+
+// Whether this drafter and target head can shortlist, independent of available memory.
+LLAMA_API bool llama_supports_head_shortlist(const struct llama_context * ctx);
+
+// The coarse copy follows the target head's buffer type in a memory fit.
+LLAMA_API ggml_backend_buffer_type_t llama_model_output_buft(const struct llama_model * model);
+
+
+// Plan the graph slots of one-sequence ubatches of 1..n_tokens tokens that output every token (speculative verify
+// widths) now, after any reserve that a context setting left pending, and again after each later reserve.
+// n_tokens is capped at the number of graph slots. The output buffer keeps room for n_tokens outputs from now on.
+// Returns the number of planned slots.
+LLAMA_API int32_t llama_graph_slots_warm(struct llama_context * ctx, int32_t n_tokens);
+
+
+LLAMA_API bool llama_get_kv_unified(const struct llama_context * ctx);
+
+// Preserve KV row dependencies and STANDARD SWA removal history. Pass on both checkpoint write and restore.
+static constexpr llama_state_seq_flags LLAMA_STATE_SEQ_FLAGS_CHECKPOINT = 1u << 31;
+
+// Export seq_id as if positions >= pos_end had not been decoded; restore with llama_state_seq_set_data_ext.
+// Return 0 if the prefix cannot be reconstructed or the flags request on-device state.
+LLAMA_API size_t llama_state_seq_get_size_at(
+        struct llama_context * ctx,
+                llama_seq_id   seq_id,
+       llama_state_seq_flags   flags,
+                   llama_pos   pos_end);
+
+LLAMA_API size_t llama_state_seq_get_data_at(
+        struct llama_context * ctx,
+                     uint8_t * dst,
+                      size_t   size,
+                llama_seq_id   seq_id,
+       llama_state_seq_flags   flags,
+                   llama_pos   pos_end);
+
 //
 // model/context data extraction
 //
+
+// Whether the draft graph groups rows by block for convolution, lattice scoring or a Markov head.
+LLAMA_API bool llama_model_dflash_needs_whole_block(const struct llama_model * model);
 
 // true for a DSpine draft, whose lattice the DFlash2 lattice walk consumes
 LLAMA_API bool llama_model_is_dspine(const struct llama_model * model);

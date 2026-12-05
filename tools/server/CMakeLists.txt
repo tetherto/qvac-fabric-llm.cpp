@@ -30,6 +30,7 @@ add_library(${TARGET} STATIC
     server-slot-sched.cpp
     server-slot-sched.h
     server-spec-n-auto.h
+    server-worker-pool.h
 )
 
 if (BUILD_SHARED_LIBS)

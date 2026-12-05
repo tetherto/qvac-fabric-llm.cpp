@@ -165,6 +165,25 @@ bool server_queue::process_new_tasks(bool is_yielding) {
     }
 }
 
+size_t server_queue::process_front_tasks(const std::function<bool(const server_task &)> & accept,
+                                         const std::function<bool(const server_task &)> & pass) {
+    size_t n_processed = 0;
+    while (true) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        const auto it = std::find_if_not(queue_tasks.begin(), queue_tasks.end(), pass);
+        if (it == queue_tasks.end() || !accept(*it)) {
+            return n_processed;
+        }
+        server_task task = std::move(*it);
+        queue_tasks.erase(it);
+        lock.unlock();
+
+        QUE_DBG("processing front task, id = %d\n", task.id);
+        callback_new_task(std::move(task), false);
+        n_processed++;
+    }
+}
+
 void server_queue::worker_loop() {
     while (true) {
         {

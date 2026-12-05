@@ -1,0 +1,50 @@
+#version 450
+
+// Inkling 2 loop controller, between the tiled passes: a thread sums one gate value's chunk partials in chunk order and
+// scales the cur and msg halves by their inverse RMS, which the chunks' sums of squares give.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer P { float part[]; };   // as loop_ctrl_down_tiled.comp writes it
+layout(binding = 1) writeonly buffer G { float gate[]; };  // [rank, n_tokens]
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+    uint n_tokens;
+    float eps;
+    uint cur_stride;
+    uint msg_stride;
+    uint k_chunk;
+    uint n_splits;
+};
+
+// first = 0 for the cur half, n_splits for the msg half
+float half_sum(const uint first, const uint t, const uint r) {
+    float sum = 0.0f;
+    for (uint c = first; c < first + n_splits; ++c) {
+        sum += part[(c * n_tokens + t) * rank + r];
+    }
+    return sum;
+}
+
+float half_inv_rms(const uint first, const uint t) {
+    const uint squares = 2 * n_splits * n_tokens * rank;
+    float ss = 0.0f;
+    for (uint c = first; c < first + n_splits; ++c) {
+        ss += part[squares + c * n_tokens + t];
+    }
+    return inversesqrt(ss / float(n) + eps);
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= n_tokens * rank) {
+        return;
+    }
+    const uint t = i / rank;
+    const uint r = i % rank;
+    gate[i] = half_inv_rms(0, t) * half_sum(0, t, r) + half_inv_rms(n_splits, t) * half_sum(n_splits, t, r);
+}

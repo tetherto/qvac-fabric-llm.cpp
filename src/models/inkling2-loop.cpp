@@ -1,11 +1,15 @@
 #include "models.h"
 
+// verify steps of up to 8 rows lose accuracy when the dense Q8_0 mat-muls quantize their input to Q8_1
+static constexpr uint32_t INKLING2_LOOP_Q8_0_SRC1_F16_MAX_COLS = 8;
+
 int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
 }
 
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     llama_model_inkling2::load_arch_hparams(ml);
+    hparams.q8_0_src1_f16_max_cols = INKLING2_LOOP_Q8_0_SRC1_F16_MAX_COLS;
 
     ml.get_key(LLM_KV_LOOP_START,     core_start);
     ml.get_key(LLM_KV_LOOP_END,       core_end);

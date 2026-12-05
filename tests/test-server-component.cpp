@@ -2,8 +2,10 @@
 
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-schema.h"
+#include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
 #include <cmath>
@@ -367,6 +369,122 @@ static void test_lora_helpers(testing & t) {
     t.test("lora_get_enabled_ids", [&](testing & t) {
         auto ids = lora_get_enabled_ids({make(p0, 0.0f), make(p1, 0.5f), make(p0, -1.0f), make(p1, 2.0f)});
         t.assert_true("ids", ids == std::vector<size_t>({1, 3}));
+    });
+}
+
+//
+// shared prompt prefix: server_slot_sched::select_leader
+//
+
+static constexpr int32_t SHARE_TEST_GAIN = 512;
+
+static llama_tokens share_test_tokens(int n) {
+    llama_tokens res(n);
+    for (int i = 0; i < n; ++i) {
+        res[i] = 1 + i;
+    }
+    return res;
+}
+
+static server_task share_test_task(llama_tokens tokens) {
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = server_tokens(tokens, false);
+    return task;
+}
+
+static void test_share_select_leader(testing & t) {
+    constexpr int     N_PROMPT  = 1000;
+    constexpr int     N_DIVERGE = 600;
+    constexpr int     ID_SELF   = 0;
+
+    const server_task request = share_test_task(share_test_tokens(N_PROMPT));
+    const server_task same    = share_test_task(share_test_tokens(N_PROMPT));
+
+    llama_tokens diverged_tokens = share_test_tokens(N_PROMPT);
+    diverged_tokens[N_DIVERGE] = 0;
+    const server_task diverged = share_test_task(diverged_tokens);
+
+    const std::vector<common_adapter_lora_info> no_lora;
+    std::vector<common_adapter_lora_info> other_lora(1);
+    other_lora[0].ptr   = reinterpret_cast<llama_adapter_lora *>(0x10);
+    other_lora[0].scale = 1.0f;
+
+    auto slot = [&](int id, const server_task & task, int32_t n_prefill = 0) {
+        server_slot_info info;
+        info.id            = id;
+        info.task          = &task;
+        info.is_processing = true;
+        info.can_lead      = true;
+        info.n_prefill     = n_prefill;
+        info.lora          = &no_lora;
+        return info;
+    };
+
+    auto choose = [&](const std::vector<server_slot_info> & slots, int32_t n_cached = 0, int32_t n_gain = SHARE_TEST_GAIN) {
+        server_slot_sched sched;
+        sched.shared_prefix_min = n_gain;
+        return sched.select_leader(slots, ID_SELF, request, no_lora, n_cached);
+    };
+
+    t.test("identical prompt leaves one token", [&](testing & t) {
+        const auto res = choose({slot(3, same)});
+        t.assert_equal("leader", 3, res.id_slot);
+        t.assert_equal("n_shared", N_PROMPT - 1, res.n_shared);
+    });
+
+    t.test("threshold edge", [&](testing & t) {
+        t.assert_equal("gain == threshold waits", 3, choose({slot(3, same)}, 0, N_PROMPT - 1).id_slot);
+        t.assert_equal("gain == threshold - 1 does not", -1, choose({slot(3, same)}, 0, N_PROMPT).id_slot);
+        t.assert_equal("cached counts against the gain", -1, choose({slot(3, same)}, N_PROMPT - SHARE_TEST_GAIN).id_slot);
+        t.assert_equal("0 = off", -1, choose({slot(3, same)}, 0, 0).id_slot);
+    });
+
+    t.test("leader past the prefix, decoding or itself", [&](testing & t) {
+        t.assert_equal("prefill at the prefix", -1, choose({slot(3, same, N_PROMPT - 1)}).id_slot);
+        t.assert_equal("prefill one before", 3, choose({slot(3, same, N_PROMPT - 2)}).id_slot);
+
+        auto decoding = slot(3, same);
+        decoding.can_lead = false;
+        t.assert_equal("decoding", -1, choose({decoding}).id_slot);
+
+        t.assert_equal("own slot", -1, choose({slot(ID_SELF, same)}).id_slot);
+    });
+
+    t.test("adapter mismatch", [&](testing & t) {
+        auto adapted = slot(3, same);
+        adapted.lora = &other_lora;
+        t.assert_equal("other lora", -1, choose({adapted}).id_slot);
+    });
+
+    t.test("longest prefix wins", [&](testing & t) {
+        const auto res = choose({slot(1, diverged), slot(2, same), slot(4, same)});
+        t.assert_equal("leader", 2, res.id_slot);
+        t.assert_equal("n_shared", N_PROMPT - 1, res.n_shared);
+
+        const auto prefix = choose({slot(1, diverged)});
+        t.assert_equal("prefix-only leader", 1, prefix.id_slot);
+        t.assert_equal("prefix-only n_shared", N_DIVERGE, prefix.n_shared);
+    });
+
+    t.test("a media token in the shared prefix", [&](testing & t) {
+        llama_tokens media_tokens = share_test_tokens(N_PROMPT);
+        media_tokens[N_PROMPT / 2] = LLAMA_TOKEN_NULL;
+        const server_task media      = share_test_task(media_tokens);
+        const server_task media_peer = share_test_task(media_tokens);
+
+        server_slot_sched sched;
+        sched.shared_prefix_min = SHARE_TEST_GAIN;
+        t.assert_equal("no leader", -1, sched.select_leader({slot(3, media_peer)}, ID_SELF, media, no_lora, 0).id_slot);
+    });
+
+    t.test("a leader that restored more waits for one token", [&](testing & t) {
+        constexpr int32_t N_CACHED = N_PROMPT - SHARE_TEST_GAIN;
+
+        auto restored = slot(3, same, N_CACHED + 1);
+        t.assert_equal("cold leader", -1, choose({restored}, N_CACHED).id_slot);
+
+        restored.n_cached = N_CACHED + 1;
+        t.assert_equal("restored leader", 3, choose({restored}, N_CACHED).id_slot);
     });
 }
 
@@ -852,6 +970,62 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static server_task make_task(int id, server_task_type type) {
+    server_task task(type);
+    task.id = id;
+    return task;
+}
+
+static void test_server_queue_front_tasks(testing & t) {
+    const auto is_completion = [](const server_task & task) { return task.type == SERVER_TASK_TYPE_COMPLETION; };
+    const auto is_next = [](const server_task & task) { return task.type == SERVER_TASK_TYPE_NEXT_RESPONSE; };
+    const auto none = [](const server_task &) { return false; };
+
+    t.test("takes front tasks in order and stops at the first other task", [&](testing & t) {
+        server_queue queue;
+        std::vector<int> seen;
+        queue.on_new_task([&](server_task && task, bool is_yielding) {
+            t.assert_true("not yielding", !is_yielding);
+            seen.push_back(task.id);
+            return true;
+        });
+        queue.post(make_task(1, SERVER_TASK_TYPE_COMPLETION));
+        queue.post(make_task(2, SERVER_TASK_TYPE_COMPLETION));
+        queue.post(make_task(3, SERVER_TASK_TYPE_METRICS));
+        queue.post(make_task(4, SERVER_TASK_TYPE_COMPLETION));
+
+        t.assert_equal("processed", (size_t) 2, queue.process_front_tasks(is_completion, none));
+        t.assert_true("ids 1 and 2", seen == std::vector<int>{1, 2});
+        t.assert_equal("blocked by the metrics task", (size_t) 0, queue.process_front_tasks(is_completion, none));
+    });
+
+    t.test("looks past the passed tasks and keeps them queued", [&](testing & t) {
+        server_queue queue;
+        std::vector<int> seen;
+        queue.on_new_task([&](server_task && task, bool) {
+            seen.push_back(task.id);
+            return true;
+        });
+        queue.post(make_task(5, SERVER_TASK_TYPE_NEXT_RESPONSE));
+        queue.post(make_task(6, SERVER_TASK_TYPE_COMPLETION));
+        queue.post(make_task(7, SERVER_TASK_TYPE_NEXT_RESPONSE));
+        queue.post(make_task(8, SERVER_TASK_TYPE_COMPLETION));
+        queue.post(make_task(9, SERVER_TASK_TYPE_METRICS));
+        queue.post(make_task(10, SERVER_TASK_TYPE_COMPLETION));
+
+        t.assert_equal("processed", (size_t) 2, queue.process_front_tasks(is_completion, is_next));
+        t.assert_true("ids 6 and 8", seen == std::vector<int>{6, 8});
+        t.assert_equal("blocked without the pass rule", (size_t) 0, queue.process_front_tasks(is_completion, none));
+        t.assert_equal("still blocked by the metrics task", (size_t) 0, queue.process_front_tasks(is_completion, is_next));
+    });
+
+    t.test("empty queue", [&](testing & t) {
+        server_queue queue;
+        queue.on_new_task([&](server_task &&, bool) { return true; });
+        t.assert_equal("processed", (size_t) 0, queue.process_front_tasks(is_completion, none));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -880,6 +1054,8 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("server_queue_front_tasks", test_server_queue_front_tasks);
+    t.test("share_select_leader", test_share_select_leader);
 
     return t.summary();
 }

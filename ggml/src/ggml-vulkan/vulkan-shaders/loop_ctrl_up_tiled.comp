@@ -1,0 +1,117 @@
+#version 450
+
+// Inkling 2 loop controller, pass 2 for many tokens: a workgroup takes TILE channels of TILE tokens, projects the gate on
+// the gain and forget weights through shared memory, then writes (cur - tanh(forget) * cur) + tanh(gain) * msg as
+// loop_ctrl_up.comp rounds it. Each thread keeps SPAN x SPAN sums of both projections.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer C  { float cur[]; };   // [n, n_tokens], rows cur_stride apart
+layout(binding = 1) readonly buffer M  { float msg[]; };   // [n, n_tokens], rows msg_stride apart
+layout(binding = 2) readonly buffer G  { float gate[]; };  // [rank, n_tokens]
+layout(binding = 3) readonly buffer WG { float wg[]; };    // [rank, n]
+layout(binding = 4) readonly buffer WF { float wf[]; };    // [rank, n]
+layout(binding = 5) writeonly buffer D { float dst[]; };   // [n, n_tokens]
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+    uint n_tokens;
+    float eps;
+    uint cur_stride;
+    uint msg_stride;
+};
+
+const uint TILE   = 64;
+const uint K_STEP = 32;
+const uint LANES  = 16;
+const uint SPAN   = TILE / LANES;
+
+shared float gains[TILE][K_STEP + 1];
+shared float forgets[TILE][K_STEP + 1];
+shared float gates[TILE][K_STEP + 1];
+
+// unary.comp's op_tanh; a function, so the precise terms below do not mark its operations
+float op_tanh(float x) {
+    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+}
+
+void load_step(const uint c0, const uint t0, const uint k0, const uint tid) {
+    for (uint i = tid; i < TILE * K_STEP; i += BLOCK_SIZE) {
+        const uint row = i / K_STEP;
+        const uint kk  = i % K_STEP;
+        const uint c   = c0 + row;
+        const uint k   = k0 + kk;
+        const bool w_in = c < n && k < rank;
+        gains[row][kk]   = w_in ? wg[c * rank + k] : 0.0f;
+        forgets[row][kk] = w_in ? wf[c * rank + k] : 0.0f;
+        gates[row][kk]   = k < rank ? gate[min(t0 + row, n_tokens - 1) * rank + k] : 0.0f;
+    }
+}
+
+void accumulate_step(inout float ga[SPAN][SPAN], inout float fo[SPAN][SPAN], const uint tr, const uint tt) {
+    [[unroll]] for (uint kk = 0; kk < K_STEP; ++kk) {
+        float a[SPAN];
+        float b[SPAN];
+        float g[SPAN];
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            a[i] = gains[tr + LANES * i][kk];
+            b[i] = forgets[tr + LANES * i][kk];
+            g[i] = gates[tt + LANES * i][kk];
+        }
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+                ga[i][j] += a[i] * g[j];
+                fo[i][j] += b[i] * g[j];
+            }
+        }
+    }
+}
+
+void store_mix(const float ga[SPAN][SPAN], const float fo[SPAN][SPAN], const uint c0, const uint t0, const uint tr, const uint tt) {
+    [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+        const uint t = t0 + tt + LANES * j;
+        [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+            const uint c = c0 + tr + LANES * i;
+            if (t >= n_tokens || c >= n) {
+                continue;
+            }
+            const float cv = cur[t * cur_stride + c];
+            // each product and sum rounds on its own, as the separate MUL, SUB and ADD passes do
+            precise float forget_c = op_tanh(fo[i][j]) * cv;
+            precise float gain_m   = op_tanh(ga[i][j]) * msg[t * msg_stride + c];
+            precise float mixed    = (cv - forget_c) + gain_m;
+            dst[t * n + c] = mixed;
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint c0  = gl_WorkGroupID.x * TILE;
+    const uint t0  = gl_WorkGroupID.y * TILE;
+    const uint tr  = tid % LANES;
+    const uint tt  = tid / LANES;
+
+    float ga[SPAN][SPAN];
+    float fo[SPAN][SPAN];
+    [[unroll]] for (uint i = 0; i < SPAN; ++i) {
+        [[unroll]] for (uint j = 0; j < SPAN; ++j) {
+            ga[i][j] = 0.0f;
+            fo[i][j] = 0.0f;
+        }
+    }
+
+    for (uint k0 = 0; k0 < rank; k0 += K_STEP) {
+        barrier();
+        load_step(c0, t0, k0, tid);
+        barrier();
+        accumulate_step(ga, fo, tr, tt);
+    }
+
+    store_mix(ga, fo, c0, t0, tr, tt);
+}

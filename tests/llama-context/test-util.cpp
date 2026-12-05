@@ -2,18 +2,23 @@
 
 #include "test-log.h"
 
-#include "../../src/llama-ext.h" // llama_memory_get_buffers, llama_memory_seq_state_split, llama_arch_from_string
+#include "../../src/llama-context.h" // LLAMA_GRAPH_SLOTS_DEFAULT
+#include "../../src/llama-io.h"
+#include "../../src/llama-memory.h"
 
 #include "common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 const double NMSE_THRESHOLD = 1e-5;
 
@@ -228,6 +233,22 @@ bool get_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, std
     return true;
 }
 
+bool get_seq_state_at(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, llama_pos pos_end, std::vector<uint8_t> & state) {
+    const size_t state_size = llama_state_seq_get_size_at(ctx, seq_id, flags, pos_end);
+    if (state_size == 0) {
+        return false;
+    }
+
+    state.resize(state_size);
+    const size_t ncopy = llama_state_seq_get_data_at(ctx, state.data(), state.size(), seq_id, flags, pos_end);
+    if (ncopy != state.size()) {
+        TLOG_ERR("%s: sequence state length %zu does not match expected length %zu\n", __func__, ncopy, state.size());
+        return false;
+    }
+
+    return true;
+}
+
 bool set_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, const std::vector<uint8_t> & state) {
     const size_t nset = llama_state_seq_set_data_ext(ctx, state.data(), state.size(), seq_id, flags);
     if (nset != state.size()) {
@@ -239,6 +260,9 @@ bool set_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, con
 }
 
 bool get_seq_state_split(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, seq_state & state) {
+    // the memory is read directly, so a decode still running on the device must finish first
+    llama_synchronize(ctx);
+
     if (!llama_memory_seq_state_split(llama_get_memory(ctx), seq_id, flags, state.meta, state.values)) {
         TLOG_ERR("%s: the state of seq %d could not be split\n", __func__, seq_id);
         return false;
@@ -303,6 +327,149 @@ bool blobs_equal(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b)
     return false;
 }
 
+double tensor_state_diff::relative() const {
+    return max_abs == 0.0 ? max_diff : max_diff / max_abs;
+}
+
+bool tensor_state_diff::within(double limit) const {
+    return n_nonfinite == 0 && max_diff <= limit * max_abs;
+}
+
+std::string tensor_state_diff::describe(const char * type, double limit) const {
+    return string_format("%s: %zu tensors, %zu differing elements, %zu non-finite pairs, "
+            "worst %s: max diff %g, max magnitude %g, ratio %g (limit %g)",
+            type, n_tensors, n_diff, n_nonfinite, n_tensors ? worst_name.c_str() : "(none)",
+            max_diff, max_abs, relative(), limit);
+}
+
+static void compare_exact_bytes(conv_state_diff & diff, const uint8_t * a, const uint8_t * b, size_t off, size_t size) {
+    if (size == 0 || memcmp(a + off, b + off, size) == 0) {
+        return;
+    }
+    for (size_t i = off; i < off + size; ++i) {
+        if (a[i] != b[i] && diff.n_exact_diff++ == 0) {
+            diff.first_exact_diff = i;
+        }
+    }
+}
+
+template <typename T, typename Convert>
+static bool compare_tensor_bytes(tensor_state_diff & stats, const char * name, const uint8_t * a, const uint8_t * b,
+        size_t size, Convert to_float) {
+    if (size % sizeof(T) != 0) {
+        return false;
+    }
+    tensor_state_diff row;
+    for (size_t i = 0; i < size; i += sizeof(T)) {
+        T u, v;
+        memcpy(&u, a + i, sizeof(T));
+        memcpy(&v, b + i, sizeof(T));
+        const double x = to_float(u), y = to_float(v);
+        stats.n_diff += x != y;
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            ++stats.n_nonfinite;
+            row.max_diff = std::numeric_limits<double>::infinity();
+            continue;
+        }
+        row.max_diff = std::max(row.max_diff, std::fabs(x - y));
+        row.max_abs  = std::max(row.max_abs, std::max(std::fabs(x), std::fabs(y)));
+    }
+    if (stats.n_tensors++ == 0 || row.relative() > stats.relative()) {
+        stats.worst_name = name;
+        stats.max_diff   = row.max_diff;
+        stats.max_abs    = row.max_abs;
+    }
+    return true;
+}
+
+namespace {
+// Replay only the layout: write() supplies authoritative metadata; write_tensor() identifies
+// typed payloads even in SWA streams and transposed V. No tensor data is fetched a second time.
+class conv_state_compare_io : public llama_io_write_i {
+public:
+    conv_state_compare_io(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b) : a(a), b(b) {}
+
+    void write(const void * src, size_t size) override {
+        if (fits(size)) {
+            valid = memcmp(a.data() + off, src, size) == 0 && memcmp(b.data() + off, src, size) == 0;
+            off += size;
+        }
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t /*offset*/, size_t size) override {
+        if (!fits(size)) {
+            return;
+        }
+        const auto * lhs = a.data() + off;
+        const auto * rhs = b.data() + off;
+        const char * name = ggml_get_name(tensor);
+        switch (tensor->type) {
+            case GGML_TYPE_F16:
+                valid = compare_tensor_bytes<ggml_fp16_t>(diff.half, name, lhs, rhs, size, ggml_fp16_to_fp32);
+                break;
+            case GGML_TYPE_BF16:
+                valid = compare_tensor_bytes<ggml_bf16_t>(diff.half, name, lhs, rhs, size, ggml_bf16_to_fp32);
+                break;
+            case GGML_TYPE_F32:
+                valid = compare_tensor_bytes<float>(diff.f32, name, lhs, rhs, size, [](float x) { return x; });
+                break;
+            default:
+                valid = tensor->type < GGML_TYPE_COUNT && ggml_type_size(tensor->type) > 0;
+                if (valid) {
+                    compare_exact_bytes(diff, a.data(), b.data(), off, size);
+                }
+        }
+        off += size;
+    }
+
+    size_t n_bytes() override { return off; }
+    bool complete() const { return valid && off == a.size() && off == b.size(); }
+    conv_state_diff diff;
+
+private:
+    bool fits(size_t size) {
+        valid = valid && size <= a.size() - off && size <= b.size() - off;
+        return valid;
+    }
+
+    const std::vector<uint8_t> & a;
+    const std::vector<uint8_t> & b;
+    size_t off = 0;
+    bool valid = true;
+};
+} // namespace
+
+static conv_state_diff exact_state_diff(const std::vector<uint8_t> & a, const std::vector<uint8_t> & b) {
+    conv_state_diff diff;
+    const size_t common = std::min(a.size(), b.size());
+    compare_exact_bytes(diff, a.data(), b.data(), 0, common);
+    if (a.size() != b.size()) {
+        if (!diff.n_exact_diff) {
+            diff.first_exact_diff = common;
+        }
+        diff.n_exact_diff += std::max(a.size(), b.size()) - common;
+    }
+    diff.exact_fallback = true;
+    diff.equal = diff.n_exact_diff == 0;
+    return diff;
+}
+
+conv_state_diff compare_conv_state(const llama_context * stopped, llama_seq_id seq_id,
+        const std::vector<uint8_t> & a, const std::vector<uint8_t> & b) {
+    // state_seq_get_data writes these before handing the stream to the memory writer.
+    constexpr uint32_t seq_state_magic = 0xaf143cd8;
+    conv_state_compare_io io(a, b);
+    io.write(&seq_state_magic, sizeof(seq_state_magic));
+    io.write(&seq_id, sizeof(seq_id));
+    llama_get_memory(stopped)->state_write(io, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (!io.complete()) {
+        return exact_state_diff(a, b);
+    }
+    auto & diff = io.diff;
+    diff.equal = diff.n_exact_diff == 0 && diff.half.within(diff.half_tol) && diff.f32.within(diff.f32_tol);
+    return std::move(io.diff);
+}
+
 bool corrupt_state(std::vector<uint8_t> & data) {
     if (data.size() < 3*4096) {
         TLOG_ERR("%s: state of %zu bytes is too small to corrupt\n", __func__, data.size());
@@ -317,44 +484,78 @@ bool corrupt_state(std::vector<uint8_t> & data) {
 // context
 //
 
-// the scheduler reads GGML_SCHED_DEBUG_REALLOC when the context is created; the models run on
-// several threads, so every context is created while holding this lock and the variable is only
-// changed under it
-static llama_context * init_from_model(llama_model * model, const llama_context_params & cparams, bool realloc_check) {
+// the variables a context reads when it is created, which ctx_opts override per context
+static constexpr const char * ENV_SCHED_DEBUG_REALLOC  = "GGML_SCHED_DEBUG_REALLOC";
+static constexpr const char * ENV_GRAPH_SLOTS          = "LLAMA_GRAPH_SLOTS";
+static constexpr const char * ENV_GRAPH_SLOT_PREWARM   = "LLAMA_GRAPH_SLOT_PREWARM";
+static constexpr const char * ENV_GRAPH_REUSE_DISABLE  = "LLAMA_GRAPH_REUSE_DISABLE";
+
+// the values that mean the same as an unset variable
+#ifdef GGML_SCHED_NO_REALLOC
+static constexpr const char * SCHED_DEBUG_REALLOC_UNSET = "1";
+#else
+static constexpr const char * SCHED_DEBUG_REALLOC_UNSET = "0";
+#endif
+static constexpr const char * GRAPH_SLOT_PREWARM_UNSET  = "1";
+static constexpr const char * GRAPH_REUSE_DISABLE_UNSET = "0";
+
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void seed_ctx_env() {
+    const std::string slots = std::to_string(LLAMA_GRAPH_SLOTS_DEFAULT);
+    const std::pair<const char *, const char *> unset_values[] = {
+        { ENV_SCHED_DEBUG_REALLOC, SCHED_DEBUG_REALLOC_UNSET },
+        { ENV_GRAPH_SLOTS,         slots.c_str()             },
+        { ENV_GRAPH_SLOT_PREWARM,  GRAPH_SLOT_PREWARM_UNSET  },
+        { ENV_GRAPH_REUSE_DISABLE, GRAPH_REUSE_DISABLE_UNSET },
+    };
+    for (const auto & [name, value] : unset_values) {
+        if (!getenv(name)) {
+            set_env(name, value);
+        }
+    }
+}
+
+// sets a seeded variable while the context is created, then restores it; it only replaces the value, since adding
+// or removing a name moves the environment array that another model's thread may be reading
+struct scoped_env {
+    const char * name;
+    std::string  prev_val;
+
+    scoped_env(const char * name, const char * value) : name(name) {
+        const char * prev = getenv(name);
+        GGML_ASSERT(prev && value && "seed_ctx_env() must run before the first context");
+        prev_val = prev;
+        set_env(name, value);
+    }
+    ~scoped_env() { set_env(name, prev_val.c_str()); }
+};
+
+static llama_context * init_from_model(llama_model * model, const llama_context_params & cparams, bool realloc_check,
+                                       int32_t graph_slots, const char * graph_slot_prewarm, bool graph_reuse) {
     static std::mutex env_mutex;
     std::lock_guard<std::mutex> lock(env_mutex);
 
-    if (realloc_check) {
-        return llama_init_from_model(model, cparams);
-    }
+    const std::string slots = std::to_string(graph_slots);
+    std::unique_ptr<scoped_env> env_realloc = realloc_check ? nullptr : std::make_unique<scoped_env>(ENV_SCHED_DEBUG_REALLOC, "0");
+    std::unique_ptr<scoped_env> env_slots   = graph_slots < 0 ? nullptr : std::make_unique<scoped_env>(ENV_GRAPH_SLOTS, slots.c_str());
+    const scoped_env env_prewarm(ENV_GRAPH_SLOT_PREWARM, graph_slot_prewarm);
+    std::unique_ptr<scoped_env> env_reuse   = graph_reuse ? nullptr : std::make_unique<scoped_env>(ENV_GRAPH_REUSE_DISABLE, "1");
 
-    const auto set_env = [](const char * value) {
-#ifdef _WIN32
-        _putenv_s("GGML_SCHED_DEBUG_REALLOC", value ? value : "");
-#else
-        if (value) {
-            setenv("GGML_SCHED_DEBUG_REALLOC", value, 1);
-        } else {
-            unsetenv("GGML_SCHED_DEBUG_REALLOC");
-        }
-#endif
-    };
-
-    const char *      prev     = getenv("GGML_SCHED_DEBUG_REALLOC");
-    const bool        prev_set = prev != nullptr;
-    const std::string prev_val = prev_set ? prev : "";
-
-    set_env("0");
-    llama_context * ctx = llama_init_from_model(model, cparams);
-    set_env(prev_set ? prev_val.c_str() : nullptr);
-
-    return ctx;
+    return llama_init_from_model(model, cparams);
 }
 
 // fill the buffers of the cache before a restore - a restore that reads cells it never wrote
 // then produces garbage instead of silently passing
-llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check) {
-    llama_context_ptr ctx{init_from_model(model, cparams, realloc_check)};
+llama_context_ptr init_ctx(llama_model * model, llama_context_params cparams, uint8_t fill, bool realloc_check, int32_t graph_slots,
+                           const char * graph_slot_prewarm, bool graph_reuse) {
+    llama_context_ptr ctx{init_from_model(model, cparams, realloc_check, graph_slots, graph_slot_prewarm, graph_reuse)};
     if (!ctx || fill == 0) {
         return ctx;
     }
@@ -415,7 +616,7 @@ llama_context_ptr make_ctx(llama_model * model, const common_params & params, co
         cparams.cb_eval_user_data = opts.cb_eval_user_data;
     }
 
-    return init_ctx(model, cparams, opts.fill, opts.realloc_check);
+    return init_ctx(model, cparams, opts.fill, opts.realloc_check, opts.graph_slots, opts.graph_slot_prewarm, opts.graph_reuse);
 }
 
 llama_sampler_ptr make_dist_sampler(uint32_t seed) {

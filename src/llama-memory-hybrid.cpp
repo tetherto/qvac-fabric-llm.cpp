@@ -209,6 +209,10 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
     mem_recr->state_write(io, seq_id, flags);
 }
 
+bool llama_memory_hybrid::state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const {
+    return mem_attn->state_write_at(io, seq_id, flags, pos_end) && mem_recr->state_write_at(io, seq_id, flags, pos_end);
+}
+
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     try {
         mem_attn->state_read(io, seq_id, flags);

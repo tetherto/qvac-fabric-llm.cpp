@@ -135,6 +135,8 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    llama_memory_context_ptr init_plan(const llama_ubatch & ubatch, uint32_t n_back) override;
+
     bool get_can_shift() const override;
 
     void clear(bool data) override;
@@ -155,6 +157,8 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    bool state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const override;
 
     //
     // llama_kv_cache specific API
@@ -225,9 +229,24 @@ public:
     // preparation API
     //
 
+    // the graph sizes of a ubatch where prepare() placed it
+    struct placed_size {
+        uint32_t n_kv      = 0;
+        uint32_t n_kv_rows = 0;
+
+        bool operator==(const placed_size & size) const {
+            return n_kv == size.n_kv && n_kv_rows == size.n_kv_rows;
+        }
+    };
+
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
-    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    //   sizes: if set, filled with the graph sizes of each ubatch where it was placed
+    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches, std::vector<placed_size> * sizes = nullptr);
+
+    // prepare() of a ubatch of one sequence after the positions of that sequence from the ubatch's first one onwards
+    // are removed; the removed cells, the heads and the removal records are restored
+    slot_info_vec_t prepare_replacing(const llama_ubatch & ubatch, placed_size & size);
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
@@ -256,6 +275,7 @@ public:
     void set_input_k_shift_data(int32_t * data) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void note_bidirectional_rows(const llama_ubatch & ubatch, const slot_info & sinfo);
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
@@ -271,6 +291,9 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    struct purge_backup;
+    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, std::vector<purge_backup> * trial_purges);
+
     const llama_model & model;
     const llama_hparams & hparams;
 
@@ -293,6 +316,9 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+    const bool graph_slot_padding;
+
+    uint32_t get_pad_base(size_t n_tokens) const;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
@@ -342,6 +368,10 @@ private:
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
+    // First missing position for full attention, last missing position for SWA.
+    // -1 means no recorded loss; a shift makes the missing positions unknown.
+    std::vector<llama_pos> seq_pos_rm;
+
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
 
@@ -373,12 +403,27 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
     };
 
-    void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
+    // the cells of seq_id (any with -1) in stream strm below pos_end that are not SWA-masked relative to pos_end - 1,
+    // pos_end < 0: all positions, masked relative to the sequence's last position
+    bool state_cell_ranges(cell_ranges_t & cr, llama_seq_id seq_id, llama_pos pos_end, llama_pos * max_masked) const;
+
+    bool state_write_cells(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_end, llama_state_seq_flags flags) const;
+    void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id, bool checkpoint) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
+    // no cell of seq_id that the window at position pos_end - 1 attends to was overwritten
+    bool window_intact(llama_seq_id seq_id, llama_pos pos_end) const;
+
+    void note_removed(llama_seq_id seq_id, llama_pos pos);
+    void note_rm_below_max(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    void note_shifted(const llama_kv_cells::seq_set_t & owners);
+    void forget_rm_of_empty_seqs(llama_seq_id seq_id);
+
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, bool checkpoint, const slot_info * sinfo_in);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+    void restore_pos_rm(llama_seq_id seq_id);
+    void state_read_swa_history(llama_io_read_i & io, llama_seq_id seq_id, bool restored);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
@@ -408,6 +453,13 @@ public:
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
             std::vector<llama_ubatch> ubatches);
+
+    // used to create a plan context: builds the graph of the ubatch where prepare() placed it, is never applied
+    llama_kv_cache_context(
+            llama_kv_cache * kv,
+            slot_info_vec_t sinfos,
+            std::vector<llama_ubatch> ubatches,
+            llama_kv_cache::placed_size size);
 
     virtual ~llama_kv_cache_context();
 
@@ -491,6 +543,8 @@ private:
     slot_info_vec_t sinfos;
 
     std::vector<llama_ubatch> ubatches;
+
+    bool plan = false;
 
     //
     // data needed for building the compute graph for the current ubatch:

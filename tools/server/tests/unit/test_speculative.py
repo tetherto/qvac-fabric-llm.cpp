@@ -231,6 +231,69 @@ def test_multi_requests_parallel(n_slots: int, n_requests: int):
         assert match_regex("(wise|kind|owl|answer)+", res.body["content"])
 
 
+PARALLEL_VERIFY_PROMPTS = [
+    "I believe the meaning of life is",
+    "Once upon a time, there was a little girl",
+    "The cat sat on the mat and",
+    "Tom and his dog went to the park",
+]
+
+
+def test_parallel_verify_matches_one_slot():
+    # the greedy drafts of several slots are verified on threads: each slot gets the tokens it gets alone
+    global server
+    server.n_slots = len(PARALLEL_VERIFY_PROMPTS)
+    server.start()
+
+    def request(prompt: str) -> dict:
+        return {"prompt": prompt, "temperature": 0.0, "top_k": 1, "n_predict": 32, "cache_prompt": False,
+                "return_tokens": True}
+
+    alone = []
+    for prompt in PARALLEL_VERIFY_PROMPTS:
+        res = server.make_request("POST", "/completion", data=request(prompt))
+        assert res.status_code == 200
+        alone.append(res.body["tokens"])
+    # distinct outputs, so that tokens handed to the wrong slot fail the comparison
+    assert len({tuple(tokens) for tokens in alone}) == len(alone)
+
+    tasks = [(server.make_request, ("POST", "/completion", request(prompt))) for prompt in PARALLEL_VERIFY_PROMPTS]
+    results = parallel_function_calls(tasks)
+    for tokens, res in zip(alone, results):
+        assert res.status_code == 200
+        assert res.body["timings"]["draft_n"] > 0
+        assert res.body["tokens"] == tokens
+
+
+@pytest.mark.parametrize("n_predicts", [
+    (5, 13),
+    (2, 9),
+])
+def test_n_auto_finishing_slot_emits_n_predict(n_predicts):
+    # two slots at one n_auto draft length: the slot that finishes first drafts the shared length, its tokens accepted
+    # past n_predict are not emitted
+    global server
+    server.n_slots = 2
+    server.spec_draft_n_auto = True
+    assert server.spec_draft_n_max is not None
+    server.spec_synth_rates = [1.0] * server.spec_draft_n_max
+    server.start()
+    tasks = []
+    for n_predict in n_predicts:
+        tasks.append((server.make_request, ("POST", "/completion", {
+            "prompt": "I believe the meaning of life is",
+            "temperature": 0.0,
+            "top_k": 1,
+            "n_predict": n_predict,
+            "return_tokens": True,
+        })))
+    results = parallel_function_calls(tasks)
+    for n_predict, res in zip(n_predicts, results):
+        assert res.status_code == 200
+        assert len(res.body["tokens"]) == n_predict
+        assert res.body["timings"]["predicted_n"] == n_predict
+
+
 def test_draft_token_probs():
     # tokens accepted from the draft must carry the target model's probabilities,
     # same as without speculative decoding (#24271)

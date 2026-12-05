@@ -1576,12 +1576,12 @@ class ggml_webgpu_shader_lib {
         return argmax_pipelines.at(vec4);
     }
 
-    webgpu_pipeline get_set_rows_pipeline(const ggml_webgpu_shader_lib_context & context) {
+    webgpu_pipeline get_set_rows_pipeline(const ggml_webgpu_shader_lib_context & context, bool vec4_aligned) {
         const bool                        quantized = ggml_is_quantized(context.dst->type);
         ggml_webgpu_set_rows_pipeline_key key       = {};
         key.src0_type                               = context.src0->type;
         key.dst_type                                = context.dst->type;
-        key.vec4        = (context.dst->type == GGML_TYPE_F32 || context.dst->type == GGML_TYPE_F16) &&
+        key.vec4        = vec4_aligned && (context.dst->type == GGML_TYPE_F32 || context.dst->type == GGML_TYPE_F16) &&
                           context.src0->type == GGML_TYPE_F32 && context.src0->ne[0] % 4 == 0;
         key.i64_idx     = context.src1->type == GGML_TYPE_I64;
         key.pair_blocks = quantized && ((context.src0->ne[0] / ggml_blck_size(context.dst->type)) % 2 == 0);

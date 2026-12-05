@@ -4,6 +4,7 @@
 #include "ggml.h"
 
 #include "../ggml/src/ggml-backend-impl.h"
+#include "../ggml/src/ggml-vulkan/ggml-vulkan-capacity.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -282,6 +283,104 @@ static bool test_tensor_n_mixed_buft(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+static bool test_copy_order(ggml_backend_buffer_type_t dst_buft, ggml_backend_buffer_type_t src_buft, bool test_identity) {
+    const float seed[] = { 1, 2 };
+    const float initial[] = { 10, 11, 12 };
+    const float replacement[] = { 7, 8 };
+    constexpr size_t pair_len = sizeof(seed)/sizeof(seed[0]);
+    constexpr size_t scratch_len = sizeof(initial)/sizeof(initial[0]);
+    constexpr size_t n_tensors = 7;
+    ggml_context_ptr ctx(ggml_init({ n_tensors*ggml_tensor_overhead(), nullptr, true }));
+    if (!ctx) {
+        return false;
+    }
+
+    std::vector<ggml_tensor *> local, source;
+    auto dst_buf = alloc_tensors(ctx.get(), dst_buft, { pair_len, scratch_len, pair_len }, local);
+    auto src_buf = alloc_tensors(ctx.get(), src_buft, { pair_len }, source);
+    if (!dst_buf || !src_buf) {
+        return false;
+    }
+    auto * lo = ggml_view_1d(ctx.get(), local[1], pair_len, 0);
+    auto * hi = ggml_view_1d(ctx.get(), local[1], pair_len, sizeof(float));
+    if (ggml_backend_view_init(lo) != GGML_STATUS_SUCCESS || ggml_backend_view_init(hi) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    ggml_backend_tensor_set(local[0], seed, 0, sizeof(seed));
+    ggml_backend_tensor_set(local[1], initial, 0, sizeof(initial));
+    ggml_backend_tensor_set(source[0], replacement, 0, sizeof(replacement));
+
+    // The pairs do not overlap internally. Later pairs read or overwrite bytes touched by earlier pairs.
+    const ggml_tensor * srcs[] = { local[0], hi, source[0], local[0] };
+    ggml_tensor * dsts[] = { lo, local[2], hi, lo };
+    ggml_backend_tensor_copy_n(srcs, dsts, sizeof(srcs)/sizeof(srcs[0]));
+
+    if (test_identity) {
+        auto * alias = ggml_view_1d(ctx.get(), local[1], pair_len, sizeof(float));
+        if (ggml_backend_view_init(alias) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        const ggml_tensor * identities[] = { lo, alias };
+        ggml_tensor * same_storage[] = { lo, hi };
+        ggml_backend_tensor_copy_n(identities, same_storage, sizeof(identities)/sizeof(identities[0]));
+    }
+
+    float scratch[scratch_len], saved[pair_len];
+    ggml_backend_tensor_get(local[1], scratch, 0, sizeof(scratch));
+    ggml_backend_tensor_get(local[2], saved, 0, sizeof(saved));
+    const float expected_scratch[] = { seed[0], seed[1], replacement[1] };
+    const float expected_saved[] = { seed[1], initial[2] };
+    return memcmp(scratch, expected_scratch, sizeof(scratch)) == 0 && memcmp(saved, expected_saved, sizeof(saved)) == 0;
+}
+
+static bool test_device_copy_order(ggml_backend_dev_t dev) {
+    const auto dst_buft = ggml_backend_dev_buffer_type(dev);
+    const auto reg = ggml_backend_dev_backend_reg(dev);
+    const bool is_vk = reg == ggml_backend_reg_by_name("Vulkan");
+    if (!is_vk && dst_buft != ggml_backend_cpu_buffer_type()) {
+        return true;
+    }
+    if (!test_copy_order(dst_buft, dst_buft, is_vk)) {
+        return false;
+    }
+    if (!is_vk || ggml_backend_reg_dev_count(reg) < 2) {
+        return true;
+    }
+    // Keep all destinations on one device; only the middle write comes from the other device.
+    const auto other = ggml_backend_reg_dev_get(reg, dev == ggml_backend_reg_dev_get(reg, 0) ? 1 : 0);
+    return test_copy_order(dst_buft, ggml_backend_dev_buffer_type(other), false);
+}
+
+// a zero-byte async set or get leaves the tensor and the host memory untouched, like the synchronous calls
+static bool test_device_empty_async(ggml_backend_dev_t dev) {
+    const float stored[] = { 1, 2, 3, 4 };
+    const float sentinel[] = { -1, -1, -1, -1 };
+    constexpr size_t n_values = sizeof(stored)/sizeof(stored[0]);
+
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    if (!backend || !ctx) {
+        return false;
+    }
+    std::vector<ggml_tensor *> tensors;
+    auto buf = alloc_tensors(ctx.get(), ggml_backend_dev_buffer_type(dev), { n_values }, tensors);
+    if (!buf) {
+        return false;
+    }
+    ggml_backend_tensor_set(tensors[0], stored, 0, sizeof(stored));
+
+    float host[n_values];
+    memcpy(host, sentinel, sizeof(host));
+    ggml_backend_tensor_set_async(backend.get(), tensors[0], host, 0, 0);
+    ggml_backend_tensor_get_async(backend.get(), tensors[0], host, 0, 0);
+    ggml_backend_tensor_get_async(backend.get(), tensors[0], host, sizeof(stored), 0);
+    ggml_backend_synchronize(backend.get());
+
+    float back[n_values];
+    ggml_backend_tensor_get(tensors[0], back, 0, sizeof(back));
+    return memcmp(host, sentinel, sizeof(host)) == 0 && memcmp(back, stored, sizeof(back)) == 0;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
     return test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
@@ -449,6 +548,34 @@ static ggml_backend_buffer_type_t mock_buft(void) {
     return &buft;
 }
 
+static int test_wrapped_tensor_range(bool write) {
+    constexpr size_t count = 2;
+    const size_t offsets[count] = { 0, SIZE_MAX };
+    const size_t sizes[count] = { sizeof(float), sizeof(float) };
+    const size_t data_offsets[count] = { 0, sizeof(float) };
+    float data[count] = {};
+    ggml_context_ptr ctx(ggml_init({ count * ggml_tensor_overhead(), nullptr, true }));
+    std::vector<ggml_tensor *> tensors;
+    auto buf = alloc_tensors(ctx.get(), mock_buft(), { 1, 1 }, tensors);
+    if (!buf) {
+        return EXIT_FAILURE;
+    }
+
+    // A validation failure must precede dispatch; never dereference the invalid range.
+    auto unexpected_dispatch = [](auto...) { fprintf(stderr, "Wrapped tensor range reached the batch hook\n"); };
+    buf->iface.set_tensor_n = unexpected_dispatch;
+    buf->iface.get_tensor_n = unexpected_dispatch;
+    ggml_set_abort_callback([](const char * msg) {
+        std::_Exit(strstr(msg, "out of bounds") ? EXIT_SUCCESS : EXIT_FAILURE);
+    });
+    if (write) {
+        ggml_backend_tensor_set_n(tensors.data(), data, offsets, sizes, data_offsets, count);
+    } else {
+        ggml_backend_tensor_get_n(tensors.data(), data, offsets, sizes, data_offsets, count);
+    }
+    return EXIT_FAILURE;
+}
+
 // verify that set_n/get_n route to the _n hook when installed and to the fallback otherwise
 static bool test_mock_set_get_n(bool with_hooks) {
     mock_config_reset(with_hooks, with_hooks, false, true);
@@ -608,7 +735,33 @@ static bool test_mock() {
         test_mock_grouping();
 }
 
-int main() {
+static bool test_vk_staging_capacity() {
+    constexpr size_t device_limit = 32;
+    constexpr size_t region_size  = 24;
+    ggml_vk_staging_size capped(device_limit, 2 * device_limit);
+    capped.add(region_size);
+    capped.add(region_size);
+
+    ggml_vk_staging_size small_block(device_limit, region_size / 2);
+    small_block.add(region_size);
+    small_block.add(region_size);
+
+    ggml_vk_staging_size wide(UINT64_MAX, UINT64_MAX);
+    wide.add(SIZE_MAX - region_size);
+    wide.add(2 * region_size);
+
+    return capped.size() == device_limit && small_block.size() == region_size && wide.size() == SIZE_MAX &&
+           ggml_vk_staging_fits(SIZE_MAX, SIZE_MAX - region_size, region_size) &&
+           !ggml_vk_staging_fits(SIZE_MAX, SIZE_MAX - region_size, 2 * region_size);
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 2 && strcmp(argv[1], "--wrapped-set") == 0) {
+        return test_wrapped_tensor_range(true);
+    }
+    if (argc == 2 && strcmp(argv[1], "--wrapped-get") == 0) {
+        return test_wrapped_tensor_range(false);
+    }
     ggml_backend_load_all();
 
     // run the unified test set on each backend buffer type
@@ -620,7 +773,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft);
+        const bool ok = test_buft(buft) && test_device_copy_order(dev) && test_device_empty_async(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;
@@ -634,5 +787,7 @@ int main() {
     const bool mock_ok = test_buft(mock_buft()) && test_mock();
     printf("MOCK %s\n", mock_ok ? "PASSED" : "FAILED");
 
-    return n_ok == n_devs && mock_ok ? 0 : 1;
+    const bool staging_ok = test_vk_staging_capacity();
+    printf("Vulkan staging capacity %s\n", staging_ok ? "PASSED" : "FAILED");
+    return n_ok == n_devs && mock_ok && staging_ok ? 0 : 1;
 }

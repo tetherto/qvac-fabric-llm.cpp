@@ -20,6 +20,7 @@
 
 #include "types.glsl"
 #include "flash_attn_base.glsl"
+#include "flash_attn_shared.h"
 #if defined(LLAMA_UPSTREAM_FA_MIXED_TYPES) && !defined(BFLOAT16)
 #include "flash_attn_dequant.glsl"
 #endif
@@ -45,7 +46,11 @@ layout (binding = 8) readonly buffer BT4 {vec4 data_bias_table4[];};
 layout (binding = 9) readonly buffer BI4 {ivec4 data_bias_idx4[];};
 layout (binding = 11) readonly buffer BR4 {vec4 data_bias_r4[];};
 
+#ifdef FA_MERGED
+shared uint tmpsh[row_split];
+#else
 shared float tmpsh[row_split];
+#endif
 
 const uint32_t qstride = HSK_pad / 4 + 2;
 shared FLOAT_TYPEV4 Qf[Q_IN_REGS ? 1 : (Br * qstride)];
@@ -79,7 +84,8 @@ const uint32_t osh_stride = row_split * MatBr / 4;
 shared O_TYPEV4 pvsh[PV_IN_SFSH ? 2 : Br * osh_stride];
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
-#if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
+// an f32 output tile (FA_O_F32) stores one P*V element per sfsh element, as an f16 accumulator does
+#if defined(FLOAT16) && !defined(ACC_TYPE_MAX) && !defined(FA_O_F32)
 const uint32_t pv_per_acc = 2;
 O_TYPEV4 pvsh_load(const uint32_t i) {
     if (!PV_IN_SFSH) {
@@ -98,6 +104,74 @@ O_TYPEV4 pvsh_load(const uint32_t i) {
 }
 #endif
 
+#ifdef FA_MERGED
+const uint32_t FA_NEG_FLT_MAX_OVER_2_BITS = 0xFEFFFFFFu;
+const uint ALL_ROWS = ~0u;
+
+uint token_bit(uint row) {
+    return 1u << (row / p.gqa_ratio);
+}
+
+bool updates_row(uint tokens, uint row) {
+    return tokens == ALL_ROWS || (tokens & token_bit(row)) != 0;
+}
+
+uint tile_or(uint bits) {
+    const uint sg = subgroupOr(bits);
+    barrier();
+    if (subgroupElect()) {
+        tmpsh[gl_SubgroupID] = sg;
+    }
+    barrier();
+    uint result = 0;
+    [[unroll]] for (uint s = 0; s < row_split; ++s) {
+        result |= tmpsh[s];
+    }
+    return result;
+}
+
+// A P*V multiply can share its B operand only across tokens with identical visibility at every key.
+uint matching_v_tokens(uint tokens, uint tid) {
+    const uint first = tokens & -tokens;
+    if (tokens == first) {
+        return tokens;
+    }
+    uint different = 0;
+    for (uint c = tid; c < Bc; c += gl_WorkGroupSize.x) {
+        const uint visible = v_visible[c];
+        different |= (visible & first) != 0 ? ~visible : visible;
+    }
+    return tokens & ~tile_or(different);
+}
+
+f16vec4 packed_mask4(uint offset, uint r0, uint col, uint tokens, inout uint live) {
+    f16vec4 m = f16vec4(-1.0 / 0.0);
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uint r = r0 + k;
+        if (r < N && updates_row(tokens, r)) {
+            const uint token = r / p.gqa_ratio;
+            m[k] = data_m[offset + token * KV + col];
+            float raw = float(m[k]);
+            if (USE_SPARSE) {
+                raw = float(FLOAT_TYPE(m[k]));
+                m[k] = float16_t(raw);
+            }
+            if (raw > uintBitsToFloat(FA_NEG_FLT_MAX_OVER_2_BITS)) {
+                live |= 1u << token;
+            }
+        }
+    }
+    return m;
+}
+
+uint q_row_vec4(uint base, uint r) {
+    if (p.tokens_per_wg == 1) {
+        return base / 4 + (i * Br + r) * q_stride / 4;
+    }
+    return (base + (r / p.gqa_ratio) * p.nb01) / 4 + (r % p.gqa_ratio) * q_stride / 4;
+}
+
+#endif
 // Adds the indexed bias of tile rows r0 .. r0 + 3 at mask column m_col to their staged mask values
 f16vec4 fa_add_bias4(const f16vec4 m, const uint32_t r0, const uint32_t m_col) {
     vec4 mb;
@@ -115,7 +189,9 @@ const uint32_t COOP_VECS  = Bc / 4 / COOP_LANES;
 const uint32_t COOP_ROWS_PER_SUBGROUP = Br / row_split;
 const uint32_t COOP_WIN4  = Bc * sfshstride / Br;
 const uint32_t FA_NEG_INF_BITS = 0xFF800000u;
+#ifndef FA_MERGED
 const uint32_t FA_NEG_FLT_MAX_OVER_2_BITS = 0xFEFFFFFFu;
+#endif
 
 // Row window bounds over the rows of this subgroup: lanes of other rows pass the identity
 uvec2 fa_coop_row_bounds(const uint32_t rs, const uint32_t bmin, const uint32_t bmax) {
@@ -139,8 +215,8 @@ void fa_coop_load_window(const uint32_t r, const uint32_t l, const uint32_t a4, 
 
 // Bias fold: the table is not in memory. Binding 8 holds its padded weights [FOLD_K, BiasBins], binding 11 its inputs
 // [FOLD_K, heads, queries]; each tile computes its bins like the table GEMM, one f16 WMMA per 16 bins x 16 rows.
-const bool BIAS_FOLD = (Flags & 131072) != 0;
-const uint32_t FOLD_K = 16;
+const bool BIAS_FOLD = (Flags & FA_SHARED_FLAG_BIAS_FOLD) != 0;
+const uint32_t FOLD_K = FA_SHARED_BIAS_FOLD_K;
 const uint32_t FOLD_K4 = FOLD_K / 4;
 const uint32_t FOLD_TILES = 5;
 const uint32_t FOLD_WIN = FOLD_TILES * MatBr;
@@ -315,7 +391,11 @@ void qjl_project_q_block(uint32_t q_offset, uint32_t qjl_block_start, uint32_t t
     [[unroll]] for (uint32_t r = 0; r < Br; ++r) {
         if (i * Br + r < N) {
             for (uint32_t idx = tid; idx < QUANT_K; idx += gl_WorkGroupSize.x) {
+#ifdef FA_MERGED
+                vec4 qv = vec4(data_qv4[q_row_vec4(q_offset, r) + (qjl_block_start + idx) / 4]);
+#else
                 vec4 qv = vec4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + (qjl_block_start + idx) / 4]);
+#endif
                 float q_val = qv[idx % 4];
                 Qf_qjl_proj[r][qjl_sh_start + idx] = q_val * qjl_get_sign(idx);
             }
@@ -386,7 +466,11 @@ void main() {
                     uint32_t d = dbase * 4 + dvec;
                     FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
                     if (d < HSK / 4 && i * Br + r < N) {
+#ifdef FA_MERGED
+                        val = FLOAT_TYPEV4(data_qv4[q_row_vec4(q_offset, r) + d] * p.scale);
+#else
                         val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+#endif
                     }
                     Psh[r * qchunk_stride + dvec] = val;
                 }
@@ -415,7 +499,11 @@ void main() {
             uint32_t r = (idx + tid) / (HSK / 4);
             if (r < Br && d < HSK / 4 &&
                 i * Br + r < N) {
+#ifdef FA_MERGED
+                Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_row_vec4(q_offset, r) + d] * p.scale);
+#else
                 Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+#endif
             }
         }
         barrier();
@@ -458,14 +546,23 @@ void main() {
     }
 
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
+#ifdef FA_MERGED
+    // The summary covers Br mask tokens, not Br packed query heads. Decode has at most eight tokens.
+    uint32_t mo_offset = mo_stride * (p.gqa_ratio > 1 ? gqa_iq1 / Br : i);
+#else
     // mo_offset will point to the tile starting at row i*Br and col 0
     uint32_t mo_offset = mo_stride * i;
+#endif
 
     // FaBlockBytesK/V == 2 for f16 (sizeof f16) and == 16 for f32 (vec4) and == ggml block size for quants.
     uint32_t k_offset = (ik2*p.nb12 + ik3*p.nb13) / FA_BLOCK_BYTES_K;
     uint32_t v_offset = (iv2*p.nb22 + iv3*p.nb23) / FA_BLOCK_BYTES_V;
     uint32_t m_offset = gqa_iq1*KV;
+#ifdef FA_MERGED
+    if (MASK_ENABLE && (p.nem2 != 1 || p.nem3 != 1)) {
+#else
     if (p.nem2 != 1 || p.nem3 != 1) {
+#endif
         m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;
         mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
@@ -484,8 +581,26 @@ void main() {
         fa_fold_load_rows(tid);
     }
 
+#ifdef FA_MERGED
+    const bool merged = p.tokens_per_wg > 1 && N > p.gqa_ratio;
+    const uint tile_tokens = merged ? (1u << (N / p.gqa_ratio)) - 1u : ALL_ROWS;
+    const uint first_list = USE_SPARSE ? sparse_base : 0;
+    // Finish all visibility groups (or sparse lists) at j before advancing the online softmax.
+    uint pending = 0;
+    [[dont_unroll]]
+    for (uint32_t j = start_j; j < end_j; j += uint(pending == 0)) {
+        uint tokens = pending == 0 ? tile_tokens : pending;
+        pending = 0;
+        if (merged && USE_SPARSE) {
+            // Each token has its own compact K/V list, even when the list lengths match.
+            pending = tokens & (tokens - 1u);
+            tokens ^= pending;
+            sparse_base = first_list + uint(findLSB(tokens)) * p.split_kv;
+        }
+#else
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
+#endif
 
         [[unroll]] for (uint32_t idx = 0; idx < mask_cache.length(); ++idx) {
             mask_cache[idx] = f16vec4(0);
@@ -510,6 +625,9 @@ void main() {
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
+#ifdef FA_MERGED
+                uint lane_live = 0;
+#endif
                 if (bias_coop) {
                     max_mask = fa_bias_coop_stage(j, tid, m_offset, coop_sub);
                     [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
@@ -535,7 +653,13 @@ void main() {
                         bool m_active = fa_mask_index(j * Bc + c, mcol);
                         if (m_active) {
                             f16vec4 m;
+#ifdef FA_MERGED
+                            if (merged) {
+                                m = packed_mask4(m_offset, r * 4, mcol, tokens, lane_live);
+                            } else if (USE_SPARSE) {
+#else
                             if (USE_SPARSE) {
+#endif
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
                                 FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + mcol]);
                                 m = f16vec4(mv);
@@ -571,16 +695,44 @@ void main() {
                                 m = fa_add_bias4(m, r * 4, mcol);
                             }
                             mask_cache[idx / WorkGroupSize] = m;
+#ifdef FA_MERGED
+                            uint visible = 0;
+                            [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                                if (i * Br + r * 4 + k < N && float(m[k]) > NEG_FLT_MAX_OVER_2) {
+                                    visible |= merged ? token_bit(r * 4 + k) : 1u;
+                                }
+                            }
+                            if (visible != 0) {
+                                atomicOr(v_visible[c], visible);
+                            }
+#else
                             [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                                 if (i * Br + r * 4 + k < N && float(m[k]) > NEG_FLT_MAX_OVER_2) {
                                     atomicOr(v_visible[c], 1u);
                                 }
                             }
+#endif
                         } else if (USE_SPARSE) {
                             mask_cache[idx / WorkGroupSize] = f16vec4(NEG_FLT16_MAX);
                         }
                     }
                 }
+#ifdef FA_MERGED
+                const uint live = tile_or(merged ? lane_live : uint(!(max_mask <= NEG_FLT_MAX_OVER_2)));
+                if (live == 0) {
+                    continue;
+                }
+                if (merged) {
+                    tokens &= live;
+#if !defined(V_BLOCK_SIZE) || V_BLOCK_SIZE == 1
+                    if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
+                        const uint group = matching_v_tokens(tokens, tid);
+                        pending |= tokens ^ group;
+                        tokens = group;
+                    }
+#endif
+                }
+#else
                 // skip the block if the mask is entirely -inf
                 bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
                 barrier();
@@ -594,8 +746,14 @@ void main() {
                 if (max_mask <= NEG_FLT_MAX_OVER_2) {
                     continue;
                 }
+#endif
             }
         }
+#ifdef FA_MERGED
+        if (tokens == tile_tokens) {
+            tokens = ALL_ROWS;
+        }
+#endif
 
         // kv_rows: the K and V loops below are compiled twice, pass 0 reads a block with consecutive rows like the
         // dense cache, pass 1 reads it through the lists; one of the two runs
@@ -807,6 +965,11 @@ void main() {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             const uint r_vec  = tile_row(r) / 4;
             const uint r_comp = tile_row(r) % 4;
+#ifdef FA_MERGED
+            if (!updates_row(tokens, tile_row(r))) {
+                continue;
+            }
+#endif
 
             float rowmaxf = NEG_FLT_MAX_OVER_2;
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
@@ -827,13 +990,26 @@ void main() {
             Mf[r] = max(rowmaxf, Moldf);
             eMf[r] = exp(Moldf - Mf[r]);
 
+#ifdef FA_MERGED
+            // without a KV bound the first P add below applies this scale, so it compiles like the plain module
+            if (KV_bounds_check) {
+                Lf[r] = eMf[r]*Lf[r];
+            }
+#else
             Lf[r] = eMf[r]*Lf[r];
+#endif
         }
 
         [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
             const uint d_local = d0 / threads_per_rowgroup;
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+#ifdef FA_MERGED
+                if (updates_row(tokens, tile_row(r))) {
+                    Of[r][d_local] = O_TYPE(eMf[r]) * Of[r][d_local];
+                }
+#else
                 Of[r][d_local] = O_TYPE(eMf[r]) * Of[r][d_local];
+#endif
             }
         }
 
@@ -856,8 +1032,20 @@ void main() {
                     const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
                     const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
+#ifdef FA_MERGED
+                        const bool update = updates_row(tokens, row + vec_idx);
+                        if (!KV_bounds_check && c == 0) {
+                            // unguarded scale and add as in the plain module, so the compiler contracts both alike
+                            const float folded = eMf[r + vec_idx]*Lf[r + vec_idx] + float(Pf[vec_idx]);
+                            Lf[r + vec_idx] = update ? folded : Lf[r + vec_idx];
+                        } else if (update) {
+                            Lf[r + vec_idx] += Pf[vec_idx];
+                        }
+                        Psh[(row + vec_idx) * psh_stride + pcol_vec][pcol_comp] = update ? Pf[vec_idx] : FLOAT_TYPE(0);
+#else
                         Lf[r + vec_idx] += Pf[vec_idx];
                         Psh[(row + vec_idx) * psh_stride + pcol_vec][pcol_comp] = Pf[vec_idx];
+#endif
                     }
                 }
             }
@@ -891,7 +1079,13 @@ void main() {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 4) {
                     const uint row = tile_row(r);
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
+#ifdef FA_MERGED
+                        if (updates_row(tokens, row + vec_idx)) {
+                            Of[r + vec_idx][d_local] += Psh[(row + vec_idx) * psh_stride + c / 4][c % 4] * Vf;
+                        }
+#else
                         Of[r + vec_idx][d_local] += Psh[(row + vec_idx) * psh_stride + c / 4][c % 4] * Vf;
+#endif
                     }
                 }
             }
@@ -913,7 +1107,11 @@ void main() {
                     FLOAT_TYPEV4 V_Tf = FLOAT_TYPEV4(0);
                     uint32_t v_row;
                     bool kv_active = fa_kv_index_tile(j, c, v_row);
+#ifdef FA_MERGED
+                    if (kv_active && (!mask_v || (v_visible[c] & tokens) != 0) && (HSV == HSV_pad || d < HSV / 4)) {
+#else
                     if (kv_active && (!mask_v || v_visible[c] != 0) && (HSV == HSV_pad || d < HSV / 4)) {
+#endif
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
                             uint coord = v_row * v_stride * BLOCK_SIZE_V + 4 * d;
@@ -1009,7 +1207,11 @@ void main() {
                                     V_Tf = data_vv4[(v_offset + v_row * v_stride + v_col) / 4];
                                 }
                             }
+#ifdef FA_MERGED
+                            kvsh[row * vsh_stride + col] = (!mask_v || (v_visible[row] & tokens) != 0) ? V_Tf : FLOAT_TYPEV4(0.0f);
+#else
                             kvsh[row * vsh_stride + col] = (!mask_v || v_visible[row] != 0) ? V_Tf : FLOAT_TYPEV4(0.0f);
+#endif
                         } else {
                             kvsh[row * vsh_stride + col] = FLOAT_TYPEV4(0.0f);
                         }
@@ -1068,6 +1270,11 @@ void main() {
 
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     const uint row = tile_row(r);
+#ifdef FA_MERGED
+                    if (!updates_row(tokens, row)) {
+                        continue;
+                    }
+#endif
 
                     [[unroll]] for (uint32_t d_local = 0; d_local < d_per_thread; ++d_local) {
                         const uint d = d_local * threads_per_rowgroup + col_tid;
@@ -1110,7 +1317,11 @@ void main() {
 
             o_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3));
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+#ifdef FA_MERGED
+                if (tile_row(r) < N && col_tid == 0) {
+#else
                 if (tile_row(r) < N) {
+#endif
                     perElemOpStoreCol0(tile_row(r), 0u, ACC_TYPE(Lf[r]), o_offset, iq2, N);
                     perElemOpStoreCol0(tile_row(r), 0u, ACC_TYPE(Mf[r]), o_offset + p.ne1, iq2, N);
                 }
@@ -1173,7 +1384,7 @@ void main() {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             Of[r][d_local] *= O_TYPE(Lfrcp[r]);
 #if defined(FLOAT_TYPE_MAX)
-            Of[r][d_local] = clamp(Of[r][d_local], -FLOAT_TYPE_MAX, FLOAT_TYPE_MAX);
+            Of[r][d_local] = clamp(Of[r][d_local], -O_TYPE(FLOAT_TYPE_MAX), O_TYPE(FLOAT_TYPE_MAX));
 #endif
         }
     }

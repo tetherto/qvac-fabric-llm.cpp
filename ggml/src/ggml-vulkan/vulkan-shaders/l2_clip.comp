@@ -1,17 +1,29 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
+#ifdef SET_ROWS
+#extension GL_EXT_shader_16bit_storage : require
+#endif
 
 // [x*w ->] l2_norm(x, eps) -> *t + t_bias [-> *f] in one pass over contiguous rows. The sums, the tree and each product
 // are those of l2_norm.comp, mul.comp and scale.comp, so the output bytes equal the separate passes.
+// SET_ROWS writes each token's rows to its row of a SET_ROWS destination, converted as copy_to_quant.comp does.
+// ROW_GROUPS gives each row row_lanes threads (a power of two >= ncols) and a workgroup BLOCK_SIZE / row_lanes rows.
 #define BLOCK_SIZE 512
+
+#ifndef D_TYPE
+#define D_TYPE float
+#endif
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer W { float w[]; };
 layout(binding = 2) readonly buffer F { float f[]; };
-layout(binding = 3) writeonly buffer D { float dst[]; };
+layout(binding = 3) writeonly buffer D { D_TYPE dst[]; };
+#ifdef SET_ROWS
+layout(binding = 4) readonly buffer I { uvec2 row_ids[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint ncols;
@@ -26,6 +38,10 @@ layout(push_constant) uniform PushConstants {
     float eps;
     float t;
     float t_bias;
+    uint d_row_stride;
+#ifdef ROW_GROUPS
+    uint row_lanes;
+#endif
 } p;
 
 shared float sum[BLOCK_SIZE];
@@ -41,6 +57,55 @@ float token_factor(const uint row) {
     return f[(token / p.ne2 % p.f_ne3) * p.f_ne2 + token % p.ne2 % p.f_ne2];
 }
 
+// a token's ne1 rows are one SET_ROWS source row
+uint dst_index(const uint row, const uint col) {
+#ifdef SET_ROWS
+    return row_ids[row / p.ne1].x * p.d_row_stride + (row % p.ne1) * p.ncols + col;
+#else
+    return row * p.ncols + col;
+#endif
+}
+
+#ifdef ROW_GROUPS
+// the tree of main() below over a row's own threads: there the threads past ncols hold +0, so each level pairs the same
+// sums and every row gets the same bytes
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint lane  = tid % p.row_lanes;
+    const uint group = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint row   = group * (BLOCK_SIZE / p.row_lanes) + tid / p.row_lanes;
+    // every thread reaches the barriers, the ones past the last row or column with +0
+    const bool live  = row < p.nrows && lane < p.ncols;
+
+    const uint x_base = row * p.ncols;
+    const uint w_base = (row % p.w_rows) * p.ncols;
+
+    sum[tid] = 0.0f;
+    if (live) {
+        const float xi = clip_input(x_base, w_base, lane);
+        sum[tid] += xi * xi;
+    }
+
+    barrier();
+    for (uint s = p.row_lanes / 2; s > 0; s >>= 1) {
+        if (lane < s) {
+            sum[tid] += sum[tid + s];
+        }
+        barrier();
+    }
+
+    if (!live) {
+        return;
+    }
+
+    const float scale = 1.0f / max(sqrt(sum[tid - lane]), p.eps);
+    const float fv = p.has_f != 0 ? token_factor(row) : 1.0f;
+
+    const float normed = scale * clip_input(x_base, w_base, lane);
+    const float clipped = normed * p.t + p.t_bias;
+    dst[dst_index(row, lane)] = D_TYPE(p.has_f != 0 ? clipped * fv : clipped);
+}
+#else
 void main() {
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationID.x;
@@ -74,6 +139,7 @@ void main() {
     [[unroll]] for (uint i0 = tid; i0 < p.ncols; i0 += BLOCK_SIZE) {
         const float normed = scale * clip_input(x_base, w_base, i0);
         const float clipped = normed * p.t + p.t_bias;
-        dst[x_base + i0] = p.has_f != 0 ? clipped * fv : clipped;
+        dst[dst_index(row, i0)] = D_TYPE(p.has_f != 0 ? clipped * fv : clipped);
     }
 }
+#endif

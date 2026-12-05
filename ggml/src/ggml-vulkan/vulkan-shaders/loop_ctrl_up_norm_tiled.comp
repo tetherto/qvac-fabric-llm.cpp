@@ -1,0 +1,120 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 512;
+layout(constant_id = 1) const uint R = 8;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer C { float cur[]; };
+layout(binding = 1) readonly buffer M { float msg[]; };
+layout(binding = 2) readonly buffer G { float gate[]; };
+layout(binding = 3) readonly buffer W { float weights[]; }; // [gain, forget][rank][n]
+layout(binding = 4) readonly buffer NW { float norm_w[]; };
+layout(binding = 5) writeonly buffer D { float norm_dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint rank;
+    uint n_tokens;
+    float norm_eps;
+    uint cur_stride;
+    uint msg_stride;
+};
+
+const uint RANK = 64;
+const uint CACHED_ITERS = 8;
+shared float gates[RANK][R]; // k-major, so one k's R gates are adjacent
+shared float sumsh[BLOCK_SIZE];
+float mixed_rows[R][CACHED_ITERS];
+
+void load_gates(const uint t0, const uint tid) {
+    for (uint i = tid; i < R * RANK; i += BLOCK_SIZE) {
+        const uint r = i / RANK;
+        const uint k = i % RANK;
+        const uint t = t0 + r;
+        gates[k][r] = t < n_tokens ? gate[t * rank + k] : 0.0f;
+    }
+}
+
+// Keep tanh outside the precise expression, as in loop_ctrl_up_tiled.comp.
+float op_tanh(float x) {
+    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+}
+
+float mix_value(float ga, float fo, uint t, uint c) {
+    const float cv = cur[t * cur_stride + c];
+    precise float forget_c = op_tanh(fo) * cv;
+    precise float gain_m   = op_tanh(ga) * msg[t * msg_stride + c];
+    precise float mixed    = (cv - forget_c) + gain_m;
+    return mixed;
+}
+
+void project_column(const uint t0, const uint c, const uint i) {
+    float ga[R];
+    float fo[R];
+    [[unroll]] for (uint r = 0; r < R; ++r) {
+        ga[r] = 0.0f;
+        fo[r] = 0.0f;
+    }
+    for (uint k = 0; k < RANK; ++k) {
+        const uint w = k * n + c;
+        const float a = weights[w];
+        const float b = weights[rank * n + w];
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            const float g = gates[k][r];
+            ga[r] += a * g;
+            fo[r] += b * g;
+        }
+    }
+    [[unroll]] for (uint r = 0; r < R; ++r) {
+        const uint t = t0 + r;
+        if (t < n_tokens) {
+            mixed_rows[r][i] = mix_value(ga[r], fo[r], t, c);
+        }
+    }
+}
+
+void normalize_rows(const uint t0, const uint tid) {
+    [[unroll]] for (uint r = 0; r < R; ++r) {
+        const uint t = t0 + r;
+        if (t >= n_tokens) {
+            break;
+        }
+        if (r != 0) {
+            barrier(); // Finish reading the previous row's partials before reusing sumsh.
+        }
+        float sum = 0.0f;
+        [[unroll]] for (uint col = tid, i = 0; i < CACHED_ITERS; col += BLOCK_SIZE, ++i) {
+            const float xi = col < n ? mixed_rows[r][i] : 0.0f;
+            sum += xi * xi;
+        }
+#define FLOAT_TYPE float
+#include "rms_norm_reduce.glsl"
+#undef FLOAT_TYPE
+        const float scale = inversesqrt(sum / float(n) + norm_eps);
+        [[unroll]] for (uint col = tid, i = 0; i < CACHED_ITERS; col += BLOCK_SIZE, ++i) {
+            if (col < n) {
+                const float xi = mixed_rows[r][i];
+                norm_dst[t * n + col] = scale * xi * norm_w[col];
+            }
+        }
+    }
+}
+
+void main() {
+    const uint t0 = gl_WorkGroupID.x * R;
+    const uint tid = gl_LocalInvocationID.x;
+    load_gates(t0, tid);
+    barrier();
+    [[unroll]] for (uint i = 0; i < CACHED_ITERS; ++i) {
+        const uint c = tid + i * BLOCK_SIZE;
+        if (c < n) {
+            project_column(t0, c, i);
+        }
+    }
+    // Padding columns add +0 squares, so each lane's sum equals rms_norm.comp's for any block count.
+    normalize_rows(t0, tid);
+}

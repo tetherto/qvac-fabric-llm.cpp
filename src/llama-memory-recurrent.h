@@ -68,6 +68,9 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // reads the rollback snapshot that holds the state at pos_end - 1, conv-only states (no ssm rows) only
+    bool state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const override;
+
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
 
@@ -125,6 +128,9 @@ public:
         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
         uint32_t rs_max = 0;
 
+        // number of valid consecutive conv window snapshots starting at plane zero, excluding any ssm state
+        uint32_t n_conv_snap = 0;
+
         std::set<llama_seq_id> seq_id;
 
         bool has_seq_id(const llama_seq_id & id) const {
@@ -179,6 +185,7 @@ private:
     std::vector<float> gdn_deferred_conv_state(int32_t il, uint32_t cell_id, uint32_t pending) const;
     void               gdn_deferred_set_conv_state(int32_t il, uint32_t cell_id, const float * conv_state);
 
+    bool has_bounded_conv_state() const;
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     // s_cells/s_pending: per written cell, the s row and the rows still to replay into it (gdn_deferred only)
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
@@ -200,9 +207,11 @@ public:
             llama_memory_recurrent * mem);
 
     // used to create a batch processing context from a batch
+    //   plan: the context only builds the graphs of the ubatches over the current state, and is never applied
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem,
-            std::vector<llama_ubatch> ubatches);
+            std::vector<llama_ubatch> ubatches,
+            bool plan = false);
 
     virtual ~llama_memory_recurrent_context();
 
@@ -274,6 +283,8 @@ private:
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
+
+    const bool plan = false;
 
     //
     // data needed for building the compute graph for the current ubatch:

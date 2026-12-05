@@ -1,6 +1,7 @@
 #include "llama-kv-cells.h"
 
 #include <algorithm>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -200,6 +201,47 @@ static void test_mrope_negative_shift_clears_cell() {
     GGML_ASSERT(cells.is_empty(CELL_0));
 }
 
+// the cell counts of a sequence, in total and at positions >= pm, against a scan of the cells
+static void assert_seq_n_cells(const llama_kv_cells & cells, llama_seq_id seq_id, llama_pos pm) {
+    uint32_t n_all = 0;
+    uint32_t n_pm  = 0;
+    for (uint32_t c = 0; c < cells.size(); ++c) {
+        if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
+            n_all += 1;
+            n_pm  += cells.pos_get(c) >= pm;
+        }
+    }
+
+    GGML_ASSERT(cells.seq_n_cells(seq_id)     == n_all);
+    GGML_ASSERT(cells.seq_n_cells(seq_id, pm) == n_pm);
+}
+
+// the per-cell key gather the attention mask fast path used before, the reference for get_seq_keys
+static bool seq_keys_by_scan(const llama_kv_cells & cells, llama_seq_id seq_id, const int32_t * rows, int64_t n, llama_pos * keys) {
+    for (int64_t j = 0; j < n; ++j) {
+        keys[j] = EMPTY_POS;
+        const int32_t c = rows ? rows[j] : (int32_t) j;
+        if (c >= 0 && !cells.is_empty(c)) {
+            if (cells.seq_count(c) != 1) {
+                return false;
+            }
+            if (cells.seq_has(c, seq_id)) {
+                keys[j] = cells.pos_get(c);
+            }
+        }
+    }
+    return true;
+}
+
+static void assert_seq_keys(const llama_kv_cells & cells, llama_seq_id seq_id, const int32_t * rows, int64_t n) {
+    std::vector<llama_pos> want(n);
+    std::vector<llama_pos> got(n);
+    const bool ok_want = seq_keys_by_scan(cells, seq_id, rows, n, want.data());
+    const bool ok_got  = cells.get_seq_keys(seq_id, rows, n, got.data());
+    GGML_ASSERT(ok_got == ok_want);
+    GGML_ASSERT(!ok_got || got == want);
+}
+
 // the kv_rows lists come from per-sequence cell bitmaps that every cell update has to keep in sync,
 // compare them with a scan of the cells after random updates
 static void test_seq_cells_match_brute_force() {
@@ -353,20 +395,107 @@ static void test_seq_cells_match_brute_force() {
         }
 
         for (llama_seq_id t = 0; t < N_SEQS; ++t) {
-            const llama_pos pm = rnd(0, 400);
+            assert_seq_keys(cells, t, nullptr, N_CELLS);
+            assert_seq_keys(cells, t, nullptr, rnd(1, N_CELLS));
+            assert_seq_keys(cells, t, data.data(), (int64_t) data.size());
 
-            uint32_t n_all = 0;
-            uint32_t n_pm  = 0;
-            for (uint32_t c = 0; c < N_CELLS; ++c) {
-                if (!cells.is_empty(c) && cells.seq_has(c, t)) {
-                    n_all += 1;
-                    n_pm  += cells.pos_get(c) >= pm;
-                }
-            }
+            assert_seq_n_cells(cells, t, rnd(0, 400));
 
-            GGML_ASSERT(cells.seq_n_cells(t)     == n_all);
-            GGML_ASSERT(cells.seq_n_cells(t, pm) == n_pm);
+            // a cutoff near each end, so that both sides of the count run
+            assert_seq_n_cells(cells, t, cells.seq_pos_min(t) + 1);
+            assert_seq_n_cells(cells, t, cells.seq_pos_max(t) - 1);
         }
+    }
+}
+
+// the old full scan of llama_kv_cache::seq_rm, the reference for seq_rm_range
+static uint32_t seq_rm_by_scan(llama_kv_cells & cells, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    uint32_t first_empty = cells.size();
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id) && first_empty == cells.size()) {
+            first_empty = i;
+        }
+    }
+    return first_empty;
+}
+
+static void assert_same_cells(const llama_kv_cells & a, const llama_kv_cells & b, llama_seq_id n_seqs) {
+    GGML_ASSERT(a.get_used() == b.get_used());
+    GGML_ASSERT(a.used_max_p1() == b.used_max_p1());
+    for (uint32_t i = 0; i < a.size(); ++i) {
+        GGML_ASSERT(a.is_empty(i) == b.is_empty(i));
+        if (a.is_empty(i)) {
+            continue;
+        }
+        GGML_ASSERT(a.pos_get(i) == b.pos_get(i));
+        for (llama_seq_id s = 0; s < n_seqs; ++s) {
+            GGML_ASSERT(a.seq_has(i, s) == b.seq_has(i, s));
+        }
+    }
+    for (llama_seq_id s = 0; s < n_seqs; ++s) {
+        GGML_ASSERT(a.seq_n_cells(s) == b.seq_n_cells(s));
+        GGML_ASSERT(a.seq_pos_min(s) == b.seq_pos_min(s));
+        GGML_ASSERT(a.seq_pos_max(s) == b.seq_pos_max(s));
+    }
+}
+
+// seq_rm_range visits only the cells of the sequence: it must free the same cells, in the same order, as a full scan
+static void test_seq_rm_range_matches_scan() {
+    static constexpr uint32_t     N_CELLS = 300; // several 64-bit words, the last one partial
+    static constexpr llama_seq_id N_SEQS  = 6;
+    static constexpr llama_pos    MAX_POS = 500;
+
+    std::mt19937 rng(7);
+
+    const auto rnd = [&](int lo, int hi) {
+        return std::uniform_int_distribution<int>(lo, hi)(rng);
+    };
+
+    llama_kv_cells cells;
+    cells.resize(N_CELLS);
+
+    for (int step = 0; step < 20000; ++step) {
+        const uint32_t     i = rnd(0, N_CELLS - 1);
+        const llama_seq_id s = rnd(0, N_SEQS - 1);
+
+        switch (rnd(0, 4)) {
+            case 0:
+            case 1:
+                if (cells.is_empty(i)) {
+                    cells.pos_set(i, rnd(0, MAX_POS));
+                    cells.seq_add(i, s);
+                }
+                break;
+            case 2:
+                if (!cells.is_empty(i) && !cells.seq_has(i, s)) {
+                    cells.seq_add(i, s);
+                }
+                break;
+            case 3:
+                if (!cells.is_empty(i) && rnd(0, 3) == 0) {
+                    cells.rm(i);
+                }
+                break;
+            case 4:
+                {
+                    const uint32_t n = rnd(1, 80);
+                    cells.set(rnd(0, N_CELLS - n), cells.cp(rnd(0, N_CELLS - n), n));
+                } break;
+        }
+
+        if (step % 53 != 0) {
+            continue;
+        }
+
+        const llama_pos p0 = rnd(0, MAX_POS);
+        const llama_pos p1 = rnd(0, 1) ? std::numeric_limits<llama_pos>::max() : rnd(p0, MAX_POS + 1);
+
+        llama_kv_cells scanned = cells;
+        const uint32_t first_scan  = seq_rm_by_scan(scanned, s, p0, p1);
+        const uint32_t first_range = cells.seq_rm_range(s, p0, p1);
+
+        GGML_ASSERT(first_range == first_scan);
+        assert_same_cells(cells, scanned, N_SEQS);
     }
 }
 
@@ -378,6 +507,7 @@ int main() {
     test_scalar_div_tracks_position_delta();
     test_mrope_negative_shift_clears_cell();
     test_seq_cells_match_brute_force();
+    test_seq_rm_range_matches_scan();
 
     return 0;
 }

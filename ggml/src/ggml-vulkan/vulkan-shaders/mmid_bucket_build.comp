@@ -1,0 +1,92 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "mmid_bucket_table.glsl"
+
+layout(local_size_x = BUCKET_MAX_PAIRS, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer IDs { int ids[]; };
+layout(std430, binding = 1) writeonly buffer Table { BucketTable bucket; };
+layout(push_constant) uniform Parameters {
+    uint n_used;
+    uint n_tokens;
+    uint nbi1;
+    uint tile_pairs;
+} p;
+
+const uint NO_KEY = 0xFFFFFFFFu;
+// a span packs an expert's tile count above its pair count; both are <= BUCKET_MAX_PAIRS
+const uint SPAN_SHIFT = 16u;
+const uint SPAN_MASK = (1u << SPAN_SHIFT) - 1u;
+const uint MAX_SUBGROUPS = BUCKET_MAX_PAIRS / 8u;
+
+shared uint keys[BUCKET_MAX_PAIRS];
+shared uint starts[BUCKET_MAX_PAIRS];
+shared uint subgroup_totals[MAX_SUBGROUPS];
+
+struct key_stats {
+    uint rank;
+    uint count;
+    uint leader;
+};
+
+// pairs in pair order: rank among equal keys, their count, and the first one (the leader)
+key_stats scan_keys(uint pair, uint key, uint n_pairs) {
+    key_stats s = key_stats(0u, 0u, pair);
+    for (uint j = 0; j < n_pairs; ++j) {
+        if (keys[j] == key) {
+            s.rank += j < pair ? 1u : 0u;
+            s.count += 1u;
+            s.leader = min(s.leader, j);
+        }
+    }
+    return s;
+}
+
+// exclusive prefix over the workgroup in pair order
+uint workgroup_exclusive_add(uint value) {
+    const uint inclusive = subgroupInclusiveAdd(value);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+        subgroup_totals[gl_SubgroupID] = inclusive;
+    }
+    barrier();
+    uint before = 0u;
+    for (uint s = 0; s < gl_SubgroupID; ++s) {
+        before += subgroup_totals[s];
+    }
+    return before + inclusive - value;
+}
+
+void main() {
+    const uint pair = gl_LocalInvocationID.x;
+    const uint n_pairs = p.n_used * p.n_tokens;
+    const bool valid = pair < n_pairs;
+    // skipped routes (-1) bucket under key 0
+    const int expert = valid ? ids[pair_token(pair) * p.nbi1 + pair_slot(pair)] : -1;
+    const uint key = valid ? uint(expert + 1) : NO_KEY;
+    keys[pair] = key;
+    barrier();
+
+    const key_stats s = valid ? scan_keys(pair, key, n_pairs) : key_stats(0u, 0u, pair);
+    const uint tile_shift = uint(findLSB(p.tile_pairs));
+    const uint tile_mask = p.tile_pairs - 1u;
+    const uint tiles = (s.count + tile_mask) >> tile_shift;
+    const uint span = valid && s.rank == 0u ? ((tiles << SPAN_SHIFT) | s.count) : 0u;
+    const uint prefix = workgroup_exclusive_add(span);
+    starts[pair] = prefix;
+    if (pair == BUCKET_MAX_PAIRS - 1u) {
+        bucket.total_tiles = (prefix + span) >> SPAN_SHIFT;
+    }
+    barrier();
+
+    if (valid) {
+        const uint start = starts[s.leader];
+        const uint at = (start & SPAN_MASK) + s.rank;
+        bucket.pairs[at] = pair;
+        if ((s.rank & tile_mask) == 0u) {
+            const uint t = (start >> SPAN_SHIFT) + (s.rank >> tile_shift);
+            bucket.tiles[t] = BucketTile(expert, at, min(p.tile_pairs, s.count - s.rank));
+        }
+    }
+}

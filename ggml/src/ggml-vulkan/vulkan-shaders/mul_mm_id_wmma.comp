@@ -1,0 +1,385 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+#include "types.glsl"
+#include "mmid_fusion_flags.h"
+#ifdef MMID_SITU
+#include "situ_funcs.glsl"
+#endif
+
+// Each wave multiplies up to 32 activation rows by 64 weight rows. All waves stage weights in LDS,
+// including waves with no live activation rows; only the next block's raw fetch overlaps the current WMMAs.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A_U32 {uint data_a_u32[];};
+#if defined(DATA_A_Q8_0)
+layout (binding = 0) readonly buffer A_U16 {uint16_t data_a_u16[];};
+#endif
+layout (binding = 1) readonly buffer B_U4 {uvec4 data_b_u4[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+layout (binding = 3) readonly buffer IDS {int data_ids[];};
+layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+// The first MUL scale is contiguous f32, indexed by (slot, token) or by expert.
+layout (binding = 5) readonly buffer Scale {float data_scale[];};
+#ifdef MMID_SITU
+layout (binding = 6) writeonly buffer Stage {float16_t data_stage[];};
+#else
+layout (binding = 6) readonly buffer Scale2 {float data_scale2[];};
+#endif
+
+layout (push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint nei0;
+    uint nei1;
+    uint nbi1;
+    uint ne11;
+    uint n_experts;
+    uint row_ids_offset;
+    uint fusion_flags;
+#ifdef MMID_SITU
+    situ_params situ;
+#endif
+} p;
+
+const uint BM = 128;            // weight rows per workgroup
+const uint BN = 128;            // tile rows per workgroup (the row map's tile size)
+const uint BK = 64;             // k per LDS stage
+const uint WAVE_ROWS = 64;      // weight rows per wave
+const uint WAVE_TILE_ROWS = 32; // tile rows per wave
+const uint FRAG = 16;
+const uint TILE_FRAGS = WAVE_TILE_ROWS / FRAG;
+const uint ROW_FRAGS = WAVE_ROWS / FRAG;
+const uint K_FRAGS = BK / FRAG;
+const uint ACT_PACK = 8;        // f16 elements per activation uvec4
+#if defined(DATA_A_NVFP4)
+const uint LDS_PACK = 4;        // f16 elements per weight f16vec4
+const uint LDS_ROW = BK / 4 + 2; // f16vec4 per LDS weight row: 64 k plus 8 halves of padding against bank conflicts
+
+#define WEIGHT_PAYLOAD uvec4
+const uint BLOCK_DWORDS = 9;    // 4 ue4m3 sub-block scales, then 8 qs bytes per 16 k (low nibbles k 0-7, high 8-15)
+#define A_BLOCK_STRIDE BLOCK_DWORDS
+shared f16vec4 w_sh[BM * LDS_ROW];
+#elif defined(DATA_A_Q8_0)
+const uint Q_WORDS = QUANT_K / 4;
+const uint A_BLOCK_STRIDE = 2 + QUANT_K; // bytes: f16 scale followed by signed bytes
+const uint LDS_PACK = 8;                // eight f16 values per uvec4
+const uint LDS_ROW = (BK + 8) / LDS_PACK;
+#define WEIGHT_PAYLOAD uint[1 + Q_WORDS]
+shared uvec4 w_sh[BM * LDS_ROW];
+#endif
+
+shared u16vec2 row_ids[BN];
+shared float row_scale[BN];
+const uint EXPERT_SCALE_FLAG = MMID_FUSION_EXPERT_SCALE;
+#ifdef MMID_SITU
+const uint SCALE_FLAG = SITU_FLAG_SCALE;
+#else
+const uint SCALE_FLAG = MMID_FUSION_SCALE;
+const uint SCALE2_FLAG = MMID_FUSION_SCALE2;
+shared float row_scale2[BN];
+#endif
+
+coopmat<float16_t, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseA> act[TILE_FRAGS][K_FRAGS];
+coopmat<float, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseAccumulator> acc[TILE_FRAGS][ROW_FRAGS];
+
+#if defined(DATA_A_NVFP4)
+// Two E2M1 nibbles (bits 0-3 and 16-19) as f16: magnitude bits at 9-11, sign at 15 give the value times 2^-14 exactly.
+f16vec2 e2m1x2(const uint v) {
+    return unpackFloat2x16(((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12)) * float16_t(16384.0);
+}
+
+// this thread's half (32 k) of a 64-k block: the scale dword and four qs dwords
+void fetch_a(const uint a_off, const uint kb, const uint wh, out uint scales, out uvec4 qs) {
+    const uint b = a_off + kb * BLOCK_DWORDS;
+    scales = data_a_u32[b];
+    qs = uvec4(data_a_u32[b + 1 + 4 * wh], data_a_u32[b + 2 + 4 * wh], data_a_u32[b + 3 + 4 * wh], data_a_u32[b + 4 + 4 * wh]);
+}
+#endif
+
+// bytes 0 and 1 (2 and 3) of q in the low bytes of its halves
+uint bytes01(const uint q) { return (q & 0xFFu) | ((q & 0xFF00u) << 8); }
+uint bytes23(const uint q) { return ((q >> 16) & 0xFFu) | ((q >> 8) & 0xFF0000u); }
+
+#if defined(DATA_A_NVFP4)
+// the 16 values of a sub-block: the low nibbles of its bytes q0, q1 are k 0-7, their high nibbles k 8-15
+void store_sub_block(const uint dst, const uint q0, const uint q1, const float16_t d) {
+    w_sh[dst + 0] = f16vec4(e2m1x2(bytes01(q0)) * d, e2m1x2(bytes23(q0)) * d);
+    w_sh[dst + 1] = f16vec4(e2m1x2(bytes01(q1)) * d, e2m1x2(bytes23(q1)) * d);
+    w_sh[dst + 2] = f16vec4(e2m1x2(bytes01(q0) >> 4) * d, e2m1x2(bytes23(q0) >> 4) * d);
+    w_sh[dst + 3] = f16vec4(e2m1x2(bytes01(q1) >> 4) * d, e2m1x2(bytes23(q1) >> 4) * d);
+}
+
+void store_a(const uint dst, const uint wh, const uint scales, const uvec4 qs) {
+    [[unroll]] for (uint s = 0; s < 2; s++) {
+        const float16_t d = float16_t(ue4m3_fp32_lut[bitfieldExtract(scales, int(8 * (2 * wh + s)), 7)]);
+        store_sub_block(dst + 4 * s, qs[2 * s], qs[2 * s + 1], d);
+    }
+}
+#elif defined(DATA_A_Q8_0)
+void fetch_a(const uint a_off, const uint kb, const uint wh, out uint scale_shift, out WEIGHT_PAYLOAD raw) {
+    const uint b = a_off + (kb * (BK / QUANT_K) + wh) * A_BLOCK_STRIDE;
+    const uint first = b >> 2;
+    scale_shift = (b & 2u) * 8;
+    [[unroll]] for (uint i = 0; i < Q_WORDS; ++i) {
+        raw[i] = data_a_u32[first + i];
+    }
+    // An odd expert pitch can leave only the low half of the ninth word in the descriptor.
+    const uint last = first + Q_WORDS;
+    raw[Q_WORDS] = last == uint(data_a_u32.length()) ? uint(data_a_u16[2 * last]) : data_a_u32[last];
+}
+
+uint payload_word(const WEIGHT_PAYLOAD raw, const uint i, const uint scale_shift) {
+    return scale_shift != 0 ? raw[i + 1] : (raw[i] >> 16) | (raw[i + 1] << 16);
+}
+
+f16vec2 signed_pair(const uint biased_bytes) {
+    return unpackFloat2x16(biased_bytes | 0x64006400u) - float16_t(1152.0);
+}
+
+uvec2 dequant_word(const uint word, const float16_t d) {
+    const uint biased = word ^ 0x80808080u;
+    return uvec2(packFloat2x16(signed_pair(bytes01(biased)) * d),
+                 packFloat2x16(signed_pair(bytes23(biased)) * d));
+}
+
+void store_a(const uint dst, const uint wh, const uint scale_shift, const WEIGHT_PAYLOAD raw) {
+    const float16_t d = uint16BitsToFloat16(uint16_t(raw[0] >> scale_shift));
+    [[unroll]] for (uint i = 0; i < Q_WORDS / 2; ++i) {
+        w_sh[dst + i] = uvec4(dequant_word(payload_word(raw, 2 * i, scale_shift), d),
+                              dequant_word(payload_word(raw, 2 * i + 1, scale_shift), d));
+    }
+}
+#endif
+
+coopmat<float16_t, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseA> load_act(const uint b_off, const uint k8) {
+    coopmat<float16_t, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseA> frag;
+    const uvec4 lo = data_b_u4[b_off + k8];
+    const uvec4 hi = data_b_u4[b_off + k8 + 1];
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        const f16vec2 a = unpackFloat2x16(lo[i]);
+        const f16vec2 b = unpackFloat2x16(hi[i]);
+        frag[2 * i] = a.x;
+        frag[2 * i + 1] = a.y;
+        frag[8 + 2 * i] = b.x;
+        frag[8 + 2 * i + 1] = b.y;
+    }
+    return frag;
+}
+
+void load_act_tiles(const uint count, const uint b_off[TILE_FRAGS], const uint kb) {
+    [[unroll]] for (uint t = 0; t < count; t++) {
+        [[unroll]] for (uint ks = 0; ks < K_FRAGS; ks++) {
+            act[t][ks] = load_act(b_off[t], kb * (BK / ACT_PACK) + ks * (FRAG / ACT_PACK));
+        }
+    }
+}
+
+void mul_k_fragment(const uint count, const uint cg, const uint ks) {
+    coopmat<float16_t, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseB> wf[ROW_FRAGS];
+    [[unroll]] for (uint r = 0; r < ROW_FRAGS; r++) {
+        const uint src = (cg * WAVE_ROWS + FRAG * r) * LDS_ROW + ks * (FRAG / LDS_PACK);
+        coopMatLoad(wf[r], w_sh, src, LDS_ROW, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    [[unroll]] for (uint t = 0; t < count; t++) {
+        [[unroll]] for (uint r = 0; r < ROW_FRAGS; r++) {
+            acc[t][r] = coopMatMulAdd(act[t][ks], wf[r], acc[t][r]);
+        }
+    }
+}
+
+void mul_live_tiles(const uint count, const uint cg) {
+    [[unroll]] for (uint ks = 0; ks < K_FRAGS; ks++) {
+        mul_k_fragment(count, cg, ks);
+    }
+}
+
+void mul_k_blocks(const uint a_off, const uint wh, const uint w_dst, const uint cg,
+                  const uint b_off[TILE_FRAGS], const bool live[TILE_FRAGS]) {
+    uint first_scales;
+    WEIGHT_PAYLOAD first_qs;
+    fetch_a(a_off, 0, wh, first_scales, first_qs);
+    store_a(w_dst, wh, first_scales, first_qs);
+    barrier();
+
+    const uint n_kb = p.K / BK;
+    for (uint kb = 0; kb < n_kb; kb++) {
+        const uint kb_next = min(kb + 1, n_kb - 1);
+        uint scales;
+        WEIGHT_PAYLOAD qs;
+        // A branch-local fetch lets RADV issue it before this wave's straight-line WMMA sequence.
+        if (live[1]) {
+            load_act_tiles(TILE_FRAGS, b_off, kb);
+            fetch_a(a_off, kb_next, wh, scales, qs);
+            mul_live_tiles(TILE_FRAGS, cg);
+        } else if (live[0]) {
+            load_act_tiles(1, b_off, kb);
+            fetch_a(a_off, kb_next, wh, scales, qs);
+            mul_live_tiles(1, cg);
+        } else {
+            fetch_a(a_off, kb_next, wh, scales, qs);
+        }
+        barrier();
+        if (kb + 1 < n_kb) {
+            store_a(w_dst, wh, scales, qs);
+            barrier();
+        }
+    }
+}
+
+#ifdef MMID_SITU
+const uint ACC_ELEMENTS = 8; // f32 accumulator elements per lane on GFX11
+
+bool situ_scaled() {
+    return (p.fusion_flags & SITU_FLAG_SCALE) != 0;
+}
+
+uint accumulator_row(uint first_row, uint t, uint e) {
+    return first_row + FRAG * t + 2 * e;
+}
+
+// Consecutive gate/up fragments in LDS refer to the same 16 output columns.
+uint situ_column(uint ir, uint wr) {
+    return ir * (BM / 2) + (wr / (2 * FRAG)) * FRAG + wr % FRAG;
+}
+
+uint weight_row(uint ir, uint wr) {
+    return situ_column(ir, wr) + ((wr / FRAG) & 1u) * (p.M / 2);
+}
+
+void scale_situ_tiles(uint first_row, uint n_rows) {
+    [[unroll]] for (uint t = 0; t < TILE_FRAGS; t++) {
+        [[unroll]] for (uint e = 0; e < ACC_ELEMENTS; e++) {
+            // Tail rows are never stored. Read an initialized scale without branching on each row.
+            const uint row = min(accumulator_row(first_row, t, e), n_rows - 1);
+            const float scale = row_scale[row];
+            [[unroll]] for (uint r = 0; r < ROW_FRAGS; r++) {
+                precise float scaled = acc[t][r][e] * scale;
+                acc[t][r][e] = scaled;
+            }
+        }
+    }
+}
+#else
+#define weight_row(ir, wr) ((ir) * BM + (wr))
+float scale_row(const float v, const uint row) {
+    precise float r = (p.fusion_flags & SCALE_FLAG) != 0 ? v * row_scale[row] : v;
+    if ((p.fusion_flags & SCALE2_FLAG) != 0) {
+        r = r * row_scale2[row];
+    }
+    return r;
+}
+#endif
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile_idx >= data_row_map[0]) {
+        return;
+    }
+    const uint expert = data_row_map[1 + 2 * tile_idx];
+    const uint n_rows = data_row_map[2 + 2 * tile_idx];
+    const uint ir = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+    if (tid < n_rows) {
+        const uint packed = data_row_map[p.row_ids_offset + tile_idx * BN + tid];
+        const uint slot = packed & 0xFFFFu;
+        const uint token = packed >> 16;
+        row_ids[tid] = u16vec2(slot, token);
+        const uint i = token * p.nei0 + slot;
+        if ((p.fusion_flags & EXPERT_SCALE_FLAG) != 0) {
+            row_scale[tid] = data_scale[expert];
+        } else if ((p.fusion_flags & SCALE_FLAG) != 0) {
+            row_scale[tid] = data_scale[i];
+        }
+#ifndef MMID_SITU
+        if ((p.fusion_flags & SCALE2_FLAG) != 0) {
+            row_scale2[tid] = data_scale2[i];
+        }
+#endif
+    }
+    barrier();
+
+    const uint wave = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tg = wave >> 1;  // tile rows tg * 32 .. + 32
+    const uint cg = wave & 1;   // weight rows cg * 64 .. + 64 of the workgroup's block
+    const uint ln = lane % FRAG;
+    const uint hi = lane / FRAG;
+
+    // the weight row this thread dequantizes, and which half (32 k) of each 64-k block
+    const uint wr = tid >> 1;
+    const uint wh = tid & 1;
+    const uint a_off = (expert * (p.batch_stride_a / QUANT_K) + weight_row(ir, wr) * (p.stride_a / QUANT_K)) * A_BLOCK_STRIDE;
+    const uint w_dst = wr * LDS_ROW + (BK / 2 / LDS_PACK) * wh;
+
+    // activation rows of this lane in its two 16-row tiles; rows past n_rows repeat the last row and are never stored
+    uint b_off[TILE_FRAGS];
+    bool live[TILE_FRAGS];
+    [[unroll]] for (uint t = 0; t < TILE_FRAGS; t++) {
+        const uint first = tg * WAVE_TILE_ROWS + FRAG * t;
+        live[t] = first < n_rows;
+        const u16vec2 row_idx = row_ids[min(first + ln, n_rows - 1)];
+        b_off[t] = (uint(row_idx.y) * p.batch_stride_b + (uint(row_idx.x) % p.ne11) * p.stride_b) / ACT_PACK;
+    }
+
+    [[unroll]] for (uint t = 0; t < TILE_FRAGS; t++) {
+        [[unroll]] for (uint r = 0; r < ROW_FRAGS; r++) {
+            acc[t][r] = coopmat<float, gl_ScopeSubgroup, FRAG, FRAG, gl_MatrixUseAccumulator>(0.0f);
+        }
+    }
+
+    mul_k_blocks(a_off, wh, w_dst, cg, b_off, live);
+
+    // accumulator element e of lane l: tile row 2 e + l / 16, weight row l % 16 (RADV GFX11)
+#ifdef MMID_SITU
+    const bool stage_f16 = (p.fusion_flags & SITU_FLAG_STAGE_F16) != 0;
+    if (situ_scaled()) {
+        scale_situ_tiles(tg * WAVE_TILE_ROWS + hi, n_rows);
+    }
+#endif
+    [[unroll]] for (uint t = 0; t < 2; t++) {
+#ifdef MMID_SITU
+        [[unroll]] for (uint r = 0; r < 4; r += 2) {
+            const uint m = situ_column(ir, cg * WAVE_ROWS + FRAG * r + ln);
+#else
+        [[unroll]] for (uint r = 0; r < 4; r++) {
+            const uint m = ir * BM + cg * WAVE_ROWS + FRAG * r + ln;
+#endif
+            [[unroll]] for (uint e = 0; e < 8; e++) {
+                const uint row = tg * WAVE_TILE_ROWS + FRAG * t + 2 * e + hi;
+                if (row < n_rows) {
+                    const u16vec2 row_idx = row_ids[row];
+#ifdef MMID_SITU
+                    const uint index = uint(row_idx.y) * p.batch_stride_d + uint(row_idx.x) * p.stride_d + m;
+                    const float value = situ(acc[t][r][e], acc[t][r + 1][e], p.situ);
+                    data_d[index] = value;
+                    if (stage_f16) {
+                        data_stage[index] = float16_t(value);
+                    }
+#else
+                    data_d[uint(row_idx.y) * p.batch_stride_d + uint(row_idx.x) * p.stride_d + m] = scale_row(acc[t][r][e], row);
+#endif
+                }
+            }
+        }
+    }
+}

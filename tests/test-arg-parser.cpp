@@ -108,6 +108,16 @@ static void test(void) {
         {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_ubatch == 8);
+            assert(!draft.kv_unified); // not a block draft: the target's layout
+        }
+
+        // a block draft (DFlash, DSpark) serving several slots gets one KV stream, a single slot keeps the target's
+        for (const auto type : { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK }) {
+            base.speculative.types = { type };
+            base.n_parallel = 4;
+            assert(common_base_params_to_speculative(base).kv_unified);
+            base.n_parallel = 1;
+            assert(!common_base_params_to_speculative(base).kv_unified);
         }
     }
 
@@ -181,6 +191,22 @@ static void test(void) {
     };
 
     std::vector<std::string> argv;
+    auto test_draft_probability = [&](const char * value, bool valid, float expected = 0.0f) {
+        common_params draft_params;
+        draft_params.model.path = "model_file.gguf";
+        argv = {"binary_name", "--spec-draft-p-cum-min", value};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_params, LLAMA_EXAMPLE_SERVER) == valid);
+        if (valid) {
+            assert(draft_params.speculative.draft.p_cum_min == expected);
+            assert(draft_params.speculative.draft.width_explicit);
+        }
+    };
+    test_draft_probability("0.5x", false);
+    test_draft_probability("0.5 x", false);
+    test_draft_probability("nan", false);
+    test_draft_probability("0", true, 0.0f);
+    test_draft_probability("1", true, 1.0f);
+    test_draft_probability(" 0.5\t", true, 0.5f);
 
     printf("test-arg-parser: test invalid usage\n\n");
 
@@ -476,6 +502,20 @@ static void test(void) {
         assert(!cache_params.moe_cache_auto && !cache_params.moe_cache_auto_explicit);
         assert(cache_params.moe_cache_size == 0);
         unsetenv("LLAMA_ARG_MOE_CACHE_MIB");
+    }
+
+    {
+        common_params draft_params;
+        draft_params.model.path = "model_file.gguf";
+        setenv("LLAMA_ARG_SPEC_DRAFT_P_CUM_MIN", "0.25", true);
+        setenv("LLAMA_ARG_SPEC_DRAFT_HEAD_SHORTLIST", "1", true);
+        argv = {"binary_name"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_params, LLAMA_EXAMPLE_SERVER));
+        assert(draft_params.speculative.draft.p_cum_min == 0.25f);
+        assert(draft_params.speculative.draft.width_explicit);
+        assert(draft_params.speculative.draft.head_shortlist);
+        unsetenv("LLAMA_ARG_SPEC_DRAFT_P_CUM_MIN");
+        unsetenv("LLAMA_ARG_SPEC_DRAFT_HEAD_SHORTLIST");
     }
 
     {

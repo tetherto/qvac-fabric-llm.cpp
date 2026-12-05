@@ -53,6 +53,9 @@ struct llama_kv_cell_ext {
     // use case: n-gram embeddings hash
     llama_token tok = LLAMA_TOKEN_NULL;
 
+    // Distance to the last position this row could attend to in a bidirectional forward.
+    llama_pos lookahead = 0;
+
     // return true if the current 2D spatial position is greater than other
     bool is_2d_gt(llama_pos ox, llama_pos oy) const {
         return (y > oy) || (y == oy && x > ox);
@@ -105,6 +108,9 @@ struct llama_kv_cell_shift {
 class llama_kv_cells {
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
+
+    // the key get_seq_keys writes for a column whose cell does not carry the sequence
+    static constexpr llama_pos MASK_INVALID_KEY = -1;
 
     void reset() {
         for (uint32_t i = 0; i < pos.size(); ++i) {
@@ -337,6 +343,27 @@ public:
         return false;
     }
 
+    // remove seq_id from its cells at a position in [p0, p1), visiting only the cells of seq_id, in cell order
+    // returns the first cell that became empty, or size() if none did
+    uint32_t seq_rm_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+        assert(seq_id >= 0);
+
+        const auto &   bits    = seq_bits[seq_id];
+        const uint32_t n_words = std::min<uint32_t>((used_max_p1() + 63)/64, bits.size());
+
+        uint32_t first_empty = size();
+        for (uint32_t w = 0; w < n_words; ++w) {
+            for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                const uint32_t i = 64*w + ctz64(b);
+                if (pos_in(i, p0, p1) && seq_rm(i, seq_id) && first_empty == size()) {
+                    first_empty = i;
+                }
+            }
+        }
+
+        return first_empty;
+    }
+
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
@@ -467,13 +494,22 @@ public:
     }
 
     // number of cells that contain seq_id at a position >= p_min
+    // walks the side of the set nearer to p_min, as if each position held one cell (an SWA ring keeps few cells below it)
     uint32_t seq_n_cells(llama_seq_id seq_id, llama_pos p_min) const {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
         const auto & sp = seq_pos[seq_id];
+        if (sp.empty()) {
+            return 0;
+        }
 
-        return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
+        const auto lb = sp.lower_bound({ p_min, 0 });
+
+        const int64_t n_below_est = (int64_t) p_min - sp.begin()->first;
+        const int64_t n_above_est = (int64_t) sp.rbegin()->first - p_min;
+
+        return n_below_est < n_above_est ? sp.size() - std::distance(sp.begin(), lb) : std::distance(lb, sp.end());
     }
 
     // get the lists of the cells that contain any of the sequences of each slice, in cell order
@@ -525,6 +561,16 @@ public:
 
             std::fill(dst, end, -1);
         }
+    }
+
+    // the position of each listed cell that carries seq_id, MASK_INVALID_KEY for others: rows[j] is the cell of
+    // column j (negative for padding), or column j itself when rows is null; false if a cell carries several sequences
+    bool get_seq_keys(llama_seq_id seq_id, const int32_t * rows, int64_t n, llama_pos * keys) const {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+
+        const std::vector<uint64_t> shared = shared_words();
+
+        return rows ? get_seq_keys_rows(seq_id, rows, n, shared, keys) : get_seq_keys_dense(seq_id, n, shared, keys);
     }
 
     // the minimum position of sequence seq_id currently present in any of the cells
@@ -613,6 +659,11 @@ public:
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
         assert(i < ext.size());
         ext[i] = p;
+    }
+
+    void set_lookahead(uint32_t i, llama_pos last) {
+        assert(pos[i] >= 0 && last >= pos[i]);
+        ext[i].lookahead = last - pos[i];
     }
 
     // pos[i] = pos[i] + d
@@ -729,6 +780,75 @@ private:
     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
+
+    // bit i of word i/64 is set if cell i carries more than one sequence, over the used cells
+    std::vector<uint64_t> shared_words() const {
+        const size_t n_words = (used_max_p1() + 63)/64;
+
+        std::vector<uint64_t> once(n_words, 0);
+        std::vector<uint64_t> twice(n_words, 0);
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            add_shared_bits(seq_bits[s], once, twice);
+        }
+
+        return twice;
+    }
+
+    static void add_shared_bits(const std::vector<uint64_t> & bits, std::vector<uint64_t> & once, std::vector<uint64_t> & twice) {
+        const size_t n_words = std::min(bits.size(), once.size());
+        for (size_t w = 0; w < n_words; ++w) {
+            twice[w] |= once[w] & bits[w];
+            once[w]  |= bits[w];
+        }
+    }
+
+    // the positions of the cells set in `word`, the cells 64*w onwards
+    void put_word_positions(uint64_t word, uint32_t w, llama_pos * keys) const {
+        for (uint64_t b = word; b != 0; b &= b - 1) {
+            const uint32_t i = 64*w + ctz64(b);
+            keys[i] = pos[i];
+        }
+    }
+
+    bool get_seq_keys_dense(llama_seq_id seq_id, int64_t n, const std::vector<uint64_t> & shared, llama_pos * keys) const {
+        std::fill(keys, keys + n, MASK_INVALID_KEY);
+
+        const auto & bits = seq_bits[seq_id];
+        // the cells from used_max_p1() on are empty and carry no sequence
+        const int64_t n_words = std::min<int64_t>((n + 63)/64, (int64_t) shared.size());
+        for (int64_t w = 0; w < n_words; ++w) {
+            const int64_t  n_left = n - 64*w;
+            const uint64_t valid  = n_left >= 64 ? ~0ull : (1ull << n_left) - 1;
+            if (shared[w] & valid) {
+                return false;
+            }
+            put_word_positions(w < (int64_t) bits.size() ? bits[w] & valid : 0, (uint32_t) w, keys);
+        }
+
+        return true;
+    }
+
+    bool get_seq_keys_rows(llama_seq_id seq_id, const int32_t * rows, int64_t n, const std::vector<uint64_t> & shared,
+                           llama_pos * keys) const {
+        const auto & bits = seq_bits[seq_id];
+        for (int64_t j = 0; j < n; ++j) {
+            keys[j] = MASK_INVALID_KEY;
+            const int32_t c = rows[j];
+            if (c < 0) {
+                continue;
+            }
+            const size_t   w    = c/64;
+            const uint64_t mask = 1ull << (c%64);
+            if (w < shared.size() && (shared[w] & mask)) {
+                return false;
+            }
+            if (w < bits.size() && (bits[w] & mask)) {
+                keys[j] = pos[c];
+            }
+        }
+
+        return true;
+    }
 
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 

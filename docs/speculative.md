@@ -72,10 +72,13 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DFlash.gguf \
     --spec-type draft-dflash --spec-draft-n-max 15 -fa on --jinja
 ```
 
-`--spec-draft-n-max` is clamped to the draft model's trained block size.
-Without `--spec-draft-n-max`, `draft-dflash`, `draft-dflash2` and `draft-lilicorr` draft 5 tokens instead of the default 3.
-A DSpark draft keeps 3, also under `draft-dflash`.
-A DSpine draft then needs a draft ubatch (`--spec-draft-n-ubatch`) of at least `6 * -np` tokens, see below.
+By default the draft maximum is 3 tokens and the minimum is 0. `draft-dflash`, `draft-dflash2` and `draft-lilicorr` default to at most 5 drafts, except for the greedy DFlash2 policy below. A DSpark draft keeps 3, also under `draft-dflash`. A DFlash block reserves one position for the anchor.
+
+With a greedy DFlash2 drafter, leave the width options unset to use the trained block minus its anchor, up to 7 drafts. The inferred maximum shrinks to fit one draft decode if there is room for at least one draft and the requested minimum. An explicit maximum is still clamped to the trained width, but not to the batch capacity: if the block does not fit, speculative setup fails.
+Setting `--spec-draft-n-max`, `--spec-draft-p-min`, `--spec-draft-p-cum-min`, `--spec-draft-n-short`, either form of the server's `--spec-draft-n-auto`, or their environment variables disables this inference, even if the value is zero. Probabilistic DFlash2 and DSpine also keep the 5-token default.
+When the width is inferred, `llama-server` and the local server started by `llama-cli` pick the length per step. Callers without a per-step policy, such as `llama-speculative-simple`, instead stop each draft as with `--spec-draft-p-cum-min 0.5`.
+
+With `-np` greater than 1, DFlash and DSpark use one KV stream for the draft even if the target uses separate streams. DFlash2 can fill one draft ubatch with target features from several slots. Its draft blocks are decoded in whole groups that fit `--spec-draft-n-ubatch`; raise `--batch-size` too if it is smaller. DSpine requires all slots' blocks to fit at once (see below).
 
 DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
 `draft-dflash` runs each of them with the driver of its head.
@@ -83,15 +86,18 @@ The other spec types must match the head of the draft model: `draft-dspark` need
 Without `--spec-type`, the type is detected from the draft model.
 
 Inkling 2 DFlash2 drafters (for example `incoai/Inkling-2-Mini-DFlash2`) convert the same way against a local Inkling 2 checkpoint.
-They read the hidden states of target layer visits (loop passes counted, the last one is the final norm output), which the GGUF stores as `target_visits`, and they take the target's normalized token embeddings:
+With `tokenizer.ggml.pre = inkling2`, a whole pre-tokenized word found in the vocabulary is one token even if the BPE merges would split it. Existing GGUFs with this tag need no reconversion for this behavior.
+The drafter reads the hidden states of target layer visits (loop passes counted, the last one is the final norm output), which the GGUF stores as `target_visits`, and takes the target's normalized token embeddings:
 
 ```bash
 python convert_hf_to_gguf.py incoai/Inkling-2-Mini-DFlash2 \
     --target-model-dir /path/to/Inkling-2-Mini --outtype q8_0 --outfile Inkling-2-Mini-DFlash2-Q8_0.gguf
 
 llama-server -m Inkling-2-Mini.gguf -md Inkling-2-Mini-DFlash2-Q8_0.gguf \
-    --spec-type draft-dflash --spec-draft-n-max 7 -fa on --jinja
+    --spec-type draft-dflash -fa on --jinja
 ```
+
+DFlash2 GGUFs can specify `dflash.selector_softcap_mode` as `after_correction` or `before_correction`. If `dflash.selector_softcap_after_correction` is also present, the two must agree or the model will not load. The predecessor and successor codebooks may each have padding rows beyond the vocabulary, including in split GGUFs; the drafter never proposes those rows.
 
 A DFlash2 drafter can propose tokens from part of the vocabulary only.
 `--spec-draft-vocab` takes ascending, disjoint `[begin, end)` token id ranges. The drafter computes its output head over those rows only, and the target still verifies over the full vocabulary, so the output is unchanged.
@@ -105,6 +111,14 @@ For the Qwen3.8 DFlash2 drafter, `0:98304,248032:248320` keeps the first 98304 t
 llama-server -m Qwen3.8-27B.gguf -md Qwen3.8-27B-DFlash2.gguf \
     --spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-vocab 0:98304,248032:248320 -fa on --jinja
 ```
+
+A DFlash2 drafter that borrows the target's output head can rank the vocabulary with a coarse copy of that head.
+`--spec-draft-head-shortlist` makes a Q2_K copy of the head's vocabulary rows when the speculative setup starts, in a buffer of the head's own type (144 MiB for the 200058 x 2304 head of Inkling 2 Mini).
+Plain F32 heads are supported. `--fit` counts the copy on the device holding the target head, even when the draft is on a different device. The setup log reports the copy size, time and thread count; if allocation or worker startup fails, it warns and drafting continues with the exact head.
+Each draft step then takes the 64 rows with the largest Q2_K logits per block position, rescores only those rows with the exact head, and passes the best of them to the selector.
+For a Q8_0 head the step reads about a third of the head's bytes, and its candidates are the full head's, up to rounding, whenever those are among the 64.
+Draft batches with more than 32 rows, a selector top-k greater than 64, draft logits requested by the caller, a draft vocabulary (`--spec-draft-vocab`), a negative logit scale, and a head with a LoRA adapter or a Hadamard rotation do not use the shortlist.
+A drafter with its own head or a reduced (d2t) vocabulary, a DSpine draft, a vocabulary of fewer than 64 tokens, and a target head in a repacked or row-split buffer, with per-row scales, of a type that cannot be converted to float, or with rows that are not a multiple of 256 values stop the speculative setup with an error.
 
 [DSpine](https://github.com/Tencent/DSpine) drafts are DFlash drafts with a code bridge, for example `tencent/Qwen3-8B-DSpine-b16` for `Qwen/Qwen3-8B` and `tencent/Qwen3.8-27B-DSpine-b16` for `Qwen/Qwen3.8-27B`.
 They are detected from the checkpoint and use the same `draft-dflash` type.
@@ -139,6 +153,19 @@ The rule uses the same R for every path longer than N, including one that `--spe
 Take R from two runs, one with `--spec-draft-n-max` at each value.
 Every step still decodes the full draft block, so compare the result with `--spec-draft-n-max N` alone.
 
+`--spec-draft-p-min P` stops a lattice draft at the first transition whose own probability is below P.
+`--spec-draft-p-cum-min P` stops it before the token that takes the product of the transition probabilities so far below P, the lattice's estimate that the target accepts every draft up to that token.
+P must be a finite number in `[0, 1]`; 0 disables the cumulative cut. At startup, the DFlash settings log shows `p_cum_min` alongside `n_max`, `n_min` and `p_min`.
+Like `--spec-draft-n-short`, it needs a lattice drafter and applies to greedy drafts only, and the setup warns when it is set with `--spec-draft-sampling probabilistic`.
+On Inkling 2 Mini with its DFlash2 drafter on Vulkan (Strix Halo), `--spec-draft-p-cum-min 0.5` decoded 3% faster than `--spec-draft-p-min 0.7`.
+
+`--spec-draft-n-auto` makes the server pick one draft length per step for all generating slots, from the measured time of a step at each row count.
+With a greedy lattice drafter it picks after drafting, using the drafts' transition probabilities calibrated against observed acceptance.
+Until steps at two row counts have been timed, it uses the longest prefix that any draft would keep at `--spec-draft-p-cum-min 0.5`. After that it chooses the length whose expected tokens minus the long-run tokens per second times the step's time is largest.
+Without a lattice drafter, the server picks before drafting from acceptance per position. It also uses acceptance per position if any draft lacks probabilities, for example a sampled draft. The `draft length per step: picked ...` INFO line identifies the configured policy.
+Slots verify up to the common length. A finishing slot can draft past its remaining output budget to keep the batch widths equal, but its response still stops at `n_predict`.
+Per-slot cuts such as `--spec-draft-p-cum-min` give the slots different lengths, and a target with recurrent layers (for example Inkling 2) then runs one verify forward per length instead of one for the batch.
+
 See:
 
 - #22105
@@ -154,7 +181,7 @@ python convert_hf_to_gguf.py <dflash2-draft-dir> \
     --target-model-dir <target-model-dir> --outtype bf16 --outfile DFlash2.gguf
 
 llama-server -m target.gguf -md DFlash2.gguf \
-    --spec-type draft-dflash2 --spec-draft-n-max 7 -fa on --jinja
+    --spec-type draft-dflash2 -fa on --jinja
 ```
 
 Reconvert older DFlash2 GGUFs for image or video inputs; the draft needs the target's M-RoPE metadata.
@@ -331,6 +358,8 @@ Example Video:
 
 If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
 
+The compatibility variables `LLAMA_ARG_NO_SPEC_DRAFT_HEAD_SHORTLIST` and, on the server, `LLAMA_ARG_NO_SPEC_DRAFT_N_AUTO` turn off the corresponding option whenever they are present, regardless of their value. They take precedence over the positive environment variables, but an explicit command-line flag takes precedence over both.
+
 ### Backend Sampling
 
 Use `--backend-sampling` to run supported target-model samplers on the model backend. Draft-model sampling uses the backend by default and can be controlled with `--spec-draft-backend-sampling` and `--no-spec-draft-backend-sampling`.
@@ -346,8 +375,7 @@ Use exactly one of these options:
 - `--spec-synth-rates P0,P1,...` sets unconditional per-position acceptance probabilities. Entry `i` is the probability that the first `i+1` draft tokens are all accepted. The number of entries must match the effective maximum draft length. Values must be finite, within `[0, 1]`, and monotonically non-increasing.
 - `--spec-synth-len L` sets the target mean acceptance length, including the target token. For `K` maximum draft tokens, `L` must be within `[1, K+1]`. The server finds a constant conditional probability `p` such that `p + p^2 + ... + p^K = L - 1`, then uses unconditional rates `[p, p^2, ..., p^K]`.
 
-Without `--spec-draft-n-max`, the maximum draft length of `draft-dflash`, `draft-dflash2` and `draft-lilicorr` is 5, so they take 5 rates and `L` within `[1, 6]`.
-A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` within `[1, 4]`.
+For example, without a draft width option `draft-dflash`, `draft-dflash2` and `draft-lilicorr` have an effective maximum of 5, so they take 5 rates or `L` in `[1, 6]`. A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates or `L` in `[1, 4]`. A greedy DFlash2 drafter with an inferred maximum of 7 takes 7 rates or `L` in `[1, 8]`, even when a particular step uses fewer drafts.
 
 ### General Speculative Parameters
 
@@ -370,7 +398,8 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
                                         HuggingFace repository for the draft model
                                         (env: LLAMA_ARG_SPEC_DRAFT_HF_REPO)
 --spec-draft-n-max                      N
-                                        number of tokens to draft for speculative decoding (default: 3, 5 with --spec-type draft-dflash, draft-dflash2 or draft-lilicorr)
+                                        number of tokens to draft for speculative decoding (default: 3, 5 with --spec-type draft-dflash, draft-dflash2 or draft-lilicorr,
+                                        up to 7 with a greedy DFlash2 drafter and no other draft width option)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MAX)
 --spec-draft-n-min                      N
                                         minimum number of draft tokens to use for speculative decoding; greedy drafts only, a draft sampled with
@@ -385,6 +414,11 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
 --spec-draft-p-min, --draft-p-min       P
                                         minimum speculative decoding probability (greedy) (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
+--spec-draft-p-cum-min                  P
+                                        lattice drafters (DFlash2, DSpine, LiliCorr): stop a draft before the
+                                        token that takes the product of its draft probabilities below P;
+                                        greedy drafts only (default: 0.00, 0 = off)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_P_CUM_MIN)
 --spec-draft-n-short                    N
                                         lattice drafters (DFlash2, DSpine, LiliCorr): keep only N drafts in a step unless the expected accepted tokens of
                                         the full draft pay for --spec-draft-long-cost; greedy drafts only, a DFlash2 draft sampled with
@@ -398,6 +432,10 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
                                         token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary
                                         (default: full vocabulary)
                                         (env: LLAMA_ARG_SPEC_DRAFT_VOCAB)
+--spec-draft-head-shortlist, --no-spec-draft-head-shortlist
+                                        a DFlash2 drafter that shares the target's head ranks the vocabulary with a Q2_K copy of the head
+                                        (made at start-up) and rescores the best rows with the exact head (default: disabled)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_HEAD_SHORTLIST)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)

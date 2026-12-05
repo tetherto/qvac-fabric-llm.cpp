@@ -373,6 +373,10 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    bool has_full_graph_streams(const llama_cparams &) const override {
+        return get_csa_plan().n_stream == csa_state->get_n_stream();
+    }
+    bool full_graph_covers_ubatch() const override;
 
     //
     // llama_kv_cache_dsv4_context specific API

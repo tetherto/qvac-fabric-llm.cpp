@@ -3902,6 +3902,11 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k > 0 ? model->hparams.dflash_selector_top_k : model->hparams.dspine_head_topk;
 }
 
+bool llama_model_dflash_needs_whole_block(const llama_model * model) {
+    return (model->hparams.dflash_conv_kernel_size && model->hparams.dflash_conv_group_size) ||
+           model->dflash_selector_hidden || model->lilicorr_pass_hidden_proj || model->dspine_codebook || model->dspark_markov_w1;
+}
+
 bool llama_model_is_dspine(const llama_model * model) {
     return model->hparams.dspine_head_topk > 0;
 }

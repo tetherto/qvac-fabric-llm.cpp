@@ -1765,6 +1765,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--shared-prefix-min"}, "N",
+        string_format("min prompt tokens a request must save to wait for a concurrent request that is processing the same "
+            "prompt prefix and copy its state (default: %d, 0 = off)", params.shared_prefix_min),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("shared-prefix-min must be non-negative");
+            }
+            params.shared_prefix_min = value;
+        }
+    ).set_env("LLAMA_ARG_SHARED_PREFIX_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -4398,14 +4409,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d, %d with --spec-type draft-dflash, draft-dflash2 or draft-lilicorr)",
-                      params.speculative.draft.n_max, common_params_speculative_draft::n_max_dflash),
+        string_format("number of tokens to draft for speculative decoding (default: %d, %d with --spec-type draft-dflash, draft-dflash2 or draft-lilicorr,\n"
+                      "up to %d with a greedy DFlash2 drafter and no other draft width option)",
+                      params.speculative.draft.n_max, common_params_speculative_draft::n_max_dflash,
+                      common_params_speculative_draft::n_max_dflash2),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max          = value;
             params.speculative.draft.n_max_explicit = true;
+            params.speculative.draft.width_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4470,9 +4484,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-p-min", "--draft-p-min"}, "P",
         string_format("minimum speculative decoding probability (greedy) (default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
-            params.speculative.draft.p_min = std::stof(value);
+            params.speculative.draft.p_min          = std::stof(value);
+            params.speculative.draft.width_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-p-cum-min"}, "P",
+        string_format("lattice drafters (DFlash2, DSpine, LiliCorr): stop a draft before the\n"
+                      "token that takes the product of its draft probabilities below P;\n"
+                      "greedy drafts only (default: %.2f, 0 = off)", (double) params.speculative.draft.p_cum_min),
+        [](common_params & params, const std::string & value) {
+            size_t pos = 0;
+            const float p = std::stof(value, &pos);
+            if (value.find_first_not_of(" \t\n\r\f\v", pos) != std::string::npos || !(p >= 0.0f && p <= 1.0f)) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.p_cum_min      = p;
+            params.speculative.draft.width_explicit = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_CUM_MIN"));
     add_opt(common_arg(
         {"--spec-draft-n-short"}, "N",
         string_format("lattice drafters (DFlash2, DSpine, LiliCorr): keep only N drafts in a step unless the expected accepted tokens of\n"
@@ -4482,7 +4512,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
-            params.speculative.draft.n_short = value;
+            params.speculative.draft.n_short        = value;
+            params.speculative.draft.width_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_SHORT"));
     add_opt(common_arg(
@@ -4506,13 +4537,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
     add_opt(common_arg(
+        {"--spec-draft-head-shortlist"},
+        {"--no-spec-draft-head-shortlist"},
+        string_format("a DFlash2 drafter that shares the target's head ranks the vocabulary with a Q2_K copy of the head "
+                      "(made at start-up) and rescores the best rows with the exact head (default: %s)",
+                      params.speculative.draft.head_shortlist ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.head_shortlist = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_HEAD_SHORTLIST"));
+    add_opt(common_arg(
         {"--spec-draft-n-auto"},
         {"--no-spec-draft-n-auto"},
-        string_format("pick the draft length (up to --spec-draft-n-max) per step from measured step times and acceptance, "
-                      "so that slots draft less when many generate at once (default: %s)",
+        string_format("pick the draft length (up to --spec-draft-n-max) per step from measured step times and acceptance "
+                      "(with a lattice drafter, the drafts' own probabilities), so that slots draft less when many generate at once (default: %s, "
+                      "enabled with a greedy DFlash2 drafter and no other draft width option)",
                       params.speculative.draft.n_auto ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
-            params.speculative.draft.n_auto = value;
+            params.speculative.draft.n_auto         = value;
+            params.speculative.draft.width_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_AUTO"));
     add_opt(common_arg(

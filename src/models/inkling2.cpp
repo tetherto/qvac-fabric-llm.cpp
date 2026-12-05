@@ -206,9 +206,9 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
         states = ggml_concat(ctx0, mix_stack(blocks), states, 1);
     }
 
-    // one token needs no copy of the queries
-    ggml_tensor * queries = n_tokens == 1 ? query :
-        ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+    // copied for one token too, so every width has the same node count: a 1-token graph with fewer nodes re-plans the
+    // scheduler for itself, and the next multi-token graph then re-plans at an unchanged node count (debug abort)
+    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
@@ -224,7 +224,9 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     if (query->ne[1] == 1) {
         return ggml_reshape_3d(ctx0, out, n_embd, 1, n_tokens);
     }
-    return ggml_cont(ctx0, ggml_permute(ctx0, out, 1, 0, 2, 3));
+    // Store each query's token rows together, but keep the logical [n_embd, n_queries, n_tokens] view.
+    ggml_tensor * by_query = ggml_cont(ctx0, ggml_permute(ctx0, out, 2, 0, 1, 3));
+    return ggml_permute(ctx0, by_query, 0, 2, 1, 3);
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -345,8 +347,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+        if (is_swa) {
+            // the one-query mix is [n_embd, 1, n_tokens] and contiguous, so the three inputs read it without a copy
+            inputs[0] = inputs[1] = inputs[2] = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
+        } else {
+            // the query-major mix stores each query's tokens contiguously; a looped layer keeps the copy its controller matches
+            for (int j = 0; j < 3; ++j) {
+                ggml_tensor * input = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]);
+                inputs[j] = messages || !ggml_is_contiguous(input) ? ggml_cont(ctx0, input) : input;
+            }
         }
     }
 
@@ -396,8 +405,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
+        // the bias weight with its zero bin, padded once per graph for every pass of a looped layer
+        ggml_tensor *& rel_bias = rel_bias_padded[layer.attn_rel_bias];
+        if (!rel_bias) {
+            rel_bias = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+        }
+
         // project r on the bias table first, the attention gathers it by distance
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
@@ -410,11 +425,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
         sinks = zero;
 
+        ggml_tensor * gate = build_lora_mm(layer.wqkv_gate, inputs[0]);
+        ggml_build_forward_expand(gf, gate);
+
         cur = build_attn(inp,
                 nullptr, nullptr, nullptr,
                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }

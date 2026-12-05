@@ -322,6 +322,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].src = -1;
         cells[i].tail = -1;
         cells[i].rs_max = 0;
+        cells[i].n_conv_snap = 0;
     }
 
     head = 0;
@@ -870,6 +871,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
         cell.pos = last_pos;
         cell.rs_max = n_new <= n_rs_seq + 1 ? n_new - 1 : 0;
+        cell.n_conv_snap = hparams.causal_attn ? std::min(n_new, n_rs_seq + 1) : 1;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -905,6 +907,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             }
         }
 
+        const int32_t first_extra = min + (int32_t) n_seqs;
         for (int i = min; i <= max; ++i) {
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
@@ -913,6 +916,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 // Stage the source ids for all used cells to allow correct seq_* behavior
                 // and still make these values available when setting the inputs
                 cells[i].src0 = cells[i].src;
+            }
+            // An idle cell gathered from another cell or a pending rollback plane receives only its logical current row.
+            if (i >= first_extra && !cells[i].is_empty() && (cells[i].src != i || rs_idx[*cells[i].seq_id.begin()] != 0)) {
+                cells[i].n_conv_snap = 1;
             }
             cells[i].src = i; // avoid moving or clearing twice
         }
@@ -1230,6 +1237,48 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     state_write_meta(io, cell_ranges, seq_id);
     state_write_data(io, cell_ranges_data, s_cells, s_pending);
+}
+
+bool llama_memory_recurrent::has_bounded_conv_state() const {
+    return hparams.n_embd_s() == 0 && !gdn_deferred &&
+           std::none_of(p_l.begin(), p_l.end(), [](const ggml_tensor * p) { return p != nullptr; });
+}
+
+bool llama_memory_recurrent::state_write_at(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, llama_pos pos_end) const {
+    if (seq_id < 0 || (size_t) seq_id >= rs_idx.size() || !has_bounded_conv_state()) {
+        return false;
+    }
+
+    const int32_t tail = cells[seq_id].tail;
+    if (tail < 0) {
+        state_write(io, seq_id, flags);
+        return true;
+    }
+
+    const auto & cell = cells[tail];
+    if (cell.seq_id.size() != 1 || cell.src != tail) {
+        return false;
+    }
+
+    // snapshot d holds the state d tokens before the last decoded one, a pending rollback already moved cell.pos back
+    const llama_pos depth = cell.pos - (pos_end - 1);
+    const llama_pos snap  = (llama_pos) rs_idx[seq_id] + depth;
+    if (depth < 0 || snap >= (llama_pos) cell.n_conv_snap) {
+        return false;
+    }
+
+    const uint32_t  cell_count = 1;
+    const llama_pos pos        = pos_end - 1;
+    const uint32_t  n_seq_id   = 0;
+    const uint32_t  row        = (uint32_t) snap * size + (uint32_t) tail;
+
+    io.write(&cell_count, sizeof(cell_count));
+    io.write(&pos,        sizeof(pos));
+    io.write(&n_seq_id,   sizeof(n_seq_id));
+
+    state_write_data(io, { { row, row + 1 } });
+
+    return true;
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1738,7 +1787,8 @@ llama_memory_recurrent_context::llama_memory_recurrent_context(
 
 llama_memory_recurrent_context::llama_memory_recurrent_context(
         llama_memory_recurrent * mem,
-        std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
+        std::vector<llama_ubatch> ubatches,
+        bool plan) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)), plan(plan) {}
 
 llama_memory_recurrent_context::~llama_memory_recurrent_context() = default;
 
@@ -1754,6 +1804,7 @@ bool llama_memory_recurrent_context::next() {
 
 bool llama_memory_recurrent_context::apply() {
     assert(!llama_memory_status_is_fail(status));
+    GGML_ASSERT(!plan && "a plan context is never applied");
 
     // no ubatches -> this is an update
     if (ubatches.empty()) {

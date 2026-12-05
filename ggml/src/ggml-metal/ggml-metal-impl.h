@@ -1337,8 +1337,8 @@ typedef struct {
     uint64_t nbs2;
     uint64_t nbl2;      // last state [n_embd, 1, n_tokens] token stride
     uint64_t nbq1;      // queries [n_embd, n_queries] row stride
-    uint64_t nbd1;      // dst [n_embd, n_queries, n_tokens] strides
-    uint64_t nbd2;
+    uint64_t nbd1;      // dst byte stride between queries of one token
+    uint64_t nbd2;      // dst byte stride between tokens of one query
 } ggml_metal_kargs_depth_mix;
 
 typedef struct {

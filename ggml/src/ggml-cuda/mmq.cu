@@ -120,18 +120,20 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
     return GGML_PREC_UNDEFINED;
 }
 
+// MMQ quantizes src1, so a request to keep src1 at F16, BF16 or F32 (ggml_prec_set_src) rules it out
+static bool ggml_cuda_mmq_supports_prec_src1(const ggml_prec prec_requested) {
+    return prec_requested == GGML_PREC_UNDEFINED || prec_requested == GGML_PREC_Q8 || prec_requested == GGML_PREC_Q4;
+}
+
 // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
 // default to the native W4A4 instructions on Blackwell.
 static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
 
-    ggml_prec prec = prec_env;
-    if (prec == GGML_PREC_UNDEFINED) {
-        prec = prec_requested;
-    }
+    GGML_ASSERT(ggml_cuda_mmq_supports_prec_src1(prec_requested));
+    const ggml_prec prec = prec_env == GGML_PREC_UNDEFINED ? prec_requested : prec_env;
 
     // Q4 only for the FP4 types on Blackwell
-    GGML_ASSERT(prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4);
     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
     if (prec == GGML_PREC_Q8 || !can_use_q4) {
         return GGML_PREC_Q8;
@@ -434,10 +436,14 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, ggml_prec prec_src1) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
+
+    if (!ggml_cuda_mmq_supports_prec_src1(prec_src1)) {
+        return false;
+    }
 
     bool mmq_supported;
 

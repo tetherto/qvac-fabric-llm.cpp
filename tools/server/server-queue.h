@@ -108,6 +108,12 @@ public:
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
 
+    // run callback_new_task on the tasks at the front of the queue while accept() holds, in queue order; tasks for which
+    // pass() holds stay queued and do not end the run
+    // must be called from start_loop() thread outside yield_to_queue(); returns the number of tasks processed
+    size_t process_front_tasks(const std::function<bool(const server_task &)> & accept,
+                               const std::function<bool(const server_task &)> & pass);
+
     // for metrics
     size_t queue_tasks_deferred_size() {
         std::unique_lock<std::mutex> lock(mutex_tasks);

@@ -980,7 +980,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (cparams.draft_vocab != other.cparams.draft_vocab) {
+        if (cparams.draft_vocab != other.cparams.draft_vocab || cparams.head_shortlist != other.cparams.head_shortlist) {
             return false;
         }
 
@@ -1047,6 +1047,9 @@ public:
     //   contexts of the input tensors of the graph and we can reuse it for another computation
     // return true if the graph was updated and can be reused
     bool can_reuse(const llm_graph_params & params);
+
+    // the graph settings allow a reuse with these parameters, without checking or rebinding the inputs
+    bool allows_params(const llm_graph_params & candidate) const { return params.allow_reuse(candidate); }
 
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
@@ -1191,6 +1194,9 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+
+    // the rollback slot order of build_conv_state_store, built once per graph by the const builders
+    mutable ggml_tensor * conv_slot_order = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
@@ -1564,6 +1570,9 @@ struct llm_graph_context {
             ggml_tensor * conv_x,
                 int64_t   n_cols,
                  size_t   offs) const;
+
+    // the slot order {Kw-1, ..., 0} of the rollback stores, a view of {K-1, ..., 0}; the first call adds it to the graph
+    ggml_tensor * build_conv_slot_order(int64_t K, int64_t Kw) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,

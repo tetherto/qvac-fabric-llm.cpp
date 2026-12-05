@@ -5,7 +5,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts); // mmq.cuh
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts, ggml_prec prec_src1); // mmq.cuh
 
 #include <cstdint>
 #include <type_traits>
@@ -401,7 +401,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
 
 int ggml_cuda_mmid_mmvq_max_batch(const ggml_tensor * src0, const ggml_tensor * ids, int cc) {
     const int max_batch = get_mmvq_mmid_max_batch(src0->type, cc);
-    if (cc != GGML_CUDA_CC_DGX_SPARK || ids == nullptr || !ggml_cuda_should_use_mmq(src0->type, cc, max_batch, src0->ne[2])) {
+    if (cc != GGML_CUDA_CC_DGX_SPARK || ids == nullptr || !ggml_cuda_should_use_mmq(src0->type, cc, max_batch, src0->ne[2], GGML_PREC_UNDEFINED)) {
         return max_batch;
     }
     // MMVQ reads an expert once for every token that picks it, MMQ groups the tokens by expert and reads it once.

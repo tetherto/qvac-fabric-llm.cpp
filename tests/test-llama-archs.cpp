@@ -27,6 +27,8 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <regex>
@@ -84,6 +86,7 @@ typedef void (*tensor_filler)(std::vector<float> & dst, const char * name, const
 // a pool of normal draws, generated once and reused for every model
 static std::vector<float> g_normal_pool;
 static const size_t NORMAL_POOL_SIZE = 16 * 1024 * 1024;
+static constexpr float DEFAULT_STDEV = 0.1f;
 
 // fill the pool once; each tensor copies a slice of it
 static void init_normal_pool(const size_t seed, const float stdev) {
@@ -187,6 +190,10 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
             tmp16[i] = ggml_fp32_to_fp16(tmp[i]);
         }
         ggml_backend_tensor_set(tensor, tmp16.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_Q8_0) {
+        std::vector<uint8_t> tmpq(ggml_nbytes(tensor));
+        ggml_quantize_chunk(tensor->type, tmp.data(), tmpq.data(), 0, ggml_nrows(tensor), tensor->ne[0], nullptr);
+        ggml_backend_tensor_set(tensor, tmpq.data(), 0, ggml_nbytes(tensor));
     } else {
         GGML_ABORT("fatal error");
     }
@@ -956,6 +963,42 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
+struct vk_gate_probe {
+    using count_fn = uint64_t (*)(ggml_backend_t);
+    ggml_backend_t backend;
+    count_fn count;
+    uint64_t before;
+};
+
+// the scheduler is a llama internal (see LLAMA_TEST_INTERNALS below): without it no gate is probed
+static std::vector<vk_gate_probe> vk_gate_probes(llama_context * ctx) {
+    std::vector<vk_gate_probe> probes;
+#ifdef LLAMA_TEST_INTERNALS
+    const auto & layers = llama_get_model(ctx)->layers;
+    auto sched = ctx->get_sched();
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        auto backend = ggml_backend_sched_get_backend(sched, i);
+        auto dev = ggml_backend_get_device(backend);
+        auto reg = ggml_backend_dev_backend_reg(dev);
+        if (strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
+            continue;
+        }
+        using supported_fn = bool (*)(ggml_backend_t);
+        auto supported = (supported_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_scheduled_gate_supported");
+        auto count = (vk_gate_probe::count_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_sigmoid_mul_fusion_count");
+        GGML_ASSERT(supported && count);
+        if (supported(backend) && std::any_of(layers.begin(), layers.end(), [dev](const llama_layer & layer) {
+            return layer.wqkv_gate && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.wqkv_gate->buffer)) == dev;
+        })) {
+            probes.push_back({backend, count, count(backend)});
+        }
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+    return probes;
+}
+
 static std::vector<float> get_logits(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -1218,6 +1261,18 @@ static bool arch_supported(const llm_arch arch) {
     return true;
 }
 
+// Keep the physical layer metadata: the loop loader expands the cache slots after reading it.
+static void save_loop_fixture(const gguf_context * metadata, const llama_model & model, const std::string & path) {
+    gguf_context_ptr file(gguf_init_empty());
+    gguf_set_kv(file.get(), metadata);
+    for (const auto & tensor : model.tensors_by_name) {
+        gguf_add_tensor(file.get(), tensor.second);
+    }
+    if (!gguf_write_to_file(file.get(), path.c_str(), false)) {
+        throw std::runtime_error("failed to write " + path);
+    }
+}
+
 static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
     struct user_data_t {
         struct {
@@ -1258,7 +1313,8 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             if (!moe && moe_mandatory(arch)) {
                 continue;
             }
-            if (!llama_arch_supports_save(arch) || !arch_supported(arch)) {
+            const bool loop_fixture = arch == LLM_ARCH_INKLING2_LOOP;
+            if ((!llama_arch_supports_save(arch) && !loop_fixture) || !arch_supported(arch)) {
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
@@ -1266,12 +1322,28 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
-            llama_model_save_to_file(model.get(), path.c_str());
+            if (loop_fixture) {
+                save_loop_fixture(gguf_ctx.get(), *model, path);
+            } else {
+                llama_model_save_to_file(model.get(), path.c_str());
+            }
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
         }
     }
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+
+    std::ofstream seed_file(std::filesystem::path(dir) / "test-llama-archs.seed");
+    seed_file << seed << '\n';
+    if (stdev != DEFAULT_STDEV) {
+        seed_file.precision(std::numeric_limits<float>::max_digits10);
+        seed_file << stdev << '\n';
+    }
+    seed_file.close();
+    if (!seed_file) {
+        LOG_ERR("%s: failed to write fixture seed in '%s'\n", __func__, dir.c_str());
+        return 1;
+    }
     return 0;
 }
 
@@ -1709,6 +1781,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                        const bool inkling2 = arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+                        const auto gates = inkling2 && dc.split_mode == LLAMA_SPLIT_MODE_LAYER ?
+                            vk_gate_probes(model_and_ctx_dev.second.get()) : std::vector<vk_gate_probe>{};
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         if (arch == LLM_ARCH_DEEPSEEK4) {
                             GGML_ASSERT(llama_memory_seq_rm(
@@ -1719,6 +1794,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         status_nmse = "\033[1;32mOK\033[0m";
                         if (nmse_val > 1e-4) {
                             test_ok = false;
+                            status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+                        if (std::any_of(gates.begin(), gates.end(), [](const vk_gate_probe & gate) {
+                            return gate.count(gate.backend) == gate.before;
+                        })) {
+                            test_ok = false;
+                            snprintf(nmse_str, sizeof(nmse_str), "(no fusion)");
                             status_nmse = "\033[1;31mFAIL\033[0m";
                         }
 
@@ -3366,6 +3448,159 @@ static int test_moe_no_output_ubatches() {
     return 0;
 }
 
+static constexpr size_t   ROUTER_PREC_SEED     = 1234;
+static constexpr uint32_t ROUTER_PREC_N_TOKENS = 4;
+static const char * const ROUTER_LOGITS_PREFIX = "ffn_moe_logits-";
+
+struct router_prec_count {
+    int n_router   = 0;
+    int n_f32_src1 = 0;
+};
+
+static bool count_router_src1_f32(ggml_tensor * t, bool ask, void * user_data) {
+    if (ask && t->op == GGML_OP_MUL_MAT && std::strncmp(t->name, ROUTER_LOGITS_PREFIX, std::strlen(ROUTER_LOGITS_PREFIX)) == 0) {
+        auto * count = (router_prec_count *) user_data;
+        ++count->n_router;
+        count->n_f32_src1 += ggml_prec_get_src(t, 1) == GGML_PREC_F32;
+    }
+    return false;
+}
+
+static router_prec_count count_router_prec(const llm_arch arch) {
+    init_normal_pool(ROUTER_PREC_SEED, DEFAULT_STDEV); // fill_normal draws from the shared pool
+    router_prec_count count;
+    auto metadata = get_gguf_ctx(arch, true);
+    auto loaded = get_model_and_ctx(metadata.get(), nullptr, ROUTER_PREC_SEED, DEFAULT_STDEV, {}, LLAMA_SPLIT_MODE_LAYER, false,
+                                    nullptr, 0, 1, false, count_router_src1_f32, &count);
+    llama_model * model = loaded.first.get();
+    const auto tokens = get_tokens(ROUTER_PREC_N_TOKENS, llama_vocab_n_tokens(llama_model_get_vocab(model)), ROUTER_PREC_SEED);
+    get_logits(model, loaded.second.get(), tokens);
+    return count;
+}
+
+// a model with expert_router_f32 (Inkling 2) asks for an F32 router input; other MoE routers leave src1 to the backend
+static int test_router_src1_prec() {
+    const router_prec_count f32_router = count_router_prec(LLM_ARCH_INKLING2);
+    const router_prec_count plain      = count_router_prec(LLM_ARCH_QWEN3MOE);
+    const bool ok = f32_router.n_router > 0 && f32_router.n_f32_src1 == f32_router.n_router &&
+                    plain.n_router > 0 && plain.n_f32_src1 == 0;
+    printf("%s: router src1 F32 on %d of %d inkling2 routers, %d of %d qwen3moe routers\n", ok ? "OK" : "FAIL",
+           f32_router.n_f32_src1, f32_router.n_router, plain.n_f32_src1, plain.n_router);
+    return ok ? 0 : 1;
+}
+
+static constexpr size_t   Q8_SRC1_SEED       = 1234;
+static constexpr float    Q8_SRC1_STDEV      = 0.1f;
+static constexpr uint32_t Q8_SRC1_MAX_COLS   = 8; // inkling2_loop sets q8_0_src1_f16_max_cols to this
+static const char * const Q8_SRC1_HEAD       = "output.weight";
+static const char * const Q8_SRC1_SUFFIXES[] = { ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight" };
+
+struct q8_src1_count {
+    int n_narrow     = 0; // dense Q8_0 mat-muls of at most Q8_SRC1_MAX_COLS columns
+    int n_narrow_f16 = 0;
+    int n_wide       = 0;
+    int n_wide_f16   = 0;
+    int n_head       = 0; // head mat-muls of any width
+    int n_head_f16   = 0;
+};
+
+static bool count_q8_src1_f16(ggml_tensor * t, bool ask, void * user_data) {
+    if (ask && t->op == GGML_OP_MUL_MAT && t->src[0]->type == GGML_TYPE_Q8_0) {
+        auto * count = (q8_src1_count *) user_data;
+        const bool f16    = ggml_prec_get_src(t, 1) == GGML_PREC_F16;
+        const bool narrow = t->ne[1] <= (int64_t) Q8_SRC1_MAX_COLS;
+        if (strcmp(t->src[0]->name, Q8_SRC1_HEAD) == 0) {
+            count->n_head++;
+            count->n_head_f16 += f16;
+        } else {
+            (narrow ? count->n_narrow : count->n_wide)++;
+            (narrow ? count->n_narrow_f16 : count->n_wide_f16) += f16;
+        }
+    }
+    return false;
+}
+
+static bool q8_src1_quantized(const ggml_tensor * t) {
+    if (ggml_n_dims(t) != 2 || t->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) != 0) {
+        return false;
+    }
+    if (strcmp(t->name, Q8_SRC1_HEAD) == 0) {
+        return true;
+    }
+    return std::any_of(std::begin(Q8_SRC1_SUFFIXES), std::end(Q8_SRC1_SUFFIXES),
+                       [t](const char * suffix) { return string_ends_with(t->name, suffix); });
+}
+
+struct q8_src1_metadata {
+    gguf_context_ptr gguf;
+    ggml_context_ptr types; // holds the Q8_0 tensor infos the loader reads the weight types from
+};
+
+static void q8_src1_add_types(q8_src1_metadata & meta, const llama_model & model) {
+    for (const auto & [name, tensor] : model.tensors_by_name) {
+        if (!q8_src1_quantized(tensor)) {
+            continue;
+        }
+        ggml_tensor * typed = ggml_new_tensor_4d(meta.types.get(), GGML_TYPE_Q8_0, tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
+        ggml_set_name(typed, name.c_str());
+        gguf_add_tensor(meta.gguf.get(), typed);
+    }
+}
+
+// the generated metadata of arch with its head and attention projections typed Q8_0
+static q8_src1_metadata get_q8_src1_metadata(const llm_arch arch, const bool moe) {
+    init_normal_pool(Q8_SRC1_SEED, Q8_SRC1_STDEV); // fill_normal draws from the shared pool
+    auto base = get_gguf_ctx(arch, moe);
+    llama_model_ptr shapes = get_model(base.get(), nullptr, Q8_SRC1_SEED, Q8_SRC1_STDEV, {});
+    q8_src1_metadata meta;
+    meta.gguf.reset(gguf_init_empty());
+    gguf_set_kv(meta.gguf.get(), base.get());
+    ggml_init_params params = { ggml_tensor_overhead() * shapes->tensors_by_name.size(), nullptr, true };
+    meta.types.reset(ggml_init(params));
+    GGML_ASSERT(meta.types);
+    q8_src1_add_types(meta, *shapes);
+    return meta;
+}
+
+// decodes one batch of n_tokens and counts its Q8_0 mat-muls by width and src1 precision
+static void count_q8_src1(const llm_arch arch, const bool moe, const uint32_t n_tokens, q8_src1_count & count) {
+    q8_src1_metadata meta = get_q8_src1_metadata(arch, moe);
+    auto loaded = get_model_and_ctx(meta.gguf.get(), nullptr, Q8_SRC1_SEED, Q8_SRC1_STDEV, {}, LLAMA_SPLIT_MODE_LAYER, false,
+                                    nullptr, 0, 1, false, count_q8_src1_f16, &count);
+    llama_model * model = loaded.first.get();
+    const auto tokens = get_tokens(n_tokens, llama_vocab_n_tokens(llama_model_get_vocab(model)), Q8_SRC1_SEED);
+    get_logits(model, loaded.second.get(), tokens);
+}
+
+static q8_src1_count count_q8_src1_arch(const llm_arch arch, const bool moe) {
+    q8_src1_count count;
+    count_q8_src1(arch, moe, Q8_SRC1_MAX_COLS, count);
+    count_q8_src1(arch, moe, Q8_SRC1_MAX_COLS + 1, count);
+    return count;
+}
+
+static void print_q8_src1(const char * name, const q8_src1_count & c) {
+    printf("  %s: F16 src1 on %d of %d narrow, %d of %d wide dense Q8_0 mat-muls, %d of %d head mat-muls\n", name,
+           c.n_narrow_f16, c.n_narrow, c.n_wide_f16, c.n_wide, c.n_head_f16, c.n_head);
+}
+
+// inkling2_loop asks for an F16 src1 on dense Q8_0 mat-muls of at most 8 columns, never on the head or a wider one;
+// other archs never ask
+static int test_q8_src1_prec() {
+    const q8_src1_count loop    = count_q8_src1_arch(LLM_ARCH_INKLING2_LOOP, true);
+    const q8_src1_count inkling = count_q8_src1_arch(LLM_ARCH_INKLING2, true);
+    const q8_src1_count plain   = count_q8_src1_arch(LLM_ARCH_LLAMA, false);
+    const bool ok = loop.n_narrow > 0 && loop.n_narrow_f16 == loop.n_narrow && loop.n_wide > 0 && loop.n_wide_f16 == 0 &&
+                    loop.n_head > 0 && loop.n_head_f16 == 0 &&
+                    inkling.n_narrow > 0 && inkling.n_narrow_f16 == 0 && inkling.n_wide_f16 == 0 && inkling.n_head_f16 == 0 &&
+                    plain.n_narrow > 0 && plain.n_narrow_f16 == 0 && plain.n_wide_f16 == 0 && plain.n_head_f16 == 0;
+    printf("%s: Q8_0 src1 precision requests\n", ok ? "OK" : "FAIL");
+    print_q8_src1("inkling2_loop", loop);
+    print_q8_src1("inkling2", inkling);
+    print_q8_src1("llama", plain);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -3398,11 +3633,17 @@ int main(int argc, char ** argv) {
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
     }
+    if (argc == 2 && strcmp(argv[1], "--router-src1-prec") == 0) {
+        return test_router_src1_prec();
+    }
+    if (argc == 2 && strcmp(argv[1], "--q8-src1-prec") == 0) {
+        return test_q8_src1_prec();
+    }
     std::random_device rd;
 
     std::string arch_filter;
     size_t seed = rd();
-    float stdev = 0.1f;
+    float stdev = DEFAULT_STDEV;
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;

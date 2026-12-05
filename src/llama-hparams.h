@@ -139,6 +139,7 @@ struct llama_hparams {
     bool     expert_weights_norm  = false;
     float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
     bool     expert_router_f32    = false;   // compute the router logits in F32
+    uint32_t q8_0_src1_f16_max_cols = 0;     // non-head Q8_0 mat-muls of at most this many columns keep an F16 src1 (0 = backend choice)
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
@@ -476,7 +477,15 @@ struct llama_hparams {
     void set_swa_pattern(uint32_t n_pattern, bool dense_first = false);
 
     // return true if one of the layers is SWA
-    bool is_swa_any() const;
+    bool is_swa_any() const {
+        for (uint32_t il = 0; il < n_layer_all; ++il) {
+            if (is_swa_impl[il]) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // return true if every layer is SWA
     bool is_swa_all() const;
