@@ -463,6 +463,7 @@ static constexpr uint32_t FA_FLAG_BIAS_OPT     = FA_SHARED_FLAG_BIAS_OPT; // mul
 static constexpr uint32_t FA_FLAG_MERGED       = 524288; // host only: select the cm1 module that packs GQA tokens
 static constexpr uint32_t FA_FLAG_WPF          = 1048576; // host only: select the wave-per-query-tile prefill module
 static constexpr uint32_t FA_FLAG_WPF_GATE     = FA_FLAG_WPF << 1;
+static constexpr uint32_t FA_FLAG_MR_GROUPS    = FA_SHARED_FLAG_MR_GROUPS; // multi-row: binding 7 lists the kept 4-key groups
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -1386,6 +1387,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
     vk_pipeline pipeline_fa_kv_rows_blocks;
+    vk_pipeline pipeline_fa_mr_groups;
     vk_pipeline pipeline_fa_kv_rows_gather_f16;
     bool fa_sparse_compact_use_subgroups;
 
@@ -1928,6 +1930,7 @@ struct ggml_backend_vk_context {
     vk_fa_scratch_gate fa_dequant_gate; // the K/V scratch alone
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     bool fa_wpf_far_steps = true;
+    bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
@@ -2104,6 +2107,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_bias_fold_count {};
     std::atomic<uint64_t> fa_bias_fold_fallback_count {};
     std::atomic<uint64_t> fa_mr_bias_count {};
+    std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> fa_wpf_count {};
     std::atomic<uint64_t> fa_summary_compute_count {}, fa_summary_reuse_count {};
 #ifdef GGML_VULKAN_TEST_HOOKS
