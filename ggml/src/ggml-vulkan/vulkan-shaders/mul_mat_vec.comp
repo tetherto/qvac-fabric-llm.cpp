@@ -14,6 +14,10 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #endif
 
 
+// Nonzero only on devices that interleave DRAM channels every 4 KB; there the host sets MAT_VEC_FUSION_FLAGS_K_ROTATE
+// when consecutive workgroups start a multiple of 4 KB apart, and each workgroup starts its K loop at a different step.
+layout (constant_id = 3) const uint K_ROTATE = 0;
+
 uint a_offset, b_offset, d_offset, y_offset;
 
 vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, out bool OOB_y, out bool OOB_z, out bool OOB_w) {
@@ -141,6 +145,22 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
         }
     }
 }
+
+void aligned_iters(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid,
+                   const uint begin, const uint end) {
+    const uint unroll_count = 4;
+    uint i = begin;
+    while (i + unroll_count <= end) {
+        [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
+            iter_aligned_nonquant(temp, first_row, num_rows, tid, (i + k)*K_PER_ITER);
+        }
+        i += unroll_count;
+    }
+    while (i < end) {
+        iter_aligned_nonquant(temp, first_row, num_rows, tid, i*K_PER_ITER);
+        i++;
+    }
+}
 #endif
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
@@ -166,6 +186,16 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     if (num_iters * K_PER_ITER * BLOCK_SIZE + K_PER_ITER*tid < p.ncols) {
         num_iters++;
     }
+#if K_PER_ITER == 4
+    if (K_ROTATE != 0 && is_aligned_nonquant && (p.fusion_flags & MAT_VEC_FUSION_FLAGS_K_ROTATE) != 0) {
+        const uint rot = num_iters != 0 && p.ncols % (K_PER_ITER * BLOCK_SIZE) == 0 ? (first_row / NUM_ROWS) % num_iters : 0;
+        aligned_iters(temp, first_row, num_rows, tid, rot, num_iters);
+        aligned_iters(temp, first_row, num_rows, tid, 0, rot);
+        reduce_result(temp, d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
+
     int unroll_count = 4;
     uint unrolled_iters = num_iters & ~(unroll_count - 1);
 

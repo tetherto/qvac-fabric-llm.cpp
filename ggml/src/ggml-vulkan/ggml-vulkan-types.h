@@ -1531,6 +1531,9 @@ struct vk_mat_mat_qjl_push_constants {
 
 #define MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN 0x20
 
+// not a fusion: the float mat-vec rotates its K loop start per workgroup (see K_ROTATE in mul_mat_vec.comp)
+#define MAT_VEC_FUSION_FLAGS_K_ROTATE 0x40
+
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
 
@@ -2063,6 +2066,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> gate_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
+    std::atomic<uint64_t> mmv_large_wg_count {};  // mat-vecs the RADV GFX11 rule puts on the four-subgroup workgroup
+    std::atomic<uint64_t> mmv_k_rotate_count {};  // float mat-vecs with a rotated K start per workgroup
     std::atomic<bool> qclip_epilogue_enabled {};
     std::atomic<uint64_t> qclip_epilogue_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};

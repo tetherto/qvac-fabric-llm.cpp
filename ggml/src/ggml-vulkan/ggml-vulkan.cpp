@@ -4855,6 +4855,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
+        // K_ROTATE in mul_mat_vec.comp: allowed on the one-subgroup float mat-vecs of RADV GFX11
+        const uint32_t float_k_rotate = (w == DMMV_WG_SIZE_SUBGROUP && ggml_vk_is_radv_gfx11(device)) ? 1 : 0;
         const uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
 
         const shader_reduction_mode reduc = (use_subgroups && w == DMMV_WG_SIZE_SUBGROUP) ? SHADER_REDUCTION_MODE_SUBGROUP :
@@ -4866,9 +4868,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                               SHADER_REDUCTION_MODE_SHMEM;
 
         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F32 ][i], "mul_mat_vec_f32_f32_f32",  arr_dmmv_f32_f32_f32_len[reduc],  arr_dmmv_f32_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i], "mul_mat_vec_f16_f32_f32",  arr_dmmv_f16_f32_f32_len[reduc],  arr_dmmv_f16_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, 1, false, use_subgroups, force_subgroup_size);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_BF16][i], "mul_mat_vec_bf16_f32_f32", arr_dmmv_bf16_f32_f32_len[reduc], arr_dmmv_bf16_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, 1, false, use_subgroups, force_subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F32 ][i], "mul_mat_vec_f32_f32_f32",  arr_dmmv_f32_f32_f32_len[reduc],  arr_dmmv_f32_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1, float_k_rotate}, 1, false, use_subgroups, force_subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i], "mul_mat_vec_f16_f32_f32",  arr_dmmv_f16_f32_f32_len[reduc],  arr_dmmv_f16_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1, float_k_rotate}, 1, false, use_subgroups, force_subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_BF16][i], "mul_mat_vec_bf16_f32_f32", arr_dmmv_bf16_f32_f32_len[reduc], arr_dmmv_bf16_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1, float_k_rotate}, 1, false, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q1_0][i], "mul_mat_vec_q1_0_f32_f32", arr_dmmv_q1_0_f32_f32_len[reduc], arr_dmmv_q1_0_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_PTQ1_0][i], "mul_mat_vec_ptq1_0_f32_f32", arr_dmmv_ptq1_0_f32_f32_len[reduc], arr_dmmv_ptq1_0_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_PQ2_0][i], "mul_mat_vec_pq2_0_f32_f32", arr_dmmv_pq2_0_f32_f32_len[reduc], arr_dmmv_pq2_0_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
@@ -8363,6 +8365,16 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
     return ctx->device->pipeline_dequant[type];
 }
 
+// RADV GFX11, one-column F16/BF16 mat-vecs with long rows: four subgroups split K, so a few thousand rows or fewer keep
+// enough DRAM reads in flight. From two columns the one-subgroup workgroup with a rotated K start (K_ROTATE) is faster.
+static constexpr uint32_t radv_mmv_large_wg_min_k = 2048;
+static constexpr uint32_t radv_mmv_large_wg_max_m = 8192;
+
+static bool ggml_vk_radv_mmv_large_wg(const vk_device & device, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
+    return (a_type == GGML_TYPE_F16 || a_type == GGML_TYPE_BF16) && b_type == GGML_TYPE_F32 && num_cols == 1 &&
+           k >= radv_mmv_large_wg_min_k && m <= radv_mmv_large_wg_max_m && ggml_vk_is_radv_gfx11(device);
+}
+
 static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
@@ -8450,6 +8462,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
+    } else if (ggml_vk_radv_mmv_large_wg(ctx->device, a_type, b_type, num_cols, m, k)) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
 
     if (b_type == GGML_TYPE_Q8_1) {
@@ -10688,6 +10702,22 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     }
 }
 
+// RADV GFX11 interleaves DRAM channels every 4 KB: when consecutive workgroups of a float mat-vec start a multiple of that
+// apart, they would read the same channel at the same K offset, so each one starts its K loop elsewhere (K_ROTATE).
+static constexpr uint64_t radv_dram_channel_period = 4096;
+static constexpr uint64_t dmmv_float_k_per_iter = 4;
+
+static bool ggml_vk_dmmv_k_rotate(const ggml_backend_vk_context * ctx, const vk_pipeline & dmmv, ggml_type a_type, uint64_t k,
+                                  uint64_t num_cols) {
+    if ((a_type != GGML_TYPE_F32 && a_type != GGML_TYPE_F16 && a_type != GGML_TYPE_BF16) || !ggml_vk_is_radv_gfx11(ctx->device) ||
+        dmmv != ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_SUBGROUP][a_type][num_cols - 1]) {
+        return false;
+    }
+    const uint64_t workgroup_stride = dmmv->wg_denoms[0] * k * ggml_type_size(a_type);
+    return k != 0 && k % (dmmv_float_k_per_iter * ctx->device->subgroup_size) == 0 &&
+           workgroup_stride % radv_dram_channel_period == 0;
+}
+
 // Must match the quantize_y choice in ggml_vk_mul_mat_vec_q_f16 for every column count it allows.
 static uint32_t ggml_vk_mul_mat_vec_cols(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const uint32_t m = src0->ne[1];
@@ -10849,6 +10879,9 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         // Fall back to f16 dequant mul mat
         dmmv = ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, y_kernel_type, ne11, ne20, ne00);
         quantize_y = false;
+    }
+    if (!quantize_y && ggml_vk_radv_mmv_large_wg(ctx->device, src0->type, y_kernel_type, ne11, ne20, ne00)) {
+        ctx->mmv_large_wg_count.fetch_add(1, std::memory_order_relaxed);
     }
 
     const uint64_t y_ne = ggml_nelements(src1);
@@ -11023,6 +11056,10 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     uint32_t fusion_flags = 0;
+    if (!quantize_y && y_kernel_type == GGML_TYPE_F32 && ggml_vk_dmmv_k_rotate(ctx, dmmv, src0->type, ne00, ne11)) {
+        fusion_flags |= MAT_VEC_FUSION_FLAGS_K_ROTATE;
+        ctx->mmv_k_rotate_count.fetch_add(1, std::memory_order_relaxed);
+    }
 
     vk_subbuffer d_F0 = d_D;
     if (ctx->num_additional_fused_ops > 0) {
@@ -30870,6 +30907,22 @@ static uint64_t ggml_backend_vk_bf16_f16_mm_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->bf16_f16_mm_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_mmv_large_wg_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmv_large_wg_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_mmv_k_rotate_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmv_k_rotate_count.load(std::memory_order_relaxed);
+}
+
+// whether the device picks the float mat-vec route by shape (ggml_vk_radv_mmv_large_wg, ggml_vk_dmmv_k_rotate)
+static bool ggml_backend_vk_mmv_float_route_rule(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_is_radv_gfx11(((ggml_backend_vk_context *) backend->context)->device);
+}
+
 // whether the device reads BF16 weights as f16 on coopmat1
 static bool ggml_backend_vk_bf16_f16_mm_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
@@ -31530,6 +31583,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_bf16_f16_mm_count") == 0) {
         return (void *) ggml_backend_vk_bf16_f16_mm_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmv_large_wg_count") == 0) {
+        return (void *) ggml_backend_vk_mmv_large_wg_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmv_k_rotate_count") == 0) {
+        return (void *) ggml_backend_vk_mmv_k_rotate_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmv_float_route_rule") == 0) {
+        return (void *) ggml_backend_vk_mmv_float_route_rule;
     }
     if (strcmp(name, "ggml_backend_vk_bf16_f16_mm_supported") == 0) {
         return (void *) ggml_backend_vk_bf16_f16_mm_supported;

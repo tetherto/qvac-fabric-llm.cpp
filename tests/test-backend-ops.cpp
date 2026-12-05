@@ -23969,6 +23969,137 @@ struct test_mul_mat_bf16_f16 : public test_mul_mat {
     bool expect_no_fusion() override { return has_counter && supported && !in_buffer; }
 };
 
+// Qwen4-35B-A3B dense mat-vecs with few rows and long rows (type, M, K): hc ffn mixers, indexer q/k, ssm_beta_alpha,
+// the MoE router and shared-expert gate, and the Q8_0 projections of the same widths.
+struct small_m_mat_vec_shape {
+    ggml_type type;
+    int64_t m;
+    int64_t k;
+};
+
+static constexpr small_m_mat_vec_shape small_m_mat_vec_shapes[] = {
+    {GGML_TYPE_BF16, 260, 8192}, {GGML_TYPE_BF16, 8192, 256}, {GGML_TYPE_BF16, 512, 2048},
+    {GGML_TYPE_BF16, 128, 2048}, {GGML_TYPE_BF16, 64, 2048},
+    {GGML_TYPE_F16, 260, 8192},  {GGML_TYPE_F16, 8192, 256},  {GGML_TYPE_F16, 512, 2048},
+    {GGML_TYPE_F16, 128, 2048},  {GGML_TYPE_F16, 64, 2048},
+    {GGML_TYPE_F32, 256, 2048},  {GGML_TYPE_F32, 1, 2048},
+    {GGML_TYPE_Q8_0, 260, 8192}, {GGML_TYPE_Q8_0, 512, 2048}, {GGML_TYPE_Q8_0, 2048, 512},
+    {GGML_TYPE_Q8_0, 8192, 256},
+};
+
+// A chain of square mat-vecs over distinct weights, so that a perf run reads the weights from DRAM rather than cache.
+struct test_mul_mat_cold_chain : public test_case {
+    const ggml_type type;
+    const int64_t m;
+    const int64_t n;
+    const int64_t copies;
+
+    std::string vars() override { return VARS_TO_STR4(type, m, n, copies); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_COLD_CHAIN"; }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 2 * m * m * n * copies; }
+    bool repeat_perf_output() override { return false; }
+    bool use_weight_context() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_cold_chain(ggml_type type, int64_t m, int64_t n, int64_t copies) : type(type), m(m), n(n), copies(copies) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n);
+        for (int64_t i = 0; i < copies; ++i) {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx_weights, type, m, m);
+            x = ggml_mul_mat(ctx, a, x);
+        }
+        return x;
+    }
+
+    // weights of variance 1/m keep the activations near unit scale along the chain
+    void initialize_tensors(ggml_context * ctx) override {
+        const float bound = std::sqrt(3.0f / (float) m);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->ne[1] == m) {
+                init_tensor_uniform(t, -bound, bound);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// Float mat-vec routes of RADV GFX11, required on every Vulkan device: the four-subgroup workgroup and the rotated K start.
+struct test_mul_mat_vec_float_route : public test_mul_mat {
+    static constexpr int64_t large_wg_min_k = 2048;
+    static constexpr int64_t large_wg_max_m = 8192;
+    static constexpr int64_t k_step = 256;  // 4 values per lane of a 64-lane subgroup
+    static constexpr int64_t channel_period = 4096;
+    bool vulkan = false;
+    bool has_counter = false;
+    bool supported = false;
+    backend_dispatch_counter rotate {"ggml_backend_vk_mmv_k_rotate_count"};
+
+    test_mul_mat_vec_float_route(ggml_type type, int64_t m, int64_t n, int64_t k, std::array<int64_t, 2> bs = {1, 1},
+                                 std::array<int64_t, 2> nr = {1, 1}) :
+        test_mul_mat(type, GGML_TYPE_F32, m, n, k, bs, nr, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true) {}
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
+        return backend_fusion_count(backend, "ggml_backend_vk_mmv_large_wg_count", "ggml_backend_vk_mmv_float_route_rule",
+                                    has_counter, supported);
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        rotate.sample(backend);
+        return fusion_count(backend);
+    }
+
+    bool takes_large_wg() const {
+        return supported && (type_a == GGML_TYPE_F16 || type_a == GGML_TYPE_BF16) && n == 1 && k >= large_wg_min_k &&
+               m <= large_wg_max_m;
+    }
+
+    bool takes_k_rotate() const {
+        const int64_t rows_per_workgroup = type_a == GGML_TYPE_F32 ? 1 : 2;
+        const bool float_a = type_a == GGML_TYPE_F32 || type_a == GGML_TYPE_F16 || type_a == GGML_TYPE_BF16;
+        return supported && float_a && !takes_large_wg() && k != 0 && k % k_step == 0 &&
+               (rows_per_workgroup * k * (int64_t) ggml_type_size(type_a)) % channel_period == 0;
+    }
+
+    bool expect_fusion() override { return has_counter && takes_large_wg(); }
+
+    bool expect_no_fusion() override { return has_counter && !takes_large_wg(); }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!vulkan) {
+            return {};
+        }
+        if (!has_counter || !rotate.read) {
+            return "missing mat-vec route hooks";
+        }
+        const bool ran = rotate.read(backend) > rotate.before;
+        if (ran == takes_k_rotate()) {
+            return {};
+        }
+        return ran ? "K rotation ran unexpectedly" : "K rotation did not run";
+    }
+};
+
+// the routes' edges in M and K, K tails, and rows that are not a multiple of 4 KB apart
+static constexpr small_m_mat_vec_shape float_route_edge_shapes[] = {
+    {GGML_TYPE_F16, 8192, 2048}, {GGML_TYPE_F16, 8200, 2048}, {GGML_TYPE_F16, 1024, 2047}, {GGML_TYPE_BF16, 67, 2050},
+    {GGML_TYPE_F32, 67, 2051},   {GGML_TYPE_F16, 67, 2304},  {GGML_TYPE_F16, 8193, 2048},
+};
+
+template <size_t N>
+static void add_float_route_cases(std::vector<std::unique_ptr<test_case>> & cases, const small_m_mat_vec_shape (&shapes)[N],
+                               std::initializer_list<int64_t> widths) {
+    for (int64_t n : widths) {
+        for (const auto & s : shapes) {
+            cases.emplace_back(new test_mul_mat_vec_float_route(s.type, s.m, n, s.k));
+        }
+    }
+}
+
 // Inkling 2's four dense Q8_0 prefill projections (M, K).
 static constexpr int64_t dense_q8_projections[][2] = {{3072, 2304}, {2304, 3072}, {1024, 2304}, {384, 2304}};
 
@@ -26570,6 +26701,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_bf16_f16(67, 37, 200, values));
     }
     test_cases.emplace_back(new test_mul_mat_bf16_f16(260, 512, 8192, bf16_f16_values::uniform, false));
+    add_float_route_cases(test_cases, small_m_mat_vec_shapes, {1, 2, 3, 4, 8});
+    add_float_route_cases(test_cases, float_route_edge_shapes, {1, 2, 3, 4, 8});
+    // batched one-column mat-vecs with broadcast A: B starts at a batch offset (rotated F32, four-subgroup F16)
+    test_cases.emplace_back(new test_mul_mat_vec_float_route(GGML_TYPE_F32, 64, 1, 2048, {2, 3}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat_vec_float_route(GGML_TYPE_F16, 64, 1, 2048, {2, 3}, {2, 1}));
+    // fused bias on the rotated route with a partial row pair (F16 M=67 K=1024), rotated F32, and the four-subgroup F16
+    test_cases.emplace_back(new test_mul_mat_bias(GGML_TYPE_F16, 67, 1, 1024));
+    test_cases.emplace_back(new test_mul_mat_bias(GGML_TYPE_F32, 67, 1, 2048));
+    test_cases.emplace_back(new test_mul_mat_bias(GGML_TYPE_F16, 67, 1, 2048));
     // the WMMA tile's column bounds on the same projections: 16 stays off it, 17-31 take it on M 2048-8192, 32 on all four
     for (int64_t n : {16, 17, 24, 31, 32}) {
         for (const auto & [m, k] : dense_q8_projections) {
@@ -29791,6 +29931,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
     }
 
+    add_float_route_cases(test_cases, small_m_mat_vec_shapes, {1, 2, 4, 8});
+    // DRAM-resident weights (more than 64 MB per chain) for the float mat-vec routes, rows a multiple of 4 KB apart or not
+    for (int64_t n : {1, 8}) {
+        for (auto [type, m, copies] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{
+                 {GGML_TYPE_F16, 1024, 48}, {GGML_TYPE_F16, 2048, 12}, {GGML_TYPE_F16, 4096, 3}, {GGML_TYPE_F16, 8192, 1},
+                 {GGML_TYPE_BF16, 2048, 12}, {GGML_TYPE_F32, 1024, 24}, {GGML_TYPE_F32, 2048, 6},
+                 {GGML_TYPE_F16, 2304, 10}, {GGML_TYPE_F16, 3072, 6}, {GGML_TYPE_BF16, 2304, 10}, {GGML_TYPE_F32, 2304, 5}}) {
+            test_cases.emplace_back(new test_mul_mat_cold_chain(type, m, n, copies));
+        }
+    }
     // Qwen4-35B-A3B BF16 weights (hc ffn mixers, indexer q/k, ssm_beta_alpha), and F16 weights of the same shapes
     for (int64_t n : {1, 8, 512}) {
         for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {8192, 256}, {512, 2048}, {64, 2048}}) {
