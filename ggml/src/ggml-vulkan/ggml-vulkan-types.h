@@ -1076,6 +1076,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_hc_post_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_mul_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
@@ -1084,6 +1085,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_small_f32;          // one subgroup per row, ne00 <= 256
     vk_pipeline pipeline_rms_norm_mul_small_f32;
     vk_pipeline pipeline_rms_norm_mul_mul_small_f32;  // + second multiplier (gated norm)
+    vk_pipeline pipeline_rms_norm_mul_mul_sigmoid_small_f32;  // gated norm, gate = sigmoid(z) applied on load
     vk_pipeline pipeline_rms_norm_scale_small_f32;    // + SCALE (the GDN q/k l2 norm)
     vk_pipeline pipeline_rms_norm_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
@@ -1878,6 +1880,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_post_rms_norm {};
+    bool fused_sigmoid_gated_norm {};
     bool fused_situ {};
     bool fused_short_conv {};
     bool fused_short_conv_state {};
@@ -1892,7 +1896,9 @@ struct ggml_backend_vk_context {
     struct ssm_conv_direct_match {
         const ggml_tensor * concat;
         const ggml_tensor * state;   // [ncs, C, S], contiguous
-        const ggml_tensor * x;       // x^T's storage: [C, T, S], contiguous
+        const ggml_tensor * x;       // x^T's storage, holding x [C, T, S] with rows of at least C channels
+        uint32_t x_nb1;              // x token stride, bytes
+        uint32_t x_nb2;              // x sequence stride, bytes
         const ggml_tensor * kern;    // [ncs + 1, C]
         ggml_tensor * out;           // the SILU node
         int conv_idx;

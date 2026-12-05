@@ -3069,6 +3069,10 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
+        ggml_tensor * build_shared_expert(
+                    ggml_tensor * cur,
+                            int   il);
+
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,
                     ggml_tensor * weights,
