@@ -316,6 +316,7 @@ llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-
 llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
 llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
 llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min)
+llama_test(test-llama-archs NAME test-layer-inp-mix ARGS --layer-inp-mix)
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)

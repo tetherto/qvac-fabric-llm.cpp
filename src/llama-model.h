@@ -987,6 +987,10 @@ struct llama_model {
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
 
+    // DFlash drafts of hyper-connected targets (qwen4exp): read at each target layer id the mix of the streams that
+    // layer's mixer reads (target_hidden_reduction next_layer_mix), not the mean of the streams entering it
+    bool target_hidden_next_mix = false;
+
     std::vector<llama_layer> layers;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma

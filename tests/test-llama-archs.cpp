@@ -210,6 +210,7 @@ static void usage(char ** argv) {
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
+    LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
     LOG("Examples:\n");
@@ -3165,19 +3166,25 @@ static constexpr llama_pos LAYER_INP_POS_MIN   = 80;  // skips the first ubatch 
 static constexpr float     LAYER_INP_STALE     = 1.0e30f;
 static constexpr float     LAYER_INP_TOLERANCE = 1.0e-4f;
 
-static void fill_layer_inp_stale(llama_context * ctx, size_t n_floats) {
-    std::fill_n(llama_get_embeddings_layer_inp(ctx, LAYER_INP_LID), n_floats, LAYER_INP_STALE);
+static void fill_layer_inp_stale(llama_context * ctx, size_t n_floats, uint32_t lid = LAYER_INP_LID) {
+    std::fill_n(llama_get_embeddings_layer_inp(ctx, lid), n_floats, LAYER_INP_STALE);
 }
 
-static std::vector<float> decode_layer_inp(llama_context * ctx, const std::vector<llama_token> & tokens, size_t n_floats) {
+// decodes the tokens from an empty memory, the last one the only output
+static void decode_layer_inp_tokens(llama_context * ctx, const std::vector<llama_token> & tokens) {
     llama_memory_clear(llama_get_memory(ctx), true);
     common_batch batch(ctx);
     for (size_t i = 0; i < tokens.size(); ++i) {
         batch.add(tokens[i], i, 0, i + 1 == tokens.size());
     }
     GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+}
 
-    const float * rows = llama_get_embeddings_layer_inp(ctx, LAYER_INP_LID);
+static std::vector<float> decode_layer_inp(llama_context * ctx, const std::vector<llama_token> & tokens, size_t n_floats,
+        uint32_t lid = LAYER_INP_LID) {
+    decode_layer_inp_tokens(ctx, tokens);
+
+    const float * rows = llama_get_embeddings_layer_inp(ctx, lid);
     return std::vector<float>(rows, rows + n_floats);
 }
 
@@ -3228,6 +3235,74 @@ static int test_layer_inp_pos_min() {
         printf("layer input pos_min tests passed\n");
     }
     return ok ? 0 : 1;
+}
+
+// qwen4exp hands a DFlash draft the mix of the residual streams each tapped layer's mixer reads
+// (llama_set_embeddings_layer_inp_mix, for drafts with dflash.target_hidden_reduction next_layer_mix) instead of their
+// mean: a row of n_embd per batch token, on the host and on the device path. The tap is on the last layer, which crops
+// its rows to the outputs, and only the last token is an output, so a tap moved below the crop fails here.
+static int test_layer_inp_mix() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+
+    // a model and context per configuration, set before the first decode as the DFlash setup does; same weights
+    auto mean_mc = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    auto mix_mc  = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    auto dev_mc  = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+    llama_model * model = mean_mc.first.get();
+
+    const uint32_t lid      = llama_model_n_layer(model) - 1;
+    const size_t   n_embd   = llama_model_n_embd(model);
+    const size_t   n_floats = n_embd * LAYER_INP_N_TOKENS;
+    const auto     tokens   = get_tokens(LAYER_INP_N_TOKENS, llama_vocab_n_tokens(llama_model_get_vocab(model)), seed);
+
+    // the host rows of every batch token, stale until the decode writes them
+    const auto host_rows = [&](llama_context * ctx) {
+        decode_layer_inp_tokens(ctx, tokens); // allocates the host rows
+        fill_layer_inp_stale(ctx, n_floats, lid);
+        return decode_layer_inp(ctx, tokens, n_floats, lid);
+    };
+    const auto written = [](const std::vector<float> & rows) {
+        return std::all_of(rows.begin(), rows.end(), [](float v) { return std::isfinite(v) && v != LAYER_INP_STALE; });
+    };
+
+    llama_set_embeddings_layer_inp(mean_mc.second.get(), lid, true);
+    const std::vector<float> mean = host_rows(mean_mc.second.get());
+
+    llama_set_embeddings_layer_inp(mix_mc.second.get(), lid, true);
+    llama_set_embeddings_layer_inp_mix(mix_mc.second.get(), true);
+    const std::vector<float> mix = host_rows(mix_mc.second.get());
+
+    bool differs = false;
+    for (size_t i = 0; i < n_floats && !differs; ++i) {
+        differs = std::fabs(mix[i] - mean[i]) > LAYER_INP_TOLERANCE * std::max(1.0f, std::fabs(mean[i]));
+    }
+
+    // the device path writes the same rows to the device buffer, one row of n_embd per tapped layer at its batch index
+    llama_context * ctx_dev = dev_mc.second.get();
+    llama_set_embeddings_layer_inp(ctx_dev, lid, true);
+    llama_set_embeddings_layer_inp_mix(ctx_dev, true);
+    llama_set_embeddings_layer_inp_dev(ctx_dev, true);
+    const ggml_tensor * dev = ctx_dev->get_layer_inp_dev();
+    const bool dev_ok = dev != nullptr && dev->ne[0] == (int64_t) n_embd && dev->ne[1] >= (int64_t) LAYER_INP_N_TOKENS;
+    std::vector<float> mix_dev(n_floats, LAYER_INP_STALE);
+    if (dev_ok) {
+        decode_layer_inp_tokens(ctx_dev, tokens);
+        llama_synchronize(ctx_dev);
+        ggml_backend_tensor_get(dev, mix_dev.data(), 0, n_floats * sizeof(float));
+    }
+    const bool same = dev_ok && layer_inp_rows_match(mix_dev, mix, n_embd, 0);
+
+    const bool ok = written(mean) && written(mix) && differs && same;
+    if (!ok) {
+        printf("FAIL: qwen4exp layer %u input rows (stream mean written: %s, stream mix written: %s, mix differs from the "
+               "mean: %s, device rows: %s)\n", lid, written(mean) ? "yes" : "no", written(mix) ? "yes" : "no",
+               differs ? "yes" : "no", !dev_ok ? "no buffer of n_embd" : same ? "same" : "differ");
+        return 1;
+    }
+    printf("layer input stream-mix test passed\n");
+    return 0;
 }
 
 // removes the files on every return from the test
@@ -3740,6 +3815,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--layer-inp-pos-min") == 0) {
         return test_layer_inp_pos_min();
+    }
+    if (argc == 2 && strcmp(argv[1], "--layer-inp-mix") == 0) {
+        return test_layer_inp_mix();
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();
