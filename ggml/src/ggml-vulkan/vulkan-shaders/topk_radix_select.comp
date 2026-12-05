@@ -33,9 +33,12 @@ shared uint sh_bucket;
 shared uint sh_above;
 shared uint out_count;
 
-// order-preserving float -> uint mapping
+// order-preserving float -> uint mapping; NaN ranks lowest, like -inf, as in the tournament path
 uint f2ui(float x) {
     uint y = floatBitsToUint(x);
+    if ((y & 0x7FFFFFFFu) > 0x7F800000u) {
+        y = 0xFF800000u;
+    }
     if ((y & 0x80000000u) != 0u) {
         y ^= 0xFFFFFFFFu;
     } else {

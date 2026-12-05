@@ -1298,6 +1298,14 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t n_kv_max;
 };
 
+struct vk_op_flash_attn_mr_groups_push_constants {
+    uint32_t n_groups;
+    uint32_t rows;
+    uint32_t nem1;
+    uint32_t m_stride2;
+    uint32_t list_stride;
+};
+
 struct vk_op_flash_attn_kv_rows_blocks_push_constants {
     uint32_t KV;
     uint32_t Bc;

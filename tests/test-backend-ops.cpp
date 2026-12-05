@@ -1515,6 +1515,7 @@ struct test_case {
     virtual std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() { return {nullptr, nullptr}; }
     virtual void prepare_graph(ggml_cgraph * graph) { GGML_UNUSED(graph); }
     virtual uint64_t fusion_count(ggml_backend_t backend) { GGML_UNUSED(backend); return 0; }
+    virtual uint64_t begin_fusion_check(ggml_backend_t backend) { return fusion_count(backend); }
     virtual std::string check_outputs(ggml_backend_t backend) { GGML_UNUSED(backend); return {}; }
     virtual bool expect_fusion() { return false; }
     virtual bool expect_no_fusion() { return false; }
@@ -1815,7 +1816,7 @@ struct test_case {
             fused_nodes_to_verify.push_back(out);
         }
         bool cmp_ok = true;
-        const uint64_t initial_fusion_count = fusion_count(backend1);
+        const uint64_t initial_fusion_count = begin_fusion_check(backend1);
         if (self_compare_nodes.first != nullptr) {
             cmp_ok = ggml_backend_graph_compute(backend1, gf) == GGML_STATUS_SUCCESS;
             if (cmp_ok) {
@@ -13995,7 +13996,14 @@ struct test_top_k : public test_case {
                 diff += std::fabs(b[i] - ib[i]);
             }
 
-            return diff + jdst(ia.data(), ib.data(), n);
+            // the order in a row is not specified, so compare each output row's set; err() also sees the input
+            if (n != (size_t) (ggml_nrows(input) * k)) {
+                return diff + jdst(ia.data(), ib.data(), n);
+            }
+            for (size_t r = 0; r < n; r += k) {
+                diff += jdst(ia.data() + r, ib.data() + r, k);
+            }
+            return diff;
         }
     }
 
@@ -14068,6 +14076,43 @@ struct test_top_k_inf : public test_top_k {
                     }
                 }
                 std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
+// top_k over distinct values and NaNs, which rank lowest; the NaNs sit at indices k and up, so the CPU reference never
+// meets one among its first k candidates
+struct test_top_k_nan : public test_top_k {
+    static constexpr int nan_stride = 7;
+
+    test_top_k_nan(std::array<int64_t, 4> ne, int k)
+        : test_top_k(GGML_TYPE_F32, ne, k, false) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",nan=1";
+    }
+
+    // ggml leaves the rank of NaN unspecified; only the Vulkan top-k paths rank it lowest
+    bool skip_backend(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "Vulkan") != 0;
+    }
+
+    // compare only the output: err() would read the NaN inputs as indices
+    bool run_whole_graph() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(std::random_device{}());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0]);
+                std::iota(data.begin(), data.end(), 0.0f);
+                std::shuffle(data.begin(), data.end(), rng);
+                for (int64_t i = k; i < t->ne[0]; i += nan_stride) {
+                    data[i] = NAN;
+                }
                 ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
             }
         }
@@ -16159,6 +16204,170 @@ struct test_flash_attn_ext : public test_case {
         return true;
     }
 };
+
+// Qwen4 QSA prefill attention: GQA 8 at head size 256 over a row-sparse mask of whole 4-key pools and one partial pool
+// (3 of its 4 cells). The rows of each 8-row group pick from one candidate set, so some 16-key tiles are dead for the
+// group and live tiles hold dead keys. K and V view a head-interleaved cache from a nonzero row, as llama's views do.
+struct test_flash_attn_ext_qsa_prefill : public test_case {
+    static constexpr int64_t hs           = 256;
+    static constexpr int64_t n_head_kv    = 2;
+    static constexpr int64_t gqa          = 8;
+    static constexpr int64_t pool         = 4;
+    static constexpr int64_t group        = 8;
+    static constexpr int64_t tail         = 3;
+    static constexpr int64_t cache_offset = 64;
+    // with holes, every hole_period-th group keeps no key, and so does one row of the groups after them
+    static constexpr int64_t hole_period  = 5;
+    static constexpr int64_t hole_row     = 5;
+
+    const int64_t kv, nb, n_kv_max;
+    const ggml_type type_KV;
+    const bool holes;
+    const bool lists; // false runs the Vulkan multi-row kernel over 16-key tiles, its fallback without lists
+
+    bool has_route_counter = false;
+    bool route_expected    = false;
+    bool lists_switched    = false;
+    bool lists_before      = true;
+
+    test_flash_attn_ext_qsa_prefill(int64_t kv, int64_t nb, int64_t n_kv_max, ggml_type type_KV = GGML_TYPE_F16,
+                                    bool holes = false, bool lists = true)
+        : kv(kv), nb(nb), n_kv_max(n_kv_max), type_KV(type_KV), holes(holes), lists(lists) {}
+
+    std::string vars() override { return VARS_TO_STR6(kv, nb, n_kv_max, type_KV, holes, lists); }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    // a row that keeps no key reads 0 on the CPU and NaN on CUDA, so the hole cases test only the Vulkan list pass
+    bool skip_backend(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return holes && strcmp(name, "Vulkan") != 0;
+    }
+
+    // [hs, kv, n_head_kv] view of a [hs, n_head_kv, cache_offset + kv] cache from row cache_offset
+    ggml_tensor * cache_view(ggml_context * ctx, const char * name) {
+        ggml_tensor * cache = ggml_new_tensor_3d(ctx, type_KV, hs, n_head_kv, cache_offset + kv);
+        ggml_tensor * view = ggml_view_3d(ctx, cache, hs, n_head_kv, kv, cache->nb[1], cache->nb[2], cache_offset*cache->nb[2]);
+        view = ggml_permute(ctx, view, 0, 2, 1, 3);
+        ggml_set_name(view, name);
+        return view;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, n_head_kv*gqa, nb), 0, 2, 1, 3);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = cache_view(ctx, "k");
+        ggml_tensor * v = cache_view(ctx, "v");
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
+        ggml_set_name(m, "m");
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool keeps_nothing(int64_t q) const {
+        const int64_t g = q/group;
+        return holes && (g % hole_period == hole_period - 2 || (g % hole_period == hole_period - 1 && q % group == hole_row));
+    }
+
+    static void keep_cells(std::vector<ggml_fp16_t> & data, int64_t kv, int64_t q, int64_t c0, int64_t n) {
+        for (int64_t c = c0; c < c0 + n; ++c) {
+            data[q*kv + c] = ggml_fp32_to_fp16(-0.03125f*((c + q) % 7));
+        }
+    }
+
+    // each row keeps n_kv_max / pool pools of its group's candidates, plus tail cells of the last pool
+    void init_mask(ggml_tensor * t) const {
+        const int64_t n_pools = kv/pool;
+        const int64_t n_cand  = std::min(n_pools, 2*(n_kv_max/pool));
+        const int64_t n_keep  = std::min(n_cand, n_kv_max/pool);
+        std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+        std::vector<int32_t> cand(n_pools);
+        std::mt19937 gen(0x95A);
+        for (int64_t q = 0; q < nb; ++q) {
+            if (q % group == 0) {
+                std::iota(cand.begin(), cand.end(), 0);
+                std::shuffle(cand.begin(), cand.end(), gen);
+            }
+            std::shuffle(cand.begin(), cand.begin() + n_cand, gen);
+            if (keeps_nothing(q)) {
+                continue;
+            }
+            for (int64_t i = 0; i < n_keep; ++i) {
+                keep_cells(data, kv, q, cand[i]*pool, pool);
+            }
+            keep_cells(data, kv, q, (n_pools - 1)*pool, tail);
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_mask(t);
+            } else if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    uint64_t route_count(ggml_backend_t backend) {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_fa_mr_groups_count");
+        has_route_counter = counter != nullptr;
+        return counter ? counter(backend) : 0;
+    }
+
+    // assert the list route on Vulkan devices that take it, for the f16 cache it reads in place
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_mr_groups_supported");
+        route_expected = supported && supported(backend) && type_KV == GGML_TYPE_F16;
+        using switch_fn = bool (*)(ggml_backend_t, bool);
+        auto set_lists = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_groups");
+        lists_switched = set_lists != nullptr && !lists;
+        if (lists_switched) {
+            lists_before = set_lists(backend, false);
+        }
+        return route_count(backend);
+    }
+
+    // the harness reads this once after the run, so the switch goes back here
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const uint64_t count = route_count(backend);
+        if (lists_switched) {
+            using switch_fn = bool (*)(ggml_backend_t, bool);
+            backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_groups")(backend, lists_before);
+            lists_switched = false;
+        }
+        return count;
+    }
+
+    bool expect_fusion() override { return lists && has_route_counter && route_expected; }
+    bool expect_no_fusion() override { return !lists && has_route_counter && route_expected; }
+};
+
+// 512 pools + a 3-cell tail; {kv, nb}: the d16384 ubatch, a short ubatch whose last 8-token block is partial, and the
+// smallest multi-row batch
+static constexpr int64_t qsa_prefill_n_kv_max = 2051;
+static const std::vector<std::array<int64_t, 2>> qsa_prefill_eval_shapes = { {16896, 512}, {4608, 509}, {4608, 64} };
+static const std::vector<std::array<int64_t, 2>> qsa_prefill_perf_shapes = { {16896, 512}, {16896, 64} };
+
+static void add_qsa_prefill_tests(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    for (const auto & shape : perf ? qsa_prefill_perf_shapes : qsa_prefill_eval_shapes) {
+        cases.emplace_back(new test_flash_attn_ext_qsa_prefill(shape[0], shape[1], qsa_prefill_n_kv_max));
+    }
+    if (perf) {
+        return;
+    }
+    const auto & short_ubatch = qsa_prefill_eval_shapes[1];
+    cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
+                                                           GGML_TYPE_F16, true));
+    cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
+                                                           GGML_TYPE_F16, true, false));
+    cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
+                                                           GGML_TYPE_Q8_0));
+}
 
 // Changing values masked in every query must not change the output on the same backend.
 struct test_flash_attn_ext_masked_values : public test_flash_attn_ext {
@@ -19280,6 +19489,7 @@ static test_mul_mat_id_fusion * with_vec_scale_check(test_mul_mat_id_fusion * tc
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_single_query_softmax_tests(test_cases, false);
+    add_qsa_prefill_tests(test_cases, false);
     add_speech_htp_cases(test_cases);
     add_mul_mat_strided_vec4_cases(test_cases);
     std::default_random_engine rng(0);
@@ -22706,6 +22916,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // the Qwen4 QSA indexer at d16384 and d32768: 512 of the pools of each token of a 512-token ubatch
+    for (int64_t n_pool : {4288, 8448}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, 512, 1, 1}, 512));
+    }
+    // that selection width (and a narrow one) with NaN, infinities and ties at the cutoff
+    test_cases.emplace_back(new test_top_k_nan({4288, 8, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k_nan({1024, 4, 1, 1}, 64));
+    test_cases.emplace_back(new test_top_k_inf({4288, 8, 1, 1}, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4288, 64, 1, 1}, 512, true));
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -24291,6 +24510,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_single_query_softmax_tests(test_cases, true);
+    add_qsa_prefill_tests(test_cases, true);
+    // the Qwen4 QSA indexer selection around the radix-select width threshold
+    for (int64_t n_pool : {4032, 4288, 8448}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, 512, 1, 1}, 512));
+    }
     // bandwidth comparison at Bonsai-2 shapes
     for (ggml_type t : {GGML_TYPE_PTQ1_0, GGML_TYPE_PQ2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_TQ2_0}) {
         test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 17408, 1, 5120, {1, 1}, {1, 1}));

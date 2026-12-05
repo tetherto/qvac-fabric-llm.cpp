@@ -1879,6 +1879,14 @@ static constexpr uint32_t GGML_VK_FA_BIAS_FOLD_COLS = 64;
 static constexpr int64_t  GGML_VK_FA_BIAS_FOLD_MIN_ROWS = 9;
 // the multi-row kernel takes a folded bias from this many keys (Inkling 2 at 512 keys: no faster than coopmat1)
 static constexpr uint32_t GGML_VK_FA_MR_BIAS_MIN_KV = 1024;
+// dequant_f16_transpose_vt moves one tile of this many keys by this many head elements per workgroup
+static constexpr uint32_t GGML_VK_FA_VT_TILE = 64;
+// multi-row FA over a row-sparse mask: all eight heads of a GQA group per workgroup, so a mask_opt row block is
+// 8 tokens, and one mask_opt block per 16-key tile
+static constexpr uint32_t GGML_VK_FA_MR_SPARSE_H  = 8;
+static constexpr uint32_t GGML_VK_FA_MR_SPARSE_BC = FA_SHARED_MR_GROUP_KEYS * FA_SHARED_MR_GROUPS_PER_TILE;
+static constexpr uint32_t GGML_VK_FA_MR_BC        = 64;
+static_assert(64 / GGML_VK_FA_MR_SPARSE_H == FA_SHARED_MR_LIST_ROWS, "a group list covers one workgroup's tokens");
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, ggml_type k_type, ggml_type v_type,
@@ -4880,8 +4888,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], "dequant_q8_0_transpose", dequant_q8_0_transpose_len, dequant_q8_0_transpose_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
-    // one 64 kv x 64 hs tile per workgroup, dispatched as (HS / 64, KV / 64, heads)
-    ggml_vk_create_pipeline(device, device->pipeline_dequant_f16_transpose_vt, "dequant_f16_transpose_vt", dequant_f16_transpose_vt_len, dequant_f16_transpose_vt_data, "main", 2, 5 * sizeof(uint32_t), {64, 1, 1}, {}, 1);
+    // one tile per workgroup, dispatched as (HS / GGML_VK_FA_VT_TILE, KV / GGML_VK_FA_VT_TILE, heads)
+    ggml_vk_create_pipeline(device, device->pipeline_dequant_f16_transpose_vt, "dequant_f16_transpose_vt", dequant_f16_transpose_vt_len, dequant_f16_transpose_vt_data, "main", 2, 5 * sizeof(uint32_t), {GGML_VK_FA_VT_TILE, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -5019,6 +5027,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, it.second, "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {128, 128 / device->subgroup_size, BrBc.first, BrBc.second}, 1, true, true, device->subgroup_size);
     }
 
+    ggml_vk_create_pipeline(device, device->pipeline_fa_mr_groups, "fa_mr_groups", fa_mr_groups_len, fa_mr_groups_data, "main", 2, sizeof(vk_op_flash_attn_mr_groups_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_blocks, "fa_kv_rows_blocks", fa_kv_rows_blocks_len, fa_kv_rows_blocks_data, "main", 2, sizeof(vk_op_flash_attn_kv_rows_blocks_push_constants), {64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_gather_f16, "fa_kv_rows_gather_f16", fa_kv_rows_gather_f16_len, fa_kv_rows_gather_f16_data, "main", 3, sizeof(vk_op_flash_attn_kv_rows_gather_push_constants), {256, 1, 1}, {}, 1);
 
@@ -12245,9 +12254,9 @@ static bool ggml_vk_fa_scratch_fits(ggml_backend_vk_context * ctx, vk_fa_scratch
 // Close a timestamp interval mid-node so work a handler dispatches before its op is billed
 // separately instead of being folded into the op's own time. `name` must be a string literal
 // (stored by pointer). No-op unless the perf logger is on in per-op mode.
-// FLASH_ATTN_EXT marks at most this many sub-ops per node (K/V contiguize or dequant, V^T);
-// ggml_backend_vk_graph_compute sizes the query pool for them.
-static constexpr int vk_perf_max_subops_per_fa = 2;
+// FLASH_ATTN_EXT marks at most this many sub-ops per node (K/V contiguize or dequant, V^T, the multi-row group
+// lists); ggml_backend_vk_graph_compute sizes the query pool for them.
+static constexpr int vk_perf_max_subops_per_fa = 3;
 // the exponent scan of a BF16-weight GEMM's weight, on its first use
 static constexpr int vk_perf_max_subops_per_bf16_mm = 1;
 static void ggml_vk_perf_mark_subop(ggml_backend_vk_context * ctx, vk_context& subctx, const char * name) {
@@ -12287,6 +12296,15 @@ static int ggml_vk_fa_mr_env() {
     return env;
 }
 
+// GGML_VK_FA_MR_H: heads per multi-row workgroup, 0 = default (see ggml_vk_flash_attn)
+static int ggml_vk_fa_mr_h_env() {
+    static const int env = [] {
+        const char * e = getenv("GGML_VK_FA_MR_H");
+        return e ? atoi(e) : 0;
+    }();
+    return env;
+}
+
 // GGML_VK_FA_VT, read once: unset = default routing, 1 = on everywhere, 0 = off (see ggml_vk_flash_attn)
 static int ggml_vk_fa_vt_env() {
     static const int env = [] {
@@ -12294,6 +12312,11 @@ static int ggml_vk_fa_vt_env() {
         return e ? atoi(e) : -1;
     }();
     return env;
+}
+
+// whole V^T tiles, with the key tiles inside the device's workgroup count limit (the transpose's y dimension)
+static bool ggml_vk_fa_vt_kv_ok(const vk_device & device, int64_t kv) {
+    return kv % GGML_VK_FA_VT_TILE == 0 && kv / GGML_VK_FA_VT_TILE <= device->properties.limits.maxComputeWorkGroupCount[1];
 }
 
 static bool ggml_vk_fa_mr_subgroups_ok(const vk_device & device) {
@@ -12329,15 +12352,18 @@ static bool ggml_vk_fa_bias_fold_fits(const vk_device & device, const vk_fa_tuni
 // query rows from which the prefill dequantizes quantized K/V once into an f16 scratch for the f16 attention
 static constexpr int64_t GGML_VK_FA_DEQUANT_MIN_ROWS = 64;
 
+static bool ggml_vk_fa_force_f16acc() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_FA_F16ACC");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // f32 accumulation unless the precision allows f16 and the device has it; GGML_VK_FA_F16ACC=1 forces f16 for experiments
 static bool ggml_vk_fa_f32acc(const vk_device & device, const ggml_tensor * dst) {
-    bool f32acc = !device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || dst->src[1]->type == GGML_TYPE_BF16;
-    if (const char * e = std::getenv("GGML_VK_FA_F16ACC")) {
-        if (e[0] == '1' && device->fp16) {
-            f32acc = false;
-        }
-    }
-    return f32acc;
+    return !device->fp16 || (!ggml_vk_fa_force_f16acc() &&
+           (!ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || dst->src[1]->type == GGML_TYPE_BF16));
 }
 
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
@@ -12440,10 +12466,39 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool k_quant = k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32;
     const bool v_quant = v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_F32;
     const bool kv_raw = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) && k->type == v->type;
+
+    ggml_tensor * bias_fold = ctx->fused_fa_bias_fold;
+    GGML_ASSERT(bias_fold == nullptr || (bias_sub != nullptr && bias_fold == bias_sub->src[0]));
+    const bool mr_bias_ok = has_bias && bias_fold != nullptr && mask != nullptr && KV >= GGML_VK_FA_MR_BIAS_MIN_KV;
+
+    // Sparse mask hint (op_params[4]): at most n_kv_max finite positions per mask row
+    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    const bool radv_rdna3 = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
+                            ctx->device->architecture == vk_device_architecture::AMD_RDNA3;
+    const int fa_mr_env = ggml_vk_fa_mr_env();
+    const bool fa_mr_on = fa_mr_env > 0 || (fa_mr_env < 0 && radv_rdna3 && (HSK == 256 || mr_bias_ok));
+    const uint32_t qk_ratio_mr = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0;
+    const bool mr_sparse = fa_mr_on && n_kv_max > 0 && !has_bias && (qk_ratio_mr % GGML_VK_FA_MR_SPARSE_H) == 0;
+    // multi-row conditions on Q, the mask and the heads, which the K/V copy below does not change
+    const bool mr_layout_ok = f32acc && HSK == HSV && (HSK == 128 || HSK == 256) && qk_ratio_mr > 0 &&
+                              neq2 == (int64_t)qk_ratio_mr * nek2 && nek2 == nev2 &&
+                              (mask == nullptr || (mask->type == GGML_TYPE_F16 && nem2 <= 1 && nem3 <= 1 &&
+                                                   mask->nb[1] == (size_t)KV * sizeof(ggml_fp16_t))) &&
+                              (nbq1 / ggml_type_size(q->type)) % 4 == 0 && (nbq2 % 16) == 0 && (nbq3 % 16) == 0 &&
+                              ggml_vk_fa_mr_subgroups_ok(ctx->device);
+    // ... and on the cache view itself, as the multi-row kernel and the V^T pass read it without the copy
+    const bool mr_view_ok = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !kv_rows &&
+                            (nbk1 / sizeof(ggml_fp16_t)) % 8 == 0 && (nbk2 % 16) == 0 && (nbk3 % 16) == 0 &&
+                            (nbv1 % 8) == 0 && (nbv2 % 8) == 0 && nev3 == 1 && neq1 >= 64 &&
+                            ggml_vk_fa_vt_kv_ok(ctx->device, KV) && ggml_vk_fa_vt_env() != 0 &&
+                            ctx->device->pipeline_dequant_f16_transpose_vt != nullptr;
+    // the sparse multi-row kernel reads only the rows of its live tiles, so it reads a view it accepts in place
+    const bool mr_sparse_in_place = mr_sparse && mr_layout_ok && mr_view_ok;
+
     // gated to AMD, except RDNA4, which regressed in benchmarks
     const bool kv_raw_strided = ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
                                 ctx->device->architecture != vk_device_architecture::AMD_RDNA4 &&
-                                neq1 >= 256 &&
+                                neq1 >= 256 && !mr_sparse_in_place &&
                                 kv_raw &&
                                 (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
                                  v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
@@ -12513,8 +12568,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         scale /= logit_softcap;
     }
 
-    // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
-    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    // Sparse: compact the <= n_kv_max finite positions and gather only those.
     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win.
@@ -12595,9 +12649,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         cm1_aligned = fa_aligned(cm1_params);
     }
 
-    const bool radv_rdna3 = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
-                            ctx->device->architecture == vk_device_architecture::AMD_RDNA3;
-
     // V^T for the coopmat1 prefill FA: transpose f16 V per head into a [HSV][KV + 128] scratch so a P x V
     // B-operand fragment is one contiguous 32-byte run per lane instead of 16 kv-strided 16-bit loads.
     // GGML_VK_FA_VT: unset = on for the cm1 kernel on RADV RDNA3, 1 = on everywhere, 0 = off (this also turns
@@ -12613,7 +12664,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                              v_type_eff == GGML_TYPE_F16 && !use_sparse && gqa_ratio == 1 && neq1 >= 64 && nev3 == 1 &&
                              // kv_rows: V^T is built from the gathered rows of the only slice
                              (!kv_rows || (use_dequant_kv && neq3 == 1)) &&
-                             (KV % 64) == 0 && (HSV % 64) == 0 && KV < 65536 * 64 &&
+                             ggml_vk_fa_vt_kv_ok(ctx->device, KV) && (HSV % GGML_VK_FA_VT_TILE) == 0 &&
                              ctx->device->pipeline_dequant_f16_transpose_vt != nullptr &&
                              (use_dequant_kv || ((nbv1 % 8) == 0 && (nbv2 % 8) == 0)) &&
                              vt_size <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -12621,19 +12672,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Multi-row prefill FA (flash_attn_cm1_mr.comp): one workgroup of eight wave32 subgroups covers 64 rows =
     // H heads x 64/H tokens that share a KV head. Q stays in registers and each 16-key K/V tile serves all 64
-    // rows (cm1 pins Br at 16). K is read as per-head f16 rows (the contiguized scratch for a KV cache view),
-    // V from the V^T scratch. GGML_VK_FA_MR_H sets H (default 2 when it divides the GQA ratio, else 1).
+    // rows (cm1 pins Br at 16). K is read as per-head f16 rows (a KV cache view, or its contiguized copy),
+    // V from the V^T scratch. GGML_VK_FA_MR_H sets H (default GGML_VK_FA_MR_SPARSE_H for a sparse mask, else 2 when
+    // it divides the GQA ratio, else 1).
     // GGML_VK_FA_MR unset: on on RADV RDNA3 for head size 256 (Qwen3.8-27B, FA per pp2048 ubatch 2067 -> 954 ms at
     // d32768 on gfx1151) and for a folded indexed bias from GGML_VK_FA_MR_BIAS_MIN_KV keys (Inkling 2).
-    static const int fa_mr_h_env = [] {
-        const char * e = getenv("GGML_VK_FA_MR_H");
-        return e ? atoi(e) : 0;
-    }();
-    ggml_tensor * bias_fold = ctx->fused_fa_bias_fold;
-    GGML_ASSERT(bias_fold == nullptr || (bias_sub != nullptr && bias_fold == bias_sub->src[0]));
-    const bool mr_bias_ok = has_bias && bias_fold != nullptr && mask != nullptr && KV >= GGML_VK_FA_MR_BIAS_MIN_KV;
-    const int fa_mr_env = ggml_vk_fa_mr_env();
-    const bool fa_mr_on = fa_mr_env > 0 || (fa_mr_env < 0 && radv_rdna3 && (HSK == 256 || mr_bias_ok));
+    const int fa_mr_h_env = ggml_vk_fa_mr_h_env();
 
     // The V^T region extends prealloc_x past the K/V scratch. When it would grow the allocation, gate the whole
     // scratch (K/V + V^T) on device-local capacity, as the K/V scratch alone is gated above; an allocation that
@@ -12642,17 +12686,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool vt_ok = vt_eligible && (fa_mr_on || fa_vt_env > 0 || radv_rdna3) &&
                        (fa_vt_env > 0 || vt_scratch_sz <= ctx->prealloc_size_x ||
                         ggml_vk_fa_scratch_fits(ctx, ctx->fa_vt_gate, vt_scratch_sz, "V^T", "GGML_VK_FA_VT=1"));
-    const uint32_t qk_ratio_mr = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0;
-    const uint32_t mr_h = fa_mr_h_env > 0 ? (uint32_t)fa_mr_h_env : ((qk_ratio_mr % 2) == 0 ? 2u : 1u);
-    const bool use_mr = fa_mr_on && vt_ok && f32acc && (!has_bias || mr_bias_ok) &&
-                        k_type_eff == GGML_TYPE_F16 && HSK == HSV && (HSK == 128 || HSK == 256) &&
-                        (mr_h == 1 || mr_h == 2 || mr_h == 4) && qk_ratio_mr > 0 && (qk_ratio_mr % mr_h) == 0 &&
-                        neq2 == (int64_t)qk_ratio_mr * nek2 && nek2 == nev2 &&
-                        (mask == nullptr || (mask->type == GGML_TYPE_F16 && nem2 <= 1 && nem3 <= 1 &&
-                                             mask->nb[1] == (size_t)KV * sizeof(ggml_fp16_t))) &&
-                        (q_stride % 4) == 0 && (nbq2 % 16) == 0 && (nbq3 % 16) == 0 &&
-                        (k_stride % 8) == 0 && (nbk2_eff % 16) == 0 && (nbk3_eff % 16) == 0 &&
-                        ggml_vk_fa_mr_subgroups_ok(ctx->device);
+    const uint32_t mr_h = fa_mr_h_env > 0 ? (uint32_t)fa_mr_h_env :
+                          mr_sparse ? GGML_VK_FA_MR_SPARSE_H : ((qk_ratio_mr % 2) == 0 ? 2u : 1u);
+    // H = 8 rows are head-major, which the folded bias rows do not support
+    const bool mr_h_ok = mr_h == 1 || mr_h == 2 || mr_h == 4 || (mr_h == GGML_VK_FA_MR_SPARSE_H && !has_bias);
+    // 8-token row blocks, 16-key mask blocks and the group lists all assume eight heads per workgroup
+    const bool mr_sparse_rows = mr_sparse && mr_h == GGML_VK_FA_MR_SPARSE_H;
+    const bool use_mr = fa_mr_on && vt_ok && (!has_bias || mr_bias_ok) && k_type_eff == GGML_TYPE_F16 && mr_layout_ok &&
+                        mr_h_ok && (qk_ratio_mr % mr_h) == 0 &&
+                        (k_stride % 8) == 0 && (nbk2_eff % 16) == 0 && (nbk3_eff % 16) == 0;
+    // the sparse kernel over lists of the kept 4-key groups builds its K and V^T fragments per lane in the GFX11 wave32 layout
+    const uint32_t mr_group_tile = FA_SHARED_MR_GROUP_KEYS * FA_SHARED_MR_GROUPS_PER_TILE;
+    const bool use_mr_groups = use_mr && mr_sparse_rows && ctx->fa_mr_groups_enabled && ggml_vk_gfx11_wmma_f16_device(ctx->device) &&
+                               (KV % mr_group_tile) == 0 && (mask->nb[1] % sizeof(uint32_t)) == 0 &&
+                               ggml_vk_tensor_buffer_offset(ctx, mask) % sizeof(uint32_t) == 0;
     const bool use_vt = vt_ok && (use_mr || fa_vt_env > 0 || radv_rdna3);
     if (use_vt && tuning_params.flip) {
         tuning_params = cm1_params;
@@ -12663,9 +12710,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
     bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
+    if (use_mr_groups) {
+        // the lists replace the block summary
+        use_mask_opt = false;
+    }
     if (use_mr) {
         tuning_params.block_rows = 64 / mr_h;
-        tuning_params.block_cols = 64;
+        tuning_params.block_cols = mr_sparse_rows ? GGML_VK_FA_MR_SPARSE_BC : GGML_VK_FA_MR_BC;
         tuning_params.row_split = mr_h;
         tuning_params.subgroup_size = 32;
         tuning_params.workgroup_size = 256;
@@ -12679,9 +12730,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             return e != nullptr && atoi(e) != 0;
         }();
         if (fa_mr_log) {
-            GGML_LOG_INFO("ggml_vulkan: multi-row FA N=%u KV=%u hs=%u heads=%u H=%u gqa=%u mask=%d mask_opt=%d contig=%d bias=%d\n",
+            GGML_LOG_INFO("ggml_vulkan: multi-row FA N=%u KV=%u hs=%u heads=%u H=%u gqa=%u mask=%d mask_opt=%d contig=%d bias=%d groups=%d\n",
                           N, KV, HSK, (uint32_t)neq2, mr_h, qk_ratio_mr, mask != nullptr, (int)use_mask_opt, (int)use_dequant_kv,
-                          (int)has_bias);
+                          (int)has_bias, (int)use_mr_groups);
         }
     }
 
@@ -12695,6 +12746,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     if (use_vt) {
         fa_pipeline_state.flags |= FA_FLAG_V_TRANSPOSED;
+    }
+    if (use_mr_groups) {
+        fa_pipeline_state.flags |= FA_FLAG_MR_GROUPS;
+        ctx->fa_mr_groups_count.fetch_add(1, std::memory_order_relaxed);
     }
     if (bias_subtrahend) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_SUB;
@@ -12987,6 +13042,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint64_t kv_rows_scratch_offset = use_mask_opt ?
         ROUNDUP_POW2(mask_opt_size, (uint64_t)ctx->device->properties.limits.minStorageBufferOffsetAlignment) : 0;
     const uint64_t kv_rows_scratch_size = kv_rows_in_shader ? sizeof(int32_t) * ((uint64_t)KV + kv_rows_n_blocks) * neq3 : 0;
+    // the group lists, one per multi-row workgroup of tokens (see flash_attn_mr_groups.comp)
+    const uint32_t mr_list_stride = KV / FA_SHARED_MR_GROUP_KEYS + FA_SHARED_MR_GROUPS_HEADER;
+    const uint32_t mr_n_lists = CEIL_DIV((uint32_t)neq1, Br);
+    const uint64_t mr_groups_size = use_mr_groups ? sizeof(int32_t) * (uint64_t)mr_list_stride * mr_n_lists : 0;
+    if (use_mr_groups) {
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_mr_groups, 1);
+        if (ctx->prealloc_size_y < mr_groups_size) {
+            ctx->prealloc_size_y = mr_groups_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+    }
     if (kv_rows_in_shader) {
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_kv_rows_blocks, 1);
         if (ctx->prealloc_size_y < kv_rows_scratch_offset + kv_rows_scratch_size) {
@@ -13015,11 +13084,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer bias_idx_buf   = bias_idx   ? ggml_vk_tensor_subbuffer(ctx, bias_idx)   : q_buf;
     vk_subbuffer bias_sub_buf   = bias_subtrahend ? ggml_vk_tensor_subbuffer(ctx, bias_subtrahend) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
-    // binding 7: the sparse index lists, or the kv_rows lists and block rows when the kernel reads K/V through them
+    // binding 7: the sparse index lists, the kv_rows lists and block rows when the kernel reads K/V through them, or the
+    // multi-row group lists
     vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) :
-                              kv_rows_in_shader ? vk_subbuffer{ ctx->prealloc_y, kv_rows_scratch_offset, kv_rows_scratch_size } : q_buf;
-    if (use_mask_opt || use_sparse || kv_rows_in_shader) {
-        // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
+                              kv_rows_in_shader ? vk_subbuffer{ ctx->prealloc_y, kv_rows_scratch_offset, kv_rows_scratch_size } :
+                              use_mr_groups ? vk_subbuffer{ ctx->prealloc_y, 0, mr_groups_size } : q_buf;
+    if (use_mask_opt || use_sparse || kv_rows_in_shader || use_mr_groups) {
+        // the mask opt bits, the sparse index list and the group lists overwrite a matmul input converted into prealloc_y
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
@@ -13143,7 +13214,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t src_kv_stride   = use_dequant_kv ? HSV      : (uint32_t)(nbv1 / sizeof(ggml_fp16_t));
         const uint32_t src_head_stride = use_dequant_kv ? HSV * KV : (uint32_t)(nbv2 / sizeof(ggml_fp16_t));
         const std::vector<uint32_t> tr_pc = { HSV, vt_kv_pad, src_kv_stride, src_head_stride, 0 };
-        ggml_vk_dispatch_pipeline(ctx, subctx, tr_vt, { v_buf, vt_dst }, tr_pc, { HSV, KV / 64, (uint32_t)nev2 });
+        ggml_vk_dispatch_pipeline(ctx, subctx, tr_vt, { v_buf, vt_dst }, tr_pc, { HSV, KV / GGML_VK_FA_VT_TILE, (uint32_t)nev2 });
         ggml_vk_sync_buffers(ctx, subctx);
         ctx->prealloc_x_need_sync = true;
         v_buf = vt_dst;
@@ -13184,6 +13255,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { ggml_vk_tensor_subbuffer(ctx, kv_rows), sparse_buf }, kb_pc,
                                   { kv_rows_n_blocks, (uint32_t)neq3, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    if (use_mr_groups)
+    {
+        const vk_op_flash_attn_mr_groups_push_constants g_pc = {
+            KV / FA_SHARED_MR_GROUP_KEYS, Br, nem1,
+            (uint32_t)(mask->nb[1] / sizeof(uint32_t)), mr_list_stride,
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_mr_groups, { mask_buf, sparse_buf }, g_pc,
+                                  { mr_n_lists, 1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_vk_perf_mark_subop(ctx, subctx, "FA_MR_GROUPS (sub-op)");
     }
 
     if (use_sparse)
@@ -13311,10 +13394,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
     }
 
-    if (use_dequant_kv) {
+    // this FA read the K/V copy and V^T in prealloc_x, after any barrier above cleared the flag
+    if (use_dequant_kv || use_vt) {
         ctx->prealloc_x_need_sync = true;
     }
-    if (use_mask_opt || use_sparse || kv_rows_in_shader) {
+    if (use_mask_opt || use_sparse || kv_rows_in_shader || use_mr_groups) {
         ctx->prealloc_y_need_sync = true;
     }
 }
@@ -18096,14 +18180,22 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
+// a wide row with a large k takes several tournament passes, where one radix-select pass is faster on RADV RDNA3
+static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_K    = 512;
+static constexpr uint32_t GGML_VK_TOPK_RADIX_MIN_COLS = 4096;
+
 void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
+    // tournament path is faster where it fits; use radix-select past its k limit and for wide rows with a large k
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    const bool wide_large_k = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
+                              ctx->device->architecture == vk_device_architecture::AMD_RDNA3 &&
+                              k >= GGML_VK_TOPK_RADIX_MIN_K && ncols >= GGML_VK_TOPK_RADIX_MIN_COLS &&
+                              ctx->device->pipeline_topk_radix_f32 != nullptr;
+    if (wide_large_k || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -27134,6 +27226,31 @@ static bool ggml_backend_vk_fa_mr_bias_supported(ggml_backend_t backend) {
            device->pipeline_dequant_f16_transpose_vt != nullptr;
 }
 
+// whether a sparse-hinted GQA-8 prefill with head size 256 should take the multi-row kernel over group lists
+static bool ggml_backend_vk_fa_mr_groups_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = (ggml_backend_vk_context *) backend->context;
+    const vk_device & device = ctx->device;
+    const bool radv_rdna3 = device->driver_id == vk::DriverId::eMesaRadv && device->architecture == vk_device_architecture::AMD_RDNA3;
+    const int mr_env = ggml_vk_fa_mr_env();
+    const int mr_h_env = ggml_vk_fa_mr_h_env();
+    return (mr_env > 0 || (mr_env < 0 && radv_rdna3)) && (mr_h_env <= 0 || mr_h_env == (int) GGML_VK_FA_MR_SPARSE_H) &&
+           ggml_vk_fa_vt_env() != 0 && ggml_vk_fa_mr_subgroups_ok(device) && ggml_vk_gfx11_wmma_f16_device(device) &&
+           !ggml_vk_fa_force_f16acc() && device->pipeline_dequant_f16_transpose_vt != nullptr && ctx->fa_mr_groups_enabled;
+}
+
+static uint64_t ggml_backend_vk_fa_mr_groups_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->fa_mr_groups_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_set_fa_mr_groups(ggml_backend_t backend, bool enabled) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    auto * ctx = (ggml_backend_vk_context *) backend->context;
+    return std::exchange(ctx->fa_mr_groups_enabled, enabled);
+}
+
 static uint64_t ggml_backend_vk_fa_mr_bias_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -27297,6 +27414,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_mr_bias_count") == 0) {
         return (void *) ggml_backend_vk_fa_mr_bias_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_mr_groups_supported") == 0) {
+        return (void *) ggml_backend_vk_fa_mr_groups_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_mr_groups_count") == 0) {
+        return (void *) ggml_backend_vk_fa_mr_groups_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_fa_mr_groups") == 0) {
+        return (void *) ggml_backend_vk_set_fa_mr_groups;
     }
     if (strcmp(name, "ggml_backend_vk_get_rows_bcast_fusion_count") == 0 && ggml_vk_get_rows_bcast_enabled()) {
         return (void *) ggml_backend_vk_get_rows_bcast_fusion_count;

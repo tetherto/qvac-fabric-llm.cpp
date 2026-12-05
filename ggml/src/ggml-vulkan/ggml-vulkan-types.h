@@ -108,6 +108,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "vulkan-shaders/flash_attn_shared.h"
 #include "ggml-vulkan-shaders.hpp"
 
 #if !defined(VK_KHR_shader_bfloat16)
@@ -464,6 +465,7 @@ static constexpr uint32_t FA_FLAG_KV_ROWS      = 16384; // K/V rows are read thr
 static constexpr uint32_t FA_FLAG_BIAS_SUB     = 32768; // the bias table is read minus a per-query value (binding 10)
 static constexpr uint32_t FA_FLAG_BIAS_COOP    = 65536; // coopmat1: the tile's mask and indexed bias are staged per row with vector loads
 static constexpr uint32_t FA_FLAG_BIAS_FOLD    = 131072; // with BIAS_COOP: the tiles compute the table from its MUL_MAT inputs (bindings 8, 11)
+static constexpr uint32_t FA_FLAG_MR_GROUPS    = FA_SHARED_FLAG_MR_GROUPS; // multi-row: binding 7 lists the kept 4-key groups
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -1293,6 +1295,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
     vk_pipeline pipeline_fa_kv_rows_blocks;
+    vk_pipeline pipeline_fa_mr_groups;
     vk_pipeline pipeline_fa_kv_rows_gather_f16;
     bool fa_sparse_compact_use_subgroups;
 
@@ -1813,6 +1816,7 @@ struct ggml_backend_vk_context {
     // memoized capacity decisions for the FA scratch in prealloc_x, see ggml_vk_fa_scratch_fits
     vk_fa_scratch_gate fa_dequant_gate; // the K/V scratch alone
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
+    bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
@@ -1954,6 +1958,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_bias_fold_count {};
     std::atomic<uint64_t> fa_bias_fold_fallback_count {};
     std::atomic<uint64_t> fa_mr_bias_count {};
+    std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};
