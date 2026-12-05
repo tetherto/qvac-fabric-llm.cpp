@@ -99,8 +99,11 @@ jobs:
              yum clean all && rm -rf /var/cache/yum
              git config --global --add safe.directory "/workspace"
              export LD_LIBRARY_PATH=${ASCEND_TOOLKIT_HOME}/lib64:${ASCEND_TOOLKIT_HOME}/$(uname -m)-linux/devlib/:${LD_LIBRARY_PATH}
+             # GGML_NATIVE=OFF: on some ubuntu-24.04-arm hosts the dotprod/i8mm probes fail, and the
+             # resulting -march (+nodotprod+noi8mm+sve) is rejected by the container assembler
              cmake -S . -B build \
                  -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
+                 -DGGML_NATIVE=OFF \
                  -DGGML_CANN=on \
                  -DSOC_TYPE=${SOC_TYPE} \
                  -DUSE_ACL_GRAPH=${USE_ACL_GRAPH}
