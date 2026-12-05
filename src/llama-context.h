@@ -135,7 +135,7 @@ struct llama_context {
     bool set_coreml_model(const char * directory, int32_t max_inflight);
     bool set_coreml_ffn(const llama_coreml_ffn_params * params, char * error, size_t error_size);
     void set_embeddings_nextn(bool value, bool masked);
-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
     void set_embeddings_layer_inp_dev(bool value);
     void set_embeddings_layer_inp_pos_min(llama_seq_id seq_id, llama_pos pos_min);
 
