@@ -26,6 +26,12 @@ static bool llama_kv_cache_uses_mrope_shift(const llama_hparams & hparams) {
            (s[0] > 0 || s[1] > 0 || s[2] > 0);
 }
 
+// the cell axis whose shift moves M-RoPE plane dim: hy_v4_flash feeds t into the 4th plane
+// (hy_v4_flash_pos), so its last rope pair moves with t, not with the unused 4th axis
+static uint32_t llama_kv_cache_mrope_shift_axis(const llama_model & model, uint32_t dim) {
+    return dim == 3 && model.arch == LLM_ARCH_HY_V4_FLASH ? 0 : dim;
+}
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -1836,7 +1842,7 @@ void llama_kv_cache::set_input_k_shift_data(int32_t * data) const {
             if (is_mrope_shift) {
                 // M-RoPE/iM-RoPE decoder K-shift layout is [t, y, x, other] planes.
                 for (uint32_t dim = 0; dim < 4; ++dim) {
-                    data[dim*n_kv + idx] = cells.is_empty(i) ? 0 : cells.get_shift(i, dim);
+                    data[dim*n_kv + idx] = cells.is_empty(i) ? 0 : cells.get_shift(i, llama_kv_cache_mrope_shift_axis(model, dim));
                 }
             } else {
                 data[idx] = cells.is_empty(i) ? 0 : cells.get_shift(i);
