@@ -996,6 +996,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f16acc;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
     vk_pipeline pipeline_q8_0_wmma_pw;
+    vk_pipeline pipeline_bf16_exp_scan;  // the largest exponent of a BF16 weight, for the f16 route's scale
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
     // MUL_MAT on TBQ3_0/TBQ4_0 when n > mul_mat_vec_max_cols. Indexed as
@@ -1760,6 +1761,28 @@ struct vk_fa_scratch_gate {
     bool logged;
 };
 
+// a BF16 weight's place: its buffer and (offset, size)
+struct vk_bf16_weight_key {
+    const void * buffer;
+    size_t offset;
+    size_t size;
+
+    bool operator<(const vk_bf16_weight_key & b) const {
+        return std::tie(buffer, offset, size) < std::tie(b.buffer, b.offset, b.size);
+    }
+};
+
+// the exponent slot of a BF16 weight and the buffer epoch its scan read
+struct vk_bf16_weight_slot {
+    uint32_t index;
+    uint64_t epoch;
+};
+
+inline uint64_t ggml_vk_next_bf16_epoch() {
+    static std::atomic<uint64_t> source {0};
+    return source.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1800,6 +1823,10 @@ struct ggml_backend_vk_context {
     const ggml_tensor * prealloc_y_last_tensor_used {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
+
+    // BF16-weight f16 route: the largest finite exponents of BF16 weights, each scanned once per buffer epoch
+    vk_buffer bf16_exp_slots;
+    std::map<vk_bf16_weight_key, vk_bf16_weight_slot> bf16_weight_slots;
 
     struct buffer_range {
         vk_buffer buffer;
@@ -1900,6 +1927,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
+    std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<uint64_t> gdn_cache_fusion_count {};
     std::atomic<uint64_t> control_mix_fusion_count {};
     std::atomic<uint64_t> depth_mix_fusion_count {};
@@ -1940,11 +1968,14 @@ struct ggml_backend_vk_buffer_context {
     // BF16 copies of F32 weights in this buffer, keyed by (offset, size); null when the values do not all fit BF16
     std::mutex bf16_copies_mutex;
     std::map<std::pair<size_t, size_t>, vk_buffer> bf16_copies;
+    // a new value on every write into this buffer, unique across buffers: the BF16 weight scans of an older epoch are stale
+    std::atomic<uint64_t> bf16_epoch;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
         dev_buffer(dev_buffer),
-        name(name) {
+        name(name),
+        bf16_epoch(ggml_vk_next_bf16_epoch()) {
     }
 
     ~ggml_backend_vk_buffer_context();

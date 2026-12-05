@@ -24,6 +24,7 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    uint32_t a_exp_slot; // BF16 A read as f16: A's exponent slot; A is scaled by 2^a_exp and the result by 2^-a_exp
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -44,6 +45,12 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
 };
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
+
+// the largest finite exponent of a BF16 tensor of ne elements, max-reduced into a slot
+struct vk_bf16_exp_scan_push_constants {
+    uint32_t ne;
+    uint32_t slot;
+};
 
 struct vk_mat_vec_push_constants {
     uint32_t ncols;
