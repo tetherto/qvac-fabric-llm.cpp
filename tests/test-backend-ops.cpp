@@ -10280,11 +10280,14 @@ struct test_rwkv_wkv6 : public test_case {
 // straight from x and the state and writes only the concat columns the copies read. Allocated through the
 // scheduler so graph_optimize's allocation dependencies apply; x is an intermediate the allocator could reuse.
 // Verified nodes: the SiLU output and every state copy (the state the next ubatch starts from).
+// row_pad > 0 takes x as the first channels of wider rows, as the qkv part of a fused qkvz projection.
 struct test_ssm_conv_direct : public test_case {
     const int64_t channels, n_t, n_s, n_slots;
     const bool extra_reader; // a whole-concat reader besides the conv: must fall back to the full concat
+    const int64_t row_pad;
 
     std::vector<ggml_tensor *> verify;
+    bool has_fusion_label = false;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -10295,20 +10298,36 @@ struct test_ssm_conv_direct : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(channels, n_t, n_s, n_slots, extra_reader);
+        return VARS_TO_STR5(channels, n_t, n_s, n_slots, extra_reader) + (row_pad > 0 ? ",row_pad=" + std::to_string(row_pad) : "");
     }
 
-    test_ssm_conv_direct(int64_t channels = 64, int64_t n_t = 7, int64_t n_s = 1, int64_t n_slots = 1, bool extra_reader = false)
-        : channels(channels), n_t(n_t), n_s(n_s), n_slots(n_slots), extra_reader(extra_reader) {}
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = vk_fusion_label_count(backend, "CONCAT_SSM_CONV_SILU");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    // ggml_vk_ssm_conv_direct_check: decode-sized ubatches and a second whole-concat reader keep the concat
+    bool direct_expected() const { return n_t >= 8 && !extra_reader; }
+    bool expect_fusion()    override { return has_fusion_label &&  direct_expected(); }
+    bool expect_no_fusion() override { return has_fusion_label && !direct_expected(); }
+    int  expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
+
+    test_ssm_conv_direct(int64_t channels = 64, int64_t n_t = 7, int64_t n_s = 1, int64_t n_slots = 1, bool extra_reader = false,
+                         int64_t row_pad = 0)
+        : channels(channels), n_t(n_t), n_s(n_s), n_slots(n_slots), extra_reader(extra_reader), row_pad(row_pad) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
         const int64_t C = channels;
         ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, C, n_s);
         ggml_set_name(state, "state");
-        ggml_tensor * x_src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_t, n_s);
+        ggml_tensor * x_src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C + row_pad, n_t, n_s);
         ggml_set_name(x_src, "x_src");
         ggml_tensor * x = ggml_scale(ctx, x_src, 0.5f); // an allocatable intermediate, like the qkv projection
+        if (row_pad > 0) {
+            x = ggml_view_3d(ctx, x, C, n_t, n_s, x->nb[1], x->nb[2], 0);
+        }
         ggml_tensor * kern = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
         ggml_set_name(kern, "kernel");
         ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * C, n_s * n_slots);
@@ -15386,6 +15405,204 @@ struct test_dsv4_bit_exact : public test_case {
             ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             ++tensor_index;
         }
+    }
+};
+
+// DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL(weight), as the qwen4exp hc combine feeds the next hc mix's grouped
+// norm; a CONCAT reads the combine output again, as the next combine does. Vulkan runs the three as one norm pass.
+// self_compare: the same chain with an unrelated node between the combine and the norm (no fusion) on the same
+// backend, which must match bit for bit.
+struct test_hc_post_rms_norm : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool self_compare;
+    const bool norm_reader; // a second reader of the norm output: no fusion
+
+    ggml_tensor * candidate = nullptr;
+    ggml_tensor * reference = nullptr;
+    bool has_fusion_label = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_POST_RMS_NORM_MUL";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, self_compare, norm_reader);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return self_compare && strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0;
+    }
+
+    double max_nmse_err() override { return self_compare ? 0.0 : 1e-7; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return self_compare ? (double) count_bit_differences(a, b, n) : nmse(a, b, n);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { candidate }; }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return self_compare ? std::make_pair(candidate, reference) : std::make_pair(nullptr, nullptr);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = vk_fusion_label_count(backend, "HC_POST_RMS_NORM_MUL");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion()    override { return has_fusion_label && !norm_reader; }
+    bool expect_no_fusion() override { return has_fusion_label &&  norm_reader; }
+    // one fused chain per graph: the self-compare reference must run unfused
+    int  expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
+
+    test_hc_post_rms_norm(int64_t n_embd, int64_t n_tokens, bool self_compare = false, bool norm_reader = false)
+        : n_embd(n_embd), n_tokens(n_tokens), self_compare(self_compare), norm_reader(norm_reader) {}
+
+    // combine -> norm -> weight, and the combine and normed outputs side by side
+    ggml_tensor * build_chain(ggml_context * ctx, ggml_tensor * x, ggml_tensor * residual, ggml_tensor * post,
+                              ggml_tensor * w, bool split) {
+        ggml_tensor * comb = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
+        if (split && gf) {
+            ggml_build_forward_expand(gf, comb);
+            ggml_build_forward_expand(gf, ggml_scale(ctx, x, 0.5f));
+        }
+        ggml_tensor * norm = ggml_rms_norm(ctx, comb, 1e-6f);
+        ggml_tensor * xn = ggml_mul(ctx, norm, w);
+        if (norm_reader && gf) {
+            ggml_build_forward_expand(gf, ggml_scale(ctx, norm, 2.0f));
+        }
+        return ggml_concat(ctx, comb, xn, 3);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+        ggml_tensor * inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+        ggml_set_name(inject, "inject");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w, "w");
+
+        // the post weights as qwen4exp's build_hc_combine makes them
+        ggml_tensor * post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+
+        candidate = build_chain(ctx, x, residual, post, w, false);
+        ggml_set_name(candidate, "candidate");
+        if (self_compare) {
+            if (gf) {
+                ggml_build_forward_expand(gf, candidate);
+            }
+            reference = build_chain(ctx, x, residual, post, w, true);
+            ggml_set_name(reference, "reference");
+            return reference;
+        }
+        return candidate;
+    }
+};
+
+// SIGMOID(z) -> RMS_NORM -> MUL(gamma) -> MUL(gate), the GDN gated output norm in the order graph_optimize gives it; z is
+// the z part of the fused qkvz projection rows. Vulkan applies the sigmoid inside the gated norm pass.
+// self_compare: the same chain with an unrelated node after the sigmoid (no fusion), bit for bit on the same backend.
+struct test_sigmoid_gated_norm : public test_case {
+    const int64_t head_dim;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    const int64_t row_pad;   // z channels before and after the gate's in each projection row
+    const bool self_compare;
+    const bool gate_reader;  // a second reader of the sigmoid output: no fusion
+
+    ggml_tensor * candidate = nullptr;
+    ggml_tensor * reference = nullptr;
+    bool has_fusion_label = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SIGMOID_RMS_NORM_MUL_MUL";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_dim, n_head, n_tokens, row_pad, self_compare, gate_reader);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return self_compare && strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0;
+    }
+
+    double max_nmse_err() override { return self_compare ? 0.0 : 1e-7; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return self_compare ? (double) count_bit_differences(a, b, n) : nmse(a, b, n);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { candidate }; }
+
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return self_compare ? std::make_pair(candidate, reference) : std::make_pair(nullptr, nullptr);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = vk_fusion_label_count(backend, "SIGMOID_RMS_NORM_MUL_MUL");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion()    override { return has_fusion_label && !gate_reader; }
+    bool expect_no_fusion() override { return has_fusion_label &&  gate_reader; }
+    // one fused chain per graph: the self-compare reference must run unfused
+    int  expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
+
+    test_sigmoid_gated_norm(int64_t head_dim, int64_t n_head, int64_t n_tokens, int64_t row_pad, bool self_compare = false,
+                            bool gate_reader = false)
+        : head_dim(head_dim), n_head(n_head), n_tokens(n_tokens), row_pad(row_pad), self_compare(self_compare),
+          gate_reader(gate_reader) {}
+
+    ggml_tensor * build_chain(ggml_context * ctx, ggml_tensor * x, ggml_tensor * z, ggml_tensor * gamma, bool split) {
+        // the gate first, as graph_optimize orders the gated norm
+        ggml_tensor * gate = ggml_sigmoid(ctx, z);
+        if (gf) {
+            ggml_build_forward_expand(gf, gate);
+            if (split || gate_reader) {
+                ggml_build_forward_expand(gf, split ? ggml_scale(ctx, x, 0.5f) : ggml_scale(ctx, gate, 2.0f));
+            }
+        }
+        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma);
+        return ggml_mul(ctx, normed, gate);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_gate = head_dim * n_head;
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * proj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_gate + 2 * row_pad, n_tokens);
+        ggml_set_name(proj, "proj");
+        ggml_tensor * gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_set_name(gamma, "gamma");
+
+        ggml_tensor * z = ggml_view_3d(ctx, proj, head_dim, n_head, n_tokens,
+                ggml_row_size(proj->type, head_dim), proj->nb[1], ggml_row_size(proj->type, row_pad));
+
+        candidate = build_chain(ctx, x, z, gamma, false);
+        ggml_set_name(candidate, "candidate");
+        if (self_compare) {
+            if (gf) {
+                ggml_build_forward_expand(gf, candidate);
+            }
+            reference = build_chain(ctx, x, z, gamma, true);
+            ggml_set_name(reference, "reference");
+            return reference;
+        }
+        return candidate;
     }
 };
 
@@ -24063,6 +24280,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    // hc combine + the next grouped norm (Qwen4-35B-A3B n_embd 2048, Qwen4-Exp 2560): decode, ragged and prompt batches
+    for (int64_t n_tokens : {1, 7, 512}) {
+        test_cases.emplace_back(new test_hc_post_rms_norm(2048, n_tokens));
+        test_cases.emplace_back(new test_hc_post_rms_norm(2048, n_tokens, true));
+    }
+    test_cases.emplace_back(new test_hc_post_rms_norm(2560, 33, true));
+    test_cases.emplace_back(new test_hc_post_rms_norm(5000, 9, true)); // rows over 8 blocks of 512: the uncached norm path
+    test_cases.emplace_back(new test_hc_post_rms_norm(2048, 64, false, true));
+
+    // GDN gated output norm with the sigmoid gate read from the qkvz rows (Qwen4-35B-A3B: 32 heads of 128, z after
+    // the 8192 qkv channels): decode, ragged and prompt batches
+    for (int64_t n_tokens : {1, 7, 512}) {
+        test_cases.emplace_back(new test_sigmoid_gated_norm(128, 32, n_tokens, 0));
+        test_cases.emplace_back(new test_sigmoid_gated_norm(128, 32, n_tokens, 4096, true));
+    }
+    test_cases.emplace_back(new test_sigmoid_gated_norm(128, 32, 33, 4096));
+    test_cases.emplace_back(new test_sigmoid_gated_norm(128, 48, 9, 0, true));
+    test_cases.emplace_back(new test_sigmoid_gated_norm(128, 32, 64, 4096, false, true));
     test_cases.emplace_back(new test_situ({67, 3, 1}));
     test_cases.emplace_back(new test_situ({1152, 8, 4}));
     test_cases.emplace_back(new test_situ({1152, 8, 64}));
@@ -28942,6 +29177,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen35_elementwise(8, 1024, 64, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_qwen35_elementwise(8, 1024, 64, 1, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_ssm_conv_direct(10240, 257, 1, 1));     // Flash-Next channels
+    // Qwen4 GDN: the 8192 qkv channels of the 12288-wide qkvz rows; ragged and two-sequence row-padded cases
+    for (int64_t nt : {1, 8, 512}) {
+        test_cases.emplace_back(new test_ssm_conv_direct(8192, nt, 1, 1, false, 4096));
+    }
+    test_cases.emplace_back(new test_ssm_conv_direct(130, 33, 2, 4, false, 70));
     test_cases.emplace_back(new test_ssm_conv_direct(256, 64, 1, 1, true));  // another whole-concat reader: no fusion
 
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));
@@ -29343,6 +29583,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
     }
+
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));

@@ -714,6 +714,12 @@ struct vk_op_rope_push_constants {
 
 static_assert(sizeof(vk_op_rope_push_constants) <= 128, "sizeof(vk_op_rope_push_constants) must be <= 128");
 
+// the gated short-row norm with a sigmoid gate (rms_norm_small.comp SIGMOID_GATE): z's element strides
+struct vk_op_rms_norm_sigmoid_gate_push_constants {
+    vk_op_binary_push_constants bin;
+    uint32_t gate_nb1, gate_nb2, gate_nb3;
+};
+
 struct vk_op_rms_norm_mul_rope_push_constants {
     vk_op_binary_push_constants bin;
     vk_op_rope_push_constants rope;
