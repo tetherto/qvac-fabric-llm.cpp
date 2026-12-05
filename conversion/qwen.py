@@ -889,7 +889,12 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            # the target's pre-tokenizer name too (Qwen4: qwen4, not the qwen35 its hash gives)
+            self._vocab_pre_cls = target_cls if getattr(target_cls, "vocab_pre_for_drafts", False) else None
+            try:
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            finally:
+                self._vocab_pre_cls = None
         else:
             super().set_vocab()
 
@@ -898,6 +903,11 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if (cls := getattr(self, "_vocab_pre_cls", None)) is not None:
+            return cls.get_vocab_base_pre(self, tokenizer)
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
