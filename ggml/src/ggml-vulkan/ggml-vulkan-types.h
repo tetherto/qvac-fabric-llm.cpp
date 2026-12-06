@@ -2105,6 +2105,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmid_situ_f16_count {};
     std::atomic<uint64_t> mmid_expert_scale_fusion_count {};
     std::atomic<uint64_t> mmid_prefetch_count {};
+    std::atomic<uint64_t> mmid_prefetch_q4_k_wide_count {};  // Q4_K expert GEMMs on the 128x32 register-prefetch tile
     std::atomic<uint64_t> mmid_wmma_count {};
     std::atomic<uint64_t> mmid_wmma_mul_count {};
     std::atomic<uint64_t> mmid_bucket_dispatch_count {}, mmid_bucket_build_count {}, mmid_bucket_reuse_count {};

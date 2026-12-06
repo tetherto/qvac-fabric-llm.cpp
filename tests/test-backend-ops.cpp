@@ -14282,6 +14282,37 @@ struct test_mul_mat_id_skewed : public test_mul_mat_id {
     void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
 };
 
+// A Q4_K MUL_MAT_ID case asserting through its counter whether Vulkan runs the 128x32 register-prefetch tile, which
+// takes gate/up-shaped experts (K > M) with 12-32 rows per expert
+template <typename Base>
+struct test_mmid_q4_k_wide : public Base {
+    static constexpr int64_t wide_min_rows = 12, wide_max_rows = 32;
+    bool has_counter = false;
+    bool supported = false;
+
+    using Base::Base;
+
+    int64_t rows_per_expert() const { return (this->n_used * this->n + this->n_mats - 1) / this->n_mats; }
+
+    bool takes_wide() const {
+        const int64_t rows = rows_per_expert();
+        return this->m < this->k && rows >= wide_min_rows && rows <= wide_max_rows;
+    }
+
+    std::string vars() override { return Base::vars() + ",q4_k_wide=" + (takes_wide() ? "1" : "0"); }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        mmid_prefetch_count(backend, this->gf, supported);
+        const auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_mmid_prefetch_q4_k_wide_count");
+        has_counter = counter != nullptr;
+        return has_counter ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_counter && supported && takes_wide(); }
+
+    bool expect_no_fusion() override { return has_counter && supported && !takes_wide(); }
+};
+
 // NVFP4 decode checked exactly: every nibble value under a different legal UE4M3 scale per 16-value group, and F32
 // one-hot activations Q8_0 holds exactly. Products carry up to 13 significant bits: exact only with F32 accumulation
 static constexpr float nvfp4_onehot_amplitude = 127.0f;
@@ -27432,6 +27463,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 512, 2048), taken));
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 520, 2048),
                                                 mmid_prefetch_check::not_taken));
+    // the 128x32 Q4_K tile: Qwen4-35B-A3B gate/up from 4 to 33 rows per expert with a ragged tail, its down (K < M), a
+    // skewed load and other expert heights
+    for (int n : {100, 352, 384, 512, 1000, 1024, 1032}) {
+        test_cases.emplace_back(new test_mmid_q4_k_wide<test_mul_mat_id>(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true, 512, n, 2048));
+    }
+    test_cases.emplace_back(new test_mmid_q4_k_wide<test_mul_mat_id>(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, 512, 512));
+    test_cases.emplace_back(new test_mmid_q4_k_wide<test_mul_mat_id_skewed>(GGML_TYPE_Q4_K, 16, 512, 128, 2048));
+    test_cases.emplace_back(new test_mmid_q4_k_wide<test_mul_mat_id>(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 768, 256, 2048));
+    test_cases.emplace_back(new test_mmid_q4_k_wide<test_mul_mat_id>(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 128, 2048));
     // register-prefetch epilogue: vec4 stores on a ragged last row tile (M % 4 == 0), scalar stores for M % 4 != 0
     for (int64_t m : {2308, 2306}) {
         test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 8, false, m, 512, 1152), taken));
