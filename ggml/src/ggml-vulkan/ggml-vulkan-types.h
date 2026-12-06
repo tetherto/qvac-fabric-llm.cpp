@@ -636,6 +636,9 @@ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGM
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
+// the hc gate GEMM, its reshape and the DSV4_HC_PRE reading it, in the order of the HC_PRE GEMM epilogue (qwen4exp hc_pre)
+static constexpr std::initializer_list<ggml_op> hc_pre_gate_pattern { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
@@ -999,6 +1002,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
     vk_pipeline pipeline_q8_0_wmma_pw;
     vk_pipeline pipeline_q8_0_wmma_pw_wide;
+    vk_pipeline pipeline_q8_0_wmma_hc_pre;
+    vk_pipeline pipeline_bf16_wmma_hc_pre;
     vk_pipeline pipeline_bf16_exp_scan;  // the largest exponent of a BF16 weight, for the f16 route's scale
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
@@ -1950,6 +1955,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<uint64_t> mmv_large_wg_count {};  // mat-vecs the RADV GFX11 rule puts on the four-subgroup workgroup
     std::atomic<uint64_t> mmv_k_rotate_count {};  // float mat-vecs with a rotated K start per workgroup
+    std::atomic<uint64_t> hc_pre_epilogue_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
     std::atomic<uint64_t> control_mix_fusion_count {};
     std::atomic<uint64_t> depth_mix_fusion_count {};

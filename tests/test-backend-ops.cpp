@@ -5234,6 +5234,97 @@ struct test_l2_clip : public test_case {
     }
 };
 
+static size_t count_bit_differences(const float * a, const float * b, size_t n);
+
+// DSV4_HC_PRE read from the gate GEMM's accumulators (the Q8_0 WMMA tile on RADV GFX11)
+struct test_hc_pre_epilogue : public test_case {
+    static constexpr int64_t hc = 4;
+    static constexpr int64_t producer_wave_cols = 64; // up to here the dense tile runs its producer-wave variant instead
+    static constexpr int64_t tile_k = 64, q8_0_tile_min_k = 256;
+    const ggml_type type_w;
+    const int64_t n_embd, n_tokens, n_lo;
+    const bool self_compare, gate_reader;
+    ggml_tensor * candidate = nullptr, * reference = nullptr;
+    bool supported = false;
+
+    test_hc_pre_epilogue(ggml_type type_w, int64_t n_embd, int64_t n_tokens, bool self_compare, bool gate_reader = false,
+                         int64_t n_lo = 256) :
+        type_w(type_w), n_embd(n_embd), n_tokens(n_tokens), n_lo(n_lo), self_compare(self_compare), gate_reader(gate_reader) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_PRE_EPILOGUE"; }
+    std::string vars() override { return VARS_TO_STR6(type_w, n_embd, n_tokens, n_lo, self_compare, gate_reader); }
+    // a BF16 weight takes the f16 route only from a weights buffer
+    bool use_weight_context() override { return type_w == GGML_TYPE_BF16; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return self_compare ? 0.0 : 5e-4; } // as for a Q8_0 MUL_MAT vs CPU
+    double err(const float * a, const float * b, size_t n) override {
+        return self_compare ? (double) count_bit_differences(a, b, n) : nmse(a, b, n);
+    }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return self_compare && strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { candidate }; }
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override {
+        return self_compare ? std::make_pair(candidate, reference) : std::make_pair(nullptr, nullptr);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto read = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_count");
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_pre_epilogue_supported");
+        supported = read && has && has(backend);
+        return read ? read(backend) : 0;
+    }
+    bool expect_fusion() override {
+        const bool k_ok = n_lo % tile_k == 0 && (type_w != GGML_TYPE_Q8_0 || n_lo >= q8_0_tile_min_k);
+        return supported && !gate_reader && n_tokens > producer_wave_cols && k_ok;
+    }
+    bool expect_no_fusion() override { return supported && !expect_fusion(); }
+    int expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
+
+    // the gate reader runs after DSV4_HC_PRE, so only the gate's second reader keeps the pair apart
+    ggml_tensor * build_chain(ggml_context * ctx, ggml_tensor * w, ggml_tensor * lo, ggml_tensor * xn, bool reader) {
+        ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                                                   ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        if (reader && gf) {
+            ggml_build_forward_expand(gf, out);
+            ggml_build_forward_expand(gf, ggml_scale(ctx, gate, 0.5f));
+        }
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, nullptr); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_weights ? ctx_weights : ctx, type_w, n_lo, hc * n_embd);
+        ggml_set_name(w, "w_up");
+        if (ctx_weights) {
+            w->flags &= ~GGML_TENSOR_FLAG_PARAM;
+        }
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo, n_tokens);
+        ggml_set_name(lo, "lo");
+        ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc * n_embd, n_tokens);
+        ggml_set_name(xn, "xn");
+        candidate = build_chain(ctx, w, lo, xn, gate_reader);
+        ggml_set_name(candidate, "candidate");
+        if (!self_compare) {
+            // the epilogue needs a compute node after the absorbed DSV4_HC_PRE
+            ggml_tensor * consumer = ggml_scale(ctx, candidate, 2.0f);
+            ggml_set_name(consumer, "after_hc_pre");
+            return consumer;
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, candidate);
+        }
+        reference = build_chain(ctx, w, lo, xn, true);
+        ggml_set_name(reference, "reference");
+        return reference;
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -21194,6 +21285,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, true, false, false, GGML_TYPE_F32));
     // the ADD operand is the BF16 input itself, added in place
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true, false, GGML_TYPE_F32));
+    // Qwen4-35B-A3B hc gate (2048 channels x 4 streams): a ragged column tile, producer-wave and mat-vec widths stay unfused
+    for (ggml_type type_w : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+        for (int64_t n_tokens : {512, 129, 37, 8}) {
+            test_cases.emplace_back(new test_hc_pre_epilogue(type_w, 2048, n_tokens, false));
+            test_cases.emplace_back(new test_hc_pre_epilogue(type_w, 2048, n_tokens, true));
+        }
+        test_cases.emplace_back(new test_hc_pre_epilogue(type_w, 160, 129, true));
+        test_cases.emplace_back(new test_hc_pre_epilogue(type_w, 2048, 512, false, true));
+        // a K the tile's slabs do not cover keeps the GEMM and the DSV4_HC_PRE apart
+        test_cases.emplace_back(new test_hc_pre_epilogue(type_w, 2048, 129, true, false, type_w == GGML_TYPE_BF16 ? 200 : 224));
+    }
     // Inkling 2 clips of Q (128 x 24 heads), K (128 x 8) and the relative-position queries (16 x 24)
     for (bool with_w : { false, true }) {
         for (bool with_f : { false, true }) {

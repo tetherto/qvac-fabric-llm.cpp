@@ -766,6 +766,8 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             string_to_spv("matmul_q8_0_f16_wmma", "mul_mm_q8_0_wmma.comp", base_dict, fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_pw", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"WMMA_PW", "1"}}), fp16, coopmat, coopmat2, f16acc);
             string_to_spv("matmul_q8_0_f16_wmma_pw_wide", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"WMMA_PW", "1"}, {"WMMA_PW_WIDE", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            string_to_spv("matmul_q8_0_f16_wmma_hc_pre", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"HC_PRE", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            string_to_spv("matmul_bf16_f16_wmma_hc_pre", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"HC_PRE", "1"}, {"DATA_A_BF16", "1"}}), fp16, coopmat, coopmat2, f16acc);
         }
     }
 
