@@ -228,8 +228,9 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
           src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
 
     // M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M (down: 512 inputs, q5_K/q6_K): an 8-token step 17.87 -> 16.95 ms, 6 tokens
-    // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0): 20 tokens 30.24 -> 29.89 ms, 31 tokens
-    // 34.85 -> 32.85, ties from 48 to 512, 16 tokens +0.4%
+    // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0) with 8 simdgroups for its 2048-input
+    // experts (see GGML_METAL_MM_ID_GRP_NSG_LONG_K): 14 tokens 22.3 -> 21.7 ms, 16 tokens 24.2 -> 23.5, ties at 12; from
+    // 8 tokens it loses 4.6% at 8 and 1.5% at 10
     const int64_t min_tokens =
         src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
         src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
