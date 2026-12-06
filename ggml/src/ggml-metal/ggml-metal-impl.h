@@ -1409,6 +1409,23 @@ typedef struct {
 } ggml_metal_kargs_ssm_conv_state;
 
 typedef struct {
+    int32_t  C;     // channels
+    int32_t  n_t;   // new columns (tokens) per sequence
+    int32_t  kw;    // rollback windows written
+    int32_t  off;   // first column of window 0 in the concat [3 state columns, n_t new ones]
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb10;  // new input [n_t, C, n_seqs] strides
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;   // dst [C, n_t, n_seqs] token and seq strides
+    uint64_t nb2;
+    uint64_t nbs1;  // rollback slots [3, K, C, n_seqs] slot, channel and seq strides
+    uint64_t nbs2;
+    uint64_t nbs3;
+} ggml_metal_kargs_ssm_conv_verify;
+
+typedef struct {
     int32_t  hd;    // head size (channels per simdgroup), at most 128
     int32_t  n_q;   // leading heads L2-normalized into dst_q
     int32_t  n_k;   // next heads L2-normalized into dst_k
