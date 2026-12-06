@@ -425,38 +425,52 @@ kernel void kernel_mul_mm_id_map0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    cnt[ide] = n_all;
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // exclusive prefix sum over the counts: the entries of this expert start at bas[ide] -
-    // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
-    // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
-    if (tpitg == 0) {
+    // exclusive prefix sums over the experts of the slice sizes and of the tile counts: the entries of this expert
+    // start at bas[ide] - every slice is padded by one entry for the uniform dummy store of pass 2 - and its tiles
+    // (expert, first entry, valid rows) of kernel_mul_mm_id at its tile offset, in expert order. cnt holds the totals
+    // of the simdgroups
+    {
         const uint32_t NTILE = FC_mul_mm_id_map0_ntile; // NR1 of kernel_mul_mm_id, or NC of the sorted grouped kernel
 
-        uint32_t base = 0;
-        uint32_t tile = 0;
+        const ushort nsgs = (ntg + 31)/32;
+        const ushort sg   = tpitg/32;
+
+        const uint32_t na = n_all + 1;
+        const uint32_t nt = (n_all + NTILE - 1)/NTILE;
+
+        const uint32_t pa = simd_prefix_exclusive_sum(na);
+        const uint32_t pt = simd_prefix_exclusive_sum(nt);
+
+        if (tpitg%32 == 31 || tpitg == ntg - 1) {
+            cnt[sg]        = pa + na;
+            cnt[nsgs + sg] = pt + nt;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint32_t base = pa;
+        uint32_t tile = pt;
+
+        for (ushort s = 0; s < sg; ++s) {
+            base += cnt[s];
+            tile += cnt[nsgs + s];
+        }
+
+        bas[ide] = base;
 
         device uint32_t * tpe_u32 = (device uint32_t *) (htpe);
 
-        for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
-            const uint32_t n = cnt[e];
+        for (uint32_t k = 0; k < n_all; k += NTILE) {
+            tpe_u32[1 + 3*tile    ] = ide;
+            tpe_u32[1 + 3*tile + 1] = base + k;
+            tpe_u32[1 + 3*tile + 2] = n_all - k < NTILE ? n_all - k : NTILE;
 
-            bas[e] = base;
-
-            for (uint32_t k = 0; k < n; k += NTILE) {
-                tpe_u32[1 + 3*tile    ] = e;
-                tpe_u32[1 + 3*tile + 1] = base + k;
-                tpe_u32[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
-
-                tile++;
-            }
-
-            base += n + 1;
+            tile++;
         }
 
-        tpe_u32[0] = tile;
+        if (tpitg == ntg - 1) {
+            tpe_u32[0] = tile;
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
