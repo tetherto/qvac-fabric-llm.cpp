@@ -2001,9 +2001,19 @@ int ggml_metal_op_set_rows(ggml_metal_op_t ctx, int idx) {
 
     nth = std::min(nth, nk0);
 
+    // short rows of a float destination: no idle rows, and several planes of dim 2 a threadgroup (kernel_set_rows_f). the
+    // rollback slots of the conv states (3 values a row, 4 rows a channel) took one threadgroup of 33 threads (12 busy) per
+    // channel and sequence: on an M5 Ultra a Qwen4-35B-A3B MTP verify of 4 sequences spent 17.6 us per write, now 7.4
+    int nz = 1;
+    if (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16) {
+        nrptg = std::min(nrptg, std::max(ne01, 1));
+        nz    = std::max(1, std::min(ne02, 256/(nth*nrptg)));
+    }
+
     ggml_metal_kargs_set_rows args = {
         /*.nk0  =*/ nk0,
         /*.ne01 =*/ ne01,
+        /*.ne02 =*/ ne02,
         /*.nb01 =*/ nb01,
         /*.nb02 =*/ nb02,
         /*.nb03 =*/ nb03,
@@ -2023,7 +2033,7 @@ int ggml_metal_op_set_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nrptg - 1)/nrptg, (ne02 + nz - 1)/nz, ne03, nth, nrptg, nz);
 
     return 1;
 }
@@ -2575,8 +2585,11 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
 
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(n_fuse > 1 ? ctx->node(idx + n_fuse - 1) : op);
 
-    // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
-    const bool use_batched = (ne1 > 1);
+    // Use batched kernel for prefill to reduce threadgroup dispatch overhead. it runs a threadgroup of the tokens per
+    // channel, which for a few tokens is a few threads: on an M5 Ultra (Qwen4-35B-A3B, 8192 channels) an MTP verify of 4
+    // sequences of 4 tokens took 58.5 us, 5.4 on the per-channel kernel; one sequence of 16 tokens 10.1 -> 5.7 us, 64
+    // tokens 14.3 -> 15.5, 512 tokens 66 -> 115
+    const bool use_batched = (ne1 > 16);
 
     if (use_batched) {
         // Determine the smallest power of 2 that's >= ne1, but <= 256

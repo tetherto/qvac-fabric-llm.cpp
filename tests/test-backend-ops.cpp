@@ -19401,6 +19401,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    // the rollback slots of conv states: 3-value rows with one index row for all channels and sequences, which Metal writes
+    // several channels a threadgroup (also when the channels are no multiple of a threadgroup's, or the index rows differ)
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 3, 4, 1, 1 }, { 64, 4 }, 4, false));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 3, 16, 1, 1 }, { 37, 2 }, 3, false));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I64, { 5, 2, 3, 1 }, { 7, 2 }, 2, false));
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -20598,6 +20603,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
     }
+    // verify batches of speculative decoding: a few tokens of one or several sequences (on Metal the per-channel kernel up
+    // to 16 tokens, the batched kernel from 17)
+    for (int64_t n_t : {2, 4, 16, 17}) {
+        for (int64_t n_s : {1, 4}) {
+            test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + n_t, 1536, n_s, 1}, {4, 1536, 1, 1}));
+        }
+    }
     // small ssm_conv cases that fit within grad_nmax, to exercise the finite-difference backward check
     for (int64_t d_conv : {3, 4}) {
         for (int64_t n_t : {1, 6}) {
@@ -21413,6 +21425,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                  GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, n, 4608, {1, 1}, {1, 1}));
         }
+    }
+    // q8_0 on two 8-row src1 tiles (9..16 rows; the per-block kernel on Metal APPLE10) and on three (17..24 rows), with
+    // partial tiles and src0 rows that are no multiple of a threadgroup's tiles; K of an odd number of 32-value blocks
+    // leaves these kernels
+    for (int64_t n : {9, 12, 16, 17, 20, 24, 25, 31}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1000, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4104, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1000, n, 2080, {1, 1}, {1, 1}));
     }
     // few-row MMQ for F8_E4M3 and CUTLASS repacked NVFP4, where enabled: 1-3 column groups, 32-row tiles (6170 rows);
     // canonical NVFP4 must stay on its other paths

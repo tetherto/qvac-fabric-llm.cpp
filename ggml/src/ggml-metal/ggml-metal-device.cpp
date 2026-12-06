@@ -1147,11 +1147,31 @@ static int ggml_metal_halve_to_limit(int n, int64_t limit) {
     return n;
 }
 
+// from APPLE10 on q8_0 runs the per-block kernel at 9..16 src1 rows too, where the generic kernel (dequantized to f32)
+// was faster on an M3 Ultra: on an M5 Ultra the 2048 x 12288 q8_0 projection of Qwen4-35B-A3B at 16 rows 56.6 -> 50.6 us
 static ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind_on(int gpu_family, const ggml_tensor * op, int rt) {
+    if (op->src[0]->type == GGML_TYPE_Q8_0 && gpu_family >= GGML_METAL_MMA_FAMILY_APPLE10) {
+        return GGML_METAL_MMA_KIND_BLK;
+    }
+
     const ggml_metal_mma_kind kind = ggml_metal_mul_mv_mma_kind(op->src[0]->type, rt);
     const bool q4_K_gen = gpu_family >= GGML_METAL_MMA_FAMILY_APPLE10 || op->src[0]->ne[1] < GGML_METAL_MMA_Q4_K_MIN_ROWS;
 
     return kind == GGML_METAL_MMA_KIND_Q4_K && q4_K_gen ? GGML_METAL_MMA_KIND_GEN : kind;
+}
+
+static int64_t ggml_metal_mul_mv_mma_k_step_on(int gpu_family, const ggml_tensor * op, int rt) {
+    return ggml_metal_mul_mv_mma_kind_on(gpu_family, op, rt) == GGML_METAL_MMA_KIND_BLK ?
+        ggml_blck_size(op->src[0]->type) : ggml_metal_mul_mv_mma_k_step(op->src[0]->type, rt);
+}
+
+// q8_0 from APPLE10 on: 17..24 src1 rows as 3 tiles of 8 rows instead of 2 of 16 (32 rows of work): on an M5 Ultra a
+// Qwen4-35B-A3B Q8_0 step of 20 tokens 29.86 -> 28.77 ms, 24 tokens 30.39 -> 29.27
+static int ggml_metal_mul_mv_mma_rt_on(int gpu_family, const ggml_tensor * op) {
+    const int     rt    = ggml_metal_mul_mv_mma_rt(op);
+    const int64_t tiles = (op->src[1]->ne[1] + GGML_METAL_MMA_TILE - 1)/GGML_METAL_MMA_TILE;
+
+    return rt == 2 && tiles == 3 && op->src[0]->type == GGML_TYPE_Q8_0 && gpu_family >= GGML_METAL_MMA_FAMILY_APPLE10 ? 1 : rt;
 }
 
 static bool ggml_metal_mul_mv_mma_has_kind(ggml_type type) {
@@ -1180,14 +1200,13 @@ static size_t ggml_metal_mul_mv_mma_smem(int nsg, int nt, int rt) {
 // fewer src0 rows need more simdgroups per threadgroup (a finer K split) to fill the GPU.
 // the tiles become narrower when the K-slice reduction buffer is too large or when too few threadgroups fill the GPU.
 static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor * op, int gpu_family) {
-    const ggml_type type = op->src[0]->type;
     const int64_t   ne00 = op->src[0]->ne[0];
     const int64_t   ne01 = op->src[0]->ne[1];
 
     ggml_metal_mma_tiling res;
-    res.rt = ggml_metal_mul_mv_mma_rt(op);
+    res.rt = ggml_metal_mul_mv_mma_rt_on(gpu_family, op);
 
-    const int64_t n_steps = ne00/ggml_metal_mul_mv_mma_k_step(type, res.rt);
+    const int64_t n_steps = ne00/ggml_metal_mul_mv_mma_k_step_on(gpu_family, op, res.rt);
 
     int nsg = GGML_METAL_MMA_NSG_MANY_ROWS;
     if (ne01 <= GGML_METAL_MMA_FEW_ROWS) {
