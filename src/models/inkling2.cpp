@@ -198,29 +198,38 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
     return mix_stacks[list] = res;
 }
 
-// attention over the depth: mix the earlier block outputs and cur with learned queries
-ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+llama_model_inkling2::graph::mix_input llama_model_inkling2::graph::build_mix_input(
+        const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur) {
     // [norm(b_n-1), ..., norm(b_0), norm(cur)]
     ggml_tensor * states = mix_stack({cur});
     if (!blocks.empty()) {
         states = ggml_concat(ctx0, mix_stack(blocks), states, 1);
     }
 
+    return {states, ggml_cont(ctx0, ggml_transpose(ctx0, states))};
+}
+
+// attention over the depth: mix the earlier block outputs and cur with learned queries
+ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    return mix(build_mix_input(blocks, cur), query);
+}
+
+ggml_tensor * llama_model_inkling2::graph::mix(const mix_input & input, ggml_tensor * query) {
     // one token needs no copy of the queries
     ggml_tensor * queries = n_tokens == 1 ? query :
         ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
-    ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+    ggml_tensor * scores = ggml_mul_mat(ctx0, input.states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
     // the weighted sum has K = the number of states: with the scores as src0 n_embd is the long dimension, which is
     // faster on GPUs, while the CPU is faster with one mat-vec per token (the states as src0). a partly offloaded
     // model keeps the scores as src0 everywhere, which measured faster than choosing per layer
     if (on_cpu) {
-        return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+        return ggml_mul_mat(ctx0, input.transposed_states, scores);
     }
 
-    ggml_tensor * out = ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+    ggml_tensor * out = ggml_mul_mat(ctx0, scores, input.transposed_states); // [n_queries, n_embd, n_tokens]
     if (query->ne[1] == 1) {
         return ggml_reshape_3d(ctx0, out, n_embd, 1, n_tokens);
     }

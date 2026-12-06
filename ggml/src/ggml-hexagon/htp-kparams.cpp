@@ -433,12 +433,15 @@ static bool htp_kparams_solve_flash_attn(
     kparams->n_head_log2 = 1u << (uint32_t) std::floor(std::log2(n_head));
     kparams->m0 = std::pow(2.0f, -(max_bias) / kparams->n_head_log2);
     kparams->m1 = std::pow(2.0f, -(max_bias / 2.0f) / kparams->n_head_log2);
+    kparams->broadcast_rk3 = init_fastdiv_values(q->ne[3] / k->ne[3]);
+    kparams->broadcast_rv3 = init_fastdiv_values(q->ne[3] / v->ne[3]);
 
     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
         const uint32_t DK_pad = hex_round_up(DK, 64);
         const uint32_t DV_pad = hex_round_up(DV, 64);
+        const bool mask_per_head = mask && mask->ne[2] > 1;
         size_t Br = 0, Bc = 0;
-        int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, DK_pad, DV_pad, neq1, nek1, vtcm_size, n_hvx, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head, fa_team_size);
+        int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, DK_pad, DV_pad, neq1, nek1, vtcm_size, n_hvx, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head, fa_team_size, mask_per_head);
         if (ret == 0) {
             kparams->kernel_type = HTP_FA_KERNEL_HMX;
             if (logit_softcap == 0.0f) {
@@ -454,7 +457,7 @@ static bool htp_kparams_solve_flash_attn(
             kparams->n_hvx               = hmx_fa_runs_threaded(kparams->n_kv_blocks, (size_t) G * neq1, n_hvx) ? n_hvx : 1;
             kparams->u.hmx.g_br          = hex_align_up(G * Br, 32);
             kparams->u.hmx.pipeline      = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? 1 : 0;
-            kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head);
+            kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head, mask_per_head);
             kparams->u.hmx.mask_broadcast = (mask != nullptr && mask->ne[2] == 1) ? 1 : 0;
             kparams->u.hmx.div_G         = init_fastdiv_values(G);
             if (mask) {
@@ -465,10 +468,15 @@ static bool htp_kparams_solve_flash_attn(
         }
     }
 
+    const size_t hvx_kv_blocks = hmx_ceil_div(k->ne[1], FA_HVX_BLOCK_SIZE);
+    if (hvx_kv_blocks > FA_MAX_KV_BLOCKS) {
+        return false;
+    }
+
     kparams->kernel_type = HTP_FA_KERNEL_HVX;
     kparams->Br          = 1;
-    kparams->Bc          = 64;
-    kparams->n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
+    kparams->Bc          = FA_HVX_BLOCK_SIZE;
+    kparams->n_kv_blocks = hvx_kv_blocks;
     kparams->n_hvx       = n_hvx;
 
     const size_t size_q_row_padded = hex_round_up(q->ne[0] * ((q->type == GGML_TYPE_F32) ? 4 : 2), 128);
@@ -488,9 +496,7 @@ static bool htp_kparams_solve_flash_attn(
     kparams->u.hvx.src0_div21        = init_fastdiv_values(q->ne[2] * q->ne[1]);
     kparams->u.hvx.src0_div1         = init_fastdiv_values(q->ne[1]);
     kparams->broadcast_rk2           = init_fastdiv_values(q->ne[2] / k->ne[2]);
-    kparams->broadcast_rk3           = init_fastdiv_values(q->ne[3] / k->ne[3]);
     kparams->broadcast_rv2           = init_fastdiv_values(q->ne[2] / v->ne[2]);
-    kparams->broadcast_rv3           = init_fastdiv_values(q->ne[3] / v->ne[3]);
     if (mask) {
         kparams->src3_div2 = init_fastdiv_values(mask->ne[2]);
         kparams->src3_div3 = init_fastdiv_values(mask->ne[3]);

@@ -2884,6 +2884,34 @@ struct test_get_rows_repeat_overwrite : public test_get_rows_repeat {
     }
 };
 
+struct test_get_rows_repeat_alias : public test_get_rows_repeat {
+    test_get_rows_repeat_alias() : test_get_rows_repeat(1, 128, 8, 13) {}
+
+    std::string vars() override { return test_get_rows_repeat::vars() + ",alias=1"; }
+
+    bool expect_fusion() override { return false; }
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_get_rows_repeat::build_graph(ctx);
+        // REPEAT has finished reading the source when the unfused GET_ROWS runs.
+        out->view_src = out->src[0]->src[0];
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_get_rows_repeat::initialize_tensors(ctx);
+        std::vector<float> scales(m);
+        std::iota(scales.begin(), scales.end(), 1.0f);
+        std::vector<int32_t> indices(r * tokens);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            indices[i] = i % 2 == 0 ? m - 1 : 0;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "in"), scales.data(), 0, scales.size() * sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rows"), indices.data(), 0, indices.size() * sizeof(int32_t));
+    }
+};
+
 struct test_get_rows : public test_case {
     const ggml_type type;
     const int n; // cols
@@ -19076,6 +19104,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_get_rows_repeat(67, 16, 4, 33));
     test_cases.emplace_back(new test_get_rows_repeat_overwrite());
+    test_cases.emplace_back(new test_get_rows_repeat_alias());
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
@@ -22959,6 +22988,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 512, 3, true, true, 8, 10, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
+    // Inkling 2 Mini prefill and a wider GQA group with a per-head mask.
+    for (int nh_kv : {8, 4}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh_kv, {24 / nh_kv, 1}, 1024, 35, true, true, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0, 0, 24));
+    }
 
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

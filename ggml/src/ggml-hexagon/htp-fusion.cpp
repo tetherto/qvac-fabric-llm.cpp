@@ -512,6 +512,10 @@ static bool fuse_repeat_get_rows(const ggml_hexagon_session * sess, htp_opnode &
     if (repeat_src0->ne[0] != repeat_out->ne[0] || repeat_src0->ne[1] != repeat_out->ne[1]) return false;
     if (repeat_src0->type != repeat_out->type) return false;
 
+    // The allocator may reuse the REPEAT input for the GET_ROWS output.
+    // Fusion extends the input's lifetime through the gather.
+    if (htp_tensors_overlap(gr_dst, repeat_src0) || htp_tensors_overlap(gr_dst, gr_src1)) return false;
+
     struct htp_get_rows_kernel_params kparams;
     if (!htp_kparams_solve_repeat_get_rows(sess, repeat_src0, gr_src1, gr_dst, &kparams) || kparams.vtcm_size == 0) return false;
 
