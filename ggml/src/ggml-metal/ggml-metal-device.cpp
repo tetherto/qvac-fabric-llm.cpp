@@ -1837,7 +1837,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_Q5_1;
             } break;
         case GGML_TYPE_Q8_0:
-            {
+            if (ggml_metal_mul_mv_id_q8_0_rows(op)) {
+                // nr0 rows for each of the nsg simdgroups, as the K-split kernels of the other block types
+                suffix = "_rows";
+                nsg = N_SG_Q8_0_ROWS;
+                nr0 = N_R0_Q8_0_ROWS;
+            } else {
                 nsg = N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;

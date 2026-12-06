@@ -57,6 +57,12 @@
 #define N_R0_Q8_0 2
 #define N_SG_Q8_0 4
 
+// kernel_mul_mv_q8_0_f32_rows_impl (short rows): rows per simdgroup, values per lane, and the largest ne00 it takes
+#define N_R0_Q8_0_ROWS 4
+#define N_Q_Q8_0_ROWS  8
+#define N_SG_Q8_0_ROWS 4
+#define GGML_METAL_Q8_0_ROWS_MAX_K 1024
+
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 2
 
@@ -114,6 +120,9 @@
 #define GGML_METAL_MMID_SRT_SHORT_K   512
 #define GGML_METAL_MMID_SRT_MIN_SHORT 6
 #define GGML_METAL_MMID_SRT_MAX   1024
+// q8_0 experts from GGML_METAL_MMID_SRT_MIN_Q8_0 tokens at every K: below it kernel_mul_mv_q8_0_f32_rows_impl and the
+// fused gate/up mat-vec are faster
+#define GGML_METAL_MMID_SRT_MIN_Q8_0 20
 #define GGML_METAL_MMID_SRT_NTILE 16
 #define N_SG_IQ4_NL 2
 

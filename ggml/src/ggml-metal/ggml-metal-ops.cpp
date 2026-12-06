@@ -4425,7 +4425,7 @@ static int ggml_metal_op_mul_mv_id_mul(ggml_metal_op_t ctx, int idx, int n_fuse)
 
     const enum ggml_type t = src0->type;
     const int32_t scale_grouped =
-        !(t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_Q8_0);
+        !(t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || (t == GGML_TYPE_Q8_0 && !ggml_metal_mul_mv_id_q8_0_rows(mm)));
 
     ggml_metal_kargs_mul_mv_id args = {
         /*.nei0          =*/ (int32_t) ids->ne[0],
@@ -4475,8 +4475,7 @@ static int ggml_metal_op_mul_mv_id_mul(ggml_metal_op_t ctx, int idx, int n_fuse)
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-    if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 ||
-            src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_Q8_0) {
+    if (scale_grouped == 0) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((ne01 + nr0 - 1)/nr0), (int) ((_ne1 + nr1 - 1)/nr1), (int) ne123, 32, nsg, 1);
     } else {
         ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((ne01 + nr0*nsg - 1)/(nr0*nsg)), (int) ((_ne1 + nr1 - 1)/nr1), (int) ne123, 32, nsg, 1);
@@ -4955,7 +4954,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         if (op->src[0]->type == GGML_TYPE_F32 ||
             op->src[0]->type == GGML_TYPE_F16 ||
             op->src[0]->type == GGML_TYPE_BF16 ||
-            op->src[0]->type == GGML_TYPE_Q8_0) {
+            (op->src[0]->type == GGML_TYPE_Q8_0 && !ggml_metal_mul_mv_id_q8_0_rows(op))) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/(nr0), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);

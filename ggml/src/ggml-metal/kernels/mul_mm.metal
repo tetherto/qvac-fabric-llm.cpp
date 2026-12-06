@@ -1269,6 +1269,32 @@ struct mmid_mm_q6_K {
     }
 };
 
+// q8_0: x = d*q, the 32 int8 after the half d of a 34-byte block, so the loads are 2-byte ones. a lane's 8 consecutive
+// values 2*kb .. 2*kb + 7 are quant bytes 2*kb .., which with their sign bits flipped are the halves 1024 + 128 + q
+struct mmid_mm_q8_0 {
+    enum { lut = 0 };
+    enum { NS = 1 };
+    enum { C8 = 1 };
+
+    struct raw {
+        half  d;
+        uint2 q;
+    };
+
+    static raw load(device const uchar * row, int ib, short kb) {
+        device const uchar * blk = row + 34*ib;
+        raw r;
+        r.d = *((device const half *) blk);
+        r.q = uint2(mmid_mm_q6_K::ld2x2(blk + 2 + 2*kb), mmid_mm_q6_K::ld2x2(blk + 6 + 2*kb)) ^ 0x80808080;
+        return r;
+    }
+
+    static void decode(thread const raw & r, threadgroup const half2 * tab, short s, thread half4 & lo, thread half4 & hi) {
+        lo = (mmid_mm_bytes_1024(r.q.x) - 1152.0h)*r.d;
+        hi = (mmid_mm_bytes_1024(r.q.y) - 1152.0h)*r.d;
+    }
+};
+
 // iq4_xs: the iq4_nl values with the scale d*(ls - 32) of sub-block j (6 bits in scales_l and scales_h); value i and
 // 16 + i of sub-block j are the low and high nibbles of qs byte 16*j + i
 struct mmid_mm_iq4_xs {
@@ -1498,4 +1524,6 @@ template [[host_name("kernel_mul_mm_id_grp_q5_K_f32")]] kernel mul_mm_id_grp_t k
 template [[host_name("kernel_mul_mm_id_srt_q5_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, true >;
 template [[host_name("kernel_mul_mm_id_grp_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, false>;
 template [[host_name("kernel_mul_mm_id_srt_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, true >;
+template [[host_name("kernel_mul_mm_id_grp_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, false>;
+template [[host_name("kernel_mul_mm_id_srt_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true >;
 #endif // GGML_METAL_HAS_TENSOR

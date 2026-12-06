@@ -1651,6 +1651,14 @@ static bool ggml_metal_fusion_check_mul_mat_add(
 
 // gate + up + SWIGLU: fuse only single-token decode, without storing the matmul outputs.
 // ignore row counts when packing to keep pp and tg node order stable and avoid graph reallocation.
+// a MUL_MAT_ID of several tokens that runs on the mat-vec kernel anyway (none of the batched, few-row MMA or grouped
+// matrix-unit paths of ggml_metal_op_mul_mat_id takes it, on any device) fuses with its pair and GLU as at one token: the
+// MTP verify batches of Qwen4-35B-A3B q8_0 (4 tokens of 8 of 256 experts)
+static bool ggml_metal_fusion_mul_mv_id_glu_tokens_ok(const ggml_tensor * mm) {
+    return !ggml_metal_op_mul_mat_id_use_mm(mm, true) && !ggml_metal_op_mul_mat_id_use_mma(mm) &&
+        !ggml_metal_op_mul_mat_id_use_grp(mm) && !ggml_metal_op_mul_mat_id_use_srt(mm);
+}
+
 static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_metal_fusion_mode mode) {
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
@@ -1687,7 +1695,7 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
         if (mm->op == GGML_OP_MUL_MAT && mm->ne[1] != 1) {
             return false;
         }
-        if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1) {
+        if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1 && !ggml_metal_fusion_mul_mv_id_glu_tokens_ok(mm)) {
             return false;
         }
     }
@@ -1749,6 +1757,10 @@ static bool ggml_metal_fusion_check_mul_mv_glu(
         return false;
     }
 
+    if (up->op == GGML_OP_MUL_MAT_ID && !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
     const int outputs[1] = { node_idxs[idx + 2] };
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
 }
@@ -1807,6 +1819,10 @@ static bool ggml_metal_fusion_check_mul_mv_glu_stacked(
     }
 
     if (mode == GGML_METAL_FUSION_FULL && ggml_metal_fusion_mul_mv_glu_overlaps(glu, gate_up)) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(glu)) {
         return false;
     }
 
