@@ -1213,6 +1213,12 @@ void llama_context::synchronize() {
     sync_pending = false;
     graph_sync_note(t_sync_us, ggml_time_us());
 
+    // the read event went to our synchronized backend, so the source need not wait for it on the device
+    if (layer_inp_read_pending) {
+        cparams.ctx_other->ev_layer_inp_read_recorded = false;
+        layer_inp_read_pending = false;
+    }
+
     // nothing evaluated since the last synchronization: no stats to add
     if (n_queued_tokens == 0) {
         return;
@@ -2471,7 +2477,8 @@ void llama_context::graph_slots_clear() {
 }
 
 llama_context::graph_slot_shape llama_context::graph_slot_shape_of(const llama_ubatch & ubatch, llm_graph_type gtype) const {
-    return { ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq, n_outputs, ubatch.embd != nullptr, gtype };
+    return { ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq, n_outputs, ubatch.embd != nullptr,
+             ubatch.embd_row != nullptr, gtype };
 }
 
 bool llama_context::graph_slot_reserve(const llama_ubatch & ubatch, llm_graph_type gtype) {
@@ -3586,6 +3593,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (inject_backend) {
             ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
             inject_src->ev_layer_inp_read_recorded = true;
+            layer_inp_read_pending = true;
         } else {
             synchronize();
         }
