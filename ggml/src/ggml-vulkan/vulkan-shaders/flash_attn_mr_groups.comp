@@ -1,0 +1,83 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#include "flash_attn_shared.h"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// the mask as pairs of f16: a tensor is only 4-byte aligned in its buffer
+layout (binding = 0) readonly buffer MU {uint data_mu[];};
+layout (binding = 1) writeonly buffer G {int data_g[];};
+
+layout (push_constant) uniform parameter {
+    uint n_groups;    // KV / FA_SHARED_MR_GROUP keys
+    uint rows;        // mask rows per list (the tokens of one multi-row workgroup)
+    uint nem1;        // mask rows
+    uint m_stride2;   // mask row stride in f16 pairs
+    uint list_stride; // ints per list: header, then the groups padded to whole tiles
+} p;
+
+// mask values at or below this are dead, as in the flash attention kernels
+const float MASK_DEAD = -65504.0;
+const uint MAX_SUBGROUPS = 256 / 16;
+const uint MAX_ROWS = FA_SHARED_MR_LIST_ROWS;
+
+shared uint part_sh[MAX_SUBGROUPS];
+
+// the rows' loads are independent, so issue them all before testing
+bool group_live(const uint r0, const uint nrows, const uint g) {
+    bool live = false;
+    [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
+        if (r < nrows) {
+            const uint o = (r0 + r) * p.m_stride2 + g * 2;
+            const vec4 m = vec4(unpackFloat2x16(data_mu[o]), unpackFloat2x16(data_mu[o + 1]));
+            live = live || any(greaterThan(m, vec4(MASK_DEAD)));
+        }
+    }
+    return live;
+}
+
+// For the sparse multi-row flash attention: list b holds, in ascending order, the 4-key groups that any of mask rows
+// b * rows .. + rows - 1 keeps, padded with -1 to whole 16-key tiles; data_g[b * list_stride] is the padded count.
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint b = gl_WorkGroupID.x;
+    const uint r0 = b * p.rows;
+    const uint nrows = r0 < p.nem1 ? min(p.rows, p.nem1 - r0) : 0u;
+    const uint list0 = b * p.list_stride + FA_SHARED_MR_GROUPS_HEADER;
+
+    uint total = 0;
+    for (uint base = 0; base < p.n_groups; base += gl_WorkGroupSize.x) {
+        const uint g = base + tid;
+        const bool live = g < p.n_groups && group_live(r0, nrows, g);
+        const uint incl = subgroupInclusiveAdd(live ? 1u : 0u);
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1) {
+            part_sh[gl_SubgroupID] = incl;
+        }
+        barrier();
+        uint off = total;
+        uint chunk = 0;
+        for (uint s = 0; s < gl_NumSubgroups; ++s) {
+            off += s < gl_SubgroupID ? part_sh[s] : 0u;
+            chunk += part_sh[s];
+        }
+        if (live) {
+            data_g[list0 + off + incl - 1] = int(g);
+        }
+        total += chunk;
+        barrier();
+    }
+
+    const uint padded = (total + FA_SHARED_MR_GROUPS_PER_TILE - 1) / FA_SHARED_MR_GROUPS_PER_TILE * FA_SHARED_MR_GROUPS_PER_TILE;
+    if (total + tid < padded) {
+        data_g[list0 + total + tid] = -1;
+    }
+    if (tid == 0) {
+        data_g[b * p.list_stride] = int(padded);
+    }
+}

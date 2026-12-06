@@ -94,7 +94,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         // nothing about M. Nothing pads A out to a whole BM tile, so the last
         // tile must still be bounded or this vector load runs past the tensor.
         if (!bounds_check || idx_m < p.M) {
-            FLOAT_TYPEV4 aa = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_a[idx]));
+            FLOAT_TYPEV4 aa = FLOAT_TYPEV4(A_TO_FLOAT_TYPE(data_a[idx]));
             store_a(col, k_pair,     aa.xy);
             store_a(col, k_pair + 1, aa.zw);
         } else {
@@ -106,10 +106,10 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #endif
     const uint idx = pos_a + col * p.stride_a + row * 2;
     if (idx_m < p.M && block + row * 2 + 1 < end_k) {
-        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]),
-                                       TO_FLOAT_TYPE(data_a_scalar[idx + 1])));
+        store_a(col, row, FLOAT_TYPEV2(A_TO_FLOAT_TYPE(data_a_scalar[idx]),
+                                       A_TO_FLOAT_TYPE(data_a_scalar[idx + 1])));
     } else if (idx_m < p.M && block + row * 2 < end_k) {
-        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]), 0.0f));
+        store_a(col, row, FLOAT_TYPEV2(A_TO_FLOAT_TYPE(data_a_scalar[idx]), 0.0f));
     } else {
         store_a(col, row, FLOAT_TYPEV2(0.0f));
     }

@@ -1242,8 +1242,8 @@ static bool check_fused_encoder() {
 }
 
 static bool extraction_enabled(const llama_context * ctx) {
-    const std::vector<bool> & layers = ctx->get_cparams().embeddings_layer_inp;
-    return std::find(layers.begin(), layers.end(), true) != layers.end();
+    const auto & layers = ctx->get_cparams().embeddings_layer_inp;
+    return std::any_of(layers.begin(), layers.end(), [](llama_layer_input l) { return l != LLAMA_LAYER_INPUT_NONE; });
 }
 
 static bool spec_init_rejects(common_params_speculative & params) {
@@ -2054,6 +2054,49 @@ static bool check_causal_block_boundary(case_type kind) {
     return true;
 }
 
+static constexpr int32_t ABSORB_BLOCK_ROUNDS = 4;
+
+// rounds of an N_BLOCK-row absorb of device rows and an N_BLOCK-token draft block, as in a server decode step;
+// returns the draft context's graph reuses, -1 on failure
+static int32_t absorb_block_reuses(llama_model * tgt, llama_model * dft) {
+    block_run run(block_params(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, 1), tgt, dft, nullptr, true);
+    if (!run.spec || !llama_supports_embd_row(run.draft.get())) {
+        return -1;
+    }
+    block_prompts prompts = { {} };
+    block_outputs outputs;
+    for (int32_t round = 0; round < ABSORB_BLOCK_ROUNDS; ++round) {
+        const llama_pos from = (llama_pos) prompts[0].size();
+        prompts[0].insert(prompts[0].end(), N_BLOCK, PROMPT_TOKEN);
+        // the previous round's block rows make way for the absorbed rows
+        if (!llama_memory_seq_rm(llama_get_memory(run.draft.get()), 0, from, -1) || !run.inject(prompts, 0, from)) {
+            return -1;
+        }
+        outputs.clear();
+        run.propose(prompts, outputs);
+        if ((int32_t) outputs[0].tokens.size() != run.n_drafts) {
+            return -1;
+        }
+    }
+    return llama_perf_context(run.draft.get()).n_reused;
+}
+
+// the absorb and the block share their token count and outputs, but not their graph inputs
+static bool check_absorb_block_slots() {
+    block_models models(case_type::wide_selector);
+    if (!models.target || !models.draft) {
+        return false;
+    }
+    const int32_t n_reused = absorb_block_reuses(models.target.get(), models.draft.get());
+    const int32_t expected = 2 * (ABSORB_BLOCK_ROUNDS - 1);
+    if (n_reused < expected) {
+        fprintf(stderr, "draft graphs reused %d times in %d absorb and block rounds, expected at least %d\n", n_reused,
+                ABSORB_BLOCK_ROUNDS, expected);
+        return false;
+    }
+    return true;
+}
+
 static bool check_width_capacity(bool explicit_width) {
     block_models models(case_type::wide_selector);
     if (!models.target || !models.draft) {
@@ -2254,6 +2297,8 @@ static int check_regressions(const char * name) {
           "both causal selector blocks match aligned proposals at a five-row physical boundary" },
         { "causal-conv", [] { return check_causal_block_boundary(case_type::causal_conv); },
           "both causal conv-only blocks match aligned proposals at a five-row physical boundary" },
+        { "absorb-block-slots", check_absorb_block_slots,
+          "a device-row absorb and a draft block of the same width reuse a graph slot each after the first round" },
     };
     int failures = 0;
     for (const auto & test : tests) {

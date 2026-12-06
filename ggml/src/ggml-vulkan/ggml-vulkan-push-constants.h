@@ -26,6 +26,7 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    int32_t a_exp; // BF16 A read as f16: A is scaled by 2^a_exp and the result by 2^-a_exp
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -713,6 +714,12 @@ struct vk_op_rope_push_constants {
 
 static_assert(sizeof(vk_op_rope_push_constants) <= 128, "sizeof(vk_op_rope_push_constants) must be <= 128");
 
+// the gated short-row norm with a sigmoid gate (rms_norm_small.comp SIGMOID_GATE): z's element strides
+struct vk_op_rms_norm_sigmoid_gate_push_constants {
+    vk_op_binary_push_constants bin;
+    uint32_t gate_nb1, gate_nb2, gate_nb3;
+};
+
 struct vk_op_rms_norm_mul_rope_push_constants {
     vk_op_binary_push_constants bin;
     vk_op_rope_push_constants rope;
@@ -1359,6 +1366,14 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t nbm2;
     uint32_t nbm3;
     uint32_t n_kv_max;
+};
+
+struct vk_op_flash_attn_mr_groups_push_constants {
+    uint32_t n_groups;
+    uint32_t rows;
+    uint32_t nem1;
+    uint32_t m_stride2;
+    uint32_t list_stride;
 };
 
 struct vk_op_flash_attn_kv_rows_blocks_push_constants {

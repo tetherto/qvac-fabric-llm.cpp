@@ -463,6 +463,7 @@ static constexpr uint32_t FA_FLAG_BIAS_OPT     = FA_SHARED_FLAG_BIAS_OPT; // mul
 static constexpr uint32_t FA_FLAG_MERGED       = 524288; // host only: select the cm1 module that packs GQA tokens
 static constexpr uint32_t FA_FLAG_WPF          = 1048576; // host only: select the wave-per-query-tile prefill module
 static constexpr uint32_t FA_FLAG_WPF_GATE     = FA_FLAG_WPF << 1;
+static constexpr uint32_t FA_FLAG_MR_GROUPS    = FA_SHARED_FLAG_MR_GROUPS; // multi-row: binding 7 lists the kept 4-key groups
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -1063,7 +1064,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f16acc;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
     vk_pipeline pipeline_q8_0_wmma_pw;
+    vk_pipeline pipeline_q8_0_wmma_pw_wide;
     vk_pipeline pipeline_q8_0_wmma_qclip;
+    vk_pipeline pipeline_q8_0_wmma_hc_pre;
+    vk_pipeline pipeline_bf16_wmma_hc_pre;
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
     // MUL_MAT on TBQ3_0/TBQ4_0 when n > mul_mat_vec_max_cols. Indexed as
@@ -1148,6 +1152,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_hc_post_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_mul_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
@@ -1156,6 +1161,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_small_f32;          // one subgroup per row, ne00 <= 256
     vk_pipeline pipeline_rms_norm_mul_small_f32;
     vk_pipeline pipeline_rms_norm_mul_mul_small_f32;  // + second multiplier (gated norm)
+    vk_pipeline pipeline_rms_norm_mul_mul_sigmoid_small_f32;  // gated norm, gate = sigmoid(z) applied on load
     vk_pipeline pipeline_rms_norm_scale_small_f32;    // + SCALE (the GDN q/k l2 norm)
     vk_pipeline pipeline_rms_norm_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
@@ -1384,6 +1390,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
     vk_pipeline pipeline_fa_kv_rows_blocks;
+    vk_pipeline pipeline_fa_mr_groups;
     vk_pipeline pipeline_fa_kv_rows_gather_f16;
     bool fa_sparse_compact_use_subgroups;
 
@@ -1526,6 +1533,9 @@ struct vk_mat_mat_qjl_push_constants {
 #define MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN 0x10
 
 #define MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN 0x20
+
+// not a fusion: the float mat-vec rotates its K loop start per workgroup (see K_ROTATE in mul_mat_vec.comp)
+#define MAT_VEC_FUSION_FLAGS_K_ROTATE 0x40
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1926,6 +1936,7 @@ struct ggml_backend_vk_context {
     vk_fa_scratch_gate fa_dequant_gate; // the K/V scratch alone
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     bool fa_wpf_far_steps = true;
+    bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
@@ -1993,6 +2004,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_post_rms_norm {};
+    bool fused_sigmoid_gated_norm {};
     bool fused_situ {};
     bool fused_row_trim {};
     bool fused_mmid_situ {};
@@ -2009,7 +2022,9 @@ struct ggml_backend_vk_context {
     struct ssm_conv_direct_match {
         const ggml_tensor * concat;
         const ggml_tensor * state;   // [ncs, C, S], contiguous
-        const ggml_tensor * x;       // x^T's storage: [C, T, S], contiguous
+        const ggml_tensor * x;       // x^T's storage, holding x [C, T, S] with rows of at least C channels
+        uint32_t x_nb1;              // x token stride, bytes
+        uint32_t x_nb2;              // x sequence stride, bytes
         const ggml_tensor * kern;    // [ncs + 1, C]
         ggml_tensor * out;           // the SILU node
         int conv_idx;
@@ -2053,8 +2068,13 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> gate_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
+    std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
+    std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
+    std::atomic<uint64_t> mmv_large_wg_count {};  // mat-vecs the RADV GFX11 rule puts on the four-subgroup workgroup
+    std::atomic<uint64_t> mmv_k_rotate_count {};  // float mat-vecs with a rotated K start per workgroup
     std::atomic<bool> qclip_epilogue_enabled {};
     std::atomic<uint64_t> qclip_epilogue_count {};
+    std::atomic<uint64_t> hc_pre_epilogue_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
     std::atomic<uint64_t> mul_mat_row_trim_fusion_count {};
     std::atomic<uint64_t> control_mix_fusion_count {};
@@ -2085,6 +2105,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmid_situ_f16_count {};
     std::atomic<uint64_t> mmid_expert_scale_fusion_count {};
     std::atomic<uint64_t> mmid_prefetch_count {};
+    std::atomic<uint64_t> mmid_prefetch_q4_k_wide_count {};  // Q4_K expert GEMMs on the 128x32 register-prefetch tile
     std::atomic<uint64_t> mmid_wmma_count {};
     std::atomic<uint64_t> mmid_wmma_mul_count {};
     std::atomic<uint64_t> mmid_bucket_dispatch_count {}, mmid_bucket_build_count {}, mmid_bucket_reuse_count {};
@@ -2097,6 +2118,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_bias_fold_count {};
     std::atomic<uint64_t> fa_bias_fold_fallback_count {};
     std::atomic<uint64_t> fa_mr_bias_count {};
+    std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> fa_wpf_count {};
     std::atomic<uint64_t> fa_summary_compute_count {}, fa_summary_reuse_count {};
 #ifdef GGML_VULKAN_TEST_HOOKS
@@ -2133,6 +2155,8 @@ struct ggml_backend_vk_buffer_context {
     // BF16 copies of F32 weights in this buffer, keyed by (offset, size); null when the values do not all fit BF16
     std::mutex bf16_copies_mutex;
     std::map<std::pair<size_t, size_t>, vk_buffer> bf16_copies;
+    // the f16 scale exponent of BF16 weights in this buffer, keyed by (offset, size); empty when f16 cannot hold them
+    std::map<std::pair<size_t, size_t>, std::optional<int32_t>> bf16_f16_exps;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),

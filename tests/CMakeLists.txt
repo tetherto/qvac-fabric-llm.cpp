@@ -328,6 +328,7 @@ llama_test(test-llama-archs NAME test-q8-src1-prec ARGS --q8-src1-prec)
 if (NOT GGML_WEBGPU)
     llama_test(test-llama-archs NAME test-qsa-unified-multiseq ARGS --qsa-unified-multiseq --seed 1)
 endif()
+llama_test(test-llama-archs NAME test-qwen4-layer-capture LABEL behavior ARGS --qwen4-capture)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -452,6 +453,12 @@ llama_test_cmd(python3
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
+)
+llama_test_cmd(python3
+    NAME test-conversion-vocab
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_conversion_vocab.py -v
 )
 llama_test_cmd(python3
     NAME test-kv-cache-scales

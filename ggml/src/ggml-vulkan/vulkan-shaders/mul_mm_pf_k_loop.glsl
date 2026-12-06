@@ -39,12 +39,14 @@
 #define A_LANE(l) (XL_IDX_BASE ? a_lane0 + a_lane_off(0, (l)) : a_lane[(l) / loadstride_a])
 #define A_SIDX(l) (XL_IDX_BASE ? a_sidx0 + a_shmem_index((l), 0) : a_sidx[(l) / loadstride_a])
 #define B_SIDX(l) (XL_IDX_BASE ? b_sidx0 + (l) * SHMEM_STRIDE : b_sidx[(l) / loadstride_b])
+// a tile narrower than one B load pass leaves the lanes past BN idle
+#define PF_B_COLUMN_OK(l) (BN % loadstride_b == 0 || loadc_b + (l) < BN)
 #define PF_FETCH() \
     [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) { fetch_a(pos_a, loadr_a, loadc_a + l, A_LANE(l), a_raw[l / loadstride_a]); } \
-    [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) { fetch_b(pos_b, loadr_b, B_FETCH_ARG(l), b_raw[l / loadstride_b]); }
+    [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) { if (PF_B_COLUMN_OK(l)) { fetch_b(pos_b, loadr_b, B_FETCH_ARG(l), b_raw[l / loadstride_b]); } }
 #define PF_STORE() \
     [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) { store_a_raw(pos_a, loadr_a, loadc_a + l, A_SIDX(l), a_raw[l / loadstride_a]); } \
-    [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) { store_b_raw(B_SIDX(l), b_raw[l / loadstride_b]); }
+    [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) { if (PF_B_COLUMN_OK(l)) { store_b_raw(B_SIDX(l), b_raw[l / loadstride_b]); } }
     a_fetch_all = true;
     PF_FETCH()
     a_fetch_all = false;

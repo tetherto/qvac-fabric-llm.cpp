@@ -167,7 +167,7 @@ struct llama_context {
     bool set_coreml_model(const char * directory, int32_t max_inflight);
     bool set_coreml_ffn(const llama_coreml_ffn_params * params, char * error, size_t error_size);
     void set_embeddings_nextn(bool value, bool masked);
-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
     void set_embeddings_layer_inp_dev(bool value);
     void set_embeddings_layer_inp_pos_min(llama_seq_id seq_id, llama_pos pos_min);
 
@@ -568,11 +568,13 @@ private:
         uint32_t n_seqs_unq = 0;
         uint32_t n_outputs  = 0;
         bool     embd       = false;
+        bool     embd_row   = false; // rows of ctx_other's layer input device buffer, a draft absorb
         llm_graph_type gtype = LLM_GRAPH_TYPE_DEFAULT;
 
         bool operator==(const graph_slot_shape & other) const {
             return n_tokens == other.n_tokens && n_seqs == other.n_seqs && n_seqs_unq == other.n_seqs_unq &&
-                   n_outputs == other.n_outputs && embd == other.embd && gtype == other.gtype;
+                   n_outputs == other.n_outputs && embd == other.embd && embd_row == other.embd_row &&
+                   gtype == other.gtype;
         }
     };
 
@@ -710,6 +712,9 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+
+    // reader side: this context recorded ctx_other's read event since its last synchronize
+    bool layer_inp_read_pending = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

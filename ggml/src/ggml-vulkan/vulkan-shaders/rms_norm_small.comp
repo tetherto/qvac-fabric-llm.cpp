@@ -26,6 +26,15 @@ layout (constant_id = 3) const bool do_post_scale = false;
 
 layout (binding = 3) readonly buffer C {float data_c[];};
 
+#if SIGMOID_GATE
+// the gated norm's gate is sigmoid(z): binding 3 holds z, read with its own element strides, and the op_sigmoid of
+// unary.comp is applied on the load, rounded to f32 as the separate SIGMOID stored it
+float sigmoid_gate(uint i) {
+    const float z = data_c[i];
+    return 1.0f / (1.0f + exp(-z));
+}
+#endif
+
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
@@ -44,6 +53,9 @@ void main() {
         const uint b_offset = src1_idx(0, row, channel, samp) + get_boffset();
         const uint d_row    = ((samp*p.ne02 + channel)*p.ne01 + row)*ncols;
         const uint d_offset = d_row + get_doffset();
+#if SIGMOID_GATE
+        const uint gate_row = samp*p.gate_nb3 + channel*p.gate_nb2 + row*p.gate_nb1;
+#endif
 
         FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
         for (uint col = lane; col < ncols; col += sgsize) {
@@ -59,7 +71,11 @@ void main() {
             for (uint col = lane; col < ncols; col += sgsize) {
                 const FLOAT_TYPE g = FLOAT_TYPE(data_b[b_offset + (ncols > p.ne10 ? fastmod(col, p.ne10) : col)]);
                 const FLOAT_TYPE y = scale * FLOAT_TYPE(data_a[a_offset + col]) * g;
+#if SIGMOID_GATE
+                data_d[d_offset + col] = D_TYPE(y * FLOAT_TYPE(sigmoid_gate(gate_row + col)));
+#else
                 data_d[d_offset + col] = D_TYPE(y * FLOAT_TYPE(data_c[d_row + col]));
+#endif
             }
         } else if (do_multiply) {
             if (ncols > p.ne10) {
