@@ -110,6 +110,61 @@ kernel void kernel_ssm_conv_state_f32(
     so[2] = v[3];
 }
 
+// the conv of a verify batch, d_conv = 4 (CONCAT + SET_ROWS + SSM_CONV + SILU): n_t new columns x after the 3 state
+// columns s, y_t = silu(w . [s|x][t .. t + 3]), and the rollback windows [s|x][off + i .. off + i + 2] go to the slots
+// ids[i] of the conv state cache. one thread per channel and sequence reads its state before it writes a slot, so the
+// state may be slot 0 of its own cache row
+kernel void kernel_ssm_conv_verify_f32(
+        constant ggml_metal_kargs_ssm_conv_verify & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device const char * src3,
+        device       char * dst,
+        device       char * dst_s,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int c  = tgpig.x*ntg.x + tpitg;
+    const int is = tgpig.y;
+
+    if (c >= args.C) {
+        return;
+    }
+
+    device const float * s = (device const float *) (src0 + c*args.nb01 + is*args.nb02);
+    device const char  * x = src1 + c*args.nb11 + is*args.nb12;
+
+    const float s0 = s[0];
+    const float s1 = s[1];
+    const float s2 = s[2];
+
+    const float4 w = ((device const float4 *) src2)[c];
+
+    device char * y = dst + c*sizeof(float) + is*args.nb2;
+
+    float a = s0;
+    float b = s1;
+    float d = s2;
+    for (int t = 0; t < args.n_t; ++t) {
+        const float e = *(device const float *) (x + t*args.nb10);
+        const float v = dot(float4(a, b, d, e), w);
+        *(device float *) (y + t*args.nb1) = v/(1.0f + exp(-v));
+        a = b;
+        b = d;
+        d = e;
+    }
+
+    device char * so = dst_s + c*args.nbs2 + is*args.nbs3;
+    for (int i = 0; i < args.kw; ++i) {
+        device float * row = (device float *) (so + (int64_t) ((device const int32_t *) src3)[i]*args.nbs1);
+        for (int k = 0; k < 3; ++k) {
+            const int j = args.off + i + k;
+            row[k] = j == 0 ? s0 : j == 1 ? s1 : j == 2 ? s2 : *(device const float *) (x + (j - 3)*args.nb10);
+        }
+    }
+}
+
 // kernel_ssm_conv_state_f32 with the residual of the new input and a scale instead of the silu: y = scale*(x + w . window) + bias,
 // plus a second residual (the trailing ADD) when ADD is set
 template<bool ADD>

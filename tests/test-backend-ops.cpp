@@ -8438,6 +8438,119 @@ struct test_ssm_conv_state : public test_case {
     }
 };
 
+// the conv of a speculative verify batch as build_conv_state_store builds it with rollback slots (Metal CONCAT +
+// SET_ROWS + SSM_CONV + SILU): the windows of the concat go to the slots of a [3*C, cells*K] cache, slot k of cell c in
+// row k*cells + c. the graph has the order the Metal graph optimize gives the model graphs (the concat and the SET_ROWS
+// next to the conv, see test-metal-graph-optimize), which the compare here does not run
+struct test_ssm_conv_verify : public test_case {
+    const int64_t channels, n_t, n_s, K;
+    const bool inplace;
+    const bool extra_reader; // a whole-concat reader: no fusion
+
+    mutable bool has_fusion_label = false;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_VERIFY";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(channels, n_t, n_s, K, inplace, extra_reader);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, "CONCAT+SET_ROWS+SSM_CONV+UNARY");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion()    override { return has_fusion_label && !extra_reader; }
+    bool expect_no_fusion() override { return has_fusion_label &&  extra_reader; }
+
+    test_ssm_conv_verify(int64_t channels = 64, int64_t n_t = 4, int64_t n_s = 1, int64_t K = 4, bool inplace = false, bool extra_reader = false)
+        : channels(channels), n_t(n_t), n_s(n_s), K(K), inplace(inplace), extra_reader(extra_reader) {}
+
+    // the windows overlap and the slot rows are strided: only the tensors that own their data
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src == nullptr && t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const int64_t C      = channels;
+        const int64_t cells  = n_s + 1;
+        const int64_t head   = 1;
+        const int64_t Kw     = std::min(n_t, K);
+        const size_t  row    = ggml_row_size(GGML_TYPE_F32, 3*C);
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*C, cells*K);
+        ggml_set_name(cache, "cache");
+
+        ggml_tensor * state;
+        if (inplace) {
+            // slot 0 of the cells of the batch, read in place
+            state = ggml_reshape_3d(ctx, ggml_view_2d(ctx, cache, 3*C, n_s, row, head*row), 3, C, n_s);
+        } else {
+            state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, C, n_s);
+            ggml_set_name(state, "state");
+        }
+        ggml_tensor * x_src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_t, n_s);
+        ggml_set_name(x_src, "x_src");
+        ggml_tensor * x    = ggml_scale(ctx, x_src, 0.5f);
+        ggml_tensor * kern = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+        ggml_set_name(kern, "kernel");
+
+        // slot order {K-1, ..., 0}, its tail {Kw-1, ..., 0} for the windows from column n_t - (Kw - 1)
+        ggml_tensor * rev = ggml_cast(ctx, ggml_scale_bias(ctx, ggml_arange(ctx, 0.0f, (float) K, 1.0f), -1.0f, (float) (K - 1)), GGML_TYPE_I32);
+        ggml_tensor * order = ggml_view_1d(ctx, rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+
+        // the gather of the ssm states that the model graphs build between the SET_ROWS and the conv
+        ggml_tensor * other_src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_set_name(other_src, "other_src");
+        ggml_tensor * other = ggml_scale(ctx, other_src, 2.0f);
+        if (gf) {
+            ggml_build_forward_expand(gf, x);
+            ggml_build_forward_expand(gf, order);
+            ggml_build_forward_expand(gf, other);
+        }
+
+        ggml_tensor * cc    = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+        ggml_tensor * win   = ggml_view_4d(ctx, cc, 3, Kw, C, n_s, ggml_element_size(cc), cc->nb[1], cc->nb[2],
+                ggml_row_size(cc->type, n_t - (Kw - 1)));
+        ggml_tensor * slots = ggml_view_4d(ctx, cache, 3, K, C, n_s, cells*row, ggml_row_size(GGML_TYPE_F32, 3), row, head*row);
+        ggml_tensor * sr    = ggml_set_rows(ctx, slots, win, order);
+        if (gf) {
+            ggml_build_forward_expand(gf, sr);
+        }
+        verify.push_back(sr);
+
+        ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, cc, kern));
+        ggml_set_name(out, "out");
+        if (gf) {
+            ggml_build_forward_expand(gf, out);
+        }
+        verify.push_back(out);
+
+        ggml_tensor * res = ggml_add(ctx, ggml_sum(ctx, other), ggml_sum(ctx, out));
+        if (extra_reader) {
+            ggml_tensor * whole = ggml_scale(ctx, cc, 2.0f);
+            ggml_set_name(whole, "whole");
+            verify.push_back(whole);
+            return ggml_add(ctx, res, ggml_sum(ctx, whole));
+        }
+        return res;
+    }
+};
+
 struct test_gated_delta_net : public test_case {
     const ggml_type type;
 
@@ -23725,6 +23838,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_gdn_gates(8, 128, 16, 1, false, false, true, 1)); // the chunked kernel: no fusion
     test_cases.emplace_back(new test_gdn_gates(32, 128, 8, 1, true, false, true, 1));
+
+    // the conv of a verify batch with its rollback slot writes (Metal CONCAT + SET_ROWS + SSM_CONV + SILU): MTP of 4
+    // sequences (8192 = Qwen4-35B-A3B channels), one sequence read in place, DFlash2 blocks, fewer windows than slots
+    test_cases.emplace_back(new test_ssm_conv_verify(8192, 4, 4, 4));
+    test_cases.emplace_back(new test_ssm_conv_verify(8192, 4, 1, 4, true));
+    test_cases.emplace_back(new test_ssm_conv_verify(130, 16, 1, 16, true));
+    test_cases.emplace_back(new test_ssm_conv_verify(130, 8, 2, 16));
+    test_cases.emplace_back(new test_ssm_conv_verify(130, 2, 3, 4));
+    test_cases.emplace_back(new test_ssm_conv_verify(130, 4, 2, 4, true));
+    test_cases.emplace_back(new test_ssm_conv_verify(130, 4, 1, 4, false, true)); // another concat reader: no fusion
 
     // the decode conv step with its state copy (Metal CONCAT + CPY + SSM_CONV + SILU); 10240 = Qwen3.5 27B channels
     for (bool inplace : {false, true}) {

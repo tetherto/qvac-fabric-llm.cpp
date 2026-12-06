@@ -822,6 +822,63 @@ static int ggml_metal_op_ssm_conv_state(ggml_metal_op_t ctx, int idx, int n_fuse
     return n_fuse;
 }
 
+// CONCAT + SET_ROWS + SSM_CONV + UNARY(silu), see GGML_METAL_FUSION_SSM_CONV_VERIFY
+static int ggml_metal_op_ssm_conv_verify(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
+
+    const ggml_tensor * cc   = ctx->node(idx);
+    const ggml_tensor * sr   = ctx->node(idx + 1);
+    const ggml_tensor * conv = ctx->node(idx + 2);
+    const ggml_tensor * un   = ctx->node(idx + 3);
+
+    const ggml_tensor * st  = cc->src[0];
+    const ggml_tensor * x   = cc->src[1];
+    const ggml_tensor * win = sr->src[0];
+
+    const int32_t C      = (int32_t) st->ne[1];
+    const int32_t n_seqs = (int32_t) st->ne[2];
+
+    ggml_metal_kargs_ssm_conv_verify args = {
+        /*.C    =*/ C,
+        /*.n_t  =*/ (int32_t) x->ne[0],
+        /*.kw   =*/ (int32_t) win->ne[1],
+        /*.off  =*/ (int32_t) (win->view_offs/sizeof(float)),
+        /*.nb01 =*/ st->nb[1],
+        /*.nb02 =*/ st->nb[2],
+        /*.nb10 =*/ x->nb[0],
+        /*.nb11 =*/ x->nb[1],
+        /*.nb12 =*/ x->nb[2],
+        /*.nb1  =*/ un->nb[1],
+        /*.nb2  =*/ un->nb[2],
+        /*.nbs1 =*/ sr->nb[1],
+        /*.nbs2 =*/ sr->nb[2],
+        /*.nbs3 =*/ sr->nb[3],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_verify(lib);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(st),           1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),            2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(conv->src[1]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr->src[1]),   4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(un),           5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr),           6);
+
+    const int nth = 128;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (C + nth - 1)/nth, n_seqs, 1, nth, 1, 1);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: CONCAT + SET_ROWS + SSM_CONV + UNARY\n", __func__);
+    }
+
+    return n_fuse;
+}
+
 // CONCAT + CPY + SSM_CONV + ADD + SCALE, see GGML_METAL_FUSION_SSM_CONV_STATE_RESID
 static int ggml_metal_op_ssm_conv_state_resid(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_metal_library_t lib = ctx->lib;
@@ -1046,6 +1103,11 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
 
             return ggml_metal_op_ssm_conv_state_resid(ctx, idx, n);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SSM_CONV_VERIFY) {
+            ctx->count_fusions(fusion);
+
+            return ggml_metal_op_ssm_conv_verify(ctx, idx, n);
         }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DEPTH_MIX) {
             ctx->count_fusions(fusion);

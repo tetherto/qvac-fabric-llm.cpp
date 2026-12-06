@@ -63,6 +63,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_DEPTH_MIX,       // [RMS_NORM] [CONCAT] [REPEAT] MUL_MAT + SOFT_MAX + CONT + MUL_MAT [+ CONT] (Inkling 2's depth mix)
     GGML_METAL_FUSION_LOOP_CTRL,       // CONCAT + RMS_NORM + MUL_MAT x 3 + UNARY(tanh) x 2 + MUL x 2 + SUB + ADD (Inkling 2 loop controller)
     GGML_METAL_FUSION_HC_POST_GATE,    // UNARY(sigmoid) + SCALE + DSV4_HC_POST (the scatter weights activated in the combine)
+    GGML_METAL_FUSION_SSM_CONV_VERIFY, // CONCAT + SET_ROWS + SSM_CONV + UNARY(silu) (the conv of a verify batch with its rollback slot writes)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
@@ -75,7 +76,8 @@ ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * f
 // identifier of the idx-th table entry (same indexing as the fusion info counters)
 ggml_metal_fusion_id ggml_metal_fusion_id_at(int idx);
 
-// move the state copy of each decode short conv next to its SSM_CONV, so GGML_METAL_FUSION_SSM_CONV_STATE_RESID matches
+// move the state copy of each decode short conv next to its SSM_CONV, so GGML_METAL_FUSION_SSM_CONV_STATE_RESID matches,
+// and the concat and the rollback slot writes of each verify conv, so GGML_METAL_FUSION_SSM_CONV_VERIFY matches
 void ggml_metal_fusion_sink_conv_copies(struct ggml_cgraph * gf);
 
 // apply any alloc-dependencies required by the fused kernels during graph optimize
