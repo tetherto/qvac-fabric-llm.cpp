@@ -1042,6 +1042,12 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+// the post weight of a lane: as stored, or activated from the raw weight with the arithmetic of the SIGMOID and SCALE
+// kernels it replaces
+static inline float dsv4_hc_post_weight(constant ggml_metal_kargs_dsv4_hc_post & args, float w) {
+    return args.act ? args.ps*(1 / (1 + exp(-w))) + args.pb : w;
+}
+
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
@@ -1059,7 +1065,7 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
 
     float post_lane = 0.0f;
     if (tiisg < hc) {
-        post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        post_lane = dsv4_hc_post_weight(args, *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1));
     }
 
     float post_reg[hc];
@@ -1097,7 +1103,7 @@ kernel void kernel_dsv4_hc_post_f32(
 
     float coeff_lane = 0.0f;
     if (tiisg < hc) {
-        coeff_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        coeff_lane = dsv4_hc_post_weight(args, *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1));
     } else if (tiisg < hc + hc*hc) {
         const ushort idx  = tiisg - hc;
         const ushort idst = idx & 3;

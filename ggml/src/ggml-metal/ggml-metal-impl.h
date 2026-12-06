@@ -140,6 +140,10 @@
 #define FC_SUM_ROWS                    1400
 #define FC_UPSCALE                     1500
 #define FC_GATED_DELTA_NET             1600
+
+// tokens from which a gated delta net of 128-wide heads may run on the chunked kernel_gated_delta_net_mlx_c8; below it
+// the sequential kernel runs, which also takes the raw gates (GGML_METAL_FUSION_GDN_GATES)
+#define GGML_METAL_GDN_C8_MIN_TOKENS 16
 #define FC_NORM                        1700
 #define FC_TOPK_MOE                    1800
 #define FC_MOE_REDUCE                  1900
@@ -1501,6 +1505,10 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     uint64_t nb_out; // 0 => snapshots are appended after the attn scores (unfused)
+    int32_t  ng1;    // g: floats between the tokens, and between the sequences
+    int32_t  ng2;
+    int32_t  nbt1;   // b: floats between the tokens, and between the sequences
+    int32_t  nbt2;
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {
@@ -1937,6 +1945,9 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  act;    // 1: post holds the raw weights w, activated as ps*sigmoid(w) + pb (GGML_METAL_FUSION_HC_POST_GATE)
+    float    ps;
+    float    pb;
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

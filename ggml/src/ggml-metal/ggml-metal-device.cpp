@@ -976,7 +976,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         op->src[3]->ne[3] == op->src[2]->ne[3] &&
         op->src[4]->ne[3] == op->src[2]->ne[3] &&
         op->src[2]->ne[1] * op->src[2]->ne[3] >= 8 &&
-        op->src[2]->ne[2] >= 16 &&
+        op->src[2]->ne[2] >= GGML_METAL_GDN_C8_MIN_TOKENS &&
         ggml_get_op_params_i32(op, 0) == 1 &&
         ggml_is_contiguous(op->src[0]) &&
         ggml_is_contiguous(op->src[1]) &&
