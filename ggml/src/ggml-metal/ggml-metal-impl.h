@@ -1610,6 +1610,7 @@ typedef struct {
 typedef struct {
     int32_t  nk0;
     int32_t  ne01;
+    int32_t  ne02;
     uint64_t nb01;
     uint64_t nb02;
     uint64_t nb03;

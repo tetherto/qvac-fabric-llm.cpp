@@ -503,15 +503,19 @@ kernel void kernel_set_rows_f(
         device const  void * src1,
         device       float * dst,
         uint3                tgpig[[threadgroup_position_in_grid]],
-        uint                 tiitg[[thread_index_in_threadgroup]],
-        uint3                tptg [[threads_per_threadgroup]]) {
+        ushort3              tpitg[[thread_position_in_threadgroup]],
+        ushort3              tptg [[threads_per_threadgroup]]) {
+    // tptg.z planes of dim 2 a threadgroup, so that short rows (the 3-value conv state slots of speculative decoding) fill it
     const int32_t i03 = tgpig.z;
-    const int32_t i02 = tgpig.y;
+    const int32_t i02 = tgpig.y*tptg.z + tpitg.z;
+    if (i02 >= args.ne02) {
+        return;
+    }
 
     const int32_t i12 = i03%args.ne12;
     const int32_t i11 = i02%args.ne11;
 
-    const int32_t i01 = tgpig.x*tptg.y + tiitg/tptg.x;
+    const int32_t i01 = tgpig.x*tptg.y + tpitg.y;
     if (i01 >= args.ne01) {
         return;
     }
@@ -522,7 +526,7 @@ kernel void kernel_set_rows_f(
           device TD * dst_row = (      device TD *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
     const device TS * src_row = (const device TS *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
-    for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
+    for (int ind = tpitg.x; ind < args.nk0; ind += tptg.x) {
         dst_row[ind] = (TD) src_row[ind];
     }
 }
