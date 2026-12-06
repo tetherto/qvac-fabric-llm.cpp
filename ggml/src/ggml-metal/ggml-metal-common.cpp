@@ -59,6 +59,9 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
+// fewest tokens of q8_0 experts on the few-row MMA kernels
+static constexpr int64_t GGML_METAL_MMA_ID_Q8_0_MIN = 16;
+
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
 
@@ -220,13 +223,16 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
 
     const int64_t ne21 = ids->ne[1]; // n_tokens
 
-    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL ||
+    const bool type_ok = src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q8_0 ||
         ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
           src0->type == GGML_TYPE_IQ4_XS) && src0->ne[0] % 256 == 0);
 
     // M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M (down: 512 inputs, q5_K/q6_K): an 8-token step 17.87 -> 16.95 ms, 6 tokens
-    // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%
-    const int64_t min_tokens = src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
+    // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0): 20 tokens 30.24 -> 29.89 ms, 31 tokens
+    // 34.85 -> 32.85, ties from 48 to 512, 16 tokens +0.4%
+    const int64_t min_tokens =
+        src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
+        src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
 
     return type_ok &&
         src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
@@ -263,6 +269,14 @@ bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
         op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
 }
 
+// q8_0 experts of short rows on kernel_mul_mv_q8_0_f32_rows_impl (a simdgroup per row group over all of K) instead of the
+// K split over the simdgroups: on an M5 Ultra the 512-input down projections of Qwen4-35B-A3B ran at half the bandwidth
+// of the 2048-input gate and up ones (4 tokens: 470 -> 710 GB/s, 1024 inputs 760 -> 880); from 1536 inputs it loses at 1
+// and 2 tokens
+bool ggml_metal_mul_mv_id_q8_0_rows(const struct ggml_tensor * op) {
+    return op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] >= 128 && op->src[0]->ne[0] <= GGML_METAL_Q8_0_ROWS_MAX_K;
+}
+
 bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -277,6 +291,12 @@ bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {
     // M3 Ultra with Inkling 2 Mini (128 experts, 8 used) it does from 6 tokens (48 pairs), where the 64 pairs of an
     // 8-token batch select ~30 experts; models with more experts per selected one need more tokens for the same sharing
     const bool shared = 8*ne20*ne21 >= 3*src0->ne[2];
+
+    // q8_0 experts of fewer tokens are faster on the mat-vec kernels (kernel_mul_mv_q8_0_f32_rows_impl, the fused gate/up):
+    // on an M5 Ultra with Qwen4-35B-A3B (256 experts, 8 used) a 12-token step 22.07 -> 21.56 ms, 14 tokens 23.05 -> 22.84
+    if (src0->type == GGML_TYPE_Q8_0 && ne21 < GGML_METAL_MMA_ID_Q8_0_MIN) {
+        return false;
+    }
 
     return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type) &&
         ne21 >= 2 && shared && ne20*ne21 <= GGML_METAL_MMA_ID_PAIRS_MAX &&
