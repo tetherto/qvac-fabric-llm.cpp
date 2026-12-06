@@ -1064,6 +1064,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f16acc;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
     vk_pipeline pipeline_q8_0_wmma_pw;
+    vk_pipeline pipeline_q8_0_wmma_pw_wide;
     vk_pipeline pipeline_q8_0_wmma_qclip;
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
@@ -2065,6 +2066,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> gate_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
+    std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<uint64_t> mmv_large_wg_count {};  // mat-vecs the RADV GFX11 rule puts on the four-subgroup workgroup
     std::atomic<uint64_t> mmv_k_rotate_count {};  // float mat-vecs with a rotated K start per workgroup

@@ -17,7 +17,13 @@
 
 #include "../ggml-vulkan-q8-wmma.h"
 
+#ifdef WMMA_PW_WIDE
+#define PW_COLS GGML_VK_Q8_0_WMMA_PW_WIDE_COLS
+layout(local_size_x = 384) in;
+#else
+#define PW_COLS GGML_VK_Q8_0_WMMA_PW_COLS
 layout(local_size_x = 256) in;
+#endif
 layout(binding = 0) readonly buffer A_U32 { uint data_a_u32[]; };
 layout(binding = 0) readonly buffer A_U16 { uint16_t data_a_u16[]; };
 layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
@@ -49,7 +55,7 @@ const uint BLOCKS_PER_ROW = BK / QUANT_K, LDS_PACK = 4;
 const uint LDS_ROW = (BK + 8) / 2; // f16vec2 per row, including eight halves of padding
 #ifdef WMMA_PW
 const uint LDS_SLAB = BM * LDS_ROW / LDS_PACK;
-const uint WAVE_SIZE = 32, CONSUMER_WAVES = GGML_VK_Q8_0_WMMA_PW_COLS / WN * (BM / WM);
+const uint WAVE_SIZE = 32, CONSUMER_WAVES = PW_COLS / WN * (BM / WM);
 const uint PRODUCER_LANES = gl_WorkGroupSize.x - CONSUMER_WAVES * WAVE_SIZE;
 const uint PRODUCER_BLOCKS = BM * BLOCKS_PER_ROW / PRODUCER_LANES;
 shared uvec4 buf_a[2 * LDS_SLAB];

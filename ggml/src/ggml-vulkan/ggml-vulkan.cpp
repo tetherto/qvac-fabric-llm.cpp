@@ -2746,6 +2746,9 @@ static constexpr uint64_t dense_q8_0_wmma_narrow_min_m = 2048;
 static constexpr uint64_t dense_q8_0_wmma_max_m = 16384;
 // the tile beats int8 MMQ from a shorter K than the f16 coopmat route (gfx1151, Qwen4 8192 x 512 x 256: 11.1 -> 8.5 ms)
 static constexpr uint64_t dense_q8_0_wmma_min_k = 256;
+// below this K a workgroup runs few slabs and the wide producer-wave tile beats the dense one (gfx1151, Qwen4
+// 8192 x 512 x 256: 8.4 -> 6.7 ms)
+static constexpr uint64_t dense_q8_0_wmma_pw_wide_below_k = 1024;
 
 static bool ggml_vk_dense_q8_0_wmma_columns_ok(uint64_t m, uint64_t n) {
     if (m > dense_q8_0_wmma_max_m) {
@@ -4280,6 +4283,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         const auto & base = device->pipeline_matmul.at(dense_q8_0_wmma_key).front().unaligned;
                         ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_pw, "matmul_q8_0_f16_wmma_pw",
                                                 matmul_q8_0_f16_wmma_pw_cm1_len, matmul_q8_0_f16_wmma_pw_cm1_data, "main",
+                                                base->parameter_count, base->push_constant_size, base->wg_denoms, {},
+                                                base->align, false, true, wmma_subgroup_size);
+                        ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_pw_wide, "matmul_q8_0_f16_wmma_pw_wide",
+                                                matmul_q8_0_f16_wmma_pw_wide_cm1_len, matmul_q8_0_f16_wmma_pw_wide_cm1_data, "main",
                                                 base->parameter_count, base->push_constant_size, base->wg_denoms, {},
                                                 base->align, false, true, wmma_subgroup_size);
                     }
@@ -10207,6 +10214,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             GGML_LOG_INFO("ggml_vulkan: Q8_0 WMMA producer waves engaged (m=%u n=%u k=%u)\n",
                           (uint32_t) ne01, (uint32_t) ne11, (uint32_t) ne10);
         }
+    } else if (wmma_map && pipeline == wmma_map->front().unaligned && split_k == 1 &&
+               uint64_t(ne10) < dense_q8_0_wmma_pw_wide_below_k && ctx->device->pipeline_q8_0_wmma_pw_wide) {
+        pipeline = ctx->device->pipeline_q8_0_wmma_pw_wide;
+        ctx->dense_q8_0_wmma_pw_wide_count.fetch_add(1, std::memory_order_relaxed);
     }
     const uint64_t x_ne = ggml_nelements(src0);
     // 128 elements per Q8_1 x4 block
@@ -30902,6 +30913,16 @@ static uint64_t ggml_backend_vk_dense_q8_0_wmma_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_wmma_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_dense_q8_0_wmma_pw_wide_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_wmma_pw_wide_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_dense_q8_0_wmma_pw_wide_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->device->pipeline_q8_0_wmma_pw_wide != nullptr;
+}
+
 static uint64_t ggml_backend_vk_bf16_f16_mm_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->bf16_f16_mm_count.load(std::memory_order_relaxed);
@@ -31580,6 +31601,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_supported") == 0) {
         return (void *) ggml_backend_vk_dense_q8_0_wmma_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_pw_wide_count") == 0) {
+        return (void *) ggml_backend_vk_dense_q8_0_wmma_pw_wide_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_pw_wide_supported") == 0) {
+        return (void *) ggml_backend_vk_dense_q8_0_wmma_pw_wide_supported;
     }
     if (strcmp(name, "ggml_backend_vk_bf16_f16_mm_count") == 0) {
         return (void *) ggml_backend_vk_bf16_f16_mm_count;

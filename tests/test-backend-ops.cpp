@@ -23890,6 +23890,27 @@ struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
     bool expect_no_fusion() override { return has_counter && supported && !takes_wmma(); }
 };
 
+// A dense Q8_0 projection past the producer-wave tile's 64 columns that Vulkan runs on its wide variant below K 1024.
+struct test_mul_mat_dense_q8_0_pw_wide : public test_mul_mat_dense_q8_0_wmma {
+    static constexpr int64_t pw_narrow_max_n = 64;
+    static constexpr int64_t pw_wide_below_k = 1024;
+
+    using test_mul_mat_dense_q8_0_wmma::test_mul_mat_dense_q8_0_wmma;
+
+    std::string vars() override { return test_mul_mat::vars() + ",pw_wide_route=1"; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_dense_q8_0_wmma_pw_wide_count",
+                                    "ggml_backend_vk_dense_q8_0_wmma_pw_wide_supported", has_counter, supported);
+    }
+
+    bool takes_pw_wide() const { return takes_wmma() && n > pw_narrow_max_n && k < pw_wide_below_k; }
+
+    bool expect_fusion() override { return has_counter && supported && takes_pw_wide(); }
+
+    bool expect_no_fusion() override { return has_counter && supported && !takes_pw_wide(); }
+};
+
 // BF16 values for test_mul_mat_bf16_f16: uniform, one value past the f16 range, or all of them below f16's smallest subnormal
 enum class bf16_f16_values { uniform, big, tiny };
 
@@ -26717,6 +26738,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     add_dense_q8_producer_wave_cases(test_cases);
+    // the wide producer-wave tile: K and N bounds, a ragged M and N, and the Qwen4-35B-A3B 8192 x 256 projection
+    static constexpr int64_t pw_wide_shapes[][3] = {
+        {8192, 512, 256}, {8192, 512, 1024}, {8192, 512, 192}, {8192, 64, 256}, {8192, 65, 768}, {260, 512, 512}, {2048, 200, 256},
+    };
+    for (const auto & [m, n, k] : pw_wide_shapes) {
+        test_cases.emplace_back(new test_mul_mat_dense_q8_0_pw_wide(m, n, k));
+    }
     // the M bounds: 15 row tiles stay on MMQ below 32 columns and 129 at every width; 16 and 128 take the tile, and a
     // ragged M from one whole tile
     for (int64_t m : {127, 260, 1920, 2048, 2100, 16384, 16512}) {
