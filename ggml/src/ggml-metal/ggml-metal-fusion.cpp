@@ -725,9 +725,10 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
-// ADD + UNARY(softplus) + MUL + UNARY(sigmoid) + GATED_DELTA_NET + CPY: the decode gates of a gated delta net layer,
+// ADD + UNARY(softplus) + MUL + UNARY(sigmoid) + GATED_DELTA_NET + CPY: the gates of a gated delta net layer,
 // g = softplus(alpha + dt)*a and beta = sigmoid(beta), feed only the gdn, which activates them itself from the raw
-// alpha and beta (one value per head), as in GDN_CACHE (unsafe = true)
+// alpha and beta (one value per head), as in GDN_CACHE (unsafe = true). the raw gates may be views with strided tokens
+// and sequences (the beta and alpha rows of one matmul); the heads of a token are adjacent
 static bool ggml_metal_fusion_check_gdn_gates(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -745,7 +746,9 @@ static bool ggml_metal_fusion_check_gdn_gates(
         return false;
     }
 
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || ggml_get_op_params_i32(gdn, 0) != 1) {
+    // any number of state snapshots (a speculative verify keeps one per token): the kernel writes them as without the
+    // raw gates
+    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
         return false;
     }
 
@@ -769,13 +772,22 @@ static bool ggml_metal_fusion_check_gdn_gates(
         return false;
     }
 
-    // contiguity only in FULL mode: with merged ssm_beta_alpha weights alpha and beta are strided views of the
-    // projection, contiguous only for one token, so checking it in STRUCTURAL mode would pack the group in decode
-    // graphs only, and the graph optimizer would then order them unlike the reserved prompt graph
-    for (const ggml_tensor * t : { alpha, dt, a, beta, (const ggml_tensor *) add, (const ggml_tensor *) mul, (const ggml_tensor *) sig }) {
-        if (t->type != GGML_TYPE_F32 || (mode == GGML_METAL_FUSION_FULL && !ggml_is_contiguous(t))) {
+    for (const ggml_tensor * t : { dt, a, (const ggml_tensor *) add, (const ggml_tensor *) mul, (const ggml_tensor *) sig }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
             return false;
         }
+    }
+
+    // raw alpha [H, T, S] and beta [1, H, T, S] or [H, T, S]: adjacent heads, any token and sequence strides
+    // (the kernel takes them in floats)
+    const int db = beta->ne[0] == 1 ? 1 : 0;
+    if (alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 || alpha->ne[3] != 1 || (db == 0 && beta->ne[3] != 1) ||
+        alpha->nb[0] != sizeof(float) || beta->nb[db] != sizeof(float) || beta->ne[db] != H ||
+        alpha->nb[1] % sizeof(float) != 0 || alpha->nb[2] % sizeof(float) != 0 ||
+        beta->nb[db + 1] % sizeof(float) != 0 || beta->nb[db + 2] % sizeof(float) != 0 ||
+        alpha->ne[1] != gdn->src[2]->ne[2] || alpha->ne[2] != gdn->src[2]->ne[3] ||
+        beta->ne[db + 1] != gdn->src[2]->ne[2] || beta->ne[db + 2] != gdn->src[2]->ne[3]) {
+        return false;
     }
 
     // per-head dt and a, broadcast over the tokens and sequences
@@ -803,8 +815,9 @@ static bool ggml_metal_fusion_check_gdn_gates(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        // the sequential decode kernel (the chunked prefill kernel has no raw gates)
-        if (gdn->src[2]->ne[2] != 1) {
+        // the sequential kernel: decode and verify batches. the raw gates would also keep a prompt off the chunked
+        // kernel, which has none
+        if (gdn->src[2]->ne[2] >= GGML_METAL_GDN_C8_MIN_TOKENS) {
             return false;
         }
 
@@ -2354,6 +2367,52 @@ static bool ggml_metal_fusion_check_unary_mul(
     return true;
 }
 
+// UNARY(sigmoid) + SCALE + DSV4_HC_POST: a hyper-connection combine of qwen4exp, whose scatter weights are
+// 2*sigmoid(inject). the combine kernel reads the raw [hc, T] weights (a strided view of the mixer matmul) and activates
+// them with the arithmetic of the SIGMOID and SCALE kernels; the sigmoid and the scale have no other readers. the
+// combine output [n_embd, hc, T] is not the shape of the weights, so the chain is checked here (unsafe = true)
+static const std::vector<ggml_op> ops_hc_post_gate = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static bool ggml_metal_fusion_check_hc_post_gate(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * sig   = nodes[0];
+    const ggml_tensor * scale = nodes[1];
+    const ggml_tensor * post  = nodes[2];
+    const ggml_tensor * w     = sig->src[0];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || scale->src[0] != sig || post->src[2] != scale ||
+        post->op != GGML_OP_DSV4_HC_POST) {
+        return false;
+    }
+
+    // the combine reads only the weights through the group
+    for (int i : { 0, 1, 3 }) {
+        if (post->src[i] == sig || post->src[i] == scale) {
+            return false;
+        }
+    }
+
+    if (!w || w->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(w, sig) || !ggml_are_same_shape(w, scale) || w->ne[2] != 1 || w->ne[3] != 1 ||
+        w->nb[0] % sizeof(float) != 0 || w->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+
+    // the sigmoid and the scale are elided: only the combine may be read outside the group
+    const int raw_idxs[3] = { node_idxs[idx], node_idxs[idx + 1], node_idxs[idx + 2] };
+    const int outputs[1]  = { raw_idxs[2] };
+
+    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 3, ops_hc_post_gate.data(), outputs, 1);
+}
+
 // situ(gate, up) as build_moe_ffn emits it: the gate chain and its sigmoid product, the VIEW of the up half, the up
 // chain and the final product
 static const std::vector<ggml_op> ops_situ = {
@@ -2771,6 +2830,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu_stkd, {}, true, ggml_metal_fusion_check_mul_mv_glu_stacked },
     { GGML_METAL_FUSION_MUL_MV_ID_MUL, ops_mul_mv_id_mul,      {}, true, ggml_metal_fusion_check_mul_mv_id_mul },
     { GGML_METAL_FUSION_UNARY_MUL,     ops_unary_mul,          {}, false, ggml_metal_fusion_check_unary_mul },
+    { GGML_METAL_FUSION_HC_POST_GATE,  ops_hc_post_gate,       {}, true,  ggml_metal_fusion_check_hc_post_gate },
     { GGML_METAL_FUSION_FWHT_SIGNED,   ops_fwht_signed,        {}, true,  ggml_metal_fusion_check_fwht_signed },
     { GGML_METAL_FUSION_RMS_NORM_FWHT, ops_rms_norm_fwht,      {}, true,  ggml_metal_fusion_check_rms_norm_fwht },
     { GGML_METAL_FUSION_CONT_FWHT,     ops_cont_fwht,          {}, true,  ggml_metal_fusion_check_cont_fwht },
