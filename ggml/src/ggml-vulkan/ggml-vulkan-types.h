@@ -1066,6 +1066,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_q8_0_wmma_pw;
     vk_pipeline pipeline_q8_0_wmma_pw_wide;
     vk_pipeline pipeline_q8_0_wmma_qclip;
+    vk_pipeline pipeline_q8_0_wmma_hc_pre;
+    vk_pipeline pipeline_bf16_wmma_hc_pre;
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
     // MUL_MAT on TBQ3_0/TBQ4_0 when n > mul_mat_vec_max_cols. Indexed as
@@ -2072,6 +2074,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmv_k_rotate_count {};  // float mat-vecs with a rotated K start per workgroup
     std::atomic<bool> qclip_epilogue_enabled {};
     std::atomic<uint64_t> qclip_epilogue_count {};
+    std::atomic<uint64_t> hc_pre_epilogue_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
     std::atomic<uint64_t> mul_mat_row_trim_fusion_count {};
     std::atomic<uint64_t> control_mix_fusion_count {};
