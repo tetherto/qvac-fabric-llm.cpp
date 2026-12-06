@@ -122,7 +122,7 @@
 #define GGML_METAL_MMID_SRT_MAX   1024
 // q8_0 experts from GGML_METAL_MMID_SRT_MIN_Q8_0 tokens at every K: below it kernel_mul_mv_q8_0_f32_rows_impl and the
 // fused gate/up mat-vec are faster
-#define GGML_METAL_MMID_SRT_MIN_Q8_0 20
+#define GGML_METAL_MMID_SRT_MIN_Q8_0 12
 #define GGML_METAL_MMID_SRT_NTILE 16
 #define N_SG_IQ4_NL 2
 

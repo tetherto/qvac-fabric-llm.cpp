@@ -1329,6 +1329,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_id(gg
 
 // simdgroups per threadgroup of kernel_mul_mm_id_grp, which split K
 static constexpr int GGML_METAL_MM_ID_GRP_NSG = 2;
+// q8_0 experts of at least GGML_METAL_MM_ID_GRP_LONG_K inputs split K over more simdgroups: the 512-row gate and up
+// projections of Qwen4-35B-A3B made 16 row blocks a tile, too few threadgroups of 2 simdgroups to keep the loads in
+// flight. M5 Ultra, ggml-org Q8_0: a 16-token step 24.2 -> 23.5 ms, 24 tokens 29.6 -> 28.7, 48 tokens 38.1 -> 37.1
+// (16 simdgroups: 25.2 at 16 tokens; the 512-input down projections gain nothing from 4 or 8)
+static constexpr int GGML_METAL_MM_ID_GRP_NSG_LONG_K = 8;
+static constexpr int GGML_METAL_MM_ID_GRP_LONG_K     = 2048;
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool sorted) {
     char name[256];
@@ -1340,7 +1346,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(gg
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
-    int nsg = GGML_METAL_MM_ID_GRP_NSG;
+    int nsg = op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] >= GGML_METAL_MM_ID_GRP_LONG_K ?
+        GGML_METAL_MM_ID_GRP_NSG_LONG_K : GGML_METAL_MM_ID_GRP_NSG;
     while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(res) < nsg*32) {
         nsg /= 2;
     }
