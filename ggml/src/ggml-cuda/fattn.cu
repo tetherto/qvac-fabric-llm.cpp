@@ -885,6 +885,8 @@ static constexpr int     FATTN_COMPACT_CHUNK       = 256;
 static constexpr int     FATTN_COMPACT_BLOCK_SIZE  = 256;
 static constexpr int64_t FATTN_COMPACT_MIN_QUERIES = 2*FATTN_COMPACT_CHUNK;
 static constexpr int64_t FATTN_COMPACT_MIN_GAIN    = 2; // the K/V view must be this many times larger than the compact one
+static constexpr int     FATTN_PREFIX_CHUNKS       = 4;  // chunks per segment of a causal batch
+static constexpr int64_t FATTN_PREFIX_MAX_PERCENT  = 90; // the prefixes must save at least a tenth of the K/V view
 
 struct fattn_compact_shape {
     int     n_kv;
@@ -906,7 +908,8 @@ static __device__ __forceinline__ bool fattn_compact_column_visible(const half *
     return false;
 }
 
-// flags[chunk][k] = one query of the chunk can see cell k; counts[chunk] = number of such cells
+// flags[chunk][k] = one query of the chunk can see cell k; counts[chunk] = number of such cells,
+// counts[n_chunks + chunk] = one past the last of them
 static __global__ void k_fattn_compact_flags(
         const half * __restrict__ mask, int32_t * __restrict__ flags, int32_t * __restrict__ counts, const int n_kv, const int64_t s_m1) {
     const int k     = blockIdx.x*blockDim.x + threadIdx.x;
@@ -918,6 +921,7 @@ static __global__ void k_fattn_compact_flags(
     flags[(int64_t) chunk*n_kv + k] = visible;
     if (visible) {
         atomicAdd(counts + chunk, 1);
+        atomicMax(counts + gridDim.y + chunk, k + 1);
     }
 }
 
@@ -1005,9 +1009,9 @@ static bool fattn_compact_f16_rows(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F16 && t->nb[0] == sizeof(half) && t->ne[3] == 1;
 }
 
-// one sequence of many queries in whole chunks, F16 K/V rows, a window given by the caller
+// one sequence of many queries in whole chunks, F16 K/V rows
 static bool fattn_compact_applies(const ggml_tensor * dst) {
-    if (!fattn_compact_device_ok(ggml_cuda_get_device()) || !fattn_compact_has_window(dst, dst->src[1]->ne[1])) {
+    if (!fattn_compact_device_ok(ggml_cuda_get_device())) {
         return false;
     }
     const ggml_tensor * Q    = dst->src[0];
@@ -1027,10 +1031,6 @@ bool ggml_cuda_flash_attn_ext_compact_supported() {
     return ggml_cuda_info().device_count > 0 && fattn_compact_device_ok(0);
 }
 
-bool ggml_cuda_flash_attn_ext_reads_back(const ggml_tensor * dst) {
-    return ggml_flash_attn_ext_has_indexed_bias(dst) && fattn_compact_applies(dst);
-}
-
 // scratch of the compact path (mask, K and V per chunk, flags and lists) against the mask per head of the dense path
 static bool fattn_compact_saves_scratch(const fattn_compact_shape & shape, const int64_t n_cap) {
     const int64_t mask_dense   = (int64_t) shape.n_head*shape.n_q*shape.n_kv*sizeof(half);
@@ -1040,26 +1040,85 @@ static bool fattn_compact_saves_scratch(const fattn_compact_shape & shape, const
     return mask_compact + kv_compact + bookkeeping <= mask_dense;
 }
 
-static int fattn_compact_max_count(const int32_t * counts_dev, const int n_chunks, cudaStream_t stream) {
-    std::vector<int32_t> counts(n_chunks);
-    CUDA_CHECK(cudaMemcpyAsync(counts.data(), counts_dev, n_chunks*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+// per chunk: the number of visible cells, then one past the last visible cell
+static std::vector<int32_t> fattn_compact_read_counts(const int32_t * counts_dev, const int n_chunks, cudaStream_t stream) {
+    std::vector<int32_t> counts(2*n_chunks);
+    CUDA_CHECK(cudaMemcpyAsync(counts.data(), counts_dev, counts.size()*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    return *std::max_element(counts.begin(), counts.end());
+    return counts;
 }
 
-// the cells per chunk that the K/V view shrinks to, or 0 when the view is not sparse enough
-static int fattn_compact_scan(
+static std::vector<int32_t> fattn_compact_scan(
         ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const fattn_compact_shape & shape, int32_t * flags, int32_t * counts) {
     cudaStream_t stream = ctx.stream();
-    CUDA_CHECK(cudaMemsetAsync(counts, 0, shape.n_chunks*sizeof(int32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(counts, 0, 2*shape.n_chunks*sizeof(int32_t), stream));
 
     const dim3 blocks((shape.n_kv + FATTN_COMPACT_BLOCK_SIZE - 1)/FATTN_COMPACT_BLOCK_SIZE, shape.n_chunks, 1);
     k_fattn_compact_flags<<<blocks, FATTN_COMPACT_BLOCK_SIZE, 0, stream>>>(
         (const half *) mask->data, flags, counts, shape.n_kv, mask->nb[1]/sizeof(half));
     CUDA_CHECK(cudaGetLastError());
 
-    const int64_t n_cap = GGML_PAD(std::max(fattn_compact_max_count(counts, shape.n_chunks, stream), 1), FATTN_KQ_STRIDE);
+    return fattn_compact_read_counts(counts, shape.n_chunks, stream);
+}
+
+// the cells per chunk that the K/V view shrinks to, or 0 when the view is not sparse enough
+static int fattn_compact_capacity(const std::vector<int32_t> & counts, const fattn_compact_shape & shape) {
+    const int     max_count = *std::max_element(counts.begin(), counts.begin() + shape.n_chunks);
+    const int64_t n_cap     = GGML_PAD(std::max(max_count, 1), FATTN_KQ_STRIDE);
     return FATTN_COMPACT_MIN_GAIN*n_cap <= shape.n_kv && fattn_compact_saves_scratch(shape, n_cap) ? (int) n_cap : 0;
+}
+
+// the K/V prefix that the queries of each segment can see, padded; a causal batch needs less than the whole view
+static std::vector<int> fattn_prefix_lengths(const std::vector<int32_t> & counts, const fattn_compact_shape & shape) {
+    std::vector<int> lengths;
+    for (int chunk = 0; chunk < shape.n_chunks; chunk += FATTN_PREFIX_CHUNKS) {
+        const auto first = counts.begin() + shape.n_chunks + chunk;
+        const auto last  = counts.begin() + shape.n_chunks + std::min(chunk + FATTN_PREFIX_CHUNKS, shape.n_chunks);
+        lengths.push_back((int) std::min<int64_t>(shape.n_kv, GGML_PAD(std::max(*std::max_element(first, last), 1), FATTN_KQ_STRIDE)));
+    }
+    return lengths;
+}
+
+// a causal batch at the end of the view leaves about half a batch of cells unseen per query: without a window the mask
+// is scanned only when that is enough to pay for the scan
+static bool fattn_prefix_can_gain(const fattn_compact_shape & shape) {
+    const int64_t segment = (int64_t) FATTN_PREFIX_CHUNKS*FATTN_COMPACT_CHUNK;
+    return 100*(shape.n_q - segment) >= 2*(100 - FATTN_PREFIX_MAX_PERCENT)*shape.n_kv;
+}
+
+static fattn_compact_shape fattn_compact_shape_of(const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    fattn_compact_shape shape;
+    shape.n_kv          = (int) K->ne[1];
+    shape.n_q           = (int) Q->ne[1];
+    shape.n_head        = (int) Q->ne[2];
+    shape.n_head_kv     = (int) K->ne[2];
+    shape.n_embd_head_k = (int) K->ne[0];
+    shape.n_embd_head_v = (int) V->ne[0];
+    shape.n_chunks      = shape.n_q/FATTN_COMPACT_CHUNK;
+    shape.n_cap         = 0;
+    return shape;
+}
+
+// the mask is scanned for a window given by the caller, or for a batch that the caller calls causal
+// (ggml_flash_attn_ext_set_causal_prefix) and that is large enough to gain from prefixes
+static bool fattn_compact_scans(const ggml_tensor * dst, const fattn_compact_shape & shape) {
+    return fattn_compact_has_window(dst, shape.n_kv) || (ggml_flash_attn_ext_has_causal_prefix(dst) && fattn_prefix_can_gain(shape));
+}
+
+bool ggml_cuda_flash_attn_ext_reads_back(const ggml_tensor * dst) {
+    return ggml_flash_attn_ext_has_indexed_bias(dst) && fattn_compact_applies(dst) && fattn_compact_scans(dst, fattn_compact_shape_of(dst));
+}
+
+static bool fattn_prefix_is_worth_it(const std::vector<int> & lengths, const fattn_compact_shape & shape) {
+    int64_t cells = 0;
+    for (const int length : lengths) {
+        cells += length;
+    }
+    return 100*cells <= FATTN_PREFIX_MAX_PERCENT*(int64_t) lengths.size()*shape.n_kv;
 }
 
 static void fattn_compact_gather(
@@ -1122,29 +1181,44 @@ static void fattn_compact_dispatch(
     ggml_cuda_flash_attn_ext_dispatch(ctx, &dst_t);
 }
 
+static void fattn_indexed_bias_dense(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int64_t q0, int64_t n_q, int64_t n_kv);
+
+// the queries in segments, each over the K/V prefix its queries can see
+static void fattn_prefix_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const std::vector<int> & lengths, const fattn_compact_shape & shape) {
+    const int64_t segment = (int64_t) FATTN_PREFIX_CHUNKS*FATTN_COMPACT_CHUNK;
+    for (size_t i = 0; i < lengths.size(); ++i) {
+        const int64_t q0 = (int64_t) i*segment;
+        fattn_indexed_bias_dense(ctx, dst, q0, std::min<int64_t>(segment, shape.n_q - q0), lengths[i]);
+    }
+}
+
 static bool ggml_cuda_flash_attn_ext_compact_indexed_bias(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
     if (!fattn_compact_applies(dst)) {
         return false;
     }
-    const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    fattn_compact_shape shape;
-    shape.n_kv          = (int) K->ne[1];
-    shape.n_q           = (int) Q->ne[1];
-    shape.n_head        = (int) Q->ne[2];
-    shape.n_head_kv     = (int) K->ne[2];
-    shape.n_embd_head_k = (int) K->ne[0];
-    shape.n_embd_head_v = (int) V->ne[0];
-    shape.n_chunks      = shape.n_q/FATTN_COMPACT_CHUNK;
+    fattn_compact_shape shape = fattn_compact_shape_of(dst);
+    if (!fattn_compact_scans(dst, shape)) {
+        return false;
+    }
+    const bool has_window = fattn_compact_has_window(dst, shape.n_kv);
 
     ggml_cuda_pool_alloc<int32_t> flags(ctx.pool(), (size_t) shape.n_chunks*shape.n_kv);
-    ggml_cuda_pool_alloc<int32_t> counts(ctx.pool(), shape.n_chunks);
-    shape.n_cap = fattn_compact_scan(ctx, dst->src[3], shape, flags.get(), counts.get());
+    ggml_cuda_pool_alloc<int32_t> counts_dev(ctx.pool(), 2*shape.n_chunks);
+    const std::vector<int32_t> counts = fattn_compact_scan(ctx, dst->src[3], shape, flags.get(), counts_dev.get());
+    ++ctx.fattn_scan_count;
+    shape.n_cap = has_window ? fattn_compact_capacity(counts, shape) : 0;
     if (shape.n_cap == 0) {
-        return false;
+        const std::vector<int> lengths = fattn_prefix_lengths(counts, shape);
+        if (!fattn_prefix_is_worth_it(lengths, shape)) {
+            return false;
+        }
+        fattn_prefix_dispatch(ctx, dst, lengths, shape);
+        ++ctx.fattn_prefix_count;
+        return true;
     }
 
     ggml_cuda_pool_alloc<int32_t> lists(ctx.pool(), (size_t) shape.n_chunks*shape.n_cap);
@@ -1164,6 +1238,65 @@ static bool ggml_cuda_flash_attn_ext_compact_indexed_bias(ggml_backend_cuda_cont
     return true;
 }
 
+// the indexed bias as a mask per head for the queries [q0, q0 + n_q) over the first n_kv cells, then the attention without the bias
+static void fattn_indexed_bias_dense(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int64_t q0, const int64_t n_q, const int64_t n_kv) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * table   = dst->src[6];
+    const ggml_tensor * indices = dst->src[7];
+    GGML_ASSERT(mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1);
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && indices->type == GGML_TYPE_I32);
+    GGML_ASSERT(q0 == 0 || Q->ne[3] == 1);
+
+    const int64_t n_head   = Q->ne[2];
+    const int64_t n_stream = Q->ne[3];
+
+    ggml_cuda_pool_alloc<half> mask_h(ctx.pool(), n_kv*n_q*n_head*n_stream);
+
+    const dim3 blocks((unsigned) n_q, (unsigned) n_stream, 1);
+    const dim3 threads((unsigned) std::min<int64_t>(256, GGML_PAD(n_kv, WARP_SIZE)), 1, 1);
+    k_fattn_indexed_bias_mask<<<blocks, threads, 0, ctx.stream()>>>(
+        (const half *) mask->data + q0*(mask->nb[1]/sizeof(half)), (const float *) table->data + q0*(table->nb[2]/sizeof(float)),
+        (const int32_t *) indices->data + q0*(indices->nb[1]/sizeof(int32_t)), mask_h.get(),
+        (int) n_kv, (int) n_q, (int) n_head, (int) table->ne[0],
+        mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), table->nb[1]/sizeof(float), table->nb[2]/sizeof(float), indices->nb[1]/sizeof(int32_t));
+    CUDA_CHECK(cudaGetLastError());
+
+    // the same op with the per-head mask and without the indexed bias
+    ggml_tensor mask_t = *mask;
+    mask_t.data     = mask_h.get();
+    mask_t.view_src = nullptr;
+    mask_t.ne[0]    = n_kv;
+    mask_t.ne[1]    = n_q;
+    mask_t.ne[2]    = n_head;
+    mask_t.ne[3]    = n_stream;
+    mask_t.nb[1]    = n_kv*sizeof(half);
+    mask_t.nb[2]    = mask_t.nb[1]*n_q;
+    mask_t.nb[3]    = mask_t.nb[2]*n_head;
+
+    ggml_tensor Q_t   = *Q;
+    ggml_tensor K_t   = *dst->src[1];
+    ggml_tensor V_t   = *dst->src[2];
+    ggml_tensor dst_t = *dst;
+    if (q0 != 0 || n_q != Q->ne[1] || n_kv != mask->ne[0]) {
+        Q_t.data     = (char *) Q->data + q0*Q->nb[1];
+        Q_t.ne[1]    = n_q;
+        K_t.ne[1]    = n_kv;
+        V_t.ne[1]    = n_kv;
+        dst_t.data   = (char *) dst->data + q0*dst->nb[2];
+        dst_t.ne[2]  = n_q;
+        dst_t.src[0] = &Q_t;
+        dst_t.src[1] = &K_t;
+        dst_t.src[2] = &V_t;
+    }
+    dst_t.src[3] = &mask_t;
+    dst_t.src[6] = nullptr;
+    dst_t.src[7] = nullptr;
+    ggml_set_op_params_i32(&dst_t, 5, 0);
+
+    ggml_cuda_flash_attn_ext_dispatch(ctx, &dst_t);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
 
@@ -1172,45 +1305,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
-        const ggml_tensor * Q       = dst->src[0];
-        const ggml_tensor * mask    = dst->src[3];
-        const ggml_tensor * table   = dst->src[6];
-        const ggml_tensor * indices = dst->src[7];
-        GGML_ASSERT(mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1);
-        GGML_ASSERT(table->type == GGML_TYPE_F32 && indices->type == GGML_TYPE_I32);
-
-        const int64_t n_kv     = mask->ne[0];
-        const int64_t n_q      = Q->ne[1];
-        const int64_t n_head   = Q->ne[2];
-        const int64_t n_stream = Q->ne[3];
-
-        ggml_cuda_pool_alloc<half> mask_h(ctx.pool(), n_kv*n_q*n_head*n_stream);
-
-        const dim3 blocks((unsigned) n_q, (unsigned) n_stream, 1);
-        const dim3 threads((unsigned) std::min<int64_t>(256, GGML_PAD(n_kv, WARP_SIZE)), 1, 1);
-        k_fattn_indexed_bias_mask<<<blocks, threads, 0, ctx.stream()>>>(
-            (const half *) mask->data, (const float *) table->data, (const int32_t *) indices->data, mask_h.get(),
-            (int) n_kv, (int) n_q, (int) n_head, (int) table->ne[0],
-            mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), table->nb[1]/sizeof(float), table->nb[2]/sizeof(float), indices->nb[1]/sizeof(int32_t));
-        CUDA_CHECK(cudaGetLastError());
-
-        // the same op with the per-head mask and without the indexed bias
-        ggml_tensor mask_t = *mask;
-        mask_t.data     = mask_h.get();
-        mask_t.view_src = nullptr;
-        mask_t.ne[2]    = n_head;
-        mask_t.ne[3]    = n_stream;
-        mask_t.nb[1]    = n_kv*sizeof(half);
-        mask_t.nb[2]    = mask_t.nb[1]*n_q;
-        mask_t.nb[3]    = mask_t.nb[2]*n_head;
-
-        ggml_tensor dst_t = *dst;
-        dst_t.src[3] = &mask_t;
-        dst_t.src[6] = nullptr;
-        dst_t.src[7] = nullptr;
-        ggml_set_op_params_i32(&dst_t, 5, 0);
-
-        ggml_cuda_flash_attn_ext_dispatch(ctx, &dst_t);
+        fattn_indexed_bias_dense(ctx, dst, 0, dst->src[0]->ne[1], dst->src[3]->ne[0]);
         return;
     }
 

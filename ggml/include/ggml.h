@@ -2777,6 +2777,15 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Hint that the mask leaves every query a prefix of the K/V view which grows with the query, as a causal batch
+    // at the end of the view does. A backend may then read the mask to attend over the prefixes only.
+    // The mask stays the rule: a hint on another mask costs the read and changes no result.
+    GGML_API void ggml_flash_attn_ext_set_causal_prefix(
+            struct ggml_tensor * a,
+            bool                 causal_prefix);
+
+    GGML_API bool ggml_flash_attn_ext_has_causal_prefix(const struct ggml_tensor * a);
+
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
