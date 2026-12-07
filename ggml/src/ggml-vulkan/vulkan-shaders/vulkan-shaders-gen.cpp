@@ -756,6 +756,11 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             };
             string_to_spv(shader_name + "_" + t + "_f16_pf", source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{"DATA_A_" + to_uppercase(t), "1"}, {"MM_PREFETCH", "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
         }
+        // RADV GFX11 dense GEMM with activations in WMMA registers
+        if (matmul_id_type == MatMulIdType::NONE) {
+            string_to_spv("matmul_q8_0_f16_wmma", "mul_mm_q8_0_wmma.comp", base_dict, fp16, coopmat, coopmat2, f16acc);
+            string_to_spv("matmul_q8_0_f16_wmma_pw", "mul_mm_q8_0_wmma.comp", merge_maps(base_dict, {{"WMMA_PW", "1"}}), fp16, coopmat, coopmat2, f16acc);
+        }
     }
 
     // Quant shader: one SPIR-V for all quant types, selected via MmTypeA spec constant

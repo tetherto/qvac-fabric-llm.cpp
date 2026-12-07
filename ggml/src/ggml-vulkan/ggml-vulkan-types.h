@@ -995,6 +995,7 @@ struct vk_device_struct {
     matmul_tile_selector_t matmul_id_tile_selector;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f16acc;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
+    vk_pipeline pipeline_q8_0_wmma_pw;
 
     // QJL (Stage 2) correction pass applied after mul_mm.comp for standalone
     // MUL_MAT on TBQ3_0/TBQ4_0 when n > mul_mat_vec_max_cols. Indexed as
@@ -1898,6 +1899,7 @@ struct ggml_backend_vk_context {
     ggml_tensor * fused_glu_q8_1 {};
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
+    std::atomic<uint64_t> dense_q8_0_wmma_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
     std::atomic<uint64_t> control_mix_fusion_count {};
     std::atomic<uint64_t> depth_mix_fusion_count {};

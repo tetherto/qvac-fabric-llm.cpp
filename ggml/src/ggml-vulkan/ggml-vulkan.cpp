@@ -1,5 +1,6 @@
 #include "ggml-vulkan-common.h"
 #include "ggml-vulkan-capacity.h"
+#include "ggml-vulkan-q8-wmma.h"
 
 #ifdef __APPLE__
 #include <pthread.h>
@@ -2568,9 +2569,62 @@ static bool ggml_vk_mmid_prefetch_type(ggml_type type) {
     return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0;
 }
 
+// The GFX11 wave and workgroup layout of the dense Q8_0 register-B tile (mul_mm_q8_0_wmma.comp).
+static constexpr uint32_t wmma_tile_m = 128, wmma_tile_n = 128, wmma_k_step = 64, wmma_subgroup_size = 32;
+static constexpr uint32_t wmma_lds_pad = 8;
+static constexpr size_t wmma_slab_bytes = wmma_tile_m * (wmma_k_step + wmma_lds_pad) * sizeof(ggml_fp16_t);
+static constexpr vk_matmul_pipeline_key dense_q8_0_wmma_key{GGML_TYPE_Q8_0, GGML_TYPE_F16, false, false, false, true};
+
+static bool ggml_vk_gfx11_wmma_f16_device(const vk_device & device) {
+    constexpr uint32_t frag = 16;
+    return ggml_vk_is_radv_gfx11(device) && device->coopmat_support && device->coopmat_acc_f32_support &&
+           device->coopmat_m == frag && device->coopmat_n == frag && device->coopmat_k == frag &&
+           device->subgroup_size_control && device->subgroup_require_full_support &&
+           device->subgroup_min_size <= wmma_subgroup_size && device->subgroup_max_size >= wmma_subgroup_size;
+}
+
+// GGML_VK_Q8_0_WMMA=0 keeps dense Q8_0 GEMMs on int8 MMQ.
+static bool ggml_vk_dense_q8_0_wmma_enabled() {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_Q8_0_WMMA");
+        return value == nullptr || atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_vk_dense_q8_0_wmma_device(const vk_device & device) {
+    constexpr uint32_t threads = 256;
+    const auto & limits = device->properties.limits;
+    return ggml_vk_dense_q8_0_wmma_enabled() && ggml_vk_gfx11_wmma_f16_device(device) &&
+           ggml_vk_dense_f16coopmat_enabled(device) && device->fp16 &&
+           threads <= limits.maxComputeWorkGroupInvocations && threads <= limits.maxComputeWorkGroupSize[0] &&
+           wmma_slab_bytes <= limits.maxComputeSharedMemorySize;
+}
+
+// GGML_VK_Q8_0_WMMA_PW=0 keeps narrow dense Q8_0 GEMMs on the dense tile without producer waves.
+static bool ggml_vk_dense_q8_0_wmma_pw_device(const vk_device & device) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_Q8_0_WMMA_PW");
+        return value == nullptr || atoi(value) != 0;
+    }();
+    return enabled && 2 * wmma_slab_bytes <= device->properties.limits.maxComputeSharedMemorySize;
+}
+
 // A shorter K cannot amortise the conversion of B to f16; a narrower N stays on int8 MMQ or the mat-vec shaders.
 static constexpr uint64_t dense_f16coopmat_min_k = 1024;
 static constexpr uint64_t dense_f16coopmat_min_n = 32;
+// on gfx1151 int8 MMQ beats the dense Q8_0 WMMA tile beyond 64 row tiles at any width (80-136 tiles at 512-2047 columns);
+// below 32 columns the tile wins only from 17 columns and 16 row tiles, as fewer leave MMQ's K split ahead
+static constexpr uint64_t dense_q8_0_wmma_min_n = 17;
+static constexpr uint64_t dense_q8_0_wmma_narrow_min_m = 2048;
+static constexpr uint64_t dense_q8_0_wmma_max_m = 8192;
+
+static bool ggml_vk_dense_q8_0_wmma_columns_ok(uint64_t m, uint64_t n) {
+    if (m > dense_q8_0_wmma_max_m) {
+        return false;
+    }
+    return n >= dense_f16coopmat_min_n || (n >= dense_q8_0_wmma_min_n && m >= dense_q8_0_wmma_narrow_min_m);
+}
 
 static bool ggml_vk_dense_f16coopmat_shape(ggml_type type, uint64_t k, uint64_t n) {
     return ggml_vk_mm_prefetch_type(type) && k >= dense_f16coopmat_min_k && n >= dense_f16coopmat_min_n;
@@ -4024,6 +4078,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             };
             // f32 accumulator only, like the int8 MMQ path these GEMMs leave
             if (device->coopmat_acc_f32_support) {
+                if (ggml_vk_dense_q8_0_wmma_device(device)) {
+                    const vk_tile_config tile = {{}, {wmma_tile_m, wmma_tile_n, 1}, wmma_k_step};
+                    const auto fixed = [](const std::vector<uint32_t> &, bool) { return std::vector<uint32_t>{}; };
+                    create_mm_pipelines(dense_q8_0_wmma_key, {tile}, "matmul_q8_0_f16_wmma", matmul_q8_0_f16_wmma_cm1_len,
+                                        matmul_q8_0_f16_wmma_cm1_data, sizeof(vk_mat_mat_push_constants), 3, fixed,
+                                        false, true, wmma_subgroup_size, false);
+                    if (ggml_vk_dense_q8_0_wmma_pw_device(device)) {
+                        const auto & base = device->pipeline_matmul.at(dense_q8_0_wmma_key).front().unaligned;
+                        ggml_vk_create_pipeline(device, device->pipeline_q8_0_wmma_pw, "matmul_q8_0_f16_wmma_pw",
+                                                matmul_q8_0_f16_wmma_pw_cm1_len, matmul_q8_0_f16_wmma_pw_cm1_data, "main",
+                                                base->parameter_count, base->push_constant_size, base->wg_denoms, {},
+                                                base->align, false, true, wmma_subgroup_size);
+                    }
+                }
                 cm1_create_pf({GGML_TYPE_Q4_K,   GGML_TYPE_F16, false, false, false, true}, "matmul_q4_k_f16_pf",   matmul_q4_k_f16_pf_cm1_len,   matmul_q4_k_f16_pf_cm1_data);
                 cm1_create_pf({GGML_TYPE_Q5_K,   GGML_TYPE_F16, false, false, false, true}, "matmul_q5_k_f16_pf",   matmul_q5_k_f16_pf_cm1_len,   matmul_q5_k_f16_pf_cm1_data);
                 cm1_create_pf({GGML_TYPE_Q6_K,   GGML_TYPE_F16, false, false, false, true}, "matmul_q6_k_f16_pf",   matmul_q6_k_f16_pf_cm1_len,   matmul_q6_k_f16_pf_cm1_data);
@@ -9296,6 +9364,40 @@ static bool ggml_vk_can_quantize_y(const ggml_backend_vk_context * ctx, const gg
            ggml_vk_src1_prec_allows_q8(dst) && !x_non_contig;
 }
 
+static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_dense_q8_0_wmma_map(
+        const vk_device & device, const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->type != GGML_TYPE_Q8_0 || !ggml_vk_dense_q8_0_wmma_enabled() ||
+        a->ne[1] % wmma_tile_m != 0 || a->ne[0] % wmma_k_step != 0 ||
+        uint64_t(a->ne[0]) < dense_f16coopmat_min_k || !ggml_vk_dense_q8_0_wmma_columns_ok(a->ne[1], b->ne[1])) {
+        return nullptr;
+    }
+    const auto it = device->pipeline_matmul.find(dense_q8_0_wmma_key);
+    if (it == device->pipeline_matmul.end()) {
+        return nullptr;
+    }
+    // A uses 32-bit byte offsets; the f16 conversion reserves whole N tiles in prealloc_y.
+    const uint64_t padded_n = ROUNDUP_POW2(uint64_t(b->ne[1]), uint64_t(wmma_tile_n));
+    const uint64_t b_bytes = ggml_row_size(GGML_TYPE_F16, b->ne[0]) * padded_n * b->ne[2] * b->ne[3];
+    const uint64_t limit = device->properties.limits.maxStorageBufferRange;
+    return ggml_nbytes(a) <= limit && b_bytes <= limit ? &it->second : nullptr;
+}
+
+struct vk_dense_b_route {
+    ggml_type type;
+    const std::vector<vk_matmul_pipeline_pair> * wmma_map;
+};
+
+static vk_dense_b_route ggml_vk_dense_b_route(ggml_backend_vk_context * ctx, const ggml_tensor * w, const ggml_tensor * b,
+                                              const ggml_tensor * dst, ggml_type f16_type, bool x_non_contig, bool glu_pair) {
+    const bool f16coopmat = ggml_vk_dense_f16coopmat_route(ctx->device, w->type, w->ne[1], b->ne[1], b->ne[0], glu_pair);
+    const bool quantize = ggml_vk_can_quantize_y(ctx, b, dst, x_non_contig) && !f16coopmat;
+    // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
+    const bool prefer_f16 = (ctx->device->coopmat_support || ctx->device->coopmat2) && ggml_is_quantized(w->type) && b->type == GGML_TYPE_F32;
+    const auto type = ggml_vk_mul_mat_b_type(ctx, w->type, b, f16_type, ggml_prec_get_acc(dst), false, quantize, prefer_f16);
+    const auto * map = type == GGML_TYPE_Q8_1 && !glu_pair ? ggml_vk_dense_q8_0_wmma_map(ctx->device, w, b) : nullptr;
+    return {map ? GGML_TYPE_F16 : type, map};
+}
+
 static bool ggml_vk_convrot_gemm_prefers_split_k(const vk_device & device, int64_t rows, int64_t columns, int64_t depth) {
     constexpr int64_t max_small_rows    = 512;
     constexpr int64_t max_small_columns = 64;
@@ -9363,17 +9465,13 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
     const ggml_type x_reformat_type = full_f32 ? GGML_TYPE_F32 : f16_type;
 
-    const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
     // GLU_MUL_MAT: src1 was not computed; this call writes B from the GLU inputs (q8_1 for int8 MMQ, f16 for the XL tile)
     ggml_tensor * fused_glu = ctx->fused_glu_q8_1 == src1 ? ctx->fused_glu_q8_1 : nullptr;
-    const bool f16coopmat_route = ggml_vk_dense_f16coopmat_route(ctx->device, src0->type, ne01, ne11, ne10, fused_glu != nullptr);
-    const bool can_quantize_y = ggml_vk_can_quantize_y(ctx, src1, dst, x_non_contig) && !f16coopmat_route;
     const bool prefetch = ggml_vk_dense_f16coopmat_shape(src0->type, ne10, ne11) && ggml_vk_mm_prefetch_enabled(ctx->device);
-    // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
-    const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
-
-    const ggml_type y_kernel_type = full_f32 ? GGML_TYPE_F32 : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
-                                        ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
+    const vk_dense_b_route b_route = full_f32 ? vk_dense_b_route{GGML_TYPE_F32, nullptr} :
+        ggml_vk_dense_b_route(ctx, src0, src1, dst, f16_type, x_non_contig, fused_glu != nullptr);
+    const auto * wmma_map = b_route.wmma_map;
+    const ggml_type y_kernel_type = b_route.type;
 
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
@@ -9381,7 +9479,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     ggml_type mmp_type_a = src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
-    const std::vector<vk_matmul_pipeline_pair>* mmp_map = full_f32 ? full_f32_map :
+    const std::vector<vk_matmul_pipeline_pair>* mmp_map = wmma_map ? wmma_map : full_f32 ? full_f32_map :
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, prefetch);
 
     bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
@@ -9433,6 +9531,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             use_stream_k = false;
         }
     }
+    if (wmma_map != nullptr && mmp_map == wmma_map) {
+        ctx->dense_q8_0_wmma_count.fetch_add(1, std::memory_order_relaxed);
+    }
 
     constexpr uint32_t convrot_small_split_k = 2;
     const bool convrot_small_split = src0_override != nullptr && full_f32 && !disable_split_k &&
@@ -9451,6 +9552,16 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
     uint32_t padded_n = qy_needs_dequant ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
+    // Up to the columns its multiplying waves cover, the other waves can stage weights instead of multiplying.
+    if (wmma_map && pipeline == wmma_map->front().unaligned && split_k == 1 && ne11 <= GGML_VK_Q8_0_WMMA_PW_COLS &&
+        ctx->device->pipeline_q8_0_wmma_pw) {
+        pipeline = ctx->device->pipeline_q8_0_wmma_pw;
+        static std::atomic<bool> pw_logged {false};
+        if (!pw_logged.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_INFO("ggml_vulkan: Q8_0 WMMA producer waves engaged (m=%u n=%u k=%u)\n",
+                          (uint32_t) ne01, (uint32_t) ne11, (uint32_t) ne10);
+        }
+    }
     const uint64_t x_ne = ggml_nelements(src0);
     // 128 elements per Q8_1 x4 block
     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
@@ -26345,6 +26456,18 @@ static uint64_t ggml_backend_vk_glu_mul_mat_fusion_count(ggml_backend_t backend)
     return ctx->glu_mul_mat_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_dense_q8_0_wmma_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_wmma_count.load(std::memory_order_relaxed);
+}
+
+// whether the device has the dense Q8_0 WMMA tile (GGML_VK_Q8_0_WMMA=0 turns it off)
+static bool ggml_backend_vk_dense_q8_0_wmma_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return ggml_vk_dense_q8_0_wmma_enabled() && device->pipeline_matmul.count(dense_q8_0_wmma_key) != 0;
+}
+
 static uint64_t ggml_backend_vk_gdn_cache_fusion_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -26554,6 +26677,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_glu_mul_mat_fusion_count") == 0) {
         return (void *) ggml_backend_vk_glu_mul_mat_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_count") == 0) {
+        return (void *) ggml_backend_vk_dense_q8_0_wmma_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_supported") == 0) {
+        return (void *) ggml_backend_vk_dense_q8_0_wmma_supported;
     }
     if (strcmp(name, "ggml_backend_vk_glu_mul_mat_supported") == 0) {
         return (void *) ggml_backend_vk_glu_mul_mat_supported;

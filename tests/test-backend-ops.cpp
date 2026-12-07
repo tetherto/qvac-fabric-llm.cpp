@@ -18709,6 +18709,60 @@ static void add_mul_mat_strided_vec4_cases(std::vector<std::unique_ptr<test_case
     }
 }
 
+// A dense Q8_0 projection that the Vulkan WMMA tile takes up to 8192 rows: from 32 columns, and from 17 when M is 2048 or more.
+struct test_mul_mat_dense_q8_0_wmma : public test_mul_mat {
+    static constexpr int64_t wmma_min_n = 17;
+    static constexpr int64_t wmma_wide_n = 32;
+    static constexpr int64_t wmma_narrow_min_m = 2048;
+    static constexpr int64_t wmma_max_m = 8192;
+    bool has_counter = false;
+    bool supported = false;
+
+    test_mul_mat_dense_q8_0_wmma(int64_t m, int64_t n, int64_t k) :
+        test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",wmma_route=1"; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_dense_q8_0_wmma_count", "ggml_backend_vk_dense_q8_0_wmma_supported",
+                                    has_counter, supported);
+    }
+
+    bool takes_wmma() const {
+        return m <= wmma_max_m && (n >= wmma_wide_n || (n >= wmma_min_n && m >= wmma_narrow_min_m));
+    }
+
+    bool expect_fusion() override { return has_counter && supported && takes_wmma(); }
+
+    bool expect_no_fusion() override { return has_counter && supported && !takes_wmma(); }
+};
+
+// Inkling 2's four dense Q8_0 prefill projections (M, K).
+static constexpr int64_t dense_q8_projections[][2] = {{3072, 2304}, {2304, 3072}, {1024, 2304}, {384, 2304}};
+
+static void add_dense_q8_projection_cases(std::vector<std::unique_ptr<test_case>> & cases,
+                                          std::initializer_list<int64_t> widths) {
+    for (int64_t n : widths) {
+        for (const auto & [m, k] : dense_q8_projections) {
+            cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        }
+    }
+}
+
+static void add_dense_q8_producer_wave_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t m : {1024, 2304, 4096, 6912}) {
+        for (int64_t k : {2304, 4096, 6912}) {
+            for (int64_t n : {17, 24, 31, 32, 33, 48, 56, 64, 65, 128}) {
+                // The Inkling projection and WMMA column-bound cases already cover these five widths.
+                if (m == 1024 && k == 2304 && n <= 33) {
+                    continue;
+                }
+                cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(m, n, k));
+            }
+        }
+    }
+}
+
 static void add_single_query_softmax_tests(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
     if (perf) {
         for (int64_t cols : {1024, 4096, 8192}) {
@@ -20720,6 +20774,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 512, 4096, { 1, 1 }, { 1, 1 }));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, 300, 2048, { 1, 1 }, { 1, 1 }));
     }
+
+    add_dense_q8_projection_cases(test_cases, {33, 100, 512, 513, 2048});
+    // the WMMA tile's column bounds on the same projections: 16 stays off it, 17-31 take it on M 2048-8192, 32 on all four
+    for (int64_t n : {16, 17, 24, 31, 32}) {
+        for (const auto & [m, k] : dense_q8_projections) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(m, n, k));
+        }
+    }
+    add_dense_q8_producer_wave_cases(test_cases);
+    // the M bounds: 15 row tiles stay on MMQ below 32 columns and 65 at every width; 16 and 64 take the tile
+    for (int64_t m : {1920, 2048, 8192, 8320}) {
+        for (int64_t n : {17, 31, 32, 512}) {
+            test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(m, n, 2304));
+        }
+    }
+    // Change only K or M from the 384 x 2304 projection: either tail must leave the dense WMMA tile for int8 MMQ.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 384, 33, 2336, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 385, 33, 2304, {1, 1}, {1, 1}));
 
     // f16-B register-prefetch coopmat matmul (Vulkan RADV RDNA3, K >= 1024 and N >= 32): whole tiles, ragged M and N tiles
     // (non-prefetch loop), a batch with an odd superblock count per row, and a narrow shape split along k. On 40 CUs the
@@ -23709,6 +23781,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+
+    add_dense_q8_projection_cases(test_cases, {32, 64, 128, 256, 512, 1024, 2048});
 
     // Inkling 2's depth mixes in decode and prefill, with the states' RMS_NORM and CONCAT in front. Perf mode repeats only
     // the out node, so read the fused pass from GGML_VK_PERF_LOGGER (DEPTH_MIX), and the separate passes with

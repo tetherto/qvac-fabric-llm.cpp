@@ -625,12 +625,32 @@ endif()
 add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
+llama_build(test-vulkan-q8-wmma.cpp LINK ggml)
+if (GGML_VULKAN AND GGML_BACKEND_DL)
+    add_dependencies(test-vulkan-q8-wmma ggml-vulkan)
+endif()
+
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_VULKAN)
     # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
     llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -o LOOP_CTRL)
     set_tests_properties(test-vk-bf16-copy-fail PROPERTIES ENVIRONMENT "GGML_VK_FORCE_BF16_COPY_FAIL=1")
+    # producer waves on the 40-CU Radeon 8060S its canary counts are written for; other devices skip. The route
+    # bounds run in main, the 120-shape sweep (about 11 minutes) under its own label.
+    set(vk_cases_skip_marker VK_CASES_SKIPPED)
+    foreach(sweep IN ITEMS bounds full)
+        set(name test-vulkan-q8-wmma)
+        set(label main)
+        if (sweep STREQUAL "full")
+            set(name test-vulkan-q8-wmma-sweep)
+            set(label vulkan-strix)
+        endif()
+        llama_test_cmd(${CMAKE_COMMAND} NAME ${name} LABEL ${label}
+            ARGS -DTEST_EXE=$<TARGET_FILE:test-vulkan-q8-wmma> -DSKIP_MARKER=${vk_cases_skip_marker} -DSWEEP=${sweep}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vulkan-q8-wmma.cmake)
+        set_tests_properties(${name} PROPERTIES SKIP_REGULAR_EXPRESSION ${vk_cases_skip_marker})
+    endforeach()
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
