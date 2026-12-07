@@ -83,6 +83,7 @@ setup_home() {
   echo "project(speech)" > "$BENCH_HOME/src/speech/$SPEECH_SUBDIR/CMakeLists.txt"
   git -C "$BENCH_HOME/src/speech" add -A
   git -C "$BENCH_HOME/src/speech" -c user.name=test -c user.email=test@example.com commit -q -m fixture
+  add_in_tree_ggml "$BENCH_HOME/src/speech"
 }
 
 check_lib_backends() {
@@ -484,6 +485,23 @@ check_engine_build_source() {
   ok "an engine build configured from another source directory is discarded, one of the current source is kept"
 }
 
+check_no_update_requires_in_tree_ggml() {
+  local bench_home="$TMP/missing-ggml" run_dir label="missing-ggml"
+  run_dir="$bench_home/runs/$(date +%F)-$label"
+  make_engine_origin "$bench_home/src/speech" "$SPEECH_SUBDIR"
+  if (
+    unset GGML_PIN GGML_BRANCH
+    export BENCH_HOME="$bench_home"
+    . "$HERE/weekly.sh"
+    apply_quick_iterations() { exit 2; }
+    main --no-update --no-mail --backends cpu --label "$label"
+  ); then
+    fail "weekly.sh accepted a checkout without in-tree ggml"
+  fi
+  grep -q 'Set GGML_PIN or GGML_BRANCH' "$run_dir/FAILED" || fail "weekly.sh did not explain how to provide ggml"
+  ok "weekly.sh --no-update refuses a missing in-tree ggml before provisioning models"
+}
+
 check_gpu_lease() {
   (
     . "$HERE/weekly.sh"
@@ -542,6 +560,10 @@ check_build_marker() {
   if build_is_current cpu; then fail "build_is_current without a marker"; fi
   build_signature cpu > "$(build_marker cpu)"
   build_is_current cpu || fail "build_is_current with a matching marker"
+  if ENGINE_SRC="$ENGINE_CHECKOUT" build_is_current cpu; then fail "build_is_current after the engine source directory changed"; fi
+  local ggml_override="$TMP/same-commit-ggml"
+  git clone -q "$GGML_SRC" "$ggml_override"
+  if GGML_BRANCH=fixture GGML_SRC="$ggml_override" build_is_current cpu; then fail "build_is_current after the ggml source directory changed"; fi
   git -C "$ENGINE_SRC" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m bump
   if build_is_current cpu; then fail "build_is_current after the engine moved"; fi
   mkdir -p "$BUILDS_DIR/cuda"
@@ -560,7 +582,7 @@ check_build_marker() {
   touch "$TMP/rebuild/results/cuda/old.json"
   discard_backend_results "$TMP/rebuild" cuda
   [ ! -e "$TMP/rebuild/results/cuda/old.json" ] || fail "discard_backend_results kept old rows"
-  ok "build markers track the commits, the build options and the cmake prefixes, and a rebuild discards that backend's rows"
+  ok "build markers track commits, source directories, build options and CMake prefixes, and a rebuild discards that backend's rows"
 }
 
 check_fetch_models_offline() {
@@ -660,9 +682,24 @@ check_info_scripts() {
   FAMILIES_JSON="$TMP/families-test.json" bash "$HERE/collect-pins.sh" clone-test > "$TMP/pins.json" 2> "$TMP/pins.err" || fail "collect-pins.sh failed"
   [ ! -s "$TMP/pins.err" ] || fail "collect-pins.sh wrote errors: $(cat "$TMP/pins.err")"
   [ "$(jq -r .engine.sha "$TMP/pins.json")" = "$(git -C "$ENGINE_SRC" rev-parse HEAD)" ] || fail "pins engine sha"
+  jq -e '.ggml == .engine' "$TMP/pins.json" > /dev/null || fail "in-tree ggml pins differ from engine pins"
   [ "$(jq -r '.models[] | select(.name == "jfk-24k.wav") | .present' "$TMP/pins.json")" = "true" ] || fail "pins model entry"
   jq -e '.models[] | select(.name == "jfk-vocoder.mlmodelc")' "$TMP/pins.json" > /dev/null || fail "pins list the sidecar entry"
   ok "machine-info.sh and collect-pins.sh emit the expected JSON"
+}
+
+check_override_pins() {
+  local override="$BENCH_HOME/src/ggml" repo branch pin
+  make_engine_origin "$override" ""
+  repo="file://$override"
+  branch="$(git -C "$override" symbolic-ref --short HEAD)"
+  pin="$(repo_sha "$override")"
+  GGML_REPO="$repo" GGML_BRANCH="$branch" GGML_PIN="$pin" FAMILIES_JSON="$TMP/families-test.json" \
+    bash "$HERE/collect-pins.sh" clone-test > "$TMP/override-pins.json" || fail "collect-pins.sh with a ggml override"
+  jq -e --arg repo "$repo" --arg branch "$branch" --arg pin "$pin" \
+    '.ggml.repo == $repo and .ggml.branch == $branch and .ggml.pin == $pin and .ggml.sha == $pin and .ggml.sha != .engine.sha' \
+    "$TMP/override-pins.json" > /dev/null || fail "ggml override pins do not match the override checkout"
+  ok "collect-pins.sh records the override checkout and ref"
 }
 
 check_nvcc_release() {
@@ -741,7 +778,8 @@ main() {
   check_previous_and_prune
   check_default_source_layout
   check_ggml_source
-check_engine_build_source
+  check_engine_build_source
+  check_no_update_requires_in_tree_ggml
   check_gpu_lease
   check_build_marker
   check_fetch_models_offline
@@ -750,6 +788,7 @@ check_engine_build_source
   check_resume_keeps_load_samples
   check_weekly_helpers
   check_info_scripts
+  check_override_pins
   check_nvcc_release
   check_input_validation
   check_entry_points
