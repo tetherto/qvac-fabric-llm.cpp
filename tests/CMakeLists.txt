@@ -658,6 +658,10 @@ if (GGML_VULKAN)
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vulkan-q8-wmma.cmake)
         set_tests_properties(${name} PROPERTIES SKIP_REGULAR_EXPRESSION ${vk_cases_skip_marker})
     endforeach()
+    # graph_optimize keeps a SIGMOID next to the MUL that reads it; a runner without Vulkan0 skips
+    llama_build_and_test(test-vulkan-graph-optimize.cpp LINK ggml)
+    target_include_directories(test-vulkan-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    set_tests_properties(test-vulkan-graph-optimize PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)

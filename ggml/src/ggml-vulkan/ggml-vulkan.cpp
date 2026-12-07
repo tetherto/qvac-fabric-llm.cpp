@@ -24317,12 +24317,33 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return true;
         };
 
+        // A UNARY read only by the next node, a MUL (UNARY_MUL), waits for that MUL's other inputs so the pair stays
+        // adjacent; the test is structural, so graphs of every token count get the same order.
+        auto const &unary_mul_head_waits = [&](int n) -> bool {
+            const ggml_tensor * unary = graph->nodes[n];
+            if (unary->op != GGML_OP_UNARY || n + 1 >= graph->n_nodes || ggml_vk_unary_mul_op_index(ggml_get_unary_op(unary)) < 0 ||
+                ggml_node_get_use_count(graph, n) != 1) {
+                return false;
+            }
+            const ggml_tensor * mul = graph->nodes[n + 1];
+            if (mul->op != GGML_OP_MUL || (mul->src[0] != unary && mul->src[1] != unary)) {
+                return false;
+            }
+            for (int c = first_unused; c < n; ++c) {
+                if (!used[c] && is_src_of(mul, graph->nodes[c])) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         // Schedule the ready nodes from lo on before a pattern kept as one block, as the per-node lookahead would
         // have, so a pair after the block (MUL_MAT_ID + the MUL of its gathered scale) stays adjacent.
         auto const &schedule_ready_nodes = [&](int lo) {
             for (int j = lo; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
                 if (used[j] || in_situ_pattern(j) || in_short_conv_pattern(j) || in_short_conv_state[j] || in_control_mix_pattern(j) ||
-                    in_depth_mix_pattern(j) || in_l2_clip_pattern(j) || in_loop_ctrl_pattern(j) || !is_ready(j)) {
+                    in_depth_mix_pattern(j) || in_l2_clip_pattern(j) || in_loop_ctrl_pattern(j) || !is_ready(j) ||
+                    unary_mul_head_waits(j)) {
                     continue;
                 }
                 new_order.push_back(graph->nodes[j]);
@@ -24776,7 +24797,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
                 !gated_norm_order(j).empty() ||
-                !mmid_scale_order(j).empty()) {
+                !mmid_scale_order(j).empty() ||
+                unary_mul_head_waits(j)) {
                 continue;
             }
             bool ok = true;
