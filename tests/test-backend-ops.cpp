@@ -8441,6 +8441,69 @@ struct test_ssm_conv_state : public test_case {
 // SET_ROWS + SSM_CONV + SILU): the windows of the concat go to the slots of a [3*C, cells*K] cache, slot k of cell c in
 // row k*cells + c. the graph has the order the Metal graph optimize gives the model graphs (the concat and the SET_ROWS
 // next to the conv, see test-metal-graph-optimize), which the compare here does not run
+// the tail of the qwen4exp hyper-connection mixer: SCALE of the down rows, SILU of the first 256, the up projection to
+// hc*n_embd gates and the gated stream mean (GGML_METAL_FUSION_HC_PRE_MM)
+struct test_hc_pre_mm : public test_case {
+    const ggml_type type;
+    const int64_t n_embd, hc, n_t;
+
+    mutable bool has_fusion_label = false;
+
+    std::vector<ggml_tensor *> outs;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_PRE_MM";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, n_embd, hc, n_t);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, "SCALE+UNARY+MUL_MAT+DSV4_HC_PRE");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion()    override { return has_fusion_label && n_t <= 8; }
+    bool expect_no_fusion() override { return has_fusion_label && n_t >  8; }
+
+    // the CPU rounds the activations of the bf16/q8_0 projection to the weight type, as for MUL_MAT
+    double max_nmse_err() override { return 5e-4; }
+
+    test_hc_pre_mm(ggml_type type = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t hc = 4, int64_t n_t = 8)
+        : type(type), n_embd(n_embd), hc(hc), n_t(n_t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_lo = 256;
+
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_t);
+        ggml_set_name(r, "r");
+        ggml_tensor * sc = ggml_scale(ctx, r, 1.0f/(float) hc);
+        ggml_set_name(sc, "sc");
+        ggml_set_output(sc);
+
+        ggml_tensor * lo = ggml_view_2d(ctx, sc, n_lo, n_t, sc->nb[1], 0);
+        ggml_tensor * s  = ggml_silu(ctx, lo);
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, n_lo, hc*n_embd);
+        ggml_set_name(w, "w");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w, s);
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_t);
+        ggml_set_name(x, "x");
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, x, ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f/(float) hc);
+        ggml_set_name(out, "out");
+
+        outs = { sc, out };
+        return out;
+    }
+};
+
 struct test_ssm_conv_verify : public test_case {
     const int64_t channels, n_t, n_s, K;
     const bool inplace;
@@ -23707,6 +23770,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace, false, 0, 128, true, true)); // two new columns: no fusion
     }
 
+    // Qwen4-35B-A3B hyper-connection mixer tail, decode to 32-token verify batches, and past the fused range
+    for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 24, 32, 40}) {
+            test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t));
+        }
+        test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
+    }
+
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     // one token per seq: the CUDA decode kernel (S_v 64 / 128), with k-head broadcast, snapshots, a q shared by the seqs
     // and non-contiguous q/k/v
@@ -23993,6 +24064,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // Qwen4-35B-A3B hyper-connection mixer: down (+ inject) [8192 -> 260] and up [256 -> 8192] at 1 to 16 tokens
+    for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        for (int n : {1, 4, 8, 16}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}));
+        }
+    }
     add_single_query_softmax_tests(test_cases, true);
     // bandwidth comparison at Bonsai-2 shapes
     for (ggml_type t : {GGML_TYPE_PTQ1_0, GGML_TYPE_PQ2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_TQ2_0}) {
