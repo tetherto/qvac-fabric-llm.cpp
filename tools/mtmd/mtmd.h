@@ -169,6 +169,10 @@ struct mtmd_context_params {
     // and audio input is rejected. Use it when the caller never sends audio and wants
     // the memory back.
     bool skip_audio;
+
+    // writable directory for the Core ML FFN programs of the vision encoder, NULL disables them.
+    // Needs a -DLLAMA_COREML_FFN=ON build; unsupported encoders keep the normal FFN.
+    const char * coreml_ffn_cache;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

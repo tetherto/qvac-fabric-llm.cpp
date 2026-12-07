@@ -44,6 +44,7 @@ struct mtmd_graph {
     const float eps;
     float kq_scale; // TODO: maybe move this to hparams
     const mtmd_flash_attn_type flash_attn_type;
+    mtmd_coreml_ffn * coreml_ffn = nullptr; // vision FFN sidecar, nullptr when off
 
     // TODO [QWEN_VIDEO]: improve this in the future
     int n_batch = 1;

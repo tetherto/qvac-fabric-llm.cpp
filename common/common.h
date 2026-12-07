@@ -1000,6 +1000,8 @@ inline bool common_create_directories(const std::filesystem::path & path, std::e
 
 std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
+// --coreml-ffn-cache, or <cache dir>/coreml-ffn
+std::string common_coreml_ffn_cache(const common_params & params);
 std::filesystem::path fs_get_config_directory();
 
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);

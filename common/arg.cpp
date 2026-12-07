@@ -3095,7 +3095,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--coreml-ffn"},
-        "run part of each FFN through Core ML for prompts of 256+ tokens (Qwen3.5-0.8B/2B/4B/9B and Qwen3.8-27B, -DLLAMA_COREML=ON builds; default: off)",
+        "run part of each FFN through Core ML for prompts of 256+ tokens (Qwen3.5-0.8B/2B/4B/9B and Qwen3.8-27B) and in the Qwen3.5 vision encoder (-DLLAMA_COREML=ON builds; default: off)",
         [](common_params & params) {
             params.coreml_ffn = true;
         }

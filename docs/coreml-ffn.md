@@ -46,6 +46,14 @@ On a MacBook Air M2 (16 GB) with Q4_K_M models, `llama-perplexity` prefill over 
 
 On an M3 Ultra with `Qwen3.8-27B-Q4_0`, `llama-server` prefill of a 4372-token prompt went from 341.7 tok/s on Metal to 470.5 tok/s with the default split. The KL divergence from Metal's logits was 1e-5 to 7e-5.
 
+## Vision encoder
+
+With `--mmproj`, `--coreml-ffn` also runs part of the Qwen3.5 vision encoder FFN through Core ML in `llama-mtmd-cli` and `llama-server`. The encoder is `qwen3vl_merger` with 1024 hidden and 4096 FFN channels: 1024 channels stay on Metal and 3072 run through one Core ML program per layer. Only the second half of the layers use it, because errors in the earlier layers grow through the rest of the encoder. Other encoders log a warning and run on Metal. Library users set `mtmd_context_params.coreml_ffn_cache` to a writable directory.
+
+The template `gelu-f16-h1024-c3072` keeps FP16 weights, because int8 weights moved the image embeddings by about 7%. It computes the tanh GELU as `x * e / (1 + e)` with `e = exp(2z)`: `1 + tanh(z)` cancels in FP16 for the negative inputs of this FFN. The compiled programs take 144 MB and the first start exports and compiles them in under a second.
+
+On a MacBook Air M4 (16 GB) with `Qwen3.5-4B-Q4_K_M` and `mmproj-F16`, `llama-mtmd-cli` encoded a 1024x1024 image in 1999 ms instead of 2185 ms, and a 1536x1536 image (four 768x768 tiles and an overview) in 4648 ms instead of 5138 ms (medians of three alternating runs). With the text sidecar as well, the time to the first token went from 5586 to 4101 ms and from 14547 to 10463 ms. The mean relative error of the image embeddings against Metal was 0.37% and 0.30%; turning flash attention off on Metal gives 0.48% and 0.24%.
+
 ## Library integration
 
 Build `libllama` with `-DLLAMA_COREML=ON` to use the in-graph FFN sidecar from a native application or addon. That option also builds the EmbeddingGemma sidecar; `-DLLAMA_COREML_FFN=ON` alone builds only the FFN sidecar, and `-DLLAMA_COREML_FFN=OFF` keeps only the embedding one. It works with examples, tools and common utilities disabled. Each context must own its scheduler. The installed header is `llama-coreml-ffn.h`; the ordinary build keeps the API and reports the feature unavailable.

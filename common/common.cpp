@@ -1027,6 +1027,10 @@ std::filesystem::path fs_get_cache_file(const std::string & filename) {
     return cache_directory / filename;
 }
 
+std::string common_coreml_ffn_cache(const common_params & params) {
+    return params.coreml_ffn_cache.empty() ? (fs_get_cache_directory() / "coreml-ffn").string() : params.coreml_ffn_cache;
+}
+
 //
 // TTY utils
 //
@@ -1523,7 +1527,7 @@ common_init_result_ptr common_init_from_model_and_params(llama_model* model, com
             COM_WRN("%s", "Core ML FFN is unavailable in this build; enable -DLLAMA_COREML=ON; using Metal\n");
         } else {
             auto ffn_params = llama_coreml_ffn_default_params();
-            const std::string cache = params.coreml_ffn_cache.empty() ? (fs_get_cache_directory() / "coreml-ffn").string() : params.coreml_ffn_cache;
+            const std::string cache = common_coreml_ffn_cache(params);
             ffn_params.cache_dir = cache.c_str();
             if (params.coreml_ffn_packages > 0) {
                 ffn_params.metal_channels = params.coreml_ffn_metal;

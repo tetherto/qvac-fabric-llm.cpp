@@ -22,6 +22,10 @@ The Qwen3.5-4B and 9B templates use the same versions:
     make_template.py int8-h2560-c6656 --hidden 2560 --channels 6656 --chunk 2048
     make_template.py int8-h2560-c6144 --hidden 2560 --channels 6144 --chunk 2048
     make_template.py int8-h4096-c8192 --hidden 4096 --channels 8192 --chunk 2048
+
+The Qwen3.5 vision encoder template (tools/mtmd, up projection with bias, tanh GELU, down projection) keeps FP16
+weights: int8 weights move the image embeddings too far. Same versions:
+    make_template.py gelu-f16-h1024-c3072 --act gelu --weights f16 --hidden 1024 --channels 3072 --chunk 2048
 """
 
 import argparse
@@ -37,7 +41,7 @@ import numpy as np
 logger = logging.getLogger("make_template")
 
 
-def build(path, tokens, chunk, weights):
+def build(path, tokens, chunk, weights, act, int8=True):
     channels, hidden = weights["up"].shape
 
     @mb.program(input_specs=[mb.TensorSpec(shape=(tokens, hidden))], opset_version=ct.target.macOS15)
@@ -47,18 +51,27 @@ def build(path, tokens, chunk, weights):
         # Split intermediate channels for ANE compilation.
         for start in range(0, channels, chunk):
             end = min(start + chunk, channels)
-            up = mb.conv(x=x, weight=weights["up"][start:end, :, None, None])
-            gate = mb.conv(x=x, weight=weights["gate"][start:end, :, None, None])
-            half = mb.mul(x=gate, y=0.5)
-            activated = mb.mul(x=mb.mul(x=half, y=mb.add(x=mb.tanh(x=half), y=1.0)), y=up)
+            if act == "gelu":
+                up = mb.conv(x=x, weight=weights["up"][start:end, :, None, None], bias=weights["upb"][start:end])
+                # tanh GELU as x * e / (1 + e), e = exp(2z): 1 + tanh(z) cancels in FP16 for negative inputs
+                cube = mb.mul(x=mb.mul(x=mb.mul(x=up, y=up), y=up), y=0.044715)
+                z2 = mb.clip(x=mb.mul(x=mb.add(x=up, y=cube), y=float(2 * np.sqrt(2 / np.pi))), alpha=-30.0, beta=10.0)
+                e = mb.exp(x=z2)
+                activated = mb.mul(x=up, y=mb.real_div(x=e, y=mb.add(x=e, y=1.0)))
+            else:
+                up = mb.conv(x=x, weight=weights["up"][start:end, :, None, None])
+                gate = mb.conv(x=x, weight=weights["gate"][start:end, :, None, None])
+                half = mb.mul(x=gate, y=0.5)
+                activated = mb.mul(x=mb.mul(x=half, y=mb.add(x=mb.tanh(x=half), y=1.0)), y=up)
             part = mb.conv(x=activated, weight=weights["down"][:, start:end, None, None].copy())
             result = part if result is None else mb.add(x=result, y=part)
         return mb.transpose(x=mb.squeeze(x=result, axes=[0, 2]), perm=[1, 0], name="y")
 
     model = ct.convert(program, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS15,
                        compute_precision=ct.precision.FLOAT16, skip_model_load=True)
-    config = ct.optimize.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", granularity="per_channel", weight_threshold=4096)
-    model = ct.optimize.coreml.linear_quantize_weights(model, ct.optimize.coreml.OptimizationConfig(global_config=config))
+    if int8:
+        config = ct.optimize.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", granularity="per_channel", weight_threshold=4096)
+        model = ct.optimize.coreml.linear_quantize_weights(model, ct.optimize.coreml.OptimizationConfig(global_config=config))
     model.save(str(path))
     return model
 
@@ -79,17 +92,20 @@ def main():
     parser.add_argument("--hidden", type=int, default=5120)
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--chunk", type=int, default=2048)
+    parser.add_argument("--act", choices=("swiglu", "gelu"), default="swiglu")
+    parser.add_argument("--weights", choices=("int8", "f16"), default="int8")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     if args.output.exists():
         parser.error("output already exists")
     C, H = args.channels, args.hidden
     rng = np.random.default_rng(11259)
-    weights = {k: (rng.standard_normal(s) * 0.02).astype(np.float16) for k, s in (("gate", (C, H)), ("up", (C, H)), ("down", (H, C)))}
+    shapes = (("gate", (C, H)), ("up", (C, H)), ("down", (H, C))) if args.act == "swiglu" else (("up", (C, H)), ("upb", (C,)), ("down", (H, C)))
+    weights = {k: (rng.standard_normal(s) * 0.02).astype(np.float16) for k, s in shapes}
     work = args.output.with_name(args.output.name + ".build")
     shutil.rmtree(work, ignore_errors=True)
     package = work / "ffn.mlpackage"
-    build(package, args.tokens, args.chunk, weights)
+    build(package, args.tokens, args.chunk, weights, args.act, args.weights == "int8")
 
     # identify every blob by its contents: int8 data and FP16 scales of a weight chunk, or the zero conv bias
     blob = (package / "Data/com.apple.CoreML/weights/weight.bin").read_bytes()
@@ -99,8 +115,15 @@ def main():
     candidates = []
     for start in range(0, C, args.chunk):
         end = min(start + args.chunk, C)
-        for role, w in (("up", weights["up"][start:end]), ("gate", (weights["gate"][start:end] * np.float16(0.5)).astype(np.float16)),
-                        ("down", weights["down"][:, start:end])):
+        roles = [("up", weights["up"][start:end]), ("down", weights["down"][:, start:end])]
+        if args.act == "swiglu":
+            roles.append(("gate", (weights["gate"][start:end] * np.float16(0.5)).astype(np.float16)))
+        else:
+            candidates.append(("upb", "data", start, end, weights["upb"][start:end]))
+        for role, w in roles:
+            if args.weights == "f16":
+                candidates.append((role, "data", start, end, np.ascontiguousarray(w)))
+                continue
             q, s = quantize(w)
             candidates.append((role, "data", start, end, q))
             candidates.append((role, "scale", start, end, s))

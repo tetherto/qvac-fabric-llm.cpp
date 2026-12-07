@@ -32,7 +32,7 @@ struct otf_blob {
     uint64_t    offset; // of the blob metadata in weight.bin
     uint32_t    dtype;  // MILBlob data type: 1 = FP16, 4 = int8
     uint64_t    size;
-    std::string role;   // up, gate, down, bias
+    std::string role;   // up, gate, down, bias, upb (FP16 up bias of a non-gated FFN)
     std::string kind;   // data, scale, zero
     int         start, end;
     int64_t     rows, cols;
@@ -70,23 +70,26 @@ struct otf_template {
 };
 
 // FFN weights of one layer as FP16, rounded like gguf-py dequantize(...).astype(np.float16)
+// gated: SwiGLU gate, up and down; otherwise up with its bias and down (mtmd vision towers, prefix "v.blk.")
 struct otf_layer {
     int64_t hidden = 0, inter = 0;
     std::vector<_Float16> gate, up; // [inter, hidden]
     std::vector<_Float16> down;     // [hidden, inter]
+    std::vector<_Float16> up_bias;  // [inter], non-gated only
 
-    void read(const std::string & gguf_path, int layer) {
+    void read(const std::string & gguf_path, int layer, const std::string & prefix = "blk.", bool gated = true) {
         ggml_context * meta = nullptr;
         gguf_context * gguf = gguf_init_from_file(gguf_path.c_str(), {true, &meta});
         std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf_owner(gguf, gguf_free);
         std::unique_ptr<ggml_context, decltype(&ggml_free)> meta_owner(meta, ggml_free);
         if (!gguf || !meta) { throw std::runtime_error("could not read GGUF header of " + gguf_path); }
         std::ifstream file(gguf_path, std::ios::binary);
-        auto load = [&](const char * kind, std::vector<_Float16> & out, int64_t & ne0, int64_t & ne1) {
-            const std::string name = "blk." + std::to_string(layer) + ".ffn_" + kind + ".weight";
+        auto load = [&](const char * kind, std::vector<_Float16> & out, int64_t & ne0, int64_t & ne1, const char * suffix = "weight") {
+            const std::string name = prefix + std::to_string(layer) + ".ffn_" + kind + "." + suffix;
             const int64_t id = gguf_find_tensor(gguf, name.c_str());
             const ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
-            if (id < 0 || !t || ggml_n_dims(t) != 2) { throw std::runtime_error("missing matrix " + name); }
+            const int dims = std::string(suffix) == "bias" ? 1 : 2;
+            if (id < 0 || !t || ggml_n_dims(t) != dims) { throw std::runtime_error("missing tensor " + name); }
             const auto * traits = ggml_get_type_traits(t->type);
             if (t->ne[0] > 32768 || t->ne[1] > 32768) { throw std::runtime_error("FFN matrix too large"); }
             if (!traits->to_float && t->type != GGML_TYPE_F32) { throw std::runtime_error("no dequantization for " + name); }
@@ -106,12 +109,19 @@ struct otf_layer {
             }
         };
         int64_t g0, g1, u0, u1, d0, d1;
-        load("gate", gate, g0, g1);
         load("up", up, u0, u1);
         load("down", down, d0, d1);
-        if (g0 != u0 || g1 != u1 || d0 != g1 || d1 != g0) { throw std::runtime_error("not a dense SwiGLU FFN"); }
-        hidden = g0;
-        inter = g1;
+        if (gated) {
+            load("gate", gate, g0, g1);
+            if (g0 != u0 || g1 != u1) { throw std::runtime_error("not a dense SwiGLU FFN"); }
+        } else {
+            int64_t b0, b1;
+            load("up", up_bias, b0, b1, "bias");
+            if (b0 != u1) { throw std::runtime_error("up bias does not match the up projection"); }
+        }
+        if (d0 != u1 || d1 != u0) { throw std::runtime_error(gated ? "not a dense SwiGLU FFN" : "not a dense FFN"); }
+        hidden = u0;
+        inter = u1;
     }
 };
 
@@ -196,6 +206,24 @@ static void otf_write_package(const otf_template & t, const otf_layer & w, int c
         if (b.kind == "zero") {
             const std::vector<char> zeros(b.size);
             out.write(zeros.data(), zeros.size());
+        } else if (b.role == "upb") {
+            const size_t n = size_t(b.end - b.start);
+            if (w.up_bias.size() != size_t(w.inter) || n * sizeof(_Float16) != b.size) { throw std::runtime_error("up bias differs from the template"); }
+            out.write((const char *) (w.up_bias.data() + c0 + b.start), b.size);
+        } else if (b.kind == "data" && b.dtype == 1 && (b.role == "up" || b.role == "down")) {
+            // FP16 weights, not quantized
+            const size_t n = size_t(b.end - b.start);
+            std::vector<_Float16> rows;
+            if (b.role == "up") {
+                rows.assign(w.up.begin() + (c0 + b.start) * w.hidden, w.up.begin() + (c0 + b.end) * w.hidden);
+            } else {
+                rows.resize(size_t(w.hidden) * n);
+                for (int64_t r = 0; r < w.hidden; ++r) {
+                    std::copy_n(w.down.begin() + r * w.inter + c0 + b.start, n, rows.begin() + r * n);
+                }
+            }
+            if (rows.size() * sizeof(_Float16) != b.size) { throw std::runtime_error("blob size differs from the template"); }
+            out.write((const char *) rows.data(), b.size);
         } else {
             const auto & q = quantized(b);
             const char * bytes = b.kind == "data" ? (const char *) q.first.data() : (const char *) q.second.data();

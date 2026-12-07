@@ -55,6 +55,26 @@ int main() {
         std::vector<char> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
         check(bytes.size() == 320 && memcmp(bytes.data() + 128, q, 8) == 0, "package weight bytes");
         check(memcmp(bytes.data() + 256, scale, 4) == 0, "package scale bytes");
+        // non-gated FFN with FP16 weights and an up bias (mtmd vision encoders), channels [2, 4) of 4
+        otf_template f16;
+        f16.channels = 2;
+        f16.hidden = 2;
+        f16.program = {1};
+        f16.manifest = "{}";
+        f16.blobs = {{64, 1, 8, "up", "data", 0, 2, 2, 2}, {192, 1, 4, "upb", "data", 0, 2, 2, 1}, {320, 1, 8, "down", "data", 0, 2, 2, 2}};
+        otf_layer vision;
+        vision.hidden = 2;
+        vision.inter = 4;
+        vision.up = {1, 2, 3, 4, 5, 6, 7, 8};
+        vision.up_bias = {-1, -2, -3, -4};
+        vision.down = {10, 11, 12, 13, 20, 21, 22, 23};
+        otf_write_package(f16, vision, 2, dir / "f16");
+        std::ifstream f16_input(dir / "f16/Data/com.apple.CoreML/weights/weight.bin", std::ios::binary);
+        std::vector<char> f16_bytes((std::istreambuf_iterator<char>(f16_input)), std::istreambuf_iterator<char>());
+        const _Float16 up_rows[] = {5, 6, 7, 8}, bias[] = {-3, -4}, down_cols[] = {12, 13, 22, 23};
+        check(f16_bytes.size() == 448 && memcmp(f16_bytes.data() + 128, up_rows, 8) == 0, "FP16 up rows of the channel range");
+        check(memcmp(f16_bytes.data() + 256, bias, 4) == 0, "FP16 up bias of the channel range");
+        check(memcmp(f16_bytes.data() + 384, down_cols, 8) == 0, "FP16 down columns of the channel range");
         const auto first = otf_cache_dir(dir, (dir / "Data/com.apple.CoreML/model.mlmodel").string(), t);
         t.program[0] = 9;
         check(first != otf_cache_dir(dir, (dir / "Data/com.apple.CoreML/model.mlmodel").string(), t), "template program must invalidate cache");
