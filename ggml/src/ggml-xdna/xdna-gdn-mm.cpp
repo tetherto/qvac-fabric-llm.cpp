@@ -138,8 +138,9 @@ std::vector<uint32_t> build_seq(int nx, int no) {
 }  // namespace
 
 bool xdna_gdn_mm_supported(const ggml_tensor * node) {
-    if (!node || node->op != GGML_OP_GATED_DELTA_NET || xdna_env_int("GGML_XDNA_GDN_MM", 1) == 0 ||
-        !artifact_present()) {
+    // no trees (ggml_gated_delta_net_tree) yet
+    if (!node || node->op != GGML_OP_GATED_DELTA_NET || node->src[6] != nullptr ||
+        xdna_env_int("GGML_XDNA_GDN_MM", 1) == 0 || !artifact_present()) {
         return false;
     }
     const ggml_tensor * q = node->src[0];

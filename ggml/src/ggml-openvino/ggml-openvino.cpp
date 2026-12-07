@@ -1684,12 +1684,18 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (((const int32_t *) op->op_params)[0] > 1) {
             return {false, "GATED_DELTA_NET with K > 1 (multiple state snapshots) is not supported"};
         }
+        if (op->src[6] != nullptr) {
+            return {false, "GATED_DELTA_NET trees (ggml_gated_delta_net_tree) are not supported"};
+        }
         break;
     }
     case GGML_OP_SSM_CONV: {
         // qwen3next is numerically unstable with OpenVINO SSM_CONV.
         // Keep this op on CPU until the OpenVINO implementation is fixed.
         // return true;
+        if (op->src[2] != nullptr) {
+            return {false, "SSM_CONV trees (ggml_ssm_conv_tree) are not supported"};
+        }
         break;
     }
     case GGML_OP_VIEW: {

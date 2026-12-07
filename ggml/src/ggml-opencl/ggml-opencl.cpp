@@ -13043,7 +13043,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                    (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
         case GGML_OP_SSM_CONV:
-            return (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32);
+            // no trees (ggml_ssm_conv_tree) yet
+            return (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    op->src[2] == nullptr);
         case GGML_OP_SSM_SCAN: {
                 if (op->type != GGML_TYPE_F32 || op->src[0]->type != GGML_TYPE_F32 ||
                     op->src[1]->type != GGML_TYPE_F32 || op->src[2]->type != GGML_TYPE_F32 ||
@@ -13057,8 +13059,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
         case GGML_OP_GATED_DELTA_NET:
             {
-                // Match the Vulkan backend: only F32 -> F32, S_v in {16, 32, 64, 128}.
-                if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                // Match the Vulkan backend: only F32 -> F32, S_v in {16, 32, 64, 128}, no trees (ggml_gated_delta_net_tree).
+                if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || op->src[6] != nullptr) {
                     return false;
                 }
                 const int64_t S_v = op->src[2]->ne[0];

@@ -255,6 +255,17 @@ bool llama_batch_allocr::init(
 
     // kept empty if no entry has one
     for (int32_t i = 0; i < n_tok; ++i) {
+        if (batch_inp.tokens[i].tree_parent != -2) {
+            tree_parent.resize(n_tok, -1);
+            const int32_t p = batch_inp.tokens[i].tree_parent;
+            if (p >= i) {
+                LLAMA_LOG_ERROR("%s: the tree parent %d of entry %d does not come before it\n", __func__, p, i);
+                return false;
+            }
+            tree_parent[i] = p;
+        }
+    }
+    for (int32_t i = 0; i < n_tok; ++i) {
         if (batch_inp.tokens[i].decision_order != 0) {
             decision_order.resize(n_tok, 0);
             decision_order[i] = batch_inp.tokens[i].decision_order;
@@ -1005,6 +1016,7 @@ void llama_batch_allocr::clear() {
     seq_id_unq  .clear();
     output      .clear();
     decision_order.clear();
+    tree_parent .clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -1067,6 +1079,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->output    .resize(n_tokens);
     udata->type      .resize(mixed ? n_tokens : 0);
     udata->decision_order.resize(decision_order.empty() ? 0 : n_tokens);
+    udata->tree_parent.resize(tree_parent.empty() ? 0 : n_tokens);
 
     udata->batch_idxs = idxs;
 
@@ -1120,6 +1133,19 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->decision_order[i] = decision_order[idxs[i]];
         }
 
+        if (!tree_parent.empty()) {
+            // the parent's index in this ubatch, -1 if it is not in it
+            const int32_t p = tree_parent[idxs[i]];
+            int32_t local = -1;
+            for (size_t j = 0; p >= 0 && j < i; ++j) {
+                if (idxs[j] == p) {
+                    local = (int32_t) j;
+                    break;
+                }
+            }
+            udata->tree_parent[i] = local;
+        }
+
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
 
@@ -1166,7 +1192,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.type         =*/ mixed ? udata->type.data() : nullptr,
         /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
         /*.seq_off      =*/ seq_lens ? udata->seq_off.data() : nullptr,
-        /*.data         =*/ std::move(udata),
+        /*.data         =*/ udata,
+        /*.tree_parent  =*/ udata->tree_parent.empty() ? nullptr : udata->tree_parent.data(),
     };
 
     if (debug > 0) {
@@ -1562,6 +1589,14 @@ bool llama_batch_ext::set_output(int32_t idx, bool output_last) {
     return true;
 }
 
+bool llama_batch_ext::set_tree_parent(int32_t idx, int32_t parent) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || parent < -1 || parent >= idx) {
+        return false;
+    }
+    tokens[idx].tree_parent = parent;
+    return true;
+}
+
 bool llama_batch_ext::set_decision_order(int32_t idx, int32_t order) {
     if (idx < 0 || idx >= (int32_t) tokens.size()) {
         return false;
@@ -1651,6 +1686,10 @@ bool llama_batch_ext_set_output_logits(llama_batch_ext * batch, int32_t idx, boo
 
 bool llama_batch_ext_set_decision_order(llama_batch_ext * batch, int32_t idx, llama_decision_order order) {
     return batch->set_decision_order(idx, order);
+}
+
+bool llama_batch_ext_set_tree_parent(llama_batch_ext * batch, int32_t idx, int32_t parent) {
+    return batch->set_tree_parent(idx, parent);
 }
 
 // llama_batch_compat

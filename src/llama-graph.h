@@ -295,6 +295,32 @@ public:
     const llm_arch arch;
 };
 
+// tree verify (llama_ubatch::is_tree, one sequence): the parent of each token and tables of the columns that the token
+// convolutions read along each token's path, see llm_graph_context::build_tree_cols
+class llm_graph_input_tree : public llm_graph_input_i {
+public:
+    virtual ~llm_graph_input_tree() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // I32 [n_tokens]: the ubatch index of each token's parent, -1 for the token after the last one before the ubatch
+    ggml_tensor * parents = nullptr;
+
+    // I32 [steps.size(), n_tokens]: entry [j, t] is the column of [n_hist history columns, the n_tokens new ones] that is
+    // steps[j] tokens before token t along its path (0: its own column n_hist + t); past the root of the tree the walk
+    // goes down the history columns
+    struct cols {
+        int64_t              n_hist;
+        std::vector<int32_t> steps;
+        ggml_tensor *        t;
+    };
+    std::vector<cols> tables;
+
+    static int32_t col_back(const llama_ubatch & ubatch, int64_t n_hist, int64_t t, int32_t steps);
+};
+
 class llm_graph_input_rs : public llm_graph_input_i {
 public:
     llm_graph_input_rs(const llama_memory_recurrent_context * mctx) : mctx(mctx) {}
@@ -933,7 +959,8 @@ struct llm_graph_params {
                 (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
-            (!ubatch.embd_row   == !other.ubatch.embd_row);
+            (!ubatch.embd_row   == !other.ubatch.embd_row) &&
+            ubatch.is_tree()    == other.ubatch.is_tree();
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
@@ -1562,8 +1589,23 @@ struct llm_graph_context {
             const llm_graph_get_rows_fn & get_state_rows = nullptr,
                    bool   in_place = false) const;
 
+    // tree verify (ubatch.is_tree()): the parents of the ubatch tokens, I32 [n_tokens], see llm_graph_input_tree
+    ggml_tensor * build_tree_parents() const;
+
+    // tree verify: I32 [steps.size(), n_tokens], the columns steps[j] tokens back along each token's path, of a
+    // convolution input with n_hist history columns (see llm_graph_input_tree::cols)
+    ggml_tensor * build_tree_cols(int64_t n_hist, const std::vector<int32_t> & steps) const;
+
+    // build_tree_cols repeated for n_rep rows, I32 [steps.size()*n_tokens, n_rep, 1]: the GET_ROWS indices that pick the
+    // columns from a conv input viewed as [1, n_hist + n_tokens, n_rep]. one per graph and table
+    ggml_tensor * build_tree_cols_rep(int64_t n_hist, const std::vector<int32_t> & steps, int64_t n_rep) const;
+
+    mutable llm_graph_input_tree * inp_tree = nullptr;
+    mutable std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tree_cols_rep; // (table, repeated) per n_rep
+
     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
-    // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch
+    // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch. a tree (one
+    // sequence, a slot per token) stores the n_cols columns of each token's path
     void build_conv_state_store(
             llm_graph_input_rs * inp,
             ggml_tensor * s,

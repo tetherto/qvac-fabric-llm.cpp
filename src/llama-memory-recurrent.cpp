@@ -338,6 +338,33 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rec_rows.begin(), rec_rows.end(), 0);
 }
 
+bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+    if (seq_id < 0 || seq_id >= (int64_t) size || keep.empty() || !keep[0]) {
+        return false;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0) {
+        return false;
+    }
+    auto & cell = cells[tail_id];
+
+    // the last accepted token
+    int32_t b = (int32_t) keep.size() - 1;
+    while (b > 0 && !keep[b]) {
+        --b;
+    }
+    const int32_t rollback = (int32_t) keep.size() - 1 - b;
+    if (rollback > (int32_t) n_rs_seq || (!gdn_deferred && rollback > (int32_t) cell.rs_max)) {
+        LLAMA_LOG_ERROR("%s: no rollback slot for token %d of a tree of %zu\n", __func__, b, keep.size());
+        return false;
+    }
+
+    // seq_rm(seq_id, pos_last + 1, -1) rolls back cell.pos - pos_last tokens, which reads the slot of token b
+    cell.pos = pos_last + rollback;
+
+    return true;
+}
+
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     uint32_t new_head = size;
 
@@ -862,7 +889,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_new) {
+        // a tree (speculative verify) ends at the depth of its last token, see tree_accept()
+        if (ubatch.n_pos == 1 && cell.pos >= 0 && !ubatch.is_tree() && last_pos != cell.pos + (llama_pos) n_new) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",

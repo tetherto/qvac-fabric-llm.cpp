@@ -5873,6 +5873,13 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     mem->clear(data);
 }
 
+bool llama_memory_tree_accept(llama_memory_t mem, llama_seq_id seq_id, const bool * keep, int32_t n_tokens, llama_pos pos_last) {
+    if (!mem) {
+        return false;
+    }
+    return mem->tree_accept(seq_id, std::vector<bool>(keep, keep + n_tokens), pos_last);
+}
+
 bool llama_memory_seq_rm(
         llama_memory_t mem,
           llama_seq_id seq_id,

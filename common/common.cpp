@@ -2545,6 +2545,13 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
         }
+        if (t.tree_parent != -2) {
+            // a parent before the sub-batch is the token before it
+            const int32_t parent = t.tree_parent >= off ? t.tree_parent - off : -1;
+            if (!llama_batch_ext_set_tree_parent(res, idx, parent)) {
+                GGML_ABORT("%s: failed to set the tree parent %d of the entry at index %d\n", __func__, parent, i);
+            }
+        }
     }
 
     return res;
