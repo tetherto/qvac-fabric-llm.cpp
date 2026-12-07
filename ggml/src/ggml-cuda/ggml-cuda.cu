@@ -9374,6 +9374,14 @@ static uint64_t ggml_backend_cuda_nvrtc_fusion_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->nvrtc_fusion_count;
 }
+
+static void ggml_backend_cuda_device_graph_alloc_deps(
+        ggml_backend_dev_t dev, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    GGML_UNUSED(dev);
+    if (ggml_cuda_nvrtc_active()) {
+        ggml_cuda_nvrtc_fusion_add_alloc_deps_cached(cgraph, params->add_alloc_dep, params->user_data);
+    }
+}
 #endif
 
 // Physical devices before skipping, so tests can tell a skipped card from an absent one.
@@ -9422,6 +9430,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // only while generated kernels replace nodes, so that tests expect them only then
     if (strcmp(name, "ggml_backend_cuda_nvrtc_fusion_count") == 0) {
         return ggml_cuda_nvrtc_active() && !ggml_cuda_nvrtc_fusion_verify() ? (void *)ggml_backend_cuda_nvrtc_fusion_count : nullptr;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS) == 0) {
+        return (void *)ggml_backend_cuda_device_graph_alloc_deps;
+    }
+    if (strcmp(name, "ggml_backend_cuda_nvrtc_alloc_deps_cache_stats") == 0) {
+        return (void *)ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats;
     }
 #endif
 #ifdef GGML_CUDA_CUTLASS
