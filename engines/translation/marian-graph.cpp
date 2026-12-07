@@ -35,6 +35,16 @@ ggml_tensor * split_heads(ggml_context * ctx, ggml_tensor * projection, int64_t 
     return ggml_reshape_3d(ctx, projection, projection->ne[0] / head_count, head_count, projection->ne[1]);
 }
 
+ggml_tensor * expand_source_mask(ggml_context * ctx, ggml_tensor * mask, int64_t key_count, int64_t query_count) {
+    if (mask == nullptr) {
+        return nullptr;
+    }
+
+    GGML_ASSERT(ggml_is_vector(mask) && ggml_is_contiguous(mask) && mask->ne[0] == key_count);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    return ggml_repeat_4d(ctx, mask, key_count, query_count, 1, 1);
+}
+
 ggml_tensor * build_attention(
         ggml_context * ctx, const attention_weights & weights, ggml_tensor * input, ggml_tensor * context,
         int64_t head_count, ggml_tensor * mask) {
@@ -68,10 +78,11 @@ ggml_tensor * build_ffn(ggml_context * ctx, const ffn_weights & weights, ggml_te
 
 ggml_tensor * build_encoder(
         ggml_context * ctx, const stack_config & config, const encoder_weights & weights,
-        ggml_tensor * tokens, ggml_tensor * positions) {
+        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * source_mask) {
+    ggml_tensor * mask = expand_source_mask(ctx, source_mask, tokens->ne[0], tokens->ne[0]);
     ggml_tensor * hidden = build_embedding(ctx, weights.embedding, tokens, positions, config.scale_embeddings);
     for (const encoder_layer & layer : weights.layers) {
-        hidden = build_attention(ctx, layer.self_attn, hidden, hidden, config.head_count, nullptr);
+        hidden = build_attention(ctx, layer.self_attn, hidden, hidden, config.head_count, mask);
         hidden = build_ffn(ctx, layer.ffn, hidden, config.ffn_activation);
     }
     return hidden;
@@ -79,12 +90,14 @@ ggml_tensor * build_encoder(
 
 ggml_tensor * build_decoder(
         ggml_context * ctx, const stack_config & config, const decoder_weights & weights,
-        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * causal_mask, ggml_tensor * encoder_output) {
+        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * causal_mask, ggml_tensor * encoder_output,
+        ggml_tensor * source_mask) {
     GGML_ASSERT(causal_mask);
+    ggml_tensor * cross_mask = expand_source_mask(ctx, source_mask, encoder_output->ne[1], tokens->ne[0]);
     ggml_tensor * hidden = build_embedding(ctx, weights.embedding, tokens, positions, config.scale_embeddings);
     for (const decoder_layer & layer : weights.layers) {
         hidden = build_attention(ctx, layer.self_attn, hidden, hidden, config.head_count, causal_mask);
-        hidden = build_attention(ctx, layer.cross_attn, hidden, encoder_output, config.head_count, nullptr);
+        hidden = build_attention(ctx, layer.cross_attn, hidden, encoder_output, config.head_count, cross_mask);
         hidden = build_ffn(ctx, layer.ffn, hidden, config.ffn_activation);
     }
     return build_linear(ctx, weights.lm_head, hidden);
