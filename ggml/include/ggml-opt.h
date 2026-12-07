@@ -151,6 +151,10 @@ extern "C" {
         // loss*loss_scale so gradient magnitudes stay within fp32 range through deep
         // backprop.
         float loss_scale;
+
+        // cross-entropy losses only, not with static graphs: build the one-hot labels (and masks) inside the graph
+        // instead of uploading them; the caller sets the small inputs from ggml_opt_label_idx/mask_idx/mask_val
+        bool labels_from_ids;
     };
 
     // get parameters for an optimization context with defaults set where possible
@@ -173,6 +177,11 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_opt_outputs( ggml_opt_context_t opt_ctx); // forward graph output tensor
     GGML_API struct ggml_tensor * ggml_opt_labels(  ggml_opt_context_t opt_ctx); // labels to compare outputs against
     GGML_API struct ggml_tensor * ggml_opt_masks(   ggml_opt_context_t opt_ctx); // assistant masks for instruction tuning, can be null
+
+    // with labels_from_ids, else null
+    GGML_API struct ggml_tensor * ggml_opt_label_idx(ggml_opt_context_t opt_ctx); // I64 [nrows]: row*nclasses + label
+    GGML_API struct ggml_tensor * ggml_opt_mask_idx( ggml_opt_context_t opt_ctx); // I64 [nrows]: row*nclasses, masked loss only
+    GGML_API struct ggml_tensor * ggml_opt_mask_val( ggml_opt_context_t opt_ctx); // F32 [1, nrows]: 1 = train on row, masked loss only
     GGML_API struct ggml_tensor * ggml_opt_loss(    ggml_opt_context_t opt_ctx); // scalar tensor that contains the loss
     GGML_API struct ggml_tensor * ggml_opt_pred(    ggml_opt_context_t opt_ctx); // predictions made by outputs
     GGML_API struct ggml_tensor * ggml_opt_ncorrect(ggml_opt_context_t opt_ctx); // number of matching predictions between outputs and labels
