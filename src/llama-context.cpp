@@ -1158,6 +1158,8 @@ void llama_context::synchronize() {
     ggml_backend_sched_synchronize(sched.get());
     if (embd_stream) {
         ggml_backend_sched_synchronize(embd_stream->sched.get());
+        embd_stream->pending_stream = false;
+        embd_stream->pending_main   = false;
     }
     sync_pending = false;
 
@@ -2206,7 +2208,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    embd_stream_order(stream != nullptr);
+
     auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_ub);
+
+    embd_stream_mark(stream != nullptr);
     if (!llama_coreml_ffn_check(coreml_ffn.get())) { status = GGML_STATUS_FAILED; }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -2811,7 +2817,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
-        inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
+        // the rows are read by the backend that computes the inject: the embd stream's when this context has one
+        inject_backend = inject_src->ev_layer_inp_written ? embd_row_backend(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
@@ -3551,6 +3558,17 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
 
         stream->res.reset(new llm_graph_result(max_nodes));
 
+        GGML_ASSERT(stream->backends.size() == 1); // the stream is only used with one GPU
+        stream->gpu = stream->backends[0].get();
+        ggml_backend_dev_t dev_gpu = ggml_backend_get_device(stream->gpu);
+        stream->gpu_main = backend_from_dev(dev_gpu);
+        stream->ev_stream.reset(ggml_backend_event_new(dev_gpu));
+        stream->ev_main.reset(ggml_backend_event_new(dev_gpu));
+        if (!stream->ev_stream || !stream->ev_main) {
+            stream->ev_stream.reset();
+            stream->ev_main.reset();
+        }
+
         LLAMA_LOG_INFO("%s: embd graphs run on a separate stream\n", __func__);
 
         embd_stream = std::move(stream);
@@ -3561,6 +3579,47 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
 
 ggml_backend_sched_t llama_context::get_sched_ubatch() const {
     return ubatch_on_embd_stream && embd_stream ? embd_stream->sched.get() : sched.get();
+}
+
+void llama_context::embd_stream_order(bool on_stream) {
+    if (!embd_stream) {
+        return;
+    }
+    auto & s = *embd_stream;
+
+    bool & pending = on_stream ? s.pending_main : s.pending_stream;
+    if (!pending) {
+        return;
+    }
+    pending = false;
+
+    ggml_backend_event_t ev = on_stream ? s.ev_main.get() : s.ev_stream.get();
+    if (ev) {
+        ggml_backend_event_wait(on_stream ? s.gpu : s.gpu_main, ev);
+    } else {
+        ggml_backend_synchronize(on_stream ? s.gpu_main : s.gpu);
+    }
+}
+
+void llama_context::embd_stream_mark(bool on_stream) {
+    if (!embd_stream) {
+        return;
+    }
+    auto & s = *embd_stream;
+
+    ggml_backend_event_t ev = on_stream ? s.ev_stream.get() : s.ev_main.get();
+    if (ev) {
+        ggml_backend_event_record(ev, on_stream ? s.gpu : s.gpu_main);
+    }
+    (on_stream ? s.pending_stream : s.pending_main) = true;
+}
+
+ggml_backend_t llama_context::embd_row_backend(ggml_backend_dev_t dev) {
+    graph_stream * stream = get_embd_stream();
+    if (stream && ggml_backend_get_device(stream->gpu) == dev) {
+        return stream->gpu;
+    }
+    return backend_from_dev(dev);
 }
 
 void llama_context::graph_res_prev_reset() {

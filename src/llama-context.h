@@ -344,10 +344,28 @@ private:
         ggml_backend_sched_ptr        sched;
         llm_graph_result_ptr          res;
         bool                          active = false; // res holds the graph allocated in sched
+
+        // the stream and the main scheduler compute on two instances of the GPU backend, which need not share a queue
+        // (one CUDA stream each): each side records an event after its graphs, and the other side's next graph waits
+        // for it on the device (nullptr events: the device has none, wait on the host)
+        ggml_backend_t         gpu      = nullptr; // the stream's GPU backend
+        ggml_backend_t         gpu_main = nullptr; // the context's backend of the same device
+        ggml_backend_event_ptr ev_stream;
+        ggml_backend_event_ptr ev_main;
+        bool                   pending_stream = false; // a stream graph was queued since the main side last waited
+        bool                   pending_main   = false; // a main graph was queued since the stream last waited
     };
 
     // nullptr if the context does not use an embd stream
     graph_stream * get_embd_stream();
+
+    // order a graph of the stream (on_stream) or of the main scheduler after the other side's last graph, and mark it
+    // queued after its compute, see graph_stream
+    void embd_stream_order(bool on_stream);
+    void embd_stream_mark(bool on_stream);
+
+    // the backend that computes an embd-row batch on dev: the stream's when the context has one
+    ggml_backend_t embd_row_backend(ggml_backend_dev_t dev);
 
     // the scheduler that computed the last ubatch, its outputs are read through it
     ggml_backend_sched_t get_sched_ubatch() const;
