@@ -8046,6 +8046,7 @@ size_t ggml_metal_op_argmax_extra(const ggml_tensor * op) {
 
 int ggml_metal_op_farthest_point_sample(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * op = ctx->node(idx);
+    GGML_ASSERT(ggml_fps_supported(op));
     uint32_t points = uint32_t(op->src[0]->ne[1]);
     uint32_t lanes = 1;
     while (lanes < 512 && lanes * 2 <= points) {

@@ -116,6 +116,7 @@ __global__ void farthest_point_sample(
 } // namespace
 
 void ggml_cuda_farthest_point_sample(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_fps_supported(dst));
     const ggml_tensor * points = dst->src[0];
     const int n = int(points->ne[1]);
     int lanes = 1;

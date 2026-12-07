@@ -1646,6 +1646,7 @@ void ggml_compute_forward_mean(
 
 void ggml_compute_forward_farthest_point_sample(
         const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    GGML_ASSERT(ggml_fps_supported(dst));
     const auto * src = dst->src[0];
     const int n = int(src->ne[1]);
     const int samples = int(dst->ne[0]);

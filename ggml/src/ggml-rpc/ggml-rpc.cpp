@@ -2919,6 +2919,10 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
         return nullptr;
     }
     const rpc_tensor * tensor = it_ptr->second;
+    if (tensor->op == GGML_OP_FARTHEST_POINT_SAMPLE) {
+        LOG_ERROR("[%s] farthest point sampling is local only\n", __func__);
+        return nullptr;
+    }
 
     struct ggml_tensor * result = deserialize_tensor(ctx, tensor);
     if (result == nullptr) {

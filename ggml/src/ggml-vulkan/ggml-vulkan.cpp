@@ -19258,6 +19258,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_FARTHEST_POINT_SAMPLE:
+        GGML_ASSERT(ggml_fps_supported(node));
         ggml_vk_op_f32<vk_op_fps_push_constants>(
             ctx, compute_ctx, src0, nullptr, nullptr, nullptr, node, GGML_OP_FARTHEST_POINT_SAMPLE,
             {uint32_t(src0->ne[1]), uint32_t(node->ne[0]), ggml_get_op_params_f32(node, 0), 0, 0});
