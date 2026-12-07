@@ -84,6 +84,20 @@ static bool run(ggml_backend_dev_t dev) {
     return ok;
 }
 
+// the buffer type query agrees with the storage of a tensor allocated from it
+static bool buft_shared_matches(ggml_backend_dev_t dev) {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, 256);
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    bool ok = buffer && ggml_backend_tensor_alloc(buffer, tensor, ggml_backend_buffer_get_base(buffer)) == GGML_STATUS_SUCCESS &&
+        ggml_backend_metal_buft_is_shared(buft) == ggml_backend_metal_tensor_is_shared(tensor) &&
+        !ggml_backend_metal_buft_is_shared(nullptr) && !ggml_backend_metal_buft_is_shared(ggml_backend_cpu_buffer_type());
+    ggml_free(ctx);
+    if (buffer) { ggml_backend_buffer_free(buffer); }
+    return ok;
+}
+
 int main() {
     @autoreleasepool {
         ggml_backend_load_all();
@@ -98,7 +112,9 @@ int main() {
         b.join();
         ggml_backend_metal_set_custom_serial(start_tag, nullptr);
         ggml_backend_metal_set_custom_serial(finish_tag, nullptr);
+        const bool buft = buft_shared_matches(dev);
         printf("Metal custom-op registration, identity waits and independent workers: %s\n", first && second ? "passed" : "FAILED");
-        return first && second ? 0 : 1;
+        printf("Metal buffer type storage query: %s\n", buft ? "passed" : "FAILED");
+        return first && second && buft ? 0 : 1;
     }
 }

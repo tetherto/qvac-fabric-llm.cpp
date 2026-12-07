@@ -1,8 +1,13 @@
 #include "llama-coreml-ffn-impl.h"
 #include "llama-context.h"
 
+#ifdef LLAMA_USE_COREML_FFN
+#include "ggml-metal.h"
+#endif
+
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 
 llama_coreml_ffn_params llama_coreml_ffn_default_params() {
     // Ultra chips have two 16-core Neural Engines and run two programs at once
@@ -41,6 +46,19 @@ bool llama_context::set_coreml_ffn(const llama_coreml_ffn_params * params, char 
                     cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !ctx_compute.expired() || compute_share_source) {
                 throw std::runtime_error("Core ML FFN requires a default inference context with Metal offload, its own scheduler and no eval callback");
             }
+#ifdef LLAMA_USE_COREML_FFN
+            // Core ML reads and writes the compute buffers directly; mapped weights can be shared while these are private
+            bool shared = false;
+            for (const auto & backend : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+                if (dev && std::string(ggml_backend_dev_name(dev)) == "MTL0") {
+                    shared = ggml_backend_metal_buft_is_shared(ggml_backend_sched_get_buffer_type(sched.get(), backend.get()));
+                }
+            }
+            if (!shared) {
+                throw std::runtime_error("Core ML FFN requires shared Metal compute buffers");
+            }
+#endif
             candidate.reset(llama_coreml_ffn_load(model, *params));
         }
         // Graphs contain pointers into the old runtime, so invalidate them before replacing it.

@@ -642,6 +642,11 @@ bool ggml_backend_metal_tensor_is_shared(const ggml_tensor * tensor) {
     return buffer && ggml_backend_buffer_is_metal(buffer) && ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context);
 }
 
+bool ggml_backend_metal_buft_is_shared(ggml_backend_buffer_type_t buft) {
+    return buft && (buft->iface.get_name == ggml_backend_metal_buffer_type_shared_get_name ||
+                    buft->iface.get_name == ggml_backend_metal_buffer_type_mapped_get_name);
+}
+
 void ggml_backend_metal_shared_event(ggml_backend_t backend, void * event, uint64_t value, bool wait) {
     ggml_metal_shared_event((ggml_metal_t) backend->context, event, value, wait);
 }
