@@ -1143,6 +1143,12 @@ void llama_context::synchronize() {
     ggml_backend_sched_synchronize(sched.get());
     sync_pending = false;
 
+    // the read event went to our synchronized backend, so the source need not wait for it on the device
+    if (layer_inp_read_pending) {
+        cparams.ctx_other->ev_layer_inp_read_recorded = false;
+        layer_inp_read_pending = false;
+    }
+
     // nothing evaluated since the last synchronization: no stats to add
     if (n_queued_tokens == 0) {
         return;
@@ -2964,6 +2970,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (inject_backend) {
             ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
             inject_src->ev_layer_inp_read_recorded = true;
+            layer_inp_read_pending = true;
         } else {
             synchronize();
         }

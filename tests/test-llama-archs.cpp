@@ -2694,10 +2694,15 @@ static gguf_context_ptr get_borrowing_dflash_metadata() {
 }
 
 // a DFlash drafter as loaded from a file without token_embd and output, so it reads the target's through ctx_other
-static llama_model_ptr get_borrowing_dflash(size_t seed) {
+static llama_model_ptr get_borrowing_dflash(size_t seed, ggml_backend_dev_t dev = nullptr) {
     auto metadata = get_borrowing_dflash_metadata();
     tensor_data_params tensor_params = { seed, 0.1f };
-    llama_model_ptr draft(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, llama_model_default_params()));
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    if (dev) {
+        mp.devices = devices;
+    }
+    llama_model_ptr draft(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
     GGML_ASSERT(draft);
     // user-initialized models create optional tensors too
     draft->tok_embd = nullptr;
@@ -3146,6 +3151,90 @@ static int test_layer_inp_pos_min() {
     return ok ? 0 : 1;
 }
 
+static constexpr int LAYER_INP_READ_ROUNDS   = 4;
+static constexpr int LAYER_INP_READ_N_TOKENS = 4;
+static constexpr int DFLASH_FIXTURE_TAP      = 1; // dflash.target_layers of get_borrowing_dflash_metadata()
+
+static int n_device_event_waits = 0;
+
+// a GPU-typed CPU device with host no-op events (CPU compute is synchronous) that counts device-side event waits
+static ggml_backend_dev_t get_event_counting_gpu() {
+    static ggml_backend_device dev = [] {
+        ggml_backend_device copy = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        copy.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+        copy.iface.init_backend = [](ggml_backend_dev_t dev, const char * params) {
+            auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            auto backend = cpu->iface.init_backend(cpu, params);
+            backend->device = dev;
+            backend->iface.event_record = [](ggml_backend_t, ggml_backend_event_t) {};
+            backend->iface.event_wait   = [](ggml_backend_t, ggml_backend_event_t) { ++n_device_event_waits; };
+            return backend;
+        };
+        copy.iface.event_new         = [](ggml_backend_dev_t dev) { return new ggml_backend_event { dev, nullptr }; };
+        copy.iface.event_free        = [](ggml_backend_dev_t, ggml_backend_event_t event) { delete event; };
+        copy.iface.event_synchronize = [](ggml_backend_dev_t, ggml_backend_event_t) {};
+        return copy;
+    }();
+    return &dev;
+}
+
+// the target decodes a batch, the drafter absorbs its rows from the target's layer input device buffer
+static void decode_and_absorb(llama_context * target, llama_context * draft, int round, bool sync_draft) {
+    common_batch batch(target);
+    common_batch absorb(draft);
+    for (int i = 0; i < LAYER_INP_READ_N_TOKENS; ++i) {
+        const llama_pos pos = round * LAYER_INP_READ_N_TOKENS + i;
+        const llama_pos pos_arr[4] = { pos, pos, pos, 0 };
+        batch.add(pos % llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(target))), pos, 0,
+                  i == LAYER_INP_READ_N_TOKENS - 1);
+        absorb.add_embd_row(i, pos_arr, 0, false);
+    }
+    GGML_ASSERT(llama_process(target, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(llama_process(draft, LLAMA_PROCESS_TYPE_DECODE, absorb.get()) == 0);
+    if (sync_draft) {
+        llama_synchronize(draft);
+    }
+}
+
+// the target's device-side waits for the drafter's read of its layer inputs over all rounds
+static int count_layer_inp_read_waits(bool sync_draft) {
+    const size_t seed = 1234;
+    ggml_backend_dev_t dev = get_event_counting_gpu();
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false);
+    auto target = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, { dev });
+    llama_set_embeddings_layer_inp(target.second.get(), DFLASH_FIXTURE_TAP, true);
+    llama_set_embeddings_layer_inp_dev(target.second.get(), true);
+
+    llama_model_ptr draft_model = get_borrowing_dflash(seed, dev);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = cp.n_ubatch = LAYER_INP_READ_N_TOKENS;
+    cp.n_seq_max = 1;
+    cp.ctx_other = target.second.get();
+    llama_context_ptr draft(llama_init_from_model(draft_model.get(), cp));
+    GGML_ASSERT(draft && llama_supports_embd_row(draft.get()));
+
+    n_device_event_waits = 0;
+    for (int round = 0; round < LAYER_INP_READ_ROUNDS; ++round) {
+        decode_and_absorb(target.second.get(), draft.get(), round, sync_draft);
+    }
+    return n_device_event_waits;
+}
+
+// the target waits on the device for the drafter's read of its layer inputs only while that read may be pending
+static int test_layer_inp_read_event() {
+    init_normal_pool(1234, 0.1f); // fill_normal draws from the shared pool
+    const int waits_synced  = count_layer_inp_read_waits(true);
+    const int waits_pending = count_layer_inp_read_waits(false);
+    if (waits_synced != 0 || waits_pending != LAYER_INP_READ_ROUNDS - 1) {
+        printf("FAIL: layer input read waits %d after drafter synchronize (expected 0), %d without (expected %d)\n",
+               waits_synced, waits_pending, LAYER_INP_READ_ROUNDS - 1);
+        return 1;
+    }
+    printf("layer input read event: passed\n");
+    return 0;
+}
+
 // removes the files on every return from the test
 struct temp_files {
     std::vector<std::string> paths;
@@ -3573,6 +3662,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--layer-inp-pos-min") == 0) {
         return test_layer_inp_pos_min();
+    }
+    if (argc == 2 && strcmp(argv[1], "--layer-inp-read-event") == 0) {
+        return test_layer_inp_read_event();
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();
