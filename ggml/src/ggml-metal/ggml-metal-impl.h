@@ -165,6 +165,7 @@
 #define FC_GROUP_NORM                  2500
 #define FC_GATED_DELTA_NET_DEFERRED    2600
 #define FC_FLASH_ATTN_EXT_BACK_MMA     2700
+#define FC_HC_PRE_MM                   2800
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1955,6 +1956,22 @@ typedef struct {
     uint64_t nb_d1;
     float    scale;
 } ggml_metal_kargs_dsv4_hc_pre;
+
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated), see GGML_METAL_FUSION_HC_PRE_MM
+typedef struct {
+    int32_t  n_embd;  // stream width
+    int32_t  hc;      // streams
+    int32_t  n_li;    // rows of the SCALE (the down rows, then the inject rows)
+    float    s_scale; // SCALE
+    float    s_bias;
+    float    p_scale; // DSV4_HC_PRE
+    uint64_t nb_r1;   // SCALE input token stride
+    uint64_t nb_s1;   // SCALE output token stride
+    uint64_t nb_w1;   // up weight row stride
+    uint64_t nb_x1;   // hc_pre x [n_embd, hc, n_t] strides
+    uint64_t nb_x2;
+    uint64_t nb_d1;   // hc_pre output token stride
+} ggml_metal_kargs_hc_pre_mm;
 
 typedef struct {
     int32_t  n_embd;

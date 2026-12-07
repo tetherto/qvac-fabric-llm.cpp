@@ -442,6 +442,82 @@ static bool ggml_metal_fusion_check_ssm_conv_verify(
     return true;
 }
 
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated): the tail of a hyper-connection mixer (qwen4exp build_hc_mix) of up
+// to GGML_METAL_HC_PRE_MM_MAX_TOKENS tokens: the scaled down rows (an output: the injection reads their last rows), silu
+// of the first 256, the up projection to hc*n_embd gates and the gated mean of the streams, in one kernel
+// (kernel_hc_pre_mm). M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench steps: 1 token 9.44 -> 9.18 ms, 4 tokens 14.11 -> 13.93,
+// 8 tokens tie; at 16 and 32 tokens the scalar kernel loses 2% and 5% against the few-row MMA up projection
+static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS = 8;
+
+static bool ggml_metal_fusion_check_hc_pre_mm(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * sc  = nodes[0];
+    const ggml_tensor * un  = nodes[1];
+    const ggml_tensor * mm  = nodes[2];
+    const ggml_tensor * pre = nodes[3];
+    const ggml_tensor * r   = sc->src[0];
+    const ggml_tensor * lo  = un->src[0];
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * x   = pre->src[0];
+    const ggml_tensor * g   = pre->src[1];
+
+    const int64_t nt     = r->ne[1];
+    const int64_t n_embd = pre->ne[0];
+    const int64_t hc     = x->ne[1];
+
+    if (sc->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[2] != 1 || r->ne[3] != 1 ||
+        !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1 || nt > GGML_METAL_HC_PRE_MM_MAX_TOKENS) {
+        return false;
+    }
+
+    if (ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || un->type != GGML_TYPE_F32 || !ggml_is_contiguous(un) ||
+        lo->op != GGML_OP_VIEW || lo->view_src != sc || lo->view_offs != 0 || lo->ne[0] != 256 || lo->ne[1] != nt ||
+        lo->nb[1] != sc->nb[1] || r->ne[0] < 256) {
+        return false;
+    }
+
+    if (mm->src[1] != un || (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) || w->ne[0] != 256 ||
+        w->ne[1] != hc*n_embd || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(pre, 1) != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) ||
+        x->ne[0] != n_embd || x->ne[2] != nt || hc < 1 || hc > 8 || n_embd % 16 != 0 ||
+        g->op != GGML_OP_RESHAPE || g->view_src != mm || g->ne[0] != n_embd || g->ne[1] != hc || g->ne[2] != nt ||
+        pre->ne[1] != nt || pre->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    // the silu input view and the gate reshape sit between the nodes; the SCALE output stays an output
+    const int i0 = node_idxs[idx];
+    if (node_idxs[idx + 3] != i0 + 5 || gf->nodes[i0 + 1] != lo || gf->nodes[i0 + 4] != g) {
+        return false;
+    }
+    static const ggml_op ops[6] = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+    const int raw_idxs[6] = { i0, i0 + 1, i0 + 2, i0 + 3, i0 + 4, i0 + 5 };
+    const int outputs[2]  = { i0, i0 + 5 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 6, ops, outputs, 2)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(sc, r) || ggml_metal_fusion_overlap(sc, x) || ggml_metal_fusion_overlap(sc, w) ||
+            ggml_metal_fusion_overlap(pre, r) || ggml_metal_fusion_overlap(pre, x) || ggml_metal_fusion_overlap(pre, w) ||
+            ggml_metal_fusion_overlap(pre, sc)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // CONCAT + CPY + SSM_CONV + ADD + SCALE: the decode conv step of the Inkling short convs, scale*(x + conv(window)) with x
 // the new column; the ADD operand must be the tensor x is read from, so the kernel loads x once
 static bool ggml_metal_fusion_same_root_data(const ggml_tensor * a, const ggml_tensor * b) {
@@ -2322,6 +2398,9 @@ static const std::vector<ggml_op> ops_ssm_conv_verify = {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_ssm_conv_verify_nv = {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+// the view is the silu input (the down rows of the scaled output), the reshape the gates as [n_embd, hc, n_t]
+static const std::vector<ggml_op> ops_hc_pre_mm = {
+    GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
 static const std::vector<ggml_op> ops_ssm_conv_state_norm = {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE };
@@ -2949,6 +3028,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_STATE_RESID, ops_ssm_conv_state_resid_add, {1}, true, ggml_metal_fusion_check_ssm_conv_state_resid },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify,    {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify_nv, {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
+    { GGML_METAL_FUSION_HC_PRE_MM,       ops_hc_pre_mm,          {0}, true, ggml_metal_fusion_check_hc_pre_mm },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 

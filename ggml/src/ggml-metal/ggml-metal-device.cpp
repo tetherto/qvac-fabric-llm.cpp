@@ -722,6 +722,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state(g
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm(ggml_metal_library_t lib, ggml_type type, int nt) {
+    char base[128];
+    char name[128];
+    snprintf(base, sizeof(base), "kernel_hc_pre_mm_%s", ggml_type_name(type));
+    snprintf(name, sizeof(name), "%s_nt=%d", base, nt);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, (int16_t) nt, FC_HC_PRE_MM + 0);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_verify(ggml_metal_library_t lib) {
     const char * name = "kernel_ssm_conv_verify_f32";
 

@@ -1536,10 +1536,77 @@ static int ggml_metal_op_situ(ggml_metal_op_t ctx, int idx, int n_fuse) {
 // UNARY(sigmoid) + SCALE + DSV4_HC_POST, defined with the DSV4_HC ops
 static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n_fuse);
 
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE, see GGML_METAL_FUSION_HC_PRE_MM
+static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
+
+    const ggml_tensor * sc  = ctx->node(idx);
+    const ggml_tensor * mm  = ctx->node(idx + 2);
+    const ggml_tensor * pre = ctx->node(idx + 3);
+    const ggml_tensor * r   = sc->src[0];
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * x   = pre->src[0];
+
+    const int nt = (int) r->ne[1];
+    const int hc = (int) x->ne[1];
+
+    float s_scale, s_bias, p_scale;
+    memcpy(&s_scale, ((const int32_t *) sc->op_params) + 0, sizeof(float));
+    memcpy(&s_bias,  ((const int32_t *) sc->op_params) + 1, sizeof(float));
+    p_scale = ggml_get_op_params_f32(pre, 0);
+
+    ggml_metal_kargs_hc_pre_mm args = {
+        /*.n_embd  =*/ (int32_t) pre->ne[0],
+        /*.hc      =*/ hc,
+        /*.n_li    =*/ (int32_t) r->ne[0],
+        /*.s_scale =*/ s_scale,
+        /*.s_bias  =*/ s_bias,
+        /*.p_scale =*/ p_scale,
+        /*.nb_r1   =*/ r->nb[1],
+        /*.nb_s1   =*/ sc->nb[1],
+        /*.nb_w1   =*/ w->nb[1],
+        /*.nb_x1   =*/ x->nb[1],
+        /*.nb_x2   =*/ x->nb[2],
+        /*.nb_d1   =*/ pre->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_hc_pre_mm(lib, w->type, nt);
+
+    const int E   = 16; // HC_PRE_MM_E
+    const int nsg = 8;  // HC_PRE_MM_NSG
+    const int tc  = 8;  // HC_PRE_MM_TC
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),  4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pre), 5);
+    // the activated gates [hc*E][nt], then the silu inputs of a token chunk [tc][256]
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((size_t) (hc*E*nt + tc*256)*sizeof(float), 16), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/E, 1, 1, 32, nsg, 1);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: SCALE + UNARY + MUL_MAT + DSV4_HC_PRE\n", __func__);
+    }
+
+    return n_fuse;
+}
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_PRE_MM) {
+            ctx->count_fusions(fusion);
+
+            return ggml_metal_op_hc_pre_mm(ctx, idx, n);
+        }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
             return ggml_metal_op_topk_moe(ctx, idx);
         }

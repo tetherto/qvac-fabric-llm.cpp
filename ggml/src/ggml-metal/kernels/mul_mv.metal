@@ -5302,3 +5302,179 @@ kernel void kernel_mul_mat_id_back_b_q8_0(
         data_d[k + slot*args.d_nb1 + t*args.d_nb2] = acc;
     }
 }
+
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated), the tail of the Qwen4 hyper-connection mixer: the raw down rows r
+// [n_li, n_t] are scaled (the SCALE output stays an output: its last rows are the injection), the first 256 of them
+// go through silu into the up projection [256 -> hc*n_embd], and the gate g of stream c and column e weighs the
+// normalized input: out[e, t] = p_scale * sum_c x[e, c, t] * sigmoid(g[e + c*n_embd, t]). a threadgroup takes
+// HC_PRE_MM_E columns of all streams, a simdgroup a weight row at a time with 8 inputs a lane, so it holds the silu
+// inputs of up to HC_PRE_MM_TC tokens in registers. the arithmetic of the SCALE, SILU and DSV4_HC_PRE kernels
+constant short FC_hc_pre_mm_nt [[function_constant(FC_HC_PRE_MM + 0)]];
+
+#define HC_PRE_MM_E   16
+#define HC_PRE_MM_NSG 8
+#define HC_PRE_MM_TC  8
+
+static inline void hc_pre_mm_row(device const char * w, ushort l, thread float * v, bfloat) {
+    device const bfloat4 * p = (device const bfloat4 *) (w + l*16);
+    const float4 a = float4(p[0]);
+    const float4 b = float4(p[1]);
+    v[0] = a[0]; v[1] = a[1]; v[2] = a[2]; v[3] = a[3];
+    v[4] = b[0]; v[5] = b[1]; v[6] = b[2]; v[7] = b[3];
+}
+
+static inline void hc_pre_mm_row(device const char * w, ushort l, thread float * v, block_q8_0) {
+    device const block_q8_0 * bq = (device const block_q8_0 *) w + (l >> 2);
+    const float d = bq->d;
+    device const int8_t * q = bq->qs + (l & 3)*8;
+    for (short i = 0; i < 8; ++i) {
+        v[i] = d*q[i];
+    }
+}
+
+// the sums of 8 per-lane values over the simdgroup in 9 shuffles: lane l ends with the sum of value
+// 4*bit4(l) + 2*bit3(l) + bit2(l)
+static inline float hc_pre_mm_reduce8(thread const float * v, ushort l) {
+    const bool h16 = l & 16;
+    float u[4];
+    for (short i = 0; i < 4; ++i) {
+        u[i] = (h16 ? v[i + 4] : v[i]) + simd_shuffle_xor(h16 ? v[i] : v[i + 4], 16);
+    }
+    const bool h8 = l & 8;
+    float w[2];
+    for (short i = 0; i < 2; ++i) {
+        w[i] = (h8 ? u[i + 2] : u[i]) + simd_shuffle_xor(h8 ? u[i] : u[i + 2], 8);
+    }
+    const bool h4 = l & 4;
+    float s = (h4 ? w[1] : w[0]) + simd_shuffle_xor(h4 ? w[0] : w[1], 4);
+    s += simd_shuffle_xor(s, 2);
+    s += simd_shuffle_xor(s, 1);
+    return s;
+}
+
+template<typename T>
+kernel void kernel_hc_pre_mm(
+        constant ggml_metal_kargs_hc_pre_mm & args,
+        device const char * src_r,
+        device const char * src_w,
+        device const char * src_x,
+        device       char * dst_s,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint3  tgpg[[threadgroups_per_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short nt = FC_hc_pre_mm_nt;
+    const int   hc = args.hc;
+    const int   e0 = tgpig.x*HC_PRE_MM_E;
+    const short nth = 32*HC_PRE_MM_NSG;
+
+    // the SCALE output, a slice a threadgroup
+    for (int i = tgpig.x*nth + tiitg; i < args.n_li*nt; i += tgpg.x*nth) {
+        const int t = i / args.n_li;
+        const int k = i % args.n_li;
+        const float r = *(device const float *) (src_r + k*sizeof(float) + t*args.nb_r1);
+        *(device float *) (dst_s + k*sizeof(float) + t*args.nb_s1) = args.s_scale * r + args.s_bias;
+    }
+
+    const int n_rows = hc*HC_PRE_MM_E;
+
+    threadgroup float * gs  = shmem;                // [hc*E][nt] the activated gates
+    threadgroup float * sxs = shmem + n_rows*nt;    // [TC][256] the silu inputs of a token chunk
+
+    // the token of this lane's sum after hc_pre_mm_reduce8
+    const short tl = 4*((tiisg >> 4) & 1) + 2*((tiisg >> 3) & 1) + ((tiisg >> 2) & 1);
+
+    auto row_ptr = [&](int j) {
+        const int c  = j / HC_PRE_MM_E;
+        const int el = j % HC_PRE_MM_E;
+        return src_w + (uint64_t) (c*args.n_embd + e0 + el)*args.nb_w1;
+    };
+
+    for (short t0 = 0; t0 < nt; t0 += HC_PRE_MM_TC) {
+        const short tc = min((short) HC_PRE_MM_TC, (short) (nt - t0));
+
+        for (int i = tiitg; i < tc*256; i += nth) {
+            const int t = i / 256;
+            const int k = i % 256;
+            const float x = args.s_scale * *(device const float *) (src_r + k*sizeof(float) + (t0 + t)*args.nb_r1) + args.s_bias;
+            sxs[i] = x / (1 + exp(-x));
+        }
+
+        // the first row's weights load while the silu inputs are written
+        float w[8];
+        if (sgitg < n_rows) {
+            hc_pre_mm_row(row_ptr(sgitg), tiisg, w, T());
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sx[HC_PRE_MM_TC][8];
+        for (short tt = 0; tt < HC_PRE_MM_TC; ++tt) {
+            for (short i = 0; i < 8; ++i) {
+                sx[tt][i] = tt < tc ? sxs[tt*256 + tiisg*8 + i] : 0.0f;
+            }
+        }
+
+        for (int j = sgitg; j < n_rows; j += HC_PRE_MM_NSG) {
+            // the next row loads while this one is reduced
+            float wn[8];
+            if (j + HC_PRE_MM_NSG < n_rows) {
+                hc_pre_mm_row(row_ptr(j + HC_PRE_MM_NSG), tiisg, wn, T());
+            }
+
+            if (nt == 1) {
+                float acc = 0.0f;
+                for (short i = 0; i < 8; ++i) {
+                    acc += w[i]*sx[0][i];
+                }
+                acc = simd_sum(acc);
+                if (tiisg == 0) {
+                    gs[j] = 1.0f/(1.0f + exp(-acc));
+                }
+            } else {
+                float v[HC_PRE_MM_TC];
+                for (short tt = 0; tt < HC_PRE_MM_TC; ++tt) {
+                    float acc = 0.0f;
+                    for (short i = 0; i < 8; ++i) {
+                        acc += w[i]*sx[tt][i];
+                    }
+                    v[tt] = acc;
+                }
+
+                const float acc = hc_pre_mm_reduce8(v, tiisg);
+                if ((tiisg & 3) == 0 && tl < tc) {
+                    gs[j*nt + t0 + tl] = 1.0f/(1.0f + exp(-acc));
+                }
+            }
+
+            for (short i = 0; i < 8; ++i) {
+                w[i] = wn[i];
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int i = tiitg; i < HC_PRE_MM_E*nt; i += nth) {
+        const int el = i % HC_PRE_MM_E;
+        const int t  = i / HC_PRE_MM_E;
+
+        device const char * xb = src_x + (e0 + el)*sizeof(float) + t*args.nb_x2;
+        float result = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const float xv = *(device const float *) (xb + c*args.nb_x1);
+            result = fma(xv, gs[(c*HC_PRE_MM_E + el)*nt + t], result);
+        }
+
+        *(device float *) (dst + (e0 + el)*sizeof(float) + t*args.nb_d1) = args.p_scale*result;
+    }
+}
+
+typedef decltype(kernel_hc_pre_mm<bfloat>) kernel_hc_pre_mm_t;
+
+template [[host_name("kernel_hc_pre_mm_bf16")]] kernel kernel_hc_pre_mm_t kernel_hc_pre_mm<bfloat>;
+template [[host_name("kernel_hc_pre_mm_q8_0")]] kernel kernel_hc_pre_mm_t kernel_hc_pre_mm<block_q8_0>;
+
