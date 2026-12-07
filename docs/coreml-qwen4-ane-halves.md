@@ -48,27 +48,28 @@ LoRA adapters or layer-input embeddings. Anything else, including a missing prog
 
 ## Results
 
-M3 Ultra, `Qwen4-35B-A3B-Q4_K_M`, real text, ubatch 2048, FA on, against the same build on Metal alone:
+M3 Ultra, `Qwen4-35B-A3B-Q4_K_M`, real text, ubatch 2048, FA on, against the same build on Metal alone (`temp-12429`):
 
-| Prompt | Metal | qkvz + out | + shared expert | Speedup |
-| --- | --- | --- | --- | --- |
-| 2048 tokens | 1071 ms (1912 t/s) | 937 ms (2186 t/s) | 901 ms (2273 t/s) | +18.9% |
-| 8192 tokens | 4557 ms (1798 t/s) | 4035 ms (2030 t/s) | 3911 ms (2095 t/s) | +16.5% |
+| Prompt | Metal | ANE halves | Speedup |
+| --- | --- | --- | --- |
+| 2048 tokens | 1135 ms (1804 t/s) | 971 ms (2109 t/s) | +16.9% |
+| 8192 tokens | 4821 ms (1699 t/s) | 4179 ms (1960 t/s) | +15.4% |
+
+With the Metal changes of #685, the same programs take 2048 tokens from 1071 to 901 ms (+18.9%) and 8192 tokens from 4557 to 3911 ms (+16.5%). Of that, the shared experts give 36 ms at 2048 tokens and 124 ms at 8192 tokens; qkvz and the output projections give the rest.
 
 Against CPU logits (`llama-perplexity -c 2048 --chunks 4`):
 
 | | Mean KLD | Same top token | PPL |
 | --- | --- | --- | --- |
-| Metal | 0.0137 | 95.8% | 4.054 |
-| qkvz + out | 0.0162 | 95.5% | 4.072 |
-| + shared expert | 0.0162 | 94.9% | 4.061 |
+| Metal | 0.0152 | 95.9% | 4.061 |
+| ANE halves | 0.0168 | 95.1% | 4.064 |
 | CPU | | | 4.077 |
 
 ## Limits
 
 - Prefill only, and only with ubatch 2048. Smaller ubatches lose: halves of 256 tokens make the GPU work, mostly the
-  routed experts, 400 ms slower per 2048 tokens (ubatch 512: 1305 ms on Metal, 1521 ms with 256-row programs), and
-  ubatch 1024 with these programs takes 1201 ms against 1138 ms. On Metal alone this model is also fastest at
+  routed experts, 400 ms slower per 2048 tokens (with #685, ubatch 512: 1305 ms on Metal, 1521 ms with 256-row programs), and
+  ubatch 1024 with the qkvz and output programs takes 1201 ms against 1138 ms. On Metal alone this model is also fastest at
   ubatch 2048.
 - The full-attention projections stay on Metal: on the ANE they saved under 5 ms, since half B's call has no GPU work
   to overlap until the attention runs on the joined batch.
