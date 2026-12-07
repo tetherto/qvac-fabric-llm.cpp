@@ -1,0 +1,61 @@
+#include "live_input.h"
+
+#include <stdexcept>
+#include <utility>
+
+namespace qvac::conversation::app {
+namespace {
+constexpr std::size_t maximum_pending_transcripts = 2;
+}
+
+LiveInputTranscription::LiveInputTranscription(Recognizer & recognizer, Cancellation & cancellation,
+    LiveRecognition::PartialCallback partial, LiveRecognitionOptions options)
+    : recognition_(recognizer, cancellation, std::move(partial), options) {}
+
+void LiveInputTranscription::observe(const CaptureUpdate & update) {
+    if (update.discarded) {
+        recognition_.discard(next_turn_);
+        started_ = rejected_ = false;
+        return;
+    }
+    if (update.speech_started) {
+        recognition_.start(next_turn_);
+        started_ = true;
+        rejected_ = false;
+    }
+    if (started_ && !update.live_samples.empty()) {
+        if (!recognition_.push(next_turn_, update.live_samples.data(), update.live_samples.size())) {
+            recognition_.discard(next_turn_);
+            started_ = false;
+            rejected_ = true;
+        }
+    }
+    if (!update.completed) return;
+    if (!started_ && !rejected_) throw std::logic_error("Completed capture has no live transcription stream");
+    std::promise<std::string> rejected;
+    auto transcript = rejected_ ? rejected.get_future() : recognition_.finish(next_turn_);
+    if (rejected_) rejected.set_value({});
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_.size() >= maximum_pending_transcripts) {
+            throw std::runtime_error("Live transcription exceeded the pending turn limit");
+        }
+        pending_.emplace(next_turn_, std::move(transcript));
+    }
+    ++next_turn_;
+    started_ = rejected_ = false;
+}
+
+std::string LiveInputTranscription::take(int turn) {
+    std::future<std::string> transcript;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto found = pending_.find(turn);
+        if (found == pending_.end()) throw std::logic_error("Captured turn has no finalized transcription");
+        transcript = std::move(found->second);
+        pending_.erase(found);
+    }
+    return transcript.get();
+}
+
+} // namespace qvac::conversation::app

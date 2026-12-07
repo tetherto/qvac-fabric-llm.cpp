@@ -72,6 +72,11 @@ struct StreamingOptions {
     int left_context_ms    = 10000;
     int right_lookahead_ms = 2000;
 
+    // Zero preserves the 20-second TranscribePsy EU automatic-language probe.
+    // A shorter positive probe lowers first-result latency with less evidence.
+    // Explicit languages bypass the probe.
+    int auto_language_gate_ms = 0;
+
     bool emit_partials = false;
 
     // Optional; nullptr disables StreamEvent delivery (segment-only streaming).
