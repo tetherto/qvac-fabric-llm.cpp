@@ -600,6 +600,23 @@ void llm_graph_input_tree::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+ggml_tensor * llm_graph_context::build_inp_slot_rev() const {
+    // not a host input: the layers read it through views of the ubatch's tail, and the scheduler would copy such a view
+    // to the device at the size of the view, which follows the ubatch, so a graph could outgrow the reserved one
+    if (!inp_slot_rev) {
+        const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+
+        ggml_tensor * cur = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        cur = ggml_scale_bias(ctx0, cur, -1.0f, (float) (K - 1));
+        cur = ggml_cast(ctx0, cur, GGML_TYPE_I32);
+        cb(cur, "s_slot_rev", -1);
+
+        inp_slot_rev = cur;
+    }
+
+    return inp_slot_rev;
+}
+
 bool llm_graph_input_tree::can_reuse(const llm_graph_params & params) {
     return params.ubatch.is_tree() && parents->ne[0] == (int64_t) params.ubatch.n_tokens;
 }
@@ -4484,10 +4501,7 @@ void llm_graph_context::build_conv_state_store(
 
         const int64_t K = (int64_t) cparams.n_rs_seq + 1;
 
-        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-        cb(s_slot_rev, "s_slot_rev", -1);
+        ggml_tensor * s_slot_rev = build_inp_slot_rev();
 
         ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, n, ggml_row_size(GGML_TYPE_I32, K - n));
 
@@ -4517,12 +4531,9 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
+    // the slot order {K-1, ..., 0} is built once per graph (build_inp_slot_rev), each conv layer takes its tail
     // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
-    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-    cb(s_slot_rev, "s_slot_rev", -1);
+    ggml_tensor * s_slot_rev = build_inp_slot_rev();
 
     ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
 
