@@ -3100,6 +3100,16 @@ struct llama_model_qwen4exp : public llama_model_base {
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
                             int   il);
+
+        // experimental, Core ML builds with LLAMA_COREML_LIN_DIR: every layer but the last as two halves of the prompt,
+        // the ANE computing the GDN projections of one half while Metal runs the other; false when it does not apply
+        bool build_layers_ane_halves(
+     llm_graph_input_mem_hybrid * inp,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * ple_emb,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor *& res_hc);
     };
 
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual
