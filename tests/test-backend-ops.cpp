@@ -23770,6 +23770,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace, false, 0, 128, true, true)); // two new columns: no fusion
     }
 
+    // bf16 few-row MMA at the narrow Qwen4-35B-A3B shapes, 17 to 48 rows, and past it (mul_mm)
+    for (int64_t n : {17, 24, 32, 41, 48, 49}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 64,   n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1}));
+    }
+
     // Qwen4-35B-A3B hyper-connection mixer tail, decode to 32-token verify batches, and past the fused range
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 24, 32, 40}) {
