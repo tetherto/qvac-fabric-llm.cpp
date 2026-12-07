@@ -3979,6 +3979,19 @@ private:
             }
         });
 
+        // tree verify graphs hold one sequence: trees only while a single slot is active, chains otherwise
+        if (!drafting.empty()) {
+            int32_t n_active = 0;
+            for (const auto & slot : slots) {
+                n_active += slot.state != SLOT_STATE_IDLE;
+            }
+            if (n_active > 1) {
+                for (server_slot * slot : drafting) {
+                    common_speculative_get_draft_params(spec.get(), slot->id).result_parents = nullptr;
+                }
+            }
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
@@ -4801,15 +4814,29 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        bool has_tree = false;
-        for (const auto & t : batch.view.tokens) {
-            has_tree |= t.tree_parent != -2;
+        // a tree verify's draft context takes its accepted path only, after the accept below; the other entries go now
+        std::vector<int32_t> rows_not_tree;
+        for (int32_t i = 0; i < batch.view.size(); ++i) {
+            if (batch.view.tokens[i].tree_parent == -2) {
+                rows_not_tree.push_back(i);
+            }
         }
+        const bool has_tree = (int32_t) rows_not_tree.size() < batch.view.size();
 
-        if (spec && !has_tree) {
+        if (spec && (!has_tree || !rows_not_tree.empty())) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
+                if (!has_tree) {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                    return;
+                }
+                common_batch other(ctx_tgt);
+                for (const int32_t i : rows_not_tree) {
+                    const auto & t = batch.view.tokens[i];
+                    GGML_ASSERT(t.embd.data == nullptr && t.embd_row < 0 && t.seq_ids_extra.empty());
+                    other.add(t.id, t.pos[0], t.seq_id, false);
+                }
+                ok = common_speculative_process_rows(spec.get(), other, rows_not_tree);
             });
 
             if (!ok) {
@@ -5026,6 +5053,15 @@ private:
             slot.print_timings_tg();
         });
 
+        // the accepted paths of tree verifies, injected into the draft context in one batch after the accept loop
+        struct tree_path_entry {
+            int32_t     id_slot;
+            llama_token token;
+            llama_pos   pos;
+            int32_t     row; // target batch row of the entry's features
+        };
+        std::vector<tree_path_entry> tree_paths;
+
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
@@ -5094,14 +5130,9 @@ private:
 
                     // the draft context takes the target features of the path only (siblings share positions)
                     if (spec) {
-                        common_batch path_batch(slot.ctx_tgt);
-                        std::vector<int32_t> rows;
                         for (size_t k = 0; k < path.size(); ++k) {
-                            path_batch.add(k == 0 ? slot.sampled : slot.spec_draft[path[k] - 1], pos_last - (llama_pos) (path.size() - 1) + (llama_pos) k, slot.id, false);
-                            rows.push_back(spec_i_batch[path[k]]);
-                        }
-                        if (!common_speculative_process_rows(spec.get(), path_batch, rows)) {
-                            GGML_ABORT("failed to process the accepted path of a tree draft");
+                            tree_paths.push_back({ slot.id, k == 0 ? slot.sampled : slot.spec_draft[path[k] - 1],
+                                    pos_last - (llama_pos) (path.size() - 1) + (llama_pos) k, spec_i_batch[path[k]] });
                         }
                     }
 
@@ -5231,6 +5262,21 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        // a slot released above starts its next request from a fresh draft context, so its path is dropped
+        if (spec && !tree_paths.empty()) {
+            common_batch path_batch(ctx_tgt);
+            std::vector<int32_t> rows;
+            for (const auto & e : tree_paths) {
+                if (slots[e.id_slot].state == SLOT_STATE_GENERATING) {
+                    path_batch.add(e.token, e.pos, e.id_slot, false);
+                    rows.push_back(e.row);
+                }
+            }
+            if (!rows.empty() && !common_speculative_process_rows(spec.get(), path_batch, rows)) {
+                GGML_ABORT("failed to process the accepted paths of tree drafts");
+            }
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

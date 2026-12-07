@@ -1516,7 +1516,7 @@ public:
                         const int32_t   row        = rows[off + i].second;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, rows[off + i].first, false);
+                        batch_inject.add_embd_row(rows_map ? (*rows_map)[row] : row, pos_arr, rows[off + i].first, false);
                     }
                 } else {
                     features_buf.resize((size_t) n_chunk * n_embd_enc);
@@ -1527,7 +1527,8 @@ public:
                         }
                         for (int32_t i = 0; i < n_chunk; ++i) {
                             float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                            const float * src = layer + (size_t) rows[off + i].second * n_embd_tgt;
+                            const int32_t row = rows[off + i].second;
+                            const float * src = layer + (size_t) (rows_map ? (*rows_map)[row] : row) * n_embd_tgt;
                             std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                         }
                     }
@@ -1576,7 +1577,7 @@ public:
                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                        batch_inject.add_embd_row(rows_map ? (*rows_map)[row] : row, pos_arr, seq_id, false);
                     }
 
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
