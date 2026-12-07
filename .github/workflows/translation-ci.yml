@@ -1,0 +1,49 @@
+name: Translation CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/translation-ci.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'engines/translation/**'
+      - 'ggml/**'
+  push:
+    branches: [master, 'temp-*']
+    paths:
+      - '.github/workflows/translation-ci.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'engines/translation/**'
+      - 'ggml/**'
+
+permissions:
+  contents: read
+
+jobs:
+  marian-cpu:
+    name: Marian (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-translation -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_LLAMA=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DFABRIC_BUILD_TRANSLATION=ON \
+            -DGGML_CPU=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CCACHE=OFF
+
+      - name: Build
+        run: cmake --build build-translation --target test-marian-graph --parallel
+
+      - name: Test
+        run: ctest --test-dir build-translation --no-tests=error --output-on-failure -R '^test-marian-graph$'
