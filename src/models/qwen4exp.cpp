@@ -734,17 +734,23 @@ bool llama_model_qwen4exp::graph::build_layers_ane_halves(
         ggml_build_forward_expand(gf, m.cur);
         return m;
     };
-    auto ffn_part = [&](ggml_tensor * r, int il) {
-        const auto & L = model.layers[il];
-        hc_mix m = build_hc_mix(r, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, L.hc_ffn_down_inject, il);
-        r = build_hc_combine(r, build_layer_ffn(m.cur, il), m.inject, il);
-        ggml_build_forward_expand(gf, r);
-        return r;
-    };
     auto start = [&](ggml_tensor * x, const char * tag, int il) {
         auto pd = llama_coreml_lin_start(model, ctx0, gf, x, tag, il);
         GGML_ASSERT(pd.start);
         return pd;
+    };
+    // with a program, the shared expert runs on the ANE while the GPU runs the routed experts of the same half
+    auto ffn_part = [&](ggml_tensor * r, int il) {
+        const auto & L = model.layers[il];
+        hc_mix m = build_hc_mix(r, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, L.hc_ffn_down_inject, il);
+        ggml_tensor * shexp = nullptr;
+        if (L.ffn_gate_inp && L.ffn_up_shexp && !L.ffn_up_shexp_s && !L.ffn_gate_shexp_s && !L.ffn_down_shexp_s &&
+                llama_coreml_lin_has(model, "shexp", il, n_embd, n_embd)) {
+            shexp = llama_coreml_lin_finish(ctx0, start(m.cur, "shexp", il));
+        }
+        r = build_hc_combine(r, build_layer_ffn(m.cur, il, shexp), m.inject, il);
+        ggml_build_forward_expand(gf, r);
+        return r;
     };
 
     // one half of a GDN layer up to the output projection: A reads the cached conv window and state, B continues
@@ -1551,7 +1557,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * shexp) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
@@ -1579,6 +1585,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
     cb(moe_out, "ffn_moe_out", il);
+
+    if (shexp) {
+        cur = ggml_add(ctx0, moe_out, shexp);
+        cb(cur, "ffn_out", il);
+        return cur;
+    }
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
