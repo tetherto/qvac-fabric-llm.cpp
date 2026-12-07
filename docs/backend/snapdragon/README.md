@@ -243,6 +243,20 @@ On a separate 73-token Python completion, prefill fell from 46.8 s to 19.4 s.
 The two runs generated the same nine tokens and accepted six drafts. Decode
 took 36.8 s and 35.9 s respectively.
 
+With a DSpark GGUF that uses Q4_0 FFN weights and a Q8_0 `markov_w2.weight`
+projection, pass that file to `-md` and use `--spec-draft-n-max 4`. Keep
+the other flags above for the same target and CPU configuration. The first
+24 generated token IDs matched the Q8_0 draft with a three-token limit on
+both prompts in the following warm-device measurements.
+
+| Prompt | Prefill, Q8_0 / Q4_0 FFN (tok/s) | Decode, Q8_0 / Q4_0 FFN (tok/s) |
+| ------ | --------------------------------: | --------------------------------: |
+| 72-token counting | 4.450 / 4.487 | 0.364 / 0.421 |
+| 65-token Python completion | 4.370 / 4.633 | 0.361 / 0.413 |
+
+Decode timing covers verification through the batch that emitted the 24th
+token. The CPU clock limits stayed the same across all four runs.
+
 ## Multi-Device Execution Modes
 
 The Hexagon backend supports multiple execution and partitioning modes to accommodate different model sizes, memory
