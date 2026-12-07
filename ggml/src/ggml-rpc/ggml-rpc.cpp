@@ -2919,6 +2919,10 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
         return nullptr;
     }
     const rpc_tensor * tensor = it_ptr->second;
+    if (tensor->op == GGML_OP_FARTHEST_POINT_SAMPLE) {
+        LOG_ERROR("[%s] farthest point sampling is local only\n", __func__);
+        return nullptr;
+    }
 
     struct ggml_tensor * result = deserialize_tensor(ctx, tensor);
     if (result == nullptr) {
@@ -4070,6 +4074,7 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
            op->op != GGML_OP_SSM_CONV_RAGGED && op->op != GGML_OP_GATED_DELTA_NET_RAGGED &&
            op->op != GGML_OP_GATED_DELTA_NET_DEFERRED && op->op != GGML_OP_GDN_CONV_DEFERRED &&
            op->op != GGML_OP_ROPE_FLUX && op->op != GGML_OP_TOP_K_ROWS &&
+           op->op != GGML_OP_FARTHEST_POINT_SAMPLE &&
            (op->op != GGML_OP_FLASH_ATTN_EXT || !ggml_flash_attn_ext_has_indexed_bias(op));
 }
 

@@ -1644,6 +1644,61 @@ void ggml_compute_forward_mean(
     }
 }
 
+void ggml_compute_forward_farthest_point_sample(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    GGML_ASSERT(ggml_fps_supported(dst));
+    const auto * src = dst->src[0];
+    const int n = int(src->ne[1]);
+    const int samples = int(dst->ne[0]);
+    const float minimum = ggml_get_op_params_f32(dst, 0);
+    int lanes = 1;
+    while (lanes < 512 && lanes * 2 <= n) {
+        lanes *= 2;
+    }
+    // The CUDA reference reduces the largest lane strides first.
+    int reversed_lane[512] = {0};
+    for (int lane = 1; lane < lanes; ++lane) {
+        reversed_lane[lane] = (reversed_lane[lane / 2] / 2) + (lane % 2) * 256;
+    }
+
+    for (int64_t batch = params->ith; batch < src->ne[2]; batch += params->nth) {
+        const float * points = static_cast<const float *>(src->data) + batch * n * 3;
+        int32_t * indices = static_cast<int32_t *>(dst->data) + batch * samples;
+        float nearest[GGML_FPS_MAX_POINTS];
+        bool eligible[GGML_FPS_MAX_POINTS];
+        for (int point = 0; point < n; ++point) {
+            const float * xyz = points + point * 3;
+            eligible[point] = xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2] > minimum;
+            nearest[point] = INFINITY;
+        }
+        indices[0] = 0;
+        for (int i = 1; i < samples; ++i) {
+            const float * last = points + indices[i - 1] * 3;
+            int best = 0;
+            float best_distance = -1.0f;
+            int best_rank = n * 512;
+            for (int point = 0; point < n; ++point) {
+                if (!eligible[point]) {
+                    continue;
+                }
+                const float * xyz = points + point * 3;
+                const float x = xyz[0] - last[0];
+                const float y = xyz[1] - last[1];
+                const float z = xyz[2] - last[2];
+                const float distance = std::min(nearest[point], x*x + y*y + z*z);
+                nearest[point] = distance;
+                const int rank = reversed_lane[point % lanes] * n + point;
+                if (distance > best_distance || (distance == best_distance && rank < best_rank)) {
+                    best = point;
+                    best_distance = distance;
+                    best_rank = rank;
+                }
+            }
+            indices[i] = best;
+        }
+    }
+}
+
 // ggml_compute_forward_argmax
 
 static void ggml_compute_forward_argmax_f32(
