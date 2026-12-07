@@ -174,6 +174,9 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
 // the most src1 rows of the few-row MMA kernels; rows past the 16 of one threadgroup run as more threadgroups. Measured on
 // an M3 Ultra over the FFN mat-muls of Qwen3.8-27B (gate/up 17408x5120, down 5120x17408), where they beat mul_mm; Q6_K and
 // the types not measured keep 16
+// bf16: the narrow mat-muls of Qwen4-35B-A3B (hyper-connection mixers, GDN beta/alpha, attention gates) on an M5 Ultra at
+// 24..48 rows, where mul_mm runs one or two threadgroups: [2048 x 64] 16.1 -> 5.6 us at 32 rows, [8192 x 260] 28.0 -> 23.2,
+// [256 x 8192] 15.1 -> 10.7, [2048 x 512] 17.0 -> 8.0; at 64 rows the mixer shapes lose (29.8 -> 34.9, 17.0 -> 18.2)
 static int64_t ggml_metal_mul_mv_mma_rows_max(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
@@ -182,6 +185,7 @@ static int64_t ggml_metal_mul_mv_mma_rows_max(enum ggml_type type) {
         case GGML_TYPE_Q4_K:
             return 64;
         case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
         case GGML_TYPE_Q5_K:
             return 48;
         default:
