@@ -2,6 +2,10 @@ include_directories("${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/thirdpart
 add_executable(test-ltx-rope test-ltx-rope.cpp)
 target_link_libraries(test-ltx-rope PRIVATE stable-diffusion)
 add_test(NAME test-ltx-rope COMMAND test-ltx-rope)
+if(GGML_CUDA AND sd_ggml_rope_flux_ext_decl AND NOT SD_USE_UPSTREAM_GGML)
+    add_test(NAME test-ltx-rope-cuda COMMAND test-ltx-rope --cuda)
+    set_tests_properties(test-ltx-rope-cuda PROPERTIES LABELS "gpu;cuda")
+endif()
 
 add_executable(test-vae-routing test-vae-routing.cpp)
 target_link_libraries(test-vae-routing PRIVATE stable-diffusion)
