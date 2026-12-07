@@ -1111,9 +1111,12 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
 }
 
 void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
-        llama_tokens & result, std::vector<int32_t> & parents) {
+        llama_tokens & result, std::vector<int32_t> & parents, std::vector<float> * est) {
     result.clear();
     parents.clear();
+    if (est) {
+        est->clear();
+    }
 
     // a candidate of draft probability q at depth d is accepted, once its parent is, with probability
     // p = sigmoid(slope * logit(q) + b_d) (the last b for deeper rows), capped by what the siblings before it leave of 1.
@@ -1203,6 +1206,9 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
         const node & n = sel[i];
         result.push_back((llama_token) rows[(size_t) n.row * row_stride + n.k]);
         parents.push_back(n.parent < 0 ? -1 : new_idx[n.parent]);
+        if (est) {
+            est->push_back(std::exp(n.lp));
+        }
     }
 }
 
@@ -2126,7 +2132,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 static const int32_t spec_tree_n = getenv("LLAMA_SPEC_TREE_N") ? atoi(getenv("LLAMA_SPEC_TREE_N")) : 0;
                 if (spec_tree && !sample && dp.result_parents) {
                     common_speculative_lattice_tree(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
-                            spec_tree_n > 0 ? spec_tree_n : n_block_tokens - 1, result, *dp.result_parents);
+                            spec_tree_n > 0 ? spec_tree_n : n_block_tokens - 1, result, *dp.result_parents, dp.result_est);
                 } else {
                     common_speculative_lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
                             params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr);
@@ -4324,6 +4330,9 @@ void common_speculative_draft(common_speculative * spec) {
                         // a tree comes by depth, so its first n_max nodes are a tree too
                         if (dp.result_parents && !dp.result_parents->empty()) {
                             dp.result_parents->resize(dp.n_max);
+                        }
+                        if (dp.result_est && !dp.result_est->empty()) {
+                            dp.result_est->resize(dp.n_max);
                         }
                     }
                 }
