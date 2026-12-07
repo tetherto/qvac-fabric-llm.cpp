@@ -3065,9 +3065,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
+        // shexp: the gated shared expert when it is computed elsewhere
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+                    ggml_tensor * shexp = nullptr);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,

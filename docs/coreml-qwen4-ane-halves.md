@@ -1,7 +1,7 @@
 # Qwen4exp prefill: ANE projections in token halves (experimental)
 
 Experimental Core ML path for Qwen4exp (Qwen4-35B-A3B) prompt processing on Apple Silicon: the Neural Engine computes the
-dense projections of the gated delta-net (GDN) layers while Metal runs the rest of the graph. It is off unless
+dense projections of the gated delta-net (GDN) layers and the shared experts while Metal runs the rest of the graph. It is off unless
 `LLAMA_COREML_LIN_DIR` points to exported programs, and it only exists in builds with `-DLLAMA_COREML=ON`.
 
 ## Usage
@@ -9,12 +9,19 @@ dense projections of the gated delta-net (GDN) layers while Metal runs the rest 
 Export the programs once per model (coremltools 9, macOS 15 or later). `--rows` is half of the ubatch:
 
 ```sh
-python scripts/coreml-lin-export.py Qwen4-35B-A3B-Q4_K_M.gguf lin --tag qkvz --tensor attn_qkv_gate --rows 1024
-python scripts/coreml-lin-export.py Qwen4-35B-A3B-Q4_K_M.gguf lin --tag out  --tensor ssm_out       --rows 1024
+G=Qwen4-35B-A3B-Q4_K_M.gguf
+python scripts/coreml-lin-export.py $G lin --tag qkvz  --tensor attn_qkv_gate --rows 1024 --programs 2
+python scripts/coreml-lin-export.py $G lin --tag out   --tensor ssm_out       --rows 1024 --programs 1
+python scripts/coreml-lin-export.py $G lin --tag shexp --tensor shexp         --rows 1024 --programs 1 --layers $(seq -s, 1 38)
 ```
 
-Then run any tool with `LLAMA_COREML_LIN_DIR=lin` and `-ub 2048`. The programs hold int8 weights, about 1 GB for this model,
-and load in about 2 s (about 9 s on the first run, while Core ML compiles them for the ANE).
+Then run any tool with `LLAMA_COREML_LIN_DIR=lin` and `-ub 2048`. The programs hold int8 weights, about 1.1 GB for this
+model, and load in a few seconds (longer on the first run, while Core ML compiles them for the ANE).
+
+The process can keep about 128 ANE programs loaded. Beyond that, Core ML logs "ANE model load has failed ... re-compile"
+and reloads programs during inference, which costs more than the ANE saves (160 programs: 1582 ms instead of 900). The
+commands above load 60 + 30 + 38 = 128: the shared expert of layer 0 stays on Metal, and the last layer never uses the
+ANE. Without the shared expert, `out` with 2 programs is about 10 ms faster.
 
 ## How it works
 
@@ -26,6 +33,7 @@ ANE runs:
 - per GDN layer, the ANE computes qkvz and the output projection of each half; the conv window and the recurrent state
   carry from A to B
 - the full-attention and PLE layers run on the joined batch, the FFNs per half
+- with a program, the gated shared expert of each half runs on the ANE while the GPU runs the routed experts
 - the qkvz of A for the next layer starts before the FFN of B
 - the last layer runs in the normal loop, which selects the output rows
 
@@ -42,26 +50,26 @@ LoRA adapters or layer-input embeddings. Anything else, including a missing prog
 
 M3 Ultra, `Qwen4-35B-A3B-Q4_K_M`, real text, ubatch 2048, FA on, against the same build on Metal alone:
 
-| Prompt | Metal | ANE halves | Speedup |
-| --- | --- | --- | --- |
-| 2048 tokens | 1071 ms (1912 t/s) | 937 ms (2186 t/s) | +14.5% |
-| 8192 tokens | 4561 ms (1796 t/s) | 4039 ms (2028 t/s) | +12.9% |
-| 16384 tokens | 9341 ms (1754 t/s) | 8304 ms (1973 t/s) | +12.5% |
+| Prompt | Metal | qkvz + out | + shared expert | Speedup |
+| --- | --- | --- | --- | --- |
+| 2048 tokens | 1071 ms (1912 t/s) | 937 ms (2186 t/s) | 901 ms (2273 t/s) | +18.9% |
+| 8192 tokens | 4557 ms (1798 t/s) | 4035 ms (2030 t/s) | 3911 ms (2095 t/s) | +16.5% |
 
 Against CPU logits (`llama-perplexity -c 2048 --chunks 4`):
 
 | | Mean KLD | Same top token | PPL |
 | --- | --- | --- | --- |
 | Metal | 0.0137 | 95.8% | 4.054 |
-| ANE halves | 0.0162 | 95.5% | 4.072 |
+| qkvz + out | 0.0162 | 95.5% | 4.072 |
+| + shared expert | 0.0162 | 94.9% | 4.061 |
 | CPU | | | 4.077 |
-
-With the projections removed from the graph entirely, the same pass takes about 877 ms, so the ANE path runs about
-60 ms above that floor.
 
 ## Limits
 
-- Prefill only, and only with ubatch 2048 for the exported 1024-row programs: the llama-server default of 512 needs
-  256-row programs.
-- The full-attention projections and the shared expert stay on Metal.
+- Prefill only, and only with ubatch 2048. Smaller ubatches lose: halves of 256 tokens make the GPU work, mostly the
+  routed experts, 400 ms slower per 2048 tokens (ubatch 512: 1305 ms on Metal, 1521 ms with 256-row programs), and
+  ubatch 1024 with these programs takes 1201 ms against 1138 ms. On Metal alone this model is also fastest at
+  ubatch 2048.
+- The full-attention projections stay on Metal: on the ANE they saved under 5 ms, since half B's call has no GPU work
+  to overlap until the attention runs on the joined batch.
 - The programs are exported offline with Python. The Core ML FFN sidecar's in-process exporter and cache are not used yet.
