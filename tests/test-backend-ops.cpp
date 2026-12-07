@@ -6158,6 +6158,59 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// a shared expert gated per token and added to the MoE output, as qwen4exp builds it: moe + sh*sigmoid(w . x). Metal fuses
+// the four nodes (GGML_METAL_FUSION_SHEXP_GATE)
+struct test_shexp_gate : public test_case {
+    const int64_t K;
+    const int64_t N;
+    const int64_t T;
+    const bool    moe_first; // operand order of the ADD
+
+    mutable bool has_fusion_label = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHEXP_GATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(K, N, T, moe_first);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, "MUL_MAT+UNARY+MUL+ADD");
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override { return has_fusion_label; }
+
+    test_shexp_gate(int64_t K = 2048, int64_t N = 2048, int64_t T = 8, bool moe_first = true)
+        : K(K), N(N), T(T), moe_first(moe_first) {}
+
+    // the gate is a MUL_MAT, which a backend may run on rounded inputs, as for MUL_MAT
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+        ggml_set_name(w, "w");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_set_name(x, "x");
+        ggml_tensor * sh = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, T);
+        ggml_set_name(sh, "sh");
+        ggml_tensor * moe = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, T);
+        ggml_set_name(moe, "moe");
+
+        ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
+        ggml_tensor * m = ggml_mul(ctx, sh, g);
+        ggml_tensor * out = moe_first ? ggml_add(ctx, moe, m) : ggml_add(ctx, m, moe);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -23990,6 +24043,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
     }
+
+    // the qwen4exp shared expert gate (2048 inputs and outputs), decode to 32-token verify batches
+    for (int64_t T : {1, 3, 8, 16, 32}) {
+        test_cases.emplace_back(new test_shexp_gate(2048, 2048, T, true));
+    }
+    test_cases.emplace_back(new test_shexp_gate(256, 64, 5, false));
 
     // tree verify: Qwen4-35B-A3B GDN conv (8192 channels, d_conv 4) and PLE conv (d_conv 4 dilated by 3), a chain, a star
     for (const std::vector<int32_t> & par : std::vector<std::vector<int32_t>>{

@@ -4418,6 +4418,43 @@ static void ggml_metal_op_mul_mat_splitk_reduce(ggml_metal_op_t ctx, const ggml_
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (int) ((args.ne + nth - 1)/nth), (int) (op->ne[2]*op->ne[3]), 1, nth, 1, 1);
 }
 
+// MUL_MAT(f32 [K, 1]) + UNARY(sigmoid) + MUL + ADD, see GGML_METAL_FUSION_SHEXP_GATE
+static int ggml_metal_op_shexp_gate(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    const ggml_tensor * mm  = ctx->node(idx);
+    const ggml_tensor * sig = ctx->node(idx + 1);
+    const ggml_tensor * mul = ctx->node(idx + 2);
+    const ggml_tensor * add = ctx->node(idx + 3);
+
+    const ggml_tensor * sh  = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const ggml_tensor * moe = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    ggml_metal_kargs_shexp_gate args = {
+        /*.K    =*/ (int32_t) mm->src[0]->ne[0],
+        /*.N    =*/ (int32_t) add->ne[0],
+        /*.nbx1 =*/ mm->src[1]->nb[1],
+        /*.nbs1 =*/ sh->nb[1],
+        /*.nbm1 =*/ moe->nb[1],
+        /*.nb1  =*/ add->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_shexp_gate(ctx->lib);
+
+    const int nth = 256;
+
+    ggml_metal_encoder_t enc = ctx->enc;
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sh),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(moe),        4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add),        5);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, add->ne[1], 1, 1, nth, 1, 1);
+
+    return n_fuse;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
@@ -4431,6 +4468,11 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
 
             return ggml_metal_op_depth_mix(ctx, idx, n);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SHEXP_GATE) {
+            ctx->count_fusions(fusion);
+
+            return ggml_metal_op_shexp_gate(ctx, idx, n);
         }
     }
 

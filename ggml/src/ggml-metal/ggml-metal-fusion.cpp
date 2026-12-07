@@ -2710,6 +2710,63 @@ static bool ggml_metal_fusion_check_hc_post_gate(
     return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 3, ops_hc_post_gate.data(), outputs, 1);
 }
 
+// MUL_MAT(f32 [K, 1]) + UNARY(sigmoid) + MUL + ADD: a shared expert gated per token and added to the MoE output (qwen4exp,
+// the Qwen3Next reference): dst = moe + sh*sigmoid(dot(w, x)). One kernel computes the gate of its token and applies it,
+// four kernels and three barriers less a layer. The gate, its sigmoid and the product are elided
+static const std::vector<ggml_op> ops_shexp_gate = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+static bool ggml_metal_fusion_check_shexp_gate(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * mm  = nodes[0];
+    const ggml_tensor * sig = nodes[1];
+    const ggml_tensor * mul = nodes[2];
+    const ggml_tensor * add = nodes[3];
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * x   = mm->src[1];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm ||
+        (mul->src[0] == sig) == (mul->src[1] == sig) || (add->src[0] == mul) == (add->src[1] == mul)) {
+        return false;
+    }
+    const ggml_tensor * sh  = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const ggml_tensor * moe = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    // the gate: one f32 row over the K inputs of each token
+    const int64_t K = w->ne[0];
+    const int64_t T = x->ne[1];
+    if (w->type != GGML_TYPE_F32 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) ||
+        x->type != GGML_TYPE_F32 || x->ne[0] != K || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
+        x->nb[1] % 16 != 0 || K % 4 != 0 || mm->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
+        mm->ne[0] != 1 || mm->ne[1] != T || ggml_nelements(mm) != T) {
+        return false;
+    }
+
+    // the shared expert output, the MoE output and the sum: [N, T], f32, contiguous rows
+    const int64_t N = add->ne[0];
+    for (const ggml_tensor * t : { sh, moe, (const ggml_tensor *) mul, (const ggml_tensor *) add }) {
+        if (t->type != GGML_TYPE_F32 || t->ne[0] != N || t->ne[1] != T || t->ne[2] != 1 || t->ne[3] != 1 ||
+            t->nb[0] != sizeof(float) || t->nb[1] % 16 != 0) {
+            return false;
+        }
+    }
+    if (N % 4 != 0) {
+        return false;
+    }
+
+    const int raw_idxs[4] = { node_idxs[idx], node_idxs[idx + 1], node_idxs[idx + 2], node_idxs[idx + 3] };
+    const int outputs[1]  = { raw_idxs[3] };
+
+    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 4, ops_shexp_gate.data(), outputs, 1);
+}
+
 // situ(gate, up) as build_moe_ffn emits it: the gate chain and its sigmoid product, the VIEW of the up half, the up
 // chain and the final product
 static const std::vector<ggml_op> ops_situ = {
@@ -3253,6 +3310,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MV_ID_MUL, ops_mul_mv_id_mul,      {}, true, ggml_metal_fusion_check_mul_mv_id_mul },
     { GGML_METAL_FUSION_UNARY_MUL,     ops_unary_mul,          {}, false, ggml_metal_fusion_check_unary_mul },
     { GGML_METAL_FUSION_HC_POST_GATE,  ops_hc_post_gate,       {}, true,  ggml_metal_fusion_check_hc_post_gate },
+    { GGML_METAL_FUSION_SHEXP_GATE,    ops_shexp_gate,         {}, true,  ggml_metal_fusion_check_shexp_gate },
     { GGML_METAL_FUSION_FWHT_SIGNED,   ops_fwht_signed,        {}, true,  ggml_metal_fusion_check_fwht_signed },
     { GGML_METAL_FUSION_RMS_NORM_FWHT, ops_rms_norm_fwht,      {}, true,  ggml_metal_fusion_check_rms_norm_fwht },
     { GGML_METAL_FUSION_CONT_FWHT,     ops_cont_fwht,          {}, true,  ggml_metal_fusion_check_cont_fwht },

@@ -1525,3 +1525,51 @@ kernel void kernel_pad_replicate_1d_f32(
         y_c[(size_t) t * syt] = x_c[(size_t) src_t * sxt];
     }
 }
+
+// GGML_METAL_FUSION_SHEXP_GATE: a gated shared expert added to the MoE output, one token per threadgroup:
+// dst = moe + sh*sigmoid(dot(w, x)), the gate as the SIGMOID kernel computes it
+kernel void kernel_shexp_gate_f32(
+        constant ggml_metal_kargs_shexp_gate & args,
+        device const char * w,
+        device const char * x,
+        device const char * sh,
+        device const char * moe,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    const int t = tgpig;
+
+    device const float4 * w4 = (device const float4 *) w;
+    device const float4 * x4 = (device const float4 *) (x + t*args.nbx1);
+
+    float s = 0.0f;
+    for (int i = tpitg; i < args.K/4; i += ntg) {
+        s += dot(w4[i], x4[i]);
+    }
+    s = simd_sum(s);
+    if (tiisg == 0) {
+        shmem[sgitg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        s = tiisg < ntg/N_SIMDWIDTH ? shmem[tiisg] : 0.0f;
+        s = simd_sum(s);
+        if (tiisg == 0) {
+            shmem[0] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float g = 1 / (1 + exp(-shmem[0]));
+
+    device const float4 * sh4  = (device const float4 *) (sh  + t*args.nbs1);
+    device const float4 * moe4 = (device const float4 *) (moe + t*args.nbm1);
+    device       float4 * dst4 = (device       float4 *) (dst + t*args.nb1);
+    for (int i = tpitg; i < args.N/4; i += ntg) {
+        dst4[i] = moe4[i] + sh4[i]*g;
+    }
+}

@@ -2171,6 +2171,16 @@ typedef struct {
 } ggml_metal_kargs_pad_replicate_1d;
 
 
+// GGML_METAL_FUSION_SHEXP_GATE: dst = moe + sh*sigmoid(dot(w, x)) per token
+typedef struct {
+    int32_t  K;    // inputs of the gate
+    int32_t  N;    // outputs of the shared expert
+    uint64_t nbx1; // token strides of x, sh, moe and dst
+    uint64_t nbs1;
+    uint64_t nbm1;
+    uint64_t nb1;
+} ggml_metal_kargs_shexp_gate;
+
 // Channels one thread holds in registers between the depthwise taps and the layer-norm reduction.
 #define GGML_METAL_DW_LN_MAX_PER_THREAD 8
 #define GGML_METAL_NORM_CHANNEL_MAX_SIMDGROUPS 8
