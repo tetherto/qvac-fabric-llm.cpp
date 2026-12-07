@@ -655,6 +655,19 @@ test('saved settings without a profile infer the existing model without replacin
   assert.equal(restored.temperature, old.temperature);
   assert.equal(restored.llmProfile, 'custom');
 });
+
+test('the README custom-model settings select their supplied weights through argument generation', async () => {
+  const readme = await fs.readFile(path.join(__dirname, '../README.md'), 'utf8');
+  const example = JSON.parse(readme.match(/```json\s+([\s\S]*?)```/)[1]);
+  const config = normalizeConfiguration(example);
+  const args = buildArguments(config);
+  assert.equal(config.llmModel, example.customLlmModel);
+  assert.equal(config.customLlmModel, example.customLlmModel);
+  assert.equal(args[args.indexOf('--llm-model') + 1], example.customLlmModel);
+  const explicit = normalizeConfiguration({ ...example, llmModel: '/models/explicit.gguf' });
+  assert.equal(explicit.llmModel, '/models/explicit.gguf');
+  assert.equal(explicit.customLlmModel, explicit.llmModel);
+});
 test('private reasoning keeps a separate validated budget and remains off by default', () => {
   const defaults = createDefaults();
   assert.equal(defaults.reasoning, false);

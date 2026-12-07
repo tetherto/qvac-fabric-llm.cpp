@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <ostream>
 #include <string>
 
@@ -14,7 +15,9 @@ std::string json_string(const std::string & value);
 
 class EventWriter {
 public:
-    EventWriter(bool enabled, std::ostream & output) : enabled_(enabled), output_(output) {}
+    EventWriter(bool enabled, std::ostream & output, bool asynchronous = false);
+    ~EventWriter();
+    void flush();
     bool enabled() const noexcept { return enabled_; }
     void set_microphone_active(bool active);
     void state(const std::string & state, const std::string & message = {}, int turn = 0);
@@ -28,6 +31,7 @@ public:
                   const TurnResult & result);
 
 private:
+    class Dispatch;
     bool enabled_;
     std::ostream & output_;
     std::mutex mutex_;
@@ -36,7 +40,8 @@ private:
     int last_turn_ = 0;
     bool microphone_active_ = false;
     bool last_microphone_active_ = false;
-    void write(const std::string & json);
+    std::unique_ptr<Dispatch> dispatch_;
+    void write(const std::string & json, const std::string & key = {});
 };
 
 } // namespace qvac::conversation::app

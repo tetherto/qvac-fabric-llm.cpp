@@ -72,11 +72,6 @@ struct StreamingOptions {
     int left_context_ms    = 10000;
     int right_lookahead_ms = 2000;
 
-    // Zero preserves the 20-second TranscribePsy EU automatic-language probe.
-    // A shorter positive probe lowers first-result latency with less evidence.
-    // Explicit languages bypass the probe.
-    int auto_language_gate_ms = 0;
-
     bool emit_partials = false;
 
     // Optional; nullptr disables StreamEvent delivery (segment-only streaming).
@@ -97,6 +92,11 @@ struct StreamingOptions {
     float energy_vad_threshold_db = -35.0f;
     int   energy_vad_window_ms    = 30;
     int   energy_vad_hangover_ms  = 200;
+
+    // Zero preserves the 20-second TranscribePsy EU automatic-language probe.
+    // A shorter positive probe lowers first-result latency with less evidence.
+    // Explicit languages bypass the probe.
+    int auto_language_gate_ms = 0;
 };
 
 struct StreamingSegment {

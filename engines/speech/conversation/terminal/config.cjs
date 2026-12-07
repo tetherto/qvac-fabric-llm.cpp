@@ -168,6 +168,9 @@ function normalizeLlmSelection(result, input) {
   if (input.llmProfile !== undefined && !llmModels.some(model => model.id === input.llmProfile)) {
     throw new Error('Unsupported language model profile.');
   }
+  if (input.llmProfile === 'custom' && input.llmModel === undefined && input.customLlmModel !== undefined) {
+    result.llmModel = input.customLlmModel;
+  }
   const selected = llmModels.find(model => model.path && path.basename(model.path).toLowerCase() === path.basename(result.llmModel).toLowerCase());
   result.llmProfile = input.llmProfile === 'custom' ? 'custom' : selected?.id || 'custom';
   result.llmName = llmModels.find(model => model.id === result.llmProfile).name;

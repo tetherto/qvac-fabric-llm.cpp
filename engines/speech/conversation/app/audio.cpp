@@ -325,7 +325,7 @@ private:
             update.discarded = update.discarded || dropped;
         }
         if (on_capture_ && (update.speech_started || !update.live_samples.empty() || update.completed)) {
-            on_capture_(update);
+            dropped = !on_capture_(update) || dropped;
         }
         if (update.completed && !update.samples.empty()) {
             if (!dropped) {
@@ -351,12 +351,12 @@ private:
                 continue;
             }
             filled = 0;
-            CaptureUpdate update;
-            { std::lock_guard<std::mutex> lock(mutex_); update = processor_.push(frame, analysis_frame_samples); }
+            std::vector<CaptureUpdate> updates;
+            { std::lock_guard<std::mutex> lock(mutex_); updates = processor_.push_updates(frame, analysis_frame_samples); }
             const auto now = std::chrono::steady_clock::now();
             const bool publish_level = processor_.ready() && on_level_ && now - last_level >= input_level_interval;
-            const auto level = update.rms;
-            deliver(std::move(update));
+            const auto level = updates.empty() ? 0 : updates.back().rms;
+            for (auto & update : updates) deliver(std::move(update));
             if (publish_level && !stopped()) { on_level_(level); last_level = now; }
         }
     }

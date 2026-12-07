@@ -5,7 +5,14 @@ text input, WAV input, and playback flags, and replaces terminal stdout with one
 JSON object per line. Native diagnostics and errors remain on stderr. Without
 this flag, the ordinary human-readable terminal application is unchanged.
 
-The desktop frontend launches the same executable with `--control-stdin` and an
+The CLI dispatches JSON output on a separate writer thread. Pending microphone
+levels, partial transcripts, and playback progress are coalesced to their latest
+snapshot, so a stalled reader does not block microphone processing. Finalized
+transcripts, assistant text, and other ordered events remain FIFO. The pending
+queue is bounded to 256 events; exceeding that ordered backlog stops the session
+with an explicit error instead of growing memory without a limit.
+
+External frontends can launch the same executable with `--control-stdin` and an
 open stdin pipe. Writing `stop\n`, or closing that pipe, signals cancellation to
 warmup, recognition, generation, synthesis, microphone capture, and playback.
 The process emits `stopped` and returns 130, matching Ctrl+C. Model loading or

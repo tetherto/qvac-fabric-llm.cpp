@@ -69,7 +69,8 @@ struct AudioDevices {
 };
 
 struct CaptureUpdate;
-using CaptureObserver = std::function<void(const CaptureUpdate &)>;
+// False rejects a completed turn without stopping microphone capture.
+using CaptureObserver = std::function<bool(const CaptureUpdate &)>;
 
 AudioDevices audio_devices();
 void list_audio_devices();
