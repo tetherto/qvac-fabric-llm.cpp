@@ -268,10 +268,15 @@ int qvac_fabric_server_count_tokens(qvac_fabric_server * server, const char * pa
         if (!server || !count) throw std::invalid_argument("invalid token count arguments");
         const json input = parse(payload, size);
         const std::function<bool()> stop = [] { return false; };
-        if (input.contains("tools")) throw std::invalid_argument("server PoC: tool token counting is not implemented");
+        if (input.contains("tools") && !json::parse(input.at("tools").get<std::string>()).empty()) {
+            throw std::invalid_argument("server PoC: tool token counting is not implemented");
+        }
         server_http_res_ptr response;
         if (input.contains("history")) {
-            auto req = request({{"messages", json::parse(input.at("history").get<std::string>())}}, stop);
+            json messages = json::parse(input.at("history").get<std::string>());
+            if (input.contains("text")) messages.push_back({{"role", "user"}, {"content", input.at("text")}});
+            const json body = chat_body(json::array({{{"type", "text"}, {"input", messages.dump()}}}));
+            auto req = request(body, stop);
             response = server->routes->post_chat_completions_tok(req);
         } else {
             auto req = request({{"content", input.at("text")}, {"add_special", false}}, stop);
