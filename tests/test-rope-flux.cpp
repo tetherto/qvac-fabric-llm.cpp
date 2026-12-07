@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -68,9 +69,26 @@ double max_error(const ggml_tensor * out, bool with_pe, bool split_half = false)
     int64_t d, l, bh, unused;
     for (int64_t i = 0; i < ggml_nelements(out); ++i) {
         ggml_unravel_index(out, i, &d, &l, &bh, &unused);
-        err = fmax(err, fabs(ggml_get_f32_nd(out, d, l, bh, 0) - expected_value(d, l, bh, with_pe, split_half)));
+        const double element_error = fabs(ggml_get_f32_nd(out, d, l, bh, 0) - expected_value(d, l, bh, with_pe, split_half));
+        if (!std::isfinite(element_error)) {
+            return std::numeric_limits<double>::infinity();
+        }
+        err = fmax(err, element_error);
     }
     return err;
+}
+
+bool rejects_nonfinite(ggml_tensor * out, bool with_pe, bool split_half) {
+    for (int64_t i = 0; i < ggml_nelements(out); ++i) {
+        const float saved = ggml_get_f32_1d(out, i);
+        ggml_set_f32_1d(out, i, std::numeric_limits<float>::quiet_NaN());
+        const bool rejected = !std::isfinite(max_error(out, with_pe, split_half));
+        ggml_set_f32_1d(out, i, saved);
+        if (!rejected) {
+            return false;
+        }
+    }
+    return true;
 }
 
 ggml_tensor * new_input(ggml_context * ctx, int64_t batch, bool permuted) {
@@ -114,11 +132,12 @@ bool run_case(const char * name, bool with_pe, bool permuted, bool split_half = 
                                      ggml_rope_flux(ctx, x, new_pe(ctx, with_pe, permuted));
     compute(ctx, out);
 
-    const bool   shape_ok = shape_matches(out, kBatch);
-    const double err      = max_error(out, with_pe, split_half);
+    const bool   shape_ok    = shape_matches(out, kBatch);
+    const double err         = max_error(out, with_pe, split_half);
+    const bool   rejects_nan = rejects_nonfinite(out, with_pe, split_half);
     ggml_free(ctx);
 
-    const bool ok = shape_ok && err <= kTolerance;
+    const bool ok = shape_ok && rejects_nan && err <= kTolerance;
     printf("%s: %s (max error %g)\n", name, ok ? "ok" : "FAILED", err);
     return ok;
 }
