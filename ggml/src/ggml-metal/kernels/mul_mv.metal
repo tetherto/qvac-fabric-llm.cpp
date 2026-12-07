@@ -4945,10 +4945,15 @@ kernel void kernel_mul_mv_id(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort3 ntg [[threads_per_threadgroup]]) {
-    const int iid1 = tgpig.z/args.nei0;
-    const int idx  = tgpig.z%args.nei0;
+    // the (token, expert) pair is the fastest grid dimension and the row block the slowest: the tokens routed to one
+    // expert read its rows at about the same time, so a row is fetched from memory once and then hit in the cache
+    const uint pair = tgpig.x;
 
+    tgpig.x = tgpig.z;
     tgpig.z = 0;
+
+    const int iid1 = pair/args.nei0;
+    const int idx  = pair%args.nei0;
 
     const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
 
@@ -5101,10 +5106,15 @@ kernel void kernel_mul_mv_id_glu(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort3 ntg [[threads_per_threadgroup]]) {
-    const int iid1 = tgpig.z/args.nei0;
-    const int idx  = tgpig.z%args.nei0;
+    // the (token, expert) pair is the fastest grid dimension and the row block the slowest: the tokens routed to one
+    // expert read its rows at about the same time, so a row is fetched from memory once and then hit in the cache
+    const uint pair = tgpig.x;
 
+    tgpig.x = tgpig.z;
     tgpig.z = 0;
+
+    const int iid1 = pair/args.nei0;
+    const int idx  = pair%args.nei0;
 
     const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
 
