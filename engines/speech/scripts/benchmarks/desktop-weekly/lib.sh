@@ -331,7 +331,8 @@ update_ggml() {
 }
 
 ggml_cmake_source() {
-  if [ -f "$GGML_SRC/ggml/CMakeLists.txt" ]; then echo "$GGML_SRC/ggml"; else echo "$GGML_SRC"; fi
+  local nested="$GGML_SRC/$IN_TREE_GGML_SUBDIR"
+  if ! ggml_is_overridden || [ -f "$nested/CMakeLists.txt" ]; then echo "$nested"; else echo "$GGML_SRC"; fi
 }
 
 date_has_nanoseconds() { [[ "$(/bin/date +%N 2>/dev/null)" =~ ^[0-9]+$ ]]; }
@@ -368,7 +369,10 @@ ggml_backend_options() {
 }
 
 build_signature() {
-  echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC") backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME") prefix=$CMAKE_PREFIX_PATH targets=$(cmake_targets)"
+  echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC")" \
+    "engine_source=$ENGINE_SRC ggml_source=$(ggml_cmake_source)" \
+    "backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
+    "prefix=$CMAKE_PREFIX_PATH targets=$(cmake_targets)"
 }
 
 build_marker() { echo "${BUILDS_DIR:?}/${1:?}/BUILT"; }
