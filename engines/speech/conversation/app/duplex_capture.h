@@ -4,6 +4,7 @@
 
 #include <mutex>
 #include <chrono>
+#include <optional>
 #include <vector>
 
 namespace qvac::conversation::app {
@@ -20,11 +21,23 @@ struct CaptureUpdate {
     std::vector<float> samples;
 };
 
+namespace capture_detail {
+struct EchoSearchWindow {
+    std::size_t first_start;
+    std::size_t last_start;
+};
+
+std::optional<EchoSearchWindow> find_echo_search_window(const std::vector<float> & reference,
+    std::size_t frame_samples, std::size_t maximum_delay);
+}
+
 // The same processor accepts actual device frames and deterministic test PCM.
 // Only record_playback() may be called concurrently with capture processing.
 class DuplexCaptureProcessor {
 public:
     explicit DuplexCaptureProcessor(CaptureOptions options);
+    std::vector<CaptureUpdate> push_updates(const float * samples, std::size_t count);
+    // Convenience for callers that cannot encounter multiple turns during priming.
     CaptureUpdate push(const float * samples, std::size_t count);
     CaptureUpdate force_endpoint(bool guard_until_pause = true);
     bool can_endpoint() const noexcept;
@@ -61,6 +74,7 @@ private:
     bool suppress_continuation(const float *, std::size_t);
     std::vector<float> remove_echo(const float *, std::size_t);
     void process_frame(const float *, std::size_t, CaptureUpdate &);
+    std::vector<CaptureUpdate> replay_priming();
 };
 
 } // namespace qvac::conversation::app

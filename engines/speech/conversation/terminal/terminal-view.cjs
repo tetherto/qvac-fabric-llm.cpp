@@ -1,5 +1,10 @@
 const readline = require('node:readline');
 
+function escapeTerminalText(value) {
+  return String(value ?? '').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g,
+    character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
+
 class TerminalView {
   constructor(output = process.stdout) {
     this.output = output;
@@ -29,7 +34,7 @@ class TerminalView {
     // Keep provisional text on one physical row, even for long utterances.
     const columns = this.output.columns || 80;
     const available = Math.max(1, columns - 'You: '.length - 1);
-    const characters = Array.from(text.replace(/\s+/g, ' '));
+    const characters = Array.from(escapeTerminalText(text.replace(/\n/g, ' ')).replace(/ +/g, ' '));
     const tail = characters.slice(-available).join('');
     this.output.write(`You: ${tail}`);
     this.preview = true;
@@ -39,7 +44,7 @@ class TerminalView {
     if (event.state === 'error') {
       this.clearPreview();
       this.finishAnswer();
-      this.output.write(`Error: ${event.message}\n`);
+      this.output.write(`Error: ${escapeTerminalText(event.message)}\n`);
       return;
     }
     if (this.ready) return;
@@ -47,7 +52,7 @@ class TerminalView {
     const starting = event.state === 'loading' || event.state === 'warming';
     if (!starting && !listening) return;
     if (event.message && event.message !== this.lastStartupMessage) {
-      this.output.write(`${event.message}\n`);
+      this.output.write(`${escapeTerminalText(event.message)}\n`);
       this.lastStartupMessage = event.message;
     }
     if (listening) this.ready = true;
@@ -61,7 +66,7 @@ class TerminalView {
       case 'transcript':
         this.clearPreview();
         this.finishAnswer();
-        if (event.text) this.output.write(`You: ${event.text}\n`);
+        if (event.text) this.output.write(`You: ${escapeTerminalText(event.text)}\n`);
         break;
       case 'assistant_text':
         this.clearPreview();
@@ -70,7 +75,7 @@ class TerminalView {
           this.finishAnswer();
           this.answerTurn = event.turn;
         }
-        this.output.write(`${this.answer ? ' ' : 'Assistant: '}${event.text}`);
+        this.output.write(`${this.answer ? ' ' : 'Assistant: '}${escapeTerminalText(event.text)}`);
         this.answer = true;
         break;
       case 'turn_end':
@@ -78,10 +83,10 @@ class TerminalView {
         this.finishAnswer();
         break;
       case 'help':
-        this.output.write(event.text);
+        this.output.write(escapeTerminalText(event.text));
         break;
       case 'devices':
-        this.output.write(`${JSON.stringify(event, null, 2)}\n`);
+        this.output.write(`${escapeTerminalText(JSON.stringify(event, null, 2))}\n`);
         break;
       case 'state':
         this.showState(event);
@@ -95,4 +100,4 @@ class TerminalView {
   }
 }
 
-module.exports = { TerminalView };
+module.exports = { TerminalView, escapeTerminalText };

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace qvac::conversation::app {
 namespace {
@@ -48,6 +49,23 @@ EchoMatch match_echo(const float * samples, std::size_t count, const std::vector
     if (reference_energy < std::numeric_limits<double>::epsilon() || input_energy < std::numeric_limits<double>::epsilon()) return {};
     return {std::abs(dot) / std::sqrt(reference_energy * input_energy), dot / reference_energy, start};
 }
+
+std::vector<CaptureUpdate> wrap_capture_update(CaptureUpdate update) {
+    std::vector<CaptureUpdate> updates;
+    updates.push_back(std::move(update));
+    return updates;
+}
+}
+
+std::optional<capture_detail::EchoSearchWindow> capture_detail::find_echo_search_window(const std::vector<float> & reference,
+    std::size_t frame_samples, std::size_t maximum_delay) {
+    if (!frame_samples || reference.size() < frame_samples) return std::nullopt;
+    const auto last_start = reference.size() - frame_samples;
+    const auto first_start = last_start > maximum_delay ? last_start - maximum_delay : 0;
+    const auto audible = std::any_of(reference.begin() + first_start, reference.end(),
+        [](float sample) { return sample != 0.0f; });
+    if (!audible) return std::nullopt;
+    return EchoSearchWindow{first_start, last_start};
 }
 
 DuplexCaptureProcessor::DuplexCaptureProcessor(CaptureOptions options)
@@ -175,13 +193,14 @@ std::vector<float> DuplexCaptureProcessor::remove_echo(const float * samples, st
         if (std::chrono::steady_clock::now() - reference_time_ > reference_expiration) return result;
         reference = reference_;
     }
-    if (reference.size() < count || !count) return result;
+    const auto window = capture_detail::find_echo_search_window(reference, count, maximum_echo_delay);
+    if (!window) return result;
     double input_energy = 0;
     for (std::size_t index = 0; index < count; index += echo_stride) input_energy += double(samples[index]) * samples[index];
     if (input_energy < std::numeric_limits<double>::epsilon()) return result;
-    EchoMatch best;
-    const auto last_start = reference.size() - count;
-    const auto first_start = last_start > maximum_echo_delay ? last_start - maximum_echo_delay : 0;
+    const auto last_start = window->last_start;
+    const auto first_start = window->first_start;
+    EchoMatch best{0, 0, first_start};
     for (auto start = first_start; start <= last_start; ++start) {
         const auto candidate = match_echo(samples, count, reference, start, echo_stride);
         if (candidate.correlation > best.correlation) best = candidate;
@@ -224,9 +243,29 @@ void DuplexCaptureProcessor::process_frame(const float * samples, std::size_t co
     reset_detector();
 }
 
-CaptureUpdate DuplexCaptureProcessor::push(const float * samples, std::size_t count) {
+std::vector<CaptureUpdate> DuplexCaptureProcessor::replay_priming() {
+    std::vector<CaptureUpdate> updates;
     CaptureUpdate update;
-    if (!count) return update;
+    update.became_ready = true;
+    for (std::size_t offset = 0; offset < priming_.size(); offset += analysis_frame_samples) {
+        const auto frame_count = std::min(analysis_frame_samples, priming_.size() - offset);
+        update.rms = rms(priming_.data() + offset, frame_count);
+        process_frame(priming_.data() + offset, frame_count, update);
+        if (update.completed) {
+            updates.push_back(std::move(update));
+            update = {};
+        }
+    }
+    priming_.clear();
+    if (updates.empty() || update.speech_started || update.interrupted || !update.live_samples.empty()) {
+        updates.push_back(std::move(update));
+    }
+    return updates;
+}
+
+std::vector<CaptureUpdate> DuplexCaptureProcessor::push_updates(const float * samples, std::size_t count) {
+    CaptureUpdate update;
+    if (!count) return {};
     if (!samples || count > analysis_frame_samples) throw std::invalid_argument("Capture frames must contain at most 20 ms of mono 16 kHz PCM");
     for (std::size_t index = 0; index < count; ++index) {
         if (!std::isfinite(samples[index])) throw std::invalid_argument("Capture PCM must be finite");
@@ -235,17 +274,20 @@ CaptureUpdate DuplexCaptureProcessor::push(const float * samples, std::size_t co
     if (!ready_) {
         priming_.insert(priming_.end(), samples, samples + count);
         if (update.rms > minimum_noise_rms && update.rms < options_.threshold) calibration_rms_.push_back(update.rms);
-        if (priming_.size() < sample_count(options_.priming_ms)) return update;
+        if (priming_.size() < sample_count(options_.priming_ms)) return wrap_capture_update(std::move(update));
         calibrate();
-        update.became_ready = true;
-        for (std::size_t offset = 0; offset < priming_.size(); offset += analysis_frame_samples) {
-            process_frame(priming_.data() + offset, std::min(analysis_frame_samples, priming_.size() - offset), update);
-        }
-        priming_.clear();
-        return update;
+        return replay_priming();
     }
     process_frame(samples, count, update);
-    return update;
+    return wrap_capture_update(std::move(update));
+}
+
+CaptureUpdate DuplexCaptureProcessor::push(const float * samples, std::size_t count) {
+    auto updates = push_updates(samples, count);
+    if (updates.size() > 1) {
+        throw std::logic_error("Priming produced multiple capture updates; use push_updates to preserve turn order");
+    }
+    return updates.empty() ? CaptureUpdate{} : std::move(updates.front());
 }
 
 } // namespace qvac::conversation::app

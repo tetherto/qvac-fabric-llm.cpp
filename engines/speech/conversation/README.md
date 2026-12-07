@@ -71,6 +71,11 @@ cmake --build build/conversation-tests --config Release
 ctest --test-dir build/conversation-tests -C Release --output-on-failure
 ```
 
+The [conversation CPU workflow](../../../.github/workflows/speech-conversation-ci.yml)
+builds the CLI and adapters without downloading models, then runs CTest's
+`conversation-unit` label and `node --test engines/speech/conversation/terminal/tests/*.test.cjs`.
+The production build remains opt-in.
+
 ## Run
 
 Provide local language-model GGUF, ASR, and TTS weights. Model paths are explicit;
@@ -352,6 +357,10 @@ the final transcript is committed only after turn detection finds the endpoint.
 The LLM waits for that final transcript before answering. File and supplied-text
 input retain their existing one-shot behavior. Preview decoding runs on a bounded
 worker queue, so capture and noise/echo detection continue during ASR inference.
+If both ASR turn slots are occupied, capture drops the new utterance as a whole
+at its endpoint and asks the user to repeat it. This preserves accepted turn IDs
+and keeps the session available after the recognizer catches up. Priming replay
+preserves each onset and endpoint, including multiple short utterances.
 
 TranscribePsy EU uses Parakeet's native incremental decoder. Conversation defaults
 to the model's chunk geometry, 500 ms of right lookahead, and a 3000 ms automatic

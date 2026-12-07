@@ -12,15 +12,15 @@ LiveInputTranscription::LiveInputTranscription(Recognizer & recognizer, Cancella
     LiveRecognition::PartialCallback partial, LiveRecognitionOptions options)
     : recognition_(recognizer, cancellation, std::move(partial), options) {}
 
-void LiveInputTranscription::observe(const CaptureUpdate & update) {
+bool LiveInputTranscription::observe(const CaptureUpdate & update) {
     if (update.discarded) {
         recognition_.discard(next_turn_);
-        started_ = rejected_ = false;
-        return;
+        started_ = rejected_ = saturated_ = false;
+        return true;
     }
     if (update.speech_started) {
-        recognition_.start(next_turn_);
-        started_ = true;
+        started_ = recognition_.try_start(next_turn_);
+        saturated_ = !started_;
         rejected_ = false;
     }
     if (started_ && !update.live_samples.empty()) {
@@ -30,7 +30,11 @@ void LiveInputTranscription::observe(const CaptureUpdate & update) {
             rejected_ = true;
         }
     }
-    if (!update.completed) return;
+    if (!update.completed) return true;
+    if (saturated_) {
+        saturated_ = false;
+        return false;
+    }
     if (!started_ && !rejected_) throw std::logic_error("Completed capture has no live transcription stream");
     std::promise<std::string> rejected;
     auto transcript = rejected_ ? rejected.get_future() : recognition_.finish(next_turn_);
@@ -44,6 +48,7 @@ void LiveInputTranscription::observe(const CaptureUpdate & update) {
     }
     ++next_turn_;
     started_ = rejected_ = false;
+    return true;
 }
 
 std::string LiveInputTranscription::take(int turn) {

@@ -24,6 +24,8 @@ public:
     LiveRecognition(const LiveRecognition &) = delete;
     LiveRecognition & operator=(const LiveRecognition &) = delete;
     void start(int turn);
+    // A full pending-turn queue is recoverable; invalid or duplicate IDs still throw.
+    bool try_start(int turn);
     bool push(int turn, const float *, std::size_t);
     std::future<std::string> finish(int turn);
     // Optional playback-reference ASR uses the same worker, never a live stream.

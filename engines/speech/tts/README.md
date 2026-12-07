@@ -214,8 +214,10 @@ Hebrew, Russian, Chinese and Hindi need external preprocessing. See
 Backend selection and model-specific validation are documented in
 [docs/backends.md](docs/backends.md) and [docs/testing.md](docs/testing.md).
 An explicit `backend = "vulkan"` request selects the first available Vulkan
-device and fails if none is available. Use the exact device name, such as
-`Vulkan1`, to select a particular adapter. The build must enable `GGML_VULKAN`;
+device and fails if none is available. Engines that accept exact device names
+can use a name such as `Vulkan1` to select a particular adapter. Pocket accepts
+the `vulkan` registry selector, not exact names such as `Vulkan1`.
+The build must enable `GGML_VULKAN`;
 a positive GPU-layer setting alone cannot add a missing backend.
 Cross-platform CI selects affected engines and caches Windows compiler outputs;
 see the [CI guide](../docs/CI.md).

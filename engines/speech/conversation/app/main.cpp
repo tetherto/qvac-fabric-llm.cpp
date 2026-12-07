@@ -155,7 +155,7 @@ Audio capture_user_turn(const Options & options, const std::atomic<bool> & stop,
             if (!events.enabled()) std::cout << '\n' << message << '\n' << std::flush;
         },
         [&events](float rms) { events.input_level(rms * microphone_visual_gain); },
-        [&transcription](const CaptureUpdate & update) { transcription.observe(update); });
+        [&transcription](const CaptureUpdate & update) { return transcription.observe(update); });
     events.input_level(0);
     events.set_microphone_active(false);
     return audio;
@@ -435,7 +435,7 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, AudioOu
         },
         [&transcription, &interjections](const CaptureUpdate & update) {
             interjections.observe_capture(update);
-            transcription.observe(update);
+            return transcription.observe(update);
         });
     PlaybackCaptureBinding binding(input, output);
     input.wait_ready();
@@ -528,7 +528,7 @@ bool requests_json(int argc, char ** argv) {
 
 int main(int argc, char ** argv) {
     using namespace qvac::conversation::app;
-    EventWriter events(requests_json(argc, argv), std::cout);
+    EventWriter events(requests_json(argc, argv), std::cout, true);
     try {
         const auto options = parse_options(argc, argv);
         if (options.help) {
@@ -544,7 +544,8 @@ int main(int argc, char ** argv) {
         qvac::conversation::configure_runtime_logging(options.verbose);
         return run_session(options, events);
     } catch (const std::exception & error) {
-        events.state("error", error.what());
+        try { events.state("error", error.what()); }
+        catch (...) { /* The event sink may be the source of the failure. */ }
         std::cerr << "Error: " << error.what() << "\nUse --help for usage.\n";
         return 1;
     }

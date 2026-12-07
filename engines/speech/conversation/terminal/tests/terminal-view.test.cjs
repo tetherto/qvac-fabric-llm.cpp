@@ -2,9 +2,9 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { TerminalView } = require('../terminal-view.cjs');
 
-function fixture(isTTY = true) {
+function fixture(isTTY = true, columns = 40) {
   let text = '';
-  const output = { isTTY, columns: 40, write(value) { text += value; } };
+  const output = { isTTY, columns, write(value) { text += value; } };
   return { view: new TerminalView(output), text: () => text };
 }
 
@@ -87,4 +87,44 @@ test('fatal errors and explicitly requested help remain visible', () => {
   assert(f.text().endsWith('Error: Microphone unavailable\n'));
   f.view.accept({ type: 'help', text: 'Usage\n' });
   assert(f.text().endsWith('Usage\n'));
+});
+
+test('streamed and finalized text escape terminal commands while keeping Unicode and line breaks', () => {
+  const f = fixture(false);
+  f.view.accept({ type: 'transcript', text: 'Olá\x1b[2J\r\b\x00\t\x7f\x9b31m\nnext' });
+  f.view.accept({ type: 'assistant_text', turn: 1, text: '\x1b]52;c;clipboard\x07' });
+  f.view.accept({ type: 'assistant_text', turn: 1, text: '\x1b' });
+  f.view.accept({ type: 'assistant_text', turn: 1, text: '[31manswer\nmore' });
+  f.view.close();
+  assert.equal(f.text(), 'You: Olá\\x1b[2J\\x0d\\x08\\x00\\x09\\x7f\\x9b31m\nnext\n' +
+    'Assistant: \\x1b]52;c;clipboard\\x07 \\x1b [31manswer\nmore\n');
+});
+
+test('preview controls stay escaped while only the views own cursor operations remain active', () => {
+  const f = fixture(true, 200);
+  f.view.showPreview('Hello\x1b[31m\r\x08\x9b0m');
+  assert.equal(f.text(), 'You: Hello\\x1b[31m\\x0d\\x08\\x9b0m');
+  f.view.accept({ type: 'transcript', text: 'Hello\x1b[31m' });
+  assert(f.text().endsWith('\x1b[1G\x1b[2KYou: Hello\\x1b[31m\n'));
+});
+
+test('startup, errors, and help escape embedded terminal controls', () => {
+  const f = fixture();
+  f.view.accept({ type: 'state', state: 'loading', message: 'Loading\x1b[2J' });
+  f.view.accept({ type: 'state', state: 'error', message: 'Failed\r\x1b]title\x07' });
+  f.view.accept({ type: 'help', text: 'Help\x9b2J\n' });
+  assert.equal(f.text(), 'Loading\\x1b[2J\nError: Failed\\x0d\\x1b]title\\x07\nHelp\\x9b2J\n');
+});
+
+test('device names cannot inject C1 terminal controls and ordinary device JSON stays readable', () => {
+  const event = { type: 'devices', capture: [{ index: 0, name: 'Microphone\x9b2J' }], playback: [] };
+  const f = fixture(false);
+  f.view.accept(event);
+  assert(!f.text().includes('\x9b'));
+  assert(f.text().includes('"name": "Microphone\\x9b2J"'));
+  assert(f.text().includes('\n  "capture": [\n'));
+  const ordinary = fixture(false);
+  const safe = { ...event, capture: [{ index: 0, name: 'Microphone' }] };
+  ordinary.view.accept(safe);
+  assert.equal(ordinary.text(), `${JSON.stringify(safe, null, 2)}\n`);
 });

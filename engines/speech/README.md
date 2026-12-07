@@ -16,6 +16,9 @@ On-device speech and audio AI in C++17 on [ggml](https://github.com/tetherto/qva
 
 The [conversation engine](conversation/README.md) adds a streaming ASR, LLM, and TTS pipeline with user interruptions, optional assistant interjections, playback feedback, and explicit model paths. Enable `FABRIC_BUILD_SPEECH=ON` and `SPEECH_BUILD_CONVERSATION=ON` from the Fabric root, with `BUILD_LLAMA=ON`. Its native executable and dependency-free Node.js terminal view expose the same pipeline; external frontends can consume the JSON event interface. Conversation is opt-in and reuses the in-tree speech, llama, and ggml targets.
 
+The dedicated [conversation CPU lane](docs/CI.md#conversation-cpu-lane) builds the
+CLI and adapters and runs model-free native and terminal regression tests.
+
 Parakeet mel preprocessing keeps FFT twiddle tables in worker or stream scope,
 avoiding a reproduced MinGW heap crash during dynamic thread-local cleanup while
 preserving parallel execution and serial/threaded numerical parity.

@@ -214,6 +214,70 @@ void test_queued_pcm_is_bounded_without_blocking_capture() {
     require(result.get().empty(), "An oversized utterance produced a partial answer as if it were complete");
 }
 
+void test_try_start_reports_capacity_without_masking_invalid_turns() {
+    BlockedRecognizer recognizer;
+    Cancellation session;
+    LiveRecognition live(recognizer, session, {}, {16, 1});
+    ReleaseBlockedRecognizer release{recognizer};
+    const float sample = 1;
+    require(live.try_start(1), "The first ASR slot was unavailable");
+    live.push(1, &sample, 1);
+    recognizer.wait_entered();
+    auto first = live.finish(1);
+    require(live.try_start(2), "The second ASR slot was unavailable");
+    live.push(2, &sample, 1);
+    auto second = live.finish(2);
+    require(!live.try_start(3), "ASR saturation was not reported as recoverable");
+    bool duplicate = false, invalid = false;
+    try { live.try_start(2); } catch (const std::logic_error &) { duplicate = true; }
+    try { live.try_start(0); } catch (const std::invalid_argument &) { invalid = true; }
+    require(duplicate && invalid, "Recoverable saturation masked an invalid ASR turn");
+    recognizer.release();
+    require(first.get() == "generation 1" && second.get() == "generation 1", "Saturation changed queued ASR results");
+    require(live.try_start(3), "ASR capacity did not recover after finalization");
+    live.push(3, &sample, 1);
+    require(live.finish(3).get() == "generation 1", "The retried ASR turn did not complete");
+}
+
+void test_throwing_discard_callback_does_not_stop_worker() {
+    SnapshotRecognizer recognizer;
+    Cancellation session;
+    std::atomic<int> clears{0};
+    LiveRecognition live(recognizer, session, [&](int, const std::string & text) {
+        if (text.empty()) { ++clears; throw std::runtime_error("Discard callback failed"); }
+    }, {16, 1});
+    const float sample = 0.1f;
+    live.start(1);
+    live.discard(1);
+    live.start(2);
+    live.push(2, &sample, 1);
+    require(live.finish(2).get() == "heard 1", "A throwing discard callback terminated the ASR worker");
+    require(clears.load() == 1, "The discard notification was skipped instead of handled");
+}
+
+void test_stale_discard_failure_preserves_new_stream() {
+    BlockedRecognizer recognizer;
+    Cancellation session;
+    std::atomic<int> clears{0};
+    LiveRecognition live(recognizer, session, [&](int, const std::string & text) {
+        if (text.empty()) { ++clears; throw std::runtime_error("Discard callback failed"); }
+    }, {16, 1});
+    ReleaseBlockedRecognizer release{recognizer};
+    const float first_sample = 1, second_sample = 2;
+    live.start(1);
+    live.push(1, &first_sample, 1);
+    recognizer.wait_entered();
+    auto first = live.finish(1);
+    live.start(2);
+    live.push(2, &second_sample, 1);
+    live.discard(1);
+    auto second = live.finish(2);
+    recognizer.release();
+    require(first.get().empty(), "Discarded recognition retained its queued result");
+    require(second.get() == "generation 2", "A stale discard failure reset another turn's stream");
+    require(clears.load() == 1, "The stale discard notification was skipped instead of handled");
+}
+
 void test_failure_recovery_and_cancellation() {
     SnapshotRecognizer recognizer;
     Cancellation session;
@@ -308,6 +372,9 @@ int main() {
         test_discard_suppresses_stale_reused_turn();
         test_discard_clear_follows_inflight_callback();
         test_queued_pcm_is_bounded_without_blocking_capture();
+        test_try_start_reports_capacity_without_masking_invalid_turns();
+        test_throwing_discard_callback_does_not_stop_worker();
+        test_stale_discard_failure_preserves_new_stream();
         test_failure_recovery_and_cancellation();
         test_playback_reference_is_serial_and_never_a_user_transcript();
         test_user_speech_cancels_playback_reference();

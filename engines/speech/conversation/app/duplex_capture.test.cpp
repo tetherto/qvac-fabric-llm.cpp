@@ -72,6 +72,101 @@ void test_speech_during_priming_is_retained() {
             "Priming must not throw away the first spoken samples");
 }
 
+void test_priming_preserves_multiple_turn_boundaries() {
+    CaptureOptions options;
+    options.minimum_speech_ms = 20;
+    options.silence_ms = 100;
+    options.preroll_ms = 0;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    const auto first = tone(0.1f, 200);
+    const auto second = tone(0.2f, 733);
+    constexpr int priming_frames = 25;
+    constexpr int second_onset_frame = 6;
+    std::vector<CaptureUpdate> events;
+    for (int frame = 0; frame < priming_frames; ++frame) {
+        const auto & pcm = frame == 0 ? first : frame == second_onset_frame ? second : silence;
+        auto updates = processor.push_updates(pcm.data(), pcm.size());
+        for (auto & update : updates) events.push_back(std::move(update));
+    }
+    bool active = false;
+    int starts = 0, completed = 0, ready = 0;
+    for (const auto & event : events) {
+        ready += event.became_ready;
+        if (event.speech_started) {
+            require(!active, "Priming replay mixed a second onset into an unfinished transcription");
+            active = true;
+            ++starts;
+        }
+        if (!event.live_samples.empty()) require(active, "Priming PCM arrived without an onset");
+        if (!event.completed) continue;
+        require(active, "Priming completion arrived without a matching onset");
+        const auto & expected = completed == 0 ? first : second;
+        require(event.samples.size() >= expected.size() &&
+            std::equal(expected.begin(), expected.end(), event.samples.begin()), "Priming reordered or dropped initial speech PCM");
+        require(event.live_samples == event.samples, "Priming combined PCM from separate utterances");
+        ++completed;
+        active = false;
+    }
+    require(ready == 1 && starts == 2 && completed == 2 && !active,
+        "Priming did not emit two ordered and complete speech turns after readiness");
+}
+
+void test_echo_search_ignores_only_silent_delay_windows() {
+    constexpr std::size_t delay_samples = frame_samples * 3;
+    std::vector<float> reference(frame_samples * 8);
+    require(!capture_detail::find_echo_search_window(reference, frame_samples, delay_samples),
+        "A zero-filled playback reference still enters correlation search");
+    reference.front() = 0.25f;
+    require(!capture_detail::find_echo_search_window(reference, frame_samples, delay_samples),
+        "Audible reference older than the delay window kept silent correlation search active");
+    const auto first_start = reference.size() - frame_samples - delay_samples;
+    reference[first_start] = 0.25f;
+    const auto tail = capture_detail::find_echo_search_window(reference, frame_samples, delay_samples);
+    require(tail && tail->first_start == first_start && tail->last_start == reference.size() - frame_samples,
+        "Silent device callbacks prematurely hid an audible delayed echo reference");
+    reference[first_start] = 0;
+    reference.back() = 0.25f;
+    require(bool(capture_detail::find_echo_search_window(reference, frame_samples, delay_samples)),
+        "Audible playback at the end of the search window was ignored");
+}
+
+void test_delayed_echo_after_audible_playback_ends() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 20;
+    options.silence_ms = 100;
+    options.threshold = 0.003f;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    processor.push(silence.data(), silence.size());
+    processor.set_responding(true);
+    const auto playback = tone(0.3f, 211);
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    constexpr int delayed_frames = 4;
+    for (int frame = 0; frame < delayed_frames; ++frame) {
+        processor.record_playback(silence.data(), silence.size(), capture_sample_rate);
+    }
+    auto echo = playback;
+    for (auto & sample : echo) sample *= 0.4f;
+    const auto tail = processor.push(echo.data(), echo.size());
+    require(!tail.interrupted && !tail.speech_started && tail.live_samples.empty(),
+        "Delayed audible playback tail became user speech after zero-filled output callbacks");
+    constexpr int expired_delay_frames = 25;
+    const auto ambient = tone(0.002f, 107);
+    for (int frame = 0; frame < expired_delay_frames; ++frame) {
+        processor.record_playback(silence.data(), silence.size(), capture_sample_rate);
+        require(!processor.push(ambient.data(), ambient.size()).interrupted,
+            "Ambient noise interrupted the answer after the playback tail expired");
+    }
+    const auto speech = tone(0.1f, 733);
+    const auto user = processor.push(speech.data(), speech.size());
+    require(user.interrupted && user.speech_started && !user.live_samples.empty(),
+        "Silent playback callbacks prevented a fresh user interruption");
+}
+
 void test_interrupt_preserves_the_new_turn() {
     CaptureOptions options;
     options.priming_ms = 0;
@@ -564,6 +659,9 @@ int main() {
     try {
         test_quiet_first_words();
         test_speech_during_priming_is_retained();
+        test_priming_preserves_multiple_turn_boundaries();
+        test_echo_search_ignores_only_silent_delay_windows();
+        test_delayed_echo_after_audible_playback_ends();
         test_interrupt_preserves_the_new_turn();
         test_echo_rejection_and_double_talk();
         test_noise_and_explicit_fixed_threshold();

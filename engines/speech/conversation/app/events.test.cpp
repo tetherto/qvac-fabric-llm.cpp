@@ -1,6 +1,9 @@
 #include "control.h"
 #include "events.h"
+#include "duplex_capture.h"
 
+#include <condition_variable>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -11,6 +14,106 @@ using namespace qvac::conversation::app;
 namespace {
 void require(bool condition, const char * message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+class StalledSink final : public std::stringbuf {
+public:
+    bool wait_for_write() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(2), [this] { return entered_; });
+    }
+    void resume() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool entered_ = false, released_ = false;
+    std::streamsize xsputn(const char * data, std::streamsize count) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        entered_ = true;
+        changed_.notify_all();
+        changed_.wait(lock, [this] { return released_; });
+        return std::stringbuf::xsputn(data, count);
+    }
+};
+
+void test_stalled_sink_does_not_block_capture() {
+    StalledSink sink;
+    std::ostream output(&sink);
+    EventWriter events(true, output, true);
+    events.state("listening", "Ready", 1);
+    const auto entered = sink.wait_for_write();
+    if (!entered) sink.resume();
+    require(entered, "Asynchronous event sink did not start");
+    auto capture = std::async(std::launch::async, [&] {
+        CaptureOptions options;
+        options.priming_ms = options.minimum_speech_ms = 20;
+        options.silence_ms = 100;
+        options.adaptive_threshold = false;
+        DuplexCaptureProcessor processor(options);
+        constexpr std::size_t frame_samples = capture_sample_rate / 50;
+        constexpr int captured_frames = 5000;
+        constexpr int burst_frames = 7;
+        int completed = 0;
+        std::vector<float> frame(frame_samples);
+        for (int index = 0; index < captured_frames; ++index) {
+            std::fill(frame.begin(), frame.end(), index % burst_frames == 0 ? 0.2f : 0.0f);
+            for (const auto & update : processor.push_updates(frame.data(), frame.size())) {
+                completed += update.completed ? 1 : 0;
+                events.input_level(update.rms);
+                events.assistant_progress(1, index, index);
+                events.text("transcript_partial", std::to_string(index), 1);
+            }
+        }
+        events.input_level(0.75f);
+        events.text("transcript", "Final capture survived the stalled sink", 1);
+        return completed;
+    });
+    const bool processed = capture.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    sink.resume();
+    const auto completed = capture.get();
+    events.flush();
+    require(processed && completed > 0, "A stalled event sink blocked synthetic microphone frames");
+    const auto text = sink.str();
+    const auto level = text.find("{\"type\":\"input_level\"");
+    require(level != std::string::npos && text.find("{\"type\":\"input_level\"", level + 1) == std::string::npos,
+            "Pending microphone levels were not coalesced");
+    require(text.find("\"level\":0.7500") != std::string::npos &&
+            text.find("Final capture survived the stalled sink") != std::string::npos,
+            "Resuming output lost the latest level or finalized transcript");
+}
+
+void test_stalled_sink_has_bounded_critical_backlog() {
+    StalledSink sink;
+    std::ostream output(&sink);
+    EventWriter events(true, output, true);
+    events.state("loading");
+    const auto entered = sink.wait_for_write();
+    if (!entered) sink.resume();
+    require(entered, "Asynchronous event sink did not start");
+    bool bounded = false;
+    constexpr int maximum_attempts = 4096;
+    try {
+        for (int index = 0; index < maximum_attempts; ++index) events.notice("Pending notice");
+    } catch (const std::runtime_error &) { bounded = true; }
+    sink.resume();
+    events.flush();
+    require(bounded, "A stalled frontend allowed an unbounded critical-event backlog");
+}
+
+void test_failed_sink_is_reported_without_terminating_worker() {
+    class FailedSink final : public std::streambuf {
+        std::streamsize xsputn(const char *, std::streamsize) override { return 0; }
+    } sink;
+    std::ostream output(&sink);
+    EventWriter events(true, output, true);
+    events.notice("Write failure");
+    bool failed = false;
+    try { events.flush(); } catch (const std::runtime_error &) { failed = true; }
+    require(failed, "The event worker hid a broken output stream");
 }
 
 void test_json_escaping() {
@@ -160,6 +263,9 @@ void test_control_commands() {
 int main() {
     try {
         test_json_escaping();
+        test_stalled_sink_does_not_block_capture();
+        test_stalled_sink_has_bounded_critical_backlog();
+        test_failed_sink_is_reported_without_terminating_worker();
         test_failed_speech_and_confirmed_words();
         test_events();
         test_levels_and_devices();

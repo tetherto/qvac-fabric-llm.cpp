@@ -21,6 +21,7 @@
 #include "coreml_tdt_segments.h"
 #include "streaming_defaults.h"
 #include "parakeet_tdt.h"
+#include "parakeet/streaming.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -367,7 +368,20 @@ void check_geometry_mismatch() {
 
 }  // namespace
 
+void check_streaming_aggregate_compatibility() {
+    const parakeet::StreamingOptions partials{16000, 2000, 10000, 2000, true};
+    if (!partials.emit_partials || partials.auto_language_gate_ms != 0 || partials.on_event)
+        fail("legacy streaming aggregate changed partials or language gating");
+    int events = 0;
+    const parakeet::StreamingOptions callback{16000, 2000, 10000, 2000, true,
+        [&events](const parakeet::StreamEvent &) { ++events; }};
+    callback.on_event({});
+    if (!callback.emit_partials || callback.auto_language_gate_ms != 0 || events != 1)
+        fail("legacy streaming aggregate changed its capturing event callback");
+}
+
 int main() {
+    check_streaming_aggregate_compatibility();
     using parakeet::resolve_auto_language_gate_ms;
     constexpr int maximum_language_gate_ms = 20000;
     if (resolve_auto_language_gate_ms(0, maximum_language_gate_ms) != maximum_language_gate_ms ||

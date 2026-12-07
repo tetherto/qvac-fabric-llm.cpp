@@ -5,10 +5,16 @@
 #include <iomanip>
 #include <locale>
 #include <sstream>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <stdexcept>
+#include <thread>
 
 namespace qvac::conversation::app {
 namespace {
 constexpr char hexadecimal[] = "0123456789abcdef";
+constexpr std::size_t maximum_pending_events = 256;
 
 std::string device_array(const std::vector<AudioDeviceInfo> & devices) {
     std::string json = "[";
@@ -43,8 +49,89 @@ std::string json_string(const std::string & value) {
     return result + '"';
 }
 
-void EventWriter::write(const std::string & json) {
-    if (enabled_) output_ << json << '\n' << std::flush;
+class EventWriter::Dispatch {
+public:
+    explicit Dispatch(std::ostream & output) : output_(output), worker_([this] { run(); }) {}
+    ~Dispatch() {
+        { std::lock_guard<std::mutex> lock(mutex_); closing_ = true; }
+        changed_.notify_all();
+        worker_.join();
+    }
+
+    void post(const std::string & json, const std::string & key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (failure_) std::rethrow_exception(failure_);
+        if (!key.empty()) {
+            const auto pending = std::find_if(queue_.begin(), queue_.end(), [&](const Entry & entry) { return entry.key == key; });
+            if (pending != queue_.end()) { pending->json = json; return; }
+        }
+        if (queue_.size() == maximum_pending_events) {
+            throw std::runtime_error("Frontend event backlog exceeded its limit; resume reading native events");
+        }
+        queue_.push_back({json, key});
+        changed_.notify_all();
+    }
+
+    void flush() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [this] { return failure_ || (queue_.empty() && !writing_); });
+        if (failure_) std::rethrow_exception(failure_);
+    }
+
+private:
+    struct Entry { std::string json, key; };
+    std::ostream & output_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Entry> queue_;
+    bool closing_ = false, writing_ = false;
+    std::exception_ptr failure_;
+    std::thread worker_;
+
+    void drain() {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            changed_.wait(lock, [this] { return closing_ || !queue_.empty(); });
+            if (queue_.empty()) return;
+            auto entry = std::move(queue_.front());
+            queue_.pop_front();
+            writing_ = true;
+            lock.unlock();
+            output_ << entry.json << '\n' << std::flush;
+            if (!output_) throw std::runtime_error("Native event output failed");
+            lock.lock();
+            writing_ = false;
+            changed_.notify_all();
+        }
+    }
+
+    void run() noexcept {
+        try { drain(); }
+        catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            failure_ = std::current_exception();
+            queue_.clear();
+            writing_ = false;
+            changed_.notify_all();
+        }
+    }
+};
+
+EventWriter::EventWriter(bool enabled, std::ostream & output, bool asynchronous)
+    : enabled_(enabled), output_(output) {
+    if (enabled && asynchronous) dispatch_ = std::make_unique<Dispatch>(output);
+}
+
+EventWriter::~EventWriter() = default;
+
+void EventWriter::flush() {
+    if (dispatch_) dispatch_->flush();
+}
+
+void EventWriter::write(const std::string & json, const std::string & key) {
+    if (!enabled_) return;
+    if (dispatch_) dispatch_->post(json, key);
+    else output_ << json << '\n' << std::flush;
 }
 
 void EventWriter::set_microphone_active(bool active) {
@@ -70,7 +157,8 @@ void EventWriter::state(const std::string & state, const std::string & message, 
 void EventWriter::text(const std::string & type, const std::string & text, int turn) {
     std::lock_guard<std::mutex> lock(mutex_);
     write("{\"type\":" + json_string(type) + ",\"text\":" + json_string(text) +
-          ",\"turn\":" + std::to_string(turn) + "}");
+          ",\"turn\":" + std::to_string(turn) + "}",
+          type == "transcript_partial" ? type + std::to_string(turn) : std::string{});
 }
 
 void EventWriter::input_level(float level) {
@@ -79,14 +167,15 @@ void EventWriter::input_level(float level) {
     number.imbue(std::locale::classic());
     number << std::fixed << std::setprecision(4) << std::clamp(level, 0.0f, 1.0f);
     std::lock_guard<std::mutex> lock(mutex_);
-    write("{\"type\":\"input_level\",\"level\":" + number.str() + "}");
+    write("{\"type\":\"input_level\",\"level\":" + number.str() + "}", "input_level");
 }
 
 void EventWriter::assistant_progress(int turn, std::size_t spoken_chars, std::size_t speaking_chars) {
     std::lock_guard<std::mutex> lock(mutex_);
     write("{\"type\":\"assistant_progress\",\"turn\":" + std::to_string(turn) +
           ",\"spoken_chars\":" + std::to_string(spoken_chars) +
-          ",\"speaking_chars\":" + std::to_string(std::max(spoken_chars, speaking_chars)) + "}");
+          ",\"speaking_chars\":" + std::to_string(std::max(spoken_chars, speaking_chars)) + "}",
+          "assistant_progress" + std::to_string(turn));
 }
 
 void EventWriter::notice(const std::string & message) {
