@@ -1,5 +1,7 @@
 #include "nvrtc-fusion.cuh"
 #include "l2-clip.cuh"
+#include "depth-mix.cuh"
+#include "moe-weighted-reduction.cuh"
 
 #ifdef GGML_CUDA_NVRTC_FUSION
 
@@ -272,6 +274,26 @@ struct nf_graph {
         for (int i = 0; i < n; ++i) {
             ggml_cuda_l2_clip_match m;
             if (ggml_cuda_match_l2_clip(g, i, m)) {
+                for (int k = 0; k < m.n_nodes; ++k) {
+                    kind[i + k] = NF_NONE;
+                }
+                i += m.n_nodes - 1;
+            }
+        }
+        // the weighted sum of the expert outputs reads them once in its own kernel
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_moe_weighted_reduction_match m;
+            if (node(i)->op == GGML_OP_MUL && ggml_cuda_match_moe_weighted_reduction(g, i, m)) {
+                for (int k = 0; k < m.node_count; ++k) {
+                    kind[i + k] = NF_NONE;
+                }
+                i += m.node_count - 1;
+            }
+        }
+        // the depth mix has its own kernel too
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_depth_mix_match m;
+            if (ggml_cuda_match_depth_mix(g, i, m)) {
                 for (int k = 0; k < m.n_nodes; ++k) {
                     kind[i + k] = NF_NONE;
                 }

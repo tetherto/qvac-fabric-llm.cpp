@@ -42,6 +42,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/l2-clip.cuh"
+#include "ggml-cuda/depth-mix.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mm-small.cuh"
 #include "ggml-cuda/mmq-cutlass.cuh"
@@ -4409,6 +4410,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        // the compact path of this attention reads counts back from the device, which a captured stream cannot do
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_cuda_flash_attn_ext_reads_back(node)) {
+            use_cuda_graph = false;
+        }
+
         if (!use_cuda_graph) {
             break;
         }
@@ -5128,19 +5134,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     return is_ok;
 }
 
-// The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
-// 31 nodes, so k <= 15; larger values use the per-operation path.
-static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
-
-struct ggml_cuda_moe_weighted_reduction_match {
-    const ggml_tensor * experts      = nullptr;
-    const ggml_tensor * expert_scale = nullptr;
-    const ggml_tensor * weights      = nullptr;
-    ggml_tensor *       dst          = nullptr;
-    int                 node_count   = 0;
-};
-
-static bool ggml_cuda_match_moe_weighted_reduction(
+bool ggml_cuda_match_moe_weighted_reduction(
         const ggml_cgraph * cgraph,
         int node_idx,
         ggml_cuda_moe_weighted_reduction_match & match) {
@@ -5802,6 +5796,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (ggml_cuda_depth_mix_starts_at(node->op)) {
+        ggml_cuda_depth_mix_match mix;
+        if (ggml_cuda_match_depth_mix(cgraph, i, mix)) {
+            ggml_cuda_op_depth_mix(*cuda_ctx, mix);
+            ++cuda_ctx->depth_mix_fusion_count;
+            return mix.n_nodes - 1;
+        }
+    }
+
     // row L2 clip (Inkling 2): 2 to 4 nodes in one kernel
     if (node->op == GGML_OP_MUL || node->op == GGML_OP_L2_NORM) {
         ggml_cuda_l2_clip_match clip;
@@ -5845,6 +5848,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                ++cuda_ctx->moe_weighted_reduction_count;
                 return match.node_count - 1;
             }
         }
@@ -9369,6 +9373,21 @@ static uint64_t ggml_backend_cuda_mlp_fusion_count(ggml_backend_t backend) {
     return ctx->mlp_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_moe_weighted_reduction_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->moe_weighted_reduction_count;
+}
+
+static uint64_t ggml_backend_cuda_depth_mix_fusion_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->depth_mix_fusion_count;
+}
+
+static uint64_t ggml_backend_cuda_fattn_compact_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->fattn_compact_count;
+}
+
 #ifdef GGML_CUDA_NVRTC_FUSION
 static uint64_t ggml_backend_cuda_nvrtc_fusion_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
@@ -9417,6 +9436,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fattn_compact_count") == 0) {
+        return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_compact_count : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_weighted_reduction_count") == 0) {
+        return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_moe_weighted_reduction_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_depth_mix_fusion_count") == 0) {
+        return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_depth_mix_fusion_count;
     }
 #ifdef GGML_CUDA_NVRTC_FUSION
     // only while generated kernels replace nodes, so that tests expect them only then
