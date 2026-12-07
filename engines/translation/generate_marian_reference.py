@@ -30,9 +30,9 @@ def make_reference(activation, scale):
         tie_word_embeddings=False,
         activation_function=activation,
         scale_embedding=scale,
-        attn_implementation="eager",
     )
     model = MarianMTModel(config).eval()
+    model.set_attn_implementation("eager")
     weight_index = 0
 
     def fill(tensor, base=0):
