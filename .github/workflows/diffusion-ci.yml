@@ -35,3 +35,52 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_TESTS=ON ${{ matrix.options }}
       - run: cmake --build build --config Release --parallel 3
       - run: ctest --test-dir build/engines/diffusion -C Release --output-on-failure
+
+  android-build:
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: '29.0.14206865'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          log-accepted-android-sdk-licenses: false
+          packages: platform-tools
+      - name: Install Android NDK
+        run: sdkmanager "ndk;${NDK_VERSION}"
+      - name: Configure diffusion for Android arm64
+        run: >-
+          cmake -S . -B build-android -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake"
+          -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28
+          -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF
+          -DSD_BUILD_TESTS=ON -DSD_BUILD_EXAMPLES=OFF
+          -DSD_WEBP=OFF -DSD_WEBM=OFF -DBUILD_SHARED_LIBS=OFF
+          -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
+      - name: Cross-build diffusion and LTX tests
+        run: >-
+          cmake --build build-android --config Release --parallel 3
+          --target stable-diffusion test-ltx-rope test-ltx-vae-temporal
+          test-ltx-vae-decoder-streaming test-ltx-conditioning
+
+  ios-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Configure diffusion for iOS arm64 with Metal
+        run: >-
+          cmake -S . -B build-ios -G Xcode
+          -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos
+          -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+          -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF
+          -DSD_BUILD_TESTS=ON -DSD_BUILD_EXAMPLES=OFF
+          -DSD_WEBP=OFF -DSD_WEBM=OFF -DBUILD_SHARED_LIBS=OFF
+          -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON
+          -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
+      - name: Cross-build diffusion and LTX tests
+        run: >-
+          cmake --build build-ios --config Release --parallel 3
+          --target stable-diffusion test-ltx-rope test-ltx-vae-temporal
+          test-ltx-vae-decoder-streaming test-ltx-conditioning
+          -- CODE_SIGNING_ALLOWED=NO
