@@ -10,7 +10,7 @@ const STOP_TIMEOUT_MS = 5000;
 
 async function openLog(logPath) {
   await fs.mkdir(path.dirname(logPath), { recursive: true });
-  const file = await fs.open(logPath, 'w');
+  const file = await fs.open(logPath, 'wx');
   return file.createWriteStream();
 }
 

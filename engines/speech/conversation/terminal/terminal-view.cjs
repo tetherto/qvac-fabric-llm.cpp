@@ -1,5 +1,48 @@
 const readline = require('node:readline');
 
+const INPUT_PREFIX = 'You: ';
+const DEFAULT_TERMINAL_COLUMNS = 80;
+const PREVIEW_MARGIN_COLUMNS = 1;
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const ZERO_WIDTH = /[\p{Mark}\p{Default_Ignorable_Code_Point}]/u;
+const EMOJI_PRESENTATION = /\p{Emoji_Presentation}|\uFE0F|\u20E3/u;
+
+function isWideCodePoint(code) {
+  return code >= 0x1100 && (
+    code <= 0x115f || code === 0x2329 || code === 0x232a ||
+    (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+    (code >= 0xa960 && code <= 0xa97c) ||
+    (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe10 && code <= 0xfe19) || (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x16fe0 && code <= 0x16fe4) || (code >= 0x16ff0 && code <= 0x16ff1) ||
+    (code >= 0x17000 && code <= 0x18dff) || (code >= 0x1aff0 && code <= 0x1afff) ||
+    (code >= 0x1b000 && code <= 0x1b2ff) || (code >= 0x1f200 && code <= 0x1f251) ||
+    (code >= 0x20000 && code <= 0x3fffd));
+}
+
+function graphemeColumns(grapheme) {
+  if (EMOJI_PRESENTATION.test(grapheme)) return 2;
+  let columns = 0;
+  for (const character of grapheme) {
+    if (!ZERO_WIDTH.test(character)) columns += isWideCodePoint(character.codePointAt(0)) ? 2 : 1;
+  }
+  return columns;
+}
+
+function previewTail(text, available) {
+  const graphemes = Array.from(GRAPHEMES.segment(text), entry => entry.segment);
+  let start = graphemes.length;
+  let columns = 0;
+  while (start > 0) {
+    const next = graphemeColumns(graphemes[start - 1]);
+    if (columns + next > available) break;
+    columns += next;
+    --start;
+  }
+  return graphemes.slice(start).join('');
+}
+
 function escapeTerminalText(value) {
   return String(value ?? '').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g,
     character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
@@ -32,11 +75,12 @@ class TerminalView {
     if (!text || !this.output.isTTY) return;
     this.finishAnswer();
     // Keep provisional text on one physical row, even for long utterances.
-    const columns = this.output.columns || 80;
-    const available = Math.max(1, columns - 'You: '.length - 1);
-    const characters = Array.from(escapeTerminalText(text.replace(/\n/g, ' ')).replace(/ +/g, ' '));
-    const tail = characters.slice(-available).join('');
-    this.output.write(`You: ${tail}`);
+    const columns = this.output.columns || DEFAULT_TERMINAL_COLUMNS;
+    const rowBudget = Math.max(0, columns - PREVIEW_MARGIN_COLUMNS);
+    const prefix = INPUT_PREFIX.slice(0, rowBudget);
+    const available = rowBudget - prefix.length;
+    const safe = escapeTerminalText(text.replace(/\n/g, ' ')).replace(/ +/g, ' ');
+    this.output.write(prefix + previewTail(safe, available));
     this.preview = true;
   }
 

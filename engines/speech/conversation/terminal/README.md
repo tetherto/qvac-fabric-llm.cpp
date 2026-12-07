@@ -35,6 +35,10 @@ Then provisional input updates on one row, finalized input appears once, and
 assistant text streams below it. Native diagnostics and events go to the log.
 Control characters in displayed text are escaped so model output cannot send
 terminal commands. Normal line breaks and Unicode text remain readable.
+Live previews clip complete grapheme clusters by terminal display width so wide
+CJK characters remain on one row without separating combining marks.
+Logs are created exclusively: choose a new log path for each session. Existing
+files, including settings, models, and previous logs, are never overwritten.
 The log must open successfully before native inference starts. A later log
 write failure requests native shutdown and returns a failure status.
 Ctrl+C requests a graceful stop through the native control pipe.

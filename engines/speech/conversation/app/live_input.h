@@ -16,6 +16,8 @@ public:
                            LiveRecognitionOptions = {});
     // False rejects a completed utterance when recognition was already saturated.
     bool observe(const CaptureUpdate &);
+    // Call after capture has closed and its observer has stopped.
+    void discard_unfinished();
     std::string take(int turn);
     std::future<std::string> transcribe_reference(Audio audio) { return recognition_.transcribe_reference(std::move(audio)); }
 private:

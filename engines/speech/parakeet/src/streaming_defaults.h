@@ -8,7 +8,7 @@ constexpr int kTdtMinimumPushChunkMs = 30000;
 
 inline int resolve_auto_language_gate_ms(int requested_ms, int maximum_ms) {
     if (requested_ms < 0 || requested_ms > maximum_ms) {
-        throw std::invalid_argument("StreamingOptions.auto_language_gate_ms must be between 0 and 20000");
+        throw std::invalid_argument("The automatic-language gate must be between 0 and 20000 ms");
     }
     return requested_ms == 0 ? maximum_ms : requested_ms;
 }

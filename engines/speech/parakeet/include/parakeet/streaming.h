@@ -93,10 +93,6 @@ struct StreamingOptions {
     int   energy_vad_window_ms    = 30;
     int   energy_vad_hangover_ms  = 200;
 
-    // Zero preserves the 20-second TranscribePsy EU automatic-language probe.
-    // A shorter positive probe lowers first-result latency with less evidence.
-    // Explicit languages bypass the probe.
-    int auto_language_gate_ms = 0;
 };
 
 struct StreamingSegment {

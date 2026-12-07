@@ -30,6 +30,8 @@ This view shows loading and warm-up messages until the microphone is ready,
 updates provisional input on one row, and streams assistant text. Native
 diagnostics remain in the specified log. The native executable alone retains
 its ordinary text interface and `--events-json` interface.
+Choose a new log path for each session: existing files are refused before native
+launch. See the [terminal guide](terminal/README.md) for configuration and tests.
 
 The separate experimental Electron app lives outside Fabric, in the sibling
 `speech-to-speech-exploration/conversation-desktop` folder. External frontends
@@ -389,7 +391,7 @@ The workspace launcher `speech-to-speech-exploration/start-conversation.ps1
 row, final input appears once, and assistant text streams under `Assistant:`.
 Loading and warm-up status remain visible until the first microphone-ready
 message, then routine state messages stay hidden for the rest of the session.
-Diagnostics and events are saved to `logs/conversation/terminal.log` inside the
+Diagnostics and events are saved to a fresh `logs/conversation/terminal-<timestamp>-<id>.log` inside the
 exploration folder. Add `-Diagnostics` for the original native terminal output.
 Redirected clean output omits provisional input and terminal escape sequences.
 
@@ -878,7 +880,11 @@ playback; work already executing inside a backend may finish before it exits.
 `include/conversation/pipeline.h` defines `Recognizer`, `LanguageModel`,
 `Synthesizer`, `Cancellation`, and `Pipeline`. The adapters factory header is
 `include/conversation/adapters.h`. Call `Pipeline::run_audio` with mono 16 kHz
-float PCM, or `run_text` with a transcript. `TurnCallbacks` exposes transcription,
+float PCM, or `run_text` with a transcript. A nonzero
+`PipelineConfig::max_utterance_samples` sets an exact sample
+limit; zero retains the legacy seconds-based limit. CLI millisecond limits use
+the same integer sample count for WAV decoding and pipeline validation.
+`TurnCallbacks` exposes transcription,
 clean speech segments, and output PCM with its sample rate. Audio pointers are
 valid only during the callback; returning false stops downstream audio delivery.
 A pipeline has one turn-owning caller; another thread can signal cancellation.
