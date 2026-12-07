@@ -1,0 +1,21 @@
+#pragma once
+
+#include <cstddef>
+
+namespace qvac::conversation::defaults {
+inline constexpr char system_prompt[] = R"qvac(@CONVERSATION_DEFAULT_SYSTEM_PROMPT@)qvac";
+inline constexpr char host_context[] = R"qvac(@CONVERSATION_DEFAULT_HOST_CONTEXT@)qvac";
+inline constexpr char parler_description[] = R"qvac(@CONVERSATION_DEFAULT_PARLER_DESCRIPTION@)qvac";
+inline constexpr int max_tokens = @CONVERSATION_DEFAULT_MAX_TOKENS@;
+inline constexpr int context_tokens = @CONVERSATION_DEFAULT_CONTEXT@;
+inline constexpr float repeat_penalty = static_cast<float>(@CONVERSATION_DEFAULT_REPEAT_PENALTY@);
+inline constexpr int repeat_last_n = @CONVERSATION_DEFAULT_REPEAT_LAST_N@;
+inline constexpr std::size_t max_output_chars = @CONVERSATION_DEFAULT_MAX_OUTPUT_CHARS@;
+inline constexpr std::size_t history_chars = @CONVERSATION_DEFAULT_HISTORY_CHARS@;
+inline constexpr std::size_t segment_chars = @CONVERSATION_DEFAULT_SEGMENT_CHARS@;
+inline constexpr int tts_stream_chunk = @CONVERSATION_DEFAULT_TTS_STREAM_CHUNK@;
+inline constexpr bool tts_trim_silence = @CONVERSATION_DEFAULT_TTS_TRIM_SILENCE@;
+inline constexpr int tts_leading_silence_ms = @CONVERSATION_DEFAULT_TTS_LEADING_SILENCE_MS@;
+inline constexpr int tts_trailing_silence_ms = @CONVERSATION_DEFAULT_TTS_TRAILING_SILENCE_MS@;
+inline constexpr float tts_silence_rms = static_cast<float>(@CONVERSATION_DEFAULT_TTS_SILENCE_RMS@);
+} // namespace qvac::conversation::defaults
