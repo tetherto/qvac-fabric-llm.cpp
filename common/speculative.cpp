@@ -1115,8 +1115,28 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
     result.clear();
     parents.clear();
 
-    // log softmax of the scores of row i (1 .. n_rows - 1) after candidate pred of row i - 1 (row 1: the anchor, pred 0)
+    // a candidate of draft probability q at depth d is accepted, once its parent is, with probability
+    // p = sigmoid(slope * logit(q) + b_d) (the last b for deeper rows), capped by what the siblings before it leave of 1.
+    // The nodes are the largest products of p along their paths. The default fits the target's greedy choices on
+    // Qwen4-35B-A3B with the RadixArk DFlash2 draft (3,532 steps of 16 essays): the draft's top candidate at q 0.70 is
+    // accepted at 0.63 at depth 1, at q 0.58 only at 0.35 at depth 7, so trusting q builds chains too deep.
+    // LLAMA_SPEC_TREE_CAL="slope,b_1,..,b_n" ('/' also separates) overrides it, a single value ranks by q
+    static const std::vector<float> cal = [] {
+        std::vector<float> v = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
+        if (const char * e = getenv("LLAMA_SPEC_TREE_CAL")) {
+            v.clear();
+            std::string str = e;
+            std::replace(str.begin(), str.end(), '/', ','); // '/' also separates, for env lists split at commas
+            for (const auto & x : string_split<std::string>(str, ',')) {
+                v.push_back(std::stof(x));
+            }
+        }
+        return v;
+    }();
+
+    // log estimates of the candidates of row i (1 .. n_rows - 1) after candidate pred of row i - 1 (row 1: the anchor, pred 0)
     std::vector<float> lp(top_k);
+    std::vector<int32_t> by_q(top_k);
     auto log_probs = [&](int32_t i, int32_t pred) {
         const float * s = rows + (size_t) i * row_stride + top_k + (size_t) pred * top_k;
         const float m = *std::max_element(s, s + top_k);
@@ -1127,6 +1147,21 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
         const float lse = m + std::log(sum);
         for (int32_t k = 0; k < top_k; ++k) {
             lp[k] = s[k] - lse;
+        }
+        if (cal.size() < 2) {
+            return;
+        }
+        const float b = cal[std::min<size_t>(i, cal.size() - 1)];
+        for (int32_t k = 0; k < top_k; ++k) {
+            by_q[k] = k;
+        }
+        std::sort(by_q.begin(), by_q.end(), [&](int32_t a, int32_t c) { return lp[a] > lp[c]; });
+        float left = 1.0f;
+        for (const int32_t k : by_q) {
+            const float q  = std::min(std::max(std::exp(lp[k]), 1e-7f), 1.0f - 1e-7f);
+            const float pk = std::min(left, 1.0f / (1.0f + std::exp(-(cal[0] * std::log(q / (1.0f - q)) + b))));
+            left  -= pk;
+            lp[k]  = pk > 0.0f ? std::log(pk) : -INFINITY;
         }
     };
 

@@ -56,8 +56,9 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
         const common_params_speculative_draft & params, std::mt19937 * rng, float temp_sample, llama_tokens & result,
         std::vector<std::vector<llama_token_data>> * result_q);
 
-// a tree of n_nodes draft tokens from the same lattice: the nodes of highest draft probability (the product of the
-// softmax(scores) of their path), parents before children, sorted by depth. parents[i] is an index into result or -1
+// a tree of n_nodes draft tokens from the same lattice: the nodes most likely to be accepted (the product along their
+// path of a calibrated estimate from softmax(scores), see the definition), parents before children, sorted by depth.
+// parents[i] is an index into result or -1
 void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
         llama_tokens & result, std::vector<int32_t> & parents);
 
