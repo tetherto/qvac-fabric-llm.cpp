@@ -4,6 +4,7 @@
 #include "gguf.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -90,6 +91,16 @@ static void check_context_lifecycle() {
         check(llama_decode(ctx, llama_batch_get_one(tokens, 4)) == 0, "failed configuration must preserve ordinary inference");
         check(llama_get_logits_ith(ctx, -1), "ordinary logits after reconfiguration");
     }
+    // with Metal offload the context reaches the compute buffer check, which private buffers fail
+    cp.op_offload = true;
+    auto * offload = llama_init_from_model(model, cp);
+    check(offload, "offload context creation");
+    const bool private_buffers = getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") != nullptr;
+    error[0] = '\0';
+    check(!llama_set_coreml_ffn(offload, &params, error, sizeof(error)) && error[0], "synthetic model rejected with offload");
+    check((strstr(error, "shared Metal compute buffers") != nullptr) == (private_buffers && llama_supports_coreml_ffn()),
+        "private Metal compute buffers rejected, shared ones passed on");
+    llama_free(offload);
     llama_free(ctx);
     llama_model_free(model);
 }

@@ -47,16 +47,14 @@ bool llama_context::set_coreml_ffn(const llama_coreml_ffn_params * params, char 
                 throw std::runtime_error("Core ML FFN requires a default inference context with Metal offload, its own scheduler and no eval callback");
             }
 #ifdef LLAMA_USE_COREML_FFN
-            // Core ML reads and writes the compute buffers directly; mapped weights can be shared while these are private
-            bool shared = false;
+            // Core ML reads and writes the compute buffers directly; mapped weights can be shared while these are private.
+            // Without MTL0, llama_coreml_ffn_load reports the missing Metal device.
             for (const auto & backend : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
-                if (dev && std::string(ggml_backend_dev_name(dev)) == "MTL0") {
-                    shared = ggml_backend_metal_buft_is_shared(ggml_backend_sched_get_buffer_type(sched.get(), backend.get()));
+                if (dev && std::string(ggml_backend_dev_name(dev)) == "MTL0" &&
+                        !ggml_backend_metal_buft_is_shared(ggml_backend_sched_get_buffer_type(sched.get(), backend.get()))) {
+                    throw std::runtime_error("Core ML FFN requires shared Metal compute buffers");
                 }
-            }
-            if (!shared) {
-                throw std::runtime_error("Core ML FFN requires shared Metal compute buffers");
             }
 #endif
             candidate.reset(llama_coreml_ffn_load(model, *params));
