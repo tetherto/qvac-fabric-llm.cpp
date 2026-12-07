@@ -3327,6 +3327,22 @@ void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
+    // the fused convs (GGML_METAL_FUSION_SSM_CONV_STATE*, _VERIFY) read the conv state and the new input that their elided
+    // CONCAT reads until they write the silu output. the raw patterns below only match a consecutive run, and the reorder can
+    // interleave views and other nodes into it (seen with 4 sequences of one token on Qwen4-35B-A3B: 16 of 30 decode convs
+    // got their gathered state's memory reused for the output, and did not fuse), so these get their deps here too
+    for (int i = 0; i + 1 < gf->n_nodes; ++i) {
+        ggml_tensor * conv = gf->nodes[i];
+        ggml_tensor * un   = gf->nodes[i + 1];
+        if (conv->op != GGML_OP_SSM_CONV || conv->src[0]->op != GGML_OP_CONCAT ||
+            un->op != GGML_OP_UNARY || un->src[0] != conv) {
+            continue;
+        }
+        ggml_tensor * cc = conv->src[0];
+        add_alloc_dep(user_data, cc->src[0], un);
+        add_alloc_dep(user_data, cc->src[1], un);
+    }
+
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_metal_fusion * best = nullptr;
         int best_raw = 0;
