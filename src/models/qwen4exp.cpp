@@ -1323,6 +1323,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
+// the shared expert's gate and up weights lie back to back in the GGUF (gate first, as the converter writes them): read as one
+// [n_embd, 2*n_ff] matrix over the same bytes, they take one matmul instead of two. null when they are not adjacent
+static ggml_tensor * qwen4exp_shexp_gate_up(ggml_context * ctx, const ggml_tensor * gate, const ggml_tensor * up) {
+    if (!gate || !up || gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != 1 || gate->ne[3] != 1 ||
+        !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || gate->buffer == nullptr || gate->buffer != up->buffer ||
+        gate->view_src || up->view_src || (const char *) up->data != (const char *) gate->data + ggml_nbytes(gate)) {
+        return nullptr;
+    }
+
+    ggml_tensor * gate_up = ggml_new_tensor_2d(ctx, gate->type, gate->ne[0], 2*gate->ne[1]);
+    gate_up->data   = gate->data;
+    gate_up->buffer = gate->buffer;
+    ggml_format_name(gate_up, "%s+up", gate->name);
+
+    return gate_up;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
@@ -1354,13 +1371,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+        const auto & layer = model.layers[il];
+
+        ggml_tensor * gate_up = !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && (!loras || loras->empty()) &&
+            hparams.swiglu_clamp_shexp[il] <= 1e-6f ? qwen4exp_shexp_gate_up(ctx0, layer.ffn_gate_shexp, layer.ffn_up_shexp) : nullptr;
+
+        ggml_tensor * ffn_shexp = nullptr;
+        if (gate_up) {
+            ffn_shexp = build_lora_mm(gate_up, cur);
+            cb(ffn_shexp, "ffn_gate_up_shexp", il);
+            ffn_shexp = ggml_swiglu(ctx0, ffn_shexp);
+            cb(ffn_shexp, "ffn_swiglu", il);
+            ffn_shexp = build_lora_mm(layer.ffn_down_shexp, ffn_shexp, layer.ffn_down_shexp_s);
+        } else {
+            ffn_shexp = build_ffn(cur,
+                layer.ffn_up_shexp, NULL, layer.ffn_up_shexp_s,
+                layer.ffn_gate_shexp, NULL, layer.ffn_gate_shexp_s,
+                layer.ffn_down_shexp, NULL, layer.ffn_down_shexp_s,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
+        }
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
