@@ -47,3 +47,33 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build-translation --no-tests=error --output-on-failure -R '^test-marian-graph$'
+
+  indictrans-cpu:
+    name: IndicTrans (CPU build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install SentencePiece
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsentencepiece-dev libprotobuf-dev pkg-config
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-indictrans -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_LLAMA=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DFABRIC_BUILD_TRANSLATION=ON \
+            -DTRANSLATION_BUILD_INDICTRANS=ON \
+            -DGGML_CPU=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CCACHE=OFF
+
+      - name: Build
+        run: cmake --build build-indictrans --target test-indictrans-parity --parallel
