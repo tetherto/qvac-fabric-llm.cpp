@@ -11958,6 +11958,10 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
         if (cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL) {
             fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE0;
+            if (bias->ne[2] > 1) {
+                fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN;
+            }
+            ctx->mmid_vec_scale_fusion_count.fetch_add(1, std::memory_order_relaxed);
         } else {
             GGML_ASSERT(cgraph->nodes[node_idx + 1]->op == GGML_OP_ADD_ID);
             fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
@@ -11970,6 +11974,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
         d_F1 = ggml_vk_tensor_subbuffer(ctx, scale);
         fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE1;
+        if (scale->ne[2] > 1) {
+            fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN;
+        }
         if (cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL) {
             ctx->mmid_mul_mul_fusion_count.fetch_add(1, std::memory_order_relaxed);
         }
@@ -21190,10 +21197,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         if (get_misalign_bytes(ctx, scale) != 0) {
             return false;
         }
-        // shader only indexes by expert index
+        // the shader indexes by expert slot, and by token for a scale with one row per token
         if (scale->ne[0] != 1 ||
             scale->ne[1] != mul->ne[1] ||
-            scale->ne[2] != 1 ||
+            (scale->ne[2] != 1 && scale->ne[2] != mul->ne[2]) ||
             scale->ne[3] != 1) {
             return false;
         }
@@ -26837,6 +26844,12 @@ static uint64_t ggml_backend_vk_mmid_mul_mul_fusion_count(ggml_backend_t backend
     return ctx->mmid_mul_mul_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_mmid_vec_scale_fusion_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->mmid_vec_scale_fusion_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_mmid_prefetch_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -27046,6 +27059,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     // exported only while the fusion is on, so a test expects the fusion only then
     if (strcmp(name, "ggml_backend_vk_mmid_mul_mul_fusion_count") == 0 && ggml_vk_fuse_mmid_mul_mul_enabled()) {
         return (void *) ggml_backend_vk_mmid_mul_mul_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_vec_scale_fusion_count") == 0) {
+        return (void *) ggml_backend_vk_mmid_vec_scale_fusion_count;
     }
     if (strcmp(name, "ggml_backend_vk_gdn_cache_fusion_count") == 0 && ggml_vk_fuse_gdn_cache_enabled()) {
         return (void *) ggml_backend_vk_gdn_cache_fusion_count;

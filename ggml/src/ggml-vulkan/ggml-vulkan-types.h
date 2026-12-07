@@ -1424,6 +1424,11 @@ struct vk_mat_mat_qjl_push_constants {
 
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
 
+// MUL_MAT_ID: the scale has one row of expert slots per token, not one row shared by all tokens
+#define MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN 0x10
+
+#define MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN 0x20
+
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
 
@@ -1934,6 +1939,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> l2_clip_fusion_count {};
     std::atomic<uint64_t> loop_ctrl_fusion_count {};
     std::atomic<uint64_t> mmid_mul_mul_fusion_count {};
+    std::atomic<uint64_t> mmid_vec_scale_fusion_count {};  // MUL_MAT_ID mat-vecs with their MUL fused
     std::atomic<uint64_t> mmid_prefetch_count {};
     std::atomic<uint64_t> loop_ctrl_bf16_count {};
     std::atomic<uint64_t> bf16_copy_count {};  // BF16 weight copies this context allocated
