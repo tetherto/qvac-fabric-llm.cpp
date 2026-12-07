@@ -3017,6 +3017,12 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
 
     std::vector<ggml_tensor *> created;
     std::unordered_map<uint64_t, uint32_t> tensor_idx;
+    for (uint32_t i = 0; i < n_tensors; i++) {
+        if (tensors[i].op == GGML_OP_FARTHEST_POINT_SAMPLE) {
+            LOG_ERROR("[%s] farthest point sampling is local only\n", __func__);
+            return false;
+        }
+    }
     if (!deserialize_tensors(ctx, tensors, n_tensors, created, tensor_idx)) {
         return false;
     }
@@ -3863,6 +3869,7 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GATED_DELTA_NET_DEFERRED:
         case GGML_OP_GDN_CONV_DEFERRED:
         case GGML_OP_ROPE_FLUX:
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
         // no CUDA, HIP or SYCL kernel
         case GGML_OP_AFFINE_PRELU:
         case GGML_OP_BIAS_GELU:

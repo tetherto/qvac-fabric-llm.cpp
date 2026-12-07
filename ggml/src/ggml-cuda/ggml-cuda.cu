@@ -19,6 +19,7 @@
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
+#include "ggml-cuda/farthest-point-sample.cuh"
 #include "ggml-cuda/argsort.cuh"
 #include "ggml-cuda/batch-copy.cuh"
 #include "ggml-cuda/binbcast.cuh"
@@ -2618,6 +2619,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context &          ctx,
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
+            break;
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
+            ggml_cuda_farthest_point_sample(ctx, dst);
             break;
         case GGML_OP_COUNT_EQUAL:
             ggml_cuda_count_equal(ctx, dst);
@@ -5493,6 +5497,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_COUNT_EQUAL:
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32;
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
+            return ggml_fps_supported(op);
         case GGML_OP_COUNT_EQUAL_MASKED:
             {
                 // Reject anything the kernel cannot index so it falls back to the CPU
