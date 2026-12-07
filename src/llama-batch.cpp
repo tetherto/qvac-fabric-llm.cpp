@@ -728,6 +728,42 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    // with n_keep_tail (speculative rollback), sequences of different lengths would expand to the shortest one and
+    // leave the others a remainder shorter than the tail, which the rule below then emits one sequence per ubatch
+    // (a verify step where one draft is cut short ran as one ubatch per sequence). take the sequences of the most
+    // common remaining length together instead and leave the others to the next ubatches
+    if (n_keep_tail > 0 && !sequential && n_seqs > 1) {
+        std::vector<uint32_t> n_rem(n_seqs);
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            n_rem[s] = (uint32_t) seq_set_map[cur_seq_set[s]].size() - cur_idx[s];
+        }
+
+        // the most common length, the first sequence's on a tie
+        uint32_t len_best = n_rem[0];
+        uint32_t cnt_best = 0;
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            const uint32_t cnt = (uint32_t) std::count(n_rem.begin(), n_rem.end(), n_rem[s]);
+            if (cnt > cnt_best) {
+                cnt_best = cnt;
+                len_best = n_rem[s];
+            }
+        }
+
+        if (cnt_best < n_seqs) {
+            uint32_t n_keep = 0;
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                if (n_rem[s] == len_best) {
+                    cur_seq_set[n_keep] = cur_seq_set[s];
+                    cur_idx    [n_keep] = cur_idx[s];
+                    n_keep++;
+                }
+            }
+            n_seqs = n_keep;
+            cur_seq_set.resize(n_seqs);
+            cur_idx.resize(n_seqs);
+        }
+    }
+
     // the list of batch indices for each sequence set
     // at the end we will concat these to get the final ubatch
     std::vector<idx_vec_t> idxs_per_seq(n_seqs);
