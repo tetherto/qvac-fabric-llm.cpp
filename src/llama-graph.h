@@ -1603,6 +1603,11 @@ struct llm_graph_context {
     ggml_tensor * build_tree_cols_rep(int64_t n_hist, const std::vector<int32_t> & steps, int64_t n_rep) const;
 
     mutable llm_graph_input_tree * inp_tree = nullptr;
+
+    // the rollback slot order of the conv state stores, I32 {K - 1, ..., 0} with K = n_rs_seq + 1: an arange, a scale
+    // and a cast once per graph, which every conv layer views
+    ggml_tensor * build_inp_slot_rev() const;
+    mutable ggml_tensor * inp_slot_rev = nullptr;
     mutable std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tree_cols_rep; // (table, repeated) per n_rep
 
     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
