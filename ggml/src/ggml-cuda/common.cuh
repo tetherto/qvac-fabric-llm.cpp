@@ -1549,6 +1549,10 @@ struct ggml_backend_cuda_context {
     uint64_t fattn_scan_count = 0; // masks read back to find the cells that the queries of a batch can see
     uint64_t fattn_compact_count = 0;
     uint64_t fattn_prefix_count = 0;
+    uint64_t fattn_kernel_bias_count = 0;
+    uint64_t fattn_bias_fold_count = 0;
+    // bias tables that were not written because the attention that reads them multiplies their factors itself
+    std::vector<const ggml_tensor *> fattn_folded_tables;
     uint64_t bias_table_fusion_count = 0;
     uint64_t nvrtc_fusion_count = 0; // generated kernels launched by the NVRTC fusion pass
 
