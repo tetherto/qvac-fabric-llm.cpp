@@ -3729,6 +3729,82 @@ struct test_argmax_special : public test_case {
     }
 };
 
+struct test_farthest_point_sample : public test_case {
+    const int points;
+    const int samples;
+    const int batch;
+    const bool offset_view;
+    const bool sparse;
+
+    test_farthest_point_sample(int points, int samples, int batch, bool offset_view = false, bool sparse = false)
+        : points(points), samples(samples), batch(batch), offset_view(offset_view), sparse(sparse) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(points, samples, batch, offset_view, sparse);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input = offset_view
+            ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, points * batch + 1)
+            : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, points, batch);
+        ggml_set_name(input, "points");
+        if (offset_view) {
+            input = ggml_view_3d(ctx, input, 3, points, batch, 3 * sizeof(float), 3 * points * sizeof(float), 3 * sizeof(float));
+        }
+        return ggml_farthest_point_sample(ctx, input, samples, 0.001f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * input = ggml_get_tensor(ctx, "points");
+        std::vector<float> xyz(ggml_nelements(input));
+        if (points == 3) {
+            xyz = {0, 0, 0, 300000, 0, 0, 200000, 0, 0};
+        } else if (points == 6) {
+            xyz = {0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0.01f, 0, 0, -2, 0, 0};
+        } else if (sparse) {
+            for (int i = 0; i < batch; ++i) {
+                float * cloud = xyz.data() + i * points * 3;
+                cloud[3 * 1] = 2;
+                cloud[3 * 128 + 1] = 2;
+                cloud[3 * 256 + 1] = -2;
+                cloud[3 * 512] = 2;
+            }
+        } else {
+            std::mt19937 rng(42);
+            // Integer coordinates keep squared distances exact across backends.
+            std::uniform_int_distribution<int> distribution(-8, 8);
+            std::generate(xyz.begin(), xyz.end(), [&] { return float(distribution(rng)); });
+        }
+        ggml_backend_tensor_set(input, xyz.data(), 0, xyz.size() * sizeof(float));
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (points == 3 && n == 2) {
+            const float expected[] = {0, 1};
+            return std::equal(expected, expected + n, a) && std::equal(expected, expected + n, b) ? 0.0 : 1.0;
+        }
+        if (points == 6 && n == size_t(samples)) {
+            const float expected[] = {0, 2, 1, 5, 3, 2};
+            return std::equal(expected, expected + n, a) && std::equal(expected, expected + n, b) ? 0.0 : 1.0;
+        }
+        if (sparse && n == size_t(samples * batch)) {
+            std::vector<float> expected(n, 512.f);
+            for (int i = 0; i < batch; ++i) {
+                const float prefix[] = {0, 512, 256, 128};
+                std::copy(std::begin(prefix), std::end(prefix), expected.begin() + i * samples);
+            }
+            return std::equal(expected.begin(), expected.end(), a) && std::equal(expected.begin(), expected.end(), b)
+                ? 0.0 : 1.0;
+        }
+        return test_case::err(a, b, n);
+    }
+};
+
 // GGML_OP_COUNT_EQUAL
 struct test_count_equal : public test_case {
     const ggml_type type;
@@ -20585,6 +20661,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_count_equal_masked(GGML_TYPE_F32, {4,  500, 1, 1}));
     test_cases.emplace_back(new test_count_equal_masked(GGML_TYPE_F32, {4, 5000, 1, 1}));
 
+    test_cases.emplace_back(new test_farthest_point_sample(3, 2, 1));
+    test_cases.emplace_back(new test_farthest_point_sample(6, 5, 1));
+    test_cases.emplace_back(new test_farthest_point_sample(6, 6, 1));
+    test_cases.emplace_back(new test_farthest_point_sample(100, 1, 3));
+    test_cases.emplace_back(new test_farthest_point_sample(100, 16, 3, true));
+    test_cases.emplace_back(new test_farthest_point_sample(700, 64, 2));
+    test_cases.emplace_back(new test_farthest_point_sample(700, 200, 2, false, true));
+    test_cases.emplace_back(new test_farthest_point_sample(1024, 512, 2));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}));
