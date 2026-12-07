@@ -31,3 +31,9 @@ test('trigger paths are read per event', () => {
 test('every workflow that builds the in-tree ggml runs on ggml changes', () => {
   assert.deepEqual(findMissingTriggerPaths(GGML_BUILD_WORKFLOWS, GGML_TRIGGER_PATH), [])
 })
+
+test('trigger paths accept CRLF checkout line endings', () => {
+  const windowsSource = SAMPLE.replaceAll('\n', '\r\n')
+  assert.deepEqual(triggerPaths(windowsSource, 'push'), ['engines/speech/tts/**'])
+  assert.deepEqual(triggerPaths(windowsSource, 'pull_request'), ['engines/speech/tts/**', 'ggml/**'])
+})

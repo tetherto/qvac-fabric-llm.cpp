@@ -14,7 +14,8 @@ class LiveInputTranscription {
 public:
     LiveInputTranscription(Recognizer &, Cancellation &, LiveRecognition::PartialCallback,
                            LiveRecognitionOptions = {});
-    void observe(const CaptureUpdate &);
+    // False rejects a completed utterance when recognition was already saturated.
+    bool observe(const CaptureUpdate &);
     std::string take(int turn);
     std::future<std::string> transcribe_reference(Audio audio) { return recognition_.transcribe_reference(std::move(audio)); }
 private:
@@ -23,6 +24,7 @@ private:
     int next_turn_ = 1;
     bool started_ = false;
     bool rejected_ = false;
+    bool saturated_ = false;
     LiveRecognition recognition_;
 };
 

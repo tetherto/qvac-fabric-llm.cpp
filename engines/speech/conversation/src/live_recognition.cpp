@@ -78,15 +78,21 @@ public:
     }
 
     void start(int turn) {
+        if (!try_start(turn)) throw std::logic_error("Live recognition pending turn limit reached");
+    }
+
+    bool try_start(int turn) {
         if (turn <= 0) throw std::invalid_argument("Live recognition turn IDs must be positive");
         std::lock_guard<std::mutex> lock(mutex_);
-        if (turns_.count(turn) || turns_.size() >= maximum_pending_turns || done_) {
+        if (turns_.count(turn) || done_) {
             throw std::logic_error("Live recognition already has an active or pending turn");
         }
+        if (turns_.size() >= maximum_pending_turns) return false;
         auto state = std::make_shared<State>(turn);
         reference_cancellation_.cancel();
         turns_.emplace(turn, state);
         enqueue({Kind::start, state, {}, {}});
+        return true;
     }
 
     bool push(int turn, const float * samples, std::size_t count) {
@@ -273,13 +279,13 @@ private:
     void process(const Job & job) {
         if (job.kind == Kind::reference) { process_reference(job); return; }
         if (job.kind == Kind::finish) { complete(job); return; }
-        if (job.kind == Kind::discard) {
-            if (active_ == job.state) { stream_.reset(); active_audio_.samples.clear(); }
-            if (callback_) callback_(job.state->turn, {});
-            return;
-        }
-        if (job.state->discarded.load() || job.state->failure) return;
         try {
+            if (job.kind == Kind::discard) {
+                if (active_ == job.state) { stream_.reset(); active_audio_.samples.clear(); }
+                if (callback_) callback_(job.state->turn, {});
+                return;
+            }
+            if (job.state->discarded.load() || job.state->failure) return;
             if (job.kind == Kind::start) begin(job.state);
             else if (stream_ && active_ == job.state && !cancellation_.cancelled()) {
                 if (native_stream_ && options_.finalize_with_batch) {
@@ -287,7 +293,10 @@ private:
                 }
                 stream_->push(job.audio, cancellation_);
             }
-        } catch (...) { job.state->failure = std::current_exception(); stream_.reset(); }
+        } catch (...) {
+            job.state->failure = std::current_exception();
+            if (active_ == job.state) stream_.reset();
+        }
     }
 
     void run() {
@@ -312,6 +321,7 @@ LiveRecognition::LiveRecognition(Recognizer & recognizer, Cancellation & session
     : impl_(std::make_unique<Impl>(recognizer, session, std::move(callback), options)) {}
 LiveRecognition::~LiveRecognition() = default;
 void LiveRecognition::start(int turn) { impl_->start(turn); }
+bool LiveRecognition::try_start(int turn) { return impl_->try_start(turn); }
 bool LiveRecognition::push(int turn, const float * samples, std::size_t count) { return impl_->push(turn, samples, count); }
 std::future<std::string> LiveRecognition::finish(int turn) { return impl_->finish(turn); }
 std::future<std::string> LiveRecognition::transcribe_reference(Audio audio) { return impl_->transcribe_reference(std::move(audio)); }
