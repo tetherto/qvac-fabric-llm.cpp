@@ -66,6 +66,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_VERIFY, // CONCAT + SET_ROWS + SSM_CONV + UNARY(silu) (the conv of a verify batch with its rollback slot writes)
     GGML_METAL_FUSION_HC_PRE_MM,       // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (the up projection of a hyper-connection mixer)
     GGML_METAL_FUSION_DFLASH2_CONV,    // REPEAT + ADD + (MUL, PAD + MUL) + ADD (the DFlash2 drafter's dynamic short conv, kernel 2)
+    GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, // CONCAT + GET_ROWS + SET_ROWS + SSM_CONV(tree) + UNARY(silu) (the same for a tree verify)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

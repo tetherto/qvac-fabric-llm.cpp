@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <queue>
+#include <tuple>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -209,6 +211,9 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    // set by common_speculative_process_rows: the target row of batch entry i is (*rows_map)[i]
+    const std::vector<int32_t> * rows_map = nullptr;
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1105,6 +1110,67 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
     }
 }
 
+void common_speculative_lattice_tree(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_nodes,
+        llama_tokens & result, std::vector<int32_t> & parents) {
+    result.clear();
+    parents.clear();
+
+    // log softmax of the scores of row i (1 .. n_rows - 1) after candidate pred of row i - 1 (row 1: the anchor, pred 0)
+    std::vector<float> lp(top_k);
+    auto log_probs = [&](int32_t i, int32_t pred) {
+        const float * s = rows + (size_t) i * row_stride + top_k + (size_t) pred * top_k;
+        const float m = *std::max_element(s, s + top_k);
+        float sum = 0.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+            sum += std::exp(s[k] - m);
+        }
+        const float lse = m + std::log(sum);
+        for (int32_t k = 0; k < top_k; ++k) {
+            lp[k] = s[k] - lse;
+        }
+    };
+
+    struct node { int32_t row, k, parent; float lp; };
+    std::vector<node> sel;
+
+    // best first: a child's path probability never exceeds its parent's, so parents come out first
+    using item = std::tuple<float, int32_t, int32_t, int32_t>; // path log prob, row, candidate, parent (index into sel)
+    std::priority_queue<item> heap;
+    if (n_rows > 1) {
+        log_probs(1, 0);
+        for (int32_t k = 0; k < top_k; ++k) {
+            heap.emplace(lp[k], 1, k, -1);
+        }
+    }
+    while (!heap.empty() && (int32_t) sel.size() < n_nodes) {
+        const auto [p, row, k, parent] = heap.top();
+        heap.pop();
+        sel.push_back({ row, k, parent, p });
+        if (row + 1 < n_rows) {
+            log_probs(row + 1, k);
+            for (int32_t k2 = 0; k2 < top_k; ++k2) {
+                heap.emplace(p + lp[k2], row + 1, k2, (int32_t) sel.size() - 1);
+            }
+        }
+    }
+
+    // by depth (stable: within a depth, the selection order), parents keep coming first
+    std::vector<int32_t> order(sel.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        order[i] = (int32_t) i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return sel[a].row < sel[b].row; });
+    std::vector<int32_t> new_idx(sel.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        new_idx[order[i]] = (int32_t) i;
+    }
+    for (const int32_t i : order) {
+        const node & n = sel[i];
+        result.push_back((llama_token) rows[(size_t) n.row * row_stride + n.k]);
+        parents.push_back(n.parent < 0 ? -1 : new_idx[n.parent]);
+    }
+}
+
 static constexpr const char * LATTICE_N_SHORT_ERROR =
         "--spec-draft-n-short needs --spec-type draft-dflash with a lattice draft (DFlash2, DSpine or LiliCorr)";
 
@@ -1533,7 +1599,8 @@ public:
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const int32_t row = i_batch_beg[seq_id] + offset + i;
+                        const float * src = layer + (size_t) (rows_map ? (*rows_map)[row] : row) * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
@@ -2017,8 +2084,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
                 }
 
-                common_speculative_lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
-                        params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr);
+                // LLAMA_SPEC_TREE=1: a tree of the most likely draft tokens instead of the greedy chain, LLAMA_SPEC_TREE_N nodes
+                // (default: as many as the chain)
+                static const bool    spec_tree   = getenv("LLAMA_SPEC_TREE") && atoi(getenv("LLAMA_SPEC_TREE")) != 0;
+                static const int32_t spec_tree_n = getenv("LLAMA_SPEC_TREE_N") ? atoi(getenv("LLAMA_SPEC_TREE_N")) : 0;
+                if (spec_tree && !sample && dp.result_parents) {
+                    common_speculative_lattice_tree(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
+                            spec_tree_n > 0 ? spec_tree_n : n_block_tokens - 1, result, *dp.result_parents);
+                } else {
+                    common_speculative_lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
+                            params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr);
+                }
             }
 
             std::fill(i_block_beg.begin(), i_block_beg.end(), -1);
@@ -4125,6 +4201,22 @@ void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id s
     }
 }
 
+bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & rows) {
+    if (spec == nullptr) {
+        return true;
+    }
+    GGML_ASSERT((int32_t) rows.size() == batch.size());
+
+    bool result = true;
+    for (auto & impl : spec->impls) {
+        impl->rows_map = &rows;
+        result = result && impl->process(batch);
+        impl->rows_map = nullptr;
+    }
+
+    return result;
+}
+
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
     bool result = true;
 
@@ -4192,6 +4284,10 @@ void common_speculative_draft(common_speculative * spec) {
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {
                             dp.result_q->resize(dp.n_max);
+                        }
+                        // a tree comes by depth, so its first n_max nodes are a tree too
+                        if (dp.result_parents && !dp.result_parents->empty()) {
+                            dp.result_parents->resize(dp.n_max);
                         }
                     }
                 }

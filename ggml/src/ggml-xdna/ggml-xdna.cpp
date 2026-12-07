@@ -252,7 +252,8 @@ static bool xdna_concat_fast(struct ggml_tensor * dst) {
 // token's channels - and on the glue's threads. The sum is ggml's, in f32,
 // in the same order.
 static bool xdna_ssm_conv_fast(struct ggml_tensor * dst) {
-    if (dst == nullptr || dst->op != GGML_OP_SSM_CONV || dst->type != GGML_TYPE_F32) {
+    // trees (ggml_ssm_conv_tree) are left to ggml-cpu
+    if (dst == nullptr || dst->op != GGML_OP_SSM_CONV || dst->type != GGML_TYPE_F32 || dst->src[2] != nullptr) {
         return false;
     }
     const struct ggml_tensor * sx = dst->src[0];

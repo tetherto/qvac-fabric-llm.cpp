@@ -274,7 +274,8 @@ static bool ggml_metal_fusion_ssm_conv_state_ok(
         return false;
     }
 
-    if (conv->src[0] != cc || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
+    // tree windows (ggml_ssm_conv_tree) only fuse as GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE
+    if (conv->src[0] != cc || conv->src[2] || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
         return false;
     }
 
@@ -391,7 +392,8 @@ static bool ggml_metal_fusion_check_ssm_conv_verify(
         return false;
     }
 
-    if (conv->src[0] != cc || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
+    // tree windows (ggml_ssm_conv_tree) only fuse as GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE
+    if (conv->src[0] != cc || conv->src[2] || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
         return false;
     }
 
@@ -442,6 +444,91 @@ static bool ggml_metal_fusion_check_ssm_conv_verify(
             ggml_metal_fusion_overlap(un, ids) || ggml_metal_fusion_overlap(un, w) || ggml_metal_fusion_overlap(sr, x) ||
             ggml_metal_fusion_overlap(sr, w) ||
             ggml_metal_fusion_overlap(sr, ids)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// CONCAT + GET_ROWS + SET_ROWS + SSM_CONV(tree) + UNARY(silu): GGML_METAL_FUSION_SSM_CONV_VERIFY for a tree verify, as
+// build_conv_state_store builds it for a tree ubatch: the window after token t (the 3 columns of its path that end at it)
+// is gathered from the concat viewed as single columns and written to slot ids[t], and the conv reads the columns of the
+// path through its window table (ggml_ssm_conv_tree). the kernel takes the slot windows from that table too, as columns
+// win[1, t], win[2, t] and t: the graph builds both from the same tree
+static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    const ggml_tensor * cc   = nodes[0];
+    const ggml_tensor * gr   = nodes[1];
+    const ggml_tensor * sr   = nodes[2];
+    const ggml_tensor * conv = nodes[3];
+    const ggml_tensor * un   = nodes[4];
+    const ggml_tensor * st   = cc->src[0];
+    const ggml_tensor * x    = cc->src[1];
+    const ggml_tensor * w    = conv->src[1];
+    const ggml_tensor * win  = conv->src[2];
+    const ggml_tensor * cols = gr->src[0];
+    const ggml_tensor * gi   = gr->src[1];
+    const ggml_tensor * rw   = sr->src[0]; // ggml_set_rows: src[0] the rows, src[1] their indices, src[2] the destination
+    const ggml_tensor * ids  = sr->src[1];
+
+    const int64_t C   = st->ne[1];
+    const int64_t n_t = x->ne[0];
+
+    if (ggml_get_op_params_i32(cc, 0) != 0 || cc->type != GGML_TYPE_F32 || st->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        st->ne[0] != 3 || st->ne[2] != 1 || st->ne[3] != 1 || st->nb[0] != sizeof(float) ||
+        x->ne[1] != C || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(cc)) {
+        return false;
+    }
+
+    if (conv->src[0] != cc || !win || win->type != GGML_TYPE_I32 || win->ne[0] != 3 || win->ne[1] != n_t || !ggml_is_contiguous(win) ||
+        w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
+        return false;
+    }
+
+    if (un->src[0] != conv || un->src[1] || ggml_get_unary_op(un) != GGML_UNARY_OP_SILU ||
+        un->type != GGML_TYPE_F32 || !ggml_is_contiguous(un)) {
+        return false;
+    }
+
+    // the single columns of the concat, gathered as the windows [3, n_t, C, 1]
+    if (cols->op != GGML_OP_RESHAPE || cols->view_src != cc || cols->ne[0] != 1 || cols->ne[1] != 3 + n_t || cols->ne[2] != C ||
+        gi->type != GGML_TYPE_I32 || gi->ne[0] != 3*n_t || gi->ne[1] != C || gi->ne[2] != 1 ||
+        rw->op != GGML_OP_RESHAPE || rw->view_src != gr || rw->ne[0] != 3 || rw->ne[1] != n_t || rw->ne[2] != C || rw->ne[3] != 1) {
+        return false;
+    }
+
+    if (sr->type != GGML_TYPE_F32 || sr->ne[0] != 3 || sr->ne[2] != C || sr->ne[3] != 1 || sr->nb[0] != sizeof(float) ||
+        ids->type != GGML_TYPE_I32 || ids->ne[0] != n_t || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    // the concat, the gather and their reshapes are elided: they may have no consumers outside the group. the view of the
+    // slot rows (a view of the cache, when it is a node here) stays out of the subgraph check, as for the chain verify
+    const bool has_view = fusion->ops_all.size() == 8;
+    const int  i0       = node_idxs[idx];
+    if (node_idxs[idx + 4] != i0 + (has_view ? 7 : 6) || gf->nodes[i0 + 1] != cols || gf->nodes[i0 + 3] != rw) {
+        return false;
+    }
+    const int raw_idxs[7] = { i0, i0 + 1, i0 + 2, i0 + 3, node_idxs[idx + 2], node_idxs[idx + 3], node_idxs[idx + 4] };
+    static const ggml_op ops[7] = { GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+    const int outputs[2] = { raw_idxs[4], raw_idxs[6] };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 7, ops, outputs, 2)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(st, sr) && !ggml_metal_fusion_conv_verify_in_place(st, sr)) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(un, st) || ggml_metal_fusion_overlap(un, x) || ggml_metal_fusion_overlap(un, sr) ||
+            ggml_metal_fusion_overlap(un, ids) || ggml_metal_fusion_overlap(un, win) || ggml_metal_fusion_overlap(sr, x) ||
+            ggml_metal_fusion_overlap(sr, w) || ggml_metal_fusion_overlap(sr, ids) || ggml_metal_fusion_overlap(sr, win)) {
             return false;
         }
     }
@@ -582,7 +669,8 @@ static bool ggml_metal_fusion_resid_shapes_ok(
         return false;
     }
 
-    if (conv->src[0] != cc || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
+    // tree windows (ggml_ssm_conv_tree) only fuse as GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE
+    if (conv->src[0] != cc || conv->src[2] || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w)) {
         return false;
     }
 
@@ -682,7 +770,7 @@ static bool ggml_metal_fusion_check_ssm_conv_state_resid(
         return false;
     }
 
-    if (!ggml_metal_fusion_resid_shapes_ok(cc, conv, out, mode) || !ggml_metal_fusion_resid_cpy_ok(cc, cpy)) {
+    if (conv->src[2] || !ggml_metal_fusion_resid_shapes_ok(cc, conv, out, mode) || !ggml_metal_fusion_resid_cpy_ok(cc, cpy)) {
         return false;
     }
 
@@ -2414,6 +2502,11 @@ static const std::vector<ggml_op> ops_ssm_conv_verify_nv = {
 // the view is the silu input (the down rows of the scaled output), the reshape the gates as [n_embd, hc, n_t]
 static const std::vector<ggml_op> ops_hc_pre_mm = {
     GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+// a tree verify gathers the windows: the reshapes view the concat as single columns and the gather as windows
+static const std::vector<ggml_op> ops_ssm_conv_verify_tree = {
+    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_ssm_conv_verify_tree_nv = {
+    GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_ssm_conv_state_norm = {
     GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE };
@@ -3162,6 +3255,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify,    {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify_nv, {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
     { GGML_METAL_FUSION_HC_PRE_MM,       ops_hc_pre_mm,          {0}, true, ggml_metal_fusion_check_hc_pre_mm },
+    { GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, ops_ssm_conv_verify_tree,    {2}, true, ggml_metal_fusion_check_ssm_conv_verify_tree },
+    { GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, ops_ssm_conv_verify_tree_nv, {2}, true, ggml_metal_fusion_check_ssm_conv_verify_tree },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
@@ -3364,13 +3459,17 @@ static void ggml_metal_fusion_sink_conv_copy(ggml_cgraph * gf, const ggml_metal_
 // over neither use them nor touch the concat inputs or the slot rows, so GGML_METAL_FUSION_SSM_CONV_VERIFY matches
 struct ggml_metal_conv_verify {
     ggml_tensor * concat;
-    ggml_tensor * win;   // the windows of the concat that the SET_ROWS writes
+    ggml_tensor * win;   // the windows of the concat that the SET_ROWS writes (a tree: the reshape of the gather)
     ggml_tensor * slots; // the slot rows of the cache; null when the view is not a node before the SET_ROWS
     ggml_tensor * sr;
+    // a tree verify (GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE): the single-column view of the concat and the gather of the
+    // windows, null otherwise
+    ggml_tensor * cols = nullptr;
+    ggml_tensor * gr   = nullptr;
 };
 
 static bool ggml_metal_conv_verify_has(const ggml_metal_conv_verify & v, const ggml_tensor * t) {
-    return t == v.concat || t == v.win || (v.slots && t == v.slots) || t == v.sr;
+    return t == v.concat || t == v.win || (v.slots && t == v.slots) || t == v.sr || (v.gr && (t == v.cols || t == v.gr));
 }
 
 static bool ggml_metal_fusion_find_conv_verify(
@@ -3396,6 +3495,34 @@ static bool ggml_metal_fusion_find_conv_verify(
     for (int i = idx_cc + 1; i < conv_idx; ++i) {
         ggml_tensor * n = gf->nodes[i];
         // ggml_set_rows: src[0] the rows, src[1] their indices, src[2] the destination
+        if (conv->src[2] && n->op == GGML_OP_SET_ROWS && n->src[0]->op == GGML_OP_RESHAPE && n->src[0]->view_src &&
+            n->src[0]->view_src->op == GGML_OP_GET_ROWS && n->src[0]->view_src->src[0]->op == GGML_OP_RESHAPE &&
+            n->src[0]->view_src->src[0]->view_src == cc) {
+            // a tree: the windows are a gather of single columns of the concat
+            ggml_tensor * rw   = n->src[0];
+            ggml_tensor * gr   = rw->view_src;
+            ggml_tensor * cols = gr->src[0];
+            const int idx_cols = ggml_metal_fusion_node_index(gf, cols, idx_cc, i);
+            const int idx_gr   = ggml_metal_fusion_node_index(gf, gr,   idx_cc, i);
+            const int idx_rw   = ggml_metal_fusion_node_index(gf, rw,   idx_cc, i);
+            if (idx_cols < 0 || idx_gr < 0 || idx_rw < 0 || !(idx_cols < idx_gr && idx_gr < idx_rw)) {
+                return false;
+            }
+
+            ggml_tensor * slots = n->src[2];
+            const int idx_slots = slots->op == GGML_OP_VIEW ? ggml_metal_fusion_node_index(gf, slots, 0, i) : -1;
+
+            res->concat = cc;
+            res->cols   = cols;
+            res->gr     = gr;
+            res->win    = rw;
+            res->slots  = idx_slots >= 0 ? slots : nullptr;
+            res->sr     = n;
+
+            *cc_idx    = idx_cc;
+            *first_idx = idx_slots >= 0 ? std::min(idx_cc, idx_slots) : idx_cc;
+            return true;
+        }
         if (n->op != GGML_OP_SET_ROWS || n->src[0]->op != GGML_OP_VIEW || n->src[0]->view_src != cc) {
             continue;
         }
@@ -3461,6 +3588,10 @@ static void ggml_metal_fusion_sink_conv_verify(ggml_cgraph * gf, const ggml_meta
         gf->nodes[j++] = n;
     }
     gf->nodes[j++] = v.concat;
+    if (v.gr) {
+        gf->nodes[j++] = v.cols;
+        gf->nodes[j++] = v.gr;
+    }
     gf->nodes[j++] = v.win;
     if (v.slots) {
         gf->nodes[j++] = v.slots;
@@ -3822,7 +3953,8 @@ static bool ggml_metal_fusion_check_memory_ranges(
                          ggml_metal_fusion_same_linear_layout(src, dst)) ||
                         (fusion->id == GGML_METAL_FUSION_SSM_CONV_STATE_RESID &&
                          (ggml_metal_fusion_same_linear_layout(src, dst) || ggml_metal_fusion_conv_state_in_place(src, dst))) ||
-                        (fusion->id == GGML_METAL_FUSION_SSM_CONV_VERIFY && ggml_metal_fusion_conv_verify_in_place(src, dst));
+                        ((fusion->id == GGML_METAL_FUSION_SSM_CONV_VERIFY || fusion->id == GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE) &&
+                         ggml_metal_fusion_conv_verify_in_place(src, dst));
                     if (src->data == dst->data && inplace_ok) {
                         continue;
                     }

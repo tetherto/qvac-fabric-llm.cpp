@@ -2709,7 +2709,7 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
 #endif
             }
         case GGML_OP_SSM_CONV:
-            return true;
+            return op->src[2] == nullptr; // no trees (ggml_ssm_conv_tree) yet
         case GGML_OP_CUMSUM:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_TRI:

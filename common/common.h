@@ -441,7 +441,16 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+
+        // a tree draft (LLAMA_SPEC_TREE=1) of LLAMA_SPEC_TREE_N nodes needs a rollback slot per node
+        const char * tree   = getenv("LLAMA_SPEC_TREE");
+        const char * tree_n = getenv("LLAMA_SPEC_TREE_N");
+        const int    n_tree = tree && atoi(tree) != 0 && tree_n ? atoi(tree_n) : 0;
+
+        return (uint32_t) std::max<int32_t>(draft.n_max, n_tree);
     }
 };
 
@@ -1183,6 +1192,7 @@ struct common_batch {
         int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      tree_parent = -2;   // see llama_batch_ext_set_tree_parent(), -2: not a tree entry
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i

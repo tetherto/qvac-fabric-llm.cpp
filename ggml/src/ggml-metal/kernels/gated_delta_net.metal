@@ -7,6 +7,9 @@ constant short FC_gated_delta_net_nt   [[function_constant(FC_GATED_DELTA_NET + 
 // raw gates (G == 1): g is the raw alpha and b the raw beta, activated as g = softplus(g + dt)*a and b = sigmoid(b),
 // with the arithmetic of the ADD, SOFTPLUS + MUL and SIGMOID kernels they replace
 constant bool  FC_gated_delta_net_raw  [[function_constant(FC_GATED_DELTA_NET + 4)]];
+// tree (ggml_gated_delta_net_tree): token t continues the state after token par[t], which it reads back from that token's
+// snapshot (every token has one, written by the same thread), or the initial state for par[t] < 0
+constant bool  FC_gated_delta_net_tree [[function_constant(FC_GATED_DELTA_NET + 5)]];
 
 static inline float gdn_dot(float  a, float  b) { return a * b; }
 static inline float gdn_dot(float2 a, float2 b) { return dot(a, b); }
@@ -25,6 +28,7 @@ kernel void kernel_gated_delta_net_impl(
         device       char * dst_fuse,
         device const char * gdt,
         device const char * ga,
+        device const int32_t * par,
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]])  {
@@ -79,6 +83,14 @@ kernel void kernel_gated_delta_net_impl(
     const short ntok = FC_gated_delta_net_nt > 0 ? FC_gated_delta_net_nt : args.ne22;
 
     for (short t = 0; t < ntok; t++) {
+        if (FC_gated_delta_net_tree && t > 0) {
+            const int p = par[t];
+            if (p != t - 1) {
+                const uint64_t ns_slot = args.nb_out > 0 ? args.nb_out : state_size_per_snap;
+                ls = p < 0 ? s_ptr[tx] : ((device const T *) (state_base + (uint64_t) (ntok - 1 - p) * ns_slot + state_out_base))[tx];
+            }
+        }
+
         const T kt = ((device const T *) k_ptr)[tx];
         const T qt = ((device const T *) q_ptr)[tx];
 

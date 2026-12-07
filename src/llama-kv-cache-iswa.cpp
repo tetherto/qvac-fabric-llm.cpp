@@ -119,6 +119,12 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     return res;
 }
 
+bool llama_kv_cache_iswa::tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) {
+    bool res = kv_base->tree_accept(seq_id, keep, pos_last);
+    res = kv_swa->tree_accept(seq_id, keep, pos_last) && res;
+    return res;
+}
+
 void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);

@@ -557,6 +557,53 @@ static bool llm_graph_rs_moved_match(const llm_graph_input_rs * inp, const llama
     return inp->mv0 == i0 && inp->mv1 == i1;
 }
 
+int32_t llm_graph_input_tree::col_back(const llama_ubatch & ubatch, int64_t n_hist, int64_t t, int32_t steps) {
+    // a column index e >= n_hist is the token e - n_hist; one step back is its parent, or past the root the last history
+    // column, then the columns before it
+    int64_t e = n_hist + t;
+    for (int32_t j = 0; j < steps; ++j) {
+        if (e >= n_hist) {
+            const int32_t p = ubatch.tree_parent[e - n_hist];
+            e = p >= 0 ? n_hist + p : n_hist - 1;
+        } else {
+            e -= 1;
+        }
+    }
+    GGML_ASSERT(e >= 0 && "tree verify: a path reaches further back than the conv history");
+    return (int32_t) e;
+}
+
+void llm_graph_input_tree::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch->is_tree());
+
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    if (parents && parents->buffer) {
+        GGML_ASSERT(parents->ne[0] == n_tokens);
+        ggml_backend_tensor_set(parents, ubatch->tree_parent, 0, n_tokens*sizeof(int32_t));
+    }
+
+    std::vector<int32_t> data;
+    for (const auto & c : tables) {
+        if (!c.t->buffer) {
+            continue;
+        }
+        GGML_ASSERT(c.t->ne[1] == n_tokens);
+        const int64_t n_steps = (int64_t) c.steps.size();
+        data.resize(n_steps*n_tokens);
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t j = 0; j < n_steps; ++j) {
+                data[t*n_steps + j] = col_back(*ubatch, c.n_hist, t, c.steps[j]);
+            }
+        }
+        ggml_backend_tensor_set(c.t, data.data(), 0, data.size()*sizeof(int32_t));
+    }
+}
+
+bool llm_graph_input_tree::can_reuse(const llm_graph_params & params) {
+    return params.ubatch.is_tree() && parents->ne[0] == (int64_t) params.ubatch.n_tokens;
+}
+
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     llm_graph_set_input_rs(this, mctx, ubatch);
 }
@@ -4320,6 +4367,58 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     return inp;
 }
 
+static llm_graph_input_tree * llm_graph_get_inp_tree(llm_graph_context & ctx) {
+    GGML_ASSERT(ctx.ubatch.is_tree());
+
+    if (!ctx.inp_tree) {
+        auto inp = std::make_unique<llm_graph_input_tree>();
+        inp->parents = ggml_new_tensor_1d(ctx.ctx0, GGML_TYPE_I32, ctx.n_tokens);
+        ggml_set_input(inp->parents);
+        ggml_set_name(inp->parents, "tree_parents");
+        ctx.inp_tree = (llm_graph_input_tree *) ctx.res->add_input(std::move(inp));
+    }
+
+    return ctx.inp_tree;
+}
+
+ggml_tensor * llm_graph_context::build_tree_parents() const {
+    return llm_graph_get_inp_tree(const_cast<llm_graph_context &>(*this))->parents;
+}
+
+ggml_tensor * llm_graph_context::build_tree_cols(int64_t n_hist, const std::vector<int32_t> & steps) const {
+    auto * inp = llm_graph_get_inp_tree(const_cast<llm_graph_context &>(*this));
+
+    for (const auto & c : inp->tables) {
+        if (c.n_hist == n_hist && c.steps == steps) {
+            return c.t;
+        }
+    }
+
+    ggml_tensor * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, (int64_t) steps.size(), n_tokens);
+    ggml_set_input(t);
+    ggml_set_name(t, "tree_cols");
+    inp->tables.push_back({ n_hist, steps, t });
+
+    return t;
+}
+
+ggml_tensor * llm_graph_context::build_tree_cols_rep(int64_t n_hist, const std::vector<int32_t> & steps, int64_t n_rep) const {
+    ggml_tensor * cols = build_tree_cols(n_hist, steps);
+
+    for (const auto & r : tree_cols_rep) {
+        if (r.first == cols && r.second->ne[1] == n_rep) {
+            return r.second;
+        }
+    }
+
+    ggml_tensor * flat = ggml_reshape_3d(ctx0, cols, ggml_nelements(cols), 1, 1);
+    ggml_tensor * rep  = ggml_repeat_4d(ctx0, flat, ggml_nelements(cols), n_rep, 1, 1);
+    cb(rep, "tree_cols_rep", -1);
+    tree_cols_rep.emplace_back(cols, rep);
+
+    return rep;
+}
+
 llm_graph_input_rs * llm_graph_context::build_rs_inp() const {
     const auto * mctx_cur = static_cast<const llama_memory_recurrent_context *>(mctx);
 
@@ -4377,6 +4476,40 @@ void llm_graph_context::build_conv_state_store(
                 row_size, cell_offs);
 
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+        return;
+    }
+
+    if (ubatch.is_tree()) {
+        // the window after token t is the n_cols columns of its path that end at it, in slot n - 1 - t: a GET_ROWS of single
+        // columns (the backends fuse it with the conv, see ggml_ssm_conv_tree)
+        GGML_ASSERT(n_seqs == 1 && n <= (int64_t) cparams.n_rs_seq + 1 && "tree verify: one sequence, a rollback slot per token");
+        GGML_ASSERT(ggml_is_contiguous(conv_x));
+
+        const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+
+        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+        cb(s_slot_rev, "s_slot_rev", -1);
+
+        ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, n, ggml_row_size(GGML_TYPE_I32, K - n));
+
+        std::vector<int32_t> steps(n_cols);
+        for (int64_t j = 0; j < n_cols; ++j) {
+            steps[j] = (int32_t) (n_cols - 1 - j);
+        }
+        ggml_tensor * idx = build_tree_cols_rep(n_cols, steps, channels);
+
+        ggml_tensor * cols    = ggml_reshape_4d(ctx0, conv_x, 1, n_cols + n, channels, 1);
+        ggml_tensor * windows = ggml_get_rows(ctx0, cols, idx);                     // [1, n_cols*n, channels, 1]
+        windows = ggml_reshape_4d(ctx0, windows, n_cols, n, channels, 1);
+
+        ggml_tensor * slots = ggml_view_4d(ctx0, s,
+                n_cols, K, channels, 1,
+                (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+                cell_offs);
+
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
         return;
     }
 

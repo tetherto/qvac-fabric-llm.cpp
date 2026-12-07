@@ -1403,7 +1403,8 @@ static bool ggml_backend_et_device_supports_op(ggml_backend_dev_t dev, const ggm
                         op->src[1]->nb[0] == sizeof(float) && op->src[0]->nb[1] == op->src[0]->ne[0] * sizeof(float) &&
                         op->src[1]->nb[1] == op->src[1]->ne[0] * sizeof(float) && ggml_is_contiguous(op) &&
                         op->src[1]->ne[1] == op->src[0]->ne[1] && op->ne[0] == op->src[0]->ne[1] &&
-                        op->ne[1] == op->src[0]->ne[0] - op->src[1]->ne[0] + 1 && op->ne[2] == op->src[0]->ne[2];
+                        op->ne[1] == op->src[0]->ne[0] - op->src[1]->ne[0] + 1 && op->ne[2] == op->src[0]->ne[2] &&
+                        op->src[2] == nullptr; // no trees (ggml_ssm_conv_tree) yet
             break;
         case GGML_OP_PAD:
             // F32 zero-pad only, no dim0 padding, dst contiguous
@@ -1532,6 +1533,7 @@ static bool ggml_backend_et_device_supports_op(ggml_backend_dev_t dev, const ggm
                 op->src[3] && op->src[3]->type == GGML_TYPE_F32 &&                               // g
                 op->src[4] && op->src[4]->type == GGML_TYPE_F32 &&                               // beta
                 op->src[5] && op->src[5]->type == GGML_TYPE_F32 &&                               // state
+                op->src[6] == nullptr &&                                                         // no trees (ggml_gated_delta_net_tree) yet
                 op->src[2]->ne[0] % 8 == 0 &&                                                    // S_v multiple of 8
                 (op->src[3]->ne[0] == 1 || op->src[3]->ne[0] == op->src[2]->ne[0]) &&  // g is scalar or per-element
                 op->src[4]->ne[0] == 1 &&                                              // beta is scalar per position

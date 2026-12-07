@@ -60,6 +60,7 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -93,7 +94,9 @@ public:
     // idx K row of each pooled key.
     struct kpool_layout;
 
-    const kpool_layout & kpool_layout_update();
+    // pos_end[s]: the cells of sequence s from that position on stay out of the layout (a tree verify ubatch, whose
+    // pools kpool_build_state builds along its paths), POS_CLEAN for none
+    const kpool_layout & kpool_layout_update(const std::array<llama_pos, LLAMA_MAX_SEQ> * pos_end = nullptr);
     const kpool_layout & kpool_layout_get() const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools

@@ -858,7 +858,7 @@ static int ggml_metal_op_ssm_conv_verify(ggml_metal_op_t ctx, int idx, int n_fus
         /*.nbs3 =*/ sr->nb[3],
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_verify(lib);
+    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_verify(lib, false);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -874,6 +874,62 @@ static int ggml_metal_op_ssm_conv_verify(ggml_metal_op_t ctx, int idx, int n_fus
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
         GGML_LOG_DEBUG("%s: fuse: CONCAT + SET_ROWS + SSM_CONV + UNARY\n", __func__);
+    }
+
+    return n_fuse;
+}
+
+// CONCAT + GET_ROWS + SET_ROWS + SSM_CONV(tree) + UNARY(silu), see GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE
+static int ggml_metal_op_ssm_conv_verify_tree(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
+
+    const ggml_tensor * cc   = ctx->node(idx);
+    const ggml_tensor * sr   = ctx->node(idx + 2);
+    const ggml_tensor * conv = ctx->node(idx + 3);
+    const ggml_tensor * un   = ctx->node(idx + 4);
+
+    const ggml_tensor * st = cc->src[0];
+    const ggml_tensor * x  = cc->src[1];
+
+    const int32_t C = (int32_t) st->ne[1];
+
+    ggml_metal_kargs_ssm_conv_verify args = {
+        /*.C    =*/ C,
+        /*.n_t  =*/ (int32_t) x->ne[0],
+        /*.kw   =*/ (int32_t) x->ne[0],
+        /*.off  =*/ 0,
+        /*.nb01 =*/ st->nb[1],
+        /*.nb02 =*/ st->nb[2],
+        /*.nb10 =*/ x->nb[0],
+        /*.nb11 =*/ x->nb[1],
+        /*.nb12 =*/ x->nb[2],
+        /*.nb1  =*/ un->nb[1],
+        /*.nb2  =*/ un->nb[2],
+        /*.nbs1 =*/ sr->nb[1],
+        /*.nbs2 =*/ sr->nb[2],
+        /*.nbs3 =*/ sr->nb[3],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_verify(lib, true);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(st),           1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),            2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(conv->src[1]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr->src[1]),   4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(un),           5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr),           6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(conv->src[2]), 7);
+
+    const int nth = 128;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (C + nth - 1)/nth, 1, 1, nth, 1, 1);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: CONCAT + GET_ROWS + SET_ROWS + SSM_CONV (tree) + UNARY\n", __func__);
     }
 
     return n_fuse;
@@ -1108,6 +1164,11 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
 
             return ggml_metal_op_ssm_conv_verify(ctx, idx, n);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE) {
+            ctx->count_fusions(fusion);
+
+            return ggml_metal_op_ssm_conv_verify_tree(ctx, idx, n);
         }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DEPTH_MIX) {
             ctx->count_fusions(fusion);
@@ -2771,7 +2832,22 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
     // tokens 14.3 -> 15.5, 512 tokens 66 -> 115
     const bool use_batched = (ne1 > 16);
 
-    if (use_batched) {
+    if (op->src[2]) {
+        // tree windows (ggml_ssm_conv_tree)
+        GGML_ASSERT(op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2]) && ne02 == 1);
+
+        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op, (int32_t) ne10, use_silu);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[2]), 4);
+
+        const int nth = 32;
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nth - 1) / nth, ne1, 1, nth, 1, 1);
+    } else if (use_batched) {
         // Determine the smallest power of 2 that's >= ne1, but <= 256
         int BATCH_SIZE;
         if      (ne1 > 128) BATCH_SIZE = 256;
@@ -3145,6 +3221,7 @@ static void ggml_metal_op_gated_delta_net_encode(
     ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gates ? gates[1] : op->src[3]), ida++); // dt
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gates ? gates[2] : op->src[3]), ida++); // a
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[6] ? op->src[6] : op->src[3]), ida++); // tree parents
 
     const int nsg = pipeline.nsg;
 
