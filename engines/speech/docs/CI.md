@@ -5,7 +5,11 @@
 `speech-conversation-ci.yml` runs for conversation changes and changes to its
 native dependencies. It enables the opt-in conversation target, builds the CPU
 CLI and adapters, runs the `conversation-unit` CTest label with no model
-downloads, and runs the dependency-free Node terminal tests. Production builds
+downloads, and runs the dependency-free Node terminal tests. The matrix covers
+Ubuntu static and shared libraries plus macOS shared libraries. It includes
+private mel preprocessing, a frozen-header shared ABI caller, speech/llama-common
+configuration with conversation disabled, and cancellation subprocess tests.
+Production builds
 keep `SPEECH_BUILD_CONVERSATION=OFF` unless explicitly enabled.
 
 ## Cross-platform speech lanes

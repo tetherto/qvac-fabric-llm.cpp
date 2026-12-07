@@ -63,4 +63,9 @@ std::string LiveInputTranscription::take(int turn) {
     return transcript.get();
 }
 
+void LiveInputTranscription::discard_unfinished() {
+    if (started_) recognition_.discard(next_turn_);
+    started_ = rejected_ = saturated_ = false;
+}
+
 } // namespace qvac::conversation::app

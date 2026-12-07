@@ -18,8 +18,9 @@ namespace {
 constexpr auto control_poll_interval = std::chrono::milliseconds(20);
 constexpr std::size_t maximum_command_bytes = 128;
 constexpr std::size_t read_buffer_bytes = 256;
-volatile std::sig_atomic_t interrupted = 0;
-void handle_interrupt(int) { interrupted = 1; }
+static_assert(std::atomic<bool>::is_always_lock_free, "Signal handoff requires lock-free atomic access");
+std::atomic<bool> interrupted{false};
+void handle_interrupt(int) { interrupted.store(true, std::memory_order_relaxed); }
 
 // Returns -1 at pipe EOF, 0 when no bytes are ready, otherwise bytes read.
 int read_stdin(char * bytes, std::size_t capacity) {
@@ -65,7 +66,7 @@ bool ControlCommands::append(const char * bytes, std::size_t count) {
 
 SessionControl::SessionControl(Cancellation & cancellation, bool control_stdin)
     : cancellation_(cancellation), control_stdin_(control_stdin) {
-    interrupted = 0;
+    interrupted.store(false, std::memory_order_relaxed);
     previous_handler_ = std::signal(SIGINT, handle_interrupt);
     watcher_ = std::thread([this] { watch(); });
 }
@@ -85,7 +86,7 @@ void SessionControl::watch() {
     ControlCommands commands;
     char bytes[read_buffer_bytes];
     while (!done_.load()) {
-        if (interrupted) { request_stop(); return; }
+        if (interrupted.load(std::memory_order_relaxed)) { request_stop(); return; }
         if (control_stdin_) {
             const int count = read_stdin(bytes, sizeof(bytes));
             if (count < 0 || (count > 0 && commands.append(bytes, static_cast<std::size_t>(count)))) {

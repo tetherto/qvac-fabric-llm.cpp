@@ -478,6 +478,18 @@ void test_invalid_inputs() {
     require_failure([&] { Pipeline invalid(fixture.recognizer, fixture.model, fixture.synthesizer, config); });
 }
 
+void test_exact_sample_limit_overrides_rounded_seconds() {
+    Fixture fixture;
+    PipelineConfig config;
+    config.max_utterance_seconds = 1.002f;
+    config.max_utterance_samples = 16032;
+    Pipeline pipeline(fixture.recognizer, fixture.model, fixture.synthesizer, config);
+    Audio audio{std::vector<float>(config.max_utterance_samples, 0.1f)};
+    require(!pipeline.run_audio(audio, fixture.cancellation).transcript.empty(), "Integer PCM boundary was rounded down");
+    audio.samples.push_back(0.1f);
+    require_failure([&] { pipeline.run_audio(audio, fixture.cancellation); });
+}
+
 void test_output_limits() {
     Fixture fixture;
     PipelineConfig config;
@@ -1143,6 +1155,7 @@ int main() {
         test_long_session_bounds();
         test_cancellation_rolls_back();
         test_invalid_inputs();
+        test_exact_sample_limit_overrides_rounded_seconds();
         test_output_limits();
         test_structured_controls();
         test_utf8_output_boundary();

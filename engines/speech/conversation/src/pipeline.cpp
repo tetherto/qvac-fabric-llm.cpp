@@ -772,8 +772,10 @@ TurnResult Pipeline::run_audio(const Audio & audio, Cancellation & cancellation,
     if (audio.sample_rate != input_sample_rate) {
         throw std::invalid_argument("Conversation input must be mono PCM at 16000 Hz");
     }
-    const double maximum_samples = static_cast<double>(config_.max_utterance_seconds) * input_sample_rate;
-    if (static_cast<double>(audio.samples.size()) > maximum_samples) {
+    const bool exceeds_limit = config_.max_utterance_samples
+        ? audio.samples.size() > config_.max_utterance_samples
+        : static_cast<double>(audio.samples.size()) > static_cast<double>(config_.max_utterance_seconds) * input_sample_rate;
+    if (exceeds_limit) {
         throw std::invalid_argument("Audio exceeds the configured utterance limit");
     }
     if (audio.samples.empty()) return {};

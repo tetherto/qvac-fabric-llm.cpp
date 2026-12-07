@@ -3,6 +3,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include <chrono>
+#include <filesystem>
 
 using namespace qvac::conversation::app;
 namespace {
@@ -13,6 +15,48 @@ template<class F> void rejects(F action) {
 }
 Options parse(const std::vector<const char *> & arguments) {
     return parse_options(static_cast<int>(arguments.size()), arguments.data());
+}
+
+class BoundaryWav {
+public:
+    BoundaryWav() : path(std::filesystem::temp_directory_path() / ("qvac-conversation-boundary-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wav")) {}
+    ~BoundaryWav() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    std::filesystem::path path;
+};
+
+void test_wav_and_pipeline_accept_the_same_exact_boundary() {
+    using namespace qvac::conversation;
+    struct Recognizer final : qvac::conversation::Recognizer {
+        std::string transcribe(const Audio & audio, Cancellation &) override { return std::to_string(audio.samples.size()); }
+    } recognizer;
+    struct Model final : LanguageModel {
+        void generate(const std::vector<Message> &, const TokenCallback & emit, Cancellation &) override { emit("Accepted."); }
+    } model;
+    struct Voice final : Synthesizer {
+        void synthesize(const SpeechSegment &, const AudioCallback & emit, Cancellation &) override {
+            constexpr float pcm[] = {0.1f, -0.1f};
+            emit(pcm, 2, input_sample_rate);
+        }
+    } voice;
+    const auto options = parse({"cli", "--help", "--max-utterance-ms", "1002", "--silence-ms", "100", "--min-speech-ms", "20"});
+    constexpr std::size_t boundary_samples = 16032;
+    require(options.pipeline.max_utterance_samples == boundary_samples, "CLI lost the exact integer PCM limit");
+    BoundaryWav wav;
+    std::atomic<bool> stop{false};
+    {
+        AudioOutput output(false, -1, wav.path.string(), stop);
+        const std::vector<float> samples(boundary_samples, 0.25f);
+        output.write(samples.data(), samples.size(), input_sample_rate);
+    }
+    Audio audio{read_audio_file(wav.path.string(), options.capture.maximum_utterance_ms)};
+    require(audio.samples.size() == boundary_samples, "WAV reader changed the boundary sample count");
+    Pipeline pipeline(recognizer, model, voice, options.pipeline);
+    Cancellation cancellation;
+    require(pipeline.run_audio(audio, cancellation).transcript == std::to_string(boundary_samples),
+            "Pipeline rejected a WAV accepted at the configured duration boundary");
+    audio.samples.push_back(0.25f);
+    rejects([&] { pipeline.run_audio(audio, cancellation); });
 }
 void test_options() {
     require(parse({"cli", "--help"}).help, "help should not require models");
@@ -286,6 +330,6 @@ void test_long_default_turn() {
 }
 }
 int main() {
-    try { test_options(); test_language_model_options(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); std::cout << "Terminal option and turn detector tests passed\n"; }
+    try { test_options(); test_language_model_options(); test_reply_language_options(); test_cloning_options(); test_turn_detector(); test_overlong_turn(); test_long_default_turn(); test_wav_and_pipeline_accept_the_same_exact_boundary(); std::cout << "Terminal option and turn detector tests passed\n"; }
     catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -124,6 +124,23 @@ void test_saturation_drops_one_utterance_and_recovers() {
     require(input.observe(complete), "A saturated utterance stopped subsequent capture");
     require(input.take(3) == "2", "The dropped utterance advanced its turn ID or leaked truncated PCM");
 }
+
+void test_half_duplex_close_preserves_completed_turn_and_discards_next_onset() {
+    CountRecognizer recognizer;
+    Cancellation cancellation;
+    LiveInputTranscription input(recognizer, cancellation, {});
+    auto completed = onset();
+    completed.completed = true;
+    for (const auto & update : {completed, onset()}) input.observe(update);
+    input.discard_unfinished();
+    require(input.take(1) == "2", "Closing capture discarded its completed priming turn");
+    auto next = onset();
+    next.completed = true;
+    next.live_samples = {0.4f};
+    input.observe(next);
+    require(input.take(2) == "1", "A restarted half-duplex capture reused unfinished ASR state");
+    input.discard_unfinished();
+}
 }
 
 int main() {
@@ -132,6 +149,7 @@ int main() {
         test_discard_reuses_turn_without_leaking_audio();
         test_overflow_does_not_answer_truncated_speech();
         test_saturation_drops_one_utterance_and_recovers();
+        test_half_duplex_close_preserves_completed_turn_and_discards_next_onset();
         std::cout << "Live capture transcription tests passed\n";
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';

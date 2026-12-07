@@ -51,6 +51,41 @@ test('long and multiline previews stay bounded to the terminal row', () => {
   assert(f.text().endsWith('\x1b[1G\x1b[2K'));
 });
 
+test('wide CJK previews fit one physical row and replacement clears that same row', () => {
+  const f = fixture(true, 14);
+  f.view.showPreview('\u4e00\u4e8c\u4e09\u56db\u4e94\u516d');
+  assert.equal(f.text(), 'You: \u4e09\u56db\u4e94\u516d');
+  f.view.showPreview('\u4e03\u516b\u4e5d');
+  assert.equal(f.text(), 'You: \u4e09\u56db\u4e94\u516d\x1b[1G\x1b[2KYou: \u4e03\u516b\u4e5d');
+  f.view.showPreview('');
+  assert(f.text().endsWith('\x1b[1G\x1b[2K'));
+});
+
+test('preview clipping preserves combining graphemes and joined emoji clusters', () => {
+  const combining = fixture(true, 8);
+  combining.view.showPreview('abc' + 'e\u0301'.repeat(2));
+  assert.equal(combining.text(), 'You: e\u0301e\u0301');
+  const joined = '\u{1f469}\u200d\u{1f4bb}';
+  const emoji = fixture(true, 8);
+  emoji.view.showPreview('before' + joined);
+  assert.equal(emoji.text(), 'You: ' + joined);
+  const tooNarrow = fixture(true, 7);
+  tooNarrow.view.showPreview(joined);
+  assert.equal(tooNarrow.text(), 'You: ');
+});
+
+test('supplementary CJK and extended Hangul use two display columns', () => {
+  const f = fixture(true, 10);
+  f.view.showPreview('before\u{17000}\ua960');
+  assert.equal(f.text(), 'You: \u{17000}\ua960');
+});
+
+test('terminals narrower than the input label do not wrap the preview label', () => {
+  const f = fixture(true, 4);
+  f.view.showPreview('long input');
+  assert.equal(f.text(), 'You');
+});
+
 test('assistant streams on one line while diagnostics and progress stay hidden', () => {
   const f = fixture();
   for (const type of ['state', 'notice', 'input_level', 'assistant_progress', 'assistant_heard']) {

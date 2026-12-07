@@ -149,9 +149,10 @@ public:
         parakeet::StreamingOptions options;
         options.chunk_ms = config.streaming_chunk_ms;
         options.right_lookahead_ms = config.streaming_lookahead_ms;
-        options.auto_language_gate_ms = config.streaming_language_gate_ms;
         options.emit_partials = true;
-        stream_ = engine_.stream_start(options, [this](const parakeet::StreamingSegment & segment) { receive(segment); });
+        stream_ = engine_.stream_start(options,
+            [this](const parakeet::StreamingSegment & segment) { receive(segment); },
+            config.streaming_language_gate_ms);
     }
 
     void push(const Audio & audio, Cancellation & stop) override {

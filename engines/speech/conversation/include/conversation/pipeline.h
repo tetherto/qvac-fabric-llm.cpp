@@ -123,6 +123,8 @@ struct PipelineConfig {
     bool assistant_interruption = false;
     // Retry a failed segment only if it delivered no PCM. Maximum: three retries.
     int synthesis_retries = 1;
+    // Zero retains the legacy seconds limit; CLI input uses exact PCM samples.
+    std::size_t max_utterance_samples = 0;
 };
 
 std::string effective_system_prompt(const PipelineConfig & config);

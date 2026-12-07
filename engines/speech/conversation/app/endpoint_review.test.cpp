@@ -1,10 +1,12 @@
 #include "endpoint_review.h"
+#include "conversation/interjection.h"
 
 #include <future>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <thread>
 
 using namespace qvac::conversation;
 using namespace qvac::conversation::app;
@@ -160,6 +162,54 @@ void test_guard_move_assignment_preserves_active_review() {
     require(first.continued() && first.cancellation().cancelled(),
             "Move assignment detached the active review from new speech");
 }
+
+class BlockedDraftModel final : public LanguageModel {
+public:
+    std::promise<void> entered;
+    int calls = 0;
+    void generate(const std::vector<Message> &, const TokenCallback & callback, Cancellation & cancellation) override {
+        if (++calls == 1) {
+            entered.set_value();
+            while (!cancellation.cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else if (!cancellation.cancelled()) callback("The user finished their turn.");
+    }
+};
+
+void test_completed_turn_cancels_blocked_speculative_draft() {
+    EndpointReviews monitor;
+    Cancellation session;
+    monitor.observe(speech_started());
+    auto speculation = monitor.speculate(1, session);
+    BlockedDraftModel model;
+    auto entered = model.entered.get_future();
+    InterjectionEvaluator evaluator(model);
+    constexpr auto partial = "The sky is blue during the day and orange near sunset.";
+    auto draft = std::async(std::launch::async, [&] {
+        return evaluator.draft({}, partial, speculation.cancellation());
+    });
+    const auto started = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (started) monitor.observe(completed());
+    const auto yielded = draft.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (!yielded) speculation.cancellation().cancel();
+    const auto proposal = draft.get();
+    require(started && yielded && proposal.empty(), "A blocked speculative draft delayed the completed user turn");
+    require(!session.cancelled(), "A natural endpoint cancelled the conversation session");
+    std::string answer;
+    model.generate({}, [&](const std::string & text) { answer += text; return true; }, session);
+    require(!answer.empty(), "Ordinary inference inherited speculative cancellation");
+}
+
+void test_speculation_handles_endpoint_registration_race_and_parent_stop() {
+    EndpointReviews monitor;
+    Cancellation session;
+    monitor.observe(completed());
+    auto stale = monitor.speculate(1, session);
+    require(stale.cancellation().cancelled(), "An endpoint before draft registration escaped cancellation");
+    auto fresh = monitor.speculate(2, session);
+    require(!fresh.cancellation().cancelled(), "A fresh draft inherited the previous endpoint");
+    session.cancel();
+    require(fresh.cancellation().cancelled(), "Session stop did not cancel speculative inference");
+}
 } // namespace
 
 int main() {
@@ -173,6 +223,8 @@ int main() {
         test_guard_move_and_monitor_lifetime();
         test_parent_cancellation_propagates();
         test_guard_move_assignment_preserves_active_review();
+        test_completed_turn_cancels_blocked_speculative_draft();
+        test_speculation_handles_endpoint_registration_race_and_parent_stop();
         std::cout << "Endpoint review cancellation tests passed\n";
         return 0;
     } catch (const std::exception & error) {

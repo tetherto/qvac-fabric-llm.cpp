@@ -10,8 +10,8 @@
 
 namespace qvac::conversation::app {
 
-// Endpoint checks use a private cancellation child. New speech stops only the
-// check; capture, transcription and the user's conversation remain active.
+// Private checks never cancel the session. Endpoint reviews yield to new speech;
+// speculative contributions also yield when the current utterance completes.
 class EndpointReviews {
     static constexpr int first_capture_turn = 1;
     static constexpr int no_started_turn = 0;
@@ -19,7 +19,9 @@ class EndpointReviews {
     struct Review {
         int turn;
         Cancellation cancellation;
-        Review(int index, const Cancellation & session) : turn(index), cancellation(&session) {}
+        bool speculative;
+        Review(int index, const Cancellation & session, bool draft)
+            : turn(index), cancellation(&session), speculative(draft) {}
     };
 
     struct State {
@@ -83,20 +85,33 @@ public:
                 state_->active->cancellation.cancel();
             }
         }
-        if (update.completed && !update.samples.empty()) ++state_->next_capture_turn;
+        if (update.completed && !update.samples.empty()) {
+            if (state_->active && state_->active->speculative && state_->next_capture_turn >= state_->active->turn) {
+                state_->active->cancellation.cancel();
+            }
+            ++state_->next_capture_turn;
+        }
     }
 
     Guard review(int turn, const Cancellation & session) {
-        if (turn < first_capture_turn) throw std::invalid_argument("Endpoint review turn must be positive");
-        auto review = std::make_shared<Review>(turn, session);
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        if (state_->active) state_->active->cancellation.cancel();
-        state_->active = review;
-        if (state_->latest_started_turn > turn) review->cancellation.cancel();
-        return Guard(state_, std::move(review));
+        return create_review(turn, session, false);
+    }
+
+    Guard speculate(int turn, const Cancellation & session) {
+        return create_review(turn, session, true);
     }
 
 private:
+    Guard create_review(int turn, const Cancellation & session, bool speculative) {
+        if (turn < first_capture_turn) throw std::invalid_argument("Endpoint review turn must be positive");
+        auto review = std::make_shared<Review>(turn, session, speculative);
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->active) state_->active->cancellation.cancel();
+        state_->active = review;
+        if (state_->latest_started_turn > turn || (speculative && state_->next_capture_turn > turn)) review->cancellation.cancel();
+        return Guard(state_, std::move(review));
+    }
+
     std::shared_ptr<State> state_;
 };
 } // namespace qvac::conversation::app

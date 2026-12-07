@@ -13,6 +13,7 @@ using Setters = std::unordered_map<std::string, std::function<void(const std::st
 constexpr int maximum_asr_stream_milliseconds = 30000;
 constexpr int maximum_asr_language_gate_milliseconds = 20000;
 constexpr int minimum_interjection_output_chars = 32;
+constexpr int milliseconds_per_second = 1000;
 int integer(const std::string & value, int minimum, int maximum) {
     std::size_t parsed = 0;
     long number = 0;
@@ -194,7 +195,8 @@ Options parse_options(int argc, const char * const * argv) {
             try { setter->second(argv[i]); } catch (const std::exception & error) { throw std::invalid_argument(flag + ": " + error.what()); }
         }
     }
-    o.pipeline.max_utterance_seconds = o.capture.maximum_utterance_ms / 1000.0f;
+    o.pipeline.max_utterance_seconds = static_cast<float>(o.capture.maximum_utterance_ms) / milliseconds_per_second;
+    o.pipeline.max_utterance_samples = static_cast<std::size_t>(o.capture.maximum_utterance_ms) * input_sample_rate / milliseconds_per_second;
     o.pipeline.assistant_interruption = o.assistant_interruption && o.text.empty() && o.input_wav.empty();
     o.pipeline.runtime_context = runtime_host_context(o);
     validate_options(o);
