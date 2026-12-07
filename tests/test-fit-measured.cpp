@@ -33,13 +33,14 @@ static void expect_matches_probe(const char * label, const char * path,
         const common_fit_measurement & measurement) {
     std::vector<ggml_backend_dev_t> devs;
     uint32_t n_layer = 0;
+    uint32_t n_layer_skip = 0;
     uint32_t n_ctx_train = 0;
     uint32_t n_expert = 0;
     const common_device_memory_data_vec probe = common_get_device_memory_data(
-        path, &mparams, &cparams, devs, n_layer, n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
+        {path}, &mparams, &cparams, devs, n_layer, n_layer_skip, n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
 
     bool same = measurement.measured && measurement.memory.size() == probe.size() && measurement.devs == devs &&
-        measurement.n_layer == n_layer && measurement.n_ctx_train == n_ctx_train && measurement.n_expert == n_expert;
+        measurement.n_layer == n_layer && measurement.n_layer_skip == n_layer_skip && measurement.n_ctx_train == n_ctx_train && measurement.n_expert == n_expert;
     for (size_t i = 0; same && i < probe.size(); i++) {
         same = measurement.memory[i].total == probe[i].total && measurement.memory[i].model == probe[i].model &&
             measurement.memory[i].context == probe[i].context && measurement.memory[i].compute == probe[i].compute &&
@@ -68,7 +69,7 @@ static common_params_fit_status fit(const char * path, llama_model_params & mpar
     overrides[0] = { nullptr, nullptr };
     mparams.tensor_split          = split.data();
     mparams.tensor_buft_overrides = overrides.data();
-    return common_fit_params_measured(path, &mparams, &cparams, split.data(), overrides.data(), margins.data(),
+    return common_fit_params_measured({path}, &mparams, &cparams, split.data(), overrides.data(), margins.data(),
         0, nullptr, false, GGML_LOG_LEVEL_ERROR, &measurement);
 }
 

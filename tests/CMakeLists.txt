@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 llama_add_compile_flags()
 
 # Optional args:
@@ -159,7 +161,7 @@ if (NOT WIN32)
         NAME test-tokenizers-ggml-vocabs
         LABEL behavior
         WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        ARGS https://huggingface.co/ggml-org/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
+        ARGS https://huggingface.co/ggml-org-dev/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
     )
 endif()
 
@@ -245,6 +247,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+    target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-dflash-draft-vocab.cpp LABEL "main behavior")
     target_include_directories(test-dflash-draft-vocab PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-dflash-loader.cpp LABEL "main behavior")
@@ -294,8 +298,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build_and_test(test-kv-cells.cpp)
     target_include_directories(test-kv-cells PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    llama_build_and_test(test-kv-cache.cpp)
-    target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # test-kv-cache is registered above (LABEL behavior); it holds both upstream's and the fork's cases
 endif()
 
 llama_build(test-llama-archs.cpp)
@@ -330,7 +333,9 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
     llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
         ARGS --models "${FP8_MODEL_DIR}")
-    set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
+        ARGS --models "${FP8_MODEL_DIR}" --kv)
+    set_tests_properties(test-fp8-requantize test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-models)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
@@ -371,14 +376,16 @@ set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQ
 # is a threadpool barrier that needs all n_threads scheduled, so under external
 # CPU contention the wall time degrades superlinearly (measured: the save/load
 # sweep at 32 threads goes from 41 s idle to ~50 s per model with one competing
-# 32-thread load — >90 min for the sweep). The CI workflows export
-# LLAMA_ARG_THREADS=$(nproc); the explicit -t below overrides the env var.
+# 32-thread load — >90 min for the sweep). --models ignores -t and
+# LLAMA_ARG_THREADS: it runs min(hw/2, 4) models at once with (hw/2)/workers
+# threads each, so a 48-thread runner gets 4 x 6. TEST_ARG_HARDWARE_CONCURRENCY=8
+# pins that to 4 x 1.
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context
     LABEL "main behavior backend"
-    ARGS --models "${MODEL_DIR}" -t 4
+    ARGS --models "${MODEL_DIR}"
 )
 # abort on graph reallocations that the initial reserve should have covered
 # TIMEOUT is belt and braces for badly contended runners; the property also
@@ -386,7 +393,7 @@ llama_test(
 # workflow jobs.
 set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
-    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;TEST_ARG_HARDWARE_CONCURRENCY=8"
     TIMEOUT 3600
 )
 
@@ -398,11 +405,11 @@ llama_test(
     NAME test-llama-context-gdn-deferred
     LABEL "main behavior backend"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred"
-    ARGS --models "${MODEL_DIR}" -t 4 --test "rollback|replay|shared|swap|swap-rollback|deferred-mode"
+    ARGS --models "${MODEL_DIR}" --test "rollback|replay|shared|swap|swap-rollback|deferred-mode"
 )
 set_tests_properties(test-llama-context-gdn-deferred PROPERTIES
     FIXTURES_REQUIRED generate-models
-    ENVIRONMENT "LLAMA_GDN_DEFERRED=1;GGML_SCHED_DEBUG_REALLOC=1"
+    ENVIRONMENT "LLAMA_GDN_DEFERRED=1;GGML_SCHED_DEBUG_REALLOC=1;TEST_ARG_HARDWARE_CONCURRENCY=8"
     TIMEOUT 3600
 )
 
@@ -425,6 +432,12 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
+llama_test_cmd(python3
+    NAME test-kv-cache-scales
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
+)
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -444,15 +457,16 @@ llama_build_and_test(
 )
 
 if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
-    set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
+    set(MODEL_NAME "stories15M-q4_0.gguf")
     set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")
 else()
-    set(MODEL_NAME "tinyllamas/stories15M-be.Q4_0.gguf")
+    set(MODEL_NAME "stories15M-be.Q4_0.gguf")
     set(MODEL_HASH "SHA256=9aec857937849d976f30397e97eb1cabb53eb9dcb1ce4611ba8247fb5f44c65d")
 endif()
 set(MODEL_DEST "${CMAKE_BINARY_DIR}/${MODEL_NAME}")
 
 add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
+    -DREPO=ggml-org-dev/stories15M
     -DDEST=${MODEL_DEST}
     -DNAME=${MODEL_NAME}
     -DHASH=${MODEL_HASH}
@@ -613,14 +627,22 @@ endif()
 add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
-llama_build(test-backend-ops.cpp LINK ggml)
+llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_VULKAN)
-    # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve
-    llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -b Vulkan0 -o LOOP_CTRL)
+    # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
+    # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
+    llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -o LOOP_CTRL)
     set_tests_properties(test-vk-bf16-copy-fail PROPERTIES ENVIRONMENT "GGML_VK_FORCE_BF16_COPY_FAIL=1")
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+
+if (BUILD_SHARED_LIBS)
+    llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
+    target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
+else()
+    llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
+endif()
 
 llama_build_and_test(test-backend-memory.cpp LINK ggml)
 # a synthetic buffer type with a guard; needs the non-public ggml-backend-impl.h
@@ -802,6 +824,7 @@ endif()
 
 if (APPLE)
     llama_build(test-rset-release.cpp)
+    llama_build_and_test(test-host-buffer-release.cpp LINK ggml)
 endif()
 
 # Test sequence token-count memory API
@@ -840,14 +863,14 @@ if (LLAMA_MTMD)
     target_include_directories(test-clip-fa-cutoff PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
 
     # QVAC-23075: legacy projector alias resolution, which must stay gated on general.name.
-    # Resolution is inline in clip-impl.h, so this one links on every platform.
+    # Resolution is inline in mtmd-impl.h, so this one links on every platform.
     llama_build_and_test(test-clip-projector-alias.cpp LINK mtmd)
     target_include_directories(test-clip-projector-alias PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
 
     if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
-        # Same reason as the llama tests above, and as the note at clip.h's
-        # clip_fa_effective_min_kv: these reach mtmd_calc_idefics3_sizing, clip_init and
-        # clip_log_set_callback, which carry no MTMD_API decoration and so are not exported
+        # Same reason as the llama tests above, and as the note at mtmd-subcontext.h's
+        # mtmd_fa_effective_min_kv: these reach mtmd_calc_idefics3_sizing and mtmd_model_load,
+        # which carry no MTMD_API decoration and so are not exported
         # across the Windows mtmd.dll boundary. They still run on every other platform, and on
         # Windows itself in a static build.
 

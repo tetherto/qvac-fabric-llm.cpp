@@ -469,12 +469,6 @@ struct llama_model * llama_model_init_from_user(
                           params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
     return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, /*has_load_input*/ false, ml, /*file*/ nullptr, params);
 }
-// deprecated
-struct llama_model * llama_load_model_from_file(
-        const char * path_model,
-        struct llama_model_params params) {
-    return llama_model_load_from_file(path_model, params);
-}
 
 struct llama_model * llama_model_load_from_file(
         const char * path_model,

@@ -104,7 +104,7 @@ struct common_fit_probe_detail {
 
 // a model probed next to the measured one, its context passed as the measured context's ctx_other
 struct common_fit_probe_other {
-    const char * path_model;
+    const std::vector<std::string> & paths_model;
     const llama_model_params * mparams;
     const llama_context_params * cparams;
 };
@@ -116,11 +116,12 @@ struct common_fit_extra_state {
 };
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
@@ -137,7 +138,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         mparams_other.no_alloc  = true;
         mparams_other.load_mode = LLAMA_LOAD_MODE_NONE;
 
-        model_other_owner.reset(llama_model_load_from_file(other->path_model, mparams_other));
+        model_other_owner.reset(common_model_load(other->paths_model, mparams_other));
         if (!model_other_owner) {
             throw std::runtime_error("failed to load the model to borrow from");
         }
@@ -154,7 +155,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model_ptr model_owner(llama_model_load_from_file(path_model, mparams_copy));
+    llama_model_ptr model_owner(common_model_load(paths_model, mparams_copy));
     llama_model * model = model_owner.get();
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
@@ -271,6 +272,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     if (mparams->load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model);
     }
+    // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
+    hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
 
@@ -280,7 +283,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 }
 
 std::vector<common_memory_breakdown_row> common_fit_measure(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
         uint32_t * n_ctx_train,
@@ -292,7 +295,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model_ptr model(llama_model_load_from_file(path_model, mparams_copy));
+    llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (!model) {
         throw std::runtime_error("failed to load model");
     }
@@ -314,7 +317,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
 
 common_memory_reports common_measure_memory(common_params & params) {
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
-    const char * path_model = params.model.path.c_str();
+    const std::vector<std::string> paths_model = params.model.get_paths();
 
     common_memory_reports res;
 
@@ -326,7 +329,7 @@ common_memory_reports common_measure_memory(common_params & params) {
         auto mparams_fit = mparams;
         auto cparams_fit = cparams;
         common_fit_apply(params, mparams_fit, cparams_fit);
-        res.info_max = common_fit_measure(path_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
+        res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
     }
 
     // min: the smallest context --fit may pick (--fit only changes n_ctx when it is 0)
@@ -344,7 +347,7 @@ common_memory_reports common_measure_memory(common_params & params) {
         res.info_min  = res.info_max;
     } else {
         cparams.n_ctx = n_ctx_min;
-        res.info_min  = common_fit_measure(path_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
+        res.info_min  = common_fit_measure(paths_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
     }
 
     return res;
@@ -368,28 +371,30 @@ static common_device_memory_data_vec common_device_memory_data_from(
 }
 
 common_device_memory_data_vec common_get_device_memory_data(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level) {
     common_fit_probe_detail detail;
     auto rows = common_get_device_memory_data_impl(
-        path_model, mparams, cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, nullptr, &detail);
+        paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, nullptr, &detail);
     return common_device_memory_data_from(rows, detail);
 }
 
 // a draft that cannot create its context alone is measured again next to a probe of the main model, as the load creates it
 static std::vector<llama_device_memory_data> common_get_extra_device_memory_data_impl(
         const common_fit_extra_model & extra,
-        const char * path_main,
+        const std::vector<std::string> & paths_main,
         const llama_model_params * mparams_main,
         const llama_context_params * cparams_main,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
@@ -399,7 +404,7 @@ static std::vector<llama_device_memory_data> common_get_extra_device_memory_data
     if (!state.borrows) {
         try {
             return common_get_device_memory_data_impl(
-                extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level,
+                extra.paths_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level,
                 nullptr, detail);
         } catch (const common_params_fit_exception & e) {
             // an MTP context on the main model's weights never borrows through ctx_other
@@ -409,10 +414,10 @@ static std::vector<llama_device_memory_data> common_get_extra_device_memory_data
             error_alone = e.what();
         }
     }
-    const common_fit_probe_other main = { path_main, mparams_main, cparams_main };
+    const common_fit_probe_other main = { paths_main, mparams_main, cparams_main };
     try {
         auto ret = common_get_device_memory_data_impl(
-            extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, &main,
+            extra.paths_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, &main,
             detail);
         state.borrows = true;
         return ret;
@@ -427,11 +432,12 @@ static std::vector<llama_device_memory_data> common_get_extra_device_memory_data
 
 common_device_memory_data_vec common_get_extra_device_memory_data(
         const common_fit_extra_model * extra,
-        const char * path_main,
+        const std::vector<std::string> & paths_main,
         const llama_model_params * mparams_main,
         const llama_context_params * cparams_main,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level) {
@@ -439,12 +445,12 @@ common_device_memory_data_vec common_get_extra_device_memory_data(
     // as the fit: the extra model follows the context of the main model
     llama_context_params cparams_extra = *extra->cparams;
     cparams_extra.n_ctx = cparams_main->n_ctx;
-    const common_fit_extra_model extra_copy = { extra->path_model, extra->mparams, &cparams_extra, extra->shares_model };
+    const common_fit_extra_model extra_copy = { extra->paths_model, extra->mparams, &cparams_extra, extra->shares_model };
 
     common_fit_extra_state state;
     common_fit_probe_detail detail;
     auto rows = common_get_extra_device_memory_data_impl(
-        extra_copy, path_main, mparams_main, cparams_main, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, state,
+        extra_copy, paths_main, mparams_main, cparams_main, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, state,
         &detail);
     common_device_memory_data_vec ret = common_device_memory_data_from(rows, detail);
     if (extra->shares_model) {
@@ -589,7 +595,7 @@ bool common_fit_auto_prefetch_weights(
 }
 
 static void common_params_fit_impl(
-        const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
+        const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, bool prefetch_weights_auto, enum ggml_log_level log_level, bool moe_cache_auto_explicit,
         common_fit_measurement * measurement, common_fit_extra_state & extra_state) {
@@ -602,6 +608,7 @@ static void common_params_fit_impl(
 
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
+    uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
 
@@ -625,6 +632,7 @@ static void common_params_fit_impl(
         if (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx) {
             std::vector<ggml_backend_dev_t> devs_extra;
             uint32_t ngl_extra = 0;
+            uint32_t nsk_extra = 0;
             uint32_t nct_extra = 0;
             uint32_t nex_extra = 0;
 
@@ -639,7 +647,7 @@ static void common_params_fit_impl(
             detail_extra.view_overlap.assign(devs.size(), 0);
             try {
                 measured = common_get_extra_device_memory_data_impl(
-                    *extra, path_model, mparams, cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level,
+                    *extra, paths_model, mparams, cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
                     extra_state, &measured_detail);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
@@ -690,7 +698,7 @@ static void common_params_fit_impl(
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
     common_fit_probe_detail detail_full;
     dmds_t dmds_full = common_get_device_memory_data_impl(
-        path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_full);
+        paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_full);
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -704,7 +712,7 @@ static void common_params_fit_impl(
             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                 __func__, n_ctx_max, n_streams);
             dmds_full = common_get_device_memory_data_impl(
-                path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_full);
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_full);
         }
     }
     const dmds_t                  dmds_main   = dmds_full;
@@ -716,12 +724,13 @@ static void common_params_fit_impl(
         if (measurement == nullptr) {
             return;
         }
-        measurement->measured    = true;
-        measurement->memory      = common_device_memory_data_from(dmds_main, detail_main);
-        measurement->devs        = devs;
-        measurement->n_layer     = hp_ngl;
-        measurement->n_ctx_train = hp_nct;
-        measurement->n_expert    = hp_nex;
+        measurement->measured     = true;
+        measurement->memory       = common_device_memory_data_from(dmds_main, detail_main);
+        measurement->devs         = devs;
+        measurement->n_layer      = hp_ngl;
+        measurement->n_layer_skip = hp_nsk;
+        measurement->n_ctx_train  = hp_nct;
+        measurement->n_expert     = hp_nex;
     };
 
     const size_t nd = devs.size(); // number of devices
@@ -911,7 +920,7 @@ static void common_params_fit_impl(
             cparams->n_ctx = 0;
         }
         common_params_fit_impl(
-            path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, false, log_level, moe_cache_auto_explicit,
+            paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, false, log_level, moe_cache_auto_explicit,
             measurement, extra_state);
         if (mparams->n_gpu_layers == default_mparams.n_gpu_layers) {
             cparams->prefetch_weights = false;
@@ -977,7 +986,7 @@ static void common_params_fit_impl(
                     cparams->n_ctx = n_ctx_min_total;
                     common_fit_probe_detail detail_min_ctx;
                     dmds_t dmds_min_ctx = common_get_device_memory_data_impl(
-                        path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_min_ctx);
+                        paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_min_ctx);
                     add_extra_memory(dmds_min_ctx, &detail_min_ctx);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = host_resident(dmds_min_ctx.back(), detail_min_ctx);
@@ -1152,6 +1161,20 @@ static void common_params_fit_impl(
         assert(uint32_t(mparams.n_gpu_layers) <= hp_ngl + 1);
         uint32_t il0 = hp_ngl + 1 - mparams.n_gpu_layers; // start index for tensor buft overrides
 
+        // the skipped NextN layers come right before the output layer, put them on the same device as the output layer
+        // so that the layers assigned by the model loader match the layers above
+        if (hp_nsk > 0 && mparams.n_gpu_layers > 0) {
+            mparams.n_gpu_layers += hp_nsk;
+            if (nd > 1) {
+                // the last devices have no layers if not even the output layer fits
+                size_t id_last = nd - 1;
+                while (ngl_per_device[id_last].n_layer == 0) {
+                    id_last--;
+                }
+                tensor_split[id_last] += hp_nsk;
+            }
+        }
+
         mparams.tensor_split = tensor_split;
 
         size_t itbo = 0;
@@ -1210,7 +1233,7 @@ static void common_params_fit_impl(
 
         common_fit_probe_detail detail_nl;
         dmds_t dmd_nl = common_get_device_memory_data_impl(
-            path_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_nl);
+            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_nl);
         add_extra_memory(dmd_nl, &detail_nl);
         last_measured = { ngl_per_device, overflow_bufts, dmd_nl, detail_nl };
 
@@ -1241,7 +1264,7 @@ static void common_params_fit_impl(
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         add_extra_memory(dmds_cpu_moe);
 
         if (auto_moe_cache) {
@@ -1275,7 +1298,7 @@ static void common_params_fit_impl(
     if (auto_moe_cache_size > 0) {
         cparams->moe_cache_size = auto_moe_cache_size;
         common_params_fit_impl(
-            path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+            paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
             measurement, extra_state);
         return;
     }
@@ -1315,7 +1338,7 @@ static void common_params_fit_impl(
         if (!last_measured.same_as(ngl_per_device, overflow_bufts)) {
             common_fit_probe_detail detail_placed;
             dmds_t dmds_placed = common_get_device_memory_data_impl(
-                path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, nullptr, &detail_placed);
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_placed);
             add_extra_memory(dmds_placed, &detail_placed);
             last_measured = { ngl_per_device, overflow_bufts, dmds_placed, detail_placed };
         }
@@ -1553,7 +1576,7 @@ static void common_params_fit_impl(
 }
 
 static enum common_params_fit_status common_fit_params_with_measurement(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
         float * tensor_split,
@@ -1592,7 +1615,7 @@ static enum common_params_fit_status common_fit_params_with_measurement(
     try {
         common_fit_extra_state extra_state;
         common_params_fit_impl(
-            path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+            paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
             measurement, extra_state);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
@@ -1618,7 +1641,7 @@ static enum common_params_fit_status common_fit_params_with_measurement(
 }
 
 enum common_params_fit_status common_fit_params(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
         float * tensor_split,
@@ -1630,12 +1653,12 @@ enum common_params_fit_status common_fit_params(
         ggml_log_level log_level,
         bool moe_cache_auto_explicit) {
     return common_fit_params_with_measurement(
-        path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+        paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
         nullptr);
 }
 
 enum common_params_fit_status common_fit_params_measured(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
         float * tensor_split,
@@ -1650,7 +1673,7 @@ enum common_params_fit_status common_fit_params_measured(
     GGML_ASSERT(measurement != nullptr);
     *measurement = {};
     const common_params_fit_status status = common_fit_params_with_measurement(
-        path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+        paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
         measurement);
     // a failed fit restores the caller's parameters, so the fit's own probes do not describe them
     if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
@@ -1661,7 +1684,8 @@ enum common_params_fit_status common_fit_params_measured(
     }
     try {
         measurement->memory = common_get_device_memory_data(
-            path_model, mparams, cparams, measurement->devs, measurement->n_layer, measurement->n_ctx_train, measurement->n_expert, log_level);
+            paths_model, mparams, cparams, measurement->devs, measurement->n_layer, measurement->n_layer_skip,
+            measurement->n_ctx_train, measurement->n_expert, log_level);
         measurement->measured = true;
     } catch (const std::exception & e) {
         LOG_WRN("%s: failed to measure the fitted params: %s\n", __func__, e.what());
@@ -1866,15 +1890,16 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
 }
 
 void common_fit_print(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams) {
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
+    uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
 
-    auto dmd = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+    auto dmd = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
     GGML_ASSERT(dmd.size() == devs.size() + 1);
 
     for (size_t id = 0; id < devs.size(); id++) {

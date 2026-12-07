@@ -16,8 +16,8 @@ if (LLAMA_COREML OR LLAMA_COREML_FFN)
 endif()
 
 ### llama.cpp version
-set(LLAMA_VERSION_MAJOR 0)
-set(LLAMA_VERSION_MINOR 8)
+set(LLAMA_VERSION_MAJOR 1)
+set(LLAMA_VERSION_MINOR 0)
 set(LLAMA_VERSION_PATCH 0)
 set(LLAMA_VERSION_BASE "${LLAMA_VERSION_MAJOR}.${LLAMA_VERSION_MINOR}.${LLAMA_VERSION_PATCH}")
 
@@ -63,6 +63,7 @@ endif()
 
 option(LLAMA_USE_SYSTEM_GGML "Use system libggml" OFF)
 option(BUILD_LLAMA "Build, install LLAMA package artifacts as well." ON)
+option(FABRIC_BUILD_DIFFUSION "fabric: build the diffusion engine against Fabric ggml" OFF)
 option(FABRIC_BUILD_SPEECH "fabric: build the speech engines (engines/speech/) against the in-tree ggml" OFF)
 set(FABRIC_SPEECH_COREML_OPTIONS WHISPER_COREML PARAKEET_COREML TTS_CPP_COREML AUDIOGEN_COREML AUDIOGEN_MINIMAX_COREML)
 
@@ -84,6 +85,9 @@ macro(fabric_enable_objc_before_ggml_for_speech_coreml)
 endmacro()
 
 fabric_enable_objc_before_ggml_for_speech_coreml()
+if (APPLE AND FABRIC_BUILD_DIFFUSION AND SD_COREML)
+    enable_language(OBJC OBJCXX)
+endif()
 
 option(LLAMA_WASM_MEM64 "llama: use 64-bit memory in WASM builds" ON)
 
@@ -262,8 +266,18 @@ endif()
 if (NOT TARGET ggml AND NOT LLAMA_USE_SYSTEM_GGML)
     set(GGML_BUILD_NUMBER ${LLAMA_BUILD_NUMBER})
     set(GGML_BUILD_COMMIT ${LLAMA_BUILD_COMMIT})
+    if (FABRIC_BUILD_DIFFUSION AND NOT DEFINED GGML_MAX_NAME)
+        set(GGML_MAX_NAME 160)
+    endif()
     add_subdirectory(ggml)
     # ... otherwise assume ggml is added by a parent CMakeLists.txt
+endif()
+
+if (FABRIC_BUILD_DIFFUSION)
+    if (SD_BUILD_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/diffusion)
 endif()
 
 if (FABRIC_BUILD_SPEECH)

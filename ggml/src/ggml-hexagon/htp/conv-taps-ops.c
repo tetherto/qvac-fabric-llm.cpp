@@ -105,7 +105,7 @@ static inline void vec_dot_f16_f32_uu_4x2_residual(const uint32_t n, float * s0,
     vec_store_f32_residual(s1 + 2, 2, hvx_vec_reduce_sum_f32x2(sum21, sum31), z1 ? z1 + 2 : NULL, tr);
 }
 
-static void hvx_conv_taps_thread(unsigned int nth, unsigned int ith, void * data) {
+static void hvx_conv_taps_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_ops_context * octx = data;
     const struct htp_conv_taps_params * p = (const struct htp_conv_taps_params *) octx->kernel_params;
     const struct htp_tensor * w = octx->src[0];
@@ -115,7 +115,7 @@ static void hvx_conv_taps_thread(unsigned int nth, unsigned int ith, void * data
     const uint32_t rows = dst->ne[1];
     const uint32_t blocks = 1 + (rows - 1) / p->tile_rows;
     float * tile = (float *) (octx->ctx->vtcm_base + (size_t) ith * p->worker_bytes);
-    struct htp_thread_trace * tr = &octx->ctx->trace[ith];
+    struct htp_thread_trace * tr = th->trace;
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, 0);
     for (uint32_t block = ith; block < blocks; block += nth) {
         const uint32_t first = block * p->tile_rows;
@@ -156,9 +156,9 @@ int op_conv_taps_f32(struct htp_ops_context * octx) {
     const struct htp_tensor * w = octx->src[0];
     const struct htp_tensor * x = octx->src[1];
     const struct htp_tensor * d = octx->dst;
-    const int status = htp_conv_taps_validate(w, x, d, p, octx->n_threads, octx->ctx->vtcm_size);
+    const int status = htp_conv_taps_validate(w, x, d, p, octx->n_hvx, octx->ctx->vtcm_size);
     if (status != HTP_STATUS_OK) return status;
-    if (!work_queue_run(octx->ctx->work_queue, hvx_conv_taps_thread, octx, octx->n_threads)) {
+    if (!work_queue_run(octx->ctx->hvx_queue, hvx_conv_taps_thread, octx, octx->n_hvx)) {
         return HTP_STATUS_NO_SUPPORT;
     }
     return HTP_STATUS_OK;

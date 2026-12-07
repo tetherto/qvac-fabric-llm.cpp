@@ -1,5 +1,6 @@
 #include "xdna-pfx-row.h"
 
+#include "ggml-impl.h"
 #include "ggml.h"
 #include "xdna-pgemm-path.h"
 #include "xdna-prof.h"
@@ -147,7 +148,7 @@ rope_consts rope_consts_of(const xdna_pfx_row_rope & rp) {
     rope_consts rc;
     rc.rp          = rp;
     rc.theta_scale = powf(rp.freq_base, -2.0f / (float) rp.n_dims);
-    ggml_rope_yarn_corr_dims(rp.n_dims, rp.n_ctx_orig, rp.freq_base, rp.beta_fast, rp.beta_slow, rc.corr);
+    ggml_rope_yarn_corr_dims(rp.n_dims, rp.n_ctx_orig, rp.freq_base, rp.beta_fast, rp.beta_slow, rp.truncate, rc.corr);
     return rc;
 }
 
@@ -586,7 +587,7 @@ bool job_ok(const xdna_pfx_row_job & job) {
 bool rope_equal(const xdna_pfx_row_rope & a, const xdna_pfx_row_rope & b) {
     return a.n_dims == b.n_dims && a.n_ctx_orig == b.n_ctx_orig && a.freq_base == b.freq_base &&
            a.freq_scale == b.freq_scale && a.ext_factor == b.ext_factor && a.attn_factor == b.attn_factor &&
-           a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
+           a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow && a.truncate == b.truncate;
 }
 
 bool tables_hold(const xdna_pfx_row_tables & t, const xdna_pfx_row_job & job) {
