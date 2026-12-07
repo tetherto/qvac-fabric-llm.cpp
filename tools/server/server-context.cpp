@@ -308,6 +308,7 @@ struct server_slot {
 
     // tree draft: the parent of each token of spec_draft (an index into it, -1: the sampled token), empty for a chain
     std::vector<int32_t> spec_draft_parents;
+    std::vector<float>   spec_draft_est; // the estimate that the target accepts each tree token's path
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -3870,8 +3871,25 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // LLAMA_SPEC_TREE=1: a lone greedy slot drafts a tree (the tree verify graph holds one sequence)
+        static const bool spec_tree = getenv("LLAMA_SPEC_TREE") && atoi(getenv("LLAMA_SPEC_TREE")) != 0;
+        server_slot * tree_slot = nullptr;
+        if (spec && spec_tree) {
+            int32_t n_active = 0;
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_IDLE) {
+                    n_active++;
+                    tree_slot = slot.state == SLOT_STATE_GENERATING && !slot.use_spec_rejection() ? &slot : nullptr;
+                }
+            }
+            if (n_active != 1) {
+                tree_slot = nullptr;
+            }
+        }
+
         // --spec-draft-n-auto: one draft length for all generating slots
         int32_t n_draft_cap = -1;
+        bool    spec_n_auto_timed = false;
         spec_n_auto_rows = 0;
         if (spec && params_base.speculative.draft.n_auto) {
             if (!spec_n_auto.ready()) {
@@ -3887,7 +3905,11 @@ private:
                 timed = timed && (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING);
             }
 
-            if (!seqs.empty()) {
+            if (!seqs.empty() && tree_slot) {
+                // a tree's draft takes the whole block, and the step keeps the nodes worth their time once it is drafted
+                spec_n_auto_timed = timed;
+                spec_n_auto_gen   = 1;
+            } else if (!seqs.empty()) {
                 n_draft_cap      = spec_n_auto.pick(seqs);
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
                 spec_n_auto_gen  = (int32_t) seqs.size();
@@ -3969,8 +3991,10 @@ private:
 
                         // greedy only: the tree accept walk below takes the target's argmax at each node
                         slot.spec_draft_parents.clear();
-                        if (!spec_reject) {
+                        slot.spec_draft_est.clear();
+                        if (&slot == tree_slot) {
                             common_speculative_get_draft_params(spec.get(), slot.id).result_parents = &slot.spec_draft_parents;
+                            common_speculative_get_draft_params(spec.get(), slot.id).result_est     = &slot.spec_draft_est;
                         }
 
                         drafting.push_back(&slot);
@@ -3979,24 +4003,74 @@ private:
             }
         });
 
-        // tree verify graphs hold one sequence: trees only while a single slot is active, chains otherwise
-        if (!drafting.empty()) {
-            int32_t n_active = 0;
-            for (const auto & slot : slots) {
-                n_active += slot.state != SLOT_STATE_IDLE;
-            }
-            if (n_active > 1) {
-                for (server_slot * slot : drafting) {
-                    common_speculative_get_draft_params(spec.get(), slot->id).result_parents = nullptr;
-                }
-            }
-        }
-
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+        }
+
+        // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at
+        // most its parent's) with the most expected tokens per second, (1 + their estimates) / T(k + 1 rows), from the
+        // step times of n-auto. A k not yet timed is tried first, as n-auto does
+        if (tree_slot && params_base.speculative.draft.n_auto && spec_n_auto.ready()) {
+            auto & slot = *tree_slot;
+            const int32_t n = (int32_t) slot.spec_draft_parents.size();
+            if (n > 0 && slot.spec_draft_est.size() == (size_t) n && slot.spec_draft.size() == (size_t) n) {
+                std::vector<int32_t> order(n);
+                for (int32_t i = 0; i < n; ++i) {
+                    order[i] = i;
+                }
+                std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
+
+                int32_t k_best = -1;
+                for (int32_t k = 0; k <= n && k_best < 0; ++k) {
+                    if (spec_n_auto.allowed(k) && spec_n_auto.t_meas_gk(1, k) <= 0.0) {
+                        k_best = k;
+                    }
+                }
+                if (k_best < 0) {
+                    double r_best = -1.0;
+                    double e      = 1.0;
+                    for (int32_t k = 0; k <= n; ++k) {
+                        if (k > 0) {
+                            e += slot.spec_draft_est[order[k - 1]];
+                        }
+                        const double t = spec_n_auto.t_est_gk(1, k);
+                        if (spec_n_auto.allowed(k) && t > 0.0 && e / t > r_best) {
+                            r_best = e / t;
+                            k_best = k;
+                        }
+                    }
+                }
+                k_best = std::max(k_best, 0);
+
+                if (k_best < n) {
+                    std::vector<char> keep(n, 0);
+                    for (int32_t i = 0; i < k_best; ++i) {
+                        keep[order[i]] = 1;
+                    }
+                    std::vector<int32_t> new_idx(n, -1);
+                    llama_tokens         draft;
+                    std::vector<int32_t> parents;
+                    std::vector<float>   est;
+                    for (int32_t i = 0; i < n; ++i) {
+                        if (!keep[i]) {
+                            continue;
+                        }
+                        const int32_t p = slot.spec_draft_parents[i];
+                        GGML_ASSERT(p < 0 || keep[p]);
+                        new_idx[i] = (int32_t) draft.size();
+                        draft  .push_back(slot.spec_draft[i]);
+                        parents.push_back(p < 0 ? -1 : new_idx[p]);
+                        est    .push_back(slot.spec_draft_est[i]);
+                    }
+                    slot.spec_draft         = std::move(draft);
+                    slot.spec_draft_parents = std::move(parents);
+                    slot.spec_draft_est     = std::move(est);
+                }
+                spec_n_auto_rows = spec_n_auto_timed ? k_best + 1 : 0;
+            }
         }
 
         // make checkpoints if needed
