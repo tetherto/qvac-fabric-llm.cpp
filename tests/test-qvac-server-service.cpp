@@ -63,6 +63,7 @@ int main(int argc, char ** argv) try {
     run(first, 24);
     require(first.status == 0, first.error);
     require(!first.text.empty() && first.stats.generated_tokens > 0, "empty generation or missing usage");
+    require(first.stats.tokens_per_second > 0 && first.stats.prompt_tokens_per_second > 0, "missing server timing metrics");
     result repeat{server.get(), 2, false};
     require(qvac_fabric_server_job_begin(server.get(), repeat.id, error, sizeof(error)) == 0, error);
     run(repeat, 24);
