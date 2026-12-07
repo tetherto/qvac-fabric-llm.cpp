@@ -1,6 +1,7 @@
 #include "ggml-vulkan-common.h"
 #include "ggml-vulkan-capacity.h"
 #include "ggml-vulkan-q8-wmma.h"
+#include "ggml-vulkan-cover-check.h"
 
 #ifdef __APPLE__
 #include <pthread.h>
@@ -23937,6 +23938,124 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     UNUSED(backend);
 }
 
+// the fused patterns that could hold a node, from its ops and the block finders alone, whatever is scheduled; each
+// in_*_pattern search in graph_optimize returns false on a clear bit, so a search and its cover change together
+enum vk_pattern_cover : uint8_t {
+    VK_COVER_QSA         = 1 << 0,
+    VK_COVER_SITU        = 1 << 1,
+    VK_COVER_SHORT_CONV  = 1 << 2,
+    VK_COVER_CONTROL_MIX = 1 << 3,
+    VK_COVER_DEPTH_MIX   = 1 << 4,
+    VK_COVER_L2_CLIP     = 1 << 5,
+    VK_COVER_LOOP_CTRL   = 1 << 6,
+};
+
+static bool ggml_vk_ops_at(const struct ggml_cgraph * graph, int start, const std::initializer_list<ggml_op> & ops) {
+    if (start + (int) ops.size() > graph->n_nodes) {
+        return false;
+    }
+    for (size_t k = 0; k < ops.size(); ++k) {
+        if (graph->nodes[start + k]->op != ops.begin()[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_vk_mark_cover(std::vector<uint8_t> & cover, int start, int len, uint8_t bit) {
+    const int end = std::min(start + len, (int) cover.size());
+    for (int k = start; k < end; ++k) {
+        cover[k] |= bit;
+    }
+}
+
+static void ggml_vk_cover_fixed_patterns(const struct ggml_cgraph * graph, int start, std::vector<uint8_t> & cover) {
+    if (ggml_vk_ops_at(graph, start, topk_qsa_pattern)) {
+        ggml_vk_mark_cover(cover, start, (int) topk_qsa_pattern.size(), VK_COVER_QSA);
+    }
+    if (ggml_vk_ops_at(graph, start, situ_pattern)) {
+        ggml_vk_mark_cover(cover, start, (int) situ_pattern.size(), VK_COVER_SITU);
+    }
+    if (ggml_vk_ops_at(graph, start, short_conv_pattern)) {
+        ggml_vk_mark_cover(cover, start, (int) short_conv_pattern.size(), VK_COVER_SHORT_CONV);
+    }
+    if (ggml_vk_ops_at(graph, start, control_mix_pattern) || ggml_vk_ops_at(graph, start, control_mix_built_pattern)) {
+        ggml_vk_mark_cover(cover, start, (int) control_mix_built_pattern.size(), VK_COVER_CONTROL_MIX);
+    }
+    if (graph->nodes[start]->op == GGML_OP_CONCAT) {
+        ggml_vk_mark_cover(cover, start, loop_ctrl_nodes, VK_COVER_LOOP_CTRL);
+    }
+}
+
+// a depth mix core, after at most two head nodes, opens with the REPEAT or the scores op
+static bool ggml_vk_depth_mix_may_start(const struct ggml_cgraph * graph, int start) {
+    const int core = start + ggml_vk_depth_mix_head_nodes(graph, start);
+    if (core >= graph->n_nodes) {
+        return false;
+    }
+    const ggml_op op = graph->nodes[core]->op;
+    return op == depth_mix_pattern.begin()[0] || op == depth_mix_pattern.begin()[1];
+}
+
+// an L2 clip opens with its L2_NORM or with the weight MUL right before it
+static bool ggml_vk_l2_clip_may_start(const struct ggml_cgraph * graph, int start) {
+    const ggml_op op = graph->nodes[start]->op;
+    return op == GGML_OP_L2_NORM ||
+           (op == GGML_OP_MUL && start + 1 < graph->n_nodes && graph->nodes[start + 1]->op == GGML_OP_L2_NORM);
+}
+
+// also fills the depth mix and L2 clip block sizes that graph_optimize memoizes per start
+static std::vector<uint8_t> ggml_vk_pattern_cover(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph,
+                                                  std::vector<int> & depth_mix_len, std::vector<int> & l2_clip_len) {
+    std::vector<uint8_t> cover(graph->n_nodes, 0);
+    for (int start = 0; start < graph->n_nodes; ++start) {
+        ggml_vk_cover_fixed_patterns(graph, start, cover);
+        depth_mix_len[start] = ggml_vk_depth_mix_may_start(graph, start) ? ggml_vk_depth_mix_block(ctx, graph, start).n_nodes : 0;
+        ggml_vk_mark_cover(cover, start, depth_mix_len[start], VK_COVER_DEPTH_MIX);
+        l2_clip_len[start] = ggml_vk_l2_clip_may_start(graph, start) ? ggml_vk_l2_clip_block(ctx, graph, start).n_nodes : 0;
+        ggml_vk_mark_cover(cover, start, l2_clip_len[start], VK_COVER_L2_CLIP);
+    }
+    return cover;
+}
+
+static constexpr uint64_t VK_TENSOR_SET_HASH_MUL       = 0x9E3779B97F4A7C15ull;
+static constexpr int      VK_TENSOR_SET_MIN_BITS       = 4;
+static constexpr size_t   VK_TENSOR_SET_SLOTS_PER_NODE = 2;
+
+// log2 of the slot count that keeps a set of n tensors at most half full
+static int ggml_vk_tensor_set_bits(int n) {
+    int bits = VK_TENSOR_SET_MIN_BITS;
+    while ((size_t) 1 << bits < VK_TENSOR_SET_SLOTS_PER_NODE * (size_t) n) {
+        bits++;
+    }
+    return bits;
+}
+
+// the nodes already in the new order; sized once per graph, so an insert never allocates
+struct vk_tensor_set {
+    std::vector<const ggml_tensor *> slots;
+    int                              shift;
+
+    explicit vk_tensor_set(int n_nodes) {
+        const int bits = ggml_vk_tensor_set_bits(n_nodes);
+        slots.assign((size_t) 1 << bits, nullptr);
+        shift = std::numeric_limits<uint64_t>::digits - bits;
+    }
+
+    size_t slot_of(const ggml_tensor * t) const {
+        const size_t mask = slots.size() - 1;
+        size_t i = (size_t) (((uint64_t) ggml_hash(t) * VK_TENSOR_SET_HASH_MUL) >> shift);
+        while (slots[i] != nullptr && slots[i] != t) {
+            i = (i + 1) & mask;
+        }
+        return i;
+    }
+
+    void insert(const ggml_tensor * t) { slots[slot_of(t)] = t; }
+
+    bool contains(const ggml_tensor * t) const { return slots[slot_of(t)] == t; }
+};
+
 void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
 {
     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
@@ -24099,7 +24218,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     find_short_conv_state_candidates();
     validate_short_conv_state_blocks();
     defer_short_conv_state_heads();
-    std::set<ggml_tensor *> used_node_set;
+    vk_tensor_set used_node_set(graph->n_nodes);
 
     int first_unused = 0;
 
@@ -24118,9 +24237,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     std::vector<int> depth_mix_len(graph->n_nodes, -1);
     std::vector<int> l2_clip_len(graph->n_nodes, -1);
     std::vector<int> loop_ctrl_ok(graph->n_nodes, -1);
+    const std::vector<uint8_t> pattern_cover = VK_CHECKABLE_COVER(ggml_vk_pattern_cover(ctx, graph, depth_mix_len, l2_clip_len), depth_mix_len, l2_clip_len);
 
+    std::vector<int> current_set;
     while (first_unused < graph->n_nodes) {
-        std::vector<int> current_set;
+        current_set.clear();
 
         // Check for fusion patterns and avoid reordering them
         auto const &match_pattern = [&](const std::initializer_list<ggml_op> &pattern, int start) -> bool {
@@ -24159,28 +24280,34 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         };
 
         // the sigmoid, the up view and the up branch do not depend on the gate chain; neither pass may pull them out
-        auto const &in_situ_pattern = [&](int n) -> bool {
+        auto const &in_situ_pattern = VK_COUNTED_SEARCH(VK_COVER_SITU, [&](int n) -> bool {
+            if (!(pattern_cover[n] & VK_COVER_SITU)) {
+                return false;
+            }
             for (int o = 0; o < (int) situ_pattern.size(); ++o) {
                 if (n - o >= 0 && is_situ_block(n - o)) {
                     return true;
                 }
             }
             return false;
-        };
+        });
 
         auto const &is_short_conv_block = [&](int start) -> bool {
             return match_pattern(short_conv_pattern, start) && ggml_vk_short_conv_shape_ok(graph, start);
         };
 
         // the reshape view between the conv and its ADD must not be pulled out either
-        auto const &in_short_conv_pattern = [&](int n) -> bool {
+        auto const &in_short_conv_pattern = VK_COUNTED_SEARCH(VK_COVER_SHORT_CONV, [&](int n) -> bool {
+            if (!(pattern_cover[n] & VK_COVER_SHORT_CONV)) {
+                return false;
+            }
             for (int o = 0; o < (int) short_conv_pattern.size(); ++o) {
                 if (n - o >= 0 && is_short_conv_block(n - o)) {
                     return true;
                 }
             }
             return false;
-        };
+        });
 
         // the gain mat-vec between the two halves of a controller mix as built
         static constexpr int CONTROL_MIX_GAIN_MM = 3;
@@ -24222,7 +24349,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         };
 
         // the six nodes of a controller mix block; the lookahead and the view pass must not pull them out
-        auto const &in_control_mix_pattern = [&](int n) -> bool {
+        auto const &in_control_mix_pattern = VK_COUNTED_SEARCH(VK_COVER_CONTROL_MIX, [&](int n) -> bool {
+            if (!(pattern_cover[n] & VK_COVER_CONTROL_MIX)) {
+                return false;
+            }
             int idx[CONTROL_MIX_NODES];
             for (int o = 0; o < (int) control_mix_built_pattern.size(); ++o) {
                 if (n - o >= 0 && control_mix_block(n - o, idx) && std::find(idx, idx + CONTROL_MIX_NODES, n) != idx + CONTROL_MIX_NODES) {
@@ -24230,7 +24360,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
             }
             return false;
-        };
+        });
 
         // the node count of a depth mix block at start, gated on the fusion's own predicate, or 0
         auto const &depth_mix_block = [&](int start) -> int {
@@ -24248,14 +24378,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 
         // the REPEAT reads only the queries, the TRANSPOSE only the states, and a CONCAT of old states is ready early;
         // the lookahead and the view pass must not pull them out
-        auto const &in_depth_mix_pattern = [&](int n) -> bool {
+        auto const &in_depth_mix_pattern = VK_COUNTED_SEARCH(VK_COVER_DEPTH_MIX, [&](int n) -> bool {
+            if (!(pattern_cover[n] & VK_COVER_DEPTH_MIX)) {
+                return false;
+            }
             for (int o = 0; o < vk_depth_mix_max_nodes; ++o) {
                 if (n - o >= 0 && depth_mix_block(n - o) > o) {
                     return true;
                 }
             }
             return false;
-        };
+        });
 
         // the node count of an L2 clip block at start, gated on the fusion's structure so GGML_VK_FUSE_L2_CLIP=0 keeps the
         // order, or 0
@@ -24273,14 +24406,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         };
 
         // the lookahead may not pull the clip's head into an earlier set, nor put other nodes between its nodes
-        auto const &in_l2_clip_pattern = [&](int n) -> bool {
+        auto const &in_l2_clip_pattern = VK_COUNTED_SEARCH(VK_COVER_L2_CLIP, [&](int n) -> bool {
+            if (!(pattern_cover[n] & VK_COVER_L2_CLIP)) {
+                return false;
+            }
             for (int o = 0; o < vk_l2_clip_max_nodes; ++o) {
                 if (n - o >= 0 && l2_clip_block(n - o) > o) {
                     return true;
                 }
             }
             return false;
-        };
+        });
 
         // a loop controller block at start, gated on the fusion's own predicate and not yet scheduled
         auto const &is_loop_ctrl_block = [&](int start) -> bool {
@@ -24299,14 +24435,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         };
 
         // neither the lookahead nor the view pass may pull a node out of the block
-        auto const &in_loop_ctrl_pattern = [&](int n) -> bool {
+        auto const &in_loop_ctrl_pattern = VK_COUNTED_SEARCH(VK_COVER_LOOP_CTRL, [&](int n) -> bool {
+            if (!(pattern_cover[n] & VK_COVER_LOOP_CTRL)) {
+                return false;
+            }
             for (int o = 0; o < loop_ctrl_nodes; ++o) {
                 if (is_loop_ctrl_block(n - o)) {
                     return true;
                 }
             }
             return false;
-        };
+        });
 
         auto const &is_ready = [&](int j) -> bool {
             for (int c = first_unused; c < j; ++c) {
@@ -24767,14 +24906,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
             // Protect every interior QSA node (not just the start): the mask branch is
             // independent, so it gets pulled out and breaks keep_pattern otherwise.
-            auto const &in_qsa_pattern = [&](int n) -> bool {
+            auto const &in_qsa_pattern = VK_COUNTED_SEARCH(VK_COVER_QSA, [&](int n) -> bool {
+                if (!(pattern_cover[n] & VK_COVER_QSA)) {
+                    return false;
+                }
                 for (int o = 0; o < (int) topk_qsa_pattern.size(); ++o) {
                     if (n - o >= 0 && match_pattern(topk_qsa_pattern, n - o)) {
                         return true;
                     }
                 }
                 return false;
-            };
+            });
             if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), j) ||
@@ -24895,7 +25037,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         if (graph->nodes[k]->op == GGML_OP_MUL &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
-                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end())) {
+                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.contains(graph->nodes[k]->src[1]))) {
                             current_set.push_back(k);
                             used[k] = true;
                             break;
@@ -24910,7 +25052,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         if (graph->nodes[k]->op == GGML_OP_ADD &&
                             graph->nodes[k]->src[0] == graph->nodes[j] &&
                             // src1 must either be weights or already processed
-                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.find(graph->nodes[k]->src[1]) != used_node_set.end())) {
+                            (graph->nodes[k]->src[1]->op == GGML_OP_NONE || used_node_set.contains(graph->nodes[k]->src[1]))) {
                             current_set.push_back(k);
                             used[k] = true;
                             break;
@@ -24940,7 +25082,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         }
                         ggml_tensor * other = (mul->src[0] == graph->nodes[j]) ? mul->src[1] : mul->src[0];
                         // the other src must either be weights or already processed
-                        if (!(other->op == GGML_OP_NONE || used_node_set.find(other) != used_node_set.end())) {
+                        if (!(other->op == GGML_OP_NONE || used_node_set.contains(other))) {
                             continue;
                         }
                         if (!ggml_vk_can_fuse_unary_mul(graph, j, k)) {
@@ -27132,6 +27274,93 @@ bool ggml_vk_intel_windows_driver_in_range(uint32_t driver_version, uint32_t low
 }
 
 GGML_BACKEND_DL_IMPL(ggml_backend_vk_reg)
+
+#ifdef GGML_VULKAN_TEST_HOOKS
+#include "ggml-vulkan-cover-test.h"
+
+struct vk_cover_check_state {
+    bool enabled = false;
+    std::vector<uint8_t> cover;  // the cover of the graph being optimized
+    uint64_t found[ggml_vk_cover_counts::slots] = {};
+    uint64_t hidden[ggml_vk_cover_counts::slots] = {};
+};
+
+static vk_cover_check_state vk_cover_check;
+
+static int ggml_vk_cover_slot(uint8_t bit) {
+    int slot = 0;
+    while (bit > 1) {
+        bit >>= 1;
+        ++slot;
+    }
+    return slot;
+}
+
+static void ggml_vk_open_cover_searches(std::vector<uint8_t> & cover) {
+    constexpr uint8_t search_bits = VK_COVER_QSA | VK_COVER_SITU | VK_COVER_SHORT_CONV | VK_COVER_CONTROL_MIX |
+                                    VK_COVER_DEPTH_MIX | VK_COVER_L2_CLIP | VK_COVER_LOOP_CTRL;
+    std::fill(cover.begin(), cover.end(), search_bits);
+}
+
+// every search runs on the open cover and the memoized block sizes are recomputed, so a search sees what it would
+// see without the cover
+std::vector<uint8_t> ggml_vk_checkable_cover(std::vector<uint8_t> cover, std::vector<int> & depth_mix_len,
+                                             std::vector<int> & l2_clip_len) {
+    if (!vk_cover_check.enabled) {
+        return cover;
+    }
+    std::fill(depth_mix_len.begin(), depth_mix_len.end(), -1);
+    std::fill(l2_clip_len.begin(), l2_clip_len.end(), -1);
+    vk_cover_check.cover = cover;
+    ggml_vk_open_cover_searches(cover);
+    return cover;
+}
+
+// the search's own answer, filtered by the real cover bit as other builds do
+bool ggml_vk_counted_search(uint8_t bit, int node, bool hit) {
+    if (!vk_cover_check.enabled) {
+        return hit;
+    }
+    const bool covered = (vk_cover_check.cover[node] & bit) != 0;
+    const int slot = ggml_vk_cover_slot(bit);
+    vk_cover_check.found[slot] += hit;
+    vk_cover_check.hidden[slot] += hit && !covered;
+    return hit && covered;
+}
+
+static void ggml_vk_test_cover_check(bool enable, ggml_vk_cover_counts * counts) {
+    if (counts) {
+        std::copy(std::begin(vk_cover_check.found), std::end(vk_cover_check.found), counts->found);
+        std::copy(std::begin(vk_cover_check.hidden), std::end(vk_cover_check.hidden), counts->hidden);
+    }
+    vk_cover_check = {};
+    vk_cover_check.enabled = enable;
+}
+
+// an RDNA3 device limited as the Radeon 8060S, with the fused-block pipelines the graph_optimize predicates check for
+static void ggml_vk_configure_cover_device(vk_device_struct & device) {
+    constexpr uint32_t grid_limit = 65535, descriptor_alignment = 16;
+    device.vendor_id = VK_VENDOR_ID_AMD;
+    device.architecture = vk_device_architecture::AMD_RDNA3;
+    device.properties.limits.minStorageBufferOffsetAlignment = descriptor_alignment;
+    device.properties.limits.maxStorageBufferRange = UINT32_MAX;
+    device.properties.limits.maxComputeWorkGroupCount.fill(grid_limit);
+    device.subgroup_size = device.subgroup_min_size = device.subgroup_max_size = RDNA_DEFAULT_SUBGROUP_SIZE;
+    const auto pipeline = std::make_shared<vk_pipeline_struct>();
+    device.pipeline_loop_ctrl_down_f32 = device.pipeline_loop_ctrl_up_f32 = pipeline;
+    device.pipeline_depth_mix_f32[DEPTH_MIX_LAST_NONE] = device.pipeline_l2_clip_f32 = pipeline;
+}
+
+int ggml_vk_with_cover_test_device(int (*test)(const ggml_vk_cover_test_device &)) {
+    ggml_backend_vk_context ctx {};
+    ctx.device = std::make_shared<vk_device_struct>();
+    ggml_vk_configure_cover_device(*ctx.device);
+    ggml_backend backend {};
+    backend.context = &ctx;
+    backend.iface.graph_optimize = ggml_vk_graph_optimize;
+    return test({ &backend, ggml_vk_test_cover_check });
+}
+#endif
 
 
 // out-of-lined header method definitions

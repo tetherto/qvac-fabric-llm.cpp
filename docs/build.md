@@ -598,6 +598,10 @@ cmake -B build -DGGML_VULKAN=1 -DGGML_METAL=OFF
 cmake --build build --config Release
 ```
 
+### Test hooks
+
+`-DGGML_VULKAN_TEST_HOOKS=ON` (default `OFF`) adds test-only entry points to the Vulkan backend and builds the tests that use them, such as `test-vk-cover-check`, which checks the graph optimizer on a simulated device and needs no GPU.
+
 ## CANN
 This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/en/software/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.
 

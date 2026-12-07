@@ -665,6 +665,24 @@ if (GGML_VULKAN)
     set_tests_properties(test-vulkan-graph-optimize PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# graph_optimize's pattern cover, checked on a test device; the entry point exists only in GGML_VULKAN_TEST_HOOKS builds
+if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
+    llama_build(test-vk-cover-check.cpp LINK ggml-base)
+    target_include_directories(test-vk-cover-check PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    if (GGML_BACKEND_DL)
+        # Load the test entry point without registering the backend (registration initializes Vulkan).
+        target_sources(test-vk-cover-check PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-backend-dl.cpp)
+        target_link_libraries(test-vk-cover-check PRIVATE ${CMAKE_DL_LIBS})
+        add_dependencies(test-vk-cover-check ggml-vulkan)
+    else()
+        target_link_libraries(test-vk-cover-check PRIVATE ggml-vulkan)
+    endif()
+    llama_test(test-vk-cover-check ARGS $<TARGET_FILE:ggml-vulkan>)
+    set_property(TEST test-vk-cover-check PROPERTY ENVIRONMENT
+        GGML_VK_FUSE_SITU=1 GGML_VK_FUSE_SHORT_CONV=1 GGML_VK_FUSE_CONTROL_MIX=1 GGML_VK_FUSE_DEPTH_MIX=1
+        GGML_VK_FUSE_L2_CLIP=1 GGML_VK_FUSE_LOOP_CTRL=1)
+endif()
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 
 if (BUILD_SHARED_LIBS)
