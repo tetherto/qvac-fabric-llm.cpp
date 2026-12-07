@@ -211,7 +211,8 @@ static void usage(char ** argv) {
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
-    LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n\n");
+    LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
+    LOG("  --conv-slot-order        Run only the one-slot-order-per-graph rollback test (must be the sole argument)\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
     LOG("  %s -a qwen35moe\n", argv[0]);
@@ -3367,6 +3368,89 @@ static int test_moe_no_output_ubatches() {
     return 0;
 }
 
+static constexpr size_t      SLOT_ORDER_SEED     = 4321;
+static constexpr uint32_t    SLOT_ORDER_N_LAYER  = 8; // 4 recurrent layers at the full attention interval of 2
+static constexpr uint32_t    SLOT_ORDER_N_RS_SEQ = 4;
+static constexpr uint32_t    SLOT_ORDER_N_TOKENS = 8; // more than n_rs_seq + 1, so every store writes all slots
+static constexpr uint32_t    SLOT_ORDER_N_CTX    = 64;
+static constexpr const char * SLOT_ORDER_TENSOR  = "s_slot_rev";
+
+struct slot_order_trace {
+    int  n_slot_order     = 0;
+    int  n_ops_before_set = 0; // compute ops between the slot order and the first store's SET_ROWS
+    bool store_reached    = false;
+};
+
+static bool is_layout_op(ggml_op op) {
+    return op == GGML_OP_NONE || op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE ||
+           op == GGML_OP_TRANSPOSE;
+}
+
+static bool trace_slot_order_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (!ask) {
+        return false;
+    }
+    auto * trace = (slot_order_trace *) user_data;
+    if (strcmp(t->name, SLOT_ORDER_TENSOR) == 0) {
+        ++trace->n_slot_order;
+    } else if (trace->n_slot_order > 0 && !trace->store_reached) {
+        if (t->op == GGML_OP_SET_ROWS) {
+            trace->store_reached = true;
+        } else if (!is_layout_op(t->op)) {
+            ++trace->n_ops_before_set;
+        }
+    }
+    return false;
+}
+
+// the rollback stores of all conv layers share one slot order per graph, which the first store adds to the graph
+static int test_conv_slot_order() {
+    init_normal_pool(SLOT_ORDER_SEED, 0.1f);
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35, false, SLOT_ORDER_N_LAYER);
+    auto mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    tensor_data_params tensor_params = { SLOT_ORDER_SEED, 0.1f };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+
+    slot_order_trace trace;
+    auto cp = llama_context_default_params();
+    cp.n_ctx    = SLOT_ORDER_N_CTX;
+    cp.n_batch  = cp.n_ubatch = SLOT_ORDER_N_TOKENS;
+    cp.n_rs_seq = SLOT_ORDER_N_RS_SEQ;
+    cp.n_threads = cp.n_threads_batch = 4;
+    cp.cb_eval           = trace_slot_order_cb;
+    cp.cb_eval_user_data = &trace;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    if (llama_n_rs_seq(ctx.get()) == 0) {
+        printf("FAIL: the context has no rollback slots\n");
+        return 1;
+    }
+
+    const auto tokens = get_tokens(SLOT_ORDER_N_TOKENS, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), SLOT_ORDER_SEED);
+    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
+    add_tokens_last_output(batch.get(), tokens);
+    const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    if (rc != 0) {
+        printf("FAIL: decode with rollback slots returned %d\n", rc);
+        return 1;
+    }
+    if (trace.n_slot_order != 1) {
+        printf("FAIL: the graph holds %d rollback slot orders, expected 1 for all conv layers\n", trace.n_slot_order);
+        return 1;
+    }
+    if (!trace.store_reached || trace.n_ops_before_set != 0) {
+        printf("FAIL: %d ops run between the rollback slot order and the first store, expected 0\n", trace.n_ops_before_set);
+        return 1;
+    }
+    printf("one rollback slot order per graph, added by the first store, passed\n");
+    return 0;
+}
+
 // Zero block weights keep the residual equal to the token embedding. The attention gate is sigmoid(0).
 static constexpr uint32_t QWEN4_CAPTURE_ATTN_MIX_LAYERS = 40;
 static constexpr uint32_t QWEN4_CAPTURE_OTHER_LAYERS    = 48;
@@ -3495,6 +3579,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
+    }
+    if (argc == 2 && strcmp(argv[1], "--conv-slot-order") == 0) {
+        return test_conv_slot_order();
     }
     std::random_device rd;
 
