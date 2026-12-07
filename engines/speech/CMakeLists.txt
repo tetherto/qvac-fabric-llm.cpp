@@ -1,15 +1,5 @@
-# QVAC speech superbuild: feature-gated umbrella over the vendored
-# whisper.cpp (third_party/, git subtree, see third_party/whisper.cpp/PATCHES.md)
-# and our engines (engines/). Every component consumes ONE system ggml —
-# the ggml tree of qvac-fabric-llm.cpp, published as the qvac-fabric vcpkg
-# port and shared with the LLM stack — so the
-# stack shares a single ggml pin and file set; the ggml/ tree vendored
-# inside the whisper subtree is never compiled.
-#
-# Each engine also stays independently configurable standalone
-# (cmake -S <name>), which is what the per-engine vcpkg ports and
-# CI lanes use today; this umbrella is additive and is the base for the
-# future single speech port (QIP #94, Ticket 4).
+# Feature-gated speech engines and vendored Whisper share Fabric's ggml.
+# Standalone engine builds can consume an installed compatible ggml instead.
 cmake_minimum_required(VERSION 3.20)
 project(qvac-speech LANGUAGES C CXX)
 
@@ -17,6 +7,7 @@ option(SPEECH_BUILD_WHISPER     "speech: build the whisper engine (third_party/w
 option(SPEECH_BUILD_PARAKEET    "speech: build the parakeet engine (parakeet)"       ON)
 option(SPEECH_BUILD_TTS         "speech: build the TTS engines (tts)"                ON)
 option(SPEECH_BUILD_AUDIOGEN    "speech: build the audiogen engine (audiogen)"       ON)
+option(SPEECH_BUILD_CONVERSATION "speech: build the conversation engine and frontend protocol" OFF)
 option(SPEECH_BUILD_TESTS       "speech: build the engines' test harnesses"                  OFF)
 option(SPEECH_BUILD_WHISPER_TESTS "speech: build whisper's test harnesses too (fixture-only tests run model-free; the transcription tests additionally need downloaded whisper models — filter by label)" OFF)
 option(SPEECH_BUILD_EXECUTABLES "speech: build the engines' CLI executables"                 ON)
@@ -89,6 +80,13 @@ if (SPEECH_BUILD_AUDIOGEN)
     set(AUDIOGEN_BUILD_TESTS       ${SPEECH_BUILD_TESTS})
     set(AUDIOGEN_BUILD_EXECUTABLES ${SPEECH_BUILD_EXECUTABLES})
     add_subdirectory(audiogen)
+endif()
+
+if (SPEECH_BUILD_CONVERSATION)
+    if (DEFINED BUILD_LLAMA AND NOT BUILD_LLAMA AND CONVERSATION_BUILD_ADAPTERS)
+        message(FATAL_ERROR "Conversation adapters require BUILD_LLAMA=ON")
+    endif()
+    add_subdirectory(conversation)
 endif()
 
 # Whisper-caller GPU-picker helper (whisper-gpu-picker.h) — header-only,

@@ -1,0 +1,590 @@
+#include "duplex_capture.h"
+#include "conversation/pipeline.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+using namespace qvac::conversation::app;
+using namespace qvac::conversation;
+namespace {
+constexpr std::size_t frame_samples = capture_sample_rate / 50;
+constexpr double tau = 6.283185307179586;
+
+void require(bool condition, const char * message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+template<class Action> void rejects(Action action) {
+    try { action(); } catch (const std::invalid_argument &) { return; }
+    throw std::runtime_error("Expected invalid capture argument");
+}
+
+std::vector<float> tone(float amplitude, double frequency, std::size_t offset = 0) {
+    std::vector<float> samples(frame_samples);
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        samples[index] = amplitude * static_cast<float>(std::sin(tau * frequency * (offset + index) / capture_sample_rate));
+    }
+    return samples;
+}
+
+CaptureUpdate feed(DuplexCaptureProcessor & processor, const std::vector<float> & frame, int frames) {
+    CaptureUpdate result;
+    for (int index = 0; index < frames; ++index) {
+        auto update = processor.push(frame.data(), frame.size());
+        if (update.completed) result = std::move(update);
+    }
+    return result;
+}
+
+void test_quiet_first_words() {
+    CaptureOptions options;
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    for (int frame = 0; frame < 24; ++frame) {
+        require(!processor.push(silence.data(), silence.size()).became_ready, "Capture must prime before announcing readiness");
+    }
+    require(processor.push(silence.data(), silence.size()).became_ready, "Five hundred milliseconds of device frames announce readiness");
+    require(processor.effective_threshold() < options.threshold, "Digital silence calibrates to the quiet speech floor");
+    const auto speech = tone(0.004f, 200);
+    feed(processor, speech, 20);
+    const auto turn = feed(processor, silence, 75);
+    require(turn.completed && !turn.samples.empty(), "Quiet first speech below the old fixed threshold must complete a turn");
+    const auto first_word = std::find_if(turn.samples.begin(), turn.samples.end(), [](float sample) { return std::abs(sample) > 0.0001f; });
+    require(first_word != turn.samples.end(), "Quiet first word must remain in captured PCM");
+    require(turn.samples.size() < static_cast<std::size_t>(capture_sample_rate * 2), "Closing silence is trimmed for quiet ASR input");
+}
+
+void test_speech_during_priming_is_retained() {
+    CaptureOptions options;
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    const auto speech = tone(0.1f, 200);
+    feed(processor, silence, 2);
+    feed(processor, speech, 23);
+    require(processor.ready(), "Readiness occurs after priming while speech is in progress");
+    const auto turn = feed(processor, silence, 75);
+    require(turn.completed, "Speech started before readiness completes normally");
+    const auto expected_samples = frame_samples * 23;
+    require(static_cast<std::size_t>(std::count_if(turn.samples.begin(), turn.samples.end(), [](float sample) { return std::abs(sample) > 0.001f; })) > expected_samples * 9 / 10,
+            "Priming must not throw away the first spoken samples");
+}
+
+void test_interrupt_preserves_the_new_turn() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.silence_ms = 200;
+    options.minimum_speech_ms = 100;
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    processor.push(silence.data(), silence.size());
+    processor.set_responding(true);
+    const auto speech = tone(0.1f, 200);
+    int interruptions = 0;
+    for (int frame = 0; frame < 10; ++frame) interruptions += processor.push(speech.data(), speech.size()).interrupted;
+    require(interruptions == 1, "One voiced onset interrupts the answer exactly once");
+    processor.set_responding(false);
+    const auto turn = feed(processor, silence, 10);
+    require(turn.completed && !turn.samples.empty(), "Interrupted reply must not discard new user speech");
+    require(std::any_of(turn.samples.begin(), turn.samples.end(), [](float sample) { return sample > 0.09f; }), "First word PCM survives interruption");
+}
+
+void test_echo_rejection_and_double_talk() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.threshold = 0.003f;
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    processor.push(silence.data(), silence.size());
+    processor.set_responding(true);
+    std::vector<std::vector<float>> playback;
+    int interruptions = 0;
+    constexpr int echo_delay_samples = frame_samples * 3 + 3;
+    constexpr float echo_gain = 0.4f;
+    for (int frame = 0; frame < 40; ++frame) {
+        auto reference = tone(0.3f, 211, frame * frame_samples);
+        const auto upper = tone(0.07f, 1237, frame * frame_samples);
+        for (std::size_t index = 0; index < reference.size(); ++index) reference[index] += upper[index];
+        playback.push_back(reference);
+        processor.record_playback(reference.data(), reference.size(), capture_sample_rate);
+        auto microphone = silence;
+        for (std::size_t index = 0; index < microphone.size(); ++index) {
+            const auto position = static_cast<std::size_t>(frame) * frame_samples + index;
+            if (position >= echo_delay_samples) {
+                const auto source = position - echo_delay_samples;
+                microphone[index] = echo_gain * playback[source / frame_samples][source % frame_samples];
+            }
+        }
+        if (frame >= 25) {
+            const auto user = tone(0.025f, 733, frame * frame_samples);
+            for (std::size_t index = 0; index < microphone.size(); ++index) microphone[index] += user[index];
+        }
+        const auto update = processor.push(microphone.data(), microphone.size());
+        if (frame < 25 && update.interrupted) throw std::runtime_error("Delayed and scaled speaker echo interrupted at frame " + std::to_string(frame));
+        interruptions += update.interrupted;
+    }
+    require(interruptions == 1, "Real new speech remains detectable on top of louder echo");
+}
+
+void test_noise_and_explicit_fixed_threshold() {
+    CaptureOptions options;
+    options.priming_ms = 100;
+    DuplexCaptureProcessor processor(options);
+    const auto noise = tone(0.003f, 111);
+    feed(processor, noise, 5);
+    processor.set_responding(true);
+    for (int frame = 0; frame < 100; ++frame) require(!processor.push(noise.data(), noise.size()).interrupted, "Steady calibration noise is not a new user response");
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor fixed(options);
+    const std::vector<float> silence(frame_samples);
+    feed(fixed, silence, 5);
+    require(fixed.effective_threshold() == options.threshold, "Explicit fixed threshold remains unchanged");
+    const auto quiet = tone(0.004f, 200);
+    feed(fixed, quiet, 25);
+    require(!feed(fixed, silence, 75).completed, "Fixed threshold remains available for a noisy microphone");
+}
+
+void test_playback_tail_is_not_a_new_user_turn() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.threshold = 0.003f;
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    processor.push(silence.data(), silence.size());
+    for (int frame = 0; frame < 25; ++frame) {
+        const auto playback = tone(0.1f, 211, frame * frame_samples);
+        processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+        auto echo = playback;
+        for (auto & sample : echo) sample *= 0.4f;
+        require(!processor.push(echo.data(), echo.size()).completed, "Speaker tail must stay out of idle microphone capture");
+    }
+    require(!feed(processor, silence, 75).completed, "Playback echo must not become a new turn after the bot stops responding");
+}
+
+void test_neural_gate_rejects_loud_non_speech() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.silence_ms = 200;
+    float probability = 0.05f;
+    options.speech_probability = [&](const float *, std::size_t) { return probability; };
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    processor.push(silence.data(), silence.size());
+    processor.set_responding(true);
+    const auto noise = tone(0.5f, 211);
+    for (int frame = 0; frame < 30; ++frame) {
+        const auto update = processor.push(noise.data(), noise.size());
+        require(!update.interrupted && !update.completed, "Loud rejected non-speech interrupted or created a turn");
+    }
+    require(!feed(processor, silence, 10).completed, "Rejected cough PCM was submitted to recognition");
+
+    // Simulated uncertain impulses briefly cross the classifier threshold.
+    // Their separated onsets must not add up to a speech confirmation.
+    for (int burst = 0; burst < 8; ++burst) {
+        for (int frame = 0; frame < 3; ++frame) {
+            probability = 0.95f;
+            const auto update = processor.push(noise.data(), noise.size());
+            require(!update.interrupted && !update.completed, "Separated classifier spikes accumulated into speech");
+        }
+        probability = 0.05f;
+        const auto update = processor.push(noise.data(), noise.size());
+        require(!update.interrupted && !update.completed, "Rejected noise became an accepted turn");
+    }
+    require(!feed(processor, silence, 10).completed, "Classifier spikes were submitted to recognition");
+}
+
+void test_neural_gate_preserves_short_speech_and_resets() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.silence_ms = 200;
+    float probability = -1;
+    int resets = 0;
+    options.speech_probability = [&](const float *, std::size_t) { return probability; };
+    options.speech_probability_reset = [&] { ++resets; };
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    processor.push(silence.data(), silence.size());
+    processor.set_responding(true);
+    processor.set_responding(true);
+    require(resets == 1, "A continuing response unnecessarily reset streaming VAD state");
+    const auto first_word = tone(0.2f, 233);
+    for (int frame = 0; frame < 2; ++frame) {
+        require(!processor.push(first_word.data(), first_word.size()).interrupted,
+                "Pending classifier input interrupted before speech confirmation");
+    }
+    probability = 0.95f;
+    for (int frame = 0; frame < 9; ++frame) {
+        require(!processor.push(first_word.data(), first_word.size()).interrupted,
+                "Neural interruption ignored the configured speech duration");
+    }
+    require(processor.push(first_word.data(), first_word.size()).interrupted,
+            "A short confirmed word did not interrupt after two hundred milliseconds");
+    probability = 0;
+    const auto turn = feed(processor, silence, 10);
+    require(turn.completed && !turn.samples.empty(), "Confirmed short speech was dropped after interruption");
+    const auto expected = first_word.size() * 12;
+    const auto retained = std::count_if(turn.samples.begin(), turn.samples.end(), [](float sample) { return std::abs(sample) > 0.001f; });
+    require(static_cast<std::size_t>(retained) > expected * 9 / 10,
+            "Classifier warmup discarded the new word's initial PCM");
+    require(resets == 2, "Completed utterance did not reset streaming VAD state");
+    for (int frame = 0; frame < 20; ++frame) {
+        const auto update = processor.push(first_word.data(), first_word.size());
+        require(!update.interrupted && !update.completed, "Prior speech probability leaked into a later noise turn");
+    }
+}
+
+void test_neural_short_turn_completes_long_interruption_setting() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.silence_ms = 200;
+    options.interruption_speech_ms = 1000;
+    float probability = 0;
+    options.speech_probability = [&](const float *, std::size_t) { return probability; };
+    DuplexCaptureProcessor processor(options);
+    const std::vector<float> silence(frame_samples);
+    processor.push(silence.data(), silence.size());
+    processor.set_responding(true);
+    probability = 0.95f;
+    const auto speech = tone(0.1f, 233);
+    for (int frame = 0; frame < 10; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Configured longer confirmation was ignored");
+    }
+    probability = 0;
+    const auto turn = feed(processor, silence, 10);
+    require(turn.completed && turn.interrupted && !turn.samples.empty(),
+            "An accepted short turn waited behind the old response instead of interrupting on completion");
+}
+
+void test_neural_gate_validates_threshold_and_probability() {
+    CaptureOptions options;
+    options.speech_probability_threshold = std::numeric_limits<float>::quiet_NaN();
+    rejects([&] { DuplexCaptureProcessor invalid(options); });
+    options.speech_probability_threshold = 0.7f;
+    options.priming_ms = 0;
+    float probability = 0.65f;
+    options.speech_probability = [&](const float *, std::size_t) { return probability; };
+    DuplexCaptureProcessor processor(options);
+    const auto speech = tone(0.1f, 211);
+    processor.set_responding(true);
+    for (int frame = 0; frame < 15; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Custom classifier threshold was ignored");
+    }
+    probability = std::numeric_limits<float>::quiet_NaN();
+    bool failed = false;
+    try { processor.push(speech.data(), speech.size()); }
+    catch (const std::runtime_error &) { failed = true; }
+    require(failed, "Invalid classifier output silently disabled microphone speech detection");
+}
+
+void test_invalid_frames() {
+    DuplexCaptureProcessor processor({});
+    rejects([&] { processor.push(nullptr, 1); });
+    std::vector<float> oversized(frame_samples + 1);
+    rejects([&] { processor.push(oversized.data(), oversized.size()); });
+    std::vector<float> invalid(frame_samples, std::numeric_limits<float>::quiet_NaN());
+    rejects([&] { processor.push(invalid.data(), invalid.size()); });
+}
+
+void test_live_speech_deltas_preserve_onset_and_reset() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.silence_ms = 100;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor processor(options);
+    const auto speech = tone(0.1f, 211);
+    const std::vector<float> silence(frame_samples);
+    for (int turn = 0; turn < 2; ++turn) {
+        require(processor.push(silence.data(), silence.size()).live_samples.empty(),
+                "Silence generated a provisional speech stream");
+        std::vector<float> streamed;
+        int starts = 0;
+        CaptureUpdate completed;
+        for (int frame = 0; frame < 11; ++frame) {
+            const auto & pcm = frame < 6 ? speech : silence;
+            auto update = processor.push(pcm.data(), pcm.size());
+            starts += update.speech_started;
+            streamed.insert(streamed.end(), update.live_samples.begin(), update.live_samples.end());
+            if (frame < 2) require(streamed.empty(), "Unconfirmed onset reached live recognition");
+            if (update.completed) completed = std::move(update);
+        }
+        require(starts == 1 && completed.completed && streamed == completed.samples,
+                "Live speech deltas dropped onset PCM, duplicated frames, or failed to reset between turns");
+    }
+}
+
+void test_live_speech_waits_for_confirmed_interruption() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.interruption_speech_ms = 200;
+    options.speech_probability = [](const float *, std::size_t) { return 1.0f; };
+    DuplexCaptureProcessor processor(options);
+    processor.set_responding(true);
+    const auto speech = tone(0.1f, 211);
+    for (int frame = 0; frame < 9; ++frame) {
+        require(processor.push(speech.data(), speech.size()).live_samples.empty(),
+                "Live recognition started before interruption was confirmed");
+    }
+    const auto update = processor.push(speech.data(), speech.size());
+    require(update.interrupted && update.speech_started && update.live_samples.size() == frame_samples * 10,
+            "Confirmed interruption failed to stream its retained onset");
+}
+
+void test_forced_endpoint_preserves_live_speech_without_silence_crop() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor processor(options);
+    require(!processor.force_endpoint().completed, "An empty capture was forced into a user turn");
+    const auto speech = tone(0.1f, 211);
+    std::vector<float> streamed;
+    constexpr int spoken_frames = 15;
+    for (int frame = 0; frame < spoken_frames; ++frame) {
+        const auto update = processor.push(speech.data(), speech.size());
+        streamed.insert(streamed.end(), update.live_samples.begin(), update.live_samples.end());
+        if (frame == 0) require(!processor.can_endpoint(), "Unconfirmed onset could be force-finalized");
+    }
+    const auto completed = processor.force_endpoint();
+    require(completed.completed && !completed.discarded && !completed.interrupted,
+            "An assistant boundary failed to finalize the user turn cleanly");
+    require(completed.samples.size() == frame_samples * spoken_frames && completed.samples == streamed,
+            "Forced finalization trimmed actual speech as though it were trailing silence");
+    require(completed.live_samples.empty() && !completed.speech_started,
+            "Forced finalization duplicated PCM already delivered to live recognition");
+    require(!processor.force_endpoint().completed, "A forced boundary produced the same completed turn twice");
+}
+
+void test_interjection_guard_suppresses_continuation_until_pause() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    options.interjection_guard_silence_ms = 100;
+    DuplexCaptureProcessor processor(options);
+    const auto speech = tone(0.1f, 211);
+    const std::vector<float> silence(frame_samples);
+    feed(processor, speech, 5);
+    require(processor.force_endpoint().completed, "The correction did not acquire a user boundary");
+    processor.set_responding(true);
+    for (int frame = 0; frame < 10; ++frame) {
+        const auto update = processor.push(speech.data(), speech.size());
+        require(!update.interrupted && !update.completed && update.live_samples.empty(),
+                "The interrupted user's existing speech immediately cancelled the correction");
+    }
+    const auto playback = tone(0.2f, 733);
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    feed(processor, silence, 5);
+    CaptureUpdate resumed;
+    for (int frame = 0; frame < 3; ++frame) resumed = processor.push(speech.data(), speech.size());
+    require(resumed.interrupted && resumed.speech_started && resumed.live_samples.size() == frame_samples * 3,
+            "A fresh user response after the pause did not resume normal interruption");
+}
+
+void test_interjection_guard_has_a_bounded_duration() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    options.interjection_guard_silence_ms = 60;
+    options.interjection_guard_max_ms = 200;
+    DuplexCaptureProcessor processor(options);
+    const auto speech = tone(0.1f, 211);
+    feed(processor, speech, 3);
+    processor.force_endpoint();
+    processor.set_responding(true);
+    const auto playback = tone(0.2f, 733);
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    for (int frame = 0; frame < 10; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted,
+                "The interjection guard ended before its configured maximum");
+    }
+    CaptureUpdate resumed;
+    for (int frame = 0; frame < 3; ++frame) resumed = processor.push(speech.data(), speech.size());
+    require(resumed.interrupted, "Continuous speech was blocked indefinitely by the assistant's correction");
+}
+
+void test_interjection_waits_for_audible_playback() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    options.interjection_guard_silence_ms = 100;
+    options.interjection_guard_max_ms = 200;
+    DuplexCaptureProcessor processor(options);
+    const auto speech = tone(0.1f, 211);
+    const auto playback = tone(0.2f, 733);
+    const std::vector<float> silence(frame_samples);
+    // Playback from an earlier response cannot arm a later interjection.
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    feed(processor, speech, 3);
+    processor.force_endpoint();
+    processor.set_responding(true);
+    for (int frame = 0; frame < 200; ++frame) {
+        processor.record_playback(silence.data(), silence.size(), capture_sample_rate);
+        const auto update = processor.push(speech.data(), speech.size());
+        require(!update.interrupted && !update.completed && update.live_samples.empty(),
+                "Continuation cancelled an interjection during delayed synthesis or a silent playback underrun");
+    }
+    // A pause before the user can hear the assistant does not release protection.
+    feed(processor, silence, 10);
+    for (int frame = 0; frame < 10; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted,
+                "A pre-playback pause allowed continuation to cancel the unheard correction");
+    }
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    for (int frame = 0; frame < 10; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted,
+                "Pre-playback waiting consumed the audible continuation guard");
+    }
+    CaptureUpdate resumed;
+    for (int frame = 0; frame < 3; ++frame) resumed = processor.push(speech.data(), speech.size());
+    require(resumed.interrupted, "Continuous speech did not regain barge-in after the audible guard maximum");
+}
+
+void test_interjection_response_end_releases_guard() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor processor(options);
+    const auto speech = tone(0.1f, 211);
+    const auto playback = tone(0.2f, 733);
+    const std::vector<float> silence(frame_samples);
+    for (bool audible : {false, true}) {
+        feed(processor, speech, 3);
+        require(processor.force_endpoint().completed, "A later turn inherited an old interjection guard");
+        processor.set_responding(true);
+        if (audible) processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+        feed(processor, speech, 2);
+        // Failed, cancelled, and empty responses all finish through this API.
+        processor.set_responding(false);
+        processor.set_responding(true);
+        CaptureUpdate resumed;
+        for (int frame = 0; frame < 3; ++frame) resumed = processor.push(speech.data(), speech.size());
+        require(resumed.interrupted && resumed.live_samples.size() == frame_samples * 3,
+                "An ended response suppressed the next turn or retained guarded continuation PCM");
+        processor.set_responding(false);
+        feed(processor, silence, 75);
+    }
+}
+
+struct InterjectionRecognizer : Recognizer {
+    std::string transcribe(const Audio &, Cancellation &) override { return "The user is still speaking."; }
+};
+
+struct UnusedInterjectionModel : LanguageModel {
+    void generate(const std::vector<Message> &, const TokenCallback &, Cancellation &) override {
+        throw std::runtime_error("An accepted interjection must use its approved text");
+    }
+};
+
+struct DelayedInterjectionSynthesizer : Synthesizer {
+    std::function<void()> before_audio;
+    void synthesize(const SpeechSegment &, const AudioCallback & emit, Cancellation &) override {
+        before_audio();
+        const auto playback = tone(0.2f, 733);
+        emit(playback.data(), playback.size(), capture_sample_rate);
+    }
+};
+
+void test_pipeline_interjection_survives_delayed_synthesis() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor capture(options);
+    const auto speech = tone(0.1f, 211);
+    feed(capture, speech, 3);
+    require(capture.force_endpoint().completed, "The pipeline interjection did not acquire the speaking turn");
+    capture.set_responding(true);
+    Cancellation cancellation;
+    const auto continue_speaking = [&](int frames) {
+        for (int frame = 0; frame < frames; ++frame) {
+            const auto update = capture.push(speech.data(), speech.size());
+            if (update.interrupted) cancellation.interrupt();
+            require(!update.completed && update.live_samples.empty(),
+                    "Existing speech leaked into a new user turn while the interjection was unheard");
+        }
+    };
+    InterjectionRecognizer recognizer;
+    UnusedInterjectionModel model;
+    DelayedInterjectionSynthesizer synthesizer;
+    constexpr int delayed_synthesis_frames = 250;
+    synthesizer.before_audio = [&] { continue_speaking(delayed_synthesis_frames); };
+    Pipeline pipeline(recognizer, model, synthesizer);
+    bool audible = false;
+    TurnCallbacks callbacks;
+    callbacks.on_audio = [&](const float * samples, std::size_t count, int rate) {
+        // Delivery may enqueue PCM before the playback device consumes it.
+        continue_speaking(20);
+        capture.record_playback(samples, count, rate);
+        audible = true;
+        continue_speaking(10);
+        return !cancellation.cancelled();
+    };
+    const auto result = pipeline.run_interjection("The user is still speaking.", "Please pause.", cancellation, callbacks);
+    require(audible && !result.cancelled && result.reply == "Please pause.",
+            "The real pipeline cancelled its interjection before delayed synthesis became audible");
+    const std::vector<float> silence(frame_samples);
+    feed(capture, silence, 13);
+    CaptureUpdate fresh;
+    for (int frame = 0; frame < 3; ++frame) fresh = capture.push(speech.data(), speech.size());
+    require(fresh.interrupted, "Fresh user speech after the heard interjection did not regain barge-in");
+}
+
+void test_forced_endpoint_can_leave_barge_in_unguarded() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor processor(options);
+    const auto speech = tone(0.1f, 211);
+    feed(processor, speech, 3);
+    processor.force_endpoint(false);
+    processor.set_responding(true);
+    CaptureUpdate resumed;
+    for (int frame = 0; frame < 3; ++frame) resumed = processor.push(speech.data(), speech.size());
+    require(resumed.interrupted, "An explicitly unguarded boundary changed normal user interruption");
+    options.interjection_guard_silence_ms = 0;
+    rejects([&] { DuplexCaptureProcessor invalid(options); });
+    options.interjection_guard_silence_ms = 500;
+    options.interjection_guard_max_ms = 400;
+    rejects([&] { DuplexCaptureProcessor invalid(options); });
+}
+}
+
+int main() {
+    try {
+        test_quiet_first_words();
+        test_speech_during_priming_is_retained();
+        test_interrupt_preserves_the_new_turn();
+        test_echo_rejection_and_double_talk();
+        test_noise_and_explicit_fixed_threshold();
+        test_playback_tail_is_not_a_new_user_turn();
+        test_neural_gate_rejects_loud_non_speech();
+        test_neural_gate_preserves_short_speech_and_resets();
+        test_neural_short_turn_completes_long_interruption_setting();
+        test_neural_gate_validates_threshold_and_probability();
+        test_invalid_frames();
+        test_live_speech_deltas_preserve_onset_and_reset();
+        test_live_speech_waits_for_confirmed_interruption();
+        test_forced_endpoint_preserves_live_speech_without_silence_crop();
+        test_interjection_guard_suppresses_continuation_until_pause();
+        test_interjection_guard_has_a_bounded_duration();
+        test_interjection_waits_for_audible_playback();
+        test_interjection_response_end_releases_guard();
+        test_pipeline_interjection_survives_delayed_synthesis();
+        test_forced_endpoint_can_leave_barge_in_unguarded();
+        std::cout << "Duplex capture tests passed\n";
+    } catch (const std::exception & error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

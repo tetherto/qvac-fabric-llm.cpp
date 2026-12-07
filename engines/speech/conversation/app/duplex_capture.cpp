@@ -1,0 +1,251 @@
+#include "duplex_capture.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace qvac::conversation::app {
+namespace {
+constexpr int milliseconds_per_second = 1000;
+constexpr std::size_t analysis_frame_samples = capture_sample_rate / 50;
+constexpr std::size_t reference_capacity = capture_sample_rate;
+constexpr std::size_t maximum_echo_delay = capture_sample_rate * 2 / 5;
+constexpr std::size_t echo_stride = 4;
+constexpr float minimum_adaptive_threshold = 0.0015f;
+constexpr float noise_multiplier = 3.0f;
+constexpr float minimum_noise_rms = 0.000001f;
+constexpr double minimum_echo_correlation = 0.68;
+constexpr double maximum_echo_gain = 4.0;
+constexpr int retained_tail_ms = 200;
+constexpr int maximum_interjection_guard_ms = 10000;
+constexpr auto reference_expiration = std::chrono::milliseconds(500);
+
+std::size_t sample_count(int milliseconds) {
+    return static_cast<std::size_t>(milliseconds) * capture_sample_rate / milliseconds_per_second;
+}
+
+float rms(const float * samples, std::size_t count) {
+    double energy = 0;
+    for (std::size_t index = 0; index < count; ++index) energy += double(samples[index]) * samples[index];
+    return count ? static_cast<float>(std::sqrt(energy / count)) : 0.0f;
+}
+
+struct EchoMatch {
+    double correlation = 0;
+    double gain = 0;
+    std::size_t start = 0;
+};
+
+EchoMatch match_echo(const float * samples, std::size_t count, const std::vector<float> & reference,
+                     std::size_t start, std::size_t stride) {
+    double dot = 0, input_energy = 0, reference_energy = 0;
+    for (std::size_t index = 0; index < count; index += stride) {
+        dot += double(samples[index]) * reference[start + index];
+        input_energy += double(samples[index]) * samples[index];
+        reference_energy += double(reference[start + index]) * reference[start + index];
+    }
+    if (reference_energy < std::numeric_limits<double>::epsilon() || input_energy < std::numeric_limits<double>::epsilon()) return {};
+    return {std::abs(dot) / std::sqrt(reference_energy * input_energy), dot / reference_energy, start};
+}
+}
+
+DuplexCaptureProcessor::DuplexCaptureProcessor(CaptureOptions options)
+    : options_(options), detector_(options), effective_threshold_(options.threshold) {
+    if (options.priming_ms < 0 || options.priming_ms > milliseconds_per_second * 5 ||
+        options.preroll_ms < 0 || options.preroll_ms > milliseconds_per_second * 5) {
+        throw std::invalid_argument("Microphone priming and preroll must be between zero and five seconds");
+    }
+    if (options.interjection_guard_silence_ms <= 0 ||
+        options.interjection_guard_max_ms < options.interjection_guard_silence_ms ||
+        options.interjection_guard_max_ms > maximum_interjection_guard_ms) {
+        throw std::invalid_argument("Interjection guard requires a positive quiet interval within a bounded duration");
+    }
+    priming_.reserve(sample_count(options.priming_ms) + analysis_frame_samples);
+    reference_.reserve(reference_capacity);
+}
+
+void DuplexCaptureProcessor::set_responding(bool responding) {
+    if (!responding && guarding_interjection_) {
+        guarding_interjection_ = false;
+        reset_detector();
+    }
+    if (responding && !responding_) {
+        interruption_speech_samples_ = 0;
+        if (options_.speech_probability_reset) options_.speech_probability_reset();
+    }
+    responding_ = responding;
+}
+
+void DuplexCaptureProcessor::record_playback(const float * samples, std::size_t count, int rate) {
+    if (!count) return;
+    if (!samples || rate < 8000 || rate > 192000) throw std::invalid_argument("Invalid playback reference PCM");
+    // The device callback supplies its actual output, including zero-filled
+    // underruns. Queued synthesis and silent callbacks cannot start the guard.
+    if (std::any_of(samples, samples + count, [](float sample) { return sample != 0.0f; })) {
+        audible_playback_sequence_.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::lock_guard<std::mutex> lock(reference_mutex_);
+    if (rate != reference_rate_) { reference_fraction_ = 0; reference_rate_ = rate; }
+    const double ratio = static_cast<double>(rate) / capture_sample_rate;
+    const auto produced = static_cast<std::size_t>(std::max(0.0, std::ceil((double(count) - reference_fraction_) / ratio)));
+    double first = reference_fraction_;
+    if (produced >= reference_capacity) {
+        reference_.clear();
+        first += (produced - reference_capacity) * ratio;
+    } else if (reference_.size() + produced > reference_capacity) {
+        reference_.erase(reference_.begin(), reference_.begin() + (reference_.size() + produced - reference_capacity));
+    }
+    for (double index = first; index < count; index += ratio) {
+        reference_.push_back(samples[static_cast<std::size_t>(index)]);
+    }
+    const auto consumed = std::ceil((double(count) - reference_fraction_) / ratio);
+    reference_fraction_ += consumed * ratio - count;
+    reference_time_ = std::chrono::steady_clock::now();
+}
+
+void DuplexCaptureProcessor::calibrate() {
+    if (options_.adaptive_threshold) {
+        std::sort(calibration_rms_.begin(), calibration_rms_.end());
+        const auto noise = calibration_rms_.empty() ? 0.0f : calibration_rms_[calibration_rms_.size() / 5];
+        effective_threshold_ = std::min(options_.threshold, std::max(minimum_adaptive_threshold, noise * noise_multiplier));
+    }
+    reset_detector(false);
+    ready_ = true;
+}
+
+void DuplexCaptureProcessor::reset_detector(bool reset_classifier) {
+    auto calibrated = options_;
+    calibrated.threshold = effective_threshold_;
+    detector_ = TurnDetector(calibrated);
+    interruption_speech_samples_ = streamed_samples_ = 0;
+    streaming_ = false;
+    if (reset_classifier && options_.speech_probability_reset) options_.speech_probability_reset();
+}
+
+void DuplexCaptureProcessor::append_live_audio(CaptureUpdate & update) {
+    const auto & audio = detector_.audio_samples();
+    if (!streaming_) { streaming_ = true; update.speech_started = true; }
+    update.live_samples.insert(update.live_samples.end(), audio.begin() + streamed_samples_, audio.end());
+    streamed_samples_ = audio.size();
+}
+
+bool DuplexCaptureProcessor::can_endpoint() const noexcept {
+    return ready_ && !guarding_interjection_ && detector_.has_speech() && !detector_.exceeded_limit();
+}
+
+CaptureUpdate DuplexCaptureProcessor::force_endpoint(bool guard_until_pause) {
+    CaptureUpdate update;
+    if (!can_endpoint()) return update;
+    append_live_audio(update);
+    update.completed = true;
+    update.samples = detector_.take();
+    reset_detector();
+    guarding_interjection_ = guard_until_pause;
+    guard_playback_started_ = false;
+    guard_playback_sequence_ = audible_playback_sequence_.load(std::memory_order_relaxed);
+    guard_samples_ = guard_silence_samples_ = 0;
+    return update;
+}
+
+bool DuplexCaptureProcessor::suppress_continuation(const float * samples, std::size_t count) {
+    if (!guarding_interjection_) return false;
+    if (!guard_playback_started_) {
+        if (audible_playback_sequence_.load(std::memory_order_relaxed) == guard_playback_sequence_) return true;
+        guard_playback_started_ = true;
+        reset_detector();
+    }
+    detector_.push(samples, count);
+    guard_samples_ += count;
+    if (detector_.voiced_last_frame()) guard_silence_samples_ = 0;
+    else guard_silence_samples_ += count;
+    if (guard_silence_samples_ >= sample_count(options_.interjection_guard_silence_ms) ||
+        guard_samples_ >= sample_count(options_.interjection_guard_max_ms)) {
+        guarding_interjection_ = false;
+        reset_detector();
+    }
+    return true;
+}
+
+std::vector<float> DuplexCaptureProcessor::remove_echo(const float * samples, std::size_t count) {
+    std::vector<float> result(samples, samples + count);
+    std::vector<float> reference;
+    {
+        std::lock_guard<std::mutex> lock(reference_mutex_);
+        if (std::chrono::steady_clock::now() - reference_time_ > reference_expiration) return result;
+        reference = reference_;
+    }
+    if (reference.size() < count || !count) return result;
+    double input_energy = 0;
+    for (std::size_t index = 0; index < count; index += echo_stride) input_energy += double(samples[index]) * samples[index];
+    if (input_energy < std::numeric_limits<double>::epsilon()) return result;
+    EchoMatch best;
+    const auto last_start = reference.size() - count;
+    const auto first_start = last_start > maximum_echo_delay ? last_start - maximum_echo_delay : 0;
+    for (auto start = first_start; start <= last_start; ++start) {
+        const auto candidate = match_echo(samples, count, reference, start, echo_stride);
+        if (candidate.correlation > best.correlation) best = candidate;
+    }
+    const auto refine_begin = best.start > echo_stride ? best.start - echo_stride : 0;
+    const auto refine_end = std::min(last_start, best.start + echo_stride);
+    best = match_echo(samples, count, reference, best.start, 1);
+    for (auto start = refine_begin; start <= refine_end; ++start) {
+        const auto candidate = match_echo(samples, count, reference, start, 1);
+        if (candidate.correlation > best.correlation) best = candidate;
+    }
+    if (best.correlation < minimum_echo_correlation || std::abs(best.gain) > maximum_echo_gain) return result;
+    for (std::size_t index = 0; index < count; ++index) result[index] -= static_cast<float>(best.gain * reference[best.start + index]);
+    return result;
+}
+
+void DuplexCaptureProcessor::process_frame(const float * samples, std::size_t count, CaptureUpdate & update) {
+    const auto cleaned = remove_echo(samples, count);
+    if (suppress_continuation(cleaned.data(), cleaned.size())) return;
+    const bool completed = detector_.push(cleaned.data(), cleaned.size());
+    if (responding_) {
+        if (detector_.voiced_last_frame()) interruption_speech_samples_ += count;
+        else interruption_speech_samples_ = 0;
+    }
+    const auto interruption_samples = sample_count(options_.speech_probability
+        ? options_.interruption_speech_ms : options_.minimum_speech_ms);
+    if (responding_ && detector_.has_speech() &&
+        (interruption_speech_samples_ >= interruption_samples || completed)) {
+        responding_ = false;
+        update.interrupted = true;
+    }
+    if (!responding_ && detector_.has_speech()) append_live_audio(update);
+    if (!completed) return;
+    update.discarded = detector_.exceeded_limit();
+    update.completed = true;
+    update.samples = detector_.take();
+    const auto closing_silence = sample_count(options_.silence_ms);
+    const auto retained_tail = sample_count(std::min(options_.silence_ms, retained_tail_ms));
+    if (update.samples.size() > closing_silence) update.samples.resize(update.samples.size() - closing_silence + retained_tail);
+    reset_detector();
+}
+
+CaptureUpdate DuplexCaptureProcessor::push(const float * samples, std::size_t count) {
+    CaptureUpdate update;
+    if (!count) return update;
+    if (!samples || count > analysis_frame_samples) throw std::invalid_argument("Capture frames must contain at most 20 ms of mono 16 kHz PCM");
+    for (std::size_t index = 0; index < count; ++index) {
+        if (!std::isfinite(samples[index])) throw std::invalid_argument("Capture PCM must be finite");
+    }
+    update.rms = rms(samples, count);
+    if (!ready_) {
+        priming_.insert(priming_.end(), samples, samples + count);
+        if (update.rms > minimum_noise_rms && update.rms < options_.threshold) calibration_rms_.push_back(update.rms);
+        if (priming_.size() < sample_count(options_.priming_ms)) return update;
+        calibrate();
+        update.became_ready = true;
+        for (std::size_t offset = 0; offset < priming_.size(); offset += analysis_frame_samples) {
+            process_frame(priming_.data() + offset, std::min(analysis_frame_samples, priming_.size() - offset), update);
+        }
+        priming_.clear();
+        return update;
+    }
+    process_frame(samples, count, update);
+    return update;
+}
+
+} // namespace qvac::conversation::app

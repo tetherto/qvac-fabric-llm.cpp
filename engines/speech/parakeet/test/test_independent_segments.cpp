@@ -368,6 +368,18 @@ void check_geometry_mismatch() {
 }  // namespace
 
 int main() {
+    using parakeet::resolve_auto_language_gate_ms;
+    constexpr int maximum_language_gate_ms = 20000;
+    if (resolve_auto_language_gate_ms(0, maximum_language_gate_ms) != maximum_language_gate_ms ||
+        resolve_auto_language_gate_ms(2000, maximum_language_gate_ms) != 2000 ||
+        resolve_auto_language_gate_ms(maximum_language_gate_ms, maximum_language_gate_ms) != maximum_language_gate_ms)
+        fail("automatic language gating preserves the native default and accepts shorter probes");
+    for (const int gate_ms : {-1, maximum_language_gate_ms + 1}) {
+        bool rejected = false;
+        try { resolve_auto_language_gate_ms(gate_ms, maximum_language_gate_ms); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        if (!rejected) fail("invalid automatic language probe duration was accepted");
+    }
     using parakeet::resolve_tdt_push_chunk_ms;
     if (resolve_tdt_push_chunk_ms(0) != 30000 ||
         resolve_tdt_push_chunk_ms(30000) != 30000 ||

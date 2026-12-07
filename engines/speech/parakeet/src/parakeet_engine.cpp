@@ -55,6 +55,8 @@ StreamingOptions resolve_transcription_stream_options(const ParakeetCtcModel & m
     StreamingOptions result = requested;
     result.chunk_ms = resolve_transcription_chunk_ms(requested.chunk_ms,
         model.model_variant == "transcribepsy-250m-eu");
+    result.auto_language_gate_ms = resolve_auto_language_gate_ms(requested.auto_language_gate_ms,
+        kTranscribePsyEuGateSeconds * 1000);
     return result;
 }
 
@@ -2659,7 +2661,7 @@ bool StreamSession::Impl::resolve_eu_route() {
     if (eu_route_resolved || model.model_variant != "transcribepsy-250m-eu") return true;
     const auto & language = engine_impl->opts.language;
     const bool automatic = language.empty() || language == "auto";
-    const size_t gate_samples = (size_t) kTranscribePsyEuGateSeconds * opts.sample_rate;
+    const size_t gate_samples = (size_t) opts.auto_language_gate_ms * opts.sample_rate / 1000;
     if (automatic && pending.size() < gate_samples && !finalized) return false;
     const int samples = (int) std::min(pending.size(), gate_samples);
     if (samples == 0) return false;

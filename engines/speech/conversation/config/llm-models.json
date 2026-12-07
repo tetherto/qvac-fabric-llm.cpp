@@ -1,0 +1,45 @@
+[
+  {
+    "id": "botpsy-0.8b",
+    "name": "BotPsy 0.8B",
+    "path": "speech-to-speech-exploration/models/botpsy/botpsy-0.8b-q4_k_m-imat.gguf",
+    "sampling": {
+      "temperature": 0.3,
+      "topP": 0.9,
+      "topK": 40
+    }
+  },
+  {
+    "id": "qwen3-4b-instruct-2507",
+    "name": "Qwen3 4B Instruct",
+    "path": "speech-to-speech-exploration/models/qwen3/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "sampling": {
+      "temperature": 0.7,
+      "topP": 0.8,
+      "topK": 20
+    },
+    "sizeBytes": 2497281120,
+    "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+    "source": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507"
+  },
+  {
+    "id": "qwen3.5-2b",
+    "name": "Qwen3.5 2B",
+    "path": "speech-to-speech-exploration/models/qwen3.5/Qwen3.5-2B-Q4_K_M.gguf",
+    "sampling": {
+      "temperature": 1.0,
+      "topP": 1.0,
+      "topK": 20,
+      "repeatPenalty": 1.0
+    },
+    "sizeBytes": 1280835840,
+    "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+    "source": "https://huggingface.co/Qwen/Qwen3.5-2B",
+    "downloadUrl": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
+  },
+  {
+    "id": "custom",
+    "name": "Custom GGUF",
+    "path": ""
+  }
+]
