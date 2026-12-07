@@ -38,6 +38,7 @@ jobs:
             -DLLAMA_BUILD_COMMON=OFF \
             -DLLAMA_BUILD_TESTS=ON \
             -DFABRIC_BUILD_TRANSLATION=ON \
+            -DGGML_CPU=ON \
             -DGGML_NATIVE=OFF \
             -DGGML_CCACHE=OFF
 
