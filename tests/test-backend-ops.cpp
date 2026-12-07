@@ -3681,6 +3681,7 @@ struct test_farthest_point_sample : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
         ggml_tensor * input = ggml_get_tensor(ctx, "points");
         std::vector<float> xyz(ggml_nelements(input));
         if (points == 3) {
@@ -3691,7 +3692,7 @@ struct test_farthest_point_sample : public test_case {
             for (int i = 0; i < batch; ++i) {
                 float * cloud = xyz.data() + i * points * 3;
                 cloud[3 * 1] = 2;
-                cloud[3 * 128 + 1] =  2;
+                cloud[3 * 128 + 1] = 2;
                 cloud[3 * 256 + 1] = -2;
                 cloud[3 * 512] = 2;
             }
