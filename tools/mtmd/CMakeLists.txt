@@ -131,7 +131,9 @@ if (MTMD_VIDEO)
     target_compile_definitions(mtmd PRIVATE MTMD_VIDEO)
 endif()
 
-# Core ML sidecar for the vision tower FFN, built with the text FFN sidecar (LLAMA_COREML_FFN)
+# Core ML sidecar for the vision encoder FFN, built with the text FFN sidecar (LLAMA_COREML_FFN).
+# src/CMakeLists.txt rejects builds without a linked Metal backend and adds GGML_METAL_CUSTOM_OPS to ggml-metal;
+# the exporter header and the template come from src/.
 if (LLAMA_COREML_FFN)
     include(${CMAKE_CURRENT_SOURCE_DIR}/mtmd-coreml-ffn-templates.cmake)
     target_sources(mtmd PRIVATE mtmd-coreml-ffn.mm)

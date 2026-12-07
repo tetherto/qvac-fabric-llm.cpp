@@ -98,6 +98,8 @@ def main():
     logging.basicConfig(level=logging.INFO)
     if args.output.exists():
         parser.error("output already exists")
+    if args.weights == "f16" and args.act != "gelu":
+        parser.error("--weights f16 needs --act gelu: the exporter writes FP16 up and down blobs only")
     C, H = args.channels, args.hidden
     rng = np.random.default_rng(11259)
     shapes = (("gate", (C, H)), ("up", (C, H)), ("down", (H, C))) if args.act == "swiglu" else (("up", (C, H)), ("upb", (C,)), ("down", (H, C)))

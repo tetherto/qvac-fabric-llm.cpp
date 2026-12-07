@@ -171,6 +171,7 @@ struct mtmd_context_params {
     bool skip_audio;
 
     // writable directory for the Core ML FFN programs of the vision encoder, NULL disables them.
+    // Only the user may write to it: cached programs are loaded without a check.
     // Needs a -DLLAMA_COREML_FFN=ON build; unsupported encoders keep the normal FFN.
     const char * coreml_ffn_cache;
 };

@@ -147,8 +147,10 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
 
     // before the warmup, which reserves the graph with the sidecar's operations
     if (!params.coreml_ffn_cache.empty() && model.modality == MTMD_MODALITY_VISION) {
-        const bool metal = backends.backend && std::string(ggml_backend_name(backends.backend)).rfind("MTL", 0) == 0;
-        std::string error = metal ? "" : "Core ML FFN requires the Metal backend";
+        // the sidecar's shared events are created on the default Metal device
+        ggml_backend_dev_t dev = backends.backend ? ggml_backend_get_device(backends.backend) : nullptr;
+        const bool metal = dev && std::string(ggml_backend_dev_name(dev)) == "MTL0";
+        std::string error = metal ? "" : "Core ML FFN requires the default Metal device";
         if (metal) {
             coreml_ffn.reset(mtmd_coreml_ffn_load(model, params.mmproj_path, params.coreml_ffn_cache, error));
         }

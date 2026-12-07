@@ -18,6 +18,7 @@ namespace {
 constexpr int rows = 512;
 constexpr int min_tokens = 256;
 constexpr int metal_channels = 1024;
+constexpr int max_chunks = 32; // 16384 rows, the largest default image
 std::mutex registry_mutex;
 size_t registered_runtimes = 0;
 
@@ -176,8 +177,15 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, const std::stri
             for (const auto & layer : model.layers) {
                 require(layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b && !layer.ff_gate_w &&
                     layer.ff_up_w->ne[0] == hp.n_embd && layer.ff_up_w->ne[1] == hp.n_ff &&
-                    layer.ff_up_b->type == GGML_TYPE_F32 && layer.ff_down_b->type == GGML_TYPE_F32,
+                    layer.ff_down_w->ne[0] == hp.n_ff && layer.ff_down_w->ne[1] == hp.n_embd &&
+                    layer.ff_up_b->type == GGML_TYPE_F32 && layer.ff_up_b->ne[0] == hp.n_ff &&
+                    layer.ff_down_b->type == GGML_TYPE_F32 && layer.ff_down_b->ne[0] == hp.n_embd,
                     "every vision layer needs a dense FFN with biases and no gate");
+                // not measured with the encoders that feed intermediate layers to the text model (Qwen3-VL)
+                require(!layer.has_deepstack(), "Core ML FFN does not support deepstack vision encoders");
+                // compute buffers use the same buffer type as the weights; private ones cannot be bound to Core ML
+                require(ggml_backend_metal_tensor_is_shared(layer.ff_up_w) && ggml_backend_metal_tensor_is_shared(layer.ff_down_w),
+                    "Core ML FFN requires shared Metal storage");
             }
             const auto tmpl = builtin_template();
             require(hp.n_ff - metal_channels == tmpl.channels, "template does not match the FFN");
@@ -261,14 +269,19 @@ bool mtmd_coreml_ffn_check(mtmd_coreml_ffn * runtime) {
 ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * input,
         ggml_tensor * up, ggml_tensor * up_b, ggml_tensor * down, ggml_tensor * down_b, int il) {
     if (!runtime || il < runtime->first_layer || size_t(il) >= runtime->layers.size() || input->type != GGML_TYPE_F32 ||
-        input->ne[0] != runtime->hidden || input->ne[1] < min_tokens || input->ne[2] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input)) {
+        input->ne[0] != runtime->hidden || !ggml_is_contiguous(input)) {
         return nullptr;
     }
     const int64_t hidden = runtime->hidden;
     const int64_t channels = runtime->channels;
     const int64_t m = metal_channels;
-    const int64_t n = input->ne[1];
+    const int64_t n = ggml_nrows(input);
     const int64_t chunks = n / rows + (n % rows >= min_tokens ? 1 : 0);
+    // each chunk adds about 7 graph nodes per layer; keep the graph within its fixed max_nodes
+    if (n < min_tokens || chunks > max_chunks) {
+        return nullptr;
+    }
+    input = ggml_reshape_2d(ctx, input, hidden, n);
     auto & layer = *runtime->layers[il];
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> started;
     for (int64_t c = 0; c < chunks; ++c) {

@@ -1,9 +1,9 @@
 #pragma once
 
-// Load-time export of the FFN sidecar: no conversion step for users. A template made by
-// llama-coreml-ffn-templates/make_template.py holds the int8 Core ML program for one channel count; for each layer and
-// channel range the runtime writes weights/weight.bin from the GGUF (per-channel symmetric int8, computed like
-// coremltools so the packages match an offline export), compiles the package and keeps the compiled model in a cache
+// Load-time export of the FFN sidecars: no conversion step for users. A template made by
+// llama-coreml-ffn-templates/make_template.py holds the Core ML program for one channel count; for each layer and
+// channel range the runtime writes weights/weight.bin from the GGUF (per-channel symmetric int8 computed like
+// coremltools, or FP16 for the vision template), compiles the package and keeps the compiled model in a cache
 // keyed by the GGUF and the range.
 
 #include "ggml.h"
@@ -59,6 +59,11 @@ struct otf_template {
             }
         }
         if (blobs.empty() || channels == 0) { throw std::runtime_error("empty template layout"); }
+        for (const auto & blob : blobs) {
+            if (blob.kind != "zero" && (blob.start < 0 || blob.start >= blob.end || blob.end > channels)) {
+                throw std::runtime_error("template blob outside the channel range");
+            }
+        }
     }
 
     void load(const std::filesystem::path & path) {

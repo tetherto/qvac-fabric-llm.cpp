@@ -1,7 +1,8 @@
 #pragma once
 
 // Core ML sidecar for the FFN of a vision encoder: Metal runs part of the intermediate channels, a Core ML program on
-// CPU + Neural Engine runs the rest (same design as src/llama-coreml-ffn.mm). Supports the Qwen3.5 vision encoder.
+// CPU + Neural Engine runs the rest. Supports the Qwen3.5 vision encoder.
+// The runtime follows src/llama-coreml-ffn.mm (events, start/finish ops, failure drain): change both together.
 
 #include "ggml.h"
 
@@ -16,7 +17,7 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, const std::stri
 void mtmd_coreml_ffn_free(mtmd_coreml_ffn * runtime);
 // call after the graph compute: false if a prediction failed, which fails that encode only
 bool mtmd_coreml_ffn_check(mtmd_coreml_ffn * runtime);
-// FFN output incl. both biases for input [n_embd, n_tokens], or nullptr to use the normal FFN
+// FFN output [n_embd, rows] incl. both biases for a contiguous input of n_embd columns, or nullptr to use the normal FFN
 ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * input,
         ggml_tensor * up, ggml_tensor * up_b, ggml_tensor * down, ggml_tensor * down_b, int il);
 #else

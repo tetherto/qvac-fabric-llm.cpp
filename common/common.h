@@ -631,7 +631,7 @@ struct common_params {
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
-    bool coreml_ffn        = false; // run part of each supported Qwen prefill FFN through Core ML
+    bool coreml_ffn        = false; // run part of each supported Qwen prefill and vision encoder FFN through Core ML
     std::string coreml_ffn_cache;   // compiled Core ML FFN programs, empty = <cache dir>/coreml-ffn
     int32_t coreml_ffn_metal    = 0; // Metal channels per FFN, 0 = automatic selection
     int32_t coreml_ffn_packages = 0; // Core ML programs per FFN, 0 = automatic selection

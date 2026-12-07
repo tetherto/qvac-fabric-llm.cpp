@@ -75,6 +75,42 @@ int main() {
         check(f16_bytes.size() == 448 && memcmp(f16_bytes.data() + 128, up_rows, 8) == 0, "FP16 up rows of the channel range");
         check(memcmp(f16_bytes.data() + 256, bias, 4) == 0, "FP16 up bias of the channel range");
         check(memcmp(f16_bytes.data() + 384, down_cols, 8) == 0, "FP16 down columns of the channel range");
+
+        // otf_layer::read from a GGUF: gated text FFN (blk.), non-gated vision FFN with an up bias (v.blk.)
+        const auto gguf_path = dir / "ffn.gguf";
+        {
+            ggml_init_params ip = {64 * 1024, nullptr, false};
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> meta(ggml_init(ip), ggml_free);
+            std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+            auto add = [&](const char * name, ggml_type type, int64_t ne0, int64_t ne1, float base) {
+                ggml_tensor * tensor = ne1 > 1 ? ggml_new_tensor_2d(meta.get(), type, ne0, ne1) : ggml_new_tensor_1d(meta.get(), type, ne0);
+                ggml_set_name(tensor, name);
+                for (int64_t i = 0; i < ne0 * ne1; ++i) {
+                    if (type == GGML_TYPE_F16) { ((ggml_fp16_t *) tensor->data)[i] = ggml_fp32_to_fp16(base + i); }
+                    else { ((float *) tensor->data)[i] = base + i; }
+                }
+                gguf_add_tensor(gguf.get(), tensor);
+            };
+            add("blk.0.ffn_gate.weight", GGML_TYPE_F16, 2, 4, 100);
+            add("blk.0.ffn_up.weight", GGML_TYPE_F16, 2, 4, 200);
+            add("blk.0.ffn_down.weight", GGML_TYPE_F16, 4, 2, 300);
+            add("v.blk.0.ffn_up.weight", GGML_TYPE_F16, 2, 4, 10);
+            add("v.blk.0.ffn_up.bias", GGML_TYPE_F32, 4, 1, -5);
+            add("v.blk.0.ffn_down.weight", GGML_TYPE_F16, 4, 2, 20);
+            check(gguf_write_to_file(gguf.get(), gguf_path.c_str(), false), "write the test GGUF");
+        }
+        otf_layer gated;
+        gated.read(gguf_path.string(), 0);
+        check(gated.hidden == 2 && gated.inter == 4 && gated.up_bias.empty(), "gated FFN shape");
+        check(gated.gate[7] == 107 && gated.up[0] == 200 && gated.down[7] == 307, "gated FFN weights");
+        otf_layer encoder;
+        encoder.read(gguf_path.string(), 0, "v.blk.", false);
+        check(encoder.hidden == 2 && encoder.inter == 4 && encoder.gate.empty(), "non-gated FFN shape");
+        check(encoder.up[7] == 17 && encoder.up_bias.size() == 4 && encoder.up_bias[3] == -2 && encoder.down[0] == 20, "non-gated FFN weights");
+        bool no_bias = false;
+        try { otf_layer missing; missing.read(gguf_path.string(), 0, "blk.", false); } catch (const std::runtime_error &) { no_bias = true; }
+        check(no_bias, "a non-gated FFN without an up bias must be rejected");
+
         const auto first = otf_cache_dir(dir, (dir / "Data/com.apple.CoreML/model.mlmodel").string(), t);
         t.program[0] = 9;
         check(first != otf_cache_dir(dir, (dir / "Data/com.apple.CoreML/model.mlmodel").string(), t), "template program must invalidate cache");
