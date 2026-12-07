@@ -25116,7 +25116,7 @@ static bool ggml_vk_supports_convrot(const vk_device & device, const ggml_tensor
 static bool ggml_vk_supports_rope_flux(const vk_device & device, const ggml_tensor * op) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * pe = op->src[1];
-    if (x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || (pe && pe->type != GGML_TYPE_F32)) {
+    if (op->op_params[0] != 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || (pe && pe->type != GGML_TYPE_F32)) {
         return false;
     }
     const uint64_t groups = CEIL_DIV((uint64_t) ggml_nelements(op) / 2, rope_flux_workgroup_size);
