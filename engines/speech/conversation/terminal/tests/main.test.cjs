@@ -50,7 +50,7 @@ test('an unusable log directory rejects before spawning the native child', async
   let launches = 0;
   await assert.rejects(runConversation(createDefaults(), directory, [], {
     spawnProcess() { ++launches; throw new Error('Native process must not launch'); },
-  }), error => ['EISDIR', 'EPERM', 'EACCES'].includes(error.code));
+  }), error => ['EEXIST', 'EISDIR', 'EPERM', 'EACCES'].includes(error.code));
   assert.equal(launches, 0);
 });
 
@@ -60,10 +60,92 @@ test('the command-line launcher reports an unusable log without an unhandled str
   await fs.writeFile(settings, JSON.stringify({ executable: path.join(directory, 'never-launched') }));
   await assert.rejects(execute(process.execPath, [path.join(__dirname, '../main.cjs'), settings, directory]), error => {
     assert.equal(error.code, 1);
-    assert.match(error.stderr, /EISDIR|EPERM|EACCES/);
+    assert.match(error.stderr, /EEXIST|EISDIR|EPERM|EACCES/);
     assert.doesNotMatch(error.stderr, /Unhandled|Could not start conversation/);
     return true;
   });
+});
+
+test('existing settings and model files survive a conflicting log destination', async t => {
+  const directory = await temporaryDirectory(t);
+  const inputs = [
+    ['settings.json', Buffer.from(JSON.stringify({ executable: 'never-launched' }))],
+    ['model.gguf', Buffer.from([0x47, 0x47, 0x55, 0x46, 0x00, 0xff])],
+  ];
+  for (const [filename, original] of inputs) {
+    const input = path.join(directory, filename);
+    await fs.writeFile(input, original);
+    let launches = 0;
+    await assert.rejects(runConversation(createDefaults(), input, [], {
+      spawnProcess() { ++launches; throw new Error('Native process must not launch'); },
+    }), { code: 'EEXIST' });
+    assert.equal(launches, 0);
+    assert.deepEqual(await fs.readFile(input), original);
+  }
+});
+
+test('the CLI preserves settings when they are also supplied as the log path', async t => {
+  const directory = await temporaryDirectory(t);
+  const settings = path.join(directory, 'settings.json');
+  const original = JSON.stringify({ executable: path.join(directory, 'never-launched') });
+  await fs.writeFile(settings, original);
+  await assert.rejects(execute(process.execPath, [path.join(__dirname, '../main.cjs'), settings, settings]), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /EEXIST/);
+    assert.doesNotMatch(error.stderr, /Could not start conversation/);
+    return true;
+  });
+  assert.equal(await fs.readFile(settings, 'utf8'), original);
+});
+
+test('log creation rejects hard-link and symlink aliases without changing their input', async t => {
+  const directory = await temporaryDirectory(t);
+  const model = path.join(directory, 'model.gguf');
+  const original = 'Original model bytes';
+  await fs.writeFile(model, original);
+  const rejectAlias = async alias => {
+    await assert.rejects(runConversation(createDefaults(), alias, [], {
+      spawnProcess() { throw new Error('Native process must not launch'); },
+    }), { code: 'EEXIST' });
+    assert.equal(await fs.readFile(model, 'utf8'), original);
+  };
+  const hardLink = path.join(directory, 'hard-link.log');
+  await fs.link(model, hardLink);
+  await rejectAlias(hardLink);
+  await t.test('symlink alias', async subtest => {
+    const symbolicLink = path.join(directory, 'symbolic-link.log');
+    try { await fs.symlink(model, symbolicLink, 'file'); }
+    catch (error) {
+      if (!['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) throw error;
+      subtest.skip('This environment cannot create file symlinks');
+      return;
+    }
+    await rejectAlias(symbolicLink);
+  });
+});
+
+test('a new log records events and a repeated destination preserves the existing session', async t => {
+  const directory = await temporaryDirectory(t);
+  const logPath = path.join(directory, 'session.log');
+  const child = fakeChild();
+  const event = '{"type":"transcript","text":"Hello","turn":1}\n';
+  const result = await runConversation(createDefaults(), logPath, [], {
+    output: outputSink(), errorOutput: outputSink(), signals: new EventEmitter(),
+    spawnProcess: () => {
+      setImmediate(() => {
+        child.stdout.end(event);
+        child.stderr.end();
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  assert.equal(result, 0);
+  assert.equal(await fs.readFile(logPath, 'utf8'), event);
+  await assert.rejects(runConversation(createDefaults(), logPath, [], {
+    spawnProcess() { throw new Error('Native process must not launch'); },
+  }), { code: 'EEXIST' });
+  assert.equal(await fs.readFile(logPath, 'utf8'), event);
 });
 
 test('a later log write failure requests graceful shutdown and returns failure', async () => {

@@ -1,6 +1,7 @@
 #include "audio.h"
 #include "duplex_capture.h"
 #include "playback_progress.h"
+#include "terminal_display.h"
 #include "miniaudio.h"
 
 #include <algorithm>
@@ -151,9 +152,9 @@ AudioDevices audio_devices() {
 void list_audio_devices() {
     const auto devices = audio_devices();
     std::cout << "Capture devices:\n";
-    for (const auto & device : devices.capture) std::cout << "  " << device.index << ": " << device.name << (device.is_default ? " (default)" : "") << '\n';
+    for (const auto & device : devices.capture) std::cout << "  " << device.index << ": " << escape_terminal_text(device.name) << (device.is_default ? " (default)" : "") << '\n';
     std::cout << "Playback devices:\n";
-    for (const auto & device : devices.playback) std::cout << "  " << device.index << ": " << device.name << (device.is_default ? " (default)" : "") << '\n';
+    for (const auto & device : devices.playback) std::cout << "  " << device.index << ": " << escape_terminal_text(device.name) << (device.is_default ? " (default)" : "") << '\n';
 }
 
 std::vector<float> capture_turn(const CaptureOptions & options, const std::atomic<bool> & stop,

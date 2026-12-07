@@ -1,8 +1,10 @@
 #include "events.h"
+#include "pipe_output.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <iostream>
 #include <locale>
 #include <sstream>
 #include <condition_variable>
@@ -51,9 +53,11 @@ std::string json_string(const std::string & value) {
 
 class EventWriter::Dispatch {
 public:
-    explicit Dispatch(std::ostream & output) : output_(output), worker_([this] { run(); }) {}
+    explicit Dispatch(std::ostream & output)
+        : output_(output), pipe_(&output == &std::cout), worker_([this] { run(); }) {}
     ~Dispatch() {
         { std::lock_guard<std::mutex> lock(mutex_); closing_ = true; }
+        pipe_.request_shutdown();
         changed_.notify_all();
         worker_.join();
     }
@@ -81,6 +85,7 @@ public:
 private:
     struct Entry { std::string json, key; };
     std::ostream & output_;
+    PipeOutput pipe_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<Entry> queue_;
@@ -97,16 +102,17 @@ private:
             queue_.pop_front();
             writing_ = true;
             lock.unlock();
-            output_ << entry.json << '\n' << std::flush;
-            if (!output_) throw std::runtime_error("Native event output failed");
+            const bool delivered = deliver(entry.json);
             lock.lock();
             writing_ = false;
+            if (!delivered) queue_.clear();
             changed_.notify_all();
+            if (!delivered) return;
         }
     }
 
     void run() noexcept {
-        try { drain(); }
+        try { pipe_.prepare_worker(); drain(); }
         catch (...) {
             std::lock_guard<std::mutex> lock(mutex_);
             failure_ = std::current_exception();
@@ -114,6 +120,13 @@ private:
             writing_ = false;
             changed_.notify_all();
         }
+    }
+
+    bool deliver(const std::string & json) {
+        if (pipe_.active()) return pipe_.write_line(json + '\n');
+        output_ << json << '\n' << std::flush;
+        if (!output_) throw std::runtime_error("Native event output failed");
+        return true;
     }
 };
 

@@ -10,6 +10,7 @@
 #include "endpoint_review.h"
 #include "playback_feedback.h"
 #include "speech_outcome.h"
+#include "terminal_display.h"
 #include "conversation/interjection.h"
 #include "conversation/pipeline.h"
 
@@ -36,7 +37,7 @@ LiveRecognitionOptions live_recognition_options(const Options & options) {
 LiveRecognition::PartialCallback partial_transcripts(EventWriter & events) {
     return [&events](int turn, const std::string & text) {
         events.text("transcript_partial", text, turn);
-        if (!events.enabled() && !text.empty()) std::cout << "\nYou (live): " << text << '\n' << std::flush;
+        if (!events.enabled() && !text.empty()) std::cout << "\nYou (live): " << escape_terminal_text(text) << '\n' << std::flush;
     };
 }
 
@@ -101,7 +102,7 @@ class UnusedRecognizer final : public Recognizer {
 void report_state(EventWriter & events, const std::string & state,
                   const std::string & message = {}, int turn = 0) {
     events.state(state, message, turn);
-    if (!events.enabled() && !message.empty()) std::cout << message << '\n' << std::flush;
+    if (!events.enabled() && !message.empty()) std::cout << escape_terminal_text(message) << '\n' << std::flush;
 }
 
 TurnCallbacks callbacks_for(AudioOutput & output, const std::atomic<bool> & stop,
@@ -115,14 +116,14 @@ TurnCallbacks callbacks_for(AudioOutput & output, const std::atomic<bool> & stop
         if (activity->cancellation.cancelled()) return;
         events.text("transcript", text, turn);
         events.state(will_reply ? "thinking" : "listening", {}, turn);
-        if (!events.enabled()) std::cout << "You: " << text << '\n';
+        if (!events.enabled()) std::cout << "You: " << escape_terminal_text(text) << '\n';
     };
     callbacks.on_text = [&events, turn, activity](const std::string & text) {
         std::lock_guard<std::mutex> lock(activity->events_mutex);
         if (activity->cancellation.cancelled()) return;
         events.state("answering", {}, turn);
         events.text("assistant_text", text, turn);
-        if (!events.enabled()) std::cout << text << ' ' << std::flush;
+        if (!events.enabled()) std::cout << escape_terminal_text(text) << ' ' << std::flush;
     };
     callbacks.on_audio = [&output, &stop, &events, turn, activity](const float * samples, std::size_t count, int rate) {
         {
@@ -156,6 +157,7 @@ Audio capture_user_turn(const Options & options, const std::atomic<bool> & stop,
         },
         [&events](float rms) { events.input_level(rms * microphone_visual_gain); },
         [&transcription](const CaptureUpdate & update) { return transcription.observe(update); });
+    transcription.discard_unfinished();
     events.input_level(0);
     events.set_microphone_active(false);
     return audio;
@@ -166,7 +168,7 @@ void report_turn(EventWriter & events, int turn, std::int64_t milliseconds,
     if (result.speech_failed) {
         constexpr auto message = "Speech synthesis stopped before the answer finished. You can continue the conversation.";
         events.notice(message);
-        if (!events.enabled()) std::cout << '\n' << message << "\n" << result.speech_error << '\n';
+        if (!events.enabled()) std::cout << '\n' << message << "\n" << escape_terminal_text(result.speech_error) << '\n';
     }
     events.turn_end(turn, milliseconds, pipeline.history().size(), result);
     events.state(result.interrupted ? "listening" : "idle", {}, turn);
@@ -280,7 +282,7 @@ public:
             decision = plan_listening_reply(evaluator_.get(), pipeline.history(), listening, transcript,
                                            review.cancellation(), enabled_);
         } catch (const std::exception & error) {
-            disable(events, error);
+            if (!review.cancellation().cancelled()) disable(events, error);
         }
         if (review.continued()) {
             decision = {};
@@ -310,9 +312,11 @@ public:
                 }
                 continue;
             }
-            const auto decision = decide(pipeline, *candidate, session, events, turn);
-            if (!decision.interrupt || session.cancelled()) continue;
-            const auto checked = ready(turn, *candidate, decision.text, session, events);
+            auto speculation = reviews_.speculate(turn, session);
+            const auto decision = decide(pipeline, *candidate, speculation.cancellation(), events, turn);
+            if (!decision.interrupt || speculation.cancellation().cancelled()) continue;
+            const auto checked = ready(turn, *candidate, decision.text, speculation.cancellation(), events);
+            if (speculation.cancellation().cancelled()) continue;
             if (!checked) {
                 trace(turn, "declined=updated_context");
                 continue;
@@ -370,7 +374,7 @@ private:
                 accepted = evaluator_->still_applies(latest->text, latest->latest_text, session, proposed_text) &&
                     watch_.compatible(turn, *latest);
             } catch (const std::exception & error) {
-                disable(events, error);
+                if (!session.cancelled()) disable(events, error);
             }
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -383,7 +387,7 @@ private:
     void disable(EventWriter & events, const std::exception & error) {
         enabled_ = false;
         events.notice("Interjection checks stopped after an inference error. Normal conversation continues.");
-        std::cerr << "Interjection check failed: " << error.what() << '\n';
+        std::cerr << "Interjection check failed: " << escape_terminal_text(error.what()) << '\n';
     }
 
     InterjectionDecision decide(const Pipeline & pipeline, const InterjectionCandidate & candidate,
@@ -397,7 +401,7 @@ private:
             decision.interrupt = !decision.text.empty();
         }
         catch (const std::exception & error) {
-            disable(events, error);
+            if (!session.cancelled()) disable(events, error);
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started).count();
@@ -434,8 +438,9 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, AudioOu
             if (!events.enabled()) std::cout << '\n' << message << '\n' << std::flush;
         },
         [&transcription, &interjections](const CaptureUpdate & update) {
-            interjections.observe_capture(update);
-            return transcription.observe(update);
+            const auto accepted = transcription.observe(update);
+            if (accepted) interjections.observe_capture(update);
+            return accepted;
         });
     PlaybackCaptureBinding binding(input, output);
     input.wait_ready();
@@ -546,7 +551,7 @@ int main(int argc, char ** argv) {
     } catch (const std::exception & error) {
         try { events.state("error", error.what()); }
         catch (...) { /* The event sink may be the source of the failure. */ }
-        std::cerr << "Error: " << error.what() << "\nUse --help for usage.\n";
+        std::cerr << "Error: " << escape_terminal_text(error.what()) << "\nUse --help for usage.\n";
         return 1;
     }
 }

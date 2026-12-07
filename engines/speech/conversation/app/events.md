@@ -11,6 +11,14 @@ snapshot, so a stalled reader does not block microphone processing. Finalized
 transcripts, assistant text, and other ordered events remain FIFO. The pending
 queue is bounded to 256 events; exceeding that ordered backlog stops the session
 with an explicit error instead of growing memory without a limit.
+Stdout pipe writes are nonblocking and interruptible during shutdown. The writer
+allows 200 ms to drain pending output, then abandons undelivered bytes if the
+reader remains stalled. Cancellation can therefore leave a partial final event;
+frontends must not require that event before observing process exit.
+
+The native human-readable display escapes terminal control characters in model
+text, transcripts, device names, and errors. JSON events retain their original
+text values for programmatic consumers.
 
 External frontends can launch the same executable with `--control-stdin` and an
 open stdin pipe. Writing `stop\n`, or closing that pipe, signals cancellation to
