@@ -70,12 +70,18 @@ struct decoder_weights {
     linear_weights lm_head;
 };
 
+// The optional source mask is a contiguous F16 or F32 vector with one entry per source token.
+// In both builders, 0 allows a source key and -infinity blocks it. At least one key must be allowed.
 ggml_tensor * build_encoder(
         ggml_context * ctx, const stack_config & config, const encoder_weights & weights,
-        ggml_tensor * tokens, ggml_tensor * positions);
+        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * source_mask = nullptr);
 
+// The causal mask is contiguous F16 or F32, with one row per query and keys across each row.
+// Use 0 for allowed keys and -infinity for blocked keys. Each row needs an allowed key.
+// Pass the same optional source mask used by the encoder to mask cross-attention.
 ggml_tensor * build_decoder(
         ggml_context * ctx, const stack_config & config, const decoder_weights & weights,
-        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * causal_mask, ggml_tensor * encoder_output);
+        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * causal_mask, ggml_tensor * encoder_output,
+        ggml_tensor * source_mask = nullptr);
 
 }

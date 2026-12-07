@@ -29,12 +29,17 @@ constexpr size_t graph_nodes = 512;
 constexpr float tolerance = 2e-5f;
 
 constexpr std::array<int32_t, 3> source_ids = {2, 5, 0};
+constexpr int32_t pad_id = 6;
+constexpr std::array<int32_t, 5> padded_source_ids = {source_ids[0], source_ids[1], source_ids[2], pad_id, pad_id};
 constexpr std::array<int32_t, 4> target_ids = {6, 3, 1, 4};
 constexpr std::array<int32_t, 4> changed_target_ids = {6, 3, 5, 2};
-constexpr std::array<int32_t, 3> source_positions = {0, 1, 2};
+constexpr std::array<int32_t, 5> source_positions = {0, 1, 2, 3, 4};
 constexpr std::array<int32_t, 4> target_positions = {0, 1, 2, 3};
 constexpr size_t shared_prefix = 2;
 constexpr float blocked_attention = -std::numeric_limits<float>::infinity();
+constexpr std::array<float, padded_source_ids.size()> source_padding_mask = {
+    0.0f, 0.0f, 0.0f, blocked_attention, blocked_attention,
+};
 constexpr std::array<float, target_ids.size() * target_ids.size()> causal_mask = {
     0.0f, blocked_attention, blocked_attention, blocked_attention,
     0.0f,             0.0f, blocked_attention, blocked_attention,
@@ -45,6 +50,7 @@ constexpr std::array<float, target_ids.size() * target_ids.size()> causal_mask =
 using encoder_values = std::array<float, model_width * source_ids.size()>;
 using decoder_values = std::array<float, target_vocab * target_ids.size()>;
 
+// Regenerate these reference arrays with generate_marian_reference.py.
 constexpr encoder_values transformers_scaled_silu_encoder = {
     -1.364840984f, 0.838568509f,  0.110684589f,  1.207789421f, -1.650845885f,  0.581433833f,
     -0.561248362f, -0.230988830f, 0.134638771f,  1.132968545f, -1.854351044f,  0.963437557f,
@@ -195,21 +201,23 @@ bool verify_causal_prefix(ggml_backend_t backend, ggml_cgraph * graph,
 }
 
 bool run_case(ggml_backend_t backend, activation fn, bool scale,
-        const encoder_values & expected_encoder, const decoder_values & expected_decoder) {
+        const encoder_values & expected_encoder, const decoder_values & expected_decoder, bool pad_source = false) {
     const size_t metadata_size = graph_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_nodes, false);
     const std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ metadata_size, nullptr, true }), ggml_free);
     weight_fixture fixture(ctx.get());
     const auto encoder = fixture.make_encoder();
     const auto decoder = fixture.make_decoder();
-    auto * source = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, source_ids.size());
-    auto * source_pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, source_positions.size());
+    const size_t source_count = pad_source ? padded_source_ids.size() : source_ids.size();
+    auto * source = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, source_count);
+    auto * source_pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, source_count);
+    auto * source_mask = pad_source ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, source_count) : nullptr;
     auto * target = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, target_ids.size());
     auto * target_pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, target_positions.size());
     auto * mask = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, target_ids.size(), target_ids.size());
 
-    auto * encoded = build_encoder(ctx.get(), { encoder_heads, fn, scale }, encoder, source, source_pos);
-    auto * logits = build_decoder(ctx.get(), { decoder_heads, fn, scale }, decoder, target, target_pos, mask, encoded);
-    if (!has_output_shape("encoder", encoded, model_width, source_ids.size()) ||
+    auto * encoded = build_encoder(ctx.get(), { encoder_heads, fn, scale }, encoder, source, source_pos, source_mask);
+    auto * logits = build_decoder(ctx.get(), { decoder_heads, fn, scale }, decoder, target, target_pos, mask, encoded, source_mask);
+    if (!has_output_shape("encoder", encoded, model_width, source_count) ||
             !has_output_shape("decoder", logits, target_vocab, target_ids.size())) {
         return false;
     }
@@ -224,8 +232,12 @@ bool run_case(ggml_backend_t backend, activation fn, bool scale,
         return false;
     }
     fixture.upload();
-    ggml_backend_tensor_set(source, source_ids.data(), 0, ggml_nbytes(source));
+    const int32_t * input_ids = pad_source ? padded_source_ids.data() : source_ids.data();
+    ggml_backend_tensor_set(source, input_ids, 0, ggml_nbytes(source));
     ggml_backend_tensor_set(source_pos, source_positions.data(), 0, ggml_nbytes(source_pos));
+    if (source_mask) {
+        ggml_backend_tensor_set(source_mask, source_padding_mask.data(), 0, ggml_nbytes(source_mask));
+    }
     ggml_backend_tensor_set(target, target_ids.data(), 0, ggml_nbytes(target));
     ggml_backend_tensor_set(target_pos, target_positions.data(), 0, ggml_nbytes(target_pos));
     ggml_backend_tensor_set(mask, causal_mask.data(), 0, ggml_nbytes(mask));
@@ -236,7 +248,7 @@ bool run_case(ggml_backend_t backend, activation fn, bool scale,
 
     encoder_values actual_encoder;
     decoder_values actual_decoder;
-    ggml_backend_tensor_get(encoded, actual_encoder.data(), 0, ggml_nbytes(encoded));
+    ggml_backend_tensor_get(encoded, actual_encoder.data(), 0, actual_encoder.size() * sizeof(float));
     ggml_backend_tensor_get(logits, actual_decoder.data(), 0, ggml_nbytes(logits));
     return matches("encoder", actual_encoder.data(), expected_encoder.data(), actual_encoder.size()) &&
            matches("decoder", actual_decoder.data(), expected_decoder.data(), actual_decoder.size()) &&
@@ -258,5 +270,7 @@ int main() {
             transformers_scaled_silu_decoder);
     const bool relu = run_case(backend.get(), activation::relu, false, transformers_unscaled_relu_encoder,
             transformers_unscaled_relu_decoder);
-    return silu && relu ? 0 : 1;
+    const bool padded = run_case(backend.get(), activation::silu, true, transformers_scaled_silu_encoder,
+            transformers_scaled_silu_decoder, true);
+    return silu && relu && padded ? 0 : 1;
 }
