@@ -213,6 +213,36 @@ ggml-hex: new session: HTP0 : session-id 0 domain-id 3 uri file:///libggml-htp-v
 | llama 1B Q4_0  | 729.75 MiB | 1.24 B | HTP        |  99 |       4 |     128 |    0 |  tg64 |  51.54 ± 1.13 |
 ```
 
+### Inkling 2 Mini prefill with DSpark
+
+On the OnePlus 13s with Hexagon v79, use `-b 128 -ub 128` for the short-context
+Inkling 2 Mini profile. A 72-token prompt fits in one microbatch at this setting.
+The target uses six CPU threads and `-ngl 29`, with a CPU-only Q8_0 DSpark draft
+model and up to three draft tokens per step.
+
+```bash
+./scripts/snapdragon/run.py --target adb --devices HTP0:0 -- \
+    llama-speculative-simple \
+    -m models/Inkling-2-Mini-UD-IQ2_XXS.gguf --device HTP0:0 -ngl 29 \
+    -lm mmap --fit off --no-host --no-repack -fa on \
+    -c 128 -b 128 -ub 128 -t 6 -tb 6 --temp 0 --seed 1 -n 5 -p "$prompt" \
+    --spec-type draft-dspark --spec-draft-n-max 3 \
+    -md models/Inkling-2-Mini-mainline-DSpark-Q8_0.gguf \
+    --spec-draft-device none --spec-draft-ngl 0 \
+    --spec-draft-threads 6 --spec-draft-threads-batch 6
+```
+
+Set `prompt` to the text to process. Use the `encoded` and `decoded` lines from
+`llama-speculative-simple` to compare prompt processing and generation separately.
+On a 72-token counting prompt, prefill fell from 37.4–41.9 s with `-ub 32` to
+19.7–19.8 s with `-ub 128`. All measured runs generated the same six tokens
+and accepted three drafts. Decode on this prompt took 31.0–34.2 s at `-ub 32`
+and 35.9–36.3 s at `-ub 128`, with different starting temperatures.
+
+On a separate 73-token Python completion, prefill fell from 46.8 s to 19.4 s.
+The two runs generated the same nine tokens and accepted six drafts. Decode
+took 36.8 s and 35.9 s respectively.
+
 ## Multi-Device Execution Modes
 
 The Hexagon backend supports multiple execution and partitioning modes to accommodate different model sizes, memory
