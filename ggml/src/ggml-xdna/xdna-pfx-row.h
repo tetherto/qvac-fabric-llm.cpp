@@ -28,6 +28,7 @@ struct xdna_pfx_row_rope {
     float attn_factor = 1.0f;
     float beta_fast   = 32.0f;
     float beta_slow   = 1.0f;
+    bool  truncate    = true;  // round the YaRN correction dims (ggml_rope_set_truncate)
 };
 
 // One sliding layer: Q [n][4 x 256], K and V [n][2 x 256] f32, row-major at byte offsets of `src` as the array sees

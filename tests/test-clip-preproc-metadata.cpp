@@ -2,7 +2,7 @@
 // divides by clip.vision.image_size and caps with clip.vision.preproc_image_size, and neither
 // degrades gracefully: a zero image_size reaches a GGML_ASSERT at the first image, which aborts
 // the process instead of failing the request, and a zero cap makes the refined size {0,0}, so
-// the grid is empty and the model silently receives the overview alone. clip_init has to reject
+// the grid is empty and the model silently receives the overview alone. mtmd_model_load has to reject
 // both while the file is still loading, where it is reportable.
 //
 // The fixtures are written here rather than committed: each is a metadata-only mmproj, which is
@@ -10,8 +10,9 @@
 // validation therefore still fails, on a missing tensor, and that difference in the message is
 // what tells the two apart.
 
-#include "clip.h"
-#include "clip-impl.h"
+#include "mtmd-model.h"
+#include "mtmd-impl.h"
+#include "mtmd.h"
 #include "ggml-alloc.h"
 #include "gguf.h"
 
@@ -37,7 +38,7 @@ struct fixture_params {
     // Defaults describe the shipped VisionPsy shape; the cases below vary one thing at a time.
     const char * proj_type = "visionpsy";
     bool write_preproc_image_size = true;
-    int override_no_upscale = -1; // what the caller passes in clip_context_params
+    int override_no_upscale = -1; // what the caller passes in mtmd_model_params
     int spatial_merge_size = 2;
     int image_min_pixels = 4096;
     int image_max_pixels = 262144;
@@ -127,22 +128,25 @@ static void expect_weight_buffers(int norm_elements, bool no_alloc) {
     p.memory_norm_elements = norm_elements;
     size_t expected = 0;
     const std::string path = write_fixture("memory", p, &expected);
-    clip_context_params cp = {};
-    cp.no_alloc = no_alloc;
-    cp.flash_attn_type = CLIP_FLASH_ATTN_TYPE_DISABLED;
-    cp.image_no_upscale = -1;
-    clip_init_result res = clip_init(path.c_str(), cp);
+    mtmd_model_params mp;
+    mp.no_alloc = no_alloc;
+    mp.image_no_upscale = -1;
+    mp.image_tile_mode = MTMD_IMAGE_TILE_MODE_SEQUENTIAL;
     size_t actual = 0;
     bool cpu_owner = false;
     bool null_owner = false;
-    if (res.ctx_v) {
+    try {
         ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        for (const auto & entry : clip_get_mem_usage(res.ctx_v)) {
-            actual += entry.second;
-            cpu_owner |= entry.first == cpu;
-            null_owner |= entry.first == nullptr;
+        mtmd_models res = mtmd_model_load(path.c_str(), mp, ggml_backend_dev_buffer_type(cpu));
+        if (res.v) {
+            for (const auto & entry : res.v->mem_weights) {
+                actual += entry.second;
+                cpu_owner |= entry.first == cpu;
+                null_owner |= entry.first == nullptr;
+            }
         }
-        clip_free(res.ctx_v);
+    } catch (const std::exception & e) {
+        std::printf("memory norm=%d no_alloc=%d: load failed: %s\n", norm_elements, no_alloc, e.what());
     }
     std::remove(path.c_str());
     if (actual != expected || actual == 0 || !cpu_owner || null_owner) {
@@ -157,26 +161,25 @@ static void expect_weight_buffers(int norm_elements, bool no_alloc) {
 static std::string try_load(const char * name, const fixture_params & p) {
     const std::string path = write_fixture(name, p);
 
-    clip_context_params cp = {};
-    cp.use_gpu = false;
-    cp.warmup = false;
-    cp.no_alloc = true;
-    cp.image_no_upscale = p.override_no_upscale;
-    cp.image_tile_mode = CLIP_IMAGE_TILE_MODE_SEQUENTIAL;
+    mtmd_model_params mp;
+    mp.no_alloc = true;
+    mp.image_no_upscale = p.override_no_upscale;
+    mp.image_tile_mode = MTMD_IMAGE_TILE_MODE_SEQUENTIAL;
 
     g_log.clear();
-    clip_log_set_callback(capture_log, nullptr);
-    clip_init_result res = clip_init(path.c_str(), cp);
-    clip_log_set_callback(nullptr, nullptr);
-
-    if (res.ctx_v) {
-        std::printf("FAIL %s: a metadata-only mmproj must not load\n", name);
-        g_failures++;
-        clip_free(res.ctx_v);
+    mtmd_log_set(capture_log, nullptr);
+    // mtmd_model_load throws where clip_init logged the error and returned a null context
+    try {
+        mtmd_models res = mtmd_model_load(path.c_str(), mp,
+            ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+        if (res.v) {
+            std::printf("FAIL %s: a metadata-only mmproj must not load\n", name);
+            g_failures++;
+        }
+    } catch (const std::exception & e) {
+        g_log += e.what();
     }
-    if (res.ctx_a) {
-        clip_free(res.ctx_a);
-    }
+    mtmd_log_set(nullptr, nullptr);
     std::remove(path.c_str());
     return g_log;
 }

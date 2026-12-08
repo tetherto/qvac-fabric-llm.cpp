@@ -98,7 +98,7 @@ void llama_model_laya::load_arch_tensors(llama_model_loader & ml) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_laya::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 // nn.LayerNorm in the reference head: PyTorch's default eps, independent of the encoder's
@@ -197,13 +197,13 @@ public:
     const int64_t n_opt;
 };
 
-llama_model_laya::graph::graph(const llama_model & model, const llm_graph_params & params) : llama_model_modern_bert::graph(params) {
+llama_model_laya::graph::graph(const llm_graph_params & params) : llama_model_modern_bert::graph(params, no_build{}) {
     const auto & laya = static_cast<const llama_model_laya &>(model);
 
     // the decision blocks attend over every token, so reduce to the output rows only at the end
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * cur = build_encoder(model, nullptr);
+    ggml_tensor * cur = build_encoder(nullptr);
 
     const bool decide = cparams.embeddings && pooling_type == LLAMA_POOLING_TYPE_RANK;
 
@@ -263,13 +263,13 @@ llama_model_laya::graph::graph(const llama_model & model, const llm_graph_params
         ggml_build_forward_expand(gf, Vcur);
 
         // the no-cache mask is padded to 256 KV rows: pad K and V with zeros like build_attn does
-        ggml_tensor * kq_mask = inp_attn->self_attn_mask.cnv;
+        ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
         const int64_t n_kv_pad = kq_mask->ne[0] - Kcur->ne[2];
 
         Kcur = ggml_pad(ctx0, Kcur, 0, 0, n_kv_pad, 0);
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
 
-        cur = build_attn_mha(Qcur, Kcur, Vcur, nullptr, kq_mask, nullptr, nullptr, nullptr, 0,
+        cur = build_attn_mha(Qcur, Kcur, Vcur, nullptr, kq_mask, inp_attn->self_attn_mask.rows, nullptr, nullptr, 0,
                 1.0f/sqrtf(float(n_embd_head)), il);
         cb(cur, "decision_kqv_out", il);
 

@@ -46,7 +46,9 @@ struct Probe {
     Probe() {
         ctx = ggml_init({ ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true });
         check(ctx != nullptr, "probe context allocation failed");
-        weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, WIDTH, ROWS);
+        // quantized weights: the CPU backend converts src1 to Q8_0 in a per-graph workspace, which grows with
+        // the thread count (F16 weights read an F32 src1 directly since upstream #31854 and need none)
+        weights = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, WIDTH, ROWS);
         input   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, WIDTH, BATCH);
         ggml_set_input(weights);
         ggml_set_input(input);
