@@ -5,7 +5,11 @@ import os
 import sys
 import subprocess
 
-HTTPLIB_VERSION = "refs/tags/v0.64.0"
+HTTPLIB_VERSION = "refs/tags/v0.66.0"
+JSON_VERSION    = "v3.12.0"
+
+# stb has no release tag, so we pin a commit (stb_image v2.32)
+STB_COMMIT = "9f755b604db3492df2cbeb39bf84b81e3e3932e3"
 
 # used by examples/gguf-hash, these repos have no release tag, so we pin a commit
 XXHASH_COMMIT      = "9f465f1ea932d6ad9a26cd77496311ffa544cd68"
@@ -13,13 +17,9 @@ SHA1_COMMIT        = "e1e2536fcf6a8f9703be8c85d58724b408552287"
 SHA256_COMMIT      = "5e637272c13f200872d55ff579f7e2ab6c3f252f"
 ROTATE_BITS_COMMIT = "27e784942f67db44abf2115c6638e735b579acd1"
 
-# stb_image.h v2.30; the QVAC-26299 patches below are written against this file, and
-# stb master moved to v2.32 in Nov 2026 (the is_iphone anchor no longer matches)
-STB_COMMIT         = "013ac3beddff3dbffafd5177e7972067cd2b5083"
-
 vendor = {
-    "https://github.com/nlohmann/json/releases/latest/download/json.hpp":     "vendor/nlohmann/json.hpp",
-    "https://github.com/nlohmann/json/releases/latest/download/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
+    f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json.hpp":     "vendor/nlohmann/json.hpp",
+    f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
 
     f"https://raw.githubusercontent.com/nothings/stb/{STB_COMMIT}/stb_image.h": "vendor/stb/stb_image.h",
 
@@ -206,7 +206,7 @@ patches = {
             '            // initial guess for decoded data size to avoid unnecessary reallocs\n'
             '            bpl = (s->img_x * z->depth + 7) / 8; // bytes per line, per component\n'
             '            raw_len = bpl * s->img_y * s->img_n /* pixels */ + s->img_y /* filter mode per row */;\n'
-            '            z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !is_iphone);\n'
+            '            z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !z->is_iphone);\n'
             '            if (z->expanded == NULL) return 0; // zlib should set error\n',
 
             '            if (z->idata == NULL) return stbi__err("no IDAT","Corrupt PNG");\n'
@@ -216,7 +216,7 @@ patches = {
             '            // This also rejects the trailing-zeros files that issue #276 let\n'
             '            // through; refusing is intended here.\n'
             '            if (!stbi__png_raw_len(z, z->depth, interlace, &exact_len)) return 0;\n'
-            '            z->expanded = (stbi_uc *) stbi__zlib_decode_exact_headerflag((char *) z->idata, ioff, exact_len, (int *) &raw_len, !is_iphone);\n'
+            '            z->expanded = (stbi_uc *) stbi__zlib_decode_exact_headerflag((char *) z->idata, ioff, exact_len, (int *) &raw_len, !z->is_iphone);\n'
             '            if (z->expanded == NULL) return 0; // zlib should set error\n'
         ),
     ],

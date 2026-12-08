@@ -26,15 +26,19 @@ struct htp_copy_context {
 
     uint32_t row_start;
     uint32_t nrows;
-    uint32_t src0_nrows_per_thread;
+    uint32_t src0_nrows_per_hvx;
 
     uint32_t elem_start;
     uint32_t nelem;
-    uint32_t elem_per_thread;
+    uint32_t elem_per_hvx;
 
     struct htp_copy_convert_vtcm_layout layout;
     uint8_t * vtcm_src0;
     uint8_t * vtcm_dst;
+
+    uint32_t tile_start;
+    uint32_t ntiles;
+    uint32_t tiles_per_hvx;
 };
 
 #define cpy_preamble                              \
@@ -62,16 +66,17 @@ struct htp_copy_context {
     const uint32_t  nb3 = dst->nb[3];
 
 #define DEFINE_CPY_RESHAPE(NAME, ELEM_TYPE, ELEM_SIZE)                                                \
-static void cpy_thread_##NAME##_reshape(unsigned int nth, unsigned int ith, void * data) {            \
+static void cpy_thread_##NAME##_reshape(const htp_thread_t * th, unsigned int nth, unsigned int ith,  \
+                                        void * data) {                                                \
     struct htp_copy_context * ct = (struct htp_copy_context *) data;                                  \
     struct htp_ops_context * octx = ct->octx;                                                         \
     cpy_preamble;                                                                                     \
-    const uint32_t th_nelem = ct->elem_per_thread;                                                    \
+    const uint32_t th_nelem = ct->elem_per_hvx;                                                       \
     const uint32_t th_start = ct->elem_start + ith * th_nelem;                                        \
     const uint32_t th_end   = MIN(th_start + th_nelem, ct->elem_start + ct->nelem);                   \
     if (th_start >= th_end) return;                                                                   \
                                                                                                       \
-    dma_queue * dma_q = octx->ctx->dma[ith];                                                          \
+    dma_queue * dma_q = th->dma_q;                                                                    \
                                                                                                       \
     const uint32_t ne01_ne00      = ne01 * ne00;                                                      \
     const uint32_t ne02_ne01_ne00 = ne02 * ne01_ne00;                                                 \
@@ -162,19 +167,185 @@ static inline void cpy_cursor_advance(struct cpy_row_cursor * c, uint32_t n, uin
     }
 }
 
+struct cpy_tile_cursor {
+    uint32_t ibk;
+    uint32_t ib0;
+    uint32_t i2;
+    uint32_t i3;
+};
+
+static inline void cpy_tile_cursor_advance(struct cpy_tile_cursor * c, const struct htp_copy_transpose_params * tp) {
+    if (++c->ibk == tp->nkb) {
+        c->ibk = 0;
+        if (++c->ib0 == tp->n0b) {
+            c->ib0 = 0;
+            if (++c->i2 == tp->ne[2]) {
+                c->i2 = 0;
+                c->i3++;
+            }
+        }
+    }
+}
+
+// Gather offsets for element e = l >> log2_m at (e % r, e / r)
+static inline HVX_Vector cpy_transpose_offsets(const struct htp_copy_transpose_params * tp) {
+    const uint32_t r_mask = (1u << tp->log2_r) - 1;
+    if (tp->elem_size != 2) {
+        const uint32_t m_mask = (1u << tp->log2_m) - 1;
+        int32_t offsets[32] __attribute__((aligned(128)));
+        for (uint32_t l = 0; l < 32; l++) {
+            const uint32_t e = l >> tp->log2_m;
+            offsets[l] = (e & r_mask) * tp->in_stride + (e >> tp->log2_r) * tp->elem_size + (l & m_mask) * 4;
+        }
+        return *(HVX_Vector *) offsets;
+    }
+    int16_t offsets[64] __attribute__((aligned(128)));
+    for (uint32_t l = 0; l < 64; l++) {
+        offsets[l] = (l & r_mask) * tp->in_stride + (l >> tp->log2_r) * 2;
+    }
+    return *(HVX_Vector *) offsets;
+}
+
+static inline void cpy_transpose_push_in(dma_queue * q, const struct htp_copy_transpose_params * tp, dma_addr_t src,
+                                         const struct cpy_tile_cursor * c, uint8_t * buf) {
+    const uint32_t a0  = c->ib0 * tp->blk0;
+    const uint32_t ak  = c->ibk * tp->blkk;
+    const uint32_t off = a0 * tp->src_nb[0] + ak * tp->elem_size + c->i2 * tp->src_nb[1] + c->i3 * tp->src_nb[2];
+    dma_queue_push(q, dma_make_data(buf, src + off), tp->in_stride, tp->src_nb[0],
+                   MIN(tp->blkk, tp->ne[1] - ak) * tp->elem_size, MIN(tp->blk0, tp->ne[0] - a0));
+}
+
+// Pipelined tile worker: DMA in -> vgather transpose -> DMA out
+static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct htp_copy_context * ct = (struct htp_copy_context *) data;
+    struct htp_ops_context * octx = ct->octx;
+    const struct htp_copy_transpose_params * tp = &ct->kparams->u.transpose;
+
+    const uint32_t t0 = ct->tile_start + ith * ct->tiles_per_hvx;
+    const uint32_t t1 = MIN(t0 + ct->tiles_per_hvx, ct->tile_start + ct->ntiles);
+    if (t0 >= t1) {
+        return;
+    }
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    const dma_addr_t src = octx->src[0]->data;
+    const dma_addr_t dst = octx->dst->data;
+
+    const uint32_t es         = tp->elem_size;
+    const uint32_t ne0        = tp->ne[0];
+    const uint32_t nek        = tp->ne[1];
+    const uint32_t in_stride  = tp->in_stride;
+    const uint32_t out_stride = tp->out_stride;
+
+    const HVX_Vector offsets   = cpy_transpose_offsets(tp);
+    const uint32_t packed_mu   = (ne0 - 1) * in_stride + 127;
+    const uint32_t packed_step = 128 >> tp->log2_r;
+    const uint32_t epv         = 1u << tp->log2_r;
+
+    uint8_t * in_buf[2];
+    uint8_t * out_buf[2];
+    in_buf[0]  = ct->vtcm_src0 + ith * 2 * tp->in_buf_size;
+    in_buf[1]  = in_buf[0] + tp->in_buf_size;
+    out_buf[0] = ct->vtcm_dst + ith * 2 * tp->out_buf_size;
+    out_buf[1] = out_buf[0] + tp->out_buf_size;
+
+    struct cpy_tile_cursor cur;
+    {
+        const uint32_t q0 = fastdiv(t0, &tp->div_nkb);
+        const uint32_t q1 = fastdiv(q0, &tp->div_n0b);
+        cur.ibk = t0 - q0 * tp->nkb;
+        cur.ib0 = q0 - q1 * tp->n0b;
+        cur.i3  = fastdiv(q1, &tp->div_ne2);
+        cur.i2  = q1 - cur.i3 * tp->ne[2];
+    }
+
+    struct cpy_tile_cursor nxt = cur;
+
+    cpy_transpose_push_in(dma_q, tp, src, &cur, in_buf[0]);
+
+    for (uint32_t t = t0, i = 0; t < t1; t++, i++) {
+        while (dma_queue_depth(dma_q) > (i > 0 ? 1u : 0u)) {
+            dma_queue_pop(dma_q);
+        }
+
+        uint8_t * in  = in_buf[i & 1];
+        uint8_t * out = out_buf[i & 1];
+
+        const uint32_t a0 = cur.ib0 * tp->blk0;
+        const uint32_t ak = cur.ibk * tp->blkk;
+        const uint32_t n0 = MIN(tp->blk0, ne0 - a0);
+        const uint32_t nk = MIN(tp->blkk, nek - ak);
+
+        if (t + 1 < t1) {
+            cpy_tile_cursor_advance(&nxt, tp);
+            cpy_transpose_push_in(dma_q, tp, src, &nxt, in_buf[(i + 1) & 1]);
+        }
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
+        if (tp->packed) {
+            const uint32_t nvec = (nk * ne0 * es + 127) >> 7;
+            if (es != 2) {
+                #pragma unroll(4)
+                for (uint32_t v = 0; v < nvec; v++) {
+                    Q6_vgather_ARMVw((HVX_Vector *) (out + v * 128), (size_t) (in + v * packed_step), packed_mu, offsets);
+                }
+            } else {
+                #pragma unroll(4)
+                for (uint32_t v = 0; v < nvec; v++) {
+                    Q6_vgather_ARMVh((HVX_Vector *) (out + v * 128), (size_t) (in + v * packed_step), packed_mu, offsets);
+                }
+            }
+        } else {
+            for (uint32_t rb = 0; rb < n0; rb += epv) {
+                const uint32_t  mu = (MIN(epv, n0 - rb) - 1) * in_stride + es - 1;
+                uint8_t *       d  = out + rb * es;
+                const uint8_t * s  = in + rb * in_stride;
+                if (es != 2) {
+                    #pragma unroll(4)
+                    for (uint32_t ik = 0; ik < nk; ik++) {
+                        Q6_vgather_ARMVw((HVX_Vector *) (d + ik * out_stride), (size_t) (s + ik * es), mu, offsets);
+                    }
+                } else {
+                    #pragma unroll(4)
+                    for (uint32_t ik = 0; ik < nk; ik++) {
+                        Q6_vgather_ARMVh((HVX_Vector *) (d + ik * out_stride), (size_t) (s + ik * 2), mu, offsets);
+                    }
+                }
+            }
+        }
+        hvx_gather_sync(out);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
+
+        const uint32_t doff = a0 * es + ak * tp->dst_nb[0] + cur.i2 * tp->dst_nb[1] + cur.i3 * tp->dst_nb[2];
+        if (tp->packed) {
+            const uint32_t n = nk * ne0 * es;
+            dma_queue_push(dma_q, dma_make_data(dst + doff, out), n, n, n, 1);
+        } else {
+            dma_queue_push(dma_q, dma_make_data(dst + doff, out), tp->dst_nb[0], out_stride, n0 * es, nk);
+        }
+
+        cur = nxt;
+    }
+
+    dma_queue_flush(dma_q);
+}
+
 #define DEFINE_CPY_CONVERT_SAMESHAPE(NAME, CONV_FUNC)                                        \
-static void cpy_thread_##NAME##_sameshape(unsigned int nth, unsigned int ith, void * data) { \
+static void cpy_thread_##NAME##_sameshape(const htp_thread_t * th, unsigned int nth,         \
+                                          unsigned int ith, void * data) {                   \
     struct htp_copy_context * ct = (struct htp_copy_context *) data;                         \
     struct htp_ops_context * octx = ct->octx;                                                \
     cpy_preamble;                                                                            \
                                                                                              \
-    const uint32_t dr  = ct->src0_nrows_per_thread;                                          \
+    const uint32_t dr  = ct->src0_nrows_per_hvx;                                             \
     const uint32_t ir0 = ct->row_start + dr * ith;                                           \
     const uint32_t ir1 = MIN(ir0 + dr, ct->row_start + ct->nrows);                           \
     if (ir0 >= ir1) return;                                                                  \
                                                                                              \
-    dma_queue * dma_q = octx->ctx->dma[ith];                                                 \
-    struct htp_thread_trace * tr = &octx->ctx->trace[ith];                                   \
+    dma_queue * dma_q = th->dma_q;                                                           \
+    struct htp_thread_trace * tr = th->trace;                                                \
                                                                                              \
     const struct htp_copy_convert_params * cvt = &ct->kparams->u.convert;                    \
     const struct htp_copy_convert_vtcm_layout * L = &ct->layout;                             \
@@ -183,8 +354,8 @@ static void cpy_thread_##NAME##_sameshape(unsigned int nth, unsigned int ith, vo
     const uint32_t src0_row_stride = L->src0_row_stride;                                     \
     const uint32_t dst_row_stride  = L->dst_row_stride;                                      \
     const uint32_t blk_rows        = L->blk_rows;                                            \
-    uint8_t * vtcm_src0_base = ct->vtcm_src0 + ith * L->spad0_size_per_thread;               \
-    uint8_t * vtcm_dst_base  = ct->vtcm_dst  + ith * L->spad1_size_per_thread;               \
+    uint8_t * vtcm_src0_base = ct->vtcm_src0 + ith * L->spad0_size_per_hvx;                  \
+    uint8_t * vtcm_dst_base  = ct->vtcm_dst  + ith * L->spad1_size_per_hvx;                  \
     const uint32_t src0_row_size = ne00 * ct->kparams->src0_type_size;                       \
     const uint32_t dst_row_size  = ne00 * ct->kparams->dst_type_size;                        \
                                                                                              \
@@ -246,12 +417,14 @@ DEFINE_CPY_CONVERT_SAMESHAPE(f32_i32, hvx_copy_f32_i32_aa)
 // the row-based conversion kernels above need packed inner rows. Scalar on
 // purpose; the speech encoders emit a handful of these per layer.
 #define DEFINE_CPY_CONVERT_STRIDED(NAME, SRC_TYPE, DST_TYPE)                                          \
-static void cpy_thread_##NAME##_strided(unsigned int nth, unsigned int ith, void * data) {          \
+static void cpy_thread_##NAME##_strided(const htp_thread_t * th, unsigned int nth,                  \
+                                        unsigned int ith, void * data) {                            \
     struct htp_copy_context * ct = (struct htp_copy_context *) data;                                \
     struct htp_ops_context * octx = ct->octx;                                                       \
     cpy_preamble;                                                                                   \
                                                                                                     \
-    const uint32_t dr  = ct->src0_nrows_per_thread;                                                 \
+    (void) th;                                                                                      \
+    const uint32_t dr  = ct->src0_nrows_per_hvx;                                                    \
     const uint32_t ir0 = ct->row_start + dr * ith;                                                  \
     const uint32_t ir1 = MIN(ir0 + dr, ct->row_start + ct->nrows);                                  \
     if (ir0 >= ir1) return;                                                                         \
@@ -278,269 +451,6 @@ static void cpy_thread_##NAME##_strided(unsigned int nth, unsigned int ith, void
 
 DEFINE_CPY_CONVERT_STRIDED(f32_f16, float, __fp16)
 DEFINE_CPY_CONVERT_STRIDED(f16_f32, __fp16, float)
-
-struct cpy_transpose_job {
-    const uint8_t * src;
-    uint8_t *       dst;
-    uint32_t        n_rows;
-    uint32_t        n_cols;
-    uint32_t        n_mats;
-    uint32_t        n_strips;
-    uint32_t        strips_per_thread;
-    bool            strips_along_rows;
-};
-
-struct cpy_transpose_rect {
-    uint32_t row0;
-    uint32_t row1;
-    uint32_t col0;
-    uint32_t col1;
-};
-
-static inline void cpy_transpose_shuffle_stage(HVX_Vector * out, const HVX_Vector * in) {
-    const uint32_t half = HTP_COPY_TRANSPOSE_TILE / 2;
-    for (uint32_t i = 0; i < half; i++) {
-        const HVX_VectorPair pair = Q6_W_vshuff_VVR(in[i + half], in[i], -(int) sizeof(float));
-        out[2 * i]     = Q6_V_lo_W(pair);
-        out[2 * i + 1] = Q6_V_hi_W(pair);
-    }
-}
-
-static inline void cpy_transpose_tile_load(HVX_Vector * rows, const uint8_t * src, uint32_t src_stride) {
-    for (uint32_t i = 0; i < HTP_COPY_TRANSPOSE_TILE; i++) {
-        rows[i] = hvx_vmemu(src + i * src_stride);
-    }
-}
-
-static inline void cpy_transpose_tile_store(uint8_t * dst, uint32_t dst_stride, const HVX_Vector * rows) {
-    for (uint32_t i = 0; i < HTP_COPY_TRANSPOSE_TILE; i++) {
-        hvx_vmemu(dst + i * dst_stride) = rows[i];
-    }
-}
-
-static inline void cpy_transpose_tile(uint8_t * dst, uint32_t dst_stride, const uint8_t * src, uint32_t src_stride) {
-    HVX_Vector a[HTP_COPY_TRANSPOSE_TILE];
-    HVX_Vector b[HTP_COPY_TRANSPOSE_TILE];
-    cpy_transpose_tile_load(a, src, src_stride);
-    cpy_transpose_shuffle_stage(b, a);
-    cpy_transpose_shuffle_stage(a, b);
-    cpy_transpose_shuffle_stage(b, a);
-    cpy_transpose_shuffle_stage(a, b);
-    cpy_transpose_shuffle_stage(b, a);
-    cpy_transpose_tile_store(dst, dst_stride, b);
-}
-
-static void cpy_transpose_rect_scalar(const struct cpy_transpose_job * job, const uint8_t * src, uint8_t * dst,
-                                      const struct cpy_transpose_rect * rect) {
-    const float * s = (const float *) src;
-    float *       d = (float *) dst;
-    for (uint32_t row = rect->row0; row < rect->row1; row++) {
-        for (uint32_t col = rect->col0; col < rect->col1; col++) {
-            d[col * job->n_rows + row] = s[row * job->n_cols + col];
-        }
-    }
-}
-
-static inline bool cpy_transpose_rect_is_tile(const struct cpy_transpose_rect * rect) {
-    return rect->row1 - rect->row0 == HTP_COPY_TRANSPOSE_TILE && rect->col1 - rect->col0 == HTP_COPY_TRANSPOSE_TILE;
-}
-
-static inline void cpy_transpose_rect(const struct cpy_transpose_job * job, const uint8_t * src, uint8_t * dst,
-                                      const struct cpy_transpose_rect * rect) {
-    if (!cpy_transpose_rect_is_tile(rect)) {
-        cpy_transpose_rect_scalar(job, src, dst, rect);
-        return;
-    }
-    const uint32_t src_stride = job->n_cols * sizeof(float);
-    const uint32_t dst_stride = job->n_rows * sizeof(float);
-    cpy_transpose_tile(dst + (rect->col0 * job->n_rows + rect->row0) * sizeof(float), dst_stride,
-                       src + (rect->row0 * job->n_cols + rect->col0) * sizeof(float), src_stride);
-}
-
-static void cpy_transpose_strip(const struct cpy_transpose_job * job, const uint8_t * src, uint8_t * dst, uint32_t strip) {
-    const uint32_t tile  = HTP_COPY_TRANSPOSE_TILE;
-    const uint32_t along = job->strips_along_rows ? job->n_rows : job->n_cols;
-    const uint32_t cross = job->strips_along_rows ? job->n_cols : job->n_rows;
-    const uint32_t lo    = strip * tile;
-    const uint32_t hi    = MIN(lo + tile, along);
-    for (uint32_t c0 = 0; c0 < cross; c0 += tile) {
-        const uint32_t c1 = MIN(c0 + tile, cross);
-        const struct cpy_transpose_rect rect = job->strips_along_rows
-            ? (struct cpy_transpose_rect) { lo, hi, c0, c1 }
-            : (struct cpy_transpose_rect) { c0, c1, lo, hi };
-        cpy_transpose_rect(job, src, dst, &rect);
-    }
-}
-
-static void cpy_thread_transpose(unsigned int nth, unsigned int ith, void * data) {
-    const struct cpy_transpose_job * job = (const struct cpy_transpose_job *) data;
-    const uint32_t total     = job->n_mats * job->n_strips;
-    const uint32_t unit0     = ith * job->strips_per_thread;
-    const uint32_t unit1     = MIN(unit0 + job->strips_per_thread, total);
-    const uint32_t mat_bytes = job->n_rows * job->n_cols * sizeof(float);
-    for (uint32_t unit = unit0; unit < unit1; unit++) {
-        const uint32_t mat = unit / job->n_strips;
-        cpy_transpose_strip(job, job->src + mat * mat_bytes, job->dst + mat * mat_bytes, unit - mat * job->n_strips);
-    }
-}
-
-static int cpy_transpose(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
-    if (!htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
-        return HTP_STATUS_INVAL_PARAMS;
-    }
-
-    const struct htp_copy_transpose_params * tp = &kparams->transpose;
-    const uint32_t n_threads = octx->n_threads;
-
-    struct cpy_transpose_job job;
-    job.src               = (const uint8_t *) (uintptr_t) octx->src[0]->data;
-    job.dst               = (uint8_t *) (uintptr_t) octx->dst->data;
-    job.n_rows            = tp->n_rows;
-    job.n_cols            = tp->n_cols;
-    job.n_mats            = tp->n_mats;
-    job.strips_along_rows = tp->n_rows >= tp->n_cols;
-    job.n_strips          = ((job.strips_along_rows ? tp->n_rows : tp->n_cols) + HTP_COPY_TRANSPOSE_TILE - 1) / HTP_COPY_TRANSPOSE_TILE;
-    job.strips_per_thread = fastdiv(job.n_mats * job.n_strips + n_threads - 1, &octx->n_threads_div);
-
-    work_queue_run(octx->ctx->work_queue, cpy_thread_transpose, &job, n_threads);
-    return HTP_STATUS_OK;
-}
-
-struct cpy_transpose_stage {
-    struct htp_ops_context * octx;
-    uint8_t *                vtcm;
-    uint64_t                 src;
-    uint64_t                 dst;
-    uint32_t                 n_rows;
-    uint32_t                 n_cols;
-    uint32_t                 n_mats;
-    uint32_t                 block;
-    uint32_t                 n_blocks;
-    uint32_t                 blocks_per_thread;
-    uint32_t                 buffer_bytes;
-    bool                     blocks_along_rows;
-};
-
-struct cpy_transpose_block {
-    uint64_t src;
-    uint64_t dst;
-    uint32_t n_rows;
-    uint32_t n_cols;
-};
-
-static struct cpy_transpose_block cpy_transpose_stage_block(const struct cpy_transpose_stage * stage, uint32_t unit) {
-    const uint32_t mat        = unit / stage->n_blocks;
-    const uint32_t first      = (unit - mat * stage->n_blocks) * stage->block;
-    const uint64_t mat_offset = (uint64_t) mat * stage->n_rows * stage->n_cols * sizeof(float);
-    const uint64_t src        = stage->src + mat_offset;
-    const uint64_t dst        = stage->dst + mat_offset;
-    if (stage->blocks_along_rows) {
-        const uint32_t count = MIN(stage->block, stage->n_rows - first);
-        return (struct cpy_transpose_block) { src + (uint64_t) first * stage->n_cols * sizeof(float),
-                                              dst + (uint64_t) first * sizeof(float), count, stage->n_cols };
-    }
-    const uint32_t count = MIN(stage->block, stage->n_cols - first);
-    return (struct cpy_transpose_block) { src + (uint64_t) first * sizeof(float),
-                                          dst + (uint64_t) first * stage->n_rows * sizeof(float), stage->n_rows, count };
-}
-
-static void cpy_transpose_stage_fetch(const struct cpy_transpose_stage * stage, dma_queue * queue,
-                                      const struct cpy_transpose_block * block, uint8_t * buffer) {
-    const uint32_t row_bytes = block->n_cols * sizeof(float);
-    dma_queue_push(queue, dma_make_data(buffer, block->src), row_bytes, stage->n_cols * sizeof(float), row_bytes, block->n_rows);
-}
-
-static void cpy_transpose_stage_store(const struct cpy_transpose_stage * stage, dma_queue * queue,
-                                      const struct cpy_transpose_block * block, const uint8_t * buffer) {
-    const uint32_t row_bytes = block->n_rows * sizeof(float);
-    dma_queue_push(queue, dma_make_data(block->dst, buffer), stage->n_rows * sizeof(float), row_bytes, row_bytes, block->n_cols);
-}
-
-static void cpy_transpose_staged_block(const struct cpy_transpose_block * block, const uint8_t * in, uint8_t * out) {
-    struct cpy_transpose_job job;
-    job.n_rows            = block->n_rows;
-    job.n_cols            = block->n_cols;
-    job.strips_along_rows = true;
-    const uint32_t n_strips = (block->n_rows + HTP_COPY_TRANSPOSE_TILE - 1) / HTP_COPY_TRANSPOSE_TILE;
-    for (uint32_t strip = 0; strip < n_strips; strip++) {
-        cpy_transpose_strip(&job, in, out, strip);
-    }
-}
-
-static uint32_t cpy_transpose_stage_prime(const struct cpy_transpose_stage * stage, dma_queue * queue, uint8_t * buffers,
-                                          uint32_t unit0, uint32_t unit1) {
-    uint32_t next = unit0;
-    for (uint32_t slot = 0; slot < HTP_COPY_TRANSPOSE_STAGE_SLOTS && next < unit1; slot++, next++) {
-        uint8_t * in  = buffers + 2 * slot * stage->buffer_bytes;
-        uint8_t * out = in + stage->buffer_bytes;
-        const struct cpy_transpose_block block = cpy_transpose_stage_block(stage, next);
-        dma_queue_push(queue, dma_make_data(block.dst, out), 0, 0, 0, 0);
-        cpy_transpose_stage_fetch(stage, queue, &block, in);
-    }
-    return next;
-}
-
-static uint32_t cpy_transpose_stage_step(const struct cpy_transpose_stage * stage, dma_queue * queue,
-                                         uint32_t unit, uint32_t next, uint32_t unit1) {
-    uint8_t * out = (uint8_t *) (uintptr_t) dma_queue_pop(queue).src;
-    uint8_t * in  = (uint8_t *) (uintptr_t) dma_queue_pop(queue).dst;
-    const struct cpy_transpose_block block = cpy_transpose_stage_block(stage, unit);
-    cpy_transpose_staged_block(&block, in, out);
-    cpy_transpose_stage_store(stage, queue, &block, out);
-    if (next >= unit1) {
-        return next;
-    }
-    const struct cpy_transpose_block ahead = cpy_transpose_stage_block(stage, next);
-    cpy_transpose_stage_fetch(stage, queue, &ahead, in);
-    return next + 1;
-}
-
-static void cpy_thread_transpose_staged(unsigned int nth, unsigned int ith, void * data) {
-    const struct cpy_transpose_stage * stage = (const struct cpy_transpose_stage *) data;
-    const uint32_t total = stage->n_mats * stage->n_blocks;
-    const uint32_t unit0 = ith * stage->blocks_per_thread;
-    const uint32_t unit1 = MIN(unit0 + stage->blocks_per_thread, total);
-    if (unit0 >= unit1) {
-        return;
-    }
-    dma_queue * queue   = stage->octx->ctx->dma[ith];
-    uint8_t *   buffers = stage->vtcm + (size_t) ith * HTP_COPY_TRANSPOSE_STAGE_BUFFERS * stage->buffer_bytes;
-    uint32_t    next    = cpy_transpose_stage_prime(stage, queue, buffers, unit0, unit1);
-    for (uint32_t unit = unit0; unit < unit1; unit++) {
-        next = cpy_transpose_stage_step(stage, queue, unit, next, unit1);
-    }
-    dma_queue_flush(queue);
-}
-
-static bool cpy_transpose_is_staged(const struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
-    return kparams->transpose.block > 0 && kparams->vtcm_size > 0 && kparams->vtcm_size <= octx->ctx->vtcm_size;
-}
-
-static int cpy_transpose_staged(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
-    if (!htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
-        return HTP_STATUS_INVAL_PARAMS;
-    }
-
-    const struct htp_copy_transpose_params * tp = &kparams->transpose;
-    const uint32_t n_threads = octx->n_threads;
-
-    struct cpy_transpose_stage stage;
-    stage.octx              = octx;
-    stage.vtcm              = (uint8_t *) octx->ctx->vtcm_base;
-    stage.src               = octx->src[0]->data;
-    stage.dst               = octx->dst->data;
-    stage.n_rows            = tp->n_rows;
-    stage.n_cols            = tp->n_cols;
-    stage.n_mats            = tp->n_mats;
-    stage.block             = tp->block;
-    stage.blocks_along_rows = tp->n_rows >= tp->n_cols;
-    stage.n_blocks          = ((stage.blocks_along_rows ? tp->n_rows : tp->n_cols) + tp->block - 1) / tp->block;
-    stage.buffer_bytes      = htp_copy_transpose_stage_buffer_bytes(tp);
-    stage.blocks_per_thread = fastdiv(stage.n_mats * stage.n_blocks + n_threads - 1, &octx->n_threads_div);
-
-    work_queue_run(octx->ctx->work_queue, cpy_thread_transpose_staged, &stage, n_threads);
-    return HTP_STATUS_OK;
-}
 
 static int cpy_scalar(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
     if (octx->ctx->mdev.count > 1 && octx->ctx->mdev.idx > 0) {
@@ -642,7 +552,7 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
 
-    if (!htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
@@ -664,17 +574,17 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
-    const uint32_t n_threads = octx->n_threads;
+    const uint32_t n_hvx = octx->n_hvx;
     const struct htp_copy_convert_params * cvt = &kparams->u.convert;
 
     struct htp_copy_context ct;
-    htp_copy_convert_vtcm_layout_build(&ct.layout, src0->ne[0], kparams->src0_type_size, kparams->dst_type_size, cvt->blk_rows, n_threads);
+    htp_copy_convert_vtcm_layout_build(&ct.layout, src0->ne[0], kparams->src0_type_size, kparams->dst_type_size, cvt->blk_rows, n_hvx);
 
     ct.octx                  = octx;
     ct.kparams               = kparams;
     ct.row_start             = row_start;
     ct.nrows                 = nrows;
-    ct.src0_nrows_per_thread = fastdiv(nrows + n_threads - 1, &octx->n_threads_div);
+    ct.src0_nrows_per_hvx    = fastdiv(nrows + n_hvx - 1, &octx->n_hvx_div);
 
     uint8_t * vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
     ct.vtcm_src0 = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, ct.layout.off_src0);
@@ -693,7 +603,7 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    work_queue_run(octx->ctx->work_queue, copy_fun, &ct, n_threads);
+    work_queue_run(octx->ctx->hvx_queue, copy_fun, &ct, n_hvx);
     return HTP_STATUS_OK;
 }
 
@@ -701,7 +611,7 @@ static int cpy_strided_convert(struct htp_ops_context * octx, const struct htp_c
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
 
-    if (!htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
@@ -719,14 +629,14 @@ static int cpy_strided_convert(struct htp_ops_context * octx, const struct htp_c
         return HTP_STATUS_OK;
     }
 
-    const uint32_t n_threads = octx->n_threads;
+    const uint32_t n_hvx = octx->n_hvx;
 
     struct htp_copy_context ct;
     ct.octx                  = octx;
     ct.kparams               = kparams;
     ct.row_start             = row_start;
     ct.nrows                 = nrows;
-    ct.src0_nrows_per_thread = fastdiv(nrows + n_threads - 1, &octx->n_threads_div);
+    ct.src0_nrows_per_hvx    = fastdiv(nrows + n_hvx - 1, &octx->n_hvx_div);
 
     work_queue_func_t copy_fun = NULL;
     if (src0->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F16) {
@@ -737,7 +647,7 @@ static int cpy_strided_convert(struct htp_ops_context * octx, const struct htp_c
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    work_queue_run(octx->ctx->work_queue, copy_fun, &ct, n_threads);
+    work_queue_run(octx->ctx->hvx_queue, copy_fun, &ct, n_hvx);
     return HTP_STATUS_OK;
 }
 
@@ -745,7 +655,7 @@ static int cpy_reshape(struct htp_ops_context * octx, const struct htp_copy_kern
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
 
-    if (!htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
@@ -763,14 +673,14 @@ static int cpy_reshape(struct htp_ops_context * octx, const struct htp_copy_kern
         return HTP_STATUS_OK;
     }
 
-    const uint32_t n_threads = octx->n_threads;
+    const uint32_t n_hvx = octx->n_hvx;
 
     struct htp_copy_context ct;
     ct.octx            = octx;
     ct.kparams         = kparams;
     ct.elem_start      = elem_start;
     ct.nelem           = nelem;
-    ct.elem_per_thread = fastdiv(nelem + n_threads - 1, &octx->n_threads_div);
+    ct.elem_per_hvx    = fastdiv(nelem + n_hvx - 1, &octx->n_hvx_div);
 
     work_queue_func_t copy_fun = NULL;
     switch (src0->type) {
@@ -780,19 +690,50 @@ static int cpy_reshape(struct htp_ops_context * octx, const struct htp_copy_kern
         default: return HTP_STATUS_NO_SUPPORT;
     }
 
-    work_queue_run(octx->ctx->work_queue, copy_fun, &ct, n_threads);
+    work_queue_run(octx->ctx->hvx_queue, copy_fun, &ct, n_hvx);
     return HTP_STATUS_OK;
 }
 
-static bool cpy_needs_dma_addressing(const struct htp_ops_context * octx) {
-    return htp_tensor_is_extended(octx->src[0]) || htp_tensor_is_extended(octx->dst);
-}
-
-static int cpy_transpose_any(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
-    if (cpy_transpose_is_staged(octx, kparams)) {
-        return cpy_transpose_staged(octx, kparams);
+static int cpy_transpose(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
     }
-    return cpy_needs_dma_addressing(octx) ? cpy_reshape(octx, kparams) : cpy_transpose(octx, kparams);
+
+    const struct htp_copy_transpose_params * tp = &kparams->u.transpose;
+
+    uint32_t tile_start = 0;
+    uint32_t ntiles     = tp->total_tiles;
+
+    if (octx->ctx->mdev.count > 1) {
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(
+            tp->total_tiles, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        tile_start = range.start;
+        ntiles     = range.count;
+    }
+
+    if (ntiles == 0) {
+        return HTP_STATUS_OK;
+    }
+
+    if (kparams->vtcm_size > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    const uint32_t n_hvx = octx->n_hvx;
+
+    struct htp_copy_context ct;
+    ct.octx          = octx;
+    ct.kparams       = kparams;
+    ct.tile_start    = tile_start;
+    ct.ntiles        = ntiles;
+    ct.tiles_per_hvx = fastdiv(ntiles + n_hvx - 1, &octx->n_hvx_div);
+
+    uint8_t * vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
+    ct.vtcm_src0 = vtcm_base;
+    ct.vtcm_dst  = vtcm_base + (size_t) n_hvx * 2 * tp->in_buf_size;
+
+    work_queue_run(octx->ctx->hvx_queue, cpy_thread_transpose, &ct, n_hvx);
+    return HTP_STATUS_OK;
 }
 
 int op_cpy(struct htp_ops_context * octx) {
@@ -815,14 +756,13 @@ int op_cpy(struct htp_ops_context * octx) {
         case HTP_COPY_KERNEL_RESHAPE:
             status = cpy_reshape(octx, kparams);
             break;
+        case HTP_COPY_KERNEL_TRANSPOSE:
+            status = cpy_transpose(octx, kparams);
         case HTP_COPY_KERNEL_STRIDED_CONVERT:
             status = cpy_strided_convert(octx, kparams);
             break;
         case HTP_COPY_KERNEL_GATHER_ROWS:
-            status = htp_gather_rows(octx, octx->src[0], NULL, &kparams->u.gather, kparams->n_threads);
-            break;
-        case HTP_COPY_KERNEL_TRANSPOSE:
-            status = cpy_transpose_any(octx, kparams);
+            status = htp_gather_rows(octx, octx->src[0], NULL, &kparams->u.gather, kparams->n_hvx);
             break;
         default:
             status = HTP_STATUS_NO_SUPPORT;

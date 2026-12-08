@@ -14,10 +14,10 @@ if(EXISTS "${DEST}")
     endif()
 endif()
 
-# Source URL defaults to the ggml-org HF repo but can be overridden, e.g. to a
+# Source URL defaults to the HF repo given by REPO but can be overridden, e.g. to a
 # mirror/proxy, or to httpbin when testing the retry path.
 if(NOT DEFINED MODEL_URL)
-    set(MODEL_URL "https://huggingface.co/ggml-org/models/resolve/main/${NAME}?download=true")
+    set(MODEL_URL "https://huggingface.co/${REPO}/resolve/main/${NAME}?download=true")
 endif()
 message(STATUS "Downloading ${NAME} from ${MODEL_URL}...")
 

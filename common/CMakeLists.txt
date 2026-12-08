@@ -62,6 +62,7 @@ set(${TARGET}_HEADERS
     base64.hpp
     chat-auto-parser.h
     chat-peg-parser.h
+    chat-tts-norm.h
     chat.h
     common.h
     console.h
@@ -111,6 +112,7 @@ add_library(${TARGET} STATIC
     chat-auto-parser-helpers.cpp
     chat-diff-analyzer.cpp
     chat-peg-parser.cpp
+    chat-tts-norm.cpp
     chat.cpp
     common.cpp
     console.cpp

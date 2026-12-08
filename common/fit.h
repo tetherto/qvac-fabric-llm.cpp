@@ -16,27 +16,27 @@ enum common_params_fit_status {
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
 //   - shares_model tells the fit that the weights are already counted in the main model, as for an MTP context
 struct common_fit_extra_model {
-    const char * path_model;
+    std::vector<std::string> paths_model;
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
 };
 
-// fits mparams and cparams to free device memory (assumes system memory is unlimited)
+// fits mparams and cparams to free device memory (system memory counts only where a device shares it)
 //   - returns SUCCESS if parameters fit, FAILURE if they cannot fit, or ERROR on a hard error
 //   - restores parameters, tensor split, and null-terminated overrides on FAILURE or ERROR
 //   - fit/memory probes are serialized; log-level filtering affects only the probe thread
 //   - only parameters that have the same value as in llama_default_model_params are modified
 //     with the exception of the context size which is modified if and only if equal to 0
 common_params_fit_status common_fit_params(
-                         const char * path_model,
+     const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
                llama_context_params * cparams,
                               float * tensor_split,          // writable buffer for tensor split, needs at least llama_max_devices elements
    llama_model_tensor_buft_override * tensor_buft_overrides, // null-terminated overrides; automatic placement needs llama_max_tensor_buft_overrides elements
                              size_t * margins,               // margins of memory to leave per device in bytes
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
-      const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
+       const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                                bool   prefetch_weights_auto, // enable prefetch when fitting a dense model
                      ggml_log_level   log_level,              // minimum log level on the probe thread; lower levels go to debug log
                                bool   moe_cache_auto_explicit = false); // opt in to automatic caching on non-CUDA backends
@@ -51,6 +51,17 @@ bool common_fit_auto_moe_cache(
 bool common_fit_auto_prefetch_weights(
         const llama_context_params & cparams, bool automatic,
         uint32_t n_expert, size_t n_devices, bool shares_host, bool copy_stream);
+
+// Whether the host-side weights are file pages the system can evict: the load maps the file
+// (MMAP, or AUTO where mapping is supported) and no device shares host memory with it.
+bool common_fit_host_weights_evictable(
+        enum llama_load_mode load_mode, bool mmap_supported, bool any_device_shares_host);
+
+// Bytes a device wraps beyond the mapped weights when it holds them in views no larger than
+// max_buffer_size. Consecutive views overlap by the largest tensor plus a page, so no tensor
+// straddles two views, and the device counts the overlap twice (see ggml_metal_buffer_map).
+size_t common_fit_mapped_views_overlap(
+        size_t mapped_size, size_t max_buffer_size, size_t max_tensor_size, size_t page_size);
 
 // Pure decision arithmetic, exposed for tests (tests/test-fit-params.cpp).
 // The projected figures are resident demand per row; "shares_host" marks
@@ -87,7 +98,7 @@ uint32_t common_fit_reduced_n_ctx(
 
 // print estimated memory to stdout
 void common_fit_print(
-                         const char * path_model,
+     const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
                llama_context_params * cparams);
 
@@ -122,7 +133,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const llam
 // load model + context with no_alloc and return the memory breakdown, params are used as-is
 // n_ctx_train and n_ctx are optional outputs; throws on failure
 std::vector<common_memory_breakdown_row> common_fit_measure(
-                         const char * path_model,
+     const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
          const llama_context_params * cparams,
                            uint32_t * n_ctx_train,
@@ -140,17 +151,28 @@ struct common_device_memory_data {
     size_t  model;
     size_t  context;
     size_t  compute;
+    size_t  model_copied  = 0; // part of model the CPU holds in its own layout, such as CPU_REPACK; host row only
+    size_t  model_wrapped = 0; // part of model a device's mapping wraps too, such as a tied embedding; host row only
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
+// Host-side weights the load keeps resident: only the copied ones when the mapped file pages are evictable
+// (see common_fit_host_weights_evictable), otherwise all of them but those a device's mapping wraps too,
+// which its own row already counts.
+size_t common_fit_host_model_resident(
+           const llama_model_params & mparams,
+    const std::vector<ggml_backend_dev_t> & devs,
+    const common_device_memory_data & host_row);
+
 // Load a model + context with no_alloc and return the per-device memory breakdown.
 common_device_memory_data_vec common_get_device_memory_data(
-                         const char * path_model,
+     const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
          const llama_context_params * cparams,
     std::vector<ggml_backend_dev_t> & devs,
                            uint32_t & hp_ngl,
+                           uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
@@ -159,30 +181,32 @@ common_device_memory_data_vec common_get_device_memory_data(
 // the rows are the extra model's own, on its devices
 common_device_memory_data_vec common_get_extra_device_memory_data(
        const common_fit_extra_model * extra,
-                         const char * path_main,
+     const std::vector<std::string> & paths_main,
            const llama_model_params * mparams_main,
          const llama_context_params * cparams_main,
     std::vector<ggml_backend_dev_t> & devs,
                            uint32_t & hp_ngl,
+                           uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
 
 // what common_get_device_memory_data reports for the main model at the parameters a fit leaves in place
 struct common_fit_measurement {
-    bool                            measured    = false;
-    common_device_memory_data_vec   memory;              // one row per device, then a trailing host row
+    bool                            measured     = false;
+    common_device_memory_data_vec   memory;               // one row per device, then a trailing host row
     std::vector<ggml_backend_dev_t> devs;
-    uint32_t                        n_layer     = 0;
-    uint32_t                        n_ctx_train = 0;
-    uint32_t                        n_expert    = 0;
+    uint32_t                        n_layer      = 0;
+    uint32_t                        n_layer_skip = 0;   // skipped NextN layers, as hp_ngl_skip
+    uint32_t                        n_ctx_train  = 0;
+    uint32_t                        n_expert     = 0;
 };
 
 // common_fit_params, then the memory of the parameters it leaves in mparams and cparams
 //   - a fit that needs no changes reuses its first probe; any other outcome is measured by one more probe
 //   - nothing is measured on ERROR
 common_params_fit_status common_fit_params_measured(
-                         const char * path_model,
+     const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
                llama_context_params * cparams,
                               float * tensor_split,

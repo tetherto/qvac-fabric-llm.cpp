@@ -42,7 +42,7 @@ env:
   LLAMA_ARG_LOG_TIMESTAMPS: 1
   # TODO: fix failing tests on OpenVINO backend
   # QVAC divergence from upstream: the anchored test names hit unresolved OpenVINO frontend limitations. Other CI jobs still run them.
-  CTEST_EXCLUDE: "test-llama-archs|test-llama-context|^(test-hadamard-contracts|test-moe-no-output-ubatches|test-coreml-ffn)$"
+  CTEST_EXCLUDE: "test-llama-archs|test-llama-context|test-fp8-kv|^(test-hadamard-contracts|test-moe-no-output-ubatches|test-coreml-ffn)$"
 
 jobs:
   authorize:

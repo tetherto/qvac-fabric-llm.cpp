@@ -251,6 +251,26 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
 
+    {
+        auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
+            common_params shard_params;
+            args.insert(args.begin(), {"binary_name", "-m", "model_file.gguf"});
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), shard_params, LLAMA_EXAMPLE_COMMON));
+            auto paths = shard_params.model.get_paths();
+            assert(paths.front() == "model_file.gguf");
+            return std::vector<std::string>(paths.begin() + 1, paths.end());
+        };
+        assert(parse_shards({"--shard", "a.gguf"}) == std::vector<std::string>({"a.gguf"}));
+        const std::vector<std::string> two = {"a.gguf", "b.gguf"};
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf"}) == two);
+        assert(parse_shards({"--shard", "a.gguf,b.gguf"}) == two);
+        const std::vector<std::string> three = {"a.gguf", "b.gguf", "c.gguf"};
+        assert(parse_shards({"--shard", "a.gguf,b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--ple", "p.gguf"}) == parse_shards({"--shard", "p.gguf"}));
+        assert(parse_shards({"--shard", "model_file.gguf,a.gguf,b.gguf,a.gguf"}) == two);
+    }
+
     argv = {"binary_name", "-t", "1234"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.cpuparams.n_threads == 1234);
@@ -305,6 +325,14 @@ static void test(void) {
         assert(dspark_params.speculative.draft.n_max == common_params_speculative_draft{}.n_max);
     }
 
+    // DFlash2 and LiliCorr drafts ran as draft-dflash before they had their own types
+    for (const char * type : {"draft-dflash2", "draft-lilicorr"}) {
+        common_params lattice_params;
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", type};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), lattice_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(lattice_params.speculative.draft.n_max == common_params_speculative_draft::n_max_dflash);
+    }
+
     {
         // the server resolves the default after parsing, once it has resolved the models
         common_params server_params;
@@ -328,6 +356,18 @@ static void test(void) {
         spec.draft.n_max_explicit = true;
         common_speculative_set_default_n_max(spec);
         assert(spec.draft.n_max == 7);
+
+        for (auto type : { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR }) {
+            common_params_speculative spec_type;
+            spec_type.types = { type };
+            common_speculative_set_default_n_max(spec_type);
+            assert(spec_type.draft.n_max == common_params_speculative_draft::n_max_dflash);
+        }
+
+        common_params_speculative spec_dspark;
+        spec_dspark.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        common_speculative_set_default_n_max(spec_dspark);
+        assert(spec_dspark.draft.n_max == common_params_speculative_draft{}.n_max);
     }
 
     argv = {"binary_name", "--spec-draft-n-short", "7", "--spec-draft-long-cost", "1.4"};

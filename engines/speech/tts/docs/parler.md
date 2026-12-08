@@ -350,6 +350,10 @@ envelope applies no further margin. Figures in MiB, over 385 run reports:
 | `ANECompilerService` growth during the load | 104.3-330.0 (24 runs) | 0.0-501.1 (303 runs) | reported |
 | `ANECompilerService` size while loading | 332.9-518.7 | 19.2-1148.1 | 1,440 (1.25 x 1148.1): `ane_compile_reserve_bytes` |
 
+The three M4 Max reports of job 144982393298 (December 4) are also kept in
+[the December 4 report](history/parler-dac-memory-20261204.json); all three
+are within the ranges above.
+
 The runs without a figure in a row predate its measurement. The M4 Max
 figures come from the CI runners (two Macs of the same model, four runners
 each), whose load and warm-up ranged from about 150 MiB in some jobs to

@@ -32,14 +32,14 @@ Consequently, running a multimodal model typically requires two GGUF files:
 
 As outlined in the history, `libmtmd` is the modern library designed to replace the original `llava.cpp` implementation for handling multimodal inputs.
 
-Built upon `clip.cpp` (similar to `llava.cpp`), `libmtmd` offers several advantages:
+Originally built upon `clip.cpp` (similar to `llava.cpp`), `libmtmd` offers several advantages:
 - **Unified Interface:** Aims to consolidate interaction for various multimodal models.
 - **Improved UX/DX:** Features a more intuitive API, inspired by the `Processor` class in the Hugging Face `transformers` library.
 - **Flexibility:** Designed to support multiple input types (text, audio, images) while respecting the wide variety of chat templates used by different models.
 
 ## Logging Configuration
 
-By default, `libmtmd` logs messages directly to stderr. To integrate `libmtmd` logging with your application's logging system, you can use the `mtmd_log_set_llama_callback()` function to redirect all mtmd/clip logs through llama's logging callback.
+By default, `libmtmd` logs messages directly to stderr. To integrate `libmtmd` logging with your application's logging system, you can use the `mtmd_log_set()` function (or its backward-compatible alias `mtmd_log_set_llama_callback()`) to redirect all mtmd logs through llama's logging callback.
 
 **Example usage:**
 
@@ -56,17 +56,17 @@ void my_log_callback(ggml_log_level level, const char * text, void * user_data) 
 int main() {
     // Set up llama's logging
     llama_log_set(my_log_callback, NULL);
-
-    // Redirect mtmd/clip logging to use the same callback
-    mtmd_log_set_llama_callback(my_log_callback, NULL);
-
-    // Now all mtmd and clip logs will use your custom callback
+    
+    // Redirect mtmd logging to use the same callback
+    mtmd_log_set(my_log_callback, NULL);
+    
+    // Now all mtmd logs will use your custom callback
     mtmd_context * ctx = mtmd_init_from_file(...);
     // ...
 }
 ```
 
-This ensures that all logging from `libmtmd`, including the underlying `clip.cpp` vision encoder, is routed through your application's logging system consistently.
+This ensures that all logging from `libmtmd`, including the vision and audio encoders, is routed through your application's logging system consistently.
 
 ## How to obtain `mmproj`
 
