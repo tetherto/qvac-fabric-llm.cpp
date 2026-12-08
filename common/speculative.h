@@ -37,6 +37,14 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// Maximum draft that needs no checkpoint; a missing draft context imposes no limit.
+inline uint32_t common_speculative_rollback_limit(common_context_seq_rm_type rm, llama_context * ctx) {
+    if (rm == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+        return 0;
+    }
+    return rm == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? llama_n_rs_seq(ctx) : UINT32_MAX;
+}
+
 // draft-dflash, draft-dflash2 and draft-lilicorr draft n_max_dflash tokens unless n_max is explicit or the draft has a Markov
 // head (DSpark); call once the spec types and the draft model path are final
 void common_speculative_set_default_n_max(common_params_speculative & spec);

@@ -1116,6 +1116,7 @@ private:
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    uint32_t spec_rollback_limit = 0;
 
     common_speculative_ptr spec;
 
@@ -1541,9 +1542,10 @@ private:
             }
         }
 
-        if (ctx_dft) {
-            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
-        }
+        ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        // A rejected suffix is removed from both contexts, even when the copy drafter supplied it.
+        spec_rollback_limit = std::min(common_speculative_rollback_limit(ctx_tgt_seq_rm_type, ctx_tgt),
+                                       common_speculative_rollback_limit(ctx_dft_seq_rm_type, ctx_dft));
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
@@ -3961,9 +3963,7 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = draft.size() > spec_rollback_limit;
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -4997,9 +4997,7 @@ private:
             // verify and try to accept the draft
             {
                 // the sampler is only restored together with a checkpoint below, and n_rollback <= n_draft
-                const bool may_load_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                const bool may_load_ckpt_tgt = n_draft > spec_rollback_limit;
 
                 common_sampler_ptr smpl_save(may_load_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
@@ -5033,14 +5031,9 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
+                    if (may_load_ckpt_tgt) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }

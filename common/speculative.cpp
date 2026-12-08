@@ -3144,12 +3144,12 @@ static common_ngram_map get_common_ngram_map(
     return common_ngram_map(size_key, size_value, key_only, min_hits);
 }
 
+static constexpr int32_t NGRAM_CACHE_DRAFT_SIZE = 8;
+
 static std::unique_ptr<common_speculative_impl_ngram_cache> create_state_ngram_cache(
         const common_speculative_config & config,
         uint32_t n_seq) {
-    uint16_t n_draft = 8; // TODO get from config?
-
-    return std::make_unique<common_speculative_impl_ngram_cache>(config.params, n_seq, n_draft);
+    return std::make_unique<common_speculative_impl_ngram_cache>(config.params, n_seq, NGRAM_CACHE_DRAFT_SIZE);
 }
 
 std::string common_speculative_type_name_str(const std::vector<common_speculative_type> & types) {
@@ -3476,10 +3476,15 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
     return result;
 }
 
-int32_t common_speculative_n_max(const common_params_speculative * spec) {
-    int32_t n_max = 0;
+struct configured_draft_limits {
+    int32_t model = -1; // no model drafter configured; an explicit n_max of zero is distinct
+    int32_t ngram = 0;
+};
 
-    for (const auto type : spec->types) {
+static configured_draft_limits get_configured_draft_limits(const common_params_speculative & spec) {
+    configured_draft_limits limits;
+
+    for (const auto type : spec.types) {
         switch (type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
@@ -3488,22 +3493,22 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                limits.model = std::max(0, spec.draft.n_max);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
-                n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
+                limits.ngram = std::max(limits.ngram, (int32_t) spec.ngram_simple.size_m);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
-                n_max = std::max(n_max, (int32_t) spec->ngram_map_k.size_m);
+                limits.ngram = std::max(limits.ngram, (int32_t) spec.ngram_map_k.size_m);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
-                n_max = std::max(n_max, (int32_t) spec->ngram_map_k4v.size_m);
+                limits.ngram = std::max(limits.ngram, (int32_t) spec.ngram_map_k4v.size_m);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
-                n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
+                limits.ngram = std::max(limits.ngram, spec.ngram_mod.n_max);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
-                n_max = std::max(n_max, (int32_t) 8);
+                limits.ngram = std::max(limits.ngram, NGRAM_CACHE_DRAFT_SIZE);
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3511,7 +3516,17 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
         }
     }
 
-    return n_max;
+    return limits;
+}
+
+uint32_t common_params_speculative::need_n_rs_seq() const {
+    const auto limits = get_configured_draft_limits(*this);
+    return limits.model < 0 ? 0 : std::max(limits.model, std::min(limits.ngram, ngram_rs_max));
+}
+
+int32_t common_speculative_n_max(const common_params_speculative * spec) {
+    const auto limits = get_configured_draft_limits(*spec);
+    return std::max(limits.model, limits.ngram);
 }
 
 int32_t common_speculative_n_max(const common_speculative * spec) {

@@ -389,6 +389,8 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    // split_equal must be able to leave the latest token and its rollback history together in a later ubatch.
+    cparams.n_rs_seq = std::min(cparams.n_rs_seq, cparams.n_ubatch > 1 ? cparams.n_ubatch - 2 : 0u);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?

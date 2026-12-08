@@ -4409,6 +4409,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--spec-ngram-rs-max"}, "N",
+        string_format("cap n-gram rollback slots per sequence when a model drafter is configured (default: %d, 0 = model budget only); "
+                      "n-gram-only decoding allocates no rollback slots", params.speculative.ngram_rs_max),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("ngram rollback limit must be non-negative");
+            }
+            params.speculative.ngram_rs_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_RS_MAX"));
+    add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding; greedy drafts only, a draft sampled with\n"
                       "--spec-draft-sampling probabilistic is kept at any length (default: %d)", params.speculative.draft.n_min),

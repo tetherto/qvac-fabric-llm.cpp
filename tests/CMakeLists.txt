@@ -270,6 +270,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build(test-server-prompt-checkpoints.cpp)
     target_include_directories(test-server-prompt-checkpoints PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prompt-checkpoints PRIVATE server-context)
+    llama_build(test-server-spec-checkpoint.cpp)
+    target_include_directories(test-server-spec-checkpoint PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-spec-checkpoint PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -388,6 +391,9 @@ if (TARGET test-server-prompt-checkpoints)
     set_tests_properties(test-generate-hybrid-target PROPERTIES FIXTURES_SETUP hybrid-model)
     llama_test(test-server-prompt-checkpoints LABEL behavior ARGS "${HYBRID_TARGET_DIR}/qwen4exp-dense.gguf")
     set_tests_properties(test-server-prompt-checkpoints PROPERTIES FIXTURES_REQUIRED hybrid-model)
+    llama_test(test-server-spec-checkpoint LABEL behavior ARGS
+        "${HYBRID_TARGET_DIR}/qwen4exp-dense.gguf" "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-server-spec-checkpoint PROPERTIES FIXTURES_REQUIRED "hybrid-model;speculative-model")
 endif()
 
 # The dummy-model decode tests below get no benefit from many threads, and a
@@ -512,6 +518,7 @@ llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-model-load-meta-only.cpp  LABEL behavior)
 llama_build_and_test(test-speculative-draft-mismatch.cpp LABEL behavior)
+llama_build_and_test(test-speculative-rs-budget.cpp LABEL behavior)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-mmap-direct-io test-mmap-direct-io.cpp ../src/llama-mmap.cpp ../src/llama-impl.cpp)
