@@ -661,9 +661,10 @@ if (GGML_VULKAN)
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
     llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -o LOOP_CTRL)
     set_tests_properties(test-vk-bf16-copy-fail PROPERTIES ENVIRONMENT "GGML_VK_FORCE_BF16_COPY_FAIL=1")
-    # the register-prefetch MUL_MAT_ID cases with the routed route off, so the prefetch tiles keep their 64-128 row cases;
-    # the routed route exists only on RADV GFX11, elsewhere this repeats the main cases
-    llama_test(test-backend-ops NAME test-vk-mmid-routed-off LABEL vulkan-strix ARGS -o MUL_MAT_ID,MUL_MAT_ID_FUSION -p prefetch=taken)
+    # the register-prefetch MUL_MAT_ID cases and the Q4_K wide tile with the routed route off, which on RADV GFX11 takes their
+    # widths from one row per expert; elsewhere this repeats the main cases
+    llama_test(test-backend-ops NAME test-vk-mmid-routed-off LABEL vulkan-strix ARGS -o MUL_MAT_ID,MUL_MAT_ID_FUSION
+        -p "prefetch=taken|q4_k_wide=1")
     set_tests_properties(test-vk-mmid-routed-off PROPERTIES ENVIRONMENT "GGML_VK_MMID_ROUTED=0")
     # producer waves on the 40-CU Radeon 8060S its canary counts are written for; other devices skip. The route
     # bounds run in main, the 120-shape sweep (about 11 minutes) under its own label.

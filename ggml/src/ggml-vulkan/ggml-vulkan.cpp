@@ -9026,9 +9026,9 @@ static bool ggml_vk_mmid_prefetch_route(const ggml_backend_vk_context * ctx, con
     return ggml_vk_mmid_prefetch_shape(src0, ids);
 }
 
-static constexpr uint64_t mmid_routed_min_mean_rows = 64;
+static constexpr uint64_t mmid_routed_min_mean_rows = 1;
 
-// The routed MUL_MAT_ID takes K-quant experts (the types with a routed pipeline) from 64 routed rows per expert on average.
+// The routed MUL_MAT_ID takes K-quant experts (the types with a routed pipeline) from one routed row per expert on average.
 static bool ggml_vk_mmid_routed_width(const vk_device & device, ggml_type type, uint64_t n_experts, uint64_t slots) {
     return device->pipeline_mmid_routed[type] != nullptr && slots >= mmid_routed_min_mean_rows * n_experts;
 }
