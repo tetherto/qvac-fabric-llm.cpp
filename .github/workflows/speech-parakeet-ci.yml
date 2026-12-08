@@ -258,7 +258,9 @@ jobs:
     needs: [runner_names, coreml_authorize]
     if: needs.coreml_authorize.outputs.allowed == 'true'
     runs-on: ${{ needs.runner_names.outputs.macos_arm64_gpu }}
-    timeout-minutes: 120
+    # Three generated 0.6B encoders (TDT, CTC, Unified RNN-T) each spend
+    # minutes in k-means, in their tests, real-weights gates and schedules.
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
 
@@ -394,13 +396,69 @@ jobs:
             echo "::error::a Core ML bundle sits beside the staged GGUF"; exit 1
           fi
 
+      # The CTC 0.6B q8_0 GGUF (731 MB) from the QVAC model registry at a pinned
+      # key and sha256, alone in its directory, so the engine generates its
+      # 6-bit palettized encoder from the GGUF.
+      - name: Cache the CTC 0.6B q8_0 GGUF
+        id: ctc-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/ctc-generated
+          key: parakeet-ctc-0.6b-q8_0-934a88915e4bbd87c067ea4a149d711238a516f75d336a74d47dc0a7828ddda4
+
+      - name: Stage the CTC 0.6B q8_0 GGUF
+        if: steps.ctc-cache.outputs.cache-hit != 'true'
+        run: |
+          client="$RUNNER_TEMP/qvac-registry-client"
+          rm -rf "$client"
+          mkdir -p "$client" ctc-generated
+          echo '{"name": "parakeet-ci-registry-client", "private": true}' > "$client/package.json"
+          npm install --prefix "$client" --silent --no-audit --no-fund --ignore-scripts @qvac/registry-client@0.7.0
+          REGISTRY_CLIENT="$client/node_modules/@qvac/registry-client" \
+            node scripts/benchmarks/desktop-weekly/fetch-registry.js ctc-generated \
+            parakeet/2026-05-11/parakeet-ctc-0.6b.q8_0.gguf
+
+      - name: Verify the CTC 0.6B q8_0 GGUF
+        run: |
+          echo "934a88915e4bbd87c067ea4a149d711238a516f75d336a74d47dc0a7828ddda4  ctc-generated/parakeet-ctc-0.6b.q8_0.gguf" | shasum -a 256 -c -
+          if ls ctc-generated | grep -q -- '\.mlmodelc'; then
+            echo "::error::a Core ML bundle sits beside the staged GGUF"; exit 1
+          fi
+
+      # The Unified RNN-T 0.6B q8_0 GGUF (741 MB), the same way.
+      - name: Cache the Unified RNN-T 0.6B q8_0 GGUF
+        id: unified-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/unified-generated
+          key: parakeet-unified-en-0.6b-q8_0-8e4d4881ae07ddf3180bba38e98d5e0375b250432fef8a327575b09c37a47d68
+
+      - name: Stage the Unified RNN-T 0.6B q8_0 GGUF
+        if: steps.unified-cache.outputs.cache-hit != 'true'
+        run: |
+          client="$RUNNER_TEMP/qvac-registry-client"
+          rm -rf "$client"
+          mkdir -p "$client" unified-generated
+          echo '{"name": "parakeet-ci-registry-client", "private": true}' > "$client/package.json"
+          npm install --prefix "$client" --silent --no-audit --no-fund --ignore-scripts @qvac/registry-client@0.7.0
+          REGISTRY_CLIENT="$client/node_modules/@qvac/registry-client" \
+            node scripts/benchmarks/desktop-weekly/fetch-registry.js unified-generated \
+            parakeet/2026-09-30/parakeet-unified-en-0.6b.q8_0.gguf
+
+      - name: Verify the Unified RNN-T 0.6B q8_0 GGUF
+        run: |
+          echo "8e4d4881ae07ddf3180bba38e98d5e0375b250432fef8a327575b09c37a47d68  unified-generated/parakeet-unified-en-0.6b.q8_0.gguf" | shasum -a 256 -c -
+          if ls unified-generated | grep -q -- '\.mlmodelc'; then
+            echo "::error::a Core ML bundle sits beside the staged GGUF"; exit 1
+          fi
+
       - name: Configure (PARAKEET_COREML=ON)
         env:
           FIXTURE_ROOT: ${{ inputs.fixture_root }}
         run: |
           fixture_options=("-DPARAKEET_TEST_NEMOTRON_GENERATED_GGUF=$PWD/nemotron-generated/Nemotron-3-Diarization.q8_0.gguf"
                            "-DPARAKEET_TEST_SORTFORMER_GENERATED_GGUF=$PWD/sortformer-generated/diar_streaming_sortformer_4spk-v2.1.q8_0.gguf"
-                           "-DPARAKEET_TEST_GENERATED_ENCODER_GGUFS=eou=$PWD/eou-generated/parakeet-eou-120m-v1.f16.gguf;tdt=$PWD/tdt-generated/parakeet-tdt-0.6b-v3.q8_0.gguf")
+                           "-DPARAKEET_TEST_GENERATED_ENCODER_GGUFS=eou=$PWD/eou-generated/parakeet-eou-120m-v1.f16.gguf;tdt=$PWD/tdt-generated/parakeet-tdt-0.6b-v3.q8_0.gguf;ctc=$PWD/ctc-generated/parakeet-ctc-0.6b.q8_0.gguf;unified=$PWD/unified-generated/parakeet-unified-en-0.6b.q8_0.gguf")
           if [ -n "$FIXTURE_ROOT" ]; then
             fixture_options+=("-DPARAKEET_TEST_MODEL_DIR=$FIXTURE_ROOT/models"
                               "-DPARAKEET_TEST_AUDIO_DIR=$FIXTURE_ROOT/audio"
@@ -424,7 +482,9 @@ jobs:
             --require test-coreml-scheduler --require test-parakeet-coreml-route \
             --require test-coreml-encoder-owner-stub-tdt \
             --require test-sortformer-diarizer-template-match \
-            --require test-parakeet-eou-encoder-template-match
+            --require test-parakeet-eou-encoder-template-match \
+            --require test-parakeet-ctc-encoder-template-match \
+            --require test-parakeet-unified-encoder-template-match
 
       # The generated diarizers on the device (Nemotron 3 Diarization and
       # Sortformer v2.1): an empty cache, the staged GGUF alone, and the
@@ -435,7 +495,11 @@ jobs:
       # its end-of-utterance chunks and a WER within 0.1 of ggml's. The
       # generated TDT 0.6B encoder (6-bit palettized weights): transcript
       # parity with ggml on a short clip, and a 60 s input that stays on ggml
-      # with the ggml tokens. Each test fails (never skips) unless every
+      # with the ggml tokens. The generated CTC 0.6B encoder: the same parity
+      # on a short clip; the generated Unified RNN-T 0.6B encoder: a 16 s input
+      # on two 15 s Core ML windows with tokens close to ggml's single pass;
+      # both: a 60 s input whose every 15 s window runs on Core ML with tokens
+      # close to ggml's. Each test fails (never skips) unless every
       # sidecar was generated. The fit tests check the generated charge is the
       # same with an empty and a full cache and with fresh and stale hints, the
       # memory-degrade near the budget, and the status of compute units the
@@ -457,7 +521,11 @@ jobs:
             --require test-parakeet-coreml-stream-wer-generated-eou \
             --require test-fit-coreml-generated-eou-encoder \
             --require test-transcribe-coreml-parity-generated-tdt \
-            --require test-parakeet-coreml-long-form-gate-generated-tdt
+            --require test-parakeet-coreml-long-form-gate-generated-tdt \
+            --require test-transcribe-coreml-parity-generated-ctc \
+            --require test-parakeet-coreml-long-form-generated-ctc \
+            --require test-parakeet-coreml-long-form-generated-unified-16s \
+            --require test-parakeet-coreml-long-form-generated-unified
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on
       # the staged GGUF dequantised by ggml against the C++ generator on the
@@ -520,6 +588,28 @@ jobs:
             --gguf tdt-generated/parakeet-tdt-0.6b-v3.q8_0.gguf \
             --template-dir parakeet/coreml-templates/parakeet-tdt-600m-f1501-p6 \
             --json tdt-real-gate.json
+
+      - name: Real-weights gate (CTC 0.6B template on the staged q8_0)
+        if: ${{ !cancelled() && steps.coreml-venv.outcome == 'success' }}
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py \
+            --tool build-coreml/qvac-coreml-tool real \
+            --gguf ctc-generated/parakeet-ctc-0.6b.q8_0.gguf \
+            --template-dir parakeet/coreml-templates/parakeet-ctc-600m-f1501-p6 \
+            --json ctc-real-gate.json
+
+      - name: Real-weights gate (Unified RNN-T 0.6B template on the staged q8_0)
+        if: ${{ !cancelled() && steps.coreml-venv.outcome == 'success' }}
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py \
+            --tool build-coreml/qvac-coreml-tool real \
+            --gguf unified-generated/parakeet-unified-en-0.6b.q8_0.gguf \
+            --template-dir parakeet/coreml-templates/parakeet-unified-600m-f1501-p6 \
+            --json unified-real-gate.json
 
       # The memory validation behind the Nemotron templates' memory envelope,
       # on this runner's chip: diarizer passes run while the engine generates,
@@ -688,6 +778,76 @@ jobs:
         with:
           name: tdt-memory-schedule
           path: engines/speech/tdt-memory/*.json
+          if-no-files-found: warn
+
+      # The same validation for the CTC 0.6B encoder template (cpu_and_ane).
+      - name: Memory schedule (generated CTC 0.6B encoder, overlapped, this runner)
+        id: ctc-memory
+        if: ${{ !cancelled() && steps.coreml-build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          tool=build-coreml/diarizer-coreml-memory
+          gguf=ctc-generated/parakeet-ctc-0.6b.q8_0.gguf
+          wav=parakeet/test/samples/jfk.wav
+          rm -rf ctc-memory
+          mkdir -p ctc-memory
+          "$tool" --ggml-only --gguf "$gguf" --wav "$wav" --ggml-passes 60 --json ctc-memory/ggml.json
+          base=$(python3 -c "import json; print(json.load(open('ctc-memory/ggml.json'))['peak_footprint'])")
+          status=0
+          for i in 1 2; do
+            id="qvac-memory-$(uuidgen)"
+            cp "$tool" "ctc-memory/$id"
+            codesign -s - -f -i "$id" "ctc-memory/$id"
+            "ctc-memory/$id" --gguf "$gguf" --wav "$wav" --cache-dir "$PWD/ctc-memory/cache-$i" \
+              --baseline-bytes "$base" --deadline-minutes 30 --json "ctc-memory/run-$i.json" || status=1
+            rm -rf "ctc-memory/cache-$i" "ctc-memory/$id" "$HOME/Library/Caches/$id"
+          done
+          python3 parakeet/scripts/check-coreml-memory-schedule.py \
+            --template-dir parakeet/coreml-templates/parakeet-ctc-600m-f1501-p6 \
+            ctc-memory/run-*.json || status=1
+          exit "$status"
+
+      - name: Upload the CTC 0.6B memory schedule reports
+        if: ${{ !cancelled() && steps.ctc-memory.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctc-memory-schedule
+          path: engines/speech/ctc-memory/*.json
+          if-no-files-found: warn
+
+      # The same validation for the Unified RNN-T 0.6B encoder template (cpu_and_ane).
+      - name: Memory schedule (generated Unified RNN-T 0.6B encoder, overlapped, this runner)
+        id: unified-memory
+        if: ${{ !cancelled() && steps.coreml-build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          tool=build-coreml/diarizer-coreml-memory
+          gguf=unified-generated/parakeet-unified-en-0.6b.q8_0.gguf
+          wav=parakeet/test/samples/jfk.wav
+          rm -rf unified-memory
+          mkdir -p unified-memory
+          "$tool" --ggml-only --gguf "$gguf" --wav "$wav" --ggml-passes 60 --json unified-memory/ggml.json
+          base=$(python3 -c "import json; print(json.load(open('unified-memory/ggml.json'))['peak_footprint'])")
+          status=0
+          for i in 1 2; do
+            id="qvac-memory-$(uuidgen)"
+            cp "$tool" "unified-memory/$id"
+            codesign -s - -f -i "$id" "unified-memory/$id"
+            "unified-memory/$id" --gguf "$gguf" --wav "$wav" --cache-dir "$PWD/unified-memory/cache-$i" \
+              --baseline-bytes "$base" --deadline-minutes 30 --json "unified-memory/run-$i.json" || status=1
+            rm -rf "unified-memory/cache-$i" "unified-memory/$id" "$HOME/Library/Caches/$id"
+          done
+          python3 parakeet/scripts/check-coreml-memory-schedule.py \
+            --template-dir parakeet/coreml-templates/parakeet-unified-600m-f1501-p6 \
+            unified-memory/run-*.json || status=1
+          exit "$status"
+
+      - name: Upload the Unified RNN-T 0.6B memory schedule reports
+        if: ${{ !cancelled() && steps.unified-memory.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unified-memory-schedule
+          path: engines/speech/unified-memory/*.json
           if-no-files-found: warn
 
       - name: Test (background sidecars on the device, no skips)
