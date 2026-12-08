@@ -1,7 +1,7 @@
 // Tests for the CoreML sidecars (SD_COREML builds).
 //
 // Unit tests run the tiny models from tests/coreml/make_fixtures.py through CoreMLUNet, CoreMLUNetModel,
-// CoreMLTAEDecoder and the FLUX.2 sidecar (flux_coreml_*). Pipeline tests run only when SD_TEST_SDXS_DIR points at the SDXS artifacts from
+// CoreMLTAEDecoder, the FLUX.2 sidecar (flux_coreml_*) and the Qwen-Image-2.1 denoiser (qwen_image_coreml_*). Pipeline tests run only when SD_TEST_SDXS_DIR points at the SDXS artifacts from
 // script/coreml/export_artifacts.py (sdxs-f16.gguf, sdxs_unet_fp16.mlmodelc, sdxs_tae_decoder.mlmodelc).
 //
 //   python tests/coreml/make_fixtures.py build/coreml-fixtures
@@ -20,6 +20,7 @@
 #include "src/coreml_tae.h"
 #include "src/coreml_unet.h"
 #include "src/flux_coreml.h"
+#include "src/qwen_image_coreml.h"
 #include "stable-diffusion.h"
 
 namespace {
@@ -436,6 +437,181 @@ void test_flux(const std::string& dir) {
     CHECK(flux_coreml_open((dir + "/unet_chunks").c_str(), &error) == nullptr);
 }
 
+// The Qwen-Image-2.1 cached-prefix step: output = 0.5 * latent + c (see make_fixtures.py), checks of the model's
+// dimensions and prefix bounds, prefix copies and their release, and the output shape.
+void test_qwen(const std::string& dir) {
+    constexpr int64_t kChannels = 64, kHeads = 32, kHeadDim = 128, h = 2, w = 3, tokens = h * w, prefix = 4;
+    constexpr uint16_t kQuarter = 0x3400, kHalf = 0x3800;  // 0.25 and 0.5 as IEEE half floats
+    const size_t per_tensor     = kHeads * prefix * kHeadDim;
+    auto latent                 = ramp(kChannels * tokens, 1.0f, -0.5f);
+    auto cos                    = ramp(tokens * kHeadDim / 2, 0.5f, 0.0f);
+    auto sin                    = ramp(tokens * kHeadDim / 2, 0.25f, 0.1f);
+    const float timestep        = 750.0f;
+    std::vector<size_t> counts;
+    auto fill = [&](int, bool is_v, uint16_t* dst, size_t count) {
+        counts.push_back(count);
+        std::fill(dst, dst + count, is_v ? kHalf : kQuarter);
+        return true;
+    };
+    auto predict = [&](QwenImageCoreMLModel* model, std::vector<float>& out, std::string* error) {
+        out.assign(latent.size(), NAN);
+        return qwen_image_coreml_predict(model, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), error);
+    };
+
+    std::string error;
+    QwenImageCoreMLModel* model = qwen_image_coreml_open((dir + "/qwen").c_str(), &error);
+    CHECK(model != nullptr);
+    if (model == nullptr) {
+        fprintf(stderr, "  qwen: %s\n", error.c_str());
+        return;
+    }
+    CHECK(qwen_image_coreml_layers(model) == 1);
+    CHECK(qwen_image_coreml_check_dims(model, 1, kHeads * kHeadDim, kHeadDim, kChannels, &error));
+    // A wider checkpoint, another layer count, head size or channel count is rejected before any copy.
+    CHECK(!qwen_image_coreml_check_dims(model, 1, 5120, kHeadDim, kChannels, &error));
+    CHECK(error.find("hidden size 5120") != std::string::npos);
+    CHECK(!qwen_image_coreml_check_dims(model, 2, kHeads * kHeadDim, kHeadDim, kChannels, &error));
+    CHECK(!qwen_image_coreml_check_dims(model, 1, kHeads * kHeadDim, 64, kChannels, &error));
+    CHECK(!qwen_image_coreml_check_dims(model, 1, kHeads * kHeadDim, kHeadDim, 16, &error));
+    CHECK(!qwen_image_coreml_check_dims(nullptr, 1, kHeads * kHeadDim, kHeadDim, kChannels, &error));
+
+    // The export accepts latents up to 4x4 and prefixes of 1 to 8 tokens.
+    CHECK(qwen_image_coreml_supports(model, h, w, prefix));
+    CHECK(qwen_image_coreml_supports(model, 4, 4, 8));
+    CHECK(qwen_image_coreml_supports(model, 1, 1, 1));
+    CHECK(!qwen_image_coreml_supports(model, h, w, 9));
+    CHECK(!qwen_image_coreml_supports(model, 5, w, prefix));
+
+    CHECK(qwen_image_coreml_store_prefix(model, "p", prefix, fill, &error));
+    CHECK((counts == std::vector<size_t>{per_tensor, per_tensor}));
+    CHECK(qwen_image_coreml_has_prefix(model, "p", prefix));
+    CHECK(!qwen_image_coreml_has_prefix(model, "p", prefix + 1));
+    std::vector<float> out;
+    CHECK(predict(model, out, &error));
+    double c = 0.001 * timestep + 0.001 * 0.25 * per_tensor + 0.002 * 0.5 * per_tensor;
+    for (size_t i = 0; i < cos.size(); i++)
+        c += 0.01 * cos[i] - 0.01 * sin[i];
+    float err = 0.0f;
+    for (size_t i = 0; i < out.size(); i++) {
+        const float e = std::fabs(out[i] - (0.5f * latent[i] + (float)c));
+        err           = std::isnan(e) ? INFINITY : std::max(err, e);
+    }
+    printf("  qwen, latent %lldx%lld, %lld-token prefix: max abs error %.2e\n", (long long)w, (long long)h,
+           (long long)prefix, err);
+    CHECK(err < 2e-3f);
+
+    // A prefix whose copy fails is not stored.
+    auto fail = [](int, bool, uint16_t*, size_t) { return false; };
+    CHECK(!qwen_image_coreml_store_prefix(model, "q", prefix, fail, &error));
+    CHECK(!qwen_image_coreml_has_prefix(model, "q", prefix));
+    // Releasing the prefixes (the runner does this when sampling ends) frees them, and later steps need a new copy.
+    CHECK(qwen_image_coreml_drop_prefixes(model) == 1);
+    CHECK(!qwen_image_coreml_has_prefix(model, "p", prefix));
+    CHECK(!predict(model, out, &error));
+    CHECK(qwen_image_coreml_drop_prefixes(model) == 0);
+    qwen_image_coreml_close(model);
+
+    // Prefix inputs with another head count and width than the engine copies.
+    CHECK(qwen_image_coreml_open((dir + "/qwen_wide_prefix").c_str(), &error) == nullptr);
+    CHECK(error.find("prefix_k_0 must be [1, 32, P, 128]") != std::string::npos);
+
+    // An output with the same number of values in another axis order is rejected instead of scrambling the latent.
+    model = qwen_image_coreml_open((dir + "/qwen_transposed").c_str(), &error);
+    CHECK(model != nullptr);
+    if (model != nullptr) {
+        CHECK(qwen_image_coreml_supports(model, h, w, prefix));
+        CHECK(!qwen_image_coreml_supports(model, h, w, prefix + 1));
+        CHECK(qwen_image_coreml_store_prefix(model, "p", prefix, fill, &error));
+        CHECK(!predict(model, out, &error));
+        CHECK(error.find("Core ML output must be [1, 64, 2, 3]") != std::string::npos);
+        qwen_image_coreml_close(model);
+    }
+}
+
+// A model that also takes a new prefix: the first step computes it (the cached prefix is a hidden placeholder) and
+// stores the returned K/V under the key; later steps attend to them (the new prefix is a hidden placeholder).
+void test_qwen_joint(const std::string& dir) {
+    constexpr int64_t kChannels = 64, kHeads = 32, kHeadDim = 128, kPairs = 64, kContext = kHeads * kHeadDim;
+    constexpr int64_t h = 2, w = 2, tokens = h * w, text = 2, p = 3;
+    std::string error;
+    QwenImageCoreMLModel* legacy = qwen_image_coreml_open((dir + "/qwen").c_str(), &error);
+    QwenImageCoreMLModel* model  = qwen_image_coreml_open((dir + "/qwen_joint").c_str(), &error);
+    CHECK(model != nullptr && legacy != nullptr);
+    if (model == nullptr || legacy == nullptr) {
+        fprintf(stderr, "  qwen_joint: %s\n", error.c_str());
+        qwen_image_coreml_close(model);
+        qwen_image_coreml_close(legacy);
+        return;
+    }
+    CHECK(qwen_image_coreml_computes_prefix(model) && !qwen_image_coreml_computes_prefix(legacy));
+    CHECK(log_has("exported from Diffusers checkpoint with config and index SHA-256 fixture-checkpoint"));
+    CHECK(log_has("exported from an unrecorded checkpoint"));
+    auto latent = ramp(kChannels * tokens, 1.0f, -0.5f);
+    auto cos    = ramp(tokens * kPairs, 0.5f, 0.0f);
+    auto sin    = ramp(tokens * kPairs, 0.25f, 0.1f);
+    auto context = ramp(text * kContext, 0.01f, 0.0f);
+    std::vector<float> ref(kChannels, 0.25f), prefix_cos(p * kPairs), prefix_sin(p * kPairs, 0.5f);
+    for (size_t i = 0; i < prefix_cos.size(); i++)
+        prefix_cos[i] = static_cast<float>(i % 8) / 64.0f;  // exact in half precision
+    const std::vector<int32_t> index = {0, 1, 2};
+    const std::vector<uint16_t> mask(p * p, 0);
+    QwenImageCoreMLPrefixInputs in;
+    in.context       = context.data();
+    in.text_tokens   = text;
+    in.context_dim   = kContext;
+    in.ref_tokens    = ref.data();
+    in.ref_count     = 1;
+    in.index         = index.data();
+    in.mask          = mask.data();
+    in.rope_cos      = prefix_cos.data();
+    in.rope_sin      = prefix_sin.data();
+    in.prefix_length = p;
+    const float timestep = 500.0f;
+    auto sum = [](const std::vector<float>& v) {
+        double s = 0;
+        for (float x : v)
+            s += x;
+        return s;
+    };
+    const double target = 0.001 * timestep + 0.01 * sum(cos) - 0.01 * sum(sin) + 1e-7 * -60000.0;
+    auto check_output = [&](const std::vector<float>& out, double c, const char* what) {
+        float err = 0.0f;
+        for (size_t i = 0; i < out.size(); i++) {
+            const float e = std::fabs(out[i] - (0.5f * latent[i] + (float)c));
+            err           = std::isnan(e) ? INFINITY : std::max(err, e);
+        }
+        printf("  qwen_joint, %s: max abs error %.2e\n", what, err);
+        return err < 5e-3f;
+    };
+    std::vector<float> out(latent.size(), NAN);
+    CHECK(qwen_image_coreml_predict(model, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error, &in));
+    const double first = target + 0.001 * sum(context) + 0.002 * sum(ref) + 0.0001 * 3 + 0.01 * sum(prefix_cos) - 0.01 * sum(prefix_sin);
+    CHECK(check_output(out, first, "computing the prefix"));
+    CHECK(qwen_image_coreml_has_prefix(model, "p", p));
+
+    // The stored prefix is the returned K/V: prefix_cos repeated, summed once per head and twice per row.
+    out.assign(latent.size(), NAN);
+    CHECK(qwen_image_coreml_predict(model, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error));
+    const double kv = 2.0 * kHeads * sum(prefix_cos);
+    CHECK(check_output(out, target + 0.001 * kv + 0.002 * kv + 0.01 * kPairs, "on the stored prefix"));
+
+    CHECK(!qwen_image_coreml_predict(model, "q", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error));
+    CHECK(!qwen_image_coreml_predict(legacy, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error, &in));
+    CHECK(error.find("takes the prefix K/V from GGML") != std::string::npos);
+    qwen_image_coreml_close(model);
+    qwen_image_coreml_close(legacy);
+
+    // K/V of the wrong type are refused instead of being cached for later steps.
+    QwenImageCoreMLModel* fp32_kv = qwen_image_coreml_open((dir + "/qwen_joint_fp32_kv").c_str(), &error);
+    CHECK(fp32_kv != nullptr);
+    if (fp32_kv != nullptr) {
+        CHECK(!qwen_image_coreml_predict(fp32_kv, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error, &in));
+        CHECK(error.find("must be FP16 [1, 32, 3, 128]") != std::string::npos);
+        CHECK(!qwen_image_coreml_has_prefix(fp32_kv, "p", p));
+        qwen_image_coreml_close(fp32_kv);
+    }
+}
+
 // ---- pipeline tests with the real SDXS artifacts ----
 
 // A one-tensor LoRA for an SD 1.x UNet layer (SDXS keeps the SD 1.x names), in safetensors format.
@@ -564,6 +740,8 @@ int main(int argc, char** argv) {
         {"chunks", [&] { test_unet_chunks(dir); }},
         {"tae", [&] { test_tae(dir); }},
         {"flux", [&] { test_flux(dir); }},
+        {"qwen image 2.1", [&] { test_qwen(dir); }},
+        {"qwen image 2.1 prefix", [&] { test_qwen_joint(dir); }},
     };
     for (auto& [name, fn] : tests) {
         printf("%s\n", name);

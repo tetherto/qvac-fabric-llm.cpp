@@ -2,6 +2,8 @@
 
 On Apple devices, two parts of the pipeline can run as CoreML models on the Neural Engine (ANE): the diffusion model (`--coreml-diffusion`), which is the UNet of SD 1.x/2.x and SDXL models or the [FLUX.2-klein 4B](#flux2-klein-4b) denoiser, and the tiny autoencoder's decoder used by SDXS and `--taesd` (`--coreml-tae`), including TAEF2 for FLUX.2. The text encoder, tokenizer and scheduler stay on ggml (Metal/CPU). The ggml diffusion weights are not loaded when the diffusion model runs on CoreML. `--coreml-unet` is an alias of `--coreml-diffusion`.
 
+`--coreml-diffusion` also takes a Qwen-Image-2.1 export, which runs on Core ML's CPU and GPU. The default export runs every step there, computing the prompt and reference images' attention cache in the first step, and the ggml denoiser weights are not loaded. An export made with `--no-prefix` runs every step after the first; ggml then keeps its denoiser loaded and computes the first step. See [Qwen-Image-2.1](./qwen_image_2_1.md#core-ml-denoiser-on-macos).
+
 SDXS-512-DreamShaper on iPhone 16 (512x512, 1 step): the UNet takes 640-680 ms with ggml Metal and 48-53 ms on the ANE, and the images match (36-38 dB PSNR). On an M2, running the tiny decoder on the ANE as well takes a whole image from 1,728 ms (all ggml Metal) to about 95 ms. [examples/ios-bench](../examples/ios-bench/README.md) reproduces this comparison on macOS and iOS.
 
 ### Build
