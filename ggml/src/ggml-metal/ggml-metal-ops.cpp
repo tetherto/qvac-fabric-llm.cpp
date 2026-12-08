@@ -3488,6 +3488,7 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         /*.fused =*/ fused,
         /*.gates =*/ ggml_get_op_params_i32(op, 1),
         /*.n_idx =*/ (int32_t) op->src[7]->ne[0],
+        /*.ragged=*/ ggml_get_op_params_i32(op, 2),
     };
 
     int ida = 0;
@@ -3511,7 +3512,14 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
     const int nsg = pipeline.nsg;
     const int rps = pipeline.nr0; // state rows per simdgroup
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (S_v/rps + nsg - 1)/nsg, H, v->ne[3], 32, nsg, 1);
+    // one threadgroup column per seq: the state's seqs (a ragged batch has one sequence axis of inputs). a ragged batch
+    // puts the seq first in the grid, see kernel_gated_delta_net_deferred_impl
+    const int64_t n_rg = (S_v/rps + nsg - 1)/nsg;
+    if (ggml_get_op_params_i32(op, 2)) {
+        ggml_metal_encoder_dispatch_threadgroups(enc, st->ne[3], n_rg, H, 32, nsg, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_rg, H, st->ne[3], 32, nsg, 1);
+    }
 
     return n_fuse;
 }
@@ -3539,6 +3547,8 @@ int ggml_metal_op_gdn_conv_deferred(ggml_metal_op_t ctx, int idx) {
         /*.nb2      =*/ op->nb[2],
         /*.nb_h1    =*/ hist->nb[1],
         /*.n_idx    =*/ (int32_t) op->src[3]->ne[0],
+        /*.ragged   =*/ ggml_get_op_params_i32(op, 4),
+        /*.n_seqs   =*/ (int32_t) ggml_nrows(op->src[3]),
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_gdn_conv_deferred(lib, op);

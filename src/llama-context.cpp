@@ -3801,8 +3801,8 @@ ggml_cgraph * llama_context::graph_reserve(
 }
 
 bool llama_context::sched_plan_ragged(bool ragged) {
-    // the worst-case prompt graph of the kind, as the last reserve of sched_reserve does. only qwen35 and qwen35moe use
-    // ragged ubatches, and they reserve with n_seqs = n_seq_max
+    // the worst-case prompt graph of the kind, as the last reserve of sched_reserve does. the archs with ragged ubatches
+    // (qwen35, qwen35moe, qwen4exp with the deferred gdn commit) reserve with n_seqs = n_seq_max
     const uint32_t n_seqs       = cparams.n_seq_max;
     const uint32_t n_tokens     = std::min(cparams.n_ctx, cparams.n_ubatch);
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
