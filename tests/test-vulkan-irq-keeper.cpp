@@ -215,6 +215,7 @@ bool spin_count_moves(uint64_t (*spin_count)(), uint64_t start) {
 
 // a Vulkan device whose interrupt CPU can be read: the keeper runs pinned to it and spins when the host waits
 void check_keeper_thread() {
+    setenv("GGML_VK_IRQ_KEEPER", "1", 1);
     ggml_backend_load_all();
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
     if (reg == nullptr || ggml_backend_reg_dev_count(reg) == 0) {
@@ -252,7 +253,6 @@ void check_keeper_thread() {
 }
 
 int main() try {
-    setenv("GGML_VK_IRQ_KEEPER", "1", 1);
     check_cpu_lists();
     check_default_rule();
     check_busy_rule();
