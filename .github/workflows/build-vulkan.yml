@@ -149,7 +149,8 @@ jobs:
           source ./vulkan_sdk/setup-env.sh
           cmake -B build \
             -DGGML_NATIVE=OFF \
-            -DGGML_VULKAN=ON
+            -DGGML_VULKAN=ON \
+            -DGGML_VULKAN_TEST_HOOKS=ON
           cmake --build build --config Release -j $(nproc)
 
       - name: ccache-buckets-save

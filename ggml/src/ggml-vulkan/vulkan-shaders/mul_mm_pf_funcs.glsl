@@ -5,9 +5,15 @@
 #error "MM_PREFETCH variants are fp16 KHR coopmat only"
 #endif
 
-// The q5_K qh dword and the iq4_xs d / scale words serve a whole superblock, so the prefetch loop loads them once per
+// The dense q5_K qh dword and the iq4_xs d / scale words serve a whole superblock, so the prefetch loop loads them once per
 // superblock. a_fetch_all forces full loads for the prologue and for the non-prefetch K loops.
 bool a_fetch_all = true;
+
+#if defined(MUL_MAT_ID) && defined(SCACHE_GROUPS)
+uint scache_group_base(const uint block) {
+    return (block / SCACHE_K % (QUANT_K / SCACHE_K)) * SCACHE_GROUPS;
+}
+#endif
 
 #if defined(DATA_A_Q6_K) && LOAD_VEC_A == 8
 // 210-byte blocks are only 2-byte aligned: fetch8 reads the 8 bytes at b as two dwords and a word, all inside [b - 2, b + 8)
@@ -19,7 +25,16 @@ uvec3 fetch8(const uint b) {
 uvec2 unpack8b(const uvec3 r, const bool odd) {
     return odd ? uvec2((r.x >> 16) | (r.y << 16), (r.y >> 16) | (r.z << 16)) : r.xy;
 }
+#if defined(MUL_MAT_ID)
+uvec2 q6_k_codes(const uvec2 ql, const uvec2 qh, const uint m) {
+    const uint nib = 4 * (m >> 1);
+    const uint hsh = 2 * m;
+    return ((ql >> nib) & 0x0F0F0F0F) | (((qh >> hsh) & 0x03030303) << 4);
+}
+#define A_RAW_T uvec2       // Eight six-bit codes, one per byte.
+#else
 #define A_RAW_T uvec4[2]   // [0] = ql fetch8, qh.x; [1] = qh.yz, d bits | scale << 16, 0
+#endif
 // byte offset of the lane's row block plus its 8-byte group
 uint a_lane_off(const uint row, const uint col) { return (col * (p.stride_a / QUANT_K)) * 210 + 8 * row; }
 void fetch_a(const uint pos_a, const uint row, const uint col, const uint lane_off, out A_RAW_T raw) {
@@ -27,16 +42,31 @@ void fetch_a(const uint pos_a, const uint row, const uint col, const uint lane_o
     const uint n = g / 4;
     const uint m = g % 4;
     const uint base = (pos_a / 32) * 210 + lane_off - 8 * row;
+#if !defined(MUL_MAT_ID)
     const uint ib  = base / 210;
+#endif
     const uint bql = base + 64 * n + 32 * (m & 1) + 8 * row;
     const uint bqh = base + 128 + 32 * n + 8 * row;
+#if !defined(MUL_MAT_ID)
     const uint is  = 8 * n + 2 * m + row / 2;
+#endif
     const uvec3 ql = fetch8(bql);
     const uvec3 qh = fetch8(bqh);
+#if defined(MUL_MAT_ID)
+    const bool odd = (base & 2u) != 0;
+    raw = q6_k_codes(unpack8b(ql, odd), unpack8b(qh, odd), m);
+#else
     raw[0] = uvec4(ql.x, ql.y, ql.z, qh.x);
     raw[1] = uvec4(qh.y, qh.z, uint(float16BitsToUint16(data_a[ib].d)) | (uint(uint8_t(data_a[ib].scales[is])) << 16), 0);
+#endif
 }
 void store_a_raw(const uint pos_a, const uint row, const uint col, const uint sidx, const A_RAW_T raw) {
+#if defined(MUL_MAT_ID)
+    const uint group = ((pos_a + row) % (SCACHE_K / LOAD_VEC_A)) / (16 / LOAD_VEC_A);
+    const float dscale = scache_dscale[col * SCACHE_GROUPS + group];
+    const uint q0 = raw.x;
+    const uint q1 = raw.y;
+#else
     const uint m = ((pos_a % 32) / 4) % 4;
     const uint base = (pos_a / 32) * 210 + (col * (p.stride_a / QUANT_K)) * 210;
     const bool odd = (base & 2) != 0;
@@ -49,6 +79,7 @@ void store_a_raw(const uint pos_a, const uint row, const uint col, const uint si
     const uint hsh = 2 * m;
     const uint q0 = ((ql.x >> nib) & 0x0F0F0F0F) | (((qh.x >> hsh) & 0x03030303) << 4);
     const uint q1 = ((ql.y >> nib) & 0x0F0F0F0F) | (((qh.y >> hsh) & 0x03030303) << 4);
+#endif
     const vec4 v0 = (vec4(unpack8(q0)) - 32.0f) * dscale;
     const vec4 v1 = (vec4(unpack8(q1)) - 32.0f) * dscale;
     buf_a[sidx]     = FLOAT_TYPEV2(v0.xy);
@@ -56,6 +87,23 @@ void store_a_raw(const uint pos_a, const uint row, const uint col, const uint si
     buf_a[sidx + 2] = FLOAT_TYPEV2(v1.xy);
     buf_a[sidx + 3] = FLOAT_TYPEV2(v1.zw);
 }
+
+#if defined(MUL_MAT_ID)
+void scache_refill(const uint pos_a, const uint block) {
+    if (block % SCACHE_K != 0) {
+        return;
+    }
+    const uint group_base = scache_group_base(block);
+    for (uint x = gl_LocalInvocationID.x; x < BM * SCACHE_GROUPS; x += gl_WorkGroupSize.x) {
+        const uint r = x / SCACHE_GROUPS;
+        const uint is = group_base + x % SCACHE_GROUPS;
+        const uint ib = (pos_a + r * (p.stride_a / LOAD_VEC_A)) / (QUANT_K / LOAD_VEC_A);
+        scache_dscale[x] = float(data_a[ib].d) * float(data_a[ib].scales[is]);
+    }
+    barrier();
+}
+#define SCACHE_REFILL(pos, blk) scache_refill(pos, blk);
+#endif
 
 #elif defined(DATA_A_IQ4_XS) && LOAD_VEC_A == 8
 // 136-byte superblock: d | scales_h (dword 0), scales_l (dword 1), qs = 8 sub-blocks of 16 bytes (low nibbles k 0..15, high
@@ -88,14 +136,17 @@ void store_a_raw(const uint pos_a, const uint row, const uint col, const uint si
 }
 
 #elif (defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)) && LOAD_VEC_A == 4
-// Lane row covers k 4 * row .. 4 * row + 3 of a 32-k sub-block. The (d, m) pair of each sub-block comes from scache_dm,
-// which scache_refill decodes once per superblock for every row of the tile.
+// Lane row covers k 4 * row .. 4 * row + 3 of a 32-k sub-block; scache_dm holds its (d, m) pair.
 #if defined(DATA_A_Q4_K)
 #define A_RAW_T uint
 #define A_BLOCK_DWORDS 36   // dm (1), scales (3), qs (32)
 #define A_QS_DWORD 4
 #else
+#if defined(MUL_MAT_ID)
+#define A_RAW_T uint        // Four five-bit codes, one per byte.
+#else
 #define A_RAW_T uvec2       // x: qs dword, y: qh dword
+#endif
 #define A_BLOCK_DWORDS 44   // dm (1), scales (3), qh (8), qs (32)
 #define A_QH_DWORD 4
 #define A_QS_DWORD 12
@@ -106,6 +157,11 @@ void fetch_a(const uint pos_a, const uint row, const uint col, const uint lane_o
     const uint sub = (pos_a % 64) / 8;
 #if defined(DATA_A_Q4_K)
     raw = data_a_u32[kb * A_BLOCK_DWORDS + lane_off + A_QS_DWORD + 8 * (sub / 2)];
+#elif defined(MUL_MAT_ID)
+    const uint addr = kb * A_BLOCK_DWORDS + lane_off;
+    const uint qs = (data_a_u32[addr + A_QS_DWORD + 8 * (sub / 2)] >> (4 * (sub % 2))) & 0x0F0F0F0F;
+    const uint qh = ((data_a_u32[addr + A_QH_DWORD] >> sub) & 0x01010101) << 4;
+    raw = qs | qh;
 #else
     raw.x = data_a_u32[kb * A_BLOCK_DWORDS + lane_off + A_QS_DWORD + 8 * (sub / 2)];
     // bit sub of the lane's qh dword is the fifth bit of sub-block sub
@@ -116,9 +172,15 @@ void fetch_a(const uint pos_a, const uint row, const uint col, const uint lane_o
 }
 void store_a_raw(const uint pos_a, const uint row, const uint col, const uint sidx, const A_RAW_T raw) {
     const uint sub = (pos_a % 64) / 8;
+#if defined(MUL_MAT_ID) && defined(DATA_A_Q5_K)
+    const vec2 dm = vec2(scache_dm[col * SCACHE_GROUPS + sub % SCACHE_GROUPS]);
+#else
     const vec2 dm = vec2(scache_dm[col * 8 + sub]);
+#endif
 #if defined(DATA_A_Q4_K)
     const vec4 q = vec4(unpack8((raw >> (4 * (sub % 2))) & 0x0F0F0F0F));
+#elif defined(MUL_MAT_ID)
+    const vec4 q = vec4(unpack8(raw));
 #else
     const uint qs = (raw.x >> (4 * (sub % 2))) & 0x0F0F0F0F;
     const uint qh = ((raw.y >> sub) & 0x01010101) << 4;
@@ -128,8 +190,18 @@ void store_a_raw(const uint pos_a, const uint row, const uint col, const uint si
     buf_a[sidx + 1] = FLOAT_TYPEV2(fma(dm.x, q.z, dm.y), fma(dm.x, q.w, dm.y));
 }
 
-// Decode the 8 (d * scale, -dmin * min) pairs of every tile row at each superblock boundary (pos_a is at the boundary).
+// Decode (d * scale, -dmin * min) pairs for every tile row at each cache boundary.
 void scache_refill(const uint pos_a, const uint block) {
+#if defined(MUL_MAT_ID) && defined(DATA_A_Q5_K)
+    if (block % SCACHE_K != 0) {
+        return;
+    }
+    const uint group_base = scache_group_base(block);
+    for (uint x = gl_LocalInvocationID.x; x < BM * SCACHE_GROUPS; x += gl_WorkGroupSize.x) {
+        const uint r  = x / SCACHE_GROUPS;
+        const uint is = group_base + x % SCACHE_GROUPS;
+        const uint ib = (pos_a + r * (p.stride_a / LOAD_VEC_A)) / 64;
+#else
     if (block % QUANT_K != 0) {
         return;
     }
@@ -137,6 +209,7 @@ void scache_refill(const uint pos_a, const uint block) {
         const uint r  = x / 8;
         const uint is = x % 8;
         const uint ib = (pos_a + r * (p.stride_a / LOAD_VEC_A)) / 64;
+#endif
 
         const vec2 loadd = vec2(data_a[ib].dm);
         const uvec3 scales = uvec3(data_a_packed32[ib].scales[0], data_a_packed32[ib].scales[1], data_a_packed32[ib].scales[2]);

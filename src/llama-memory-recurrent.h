@@ -97,6 +97,7 @@ public:
     // without rollback snapshots or the deferred commit, a single cell always reads and writes its own row,
     // so the graphs can use the cache rows in place instead of gathering them
     bool    rs_inplace   = false;
+    bool    ple_rows     = false; // p_l rows exist; they keep their rollback snapshots in every mode
     int64_t gdn_rec_size = 0; // floats per record slot
 
     int64_t gdn_conv_channels() const { return hparams.ssm_d_inner + 2*hparams.ssm_n_group*hparams.ssm_d_state; }

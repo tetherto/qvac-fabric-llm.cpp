@@ -2,12 +2,14 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
+#include "llama-cpp.h"
 #include "llama-context.h"
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "speculative.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,7 +17,12 @@
 #include <iterator>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module);
+#endif
 
 static constexpr const char * PATH = "test-dflash-loader.gguf";
 // a whole Q4_0 block per head row, so the CPU backend can repack a quantized head
@@ -82,6 +89,7 @@ enum class case_type {
     legacy,
     dspark,
     valid_selector,
+    batched_injection,
     oversized_top_k,
     missing_rank,
     missing_predecessor,
@@ -90,7 +98,12 @@ enum class case_type {
     quantized_head,
     sliding_window,
     full_attention_window,
+    full_attention_injection,
 };
+
+static bool is_injection_case(case_type kind) {
+    return kind == case_type::batched_injection || kind == case_type::full_attention_injection;
+}
 
 static bool in_draft_vocab(int64_t id) {
     for (int32_t r = 0; r < N_DRAFT_VOCAB_RANGES; ++r) {
@@ -142,6 +155,22 @@ static void add_d2t(ggml_context * ctx, gguf_context * gguf, bool tensor_backed)
     gguf_add_tensor(gguf, d2t);
 }
 
+static void add_injection_test_vocab(gguf_context * gguf) {
+    std::vector<std::string> names;
+    names.reserve(N_VOCAB);
+    for (int64_t i = 0; i < N_VOCAB; ++i) {
+        names.push_back("token_" + std::to_string(i));
+    }
+    std::vector<const char *> tokens;
+    tokens.reserve(N_VOCAB);
+    for (const auto & name : names) {
+        tokens.push_back(name.c_str());
+    }
+    gguf_set_val_str(gguf, "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_val_u32(gguf, "tokenizer.ggml.mask_token_id", 0);
+}
+
 static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_target_layers = 1) {
     std::vector<tensor_info> tensors(std::begin(BASE_TENSORS), std::end(BASE_TENSORS));
     if (kind == case_type::dspark) {
@@ -178,13 +207,16 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
     gguf_set_val_f32(gguf, "dflash.attention.layer_norm_rms_epsilon", RMS_NORM_EPS);
     gguf_set_val_u32(gguf, "dflash.vocab_size", N_VOCAB);
     gguf_set_val_str(gguf, "tokenizer.ggml.model", "no_vocab");
+    if (is_injection_case(kind)) {
+        add_injection_test_vocab(gguf);
+    }
     std::vector<int32_t> target_layers(n_target_layers);
-    std::iota(target_layers.begin(), target_layers.end(), 1);
+    std::iota(target_layers.begin(), target_layers.end(), is_injection_case(kind) ? 0 : 1);
     gguf_set_arr_data(gguf, "dflash.target_layers", GGUF_TYPE_INT32, target_layers.data(), n_target_layers);
 
-    gguf_set_val_u32(gguf, "dflash.block_size", 4);
-    if (kind == case_type::sliding_window || kind == case_type::full_attention_window) {
-        const bool is_swa = kind == case_type::sliding_window;
+    gguf_set_val_u32(gguf, "dflash.block_size", N_BLOCK);
+    if (kind == case_type::sliding_window || kind == case_type::full_attention_window || kind == case_type::batched_injection) {
+        const bool is_swa = kind != case_type::full_attention_window;
         gguf_set_val_u32(gguf, "dflash.attention.sliding_window", N_SWA);
         gguf_set_arr_data(gguf, "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, &is_swa, 1);
     }
@@ -217,6 +249,16 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
                 fill_identity_fc(data, ti.ne[0]);
             } else if (std::strcmp(ti.name, "output.weight") == 0 && ti.ne[1] == N_VOCAB) {
                 fill_output_head(t);
+            } else if (is_injection_case(kind)) {
+                if (std::strcmp(ti.name, "blk.0.attn_k.weight") == 0 || std::strcmp(ti.name, "blk.0.attn_v.weight") == 0 ||
+                        std::strcmp(ti.name, "blk.0.attn_output.weight") == 0) {
+                    fill_identity_fc(data, N_EMBD);
+                } else if (std::strcmp(ti.name, "blk.0.attn_k_norm.weight") == 0) {
+                    std::fill_n(data, N_EMBD / 2, 1.0f);
+                } else if (std::strcmp(ti.name, "blk.0.attn_conv_base") == 0) {
+                    // Let the value-cache contribution reach the lattice through output tap 0.
+                    std::fill_n(data + N_EMBD * ti.ne[1], N_EMBD, 1.0f);
+                }
             }
         }
         gguf_add_tensor(gguf, t);
@@ -336,7 +378,8 @@ static bool rejects_draft_vocab(llama_context * ctx) {
 }
 
 // runs run on a draft context of the tensor-backed DFlash2 model of kind
-static bool run_on_dflash2_context(case_type kind, bool (*run)(llama_context *)) {
+template<class Run>
+static bool run_on_dflash2_context(case_type kind, Run run) {
     if (!write_model(kind, true)) {
         return false;
     }
@@ -403,12 +446,16 @@ static std::vector<float> expected_encoder_output(const std::vector<float> & fea
     return out;
 }
 
+static bool values_close(float value, float expected) {
+    return std::isfinite(expected) && std::fabs(value - expected) <= REL_TOLERANCE * std::max(1.0f, std::fabs(expected));
+}
+
 static bool values_match(const std::vector<float> & values, const std::vector<float> & expected) {
     if (values.size() != expected.size()) {
         return false;
     }
     for (size_t i = 0; i < values.size(); ++i) {
-        if (std::fabs(values[i] - expected[i]) > REL_TOLERANCE * std::max(1.0f, std::fabs(expected[i]))) {
+        if (!values_close(values[i], expected[i])) {
             return false;
         }
     }
@@ -478,9 +525,366 @@ static bool check_fused_encoder() {
     return ok;
 }
 
+// The first layer captures a different one-hot input vector for each test token.
+static void fill_injection_target(ggml_tensor * t, void *) {
+    std::vector<float> data(ggml_nelements(t), 0.0f);
+    if (std::strcmp(t->name, "token_embd.weight") == 0) {
+        for (int64_t id = 0; id < N_VOCAB; ++id) {
+            data[id * N_EMBD + id % N_EMBD] = 1.0f;
+        }
+    }
+    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+}
+
+static llama_model_ptr make_injection_target(llama_model_params mparams) {
+    gguf_context * gguf = gguf_init_empty();
+    gguf_set_val_str(gguf, "general.architecture", "llama");
+    gguf_set_val_str(gguf, "tokenizer.ggml.model", "no_vocab");
+    gguf_set_val_u32(gguf, "llama.vocab_size", N_VOCAB);
+    gguf_set_val_u32(gguf, "llama.block_count", 1);
+    gguf_set_val_u32(gguf, "llama.context_length", N_EMBD);
+    gguf_set_val_u32(gguf, "llama.embedding_length", N_EMBD);
+    gguf_set_val_u32(gguf, "llama.feed_forward_length", N_FF);
+    gguf_set_val_u32(gguf, "llama.attention.head_count", 2);
+    gguf_set_val_f32(gguf, "llama.attention.layer_norm_rms_epsilon", RMS_NORM_EPS);
+    llama_model_ptr model(llama_model_init_from_user(gguf, fill_injection_target, nullptr, mparams));
+    gguf_free(gguf);
+    return model;
+}
+
+static bool count_injection_rows(ggml_tensor * tensor, bool ask, void * user_data) {
+    if (std::strcmp(tensor->name, "inp_g_embeddings") != 0) {
+        return false;
+    }
+    if (!ask) {
+        static_cast<std::vector<int64_t> *>(user_data)->push_back(tensor->ne[1]);
+        std::vector<float> data(ggml_nelements(tensor));
+        ggml_backend_tensor_get(tensor, data.data(), 0, ggml_nbytes(tensor));
+        GGML_ASSERT(std::all_of(data.begin(), data.end(), [](float value) { return std::isfinite(value); }));
+    }
+    return true;
+}
+
+static constexpr size_t N_INJECT_SEQS = 2;
+
+struct injection_case {
+    bool unified;
+    bool device_rows;
+    std::array<llama_pos, N_INJECT_SEQS> lengths;
+    llama_pos skip_first;
+    std::vector<int64_t> graph_rows;
+};
+
+struct injection_result {
+    std::vector<int64_t> graph_rows;
+    std::array<std::vector<uint8_t>, N_INJECT_SEQS> kv;
+    std::array<llama_tokens, N_INJECT_SEQS> proposals;
+    std::vector<float> lattice;
+};
+
+static void inject_prompt(llama_context * target, common_speculative * spec, const injection_case & test, bool serial) {
+    common_batch batch(target);
+    auto process = [&] {
+        GGML_ASSERT(llama_process(target, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        GGML_ASSERT(common_speculative_process(spec, batch));
+        batch.clear();
+    };
+    for (llama_seq_id seq = 0; seq < (llama_seq_id) N_INJECT_SEQS; ++seq) {
+        for (llama_pos pos = 0; pos < test.lengths[seq]; ++pos) {
+            batch.add(seq * N_BLOCK + seq + pos + 1, pos, seq, false);
+        }
+        if (serial) {
+            process();
+        }
+    }
+    if (!serial) {
+        process();
+    }
+
+    // Repeated temporal positions represent pinned image rows; neither should enter the cache.
+    const std::array<float, N_EMBD> image{};
+    const llama_pos p = test.lengths.back();
+    const llama_pos pos[4] = { p, p, p, 0 };
+    batch.add_embd({ image.data(), 1, N_EMBD }, pos, N_INJECT_SEQS - 1, false);
+    batch.add_embd({ image.data(), 1, N_EMBD }, pos, N_INJECT_SEQS - 1, false);
+    GGML_ASSERT(common_speculative_process(spec, batch));
+}
+
+static injection_result run_injection(llama_model * target_model, llama_model * draft_model, const injection_case & test, bool serial) {
+    injection_result result;
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 2 * N_EMBD;
+    cp.n_batch = cp.n_ubatch = 2 * N_BLOCK;
+    cp.n_seq_max = N_INJECT_SEQS;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.kv_unified = test.unified;
+    llama_context_ptr target(llama_init_from_model(target_model, cp));
+    GGML_ASSERT(target);
+    cp.n_ubatch = N_BLOCK;
+    cp.ctx_other = test.device_rows ? target.get() : nullptr;
+    cp.cb_eval = count_injection_rows;
+    cp.cb_eval_user_data = &result.graph_rows;
+    llama_context_ptr draft(llama_init_from_model(draft_model, cp));
+    GGML_ASSERT(draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.n_max = params.draft.n_min = 1;
+    params.draft.p_min = 0.0f;
+    common_speculative_ptr spec(common_speculative_init(params, N_INJECT_SEQS));
+    GGML_ASSERT(spec && llama_supports_embd_row(draft.get()) == test.device_rows);
+    if (test.skip_first > 0) {
+        common_speculative_set_prompt_end(spec.get(), 0, N_SWA + test.skip_first - 1);
+    }
+    inject_prompt(target.get(), spec.get(), test, serial);
+
+    auto * mem = llama_get_memory(draft.get());
+    for (llama_seq_id seq = 0; seq < (llama_seq_id) N_INJECT_SEQS; ++seq) {
+        GGML_ASSERT(llama_memory_seq_pos_min(mem, seq) == (seq == 0 ? test.skip_first : 0));
+        GGML_ASSERT(llama_memory_seq_pos_max(mem, seq) == test.lengths[seq] - 1);
+        auto & kv = result.kv[seq];
+        kv.resize(llama_state_seq_get_size(draft.get(), seq));
+        GGML_ASSERT(!kv.empty() && llama_state_seq_get_data(draft.get(), kv.data(), kv.size(), seq) == kv.size());
+        auto & dp = common_speculative_get_draft_params(spec.get(), seq);
+        dp.drafting = true;
+        dp.pos0 = test.lengths[seq];
+        dp.id_last = seq + 1;
+        dp.result = &result.proposals[seq];
+    }
+    common_speculative_draft(spec.get());
+    const float * lattice = llama_get_embeddings_nextn(draft.get());
+    GGML_ASSERT(lattice);
+    const size_t block_rows = params.draft.n_max + 1;
+    result.lattice.assign(lattice, lattice + N_INJECT_SEQS * block_rows * N_EMBD);
+    return result;
+}
+
+static bool check_batched_injection() {
+    if (!write_model(case_type::batched_injection, true)) {
+        return false;
+    }
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    auto target = make_injection_target(mp);
+    llama_model_ptr draft(llama_model_load_from_file(PATH, mp));
+    if (!target || !draft) {
+        return false;
+    }
+
+    const injection_case cases[] = {
+        { true,  false, { 2, 1 }, 0, { 3 } },
+        { true,  true,  { 3, 5 }, 0, { 4, 4 } },
+        { false, false, { 3, 2 }, 1, { 2, 2 } },
+        { false, true,  { 2, 1 }, 0, { 2, 1 } },
+    };
+    bool ok = true;
+    for (const auto & test : cases) {
+        const auto serial = run_injection(target.get(), draft.get(), test, true);
+        const auto batched = run_injection(target.get(), draft.get(), test, false);
+        const bool graphs_match = batched.graph_rows == test.graph_rows;
+        const bool kv_matches = batched.kv == serial.kv;
+        const bool proposals_match = batched.proposals == serial.proposals &&
+                std::all_of(batched.proposals.begin(), batched.proposals.end(), [](const llama_tokens & ids) { return ids.size() == 1; });
+        const bool lattice_matches = values_match(batched.lattice, serial.lattice);
+        printf("DFlash2 injection unified=%d device_rows=%d: graphs=%zu -> %zu (%s), KV %s, proposals %s, lattice %s\n",
+                test.unified, test.device_rows, serial.graph_rows.size(), batched.graph_rows.size(),
+                graphs_match ? "OK" : "FAIL", kv_matches ? "OK" : "FAIL", proposals_match ? "OK" : "FAIL",
+                lattice_matches ? "OK" : "FAIL");
+        if (!proposals_match) {
+            fprintf(stderr, "proposal counts: serial %zu/%zu, batched %zu/%zu\n",
+                    serial.proposals[0].size(), serial.proposals[1].size(), batched.proposals[0].size(), batched.proposals[1].size());
+        }
+        if (!lattice_matches) {
+            for (size_t i = 0; i < batched.lattice.size(); ++i) {
+                if (!values_close(batched.lattice[i], serial.lattice[i])) {
+                    fprintf(stderr, "lattice row %zu, column %zu: serial %g, batched %g\n",
+                            i / (size_t) N_EMBD, i % (size_t) N_EMBD, serial.lattice[i], batched.lattice[i]);
+                    break;
+                }
+            }
+        }
+        ok = ok && graphs_match && kv_matches && proposals_match && lattice_matches;
+    }
+    return ok;
+}
+
+static constexpr int N_REUSE_STEPS = 6;
+static constexpr int N_GROWTH_STEPS = 12;
+static constexpr int N_GROWTH_ROWS = 32;
+static constexpr uint32_t N_GROWTH_CTX = 1024;
+
+struct dflash2_pair {
+    llama_model_ptr        target_model;
+    llama_model_ptr        draft_model;
+    llama_context_ptr      target;
+    llama_context_ptr      draft;
+    common_speculative_ptr spec;
+};
+
+// a CPU-only DFlash2 pair that drafts one token per step; the target decodes up to n_rows rows per batch
+static bool make_dflash2_pair(dflash2_pair & pair, case_type kind, uint32_t n_ctx, uint32_t n_rows, uint32_t n_ubatch_draft) {
+    if (!write_model(kind, true)) {
+        return false;
+    }
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    pair.target_model = make_injection_target(mp);
+    pair.draft_model.reset(llama_model_load_from_file(PATH, mp));
+    if (!pair.target_model || !pair.draft_model) {
+        return false;
+    }
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = n_ctx;
+    cp.n_batch = cp.n_ubatch = n_rows;
+    cp.n_seq_max = 1;
+    cp.n_threads = cp.n_threads_batch = 1;
+    pair.target.reset(llama_init_from_model(pair.target_model.get(), cp));
+    GGML_ASSERT(pair.target);
+    cp.n_ubatch = n_ubatch_draft;
+    cp.ctx_other = pair.target.get();
+    pair.draft.reset(llama_init_from_model(pair.draft_model.get(), cp));
+    GGML_ASSERT(pair.draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    params.draft.ctx_tgt = pair.target.get();
+    params.draft.ctx_dft = pair.draft.get();
+    params.draft.n_max = params.draft.n_min = 1;
+    params.draft.p_min = 0.0f;
+    pair.spec.reset(common_speculative_init(params, 1));
+    GGML_ASSERT(pair.spec && llama_supports_embd_row(pair.draft.get()));
+    return true;
+}
+
+// injects n_rows rows, as a verify step accepts them, then drafts and drops the drafted cells
+static void inject_and_draft(llama_context * target, llama_context * draft, common_speculative * spec, llama_pos & pos, int n_rows) {
+    common_batch batch(target);
+    for (int i = 0; i < n_rows; ++i, ++pos) {
+        batch.add(1 + pos % (N_VOCAB - 1), pos, 0, false);
+    }
+    GGML_ASSERT(llama_process(target, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(common_speculative_process(spec, batch));
+
+    llama_tokens proposal;
+    auto & dp = common_speculative_get_draft_params(spec, 0);
+    dp.drafting = true;
+    dp.pos0 = pos;
+    dp.id_last = 1;
+    dp.result = &proposal;
+    common_speculative_draft(spec);
+    llama_memory_seq_rm(llama_get_memory(draft), 0, pos, -1);
+}
+
+// a draft that alternates injections of different sizes with drafts reuses its draft graph and never re-plans at the
+// same graph size, also when it drafts over a draft vocabulary
+static bool check_injection_reuse(bool draft_vocab) {
+    dflash2_pair pair;
+    if (!make_dflash2_pair(pair, case_type::batched_injection, 2 * N_EMBD, 2 * N_BLOCK, N_BLOCK)) {
+        return false;
+    }
+    if (draft_vocab && !llama_set_draft_vocab(pair.draft.get(), DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES)) {
+        return false;
+    }
+
+    llama_pos pos = 0;
+    for (int step = 0; step < N_REUSE_STEPS; ++step) {
+        inject_and_draft(pair.target.get(), pair.draft.get(), pair.spec.get(), pos, 1 + step % 2);
+    }
+
+    const auto perf = llama_perf_context(pair.draft.get());
+    const bool ok = perf.n_reused >= N_REUSE_STEPS - 1 && perf.n_reallocs_same == 0;
+    printf("DFlash2 injection reuse%s: %d steps, graphs reused %d, reallocs %d same / %d changed (%s)\n",
+            draft_vocab ? " (draft vocabulary)" : "", N_REUSE_STEPS, perf.n_reused, perf.n_reallocs_same,
+            perf.n_reallocs_diff, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+// a draft whose context grows past the padded KV size of its first draft graph never re-plans at the same graph size
+static bool check_draft_kv_growth() {
+    dflash2_pair pair;
+    if (!make_dflash2_pair(pair, case_type::full_attention_injection, N_GROWTH_CTX, N_GROWTH_ROWS, N_GROWTH_ROWS)) {
+        return false;
+    }
+
+    llama_pos pos = 0;
+    for (int step = 0; step < N_GROWTH_STEPS; ++step) {
+        inject_and_draft(pair.target.get(), pair.draft.get(), pair.spec.get(), pos, N_GROWTH_ROWS);
+    }
+
+    const auto perf = llama_perf_context(pair.draft.get());
+    const bool ok = perf.n_reallocs_same == 0;
+    printf("DFlash2 draft KV growth: %d positions, reallocs %d same / %d changed (%s)\n",
+            pos, perf.n_reallocs_same, perf.n_reallocs_diff, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static constexpr uint32_t N_PROBE_SEQS = 8;
+
+// the server probes partial removal with two tokens of one sequence on the draft context of all its slots
+static bool check_seq_rm_probe(case_type kind, bool unified) {
+    if (!write_model(kind, true)) {
+        return false;
+    }
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    auto target_model = make_injection_target(mp);
+    llama_model_ptr draft_model(llama_model_load_from_file(PATH, mp));
+    if (!target_model || !draft_model) {
+        return false;
+    }
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = N_PROBE_SEQS * N_EMBD;
+    cp.n_batch = cp.n_ubatch = 2 * N_BLOCK;
+    cp.n_seq_max = N_PROBE_SEQS;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.kv_unified = unified;
+    llama_context_ptr target(llama_init_from_model(target_model.get(), cp));
+    GGML_ASSERT(target);
+    cp.ctx_other = target.get();
+    cp.n_outputs_max = 2 * N_PROBE_SEQS;
+    cp.n_outputs_max_per_seq = 1;
+    llama_context_ptr draft(llama_init_from_model(draft_model.get(), cp));
+    GGML_ASSERT(draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.n_max = params.draft.n_min = 1;
+    params.draft.p_min = 0.0f;
+    common_speculative_ptr spec(common_speculative_init(params, N_PROBE_SEQS));
+    GGML_ASSERT(spec);
+
+    const auto type = common_context_can_seq_rm(draft.get());
+    const bool ok = type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+    printf("DFlash2 partial-removal probe, %d slots, %s attention, unified=%d: type %d (%s)\n", (int) N_PROBE_SEQS,
+            kind == case_type::batched_injection ? "sliding" : "full", unified, (int) type, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_seq_rm_probes() {
+    bool ok = true;
+    for (const case_type kind : { case_type::batched_injection, case_type::full_attention_injection }) {
+        for (const bool unified : { true, false }) {
+            ok = check_seq_rm_probe(kind, unified) && ok;
+        }
+    }
+    return ok;
+}
+
 static bool extraction_enabled(const llama_context * ctx) {
-    const std::vector<bool> & layers = ctx->get_cparams().embeddings_layer_inp;
-    return std::find(layers.begin(), layers.end(), true) != layers.end();
+    const auto & layers = ctx->get_cparams().embeddings_layer_inp;
+    return std::any_of(layers.begin(), layers.end(), [](llama_layer_input l) { return l != LLAMA_LAYER_INPUT_NONE; });
 }
 
 static bool spec_init_rejects(common_params_speculative & params) {
@@ -553,7 +957,32 @@ static bool check_rejected_draft_vocab() {
     return ok;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+    if (argc == 3 && std::strcmp(argv[1], "--vk-dflash2-order-identity") == 0) {
+#ifdef LLAMA_TEST_CPU_MODULE
+        GGML_ASSERT(ggml_backend_load(LLAMA_TEST_CPU_MODULE));
+#endif
+        llama_backend_init();
+        const bool ok = run_on_dflash2_context(case_type::valid_selector, [&](llama_context * ctx) {
+            const auto mctx = llama_get_memory(ctx)->init_full();
+            auto * graph = ctx->graph_reserve(N_BLOCK, 1, N_BLOCK, mctx.get(), true);
+            // Require a real selector draft, not the same architecture's shorter feature-injection graph.
+            const auto * lattice = graph ? ggml_graph_get_tensor(graph, "dflash2_lattice") : nullptr;
+            if (!lattice || lattice->ne[1] != N_BLOCK) {
+                std::fprintf(stderr, "missing full DFlash2 selector lattice\n");
+                return false;
+            }
+            return test_vk_order_identity(graph, "dflash2_block", N_BLOCK, false, argv[2]) == 0;
+        });
+        std::remove(PATH);
+        llama_backend_free();
+        return ok ? 0 : 1;
+    }
+#else
+    GGML_UNUSED(argc);
+    GGML_UNUSED(argv);
+#endif
     llama_backend_init();
     const struct {
         case_type kind;
@@ -620,6 +1049,26 @@ int main() {
     }
     if (!check_fused_encoder()) {
         fprintf(stderr, "FAIL: an injection batch at the encoder input width was not encoded by fc and the encoder norm\n");
+        ++failures;
+    }
+    if (!check_batched_injection()) {
+        fprintf(stderr, "FAIL: DFlash2 multi-sequence injection\n");
+        ++failures;
+    }
+    if (!check_injection_reuse(false)) {
+        fprintf(stderr, "FAIL: a DFlash2 draft that alternates injections and drafts did not reuse its draft graph\n");
+        ++failures;
+    }
+    if (!check_injection_reuse(true)) {
+        fprintf(stderr, "FAIL: a DFlash2 draft over a draft vocabulary did not reuse its draft graph\n");
+        ++failures;
+    }
+    if (!check_draft_kv_growth()) {
+        fprintf(stderr, "FAIL: a DFlash2 draft re-planned its draft graph at the same size as its KV cache grew\n");
+        ++failures;
+    }
+    if (!check_seq_rm_probes()) {
+        fprintf(stderr, "FAIL: the partial-removal probe did not decode on a DFlash2 draft context of several slots\n");
         ++failures;
     }
     std::remove(PATH);

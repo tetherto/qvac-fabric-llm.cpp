@@ -267,6 +267,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-spec-n-auto.cpp)
     target_include_directories(test-server-spec-n-auto PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-spec-n-auto PRIVATE server-context)
+    llama_build(test-server-prompt-checkpoints.cpp)
+    target_include_directories(test-server-prompt-checkpoints PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-prompt-checkpoints PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -314,16 +317,22 @@ endif()
 llama_test(test-llama-archs NAME test-glm5-kpool-sequences ARGS --glm5-kpool-sequences)
 llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-metadata)
 llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
+llama_test(test-llama-archs NAME test-qsa-indexer-skip ARGS --qsa-indexer-skip --seed 1)
+set_tests_properties(test-qsa-indexer-skip PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
 llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
 llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min)
+llama_test(test-llama-archs NAME test-layer-inp-read-event ARGS --layer-inp-read-event)
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
 llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
+llama_test(test-llama-archs NAME test-conv-slot-order ARGS --conv-slot-order)
+llama_test(test-llama-archs NAME test-qwen4-rs-inplace ARGS --qwen4-rs-inplace)
 set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
 if (NOT GGML_WEBGPU)
     llama_test(test-llama-archs NAME test-qsa-unified-multiseq ARGS --qsa-unified-multiseq --seed 1)
 endif()
+llama_test(test-llama-archs NAME test-qwen4-layer-capture LABEL behavior ARGS --qwen4-capture)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -371,6 +380,16 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# Hybrid (recurrent) model for the server prompt checkpoint test
+if (TARGET test-server-prompt-checkpoints)
+    set(HYBRID_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-server-models/hybrid")
+    file(MAKE_DIRECTORY "${HYBRID_TARGET_DIR}")
+    llama_test(test-llama-archs NAME test-generate-hybrid-target ARGS -a qwen4exp -s 999 -o "${HYBRID_TARGET_DIR}")
+    set_tests_properties(test-generate-hybrid-target PROPERTIES FIXTURES_SETUP hybrid-model)
+    llama_test(test-server-prompt-checkpoints LABEL behavior ARGS "${HYBRID_TARGET_DIR}/qwen4exp-dense.gguf")
+    set_tests_properties(test-server-prompt-checkpoints PROPERTIES FIXTURES_REQUIRED hybrid-model)
+endif()
+
 # The dummy-model decode tests below get no benefit from many threads, and a
 # high thread count makes them collapse on shared CI runners: every graph node
 # is a threadpool barrier that needs all n_threads scheduled, so under external
@@ -397,7 +416,7 @@ set_tests_properties(test-llama-context PROPERTIES
     TIMEOUT 3600
 )
 
-# the recurrent-state cases with the deferred gated delta net commit (qwen35, qwen35moe)
+# the recurrent-state cases with the deferred gated delta net commit (qwen35, qwen35moe, qwen4exp)
 # its own working directory: the per-model logs would collide with test-llama-context under ctest -j
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred")
 llama_test(
@@ -431,6 +450,12 @@ llama_test_cmd(python3
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
+)
+llama_test_cmd(python3
+    NAME test-conversion-vocab
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_conversion_vocab.py -v
 )
 llama_test_cmd(python3
     NAME test-kv-cache-scales
@@ -627,12 +652,115 @@ endif()
 add_executable(test-hexagon-dma-reader test-hexagon-dma-reader.cpp)
 llama_test(test-hexagon-dma-reader)
 
+llama_build(test-vulkan-q8-wmma.cpp LINK ggml)
+if (GGML_VULKAN AND GGML_BACKEND_DL)
+    add_dependencies(test-vulkan-q8-wmma ggml-vulkan)
+endif()
+
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_VULKAN)
     # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
     llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -o LOOP_CTRL)
     set_tests_properties(test-vk-bf16-copy-fail PROPERTIES ENVIRONMENT "GGML_VK_FORCE_BF16_COPY_FAIL=1")
+    # the register-prefetch MUL_MAT_ID cases and the Q4_K wide tile with the routed route off, which on RADV GFX11 takes their
+    # widths from one row per expert; elsewhere this repeats the main cases
+    llama_test(test-backend-ops NAME test-vk-mmid-routed-off LABEL vulkan-strix ARGS -o MUL_MAT_ID,MUL_MAT_ID_FUSION
+        -p "prefetch=taken|q4_k_wide=1")
+    set_tests_properties(test-vk-mmid-routed-off PROPERTIES ENVIRONMENT "GGML_VK_MMID_ROUTED=0")
+    # producer waves on the 40-CU Radeon 8060S its canary counts are written for; other devices skip. The route
+    # bounds run in main, the 120-shape sweep (about 11 minutes) under its own label.
+    set(vk_cases_skip_marker VK_CASES_SKIPPED)
+    foreach(sweep IN ITEMS bounds full)
+        set(name test-vulkan-q8-wmma)
+        set(label main)
+        if (sweep STREQUAL "full")
+            set(name test-vulkan-q8-wmma-sweep)
+            set(label vulkan-strix)
+        endif()
+        llama_test_cmd(${CMAKE_COMMAND} NAME ${name} LABEL ${label}
+            ARGS -DTEST_EXE=$<TARGET_FILE:test-vulkan-q8-wmma> -DSKIP_MARKER=${vk_cases_skip_marker} -DSWEEP=${sweep}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/test-vulkan-q8-wmma.cmake)
+        set_tests_properties(${name} PROPERTIES SKIP_REGULAR_EXPRESSION ${vk_cases_skip_marker})
+    endforeach()
+    # graph_optimize keeps fusable nodes together (SIGMOID and its MUL, the HC_PRE gate GEMM); a runner without Vulkan0 skips
+    llama_build_and_test(test-vulkan-graph-optimize.cpp LINK ggml)
+    target_include_directories(test-vulkan-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    set_tests_properties(test-vulkan-graph-optimize PROPERTIES SKIP_RETURN_CODE 77)
+
+    llama_build_and_test(test-vulkan-moe-gate-add.cpp LINK ggml)
+    if (GGML_BACKEND_DL)
+        add_dependencies(test-vulkan-moe-gate-add ggml-vulkan)
+    endif()
+    llama_test(test-vulkan-moe-gate-add NAME test-vulkan-moe-gate-add-off)
+    set_tests_properties(test-vulkan-moe-gate-add-off PROPERTIES ENVIRONMENT "GGML_VK_FUSE_MOE_GATE_ADD=0")
+    set_tests_properties(test-vulkan-moe-gate-add test-vulkan-moe-gate-add-off PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# graph_optimize's pattern cover, checked on a test device; the entry point exists only in GGML_VULKAN_TEST_HOOKS builds
+if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
+    if (TARGET ggml-cpu) # the scheduler requires a CPU backend last
+        llama_build_and_test(test-vk-submit-sizing.cpp LINK ggml LABEL vulkan)
+        if (GGML_BACKEND_DL)
+            add_dependencies(test-vk-submit-sizing ggml-vulkan ggml-cpu)
+        endif()
+        set_tests_properties(test-vk-submit-sizing PROPERTIES SKIP_RETURN_CODE 77
+            ENVIRONMENT "GGML_VK_ALLOW_CPU_DEVICES=1;GGML_VK_FIRST_NODES_PER_SUBMIT=16;GGML_VK_MAX_NODES_PER_SUBMIT=100")
+    endif()
+
+    # Two processes exercise the wide switch, not a toggle after Vulkan initialized. Keep the
+    # large 35B CPU references opt-in; these small heads cover the snapshot boundary and vector gate.
+    foreach(on IN ITEMS 0 1)
+        llama_test(test-backend-ops NAME test-vk-gdn-wide-${on} LABEL vulkan-strix
+            ARGS -b Vulkan0 -o GATED_DELTA_NET_WIDE -p "n_tokens=4097,")
+        set_tests_properties(test-vk-gdn-wide-${on} PROPERTIES
+            SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'"
+            ENVIRONMENT "GGML_VK_GDN_WIDE=${on};GGML_VK_FUSE_GDN_CACHE=1")
+    endforeach()
+
+    function(llama_link_vk_test_device target)
+        target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+        if (GGML_BACKEND_DL)
+            # Load the test entry point without registering the backend (registration initializes Vulkan).
+            target_sources(${target} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-backend-dl.cpp)
+            target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+            add_dependencies(${target} ggml-vulkan)
+        else()
+            target_link_libraries(${target} PRIVATE ggml-vulkan)
+        endif()
+    endfunction()
+
+    llama_build(test-vk-cover-check.cpp LINK ggml-base)
+    llama_link_vk_test_device(test-vk-cover-check)
+    llama_test(test-vk-cover-check ARGS $<TARGET_FILE:ggml-vulkan>)
+    set_property(TEST test-vk-cover-check PROPERTY ENVIRONMENT
+        GGML_VK_FUSE_SITU=1 GGML_VK_FUSE_SHORT_CONV=1 GGML_VK_FUSE_CONTROL_MIX=1 GGML_VK_FUSE_DEPTH_MIX=1
+        GGML_VK_FUSE_L2_CLIP=1 GGML_VK_FUSE_LOOP_CTRL=1)
+
+    # The model needs only the CPU. Linked registries enumerate built-in devices at startup;
+    # don't run in that configuration with an accelerator we cannot disable.
+    set(vk_order_other_backends ${GGML_AVAILABLE_BACKENDS})
+    list(REMOVE_ITEM vk_order_other_backends ggml-cpu ggml-blas ggml-vulkan ggml-cuda)
+    if (TARGET ggml-cpu AND (GGML_BACKEND_DL OR NOT vk_order_other_backends) AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+        foreach(target test-llama-archs test-dflash-loader)
+            target_sources(${target} PRIVATE test-vk-qwen4-order.cpp)
+            target_compile_definitions(${target} PRIVATE LLAMA_TEST_VK_QWEN4_ORDER)
+            llama_link_vk_test_device(${target})
+            if (GGML_BACKEND_DL)
+                target_compile_definitions(${target} PRIVATE LLAMA_TEST_CPU_MODULE="$<TARGET_FILE:ggml-cpu>")
+                add_dependencies(${target} ggml-cpu)
+            endif()
+        endforeach()
+        llama_test(test-llama-archs NAME test-vk-qwen4-order ARGS --vk-qwen4-order $<TARGET_FILE:ggml-vulkan>)
+        llama_test(test-llama-archs NAME test-vk-qwen4-indexer ARGS --vk-qwen4-indexer $<TARGET_FILE:ggml-vulkan>)
+        llama_test(test-llama-archs NAME test-vk-qwen4-hc-gemm ARGS --vk-qwen4-hc-gemm $<TARGET_FILE:ggml-vulkan>)
+        llama_test(test-llama-archs NAME test-vk-qwen4-order-identity ARGS --vk-qwen4-order-identity $<TARGET_FILE:ggml-vulkan>)
+        llama_test(test-dflash-loader NAME test-vk-dflash2-order-identity ARGS --vk-dflash2-order-identity $<TARGET_FILE:ggml-vulkan>)
+        # Both DFlash2 cases use the loader fixture's temporary GGUF in the working directory.
+        set_property(TEST test-dflash-loader test-vk-dflash2-order-identity PROPERTY RESOURCE_LOCK dflash_loader_gguf)
+        set_property(TEST test-vk-qwen4-order test-vk-qwen4-indexer test-vk-qwen4-hc-gemm
+            test-vk-qwen4-order-identity test-vk-dflash2-order-identity PROPERTY ENVIRONMENT GGML_DISABLE_VULKAN=1 GGML_DISABLE_CUDA=1)
+    endif()
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -651,6 +779,8 @@ target_include_directories(test-backend-buffer-size PRIVATE ${PROJECT_SOURCE_DIR
 
 llama_build_and_test(test-vulkan-buffer-capacity.cpp LINK ggml)
 target_include_directories(test-vulkan-buffer-capacity PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-vulkan-irq-keeper.cpp LINK ggml)
+target_include_directories(test-vulkan-irq-keeper PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 
 

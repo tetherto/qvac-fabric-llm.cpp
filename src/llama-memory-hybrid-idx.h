@@ -77,9 +77,11 @@ public:
     //
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+    llama_memory_context_ptr init_full_select_all();
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+    uint32_t get_kpool_budget() const { return hparams_idx.indexer_top_k / get_kpool(); }
 
     // pool kpool consecutive cells instead of kpool consecutive positions
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -163,7 +165,7 @@ public:
     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
 
     // used to create a full-cache context
-    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
+    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool select_all = false);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
@@ -200,6 +202,7 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    bool can_skip_kpool_indexer() const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time

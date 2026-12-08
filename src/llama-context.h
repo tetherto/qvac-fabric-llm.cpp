@@ -135,7 +135,7 @@ struct llama_context {
     bool set_coreml_model(const char * directory, int32_t max_inflight);
     bool set_coreml_ffn(const llama_coreml_ffn_params * params, char * error, size_t error_size);
     void set_embeddings_nextn(bool value, bool masked);
-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
     void set_embeddings_layer_inp_dev(bool value);
     void set_embeddings_layer_inp_pos_min(llama_seq_id seq_id, llama_pos pos_min);
 
@@ -330,6 +330,55 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    bool qsa_select_all(const llama_memory_context_i * mctx) const;
+    bool sched_plan_qsa(bool select_all);
+
+    // injection ubatches (embeddings without token ids in a context paired through ctx_other, e.g. a draft taking the
+    // target's features) run on their own scheduler, so they and the other graphs each keep their plan and graph
+    enum class injection_outputs { none, some, all };
+
+    // the topology of an injection graph apart from its row count
+    struct injection_kind {
+        llm_graph_type    gtype       = LLM_GRAPH_TYPE_DEFAULT;
+        bool              with_memory = false;
+        bool              equal_seqs  = false;
+        bool              ragged      = false;
+        bool              embd        = false;
+        bool              embd_row    = false;
+        bool              embd_state  = false;
+        uint32_t          n_seqs      = 0; // 0 for an unequal split, which has one set per token
+        uint32_t          n_seqs_unq  = 0;
+        injection_outputs outputs     = injection_outputs::none;
+
+        bool operator==(const injection_kind & other) const;
+    };
+
+    // restores the main scheduler when decode or encode returns
+    struct sched_main_guard {
+        llama_context & ctx;
+
+        explicit sched_main_guard(llama_context & ctx);
+        ~sched_main_guard();
+    };
+
+    bool is_injection(const llama_ubatch & ubatch) const;
+
+    injection_kind get_injection_kind(const llama_ubatch & ubatch, llm_graph_type gtype, bool with_memory) const;
+
+    // a ubatch of n_rows rows of the kind, for planning its worst case; embd holds its embeddings
+    llama_ubatch injection_ubatch_reserve(const injection_kind & kind, uint32_t n_rows, std::vector<float> & embd) const;
+
+    // put the injection or the main scheduler in front, with its graph results; the injection one is made on first use
+    void sched_select(bool injection);
+
+    // plan the injection scheduler for the worst case (n_ubatch rows) of the kind of ubatch, unless it is planned for it
+    bool sched_plan_injection(const llama_ubatch & ubatch, llm_graph_type gtype, bool with_memory);
+
+    // plan the main scheduler with the full memory for a paired context's graph that differs from the planned one
+    bool sched_plan_graph(const llama_ubatch & ubatch, llm_graph_type gtype, ggml_cgraph * gf);
+
+    void sched_drop_injection();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -354,6 +403,8 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+
+    ggml_backend_sched_ptr sched_create(const sched_params & params);
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -465,6 +516,7 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool sched_qsa_select_all = false;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
@@ -496,6 +548,9 @@ private:
 
     // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones)
     bool sched_ragged = false;
+
+    // the node count of the graph that the main scheduler was last planned for
+    int32_t sched_plan_nodes = -1;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -532,6 +587,16 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // the scheduler that is not in front, with its graph results: the injection one, or the main one while
+    // injection ubatches are processed
+    ggml_backend_sched_ptr              sched_back;
+    std::array<llm_graph_result_ptr, 2> gf_res_back;
+    llm_graph_result *                  gf_res_back_active = nullptr;
+
+    bool           sched_inj_front   = false;
+    bool           sched_inj_planned = false;
+    injection_kind sched_inj_kind;
+
     // the model's Hadamard transforms plus the target's when tensors are borrowed through ctx_other
     std::unique_ptr<llama_hadamard> hdmd; // llama_hadamard is incomplete here
 
@@ -551,6 +616,9 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+
+    // reader side: this context recorded ctx_other's read event since its last synchronize
+    bool layer_inp_read_pending = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

@@ -776,7 +776,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 // the target token ids of the draft vocabulary, in draft-logit column order
 class llm_graph_input_draft_vocab : public llm_graph_input_i {
 public:
-    explicit llm_graph_input_draft_vocab(const std::vector<int32_t> & ranges) : ids_host(llama_draft_vocab_ids(ranges)) {}
+    explicit llm_graph_input_draft_vocab(const std::vector<int32_t> & ranges) :
+        ranges(ranges), ids_host(llama_draft_vocab_ids(ranges)) {}
     virtual ~llm_graph_input_draft_vocab() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -784,8 +785,13 @@ public:
         ggml_backend_tensor_set(ids, ids_host.data(), 0, ggml_nbytes(ids));
     }
 
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.cparams.draft_vocab == ranges;
+    }
+
     ggml_tensor * ids = nullptr; // I32 [n_draft_vocab]
 
+    const std::vector<int32_t> ranges;
     const std::vector<int32_t> ids_host;
 };
 

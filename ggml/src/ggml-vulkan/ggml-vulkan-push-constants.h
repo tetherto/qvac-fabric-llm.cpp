@@ -24,6 +24,7 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    uint32_t a_exp_slot; // BF16 A read as f16: A's exponent slot; A is scaled by 2^a_exp and the result by 2^-a_exp
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -44,6 +45,12 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
 };
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
+
+// the largest finite exponent of a BF16 tensor of ne elements, max-reduced into a slot
+struct vk_bf16_exp_scan_push_constants {
+    uint32_t ne;
+    uint32_t slot;
+};
 
 struct vk_mat_vec_push_constants {
     uint32_t ncols;
@@ -332,6 +339,11 @@ struct vk_op_dsv4_hc_post_push_constants {
     float    gate_scale_out;
 };
 
+struct vk_moe_hc_combine_push_constants {
+    uint32_t width4, used, has_router, reuse_slots, gamma_stride;
+    float eps;
+};
+
 struct vk_op_top_k_mask_push_constants {
     uint32_t n_kv;
     uint32_t n_top;
@@ -584,6 +596,12 @@ struct vk_op_binary_push_constants {
     float param1; float param2; int32_t param3;
 };
 
+struct vk_op_hc_act_push_constants {
+    uint32_t count, width, low_width;
+    uint32_t src_offset, low_offset, inject_offset;
+    float scale_in, bias_in, scale_out, bias_out;
+};
+
 // the scale and bias of the four SCALE nodes of situ_pattern, in graph order
 struct vk_op_situ_push_constants {
     vk_op_binary_push_constants bin;
@@ -610,6 +628,11 @@ struct vk_op_multi_add_push_constants {
 static_assert(MAX_PARAMETER_COUNT == 12);
 
 static_assert(sizeof(vk_op_multi_add_push_constants) <= 256);
+
+struct vk_op_moe_gate_add_push_constants {
+    vk_op_multi_add_push_constants add;
+    uint32_t shared_offset, gate_offset; // F32 elements from the aligned descriptors
+};
 
 struct vk_op_topk_moe_push_constants {
     uint32_t n_rows;
@@ -690,6 +713,12 @@ struct vk_op_rope_push_constants {
 };
 
 static_assert(sizeof(vk_op_rope_push_constants) <= 128, "sizeof(vk_op_rope_push_constants) must be <= 128");
+
+// the gated short-row norm with a sigmoid gate (rms_norm_small.comp SIGMOID_GATE): z's element strides
+struct vk_op_rms_norm_sigmoid_gate_push_constants {
+    vk_op_binary_push_constants bin;
+    uint32_t gate_nb1, gate_nb2, gate_nb3;
+};
 
 struct vk_op_rms_norm_mul_rope_push_constants {
     vk_op_binary_push_constants bin;
@@ -963,6 +992,10 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
     uint32_t nc, ncs, nr, n_t, n_s;
+};
+
+struct vk_op_ssm_conv_silu_state_push_constants {
+    uint32_t channels, x_seq_stride;
 };
 
 // strides in elements (see short_conv.comp)
@@ -1291,6 +1324,14 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t nbm2;
     uint32_t nbm3;
     uint32_t n_kv_max;
+};
+
+struct vk_op_flash_attn_mr_groups_push_constants {
+    uint32_t n_groups;
+    uint32_t rows;
+    uint32_t nem1;
+    uint32_t m_stride2;
+    uint32_t list_stride;
 };
 
 struct vk_op_flash_attn_kv_rows_blocks_push_constants {

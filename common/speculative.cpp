@@ -1115,7 +1115,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
 
-    std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
+    std::vector<float> features_buf; // [n_rows, n_embd_enc] gathered target features
 
     std::vector<common_sampler_ptr> smpls;
 
@@ -1270,8 +1270,9 @@ protected:
         }
 
         // turn on extraction of the target layers' input embeddings
+        const auto variant = llama_model_dflash_variant(model_dft);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
         }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             set_prompt_end(seq_id, -1);
@@ -1300,7 +1301,7 @@ protected:
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
-    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*first_row*/, int32_t /*n_rows*/) {}
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1374,6 +1375,56 @@ public:
         return beg;
     }
 
+    void append_injection_rows(const common_batch & batch_in, llama_seq_id seq_id, int32_t first, int32_t n_rows) {
+        float * features = nullptr;
+        if (!use_dev_features) {
+            features = features_buf.data() + (size_t) batch_inject.size() * n_embd_enc;
+            for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                const float * layer = llama_get_embeddings_layer_inp(params.ctx_tgt, (uint32_t) target_layer_ids[k]);
+                if (!layer) {
+                    GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                }
+                for (int32_t i = 0; i < n_rows; ++i) {
+                    float       * dst = features + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                    const float * src = layer + (size_t) (first + i) * n_embd_tgt;
+                    std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                }
+            }
+        }
+
+        for (int32_t i = 0; i < n_rows; ++i) {
+            const int32_t   row = first + i;
+            const llama_pos p   = batch_in.tokens[row].pos[0];
+            const llama_pos pos_arr[4] = { p, p, p, 0 };
+            if (use_dev_features) {
+                batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+            } else {
+                batch_inject.add_embd({ features + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+            }
+        }
+    }
+
+    bool decode_injection() {
+        const int32_t n_tokens = batch_inject.size();
+        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+        if (rc != 0) {
+            LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n", __func__, rc, n_tokens);
+            return false;
+        }
+
+        for (int32_t first = 0; first < n_tokens;) {
+            const llama_seq_id seq_id = batch_inject.tokens[first].seq_id;
+            int32_t end = first + 1;
+            while (end < n_tokens && batch_inject.tokens[end].seq_id == seq_id) {
+                ++end;
+            }
+            store_context_features(seq_id, first, end - first);
+            first = end;
+        }
+        batch_inject.clear();
+        return true;
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -1405,11 +1456,10 @@ public:
             }
         }
 
-        auto * ctx_tgt = this->params.ctx_tgt;
-        auto * ctx_dft = this->params.ctx_dft;
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(params.ctx_dft);
+        batch_inject.clear();
 
-        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
-
+        int32_t n_inject = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -1424,64 +1474,34 @@ public:
             // cache cannot free cells for it - skip it, the draft can jump over the gap
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
+                i_batch_beg[seq_id] = i_batch_end[seq_id] + 1;
+                continue;
+            }
+            n_inject += n_rows;
+        }
+
+        if (!use_dev_features && n_inject > 0) {
+            // common_batch borrows these rows until the chunk is submitted.
+            features_buf.resize((size_t) std::min(n_ubatch, n_inject) * n_embd_enc);
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] < 0) {
                 continue;
             }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
-                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
-
-                if (use_dev_features) {
-                    // the features are the target batch rows in the target's device buffer
-                    batch_inject.clear();
-                    for (int32_t i = 0; i < n_chunk; ++i) {
-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
-                        const llama_pos p          = batch_in.tokens[row].pos[0];
-                        const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
-                    }
-
-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                    if (rc != 0) {
-                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                                __func__, rc, (int) n_chunk, (int) offset);
-                        return false;
-                    }
-                    store_context_features(seq_id, n_chunk);
-                    continue;
-                }
-
-                // gather target features per extract layer; the fused decode encodes and
-                // injects them into the K/V cache at the target positions
-                features_buf.resize((size_t) n_chunk * n_embd_enc);
-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
-                    if (!layer) {
-                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
-                    }
-                    for (int32_t i = 0; i < n_chunk; ++i) {
-                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
-                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
-                    }
-                }
-
-                batch_inject.clear();
-                for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
-                    const llama_pos pos_arr[4] = { p, p, p, 0 };
-                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
-                }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                if (rc != 0) {
-                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
+            const int32_t end = i_batch_end[seq_id] + 1;
+            for (int32_t row = i_batch_beg[seq_id]; row < end;) {
+                const int32_t n_take = std::min(n_ubatch - batch_inject.size(), end - row);
+                append_injection_rows(batch_in, seq_id, row, n_take);
+                row += n_take;
+                if (batch_inject.size() == n_ubatch && !decode_injection()) {
                     return false;
                 }
-                store_context_features(seq_id, n_chunk);
             }
         }
 
-        return true;
+        return batch_inject.size() == 0 || decode_injection();
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1658,7 +1678,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
+    void store_context_features(llama_seq_id seq_id, int32_t first_row, int32_t n_rows) override {
         if (!has_markov_context) {
             return;
         }
@@ -1666,8 +1686,9 @@ protected:
         if (!state) {
             return;
         }
-        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
-        for (int32_t i = 0; i < n_chunk; ++i) {
+        const int32_t end = first_row + n_rows;
+        const llama_pos pos_min = std::max(0, batch_inject.tokens[end - 1].pos[0] - block_size);
+        for (int32_t i = first_row; i < end; ++i) {
             const llama_pos pos = batch_inject.tokens[i].pos[0];
             if (pos < pos_min) {
                 continue;
@@ -2009,13 +2030,13 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
-        // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
+    void store_context_features(llama_seq_id seq_id, int32_t first_row, int32_t n_rows) override {
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);
         if (projected) {
             const size_t seq_offset = (size_t) seq_id * lilicorr_rows;
-            const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
-            for (int32_t i = 0; i < n_chunk; ++i) {
+            const int32_t end = first_row + n_rows;
+            const llama_pos pos_min = std::max(0, batch_inject.tokens[end - 1].pos[0] - block_size);
+            for (int32_t i = first_row; i < end; ++i) {
                 const llama_pos pos = batch_inject.tokens[i].pos[0];
                 if (pos < pos_min) {
                     continue;

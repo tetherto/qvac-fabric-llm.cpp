@@ -46,6 +46,27 @@ layout (binding = 4) readonly buffer E {float data_e[];};
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
+#elif RMS_NORM_HC_POST_FUSION
+
+// the identity-comb hc post in front of the norm: x = block_out*post + residual (binding 0), also written to binding 5.
+// block_out [ncols, nchannels, nsamples], post [nrows, nchannels, nsamples] and x are contiguous.
+layout (binding = 3) readonly buffer C {float data_c[];};
+layout (binding = 4) readonly buffer E {float data_e[];};
+layout (binding = 5) writeonly buffer H {float data_h[];};
+
+// the mul-then-add of dsv4_hc_post.comp, so the driver contracts both the same way
+FLOAT_TYPE hc_post_x(uint a_idx, uint c_idx, FLOAT_TYPE post) {
+    FLOAT_TYPE x = FLOAT_TYPE(data_c[c_idx]) * post;
+    x += FLOAT_TYPE(data_a[a_idx]);
+    return x;
+}
+
+#endif
+
+#if RMS_NORM_HC_POST_FUSION
+#define LOAD_X(col) hc_post_x(a_offset + (col), c_offset + (col), post)
+#else
+#define LOAD_X(col) FLOAT_TYPE(data_a[a_offset + (col)])
 #endif
 
 layout (constant_id = 1) const bool do_multiply = false;
@@ -87,6 +108,11 @@ void rms_norm(uint num_iters, bool cached) {
 #else
             uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
 #endif
+#if RMS_NORM_HC_POST_FUSION
+            const uint32_t c_offset = (samp*nchannels + channel)*ncols;
+            const uint32_t h_offset = ((samp*nchannels + channel)*nrows + row)*ncols;
+            const FLOAT_TYPE post = FLOAT_TYPE(data_e[(samp*nchannels + channel)*nrows + row]);
+#endif
             FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
             FLOAT_TYPE xc[RMS_NORM_CACHED_ITERS];
             FLOAT_TYPE wc[RMS_NORM_CACHED_ITERS];
@@ -95,7 +121,10 @@ void rms_norm(uint num_iters, bool cached) {
             [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
                 FLOAT_TYPE xi = FLOAT_TYPE(0);
                 if (col < ncols) {
-                    xi = FLOAT_TYPE(data_a[a_offset + col]);
+                    xi = LOAD_X(col);
+#if RMS_NORM_HC_POST_FUSION
+                    data_h[h_offset + col] = xi;
+#endif
                     if (cache_w) {
                         wc[idx] = FLOAT_TYPE(data_b[b_offset + col]);
                     }
@@ -148,7 +177,7 @@ void rms_norm(uint num_iters, bool cached) {
                         if (col >= ncols) {
                             continue;
                         }
-                        FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
+                        FLOAT_TYPE value = scale * LOAD_X(col) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
 #if RMS_NORM_ADD_FUSION
                         value += FLOAT_TYPE(data_c[d_offset + col]);
                         if (do_post_multiply) {
@@ -162,7 +191,7 @@ void rms_norm(uint num_iters, bool cached) {
                         if (col >= ncols) {
                             continue;
                         }
-                        const FLOAT_TYPE xi = cached ? xc[idx] : FLOAT_TYPE(data_a[a_offset + col]);
+                        const FLOAT_TYPE xi = cached ? xc[idx] : LOAD_X(col);
                         const FLOAT_TYPE wi = cached ? wc[idx] : FLOAT_TYPE(data_b[b_offset + col]);
                         FLOAT_TYPE value = scale * xi * wi;
 #if RMS_NORM_ADD_FUSION
@@ -179,7 +208,7 @@ void rms_norm(uint num_iters, bool cached) {
                     if (col >= ncols) {
                         continue;
                     }
-                    const FLOAT_TYPE xi = cached ? xc[idx] : FLOAT_TYPE(data_a[a_offset + col]);
+                    const FLOAT_TYPE xi = cached ? xc[idx] : LOAD_X(col);
                     data_d[d_offset + col] = D_TYPE(scale * xi);
                 }
             }

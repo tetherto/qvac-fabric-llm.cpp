@@ -126,7 +126,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     // opt-in with LLAMA_GDN_DEFERRED=1 for the archs whose graphs implement it
     {
         const char * env = getenv("LLAMA_GDN_DEFERRED");
-        const bool arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
+        const bool arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
         // without offload the records live in host memory, so the deferred ops would run on the CPU
         if (!offload && env && atoi(env) != 0) {
             LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored when the recurrent states are not offloaded\n", __func__);
@@ -280,6 +280,7 @@ llama_memory_recurrent::llama_memory_recurrent(
             ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, hparams.ple_conv_state(), n_rows);
             ggml_format_name(p, "cache_ple_r_l%d", i);
             p_l[i] = p;
+            ple_rows = true;
         }
     }
 
@@ -1865,8 +1866,9 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     return src;
 }
 
+// the deferred commit drops the conv and ssm state snapshots, the PLE conv rows keep theirs
 uint32_t llama_memory_recurrent_context::get_n_planes() const {
-    return mem->n_rs_seq > 0 && !mem->gdn_deferred ? 1 + mem->n_rs_seq : 1;
+    return mem->n_rs_seq > 0 && (!mem->gdn_deferred || mem->ple_rows) ? 1 + mem->n_rs_seq : 1;
 }
 
 uint32_t llama_memory_recurrent_context::n_moved_snapshots(uint32_t i) const {
