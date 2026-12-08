@@ -10,6 +10,10 @@ constant short FC_mul_mm_r3    [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 constant short FC_mul_mm_nsplit [[function_constant(FC_MUL_MM + 8)]];
 
+// kernel_mul_mm_id: the Q8_0 weights are repacked into tiles (GGML_METAL_R32_TILE_Q8_0)
+constant bool FC_mul_mm_id_r32_v [[function_constant(FC_MUL_MM + 9)]];
+constant bool FC_mul_mm_id_r32 = is_function_constant_defined(FC_mul_mm_id_r32_v) && FC_mul_mm_id_r32_v;
+
 // kernel_mul_mm_id_map0: entries per tile of the list (32 for kernel_mul_mm_id, 16 for the sorted grouped kernel)
 constant short FC_mul_mm_id_map0_ntile_v [[function_constant(FC_MUL_MM + 6)]];
 constant short FC_mul_mm_id_map0_ntile = is_function_constant_defined(FC_mul_mm_id_map0_ntile_v) ? FC_mul_mm_id_map0_ntile_v : 32;
@@ -705,7 +709,13 @@ kernel void kernel_mul_mm_id(
             }
         } else {
             S0_4x4 temp_a;
-            dequantize_func(x, il, temp_a);
+            if (FC_mul_mm_id_r32) {
+                device const char * tile = src0 + offset0 + (uint64_t) ((r0 + lr0)/GGML_METAL_R32_ROWS)*GGML_METAL_R32_ROWS*args.nb01 +
+                    (uint64_t) (loop_k/NK)*GGML_METAL_R32_TILE_Q8_0;
+                dequantize_q8_0_r32(tile, (r0 + lr0)%GGML_METAL_R32_ROWS, il, temp_a);
+            } else {
+                dequantize_func(x, il, temp_a);
+            }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -773,7 +783,13 @@ kernel void kernel_mul_mm_id(
             }
         } else {
             S0_4x4 temp_a;
-            dequantize_func(x, il, temp_a);
+            if (FC_mul_mm_id_r32) {
+                device const char * tile = src0 + offset0 + (uint64_t) ((r0 + lr0)/GGML_METAL_R32_ROWS)*GGML_METAL_R32_ROWS*args.nb01 +
+                    (uint64_t) (loop_k/NK)*GGML_METAL_R32_TILE_Q8_0;
+                dequantize_q8_0_r32(tile, (r0 + lr0)%GGML_METAL_R32_ROWS, il, temp_a);
+            } else {
+                dequantize_func(x, il, temp_a);
+            }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1295,6 +1311,31 @@ struct mmid_mm_q8_0 {
     }
 };
 
+// the weights of a lane from a repacked tile (GGML_METAL_R32_TILE_Q8_0): its 32 quant bytes (8 for each of its rows
+// m0 + 8*t, the values 2*kb .. 2*kb + 7) and the 4 scales, with three loads. The primary template is never called: the
+// kernels without tiles read the file layout
+template<typename Q, bool R32>
+struct mmid_mm_r32 {
+    enum { tile_bytes = 0 };
+
+    static void load(device const char * tile, ushort l, short m0, thread typename Q::raw * w) {}
+};
+
+template<>
+struct mmid_mm_r32<mmid_mm_q8_0, true> {
+    enum { tile_bytes = GGML_METAL_R32_TILE_Q8_0 };
+
+    static void load(device const char * tile, ushort l, short m0, thread mmid_mm_q8_0::raw * w) {
+        const uint4 a = *((device const uint4 *) (tile + 32*l));
+        const uint4 b = *((device const uint4 *) (tile + 32*l + 16));
+        const half4 d = *((device const half4 *) (tile + 32*32 + 8*m0));
+        w[0].d = d[0]; w[0].q = uint2(a.x, a.y) ^ 0x80808080;
+        w[1].d = d[1]; w[1].q = uint2(a.z, a.w) ^ 0x80808080;
+        w[2].d = d[2]; w[2].q = uint2(b.x, b.y) ^ 0x80808080;
+        w[3].d = d[3]; w[3].q = uint2(b.z, b.w) ^ 0x80808080;
+    }
+};
+
 // iq4_xs: the iq4_nl values with the scale d*(ls - 32) of sub-block j (6 bits in scales_l and scales_h); value i and
 // 16 + i of sub-block j are the low and high nibbles of qs byte 16*j + i
 struct mmid_mm_iq4_xs {
@@ -1322,7 +1363,7 @@ struct mmid_mm_iq4_xs {
     }
 };
 
-template<typename Q, bool SORTED>
+template<typename Q, bool SORTED, bool R32 = false>
 kernel void kernel_mul_mm_id_grp(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
@@ -1404,20 +1445,27 @@ kernel void kernel_mul_mm_id_grp(
         y[c] = (device const float4 *) (src1 + (uint64_t) ((p%args.nei0)%args.ne11)*args.nb11 + (uint64_t) (p/args.nei0)*args.nb12) + (Q::C8 ? 2*kb : kb)/4;
     }
 
-    // src0 rows m0 + 8*t, clamped
+    // src0 rows m0 + 8*t, clamped; R32: the tiles of rows r0 .. r0 + 31 (ne01 is a multiple of 32)
     device const uchar * x[4];
     FOR_UNROLL (short t = 0; t < 4; ++t) {
         const int row = min(r0 + m0 + 8*t, args.ne01 - 1);
         x[t] = (device const uchar *) (src0 + (uint64_t) g.ex*args.nb02 + (uint64_t) row*args.nb01);
     }
+    device const char * tile0 = src0 + (uint64_t) g.ex*args.nb02 + (uint64_t) r0*args.nb01;
+
+    typedef mmid_mm_r32<Q, R32> T;
 
     const int n_blk = args.ne00/(NK*Q::NS);
 
     // the weight bytes of the next unit of the simdgroup are loaded while the current unit is decoded and multiplied
     typename Q::raw w[4];
     if (sgitg < n_blk) {
-        FOR_UNROLL (short t = 0; t < 4; ++t) {
-            w[t] = Q::load(x[t], sgitg, kb);
+        if (R32) {
+            T::load(tile0 + (uint64_t) sgitg*T::tile_bytes, tiisg, m0, w);
+        } else {
+            FOR_UNROLL (short t = 0; t < 4; ++t) {
+                w[t] = Q::load(x[t], sgitg, kb);
+            }
         }
     }
 
@@ -1428,8 +1476,12 @@ kernel void kernel_mul_mm_id_grp(
         }
 
         if (ib + nsg < n_blk) {
-            FOR_UNROLL (short t = 0; t < 4; ++t) {
-                w[t] = Q::load(x[t], ib + nsg, kb);
+            if (R32) {
+                T::load(tile0 + (uint64_t) (ib + nsg)*T::tile_bytes, tiisg, m0, w);
+            } else {
+                FOR_UNROLL (short t = 0; t < 4; ++t) {
+                    w[t] = Q::load(x[t], ib + nsg, kb);
+                }
             }
         }
 
@@ -1526,4 +1578,5 @@ template [[host_name("kernel_mul_mm_id_grp_q6_K_f32")]] kernel mul_mm_id_grp_t k
 template [[host_name("kernel_mul_mm_id_srt_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, true >;
 template [[host_name("kernel_mul_mm_id_grp_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, false>;
 template [[host_name("kernel_mul_mm_id_srt_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true >;
+template [[host_name("kernel_mul_mm_id_srt_q8_0_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true, true>;
 #endif // GGML_METAL_HAS_TENSOR

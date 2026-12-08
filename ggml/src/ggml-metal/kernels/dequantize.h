@@ -479,6 +479,26 @@ void dequantize_q8_0(device const block_q8_0 *xb, short il, thread type4x4 & reg
     reg = (type4x4) reg_f;
 }
 
+// as dequantize_q8_0, for row r (0..31) of a repacked tile (GGML_METAL_R32_TILE_Q8_0): the values 16*il .. 16*il + 15 are
+// the quant bytes 8*k .. 8*k + 7 (k = 2*il, 2*il + 1) of the lanes (r%8, kb = 4*k), at byte 8*(r/8) of each lane's 32
+template <typename type4x4>
+void dequantize_q8_0_r32(device const char * tile, short r, short il, thread type4x4 & reg) {
+    const short m0 = r%8;
+    const float d  = *((device const half *) (tile + 32*32 + 2*(4*m0 + r/8)));
+
+    float4x4 reg_f;
+
+    for (short h = 0; h < 2; ++h) {
+        const short kb   = 4*(2*il + h);
+        const short lane = 16*(m0/4) + 8*(kb/8) + 2*(m0%4) + (kb/4)%2;
+        device const packed_char4 * q = (device const packed_char4 *) (tile + 32*lane + 8*(r/8));
+        reg_f[2*h + 0] = float4(q[0]) * d;
+        reg_f[2*h + 1] = float4(q[1]) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
 template <typename type4>
 void dequantize_q8_0_t4(device const block_q8_0 *xb, short il, thread type4 & reg) {
     device const packed_char4 * qs = (device const packed_char4 *) xb->qs;

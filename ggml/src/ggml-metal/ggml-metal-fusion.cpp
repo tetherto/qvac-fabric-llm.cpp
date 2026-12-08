@@ -2014,6 +2014,10 @@ static bool ggml_metal_fusion_check_mul_mv_glu(
     if (up->op == GGML_OP_MUL_MAT_ID && up->src[2] != gate->src[2]) {
         return false;
     }
+    // the kernel reads both weights in the same layout: both repacked into tiles or neither
+    if (ggml_metal_tensor_is_r32(up->src[0]) != ggml_metal_tensor_is_r32(gate->src[0])) {
+        return false;
+    }
 
     if (!ggml_metal_fusion_mul_mv_glu_decode_ok(up, mode) || !ggml_metal_fusion_mul_mv_glu_decode_ok(gate, mode)) {
         return false;

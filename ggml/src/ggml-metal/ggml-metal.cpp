@@ -3,14 +3,20 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
+#include "ggml-metal-impl.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
 
+#include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #define GGML_METAL_NAME "MTL"
 #define GGML_METAL_MAX_DEVICES 16
@@ -21,6 +27,7 @@ static int g_devices = 1;
 
 // forward declaration
 static bool ggml_backend_buffer_is_metal(ggml_backend_buffer_t buffer);
+static bool ggml_backend_buffer_is_metal_repack(ggml_backend_buffer_t buffer);
 
 ////////////////////////////////////////////////////////////////////////////////
 // backend interface
@@ -89,7 +96,7 @@ static bool ggml_backend_metal_buffer_shared_cpy_tensor(ggml_backend_buffer_t bu
 
     GGML_ASSERT(ggml_metal_buffer_is_shared(ctx));
 
-    if (!ggml_backend_buffer_is_metal(src->buffer)) {
+    if (!ggml_backend_buffer_is_metal(src->buffer) || ggml_metal_tensor_is_r32(src)) {
         return false;
     }
 
@@ -102,7 +109,7 @@ static bool ggml_backend_metal_buffer_shared_cpy_tensor_n(ggml_backend_buffer_t 
     GGML_ASSERT(ggml_metal_buffer_is_shared(ctx));
 
     for (size_t i = 0; i < n_tensors; ++i) {
-        if (!ggml_backend_buffer_is_metal(srcs[i]->buffer)) {
+        if (!ggml_backend_buffer_is_metal(srcs[i]->buffer) || ggml_metal_tensor_is_r32(srcs[i])) {
             return false;
         }
     }
@@ -198,7 +205,7 @@ static bool ggml_backend_metal_buffer_private_cpy_tensor(ggml_backend_buffer_t b
 
     GGML_ASSERT(!ggml_metal_buffer_is_shared(ctx));
 
-    if (!ggml_backend_buffer_is_metal(src->buffer)) {
+    if (!ggml_backend_buffer_is_metal(src->buffer) || ggml_metal_tensor_is_r32(src)) {
         return false;
     }
 
@@ -211,7 +218,7 @@ static bool ggml_backend_metal_buffer_private_cpy_tensor_n(ggml_backend_buffer_t
     GGML_ASSERT(!ggml_metal_buffer_is_shared(ctx));
 
     for (size_t i = 0; i < n_tensors; ++i) {
-        if (!ggml_backend_buffer_is_metal(srcs[i]->buffer)) {
+        if (!ggml_backend_buffer_is_metal(srcs[i]->buffer) || ggml_metal_tensor_is_r32(srcs[i])) {
             return false;
         }
     }
@@ -579,6 +586,319 @@ static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_mapped(int devi
     return &bufts[device];
 }
 
+// REPACK buffer type: Q8_0 MUL_MAT_ID weights (MoE experts) in the tile layout of the matrix-unit kernels
+// (GGML_METAL_R32_TILE_Q8_0): a lane of kernel_mul_mm_id_grp reads its quant bytes and scales of a block (4 rows) with three
+// loads from one 1088-byte tile per 32 rows and block, instead of 20 two-byte reads spread over 4 rows of 34-byte blocks,
+// and the mat-vec kernels read whole 16-byte words. The tile holds the same bytes as the 32 rows' blocks, so the sizes and
+// the offsets of rows groups and experts do not change. A shared Metal buffer whose tensor reads and writes convert between
+// the file layout and the tiles on the CPU, so the kernels bind it like any Metal buffer. Only Q8_0 MUL_MAT_ID weights of a
+// tile shape are repacked and usable by kernels in it; other tensors (the loader can place a weight without a test op here)
+// are stored as they are and only copied out (see ggml_backend_metal_device_supports_op)
+
+static bool ggml_backend_buffer_is_metal_repack(ggml_backend_buffer_t buffer);
+
+// rows of whole blocks, tiles of 32 rows that do not cross an expert
+static bool ggml_metal_r32_supported(const ggml_tensor * t) {
+    return t->type == GGML_TYPE_Q8_0 && t->ne[0] % 32 == 0 && t->ne[1] % GGML_METAL_R32_ROWS == 0 && t->ne[3] == 1 &&
+        ggml_is_contiguous(t);
+}
+
+static bool ggml_metal_tensor_in_repack(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return false;
+    }
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->buffer != nullptr && ggml_backend_buffer_is_metal_repack(base->buffer);
+}
+
+bool ggml_metal_tensor_is_r32(const ggml_tensor * t) {
+    return ggml_metal_tensor_in_repack(t) && ggml_metal_r32_supported(t->view_src ? t->view_src : t);
+}
+
+// the lane of the tile that holds quant bytes 2*kb .. 2*kb + 7 of tile row m0 + 8*t (kb = 0, 4, 8, 12)
+static inline size_t ggml_metal_r32_lane(int m0, int kb) {
+    return 16*(m0/4) + 8*(kb/8) + 2*(m0%4) + (kb/4)%2;
+}
+
+static inline size_t ggml_metal_r32_scale_offs(int r) {
+    return 32*32 + 2*(4*(r%8) + r/8);
+}
+
+// quant bytes 8*k .. 8*k + 7 of tile row r
+static inline size_t ggml_metal_r32_oct_offs(int r, int k) {
+    return 32*ggml_metal_r32_lane(r%8, 4*k) + 8*(r/8);
+}
+
+// the tile offset of byte `off` of the file layout of a tensor with nb01 bytes per row
+static size_t ggml_metal_r32_offs(size_t off, size_t nb01) {
+    const size_t bs   = ggml_type_size(GGML_TYPE_Q8_0);
+    const size_t row  = off/nb01;
+    const size_t ib   = (off%nb01)/bs;
+    const size_t b    = (off%nb01)%bs;
+    const int    r    = (int) (row%GGML_METAL_R32_ROWS);
+    const size_t tile = (row/GGML_METAL_R32_ROWS)*GGML_METAL_R32_ROWS*nb01 + ib*GGML_METAL_R32_TILE_Q8_0;
+
+    if (b < 2) {
+        return tile + ggml_metal_r32_scale_offs(r) + b;
+    }
+    const int j = (int) b - 2;
+    return tile + ggml_metal_r32_oct_offs(r, j/8) + j%8;
+}
+
+// whole 32-row groups g0 .. g1 between the tiles and the file layout; file points at byte `file_offs` of the file layout
+static void ggml_metal_r32_groups(uint8_t * tiles, uint8_t * file, size_t file_offs, size_t nb01, size_t g0, size_t g1, bool pack) {
+    const size_t bs   = ggml_type_size(GGML_TYPE_Q8_0);
+    const size_t nblk = nb01/bs;
+
+    for (size_t g = g0; g < g1; ++g) {
+        const size_t base = g*GGML_METAL_R32_ROWS*nb01;
+        for (size_t ib = 0; ib < nblk; ++ib) {
+            uint8_t * tile = tiles + base + ib*GGML_METAL_R32_TILE_Q8_0;
+            for (int r = 0; r < GGML_METAL_R32_ROWS; ++r) {
+                uint8_t * blk = file + (base + r*nb01 + ib*bs - file_offs);
+                if (pack) {
+                    memcpy(tile + ggml_metal_r32_scale_offs(r), blk, 2);
+                    for (int k = 0; k < 4; ++k) {
+                        memcpy(tile + ggml_metal_r32_oct_offs(r, k), blk + 2 + 8*k, 8);
+                    }
+                } else {
+                    memcpy(blk, tile + ggml_metal_r32_scale_offs(r), 2);
+                    for (int k = 0; k < 4; ++k) {
+                        memcpy(blk + 2 + 8*k, tile + ggml_metal_r32_oct_offs(r, k), 8);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// bytes [offset, offset + size) of the file layout to (pack) or from the tiles of a tensor
+static void ggml_metal_r32_copy(const ggml_tensor * tensor, uint8_t * file, size_t offset, size_t size, bool pack) {
+    GGML_ASSERT(ggml_metal_r32_supported(tensor));
+    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+
+    uint8_t * tiles = (uint8_t *) tensor->data;
+
+    const size_t nb01 = tensor->nb[1];
+    const size_t gsz  = GGML_METAL_R32_ROWS*nb01;
+    const size_t end  = offset + size;
+
+    // whole groups in the middle, the rest byte by byte
+    const size_t g0 = (offset + gsz - 1)/gsz;
+    const size_t g1 = end/gsz;
+
+    const auto bytes = [&](size_t b0, size_t b1) {
+        for (size_t b = b0; b < b1; ++b) {
+            uint8_t * t = tiles + ggml_metal_r32_offs(b, nb01);
+            if (pack) {
+                *t = file[b - offset];
+            } else {
+                file[b - offset] = *t;
+            }
+        }
+    };
+
+    if (g0 >= g1) {
+        bytes(offset, end);
+        return;
+    }
+
+    bytes(offset, g0*gsz);
+
+    // a whole expert tensor is hundreds of MiB: split the groups over a few threads
+    const size_t n_groups  = g1 - g0;
+    const int    n_threads = (int) std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()/2), std::max<size_t>(1, n_groups/64));
+    if (n_threads <= 1) {
+        ggml_metal_r32_groups(tiles, file, offset, nb01, g0, g1, pack);
+    } else {
+        std::vector<std::thread> workers;
+        for (int i = 0; i < n_threads; ++i) {
+            const size_t a = g0 + n_groups*i/n_threads;
+            const size_t b = g0 + n_groups*(i + 1)/n_threads;
+            workers.emplace_back(ggml_metal_r32_groups, tiles, file, offset, nb01, a, b, pack);
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+    }
+
+    bytes(g1*gsz, end);
+}
+
+static enum ggml_status ggml_backend_metal_buffer_repack_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    if (tensor->view_src != nullptr) {
+        // a view must cover its tensor as is
+        const ggml_tensor * src = tensor->view_src;
+        if (tensor->view_offs != 0 || tensor->type != src->type || !ggml_are_same_shape(tensor, src) || !ggml_are_same_stride(tensor, src)) {
+            GGML_LOG_ERROR("%s: invalid view %s of a repacked tensor\n", __func__, tensor->name);
+            return GGML_STATUS_FAILED;
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+    // other tensors are stored as they are
+    return GGML_STATUS_SUCCESS;
+
+    GGML_UNUSED(buffer);
+}
+
+static void ggml_backend_metal_buffer_repack_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (ggml_metal_r32_supported(tensor)) {
+        ggml_metal_r32_copy(tensor, const_cast<uint8_t *>(static_cast<const uint8_t *>(data)), offset, size, true);
+    } else {
+        memcpy((char *) tensor->data + offset, data, size);
+    }
+
+    GGML_UNUSED(buffer);
+}
+
+static void ggml_backend_metal_buffer_repack_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (ggml_metal_r32_supported(tensor)) {
+        ggml_metal_r32_copy(tensor, (uint8_t *) data, offset, size, false);
+    } else {
+        memcpy(data, (const char *) tensor->data + offset, size);
+    }
+
+    GGML_UNUSED(buffer);
+}
+
+static void ggml_backend_metal_buffer_repack_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    if (ggml_metal_r32_supported(tensor)) {
+        std::vector<uint8_t> tmp(size, value);
+        ggml_metal_r32_copy(tensor, tmp.data(), offset, size, true);
+    } else {
+        memset((char *) tensor->data + offset, value, size);
+    }
+
+    GGML_UNUSED(buffer);
+}
+
+static bool ggml_backend_metal_buffer_repack_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (src->type != dst->type || !ggml_are_same_shape(src, dst) || !ggml_are_same_stride(src, dst)) {
+        return false;
+    }
+    if (ggml_metal_tensor_in_repack(src)) {
+        // the same layout on both sides
+        memcpy(dst->data, src->data, ggml_nbytes(src));
+        return true;
+    }
+    if (src->buffer && ggml_backend_buffer_is_host(src->buffer)) {
+        ggml_backend_metal_buffer_repack_set_tensor(buffer, dst, src->data, 0, ggml_nbytes(src));
+        return true;
+    }
+    return false;
+
+    GGML_UNUSED(buffer);
+}
+
+static ggml_backend_buffer_i ggml_backend_metal_buffer_repack_i = {
+    /* .free_buffer   = */ ggml_backend_metal_buffer_shared_free_buffer,
+    /* .get_base      = */ ggml_backend_metal_buffer_shared_get_base,
+    /* .init_tensor   = */ ggml_backend_metal_buffer_repack_init_tensor,
+    /* .memset_tensor = */ ggml_backend_metal_buffer_repack_memset_tensor,
+    /* .set_tensor    = */ ggml_backend_metal_buffer_repack_set_tensor,
+    /* .get_tensor    = */ ggml_backend_metal_buffer_repack_get_tensor,
+    /* .set_tensor_2d = */ NULL,
+    /* .get_tensor_2d = */ NULL,
+    /* .cpy_tensor    = */ ggml_backend_metal_buffer_repack_cpy_tensor,
+    /* .clear         = */ ggml_backend_metal_buffer_shared_clear, // a constant fill is the same in both layouts
+    /* .reset         = */ NULL,
+    /* .set_tensor_n  = */ NULL,
+    /* .get_tensor_n  = */ NULL,
+    /* .cpy_tensor_n  = */ NULL,
+};
+
+static const char * ggml_backend_metal_buffer_type_repack_get_name(ggml_backend_buffer_type_t buft) {
+    ggml_backend_metal_buffer_type * ctx = (ggml_backend_metal_buffer_type *)buft->context;
+
+    return ctx->name.c_str();
+}
+
+static ggml_backend_buffer_t ggml_backend_metal_buffer_type_repack_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)buft->device->context;
+
+    // always shared: the conversions write and read the tiles on the CPU
+    ggml_metal_buffer_t res = ggml_metal_buffer_init(ctx_dev, size, true);
+    if (res == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate Metal buffer of %zu bytes (out of memory)\n", __func__, size);
+        return NULL;
+    }
+    GGML_ASSERT(ggml_metal_buffer_is_shared(res));
+
+    return ggml_backend_buffer_init(buft, ggml_backend_metal_buffer_repack_i, res, size);
+}
+
+static size_t ggml_backend_metal_buffer_type_repack_get_alignment(ggml_backend_buffer_type_t buft) {
+    return 32;
+
+    GGML_UNUSED(buft);
+}
+
+static size_t ggml_backend_metal_buffer_type_repack_get_max_size(ggml_backend_buffer_type_t buft) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)buft->device->context;
+
+    return ggml_metal_device_get_props(ctx_dev)->max_buffer_size;
+}
+
+static size_t ggml_backend_metal_buffer_type_repack_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    return ggml_nbytes(tensor);
+
+    GGML_UNUSED(buft);
+}
+
+static bool ggml_backend_metal_buffer_type_repack_is_host(ggml_backend_buffer_type_t buft) {
+    return false;
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_repack(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    static std::vector<ggml_backend_buffer_type> bufts;
+    static std::vector<ggml_backend_metal_buffer_type_ptr> ctxs;
+
+    static bool initialized = false;
+    if (!initialized) {
+        bufts.reserve(g_devices);
+        ctxs.reserve(g_devices);
+
+        for (int i = 0; i < g_devices; ++i) {
+            ggml_backend_metal_buffer_type * raw_ctx = new ggml_backend_metal_buffer_type{
+                /* .device = */ i,
+                /* .name   = */ GGML_METAL_NAME + std::to_string(i) + "_REPACK"
+            };
+            ctxs.emplace_back(raw_ctx);
+
+            ggml_backend_buffer_type buft = {
+                /* .iface = */ {
+                    /* .get_name            = */ ggml_backend_metal_buffer_type_repack_get_name,
+                    /* .alloc_buffer        = */ ggml_backend_metal_buffer_type_repack_alloc_buffer,
+                    /* .alloc_buffer_n      = */ NULL,
+                    /* .get_alignment       = */ ggml_backend_metal_buffer_type_repack_get_alignment,
+                    /* .get_max_size        = */ ggml_backend_metal_buffer_type_repack_get_max_size,
+                    /* .get_alloc_size      = */ ggml_backend_metal_buffer_type_repack_get_alloc_size,
+                    /* .get_alloc_size_n    = */ NULL,
+                    /* .is_host             = */ ggml_backend_metal_buffer_type_repack_is_host,
+                },
+                /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_metal_reg(), i),
+                /* .context = */ raw_ctx,
+            };
+
+            bufts.emplace_back(buft);
+        }
+
+        initialized = true;
+    }
+
+    return &bufts[device];
+}
+
+// also dummy buffers (size 0), which have no interface, count by their type
+static bool ggml_backend_buffer_is_metal_repack(ggml_backend_buffer_t buffer) {
+    return buffer->buft != nullptr && buffer->buft->iface.get_name == ggml_backend_metal_buffer_type_repack_get_name;
+}
+
 // backend
 
 static const char * ggml_backend_metal_name(ggml_backend_t backend) {
@@ -607,11 +927,23 @@ static void ggml_backend_metal_synchronize(ggml_backend_t backend) {
 static void ggml_backend_metal_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
+    if (ggml_metal_tensor_is_r32(tensor)) {
+        ggml_metal_synchronize(ctx);
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
+
     ggml_metal_set_tensor_async(ctx, tensor, data, offset, size);
 }
 
 static void ggml_backend_metal_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
+
+    if (ggml_metal_tensor_is_r32(tensor)) {
+        ggml_metal_synchronize(ctx);
+        ggml_backend_tensor_get(tensor, data, offset, size);
+        return;
+    }
 
     ggml_metal_get_tensor_async(ctx, tensor, data, offset, size);
 }
@@ -621,7 +953,8 @@ static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml
         return false;
     }
 
-    if (!ggml_backend_buffer_is_metal(src->buffer) || !ggml_backend_buffer_is_metal(dst->buffer)) {
+    if (!ggml_backend_buffer_is_metal(src->buffer) || !ggml_backend_buffer_is_metal(dst->buffer) ||
+        ggml_metal_tensor_is_r32(src) || ggml_metal_tensor_is_r32(dst)) {
         return false;
     }
 
@@ -972,6 +1305,25 @@ static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const 
         return false;
     }
 
+    // a tensor in the REPACK buffer can only be the repacked weights of a Q8_0 MUL_MAT_ID: the tile mat-vec kernels (also
+    // fused with the GLU or the routing weights), the sorted matrix-unit kernel and mul_mm_id read the tiles, no other
+    // kernel does
+    // (the scheduler asks about the weights themselves too, as NONE ops that run nothing)
+    if (op->op == GGML_OP_NONE) {
+        return true;
+    }
+    if (ggml_metal_tensor_in_repack(op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] && ggml_metal_tensor_in_repack(op->src[i])) {
+            if (op->op != GGML_OP_MUL_MAT_ID || i != 0 || !ggml_metal_tensor_is_r32(op->src[i]) ||
+                op->src[1]->type != GGML_TYPE_F32 || !ggml_metal_device_get_props(ctx_dev)->has_tensor_mmid) {
+                return false;
+            }
+        }
+    }
+
     return ggml_metal_device_supports_op(ctx_dev, op);
 }
 
@@ -980,7 +1332,8 @@ static bool ggml_backend_metal_device_supports_buft(ggml_backend_dev_t dev, ggml
         buft->device == dev && (
         buft->iface.get_name == ggml_backend_metal_buffer_type_shared_get_name ||
         buft->iface.get_name == ggml_backend_metal_buffer_type_private_get_name ||
-        buft->iface.get_name == ggml_backend_metal_buffer_type_mapped_get_name);
+        buft->iface.get_name == ggml_backend_metal_buffer_type_mapped_get_name ||
+        buft->iface.get_name == ggml_backend_metal_buffer_type_repack_get_name);
 
     GGML_UNUSED(dev);
 }
@@ -1198,7 +1551,26 @@ static uint64_t ggml_backend_metal_depth_mix_fusion_count(ggml_backend_t backend
     return res;
 }
 
+// the REPACK buffer type comes before the default one, so the loader puts the Q8_0 MUL_MAT_ID weights in it; only on
+// devices with the matrix-unit MUL_MAT_ID (has_tensor_mmid), whose lane layout the tiles follow.
+// GGML_METAL_REPACK_DISABLE keeps the weights in their file layout
+static ggml_backend_buffer_type_t * ggml_backend_metal_device_get_preferred_bufts(ggml_backend_dev_t dev) {
+    static thread_local ggml_backend_buffer_type_t bufts[2] = {};
+
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
+
+    bufts[0] = props_dev->has_tensor_mmid && getenv("GGML_METAL_REPACK_DISABLE") == nullptr ?
+        ggml_backend_metal_buffer_type_repack(props_dev->device) : nullptr;
+    bufts[1] = nullptr;
+
+    return bufts;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_dev_get_preferred_bufts") == 0) {
+        return (void *)ggml_backend_metal_device_get_preferred_bufts;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }
