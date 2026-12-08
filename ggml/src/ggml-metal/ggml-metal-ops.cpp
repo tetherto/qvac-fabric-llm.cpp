@@ -1648,11 +1648,17 @@ static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n_fuse);
 static int ggml_metal_op_hc_post_norm(ggml_metal_op_t ctx, int idx, int n_fuse);
 
 // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE, see GGML_METAL_FUSION_HC_PRE_MM
-static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
+// kernel_hc_pre_mm_mma unless GGML_METAL_HC_PRE_MMA=0
+static bool ggml_metal_op_hc_pre_mma_enabled() {
+    static const bool res = getenv("GGML_METAL_HC_PRE_MMA") == nullptr || atoi(getenv("GGML_METAL_HC_PRE_MMA")) != 0;
+    return res;
+}
+
+// the tail of the mixer at the SCALE node idx; its input r is read from bid_r, as the sum of nsplit K slices nb_rs bytes
+// apart (nsplit > 1: kernel_hc_pre_mm_mma only)
+static void ggml_metal_op_hc_pre_mm_encode(ggml_metal_op_t ctx, int idx, ggml_metal_buffer_id bid_r_in, int nsplit, uint64_t nb_rs) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
-
-    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
 
     const ggml_tensor * sc  = ctx->node(idx);
     const ggml_tensor * mm  = ctx->node(idx + 2);
@@ -1683,12 +1689,15 @@ static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
         /*.nb_x2   =*/ x->nb[2],
         /*.nb_d1   =*/ pre->nb[1],
         /*.nt      =*/ nt,
+        /*.nsplit  =*/ nsplit,
+        /*.nb_rs   =*/ nb_rs,
     };
 
     // 4 streams on the matrix units (kernel_hc_pre_mm_mma), up to 32 tokens; else the scalar kernel, 8 tokens at a time
-    static const bool mma_env = getenv("GGML_METAL_HC_PRE_MMA") == nullptr || atoi(getenv("GGML_METAL_HC_PRE_MMA")) != 0;
+    const bool mma = ggml_metal_op_hc_pre_mma_enabled() && ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm && hc == 4 &&
+        pre->ne[0] % 8 == 0;
 
-    const bool mma = mma_env && ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm && hc == 4 && pre->ne[0] % 8 == 0;
+    GGML_ASSERT(mma || nsplit == 1);
 
     if (mma) {
         const int rt  = nt <= 8 ? 1 : nt <= 16 ? 2 : 4;
@@ -1698,7 +1707,7 @@ static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),   1);
+        ggml_metal_encoder_set_buffer  (enc, bid_r_in,                     1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   2);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   3);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),  4);
@@ -1719,7 +1728,7 @@ static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
             auto pipeline = ggml_metal_library_get_pipeline_hc_pre_mm(lib, w->type, n);
 
-            ggml_metal_buffer_id bid_r   = ggml_metal_get_buffer_id(r);
+            ggml_metal_buffer_id bid_r   = bid_r_in;
             ggml_metal_buffer_id bid_x   = ggml_metal_get_buffer_id(x);
             ggml_metal_buffer_id bid_sc  = ggml_metal_get_buffer_id(sc);
             ggml_metal_buffer_id bid_pre = ggml_metal_get_buffer_id(pre);
@@ -1742,6 +1751,13 @@ static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
             ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/E, 1, 1, 32, nsg, 1);
         }
     }
+
+}
+
+static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
+
+    ggml_metal_op_hc_pre_mm_encode(ctx, idx, ggml_metal_get_buffer_id(ctx->node(idx)->src[0]), 1, 0);
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
         GGML_LOG_DEBUG("%s: fuse: SCALE + UNARY + MUL_MAT + DSV4_HC_PRE\n", __func__);
@@ -4006,10 +4022,11 @@ static int ggml_metal_op_try_fusion(ggml_metal_op_t ctx, int idx, ggml_metal_fus
     return n;
 }
 
-static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
-
-    ggml_metal_library_t lib = ctx->lib;
+// a few-row MMA mat-mul of op into bid_dst, plus the residual in bid_res if the pipeline adds it; nsplit > 1: the partial
+// sums of the K slices one after the other from bid_dst (a split pipeline, see ggml_metal_op_mul_mat_mma_nsplit)
+static void ggml_metal_op_mul_mat_mma_encode(
+        ggml_metal_op_t ctx, const ggml_tensor * op, const ggml_metal_pipeline_with_params & pipeline,
+        ggml_metal_buffer_id bid_dst, ggml_metal_buffer_id bid_res, int nsplit) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
@@ -4017,21 +4034,6 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
-
-    // the MMA store adds the residual when the table fuses the ADD after this mat-mul
-    const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
-    const bool fuse_add = n_fuse > 1;
-
-    const ggml_tensor * dst = op;
-    const ggml_tensor * res = dst;
-
-    if (fuse_add) {
-        dst = ctx->node(idx + n_fuse - 1);
-        // the residual is the other operand of the ADD, by identity: it can itself be a MUL_MAT output
-        res = dst->src[0] == op ? dst->src[1] : dst->src[0];
-    }
-
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add);
 
     ggml_metal_kargs_mul_mv_ext args = {
         /*.ne00  =*/ ne00,
@@ -4061,15 +4063,73 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,                              3);
+    ggml_metal_encoder_set_buffer  (enc, bid_res,                              4);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
     const int rows0 = pipeline.nr0;
     const int rows1 = pipeline.nr1;
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows0 - 1)/rows0, (ne11 + rows1 - 1)/rows1, ne12*ne13, 32, pipeline.nsg, 1);
+    GGML_ASSERT(nsplit == 1 || ne12*ne13 == 1);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows0 - 1)/rows0, (ne11 + rows1 - 1)/rows1, nsplit > 1 ? nsplit : ne12*ne13, 32, pipeline.nsg, 1);
+}
+
+static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    // the MMA store adds the residual when the table fuses the ADD after this mat-mul
+    const int  n_fuse   = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_ADD);
+    const bool fuse_add = n_fuse > 1;
+
+    const ggml_tensor * dst = op;
+    const ggml_tensor * res = dst;
+
+    if (fuse_add) {
+        dst = ctx->node(idx + n_fuse - 1);
+        // the residual is the other operand of the ADD, by identity: it can itself be a MUL_MAT output
+        res = dst->src[0] == op ? dst->src[1] : dst->src[0];
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(ctx->lib, op, fuse_add);
+
+    ggml_metal_op_mul_mat_mma_encode(ctx, op, pipeline, ggml_metal_get_buffer_id(dst), ggml_metal_get_buffer_id(res), 1);
+
+    return n_fuse;
+}
+
+// MUL_MAT + SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE, see GGML_METAL_FUSION_HC_MIX: the mixer down projection in K
+// slices, whose partial sums the tail adds up as it reads them. 0 when the down projection does not split
+static int ggml_metal_op_hc_mix(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    const ggml_tensor * down = ctx->node(idx);
+
+    const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
+    if (!props->has_simdgroup_mm || !ggml_metal_op_hc_pre_mma_enabled() || !ggml_metal_op_mul_mat_use_mma(down)) {
+        return 0;
+    }
+
+    const int nsplit = ggml_metal_op_mul_mat_mma_nsplit(down, props->gpu_family);
+    if (nsplit < 2) {
+        return 0;
+    }
+
+    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
+
+    // the partial sums after dst, see ggml_metal_op_mul_mat_extra_splitk_mma
+    ggml_metal_buffer_id bid_part = ggml_metal_get_buffer_id(down);
+    bid_part.offs += GGML_PAD(ggml_nbytes(down), 256);
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_split(ctx->lib, down, nsplit);
+    ggml_metal_op_mul_mat_mma_encode(ctx, down, pipeline, bid_part, bid_part, nsplit);
+
+    ggml_metal_encoder_memory_barrier(ctx->enc);
+
+    ggml_metal_op_hc_pre_mm_encode(ctx, idx + 1, bid_part, nsplit, ggml_nbytes(down));
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: MUL_MAT (%d K slices) + SCALE + UNARY + MUL_MAT + DSV4_HC_PRE\n", __func__, nsplit);
+    }
 
     return n_fuse;
 }
@@ -4617,6 +4677,15 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ctx->count_fusions(fusion);
 
             return ggml_metal_op_shexp_gate(ctx, idx, n);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_MIX) {
+            const int n_mix = ggml_metal_op_hc_mix(ctx, idx, n);
+            if (n_mix > 0) {
+                ctx->count_fusions(fusion);
+
+                return n_mix;
+            }
+            // no K split: the mat-mul alone, then the tail as GGML_METAL_FUSION_HC_PRE_MM
         }
     }
 

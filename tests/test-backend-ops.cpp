@@ -8601,10 +8601,12 @@ struct test_ssm_conv_state : public test_case {
 // row k*cells + c. the graph has the order the Metal graph optimize gives the model graphs (the concat and the SET_ROWS
 // next to the conv, see test-metal-graph-optimize), which the compare here does not run
 // the tail of the qwen4exp hyper-connection mixer: SCALE of the down rows, SILU of the first 256, the up projection to
-// hc*n_embd gates and the gated stream mean (GGML_METAL_FUSION_HC_PRE_MM)
+// hc*n_embd gates and the gated stream mean (GGML_METAL_FUSION_HC_PRE_MM). with down, r is the down projection of the
+// mixer [hc*n_embd -> 256 + hc] of a normed input, as qwen4exp builds it (GGML_METAL_FUSION_HC_MIX: in K slices)
 struct test_hc_pre_mm : public test_case {
     const ggml_type type;
     const int64_t n_embd, hc, n_t;
+    const bool down;
 
     mutable bool has_fusion_label = false;
 
@@ -8619,13 +8621,15 @@ struct test_hc_pre_mm : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, n_embd, hc, n_t);
+        return VARS_TO_STR4(type, n_embd, hc, n_t) + (down ? ",down=1" : "");
     }
 
+    // the tail fused alone or with the down projection
     uint64_t fusion_count(ggml_backend_t backend) override {
         const int64_t count = backend_fusion_label_count(backend, "SCALE+UNARY+MUL_MAT+DSV4_HC_PRE");
+        const int64_t mix   = backend_fusion_label_count(backend, "MUL_MAT+SCALE+UNARY+MUL_MAT+DSV4_HC_PRE");
         has_fusion_label = count >= 0;
-        return has_fusion_label ? (uint64_t) count : 0;
+        return has_fusion_label ? (uint64_t) count + (uint64_t) std::max<int64_t>(mix, 0) : 0;
     }
 
     // 4 streams fuse to 32 tokens (Metal: on the matrix units), others to 8
@@ -8634,16 +8638,27 @@ struct test_hc_pre_mm : public test_case {
     bool expect_fusion()    override { return has_fusion_label && n_t <= max_fused(); }
     bool expect_no_fusion() override { return has_fusion_label && n_t >  max_fused(); }
 
-    // the CPU rounds the activations of the bf16/q8_0 projection to the weight type, as for MUL_MAT
-    double max_nmse_err() override { return 5e-4; }
+    // the CPU rounds the activations of the bf16/q8_0 projection to the weight type, as for MUL_MAT (with the down
+    // projection, twice). Vulkan sums a q8_0 mat-mul of more than 8 tokens in f16 on devices without cooperative
+    // matrices (MoltenVK): over the hc*n_embd = 8192 of the down projection, 1.4-1.6e-3
+    double max_nmse_err() override { return down ? (type == GGML_TYPE_Q8_0 ? 3e-3 : 1e-3) : 5e-4; }
 
-    test_hc_pre_mm(ggml_type type = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t hc = 4, int64_t n_t = 8)
-        : type(type), n_embd(n_embd), hc(hc), n_t(n_t) {}
+    test_hc_pre_mm(ggml_type type = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t hc = 4, int64_t n_t = 8, bool down = false)
+        : type(type), n_embd(n_embd), hc(hc), n_t(n_t), down(down) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_lo = 256;
 
-        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_t);
+        ggml_tensor * r = nullptr;
+        if (down) {
+            ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc*n_embd, n_t);
+            ggml_set_name(xn, "xn");
+            ggml_tensor * wd = ggml_new_tensor_2d(ctx, type, hc*n_embd, n_lo + hc);
+            ggml_set_name(wd, "w_down");
+            r = ggml_mul_mat(ctx, wd, xn);
+        } else {
+            r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_t);
+        }
         ggml_set_name(r, "r");
         ggml_tensor * sc = ggml_scale(ctx, r, 1.0f/(float) hc);
         ggml_set_name(sc, "sc");
@@ -24588,6 +24603,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
         test_cases.emplace_back(new test_hc_pre_mm(t, 80, 4, 11));
+        // the whole mixer after its norm: the down projection in K slices (Metal)
+        for (int64_t n_t : {1, 2, 5, 8, 13, 16, 24, 32, 40}) {
+            test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t, true));
+        }
+        test_cases.emplace_back(new test_hc_pre_mm(t, 64, 4, 8, true));
     }
 
     // the qwen4exp shared expert gate (2048 inputs and outputs), decode to 32-token verify batches

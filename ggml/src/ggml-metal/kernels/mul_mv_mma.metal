@@ -8,6 +8,21 @@ constant short FC_mul_mv_mma_r3   [[function_constant(FC_MUL_MV_MMA + 3)]];
 constant int   FC_mul_mv_mma_ne00 [[function_constant(FC_MUL_MV_MMA + 4)]];
 constant bool  FC_mul_mv_mma_add  [[function_constant(FC_MUL_MV_MMA + 5)]];
 constant bool  FC_mul_mv_mma_id   [[function_constant(FC_MUL_MV_MMA + 6)]];
+// K slices over the grid z dimension (one batch only): slice z sums its share of the K steps into dst + z*ne0*ne1, see
+// ggml_metal_op_mul_mat_mma_nsplit (the kernel_mul_mv_mma_blk and kernel_mul_mv_mma_gen kernels)
+constant short FC_mul_mv_mma_nsplit [[function_constant(FC_MUL_MV_MMA + 7)]];
+
+// the K steps [k0, k1) of the slice of this threadgroup out of nk, and its dst: the slices write their partial sums
+// one after the other
+inline int2 mul_mv_mma_split_range(int nk, uint3 tgpig, constant ggml_metal_kargs_mul_mv_ext & args, device char * thread & dst) {
+    if (FC_mul_mv_mma_nsplit <= 1) {
+        return int2(0, nk);
+    }
+
+    dst += (uint64_t) tgpig.z*args.ne0*args.ne1*sizeof(float);
+
+    return int2((int) (tgpig.z*nk)/FC_mul_mv_mma_nsplit, (int) ((tgpig.z + 1)*nk)/FC_mul_mv_mma_nsplit);
+}
 
 // a lane of a few-row MMA tile: A fragment row fm, B fragment columns fn and fn + 1
 // with FC_mul_mv_mma_id (MUL_MAT_ID) the src1 columns are the (token, slot) pairs of a group of one expert (see mmid_grp),
@@ -46,7 +61,7 @@ inline mul_mv_mma_tile mul_mv_mma_tile_init(constant ggml_metal_kargs_mul_mv_ext
     }
 
     tile.i11 = tgpig.y*(8*RT);
-    tile.i1m = tgpig.z;
+    tile.i1m = FC_mul_mv_mma_nsplit > 1 ? 0 : tgpig.z;
 
     const int i12 = tile.i1m%FC_mul_mv_mma_ne12;
     const int i13 = tile.i1m/FC_mul_mv_mma_ne12;
@@ -300,7 +315,8 @@ kernel void kernel_mul_mv_mma_blk(
 
     float acc[RT][NT][2] = {};
 
-    const int nb = FC_mul_mv_mma_ne00/Q::qk;
+    const int2 kr = mul_mv_mma_split_range(FC_mul_mv_mma_ne00/Q::qk, tgpig, args, dst);
+    const int  nb = kr.y;
 
     // a block is d, then the quants
     constexpr short us_blk = sizeof(typename Q::block)/2;
@@ -310,11 +326,11 @@ kernel void kernel_mul_mv_mma_blk(
     float2 b0[RT][2];
     float2 b1[RT][2];
 
-    const int ib0 = min((int) sgitg, nb - 1);
+    const int ib0 = min(kr.x + (int) sgitg, nb - 1);
     load_mma_blk_a<Q, NT>(x, ib0*us_blk, tile.fn, q, d);
     load_mma_blk_b<Q, RT>(y, ib0, b0, b1);
 
-    for (int ib = sgitg; ib < nb; ib += NSG) {
+    for (int ib = kr.x + sgitg; ib < nb; ib += NSG) {
         typename Q::quants qc[NT];
         float  dc[NT];
         float2 b0c[RT][2];
@@ -1095,9 +1111,9 @@ kernel void kernel_mul_mv_mma_gen(
         }
     }
 
-    const int nch = args.ne00/64;
+    const int2 kr = mul_mv_mma_split_range(args.ne00/64, tgpig, args, dst);
 
-    for (int g = sgitg; g < nch; g += NSG) {
+    for (int g = kr.x + sgitg; g < kr.y; g += NSG) {
         simdgroup_float8x8 mb[RT][8];
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
             const float4 a0 = y[rt][0][16*g + 0];
@@ -1227,7 +1243,11 @@ kernel void kernel_hc_pre_mm_mma(
         for (int i = tg*nth + tiitg; i < args.n_li*nt; i += ng*nth) {
             const int t = i / args.n_li;
             const int k = i % args.n_li;
-            const float r = *(device const float *) (src_r + k*sizeof(float) + t*args.nb_r1);
+            device const char * rp = src_r + k*sizeof(float) + t*args.nb_r1;
+            float r = *(device const float *) rp;
+            for (int ks = 1; ks < args.nsplit; ++ks) {
+                r += *(device const float *) (rp + ks*args.nb_rs);
+            }
             *(device float *) (dst_s + k*sizeof(float) + t*args.nb_s1) = args.s_scale * r + args.s_bias;
         }
     }
@@ -1262,8 +1282,13 @@ kernel void kernel_hc_pre_mm_mma(
         FOR_UNROLL (short e = 0; e < 2; ++e) {
             const int t = min(t0 + 8*rt + fn + e, nt - 1);
             device const float4 * y = (device const float4 *) (src_r + t*args.nb_r1) + 16*g + 4*(fm/2) + 2*(fm%2);
-            const float4 a0 = y[0];
-            const float4 a1 = y[1];
+            float4 a0 = y[0];
+            float4 a1 = y[1];
+            for (int ks = 1; ks < args.nsplit; ++ks) {
+                device const float4 * ys = (device const float4 *) ((device const char *) y + ks*args.nb_rs);
+                a0 += ys[0];
+                a1 += ys[1];
+            }
             FOR_UNROLL (short s = 0; s < 4; ++s) {
                 const float u0 = args.s_scale*a0[s] + args.s_bias;
                 const float u1 = args.s_scale*a1[s] + args.s_bias;
