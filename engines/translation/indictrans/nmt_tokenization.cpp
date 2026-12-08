@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nmt.hpp"
@@ -60,18 +61,24 @@ nmt_vocab::id findBosToken(const nmt_vocab& vocab) {
   return 1;
 }
 
-static std::vector<nmt_vocab::id>
-indictrans_tokenize(const nmt_vocab& vocab, const std::string& text) {
+struct tokenized_input {
   std::vector<nmt_vocab::id> tokens;
+  size_t language_prefix_size = 0;
+};
+
+static tokenized_input
+indictrans_tokenize(const nmt_vocab& vocab, const std::string& text) {
+  tokenized_input input;
+  auto& tokens = input.tokens;
 
   if (!vocab.has_sentencepiece_processors) {
-    return tokens;
+    return input;
   }
 
   std::istringstream iss(text);
   std::string src_lang, tgt_lang, actual_text;
   if (!(iss >> src_lang >> tgt_lang)) {
-    return tokens;
+    return input;
   }
 
   std::getline(iss, actual_text);
@@ -89,6 +96,7 @@ indictrans_tokenize(const nmt_vocab& vocab, const std::string& text) {
   if (tgt_it != vocab.src_token_to_id.end()) {
     tokens.push_back(tgt_it->second);
   }
+  input.language_prefix_size = tokens.size();
 
   std::vector<nmt_vocab::id> text_tokens = common_sentencepiece_tokenize(
       vocab.src_processor.get(), actual_text, vocab);
@@ -101,10 +109,10 @@ indictrans_tokenize(const nmt_vocab& vocab, const std::string& text) {
     tokens.push_back(eos_it->second);
   }
 
-  return tokens;
+  return input;
 }
 
-static std::vector<nmt_vocab::id>
+static tokenized_input
 tokenize(const nmt_context* ctx, const std::string& text) {
   if (ctx->model.type == e_model::MODEL_INDICTRANS) {
     return indictrans_tokenize(ctx->vocab, text);
@@ -152,26 +160,21 @@ std::string detokenizeSentencepiece(const nmt_context* ctx) {
 }
 
 int nmtTokenizeInput(struct nmt_context* ctx, const char* inputText) {
-  int n_tokens = nmtTokenCount(ctx, inputText);
+  auto input = tokenize(ctx, inputText);
+  const int n_tokens = static_cast<int>(input.tokens.size());
   nmt_log(
       GGML_LOG_LEVEL_INFO,
       "[TOKENIZE] Token count: " + std::to_string(n_tokens));
 
-  ctx->state->text_tokens.resize(n_tokens);
-
-  int actual_tokens =
-      nmtTokenize(ctx, inputText, ctx->state->text_tokens.data(), n_tokens);
-  if (actual_tokens < 0) {
-    throw std::runtime_error("Tokenization failed!");
-  }
-
-  return actual_tokens;
+  ctx->state->text_tokens = std::move(input.tokens);
+  ctx->state->source_language_prefix_size = input.language_prefix_size;
+  return n_tokens;
 }
 
 int nmtTokenize(
     struct nmt_context* ctx, const char* text, nmt_token* tokens,
     int nMaxTokens) {
-  const auto res = tokenize(ctx, text);
+  const auto res = tokenize(ctx, text).tokens;
 
   if (nMaxTokens < (int)res.size()) {
     // NMT_LOG_ERROR("%s: too many resulting tokens: %d (max %d)\n", __func__,

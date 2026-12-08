@@ -318,11 +318,16 @@ bool nmtEncodeInternal(nmt_context& ctx, nmt_state& state) {
   {
     ggml_tensor* indices = ggml_graph_get_tensor(gf, "token_ids");
     if (indices != nullptr) {
+      const size_t prefix_bytes = state.text_tokens_begin == 0
+          ? 0 : state.source_language_prefix_size * sizeof(nmt_token);
+      if (prefix_bytes != 0) {
+        ggml_backend_tensor_set(indices, state.text_tokens.data(), 0, prefix_bytes);
+      }
       ggml_backend_tensor_set(
           indices,
           state.text_tokens.data() + state.text_tokens_begin,
-          0,
-          ggml_nbytes(indices));
+          prefix_bytes,
+          ggml_nbytes(indices) - prefix_bytes);
     }
   }
 
