@@ -976,6 +976,10 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
 };
 
+struct vk_op_ssm_conv_silu_state_push_constants {
+    uint32_t channels, x_seq_stride;
+};
+
 // strides in elements (see short_conv.comp)
 struct vk_op_short_conv_push_constants {
     uint32_t x_nb1, x_nb2;

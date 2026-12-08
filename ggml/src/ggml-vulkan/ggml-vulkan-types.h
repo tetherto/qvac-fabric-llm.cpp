@@ -1279,11 +1279,13 @@ struct vk_device_struct {
     // directly, and the concat node only writes the tail columns its other readers (state copies) use
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
     vk_pipeline pipeline_ssm_conv_tail_f32;
+    vk_pipeline pipeline_ssm_conv_silu_state_f32;
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_short_conv_state_f32;
     vk_pipeline pipeline_short_conv_state_dyn_f32;
     vk_pipeline pipeline_short_conv_state_add_f32;
     vk_pipeline pipeline_control_mix_f32;
+    vk_pipeline pipeline_merged_gates_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;
     vk_pipeline pipeline_loop_ctrl_up_f32;
     vk_pipeline pipeline_loop_ctrl_down_bf16;
@@ -1911,6 +1913,7 @@ struct ggml_backend_vk_context {
     bool fused_short_conv {};
     bool fused_short_conv_state {};
     bool fused_control_mix {};
+    bool fused_merged_gates {};
     bool fused_loop_ctrl {};
     bool fused_depth_mix {};
     bool fused_l2_clip {};
@@ -1930,6 +1933,7 @@ struct ggml_backend_vk_context {
         int64_t tail_from;           // first concat column read by anything but the conv
     };
     std::vector<ssm_conv_direct_match> ssm_conv_direct_matches;
+    bool fused_ssm_conv_silu_state {};
     int fused_concat_tail {-1};      // current CONCAT writes only its tail (index into ssm_conv_direct_matches)
     int fused_ssm_conv_direct {-1};  // current SSM_CONV (+SILU) runs direct (index into ssm_conv_direct_matches)
     // set while the current node reads or writes tensors outside node->src and node (direct conv: x, state; a skipped
@@ -1961,6 +1965,7 @@ struct ggml_backend_vk_context {
     // GLU whose result the next MUL_MAT writes as its B straight from the GLU inputs (GLU_MUL_MAT: q8_1, or f16 for XL)
     ggml_tensor * fused_glu_q8_1 {};
     ggml_type routed_pair_output = GGML_TYPE_COUNT;
+    std::atomic<uint64_t> ssm_conv_silu_state_fusion_count {};
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
@@ -1996,6 +2001,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
+    std::atomic<uint64_t> merged_gates_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};
 
