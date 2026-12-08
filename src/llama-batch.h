@@ -226,7 +226,9 @@ public:
 
     // up to n_ubatch tokens of non-overlapping sequence sets of any lengths, the tokens of each set
     // contiguous and in order. a ragged ubatch unless all sets have the same length
-    llama_ubatch split_ragged(uint32_t n_ubatch);
+    // n_keep_tail: as for split_equal, the last n_keep_tail tokens of each sequence set stay in one ubatch (speculative
+    // rollback). a batch with a tree (tree verify) keeps the equal split
+    llama_ubatch split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail = 0);
 
     // a helper method for creating a well-defined ubatch of tokens
     // ragged: shaped like a ragged ubatch (seq_off, not equal), for reserving the graphs of ragged ubatches

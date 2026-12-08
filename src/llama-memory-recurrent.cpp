@@ -22,7 +22,8 @@
 //
 
 // whether dev can run the deferred gated delta net ops of a layer, as built by build_conv_deferred and build_recurrent_attn
-static bool llama_gdn_deferred_supported(ggml_backend_dev_t dev, const llama_hparams & hparams, uint32_t n_rs_seq, bool tree = false) {
+static bool llama_gdn_deferred_supported(ggml_backend_dev_t dev, const llama_hparams & hparams, uint32_t n_rs_seq, bool tree = false,
+        bool ragged = false) {
     const int64_t H_v    = hparams.ssm_dt_rank;
     const int64_t S_v    = hparams.ssm_d_inner / H_v;
     const int64_t H_k    = hparams.ssm_n_group;
@@ -43,23 +44,30 @@ static bool llama_gdn_deferred_supported(ggml_backend_dev_t dev, const llama_hpa
     ggml_context_ptr ctx_ptr { ggml_init(params) };
     ggml_context * ctx = ctx_ptr.get();
 
-    ggml_tensor * rec_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tree ? 3 + 2*K : 3, 1);
+    // ragged: two seqs of one token each in one sequence axis, the rows end with {tok_off, n_tok}
+    const int64_t n_s = ragged ? 2 : 1;
 
-    ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, 1, 1);
+    ggml_tensor * rec_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (tree ? 3 + 2*K : 3) + (ragged ? 2 : 0), n_s);
+
+    ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_s, 1);
     ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, C);
-    ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + d_conv - 1)*C, 2);
-    ggml_tensor * conv = ggml_gdn_conv_deferred(ctx, x, w, hist, rec_idx, K, 2*H_k, S_k, hparams.f_norm_rms_eps);
+    ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K + d_conv - 1)*C, 2*n_s);
+    ggml_tensor * conv = ragged ?
+        ggml_gdn_conv_deferred_ragged(ctx, x, w, hist, rec_idx, K, 2*H_k, S_k, hparams.f_norm_rms_eps) :
+        ggml_gdn_conv_deferred       (ctx, x, w, hist, rec_idx, K, 2*H_k, S_k, hparams.f_norm_rms_eps);
 
-    ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k, 1, 1);
-    ggml_tensor * k   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k, 1, 1);
-    ggml_tensor * v   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_v, 1, 1);
-    ggml_tensor * g   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, 1, 1);
-    ggml_tensor * b   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, 1, 1);
-    ggml_tensor * s   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H_v, 1);
-    ggml_tensor * rec = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_gated_delta_net_rec_size(S_k, H_k, S_v, H_v, 1, K), 2);
+    ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k, n_s, 1);
+    ggml_tensor * k   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k, n_s, 1);
+    ggml_tensor * v   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_v, n_s, 1);
+    ggml_tensor * g   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, n_s, 1);
+    ggml_tensor * b   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, n_s, 1);
+    ggml_tensor * s   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H_v, n_s);
+    ggml_tensor * rec = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ggml_gated_delta_net_rec_size(S_k, H_k, S_v, H_v, 1, K), 2*n_s);
     ggml_tensor * dt  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
     ggml_tensor * a   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
-    ggml_tensor * gdn = ggml_gated_delta_net_deferred(ctx, q, k, v, g, b, s, rec, rec_idx, dt, a, K);
+    ggml_tensor * gdn = ragged ?
+        ggml_gated_delta_net_deferred_ragged(ctx, q, k, v, g, b, s, rec, rec_idx, dt, a, K) :
+        ggml_gated_delta_net_deferred       (ctx, q, k, v, g, b, s, rec, rec_idx, dt, a, K);
 
     return ggml_backend_dev_supports_op(dev, conv) && ggml_backend_dev_supports_op(dev, gdn);
 }
@@ -195,17 +203,19 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 
     // ragged ubatches, on by default for the archs whose graphs implement them. LLAMA_RS_RAGGED=0 turns them off.
-    // speculative rollback (n_rs_seq > 0) keeps the equal split, which its snapshots rely on
+    // speculative rollback (n_rs_seq > 0) keeps the equal split, which its snapshots rely on, except with the deferred
+    // commit of qwen4exp, whose records follow the tokens of each seq (ggml_gated_delta_net_deferred_ragged)
     {
         const char * env = getenv("LLAMA_RS_RAGGED");
-        const bool arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
-        rs_ragged = n_rs_seq == 0 && arch_ok && !(env && atoi(env) == 0);
+        const bool arch_ok  = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
+        const bool deferred = model.arch == LLM_ARCH_QWEN4EXP && gdn_deferred;
+        rs_ragged = ((n_rs_seq == 0 && arch_ok) || deferred) && !(env && atoi(env) == 0);
         for (int32_t il = 0; rs_ragged && il < n_layer; ++il) {
             if (filter && !filter(il)) {
                 continue;
             }
             ggml_backend_dev_t dev = offload ? model.dev_layer(il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (!llama_rs_ragged_supported(dev, hparams)) {
+            if (deferred ? !llama_gdn_deferred_supported(dev, hparams, n_rs_seq, gdn_tree, true) : !llama_rs_ragged_supported(dev, hparams)) {
                 LLAMA_LOG_INFO("%s: ragged ubatches disabled, %s does not support the ragged conv and gated delta net ops\n",
                         __func__, ggml_backend_dev_name(dev));
                 rs_ragged = false;
@@ -1083,12 +1093,14 @@ std::vector<int32_t> llama_memory_recurrent::gdn_replay_rows(uint32_t cell_id, u
 }
 
 void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens,
-        const int32_t * tree_parent) {
+        const int32_t * tree_parent, const int32_t * seq_off) {
     GGML_ASSERT(gdn_deferred);
     GGML_ASSERT(!tree_parent || (gdn_tree && n_seqs == 1 && n_seq_tokens <= n_rs_seq + 1));
+    GGML_ASSERT(!tree_parent || !seq_off);
 
-    const uint32_t K     = n_rs_seq + 1;
-    const int64_t  n_idx = gdn_n_idx();
+    const uint32_t K       = n_rs_seq + 1;
+    const int64_t  n_idx   = gdn_n_idx();
+    const int64_t  n_row   = n_idx + (seq_off ? 2 : 0); // a ragged row ends with {tok_off, n_tok}
 
     // read everything before the metadata moves on: a cell can be both a source and a destination
     std::vector<uint8_t>  slot_new(n_rs);
@@ -1123,7 +1135,14 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
         if (i < n_seqs) {
             const std::vector<int32_t> replay = fresh ? std::vector<int32_t>() : gdn_replay_rows(src0, rollback);
 
-            int32_t * r = rec_idx + n_idx*i;
+            // the tokens of this seq in the ubatch
+            const uint32_t n_tok = seq_off ? (uint32_t) (seq_off[i + 1] - seq_off[i]) : n_seq_tokens;
+
+            int32_t * r = rec_idx + n_row*i;
+            if (seq_off) {
+                r[n_idx + 0] = seq_off[i];
+                r[n_idx + 1] = (int32_t) n_tok;
+            }
             r[0] = (int32_t) replay.size();
             r[1] = 2*src0 + rec_slot[src0];
             r[2] = 2*cell_id + 1 - rec_slot[cell_id];
@@ -1137,7 +1156,7 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
             }
 
             slot_new[i] = 1 - rec_slot[cell_id];
-            rows_new[i] = std::min(n_seq_tokens, K);
+            rows_new[i] = std::min(n_tok, K);
             tree_new[i] = tree_parent != nullptr;
         } else if (src_tree) {
             // extra cells get a copy of both record slots of their source (see build_conv_deferred and build_recurrent_attn),
@@ -1976,7 +1995,7 @@ int64_t llama_memory_recurrent_context::get_gdn_k() const {
 
 void llama_memory_recurrent_context::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, const llama_ubatch & ubatch) const {
     mem->set_input_gdn_deferred(s_copy_base, rec_idx, get_n_rs(), ubatch.n_seqs, ubatch.n_seq_tokens,
-            ubatch.is_tree() ? ubatch.tree_parent : nullptr);
+            ubatch.is_tree() ? ubatch.tree_parent : nullptr, ubatch.is_ragged() ? ubatch.seq_off : nullptr);
 }
 
 int32_t llama_memory_recurrent_context::s_copy_src(int i) const {

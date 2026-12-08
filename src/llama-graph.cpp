@@ -510,7 +510,8 @@ static int64_t llm_graph_rs_n_copy(const llama_memory_recurrent_context * mctx, 
 static void llm_graph_set_input_rs(llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (inp->seq_off) {
+    // the deferred gdn ops of a ragged ubatch read the offsets from rec_idx instead (no node reads seq_off then)
+    if (inp->seq_off && inp->seq_off->buffer) {
         GGML_ASSERT(ubatch->is_ragged() && ggml_nelements(inp->seq_off) == ubatch->n_seqs + 1);
         ggml_backend_tensor_set(inp->seq_off, ubatch->seq_off, 0, ggml_nbytes(inp->seq_off));
     }
@@ -4363,8 +4364,9 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->s_copy_base_main  = ggml_view_1d(ctx0, inp->s_copy_base, n_seqs, 0);
         inp->s_copy_base_extra = ggml_view_1d(ctx0, inp->s_copy_base, n_rs - n_seqs, n_seqs * inp->s_copy_base->nb[0]);
 
-        // {pending, read_row, write_row} per seq, with tree verify on the replay also the path and the parents
-        inp->rec_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, mctx_cur->get_gdn_n_idx(), n_seqs);
+        // {pending, read_row, write_row} per seq, with tree verify on the replay also the path and the parents, and in a
+        // ragged ubatch then {tok_off, n_tok} (see ggml_gated_delta_net_deferred_ragged)
+        inp->rec_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, mctx_cur->get_gdn_n_idx() + (ubatch.is_ragged() ? 2 : 0), n_seqs);
         ggml_set_input(inp->rec_idx);
     }
 

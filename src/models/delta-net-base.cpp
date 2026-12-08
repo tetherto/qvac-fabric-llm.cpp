@@ -104,7 +104,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_deferred(
     ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0,
         ggml_view_1d(ctx0, hist2, hist2->ne[0] * (rs_z >= 0), rs_z * hist2->nb[1] * (rs_z >= 0)), 0));
 
-    ggml_tensor * out = ggml_gdn_conv_deferred(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
+    // a ragged ubatch: qkv_mixed holds all the tokens in one sequence axis, rec_idx the tokens of each seq
+    ggml_tensor * out = ubatch.is_ragged()
+        ? ggml_gdn_conv_deferred_ragged(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
+            mctx_cur->get_gdn_k(), n_norm, head_dim, eps)
+        : ggml_gdn_conv_deferred(ctx0, qkv_mixed, conv_kernel, hist, inp->rec_idx,
             mctx_cur->get_gdn_k(), n_norm, head_dim, eps);
     cb(out, "conv_deferred", il);
 
@@ -257,18 +261,24 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
         ggml_tensor * rec = mctx_cur->get_d_l(il);
 
-        ggml_tensor * gdn_out = ggml_gated_delta_net_deferred(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K);
+        // a ragged ubatch: the inputs hold all the tokens in one sequence axis (n_seqs_x), rec_idx the tokens of each seq
+        const int64_t n_seqs_x = q->ne[3];
+        GGML_ASSERT(ubatch.is_ragged() ? n_seqs_x == 1 : n_seqs_x == n_seqs);
+
+        ggml_tensor * gdn_out = ubatch.is_ragged()
+            ? ggml_gated_delta_net_deferred_ragged(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K)
+            : ggml_gated_delta_net_deferred(ctx0, q, k, v, g, b, s, rec, inp->rec_idx, dt, a, K);
         cb(gdn_out, "gdn_deferred_out", il);
 
         ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
-            S_v, H_v, n_seq_tokens, n_seqs,
+            S_v, H_v, n_seq_tokens, n_seqs_x,
             ggml_row_size(gdn_out->type, S_v),
             ggml_row_size(gdn_out->type, S_v * H_v),
             ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
             0);
         cb(output, "attn_output", il);
 
-        const int64_t n_attn = S_v * H_v * n_seq_tokens * n_seqs;
+        const int64_t n_attn = S_v * H_v * n_seq_tokens * n_seqs_x;
         const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
 
         ggml_tensor * base = ggml_view_2d(ctx0, gdn_out, D, n_seqs,

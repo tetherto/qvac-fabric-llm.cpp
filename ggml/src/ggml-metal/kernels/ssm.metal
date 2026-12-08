@@ -874,21 +874,39 @@ kernel void kernel_gdn_conv_deferred_f32(
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort3 ntg3[[threads_per_threadgroup]]) {
     const int ih  = tgpig.x; // head
-    const int t   = tgpig.y; // token
-    const int is  = tgpig.z; // seq
     const int ntg = ntg3.x;
     const int C   = args.C;
     const int c   = ih*ntg + tiitg;
 
-    // tree verify (args.n_idx > 3): {pending, read_row, write_row, path[K], parents[K]}
+    // ragged: one sequence axis, the seq of token tgpig.y is the rec_idx row whose {tok_off, n_tok} (its last two
+    // entries) holds it. the seqs come in token order
+    int is       = tgpig.z;
+    int t        = tgpig.y;
+    int n_tokens = args.n_tokens;
+    int tok0     = 0;
+    if (args.ragged) {
+        is = 0;
+        for (int s = 0; s < args.n_seqs; ++s) {
+            device const int * r = (device const int *) rec_idx + args.n_idx*s;
+            if (t < r[args.n_idx - 2] + r[args.n_idx - 1]) {
+                is       = s;
+                tok0     = r[args.n_idx - 2];
+                n_tokens = r[args.n_idx - 1];
+                break;
+            }
+        }
+        t -= tok0;
+    }
+
+    // tree verify ((n_idx - 2*ragged) > 3): {pending, read_row, write_row, path[K], parents[K]}
     device const int * idx = (device const int *) rec_idx + args.n_idx*is;
-    const bool tree    = args.n_idx > 3;
+    const bool tree    = args.n_idx - 2*args.ragged > 3;
     const int  pending = clamp(idx[0], 0, args.K);
 
     device const float * h_in  = (device const float *) (hist + (uint64_t) idx[1]*args.nb_h1);
     device       float * h_out = (device       float *) (hist + (uint64_t) idx[2]*args.nb_h1);
 
-    device const char * xs = x + is*args.nb_x2 + c*sizeof(float);
+    device const char * xs = x + (args.ragged ? (uint64_t) tok0*args.nb_x1 : (uint64_t) is*args.nb_x2) + c*sizeof(float);
 
     // conv input column i: the window for i < 3, then the new inputs. tap j of token t reads the input 3 - j steps
     // back along its path (a chain: column t + j), past the root into the window from its last column down. window
@@ -935,10 +953,10 @@ kernel void kernel_gdn_conv_deferred_f32(
         y *= 1.0f/sqrt(tot + args.eps);
     }
 
-    *(device float *) (dst + t*args.nb1 + is*args.nb2 + c*sizeof(float)) = y;
+    *(device float *) (dst + (args.ragged ? (uint64_t) (tok0 + t)*args.nb1 : (uint64_t) t*args.nb1 + (uint64_t) is*args.nb2) + c*sizeof(float)) = y;
 
     // keep the last R + 3 conv input columns, i.e. column i - (n_tokens - R) for i >= n_tokens - R
-    const int i0 = args.n_tokens - min(args.n_tokens, args.K);
+    const int i0 = n_tokens - min(n_tokens, args.K);
     if (t + 3 >= i0) {
         h_out[(t + 3 - i0)*C + c] = ci[3];
     }

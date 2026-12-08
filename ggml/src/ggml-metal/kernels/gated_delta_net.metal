@@ -210,9 +210,13 @@ kernel void kernel_gated_delta_net_deferred_impl(
     const uint tx = tpitg.x;
     const uint ty = tpitg.y;
 
-    const uint i23  = tgpig.z; // seq
-    const uint i21  = tgpig.y; // v head
-    const uint row0 = (tgpig.x * ntg.y + ty) * RPS; // first state row of this simdgroup
+    // a ragged batch puts the seq first in the grid: the GPU hands each core a run of consecutive threadgroups, so
+    // with the seq last the threadgroups of a long seq crowd a few cores (M5 Ultra, Qwen4-35B-A3B gdn, seqs of
+    // 256 + 1 + 1 + 1 tokens: 538 us as the seq last, 256 tokens alone 148 us)
+    const uint i23  = args.ragged ? tgpig.x : tgpig.z; // seq
+    const uint i21  = args.ragged ? tgpig.z : tgpig.y; // v head
+    const uint igr  = args.ragged ? tgpig.y : tgpig.x; // group of state rows
+    const uint row0 = (igr * ntg.y + ty) * RPS; // first state row of this simdgroup
 
     if (row0 >= (uint) S_v) {
         return;
@@ -226,15 +230,20 @@ kernel void kernel_gated_delta_net_deferred_impl(
 
     device const char * s_rows = s + i23*args.nb53 + i21*args.nb52 + row0*args.nb51;
 
+    // tree verify ((n_idx - 2*ragged) > 3): {pending, read_row, write_row, path[K], parents[K]}, then {tok_off, n_tok} if ragged
+    device const int * idx = (device const int *) rec_idx + args.n_idx*i23;
+    const bool tree    = args.n_idx - 2*args.ragged > 3;
+    const int  pending = clamp(idx[0], 0, (int) K);
+
+    // the input sequence and first token of this seq, and its token count
+    const uint i3   = args.ragged ? 0 : i23;
+    const int  tok0 = args.ragged ? idx[args.n_idx - 2] : 0;
+    const int  ntok = args.ragged ? idx[args.n_idx - 1] : args.ne22;
+
     T ls[GDN_DEFERRED_RPS_MAX];
     for (short r = 0; r < RPS; ++r) {
         ls[r] = ((device const T *) (s_rows + r*args.nb51))[tx];
     }
-
-    // tree verify (args.n_idx > 3): {pending, read_row, write_row, path[K], parents[K]}
-    device const int * idx = (device const int *) rec_idx + args.n_idx*i23;
-    const bool tree    = args.n_idx > 3;
-    const int  pending = clamp(idx[0], 0, (int) K);
 
     device const float * rec_in  = (device const float *) (rec + (uint64_t) idx[1]*args.nb61);
     device       float * rec_out = (device       float *) (rec + (uint64_t) idx[2]*args.nb61);
@@ -272,7 +281,6 @@ kernel void kernel_gated_delta_net_deferred_impl(
         }
     }
 
-    const int ntok   = args.ne22;
     const int R      = min(ntok, (int) K);
     const int t_base = ntok - R;
 
@@ -281,14 +289,14 @@ kernel void kernel_gated_delta_net_deferred_impl(
 
     device float * base_out = (args.fused ? (device float *) dst_fuse : (device float *) dst + attn_size) + state_offs;
 
-    device float * dst_attn = (device float *) dst + (i23*args.ne22*H + i21)*S_v + row0;
+    device float * dst_attn = (device float *) dst + ((i3*args.ne22 + tok0)*H + i21)*S_v + row0;
 
-    device const float * q_ptr = (device const float *) (q + i23*args.nb03 + i01*args.nb01);
-    device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
-    device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21) + row0;
+    device const float * q_ptr = (device const float *) (q + i3*args.nb03 + (uint64_t) tok0*args.nb02 + i01*args.nb01);
+    device const float * k_ptr = (device const float *) (k + i3*args.nb13 + (uint64_t) tok0*args.nb12 + i11*args.nb11);
+    device const float * v_ptr = (device const float *) (v + i3*args.nb23 + (uint64_t) tok0*args.nb22 + i21*args.nb21) + row0;
 
-    device const float * b_ptr = (device const float *) (b + i23*args.nb43 + i21*args.nb41);
-    device const float * g_ptr = (device const float *) (g + i23*args.nb33 + i21*args.nb31);
+    device const float * b_ptr = (device const float *) (b + i3*args.nb43 + (uint64_t) tok0*args.nb42 + i21*args.nb41);
+    device const float * g_ptr = (device const float *) (g + i3*args.nb33 + (uint64_t) tok0*args.nb32 + i21*args.nb31);
 
     const float dt_h = args.gates ? ((device const float *) dt)[i21] : 0.0f;
     const float a_h  = args.gates ? ((device const float *) a)[i21]  : 0.0f;

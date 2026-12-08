@@ -129,8 +129,10 @@ public:
 
     // fills the base-state copy indices and the rec_idx rows of a ubatch (tree_parent: the parents of a tree verify
     // ubatch, else null), then advances the record metadata. must run before s_copy() consumes the rollback indices.
+    // seq_off: the token offsets of the seqs of a ragged ubatch (llama_ubatch::seq_off), else null: each row then ends with
+    // {tok_off, n_tok} (see ggml_gated_delta_net_deferred_ragged)
     void set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens,
-            const int32_t * tree_parent);
+            const int32_t * tree_parent, const int32_t * seq_off = nullptr);
 
     // computed before each graph build
     uint32_t n = 0;

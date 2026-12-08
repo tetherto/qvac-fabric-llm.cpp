@@ -3100,6 +3100,15 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * hidden,
                             int   il);
 
+        // the dilated PLE conv of a ragged ubatch (seqs of different lengths), with its rollback windows stored
+        ggml_tensor * build_ple_conv_ragged(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * x,
+                        int64_t   hist,
+                        int64_t   kern,
+                        int64_t   dil,
+                            int   il);
+
         // returns pair of qkv, z
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
