@@ -214,15 +214,15 @@ CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
 CosyVoice3 or prebuilt Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
 A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory envelope,
-969 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
-runner, where `all` runs on the GPU, with no further margin). Phones are not affected today, since sidecars are generated
+984 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
+runners, where `all` runs on the GPU, rounded up to 8 MiB, with no further margin). Phones are not affected today, since sidecars are generated
 on macOS only; see [Parler-TTS memory validation](docs/parler.md#generated-sidecar-and-background-loading).
-A generated Supertonic vocoder is projected the same way: 131 MiB under `all` (132 MiB for the requantised
-`pw2d` template), measured on an M2 and on the M4 Max
-CI runner ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
+A generated Supertonic vocoder is projected the same way: 144 MiB under `all` (the requantised
+`pw2d` template too), measured on an M2 and on the M4 Max
+CI runners ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
 
 Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
-1137 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runner); see
+1148 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runners, rounded up to 8 MiB); see
 [Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading). `pocket-cli
 --coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache

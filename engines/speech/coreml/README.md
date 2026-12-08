@@ -264,7 +264,7 @@ Supertonic vocoder's; both attribute each sample to a phase with
 `test/memory_schedule.h`. Their constants follow this convention:
 
 - Each constant is 1.25 times the largest value measured over every run on
-  every host in `validated_for`, rounded up to 1 MiB:
+  every host in `validated_for`, rounded up to 8 MiB:
   - `compile_peak_bytes`: the prepare (from the start of generation to the end
     of the compile, over the footprint just before generation), less
     `generation_peak_bytes` and 8 MiB;

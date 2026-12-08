@@ -326,32 +326,34 @@ service. Each run also prints its growth during the load (its peak less its
 size just before the load) and labels that baseline clean (at most 32 MiB),
 dirty or unknown (no sample before the load). A service that already holds
 memory reuses it, so on a dirty baseline the growth understates a cold
-compile on a clean host. No run on either host could start the service
-clean, so no isolated measurement compares the two placements, and the
-reserve is 1.25 times the largest absolute size while loading on any host:
+compile on a clean host. No M2 run could start a fresh service, and the
+54 M4 Max runs that found it clean compiled only the output stage for the
+Neural Engine (it grew at most 15.9 MiB), so no isolated measurement
+compares the two placements, and the reserve is 1.25 times the largest absolute size while loading on any host:
 a conservative basis. In CI, where a pull request starts several macOS jobs
 at once, another job compiling for the Neural Engine during the load counts
-too; a run above 1116.8 MiB fails the reserve and, by the rule above, raises
+too; a run above 1152.0 MiB fails the reserve and, by the rule above, raises
 it.
 
 Each run prints a per-phase table and a one-line JSON report. Each constant
 is 1.25 times the largest value measured over every run on every validated
-host, rounded up to 1 MiB (`memory.measured` in `template.json`), and the
-envelope applies no further margin. Figures in MiB, over 139 run reports:
+host, rounded up to 8 MiB (`memory.measured` in `template.json`), and the
+envelope applies no further margin. Figures in MiB, over 385 run reports:
 
-| Phase | M2, macOS 27.2.1 (37 runs) | M4 Max, macOS 26.7.2 (CI, 102 runs) | Charged |
+| Phase | M2, macOS 27.2.1 (37 runs) | M4 Max, macOS 26.7.2 (CI, 348 runs) | Charged |
 |---|--:|--:|--:|
-| prepare: generation and compile | 435.6-442.0 | 268.6-445.0 | 557 (1.25 x 445.0): `compile_peak_bytes` 333 on top of `generation_peak_bytes` 216 + 8 |
-| load and warm-up | 16.3-25.2 | 148.5-328.7 (warm-up 134.4-308.2) | 411 (1.25 x 328.7): `load_peak_bytes.all` |
-| steady state, over the footprint before the load | 0 (32 runs) | 150.1-329.6 | 412 (1.25 x 329.6): the weights 103.3, I/O 0.8 and `workspace_bytes` 308.0 |
-| whole run, over the warm ggml baseline | 453.0-466.3 | 577.7-768.7 | 969.6: the envelope, with the quantizer copy 0.6 |
-| `ANECompilerService` before the load | 2.9-393.8 (24 runs, one clean) | 89.7-820.7 (57 runs, none clean) | |
-| `ANECompilerService` growth during the load | 104.3-330.0 (24 runs) | 0.0-501.1 (57 runs) | reported |
-| `ANECompilerService` size while loading | 332.9-518.7 | 89.1-1148.1 | 1,436 (1.25 x 1148.1): `ane_compile_reserve_bytes` |
+| prepare: generation and compile | 435.6-442.0 | 267.4-447.8 | 560 (1.25 x 447.8, rounded up to 8 MiB): `compile_peak_bytes` 336 on top of `generation_peak_bytes` 216 + 8 |
+| load and warm-up | 16.3-25.2 | 12.4-331.8 (warm-up 134.4-308.2) | 416 (1.25 x 331.8): `load_peak_bytes.all` |
+| steady state, over the footprint before the load | 0 (32 runs) | 0.0-333.0 | 424 (1.25 x 333.0): the weights 103.3, I/O 0.8 and `workspace_bytes` 320.0 |
+| whole run, over the warm ggml baseline | 453.0-466.3 | 345.0-769.1 | 984.6: the envelope, with the quantizer copy 0.6 |
+| `ANECompilerService` before the load | 2.9-393.8 (24 runs, one clean) | 3.9-820.7 (303 runs, 54 clean) | |
+| `ANECompilerService` growth during the load | 104.3-330.0 (24 runs) | 0.0-501.1 (303 runs) | reported |
+| `ANECompilerService` size while loading | 332.9-518.7 | 19.2-1148.1 | 1,440 (1.25 x 1148.1): `ane_compile_reserve_bytes` |
 
 The runs without a figure in a row predate its measurement. The M4 Max
-figures come from four CI runners of the same model, whose load and warm-up
-ranged from about 150 MiB in some jobs to 329 MiB in others.
+figures come from the CI runners (two Macs of the same model, four runners
+each), whose load and warm-up ranged from about 150 MiB in some jobs to
+332 MiB in others; two runs settled at 0 and 73.0 MiB.
 
 - **M2.** `all` runs the program on the Neural Engine. Its weights do not
   show in the process footprint, and the generation is the peak.
@@ -376,14 +378,14 @@ ranged from about 150 MiB in some jobs to 329 MiB in others.
   ready). Its whole run is therefore the prepare plus the resident, which
   is the sum the envelope charges.
 
-The envelope is 1,016,696,832 bytes (969.6 MiB), up from 475.4 MiB. With the
+The envelope is 1,032,425,472 bytes (984.6 MiB), up from 475.4 MiB. With the
 M2's values alone (the template's weights and I/O as the resident part) it
-would be 658.6 MiB: the macOS 27 generation peak (442 MiB, against the
+would be 672.6 MiB: the macOS 27 generation peak (442 MiB, against the
 216 MiB of the template's generation estimate) causes most of the rise, and
-the M4 Max's GPU resident adds the remaining 308.0 MiB, its
+the M4 Max's GPU resident adds the rest, its 320.0 MiB of
 `workspace_bytes`. `validated_for` is matched on the compute units only, so every
 chip is charged the larger figure. A cold Neural Engine load starts only
-while 1,436 MiB are available; until then the DAC stays on ggml (state
+while 1,440 MiB are available; until then the DAC stays on ggml (state
 `deferred(memory)`). Phones are not affected today: the runtime generates
 sidecars on macOS only, so on iOS the route is none and fit charges no Core
 ML envelope. Matching validation on the chip class, as well as the compute
