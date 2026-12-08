@@ -25,6 +25,10 @@
 #include "model/vae/wan_vae.hpp"
 #include "model_definition.h"
 
+#ifdef SD_USE_COREML
+#include "model/vae/coreml_qwen_vae.hpp"
+#endif
+
 namespace sd::model_builders {
 
     bool ensure_backend_pair(SDBackendManager& backends, SDBackendModule module) {
@@ -159,7 +163,42 @@ namespace sd::model_builders {
             vae_version = sd_vae_format_to_version(vae_format, vae_version);
         }
 
+        std::string coreml_decoder_path;
+        for (const auto& [key, path] : parse_key_value_args(sd_ctx_params->model_args, "model arg")) {
+            if (key == "qwen_image_2_1_coreml_decoder") {
+                if (version != VERSION_QWEN_IMAGE_2_1 || vae_version != version ||
+                    (options.use_tae && !options.tae_preview_only) || path.empty()) {
+                    LOG_ERROR("qwen_image_2_1_coreml_decoder requires a sidecar path and the full Qwen-Image-2.1 VAE");
+                    return false;
+                }
+                coreml_decoder_path = path;
+            }
+        }
+#ifdef SD_USE_COREML
+        std::unique_ptr<CoreMLImageDecoder> coreml_decoder;
+        if (!coreml_decoder_path.empty() && !VAE::measure_mode_enabled()) {
+            coreml_decoder = CoreMLImageDecoder::load(coreml_decoder_path, CoreMLImageDecoder::Kind::QwenImage21);
+            if (!coreml_decoder) {
+                return false;
+            }
+        }
+#else
+        if (!coreml_decoder_path.empty()) {
+            LOG_ERROR("qwen_image_2_1_coreml_decoder requires a build with SD_COREML=ON");
+            return false;
+        }
+#endif
+
         auto create_vae = [&]() -> std::shared_ptr<VAE> {
+#ifdef SD_USE_COREML
+            if (coreml_decoder) {
+                auto model = std::make_shared<CoreMLQwenImageVAE>(ctx.backends.runtime_backend(SDBackendModule::VAE),
+                                                                 tensor_storage_map, "first_stage_model",
+                                                                 false, version, weight_manager);
+                model->decoder = std::move(coreml_decoder);
+                return model;
+            }
+#endif
             if (find_model_traits(vae_version)->vae_kind == ModelVAEKind::LTXAV) {
                 return std::make_shared<LTXVideoVAE>(ctx.backends.runtime_backend(SDBackendModule::VAE),
                                                      tensor_storage_map,

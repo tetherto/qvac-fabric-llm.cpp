@@ -455,34 +455,89 @@ namespace Qwen {
             return true;
         }
 
-        sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
+        // RoPE values ([2, 2, head_dim / 2, tokens], each [[cos, -sin], [sin, cos]]) for the whole sequence, or
+        // for the target image alone once the prefix is cached.
+        const sd::Tensor<float>& rope_pe(const QwenImage21Layout& layout, bool cached) {
+            sd::PECacheKey pe_key("qwen_image_2_1.pe");
+            pe_key.add(layout.positions).add(cached).add(layout.prefix_length).add(config.axes_dim).add(config.head_dim);
+            pe_key.add(circular_x_enabled).add(circular_y_enabled);
+            for (const auto& region : layout.rope_layout.images) {
+                pe_key.add(region.begin).add(region.count).add(region.height_period).add(region.width_period);
+                pe_key.add(region.height_axis).add(region.width_axis);
+            }
+            return pe_cache_.get_or_create(pe_key, [&]() {
+                const auto first_position = layout.positions.begin() + (cached ? layout.prefix_length : 0);
+                Rope::Embedding embedding;
+                embedding.ids.assign(first_position, layout.positions.end());
+                const size_t offset             = cached ? static_cast<size_t>(layout.prefix_length) : 0;
+                embedding.positions.token_count = embedding.ids.size();
+                for (auto region : layout.rope_layout.images) {
+                    if (region.begin >= offset) {
+                        region.begin -= offset;
+                        embedding.positions.images.push_back(region);
+                    }
+                }
+                embedding.values     = Rope::embed_nd(embedding.ids, 1, 10000.f, config.axes_dim, embedding.layout, &embedding.frequencies);
+                auto values          = finish_rope_pe(std::move(embedding));
+                const int64_t tokens = static_cast<int64_t>(layout.positions.size()) - (cached ? layout.prefix_length : 0);
+                return sd::Tensor<float>({2, 2, config.head_dim / 2, tokens}, std::move(values));
+            });
+        }
+
+        // A subclass can run a step whose prefix K/V are already cached (every step after the first) on another
+        // backend. Returning false runs the GGML graph; returning true with an empty output reports an error.
+        virtual bool compute_cached_prefix_step(const sd::Tensor<float>& /*x*/,
+                                                const sd::Tensor<float>& /*timesteps*/,
+                                                const QwenImage21PrefixCache& /*cache*/,
+                                                const sd::Tensor<float>& /*pe*/,
+                                                sd::Tensor<float>& /*output*/) {
+            return false;
+        }
+
+        // Called after a step has stored (or replaced) the prefix K/V under cache.name.
+        virtual void prefix_cache_stored(const QwenImage21PrefixCache& /*cache*/) {}
+
+        // Checks the inputs and builds their token layout; refs is set to the reference latents the model uses.
+        bool prepare_layout(const DiffusionParams& inputs, QwenImage21Layout& layout, const std::vector<sd::Tensor<float>>*& refs) {
+            static const std::vector<sd::Tensor<float>> empty_refs;
             const auto& x       = tensor_or_empty(inputs.x);
             const auto& context = tensor_or_empty(inputs.context);
             if (x.empty() || context.empty() || context.dim() < 2 || context.shape()[0] != config.context_dim ||
                 tensor_or_empty(inputs.timesteps).numel() != 1 ||
                 x.dim() != 4 || x.shape()[3] != 1 || x.shape()[2] != config.in_channels) {
                 LOG_ERROR("Qwen Image 2.1 requires an image latent and text conditioning with batch size 1");
-                return {};
+                return false;
             }
-            static const std::vector<sd::Tensor<float>> empty_refs;
-            const auto& refs = inputs.ref_latents && inputs.ref_image_params.pass_to_dit ? *inputs.ref_latents : empty_refs;
+            refs = inputs.ref_latents && inputs.ref_image_params.pass_to_dit ? inputs.ref_latents : &empty_refs;
             std::vector<std::pair<int64_t, int64_t>> shapes;
-            for (const auto& ref : refs) {
+            for (const auto& ref : *refs) {
                 if (ref.dim() != 4 || ref.shape()[2] != config.in_channels || ref.shape()[3] != 1) {
                     LOG_ERROR("Qwen Image 2.1: invalid reference latent shape");
-                    return {};
+                    return false;
                 }
                 shapes.emplace_back(ref.shape()[1], ref.shape()[0]);
             }
             shapes.emplace_back(x.shape()[1], x.shape()[0]);
             const auto* extra = std::get_if<QwenImage21DiffusionExtra>(&inputs.extra);
-            QwenImage21Layout layout;
             try {
                 layout = QwenImage21Layout::build(context.shape()[1], tensor_or_empty(extra ? extra->image_slots : nullptr), shapes);
             } catch (const std::exception& error) {
                 LOG_ERROR("%s", error.what());
+                return false;
+            }
+            return true;
+        }
+
+        sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
+            QwenImage21Layout layout;
+            const std::vector<sd::Tensor<float>>* ref_list = nullptr;
+            if (!prepare_layout(inputs, layout, ref_list)) {
                 return {};
             }
+            const auto& x       = *inputs.x;
+            const auto& context = *inputs.context;
+            const auto& refs    = *ref_list;
+            const auto* extra   = std::get_if<QwenImage21DiffusionExtra>(&inputs.extra);
             if (!runner_started()) {
                 prefix_cache_disabled = false;
                 prefix_cache_auto_f32 = false;
@@ -499,6 +554,12 @@ namespace Qwen {
                     cache.type = GGML_TYPE_F16;
                 }
                 cache.mode = has_prefix_cache(cache) ? QwenImage21PrefixCache::Mode::REUSE : QwenImage21PrefixCache::Mode::STORE;
+            }
+            if (cache.mode == QwenImage21PrefixCache::Mode::REUSE && !measure_mode_enabled()) {
+                sd::Tensor<float> external;
+                if (compute_cached_prefix_step(x, *inputs.timesteps, cache, rope_pe(layout, true), external)) {
+                    return external;
+                }
             }
             bool flash_attn_used = true;
             auto run             = [&](const QwenImage21PrefixCache& active_cache) {
@@ -525,30 +586,7 @@ namespace Qwen {
                 }
                 auto build = [&]() {
                     auto graph = new_graph_custom(QWEN_IMAGE_GRAPH_SIZE * 2);
-                    sd::PECacheKey pe_key("qwen_image_2_1.pe");
-                    pe_key.add(layout.positions).add(cached).add(layout.prefix_length).add(config.axes_dim).add(config.head_dim);
-                    pe_key.add(circular_x_enabled).add(circular_y_enabled);
-                    for (const auto& region : layout.rope_layout.images) {
-                        pe_key.add(region.begin).add(region.count).add(region.height_period).add(region.width_period);
-                        pe_key.add(region.height_axis).add(region.width_axis);
-                    }
-                    auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
-                        const auto first_position = layout.positions.begin() + (cached ? layout.prefix_length : 0);
-                        Rope::Embedding embedding;
-                        embedding.ids.assign(first_position, layout.positions.end());
-                        const size_t offset             = cached ? static_cast<size_t>(layout.prefix_length) : 0;
-                        embedding.positions.token_count = embedding.ids.size();
-                        for (auto region : layout.rope_layout.images) {
-                            if (region.begin >= offset) {
-                                region.begin -= offset;
-                                embedding.positions.images.push_back(region);
-                            }
-                        }
-                        embedding.values     = Rope::embed_nd(embedding.ids, 1, 10000.f, config.axes_dim, embedding.layout, &embedding.frequencies);
-                        auto values          = finish_rope_pe(std::move(embedding));
-                        const int64_t tokens = static_cast<int64_t>(layout.positions.size()) - (cached ? layout.prefix_length : 0);
-                        return sd::Tensor<float>({2, 2, config.head_dim / 2, tokens}, std::move(values));
-                    }));
+                    auto pe    = make_input(rope_pe(layout, cached));
                     std::vector<ggml_tensor*> masks, ref_inputs;
                     for (const auto& mask : mask_data) {
                         masks.push_back(mask.empty() ? nullptr : make_input(mask));
@@ -595,6 +633,7 @@ namespace Qwen {
                     LOG_WARN("Qwen Image 2.1: incomplete prefix cache; disabling it for this sampling run");
                 } else {
                     LOG_DEBUG("Qwen Image 2.1: cached prefix %" PRIu64 " (%" PRId64 " tokens, %s)", extra->prefix_id, layout.prefix_length, ggml_type_name(cache.type));
+                    prefix_cache_stored(cache);
                 }
             }
             return result;
