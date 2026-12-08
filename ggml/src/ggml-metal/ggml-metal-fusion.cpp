@@ -1546,6 +1546,15 @@ static const std::vector<ggml_op> ops_topk_moe_norm_scale = {
     GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
     GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE
 };
+// the same with the ids appended a column of extra ids (CONCAT along the slots), as build_moe_ffn's extra ids do
+static const std::vector<ggml_op> ops_topk_moe_norm_cat = {
+    GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
+    GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_CONCAT
+};
+static const std::vector<ggml_op> ops_topk_moe_norm_scale_cat = {
+    GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
+    GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE, GGML_OP_CONCAT
+};
 static const std::vector<ggml_op> ops_topk_moe_norm_bias = {
     GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS,
     GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_SCALE, GGML_OP_DIV, GGML_OP_RESHAPE
@@ -1611,7 +1620,10 @@ static bool ggml_metal_fusion_check_topk_moe(
     GGML_ASSERT(fusion->ops.size() >= 3);
     GGML_UNUSED(nodes);
 
-    const int n_ops = (int) fusion->ops.size();
+    // a trailing CONCAT appends the extra ids to the selected ones; the routing pattern is the nodes before it
+    const bool with_cat = fusion->ops.back() == GGML_OP_CONCAT;
+
+    const int n_ops = (int) fusion->ops.size() - (with_cat ? 1 : 0);
 
     bool with_norm = false;
     for (int j = 0; j < n_ops; ++j) {
@@ -1640,7 +1652,7 @@ static bool ggml_metal_fusion_check_topk_moe(
     }
 
     const int raw_count = raw_end - raw_start + 1;
-    if (raw_count != (int) ops_all.size()) {
+    if (raw_count + (with_cat ? 1 : 0) != (int) ops_all.size()) {
         return false;
     }
 
@@ -1775,13 +1787,32 @@ static bool ggml_metal_fusion_check_topk_moe(
         return false;
     }
 
-    const int outputs[2] = { raw_start + ids_off, raw_end };
-    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, 2)) {
+    // the concat follows the routing directly: [ids | extra] along the slots, with one I32 extra id per row
+    const ggml_tensor * cat = nullptr;
+    if (with_cat) {
+        if (node_idxs[idx + n_ops] != raw_end + 1) {
+            return false;
+        }
+        cat = gf->nodes[raw_end + 1];
+        const ggml_tensor * extra = cat->src[1];
+        if (cat->op != GGML_OP_CONCAT || cat->src[0] != ids || ggml_get_op_params_i32(cat, 0) != 0 ||
+            cat->type != GGML_TYPE_I32 || !ggml_is_contiguous(cat) ||
+            cat->ne[0] != n_expert_used + 1 || cat->ne[1] != n_tokens || cat->ne[2] != 1 || cat->ne[3] != 1 ||
+            extra == nullptr || extra->type != GGML_TYPE_I32 || !ggml_is_contiguous(extra) ||
+            extra->ne[0] != 1 || extra->ne[1] != n_tokens || extra->ne[2] != 1 || extra->ne[3] != 1) {
+            return false;
+        }
+        raw_idxs[raw_count] = raw_end + 1;
+    }
+
+    // the ids are an output, or internal when the concat consumes them
+    const int outputs[2] = { with_cat ? raw_end + 1 : raw_start + ids_off, raw_end };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count + (with_cat ? 1 : 0), ops_all.data(), outputs, 2)) {
         return false;
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        if (!logits->data || !out->data || !ids->data) {
+        if (!logits->data || !out->data || !ids->data || (cat && (!cat->data || !cat->src[1]->data))) {
             return false;
         }
     }
@@ -1861,7 +1892,11 @@ static bool ggml_metal_fusion_match_moe_reduce(
         return false;
     }
 
-    if (!ggml_is_contiguous(experts) || !ggml_is_contiguous(weights) || !ggml_is_contiguous(dst)) {
+    // the expert outputs of a token are contiguous; the tokens may be further apart (a slot after them that the sum leaves
+    // out, such as the shared expert slot of build_moe_ffn's extra ids)
+    if (experts->nb[0] != sizeof(float) || experts->nb[1] != n_embd*sizeof(float) ||
+        experts->nb[2] < n_expert_used*experts->nb[1] || experts->nb[2] % sizeof(float) != 0 ||
+        !ggml_is_contiguous(weights) || !ggml_is_contiguous(dst)) {
         return false;
     }
 
@@ -3483,6 +3518,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_scale,               {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm,                {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_scale,          {1}, true, ggml_metal_fusion_check_topk_moe },
+    // the weights (the DIV, or the SCALE) are an output too: the concat ends these
+    { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_cat,            {1, 5}, true, ggml_metal_fusion_check_topk_moe },
+    { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_scale_cat,      {1, 6}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_bias,           {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_norm_scale_bias,     {1}, true, ggml_metal_fusion_check_topk_moe },
     { GGML_METAL_FUSION_TOPK_MOE, ops_topk_moe_sp,                  {3}, true, ggml_metal_fusion_check_topk_moe },

@@ -14828,8 +14828,11 @@ struct test_topk_moe : public test_case {
     ggml_tensor * logits {};
     ggml_tensor * exp_probs_b {};
     const bool norm_bias;
+    const bool with_cat; // the selected ids get a column of extra ids appended (build_moe_ffn's extra ids)
     ggml_tensor * weights {};
     ggml_tensor * selected_experts {};
+    ggml_tensor * extra_ids {};
+    ggml_tensor * ids_cat {};
 
     test_topk_moe(std::array<int64_t, 4> ne              = { 10, 5, 1, 1 },
                   int                    n_expert_used   = 1,
@@ -14838,7 +14841,8 @@ struct test_topk_moe : public test_case {
                   MoeGatingFunc          gating_func     = GATING_FUNC_SOFTMAX,
                   float                  scale_w         = 0.0f,
                   int                    n_expert_groups = 1,
-                  bool                   norm_bias       = false) :
+                  bool                   norm_bias       = false,
+                  bool                   with_cat        = false) :
         ne(ne),
         n_expert_used(n_expert_used),
         with_norm(with_norm),
@@ -14846,14 +14850,18 @@ struct test_topk_moe : public test_case {
         gating_func(gating_func),
         scale_w(scale_w),
         n_expert_groups(n_expert_groups),
-        norm_bias(norm_bias) {
+        norm_bias(norm_bias),
+        with_cat(with_cat) {
         GGML_ASSERT(n_expert_used <= ne[0]);
         GGML_ASSERT(ne[0] % n_expert_groups == 0);
         GGML_ASSERT(n_expert_used <= ne[0] / n_expert_groups);
         GGML_ASSERT(!norm_bias || with_norm);
     }
 
-    std::string vars() override { return VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups); }
+    std::string vars() override {
+        return VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups) +
+            (with_cat ? ",with_cat=1" : "");
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -14946,9 +14954,17 @@ struct test_topk_moe : public test_case {
         }
         ggml_backend_tensor_set(logits, x.data(), 0, ggml_nbytes(logits));
 
+        if (extra_ids) {
+            std::vector<int32_t> ids(ggml_nelements(extra_ids));
+            for (size_t i = 0; i < ids.size(); ++i) {
+                ids[i] = (int32_t) (1000 + 7*i);
+            }
+            ggml_backend_tensor_set(extra_ids, ids.data(), 0, ggml_nbytes(extra_ids));
+        }
+
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             const ggml_tensor * src = t->view_src ? t->view_src : t;
-            if (src != logits && src != exp_probs_b) {
+            if (src != logits && src != exp_probs_b && src != extra_ids) {
                 init_tensor_uniform(t);
             }
         }
@@ -15025,10 +15041,22 @@ struct test_topk_moe : public test_case {
         }
 
         ggml_set_name(weights, "weights");
+
+        extra_ids = nullptr;
+        ids_cat   = nullptr;
+        if (with_cat) {
+            // the concat right after the routing nodes, as build_moe_ffn orders it
+            ggml_build_forward_expand(gf, weights);
+            extra_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_tokens);
+            ggml_set_name(extra_ids, "extra_ids");
+            ids_cat = ggml_concat(ctx, selected_experts, extra_ids, 0);
+            ggml_set_name(ids_cat, "ids_cat");
+            ggml_build_forward_expand(gf, ids_cat);
+        }
         return weights;
     }
     // Verify two outputs
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { ids_cat ? ids_cat : selected_experts, weights }; }
 
     // the Metal label of the biased sigmoid routing with a unit-scale sum bias and a weight scale (Inkling 2)
     static constexpr const char * sigmoid_fusion_label = "UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+SCALE+DIV+SCALE";
@@ -15067,16 +15095,23 @@ struct test_moe_reduce : public test_case {
     const bool unaligned_experts;
     const bool with_expert_scale;
     const bool interleaved_views_adds;
+    const bool extra_slot; // the experts are the first slots of a tensor with one more slot per token (a shared expert slot)
+    const int64_t shexp_k; // > 0: the extra slot is a shared expert gated by sigmoid(w . x) over shexp_k inputs, added to the sum
 
     test_moe_reduce(
             int64_t n_embd, int64_t n_expert_used, int64_t n_tokens,
-            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false) :
+            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false,
+            bool extra_slot = false, int64_t shexp_k = 0) :
         n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens),
         unaligned_experts(unaligned_experts), with_expert_scale(with_expert_scale),
-        interleaved_views_adds(interleaved_views_adds) {}
+        interleaved_views_adds(interleaved_views_adds), extra_slot(extra_slot || shexp_k > 0), shexp_k(shexp_k) {}
+
+    // the shared expert's gate is a MUL_MAT, which a backend may run on rounded inputs, as for MUL_MAT
+    double max_nmse_err() override { return shexp_k > 0 ? 5e-4 : 1e-7; }
 
     std::string vars() override {
-        return VARS_TO_STR6(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds);
+        return VARS_TO_STR8(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds,
+                extra_slot, shexp_k);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -15088,7 +15123,13 @@ struct test_moe_reduce : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * experts;
-        if (unaligned_experts) {
+        ggml_tensor * sh = nullptr;
+        if (extra_slot) {
+            ggml_tensor * storage = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert_used + 1, n_tokens);
+            ggml_set_name(storage, "experts_storage");
+            experts = ggml_view_3d(ctx, storage, n_embd, n_expert_used, n_tokens, storage->nb[1], storage->nb[2], 0);
+            sh      = ggml_view_2d(ctx, storage, n_embd, n_tokens, storage->nb[2], n_expert_used*storage->nb[1]);
+        } else if (unaligned_experts) {
             ggml_tensor * storage = ggml_new_tensor_1d(
                 ctx, GGML_TYPE_F32, n_embd * n_expert_used * n_tokens + 1);
             ggml_set_name(storage, "experts_storage");
@@ -15129,6 +15170,18 @@ struct test_moe_reduce : public test_case {
             }
         }
         ggml_set_name(out, "moe_reduce");
+
+        if (shexp_k > 0) {
+            // the gated shared expert slot, as qwen4exp adds it (SHEXP_GATE after MOE_REDUCE)
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, shexp_k);
+            ggml_set_name(w, "w_shexp");
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, shexp_k, n_tokens);
+            ggml_set_name(x, "x_shexp");
+
+            ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
+            out = ggml_add(ctx, out, ggml_mul(ctx, sh, g));
+            ggml_set_name(out, "moe_reduce_shexp");
+        }
         return out;
     }
 };
@@ -24361,6 +24414,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_topk_moe({32, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({40, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({71, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
+                    if (with_norm && !bias_probs && gate == GATING_FUNC_SOFTMAX) {
+                        test_cases.emplace_back(new test_topk_moe({256, 22, 1, 1}, 8, true, false, gate, scale_w, 1, false, true));
+                        test_cases.emplace_back(new test_topk_moe({40,   5, 1, 1}, 4, true, false, gate, scale_w, 1, false, true));
+                    }
                     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 128, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({129, 1, 1, 1}, 128, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({160, 4, 1, 1}, 160, with_norm, bias_probs, gate, scale_w));
@@ -24413,6 +24470,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 1,   false, false, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 37,  false, false, false, true));
+    test_cases.emplace_back(new test_moe_reduce(64,   3, 5,   false, false, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 1,   false, false, false, true, 2048));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 9,   false, false, false, true, 2048));
+    test_cases.emplace_back(new test_moe_reduce(64,   3, 5,   false, false, false, true, 256));
 
     // CONCAT + SSM_CONV + SILU with the conv-state copies (Vulkan direct conv). n_t below 8 stays on the concat
     // path; ragged channels (130) and token tiles (32 per workgroup); two sequences; 1 and 4 rollback slots.

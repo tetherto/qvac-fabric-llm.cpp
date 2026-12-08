@@ -9833,8 +9833,10 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         if (node->op == GGML_OP_SUM_ROWS) { sum_rows = node; sum_rows_pos = j; }
     }
 
+    // with a trailing CONCAT(ids, extra) the ids go into the concat, with the extra id after them
+    ggml_tensor * cat     = ctx->node(idx + n_fuse - 1)->op == GGML_OP_CONCAT ? ctx->node(idx + n_fuse - 1) : nullptr;
     ggml_tensor * ids     = get_rows->src[1];
-    ggml_tensor * weights = ctx->node(idx + n_fuse - 1);
+    ggml_tensor * weights = ctx->node(idx + n_fuse - (cat ? 2 : 1));
 
     const bool with_norm  = sum_rows != nullptr;
     const bool with_scale = weights->op == GGML_OP_SCALE;
@@ -9862,21 +9864,22 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     ggml_metal_kargs_topk_moe args = {
         /*.ne01      =*/ (int32_t) n_tokens,
         /*.nb01      =*/ logits->nb[1],
-        /*.nb1_ids   =*/ ids->nb[1],
+        /*.nb1_ids   =*/ cat ? cat->nb[1] : ids->nb[1],
         /*.clamp =*/ clamp,
         /*.bias  =*/ bias,
         /*.scale =*/ scale,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_topk_moe(lib, (int32_t) n_expert, (int32_t) n_expert_used,
-            with_norm, gating, prob_bias != nullptr);
+            with_norm, gating, prob_bias != nullptr, cat != nullptr);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(logits),  1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),     3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cat ? cat : ids), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(prob_bias ? prob_bias : logits), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cat ? cat->src[1] : logits), 5);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, 32, 1, 1);
 
@@ -9905,12 +9908,59 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * weights = mul->src[1];
     ggml_tensor * dst     = ctx->node(idx + n_fuse - 1);
 
+    // a SHEXP_GATE right after that adds the gated shared expert to this sum, and nothing else reads the sum: one kernel for
+    // both (the shared expert slot of build_moe_ffn's extra ids leaves exactly this). GGML_METAL_MOE_SHEXP_MERGE=0 turns it off
+    static const bool merge_env = getenv("GGML_METAL_MOE_SHEXP_MERGE") == nullptr || atoi(getenv("GGML_METAL_MOE_SHEXP_MERGE")) != 0;
+
+    const ggml_metal_fusion * fusion_sh = nullptr;
+    const ggml_tensor * sh_mm  = nullptr;
+    const ggml_tensor * sh     = nullptr;
+    const ggml_tensor * sh_add = nullptr;
+    int n_sh = 0;
+    if (merge_env && idx + n_fuse < ctx->n_nodes() &&
+            ggml_node_get_use_count(ctx->graph(), ctx->graph_idx(idx + n_fuse - 1)) == 1) {
+        int n2 = 1;
+        const ggml_metal_fusion * f2 = ctx->can_fuse(idx + n_fuse, GGML_METAL_FUSION_FULL, &n2);
+        if (f2 && ggml_metal_fusion_get_id(f2) == GGML_METAL_FUSION_SHEXP_GATE && n2 == 4) {
+            const ggml_tensor * mm2  = ctx->node(idx + n_fuse);
+            const ggml_tensor * sig2 = ctx->node(idx + n_fuse + 1);
+            const ggml_tensor * mul2 = ctx->node(idx + n_fuse + 2);
+            const ggml_tensor * add2 = ctx->node(idx + n_fuse + 3);
+
+            const ggml_tensor * moe2 = add2->src[0] == mul2 ? add2->src[1] : add2->src[0];
+            const ggml_tensor * sh2  = mul2->src[0] == sig2 ? mul2->src[1] : mul2->src[0];
+
+            // the sum is read as moe; the output rows and the shared expert rows are the sum's columns
+            if (moe2 == dst && add2->ne[0] == dst->ne[0] && add2->ne[1] == dst->ne[1] && ggml_is_contiguous(add2)) {
+                fusion_sh = f2;
+                sh_mm     = mm2;
+                sh        = sh2;
+                sh_add    = add2;
+                n_sh      = n2;
+            }
+        }
+    }
+
+    if (n_sh > 0) {
+        // the gate's nodes join the work in flight check of the sum's
+        for (int i = 0; i < n_sh; ++i) {
+            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + n_fuse + i))) {
+                ggml_metal_op_concurrency_reset(ctx);
+                break;
+            }
+        }
+    }
+
     ggml_metal_kargs_moe_reduce args = {
         /*.ne00 =*/ (int32_t) experts->ne[0],
         /*.ne02 =*/ (int32_t) experts->ne[2],
+        /*.nb02 =*/ experts->nb[2],
+        /*.K    =*/ n_sh ? (int32_t) sh_mm->src[0]->ne[0] : 0,
+        /*.nbx1 =*/ n_sh ? sh_mm->src[1]->nb[1] : 0,
+        /*.nbs1 =*/ n_sh ? sh->nb[1] : 0,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_moe_reduce(lib, (int32_t) experts->ne[1]);
+    auto pipeline = ggml_metal_library_get_pipeline_moe_reduce(lib, (int32_t) experts->ne[1], n_sh > 0);
 
     const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
     const int n_col_tiles = (args.ne00 + nth - 1) / nth;
@@ -9919,17 +9969,24 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(experts), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),     3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(n_sh ? sh_add : dst), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(n_sh ? sh_mm->src[0] : experts), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(n_sh ? sh_mm->src[1] : experts), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(n_sh ? sh : experts), 6);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) args.ne02, (uint32_t) n_col_tiles, 1, nth, 1, 1);
 
     ctx->count_fusions(fusion);
-
-    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
-        GGML_LOG_DEBUG("%s: fuse: MOE_REDUCE\n", __func__);
+    if (fusion_sh) {
+        ctx->count_fusions(fusion_sh);
     }
 
-    return n_fuse;
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: MOE_REDUCE%s\n", __func__, n_sh ? " + SHEXP_GATE" : "");
+    }
+
+    return n_fuse + n_sh;
 }
 
 int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {

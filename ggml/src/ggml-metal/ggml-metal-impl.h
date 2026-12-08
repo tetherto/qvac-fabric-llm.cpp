@@ -1887,8 +1887,12 @@ typedef struct {
 } ggml_metal_kargs_topk_moe;
 
 typedef struct {
-    int32_t ne00; // n_embd
-    int32_t ne02; // n_tokens
+    int32_t  ne00; // n_embd
+    int32_t  ne02; // n_tokens
+    uint64_t nb02; // bytes between the tokens of the expert outputs (more than their slots when a slot after them is left out)
+    int32_t  K;    // with the shared expert (FC_moe_reduce_shexp): the inputs of its gate
+    uint64_t nbx1; // the gate input's row stride
+    uint64_t nbs1; // the shared expert output's row stride
 } ggml_metal_kargs_moe_reduce;
 
 typedef struct {
