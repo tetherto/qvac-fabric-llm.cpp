@@ -1551,10 +1551,8 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
-#ifdef GGML_CUDA_H3_FLASH_ATTN
     void * h3_flash_workspace = nullptr;
     size_t h3_flash_workspace_size = 0;
-#endif
     uint64_t mlp_fusion_count = 0;
     uint64_t nvrtc_fusion_count = 0; // generated kernels launched by the NVRTC fusion pass
 
@@ -1598,6 +1596,15 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle(bool allow_oom = false) {
         GGML_UNUSED(allow_oom);
         if (cublas_handles[device][curr_stream_no] == nullptr) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (allow_oom) {
+                cudaStreamCaptureStatus capture_status;
+                CUDA_CHECK(cudaStreamIsCapturing(stream(), &capture_status));
+                if (capture_status != cudaStreamCaptureStatusNone) {
+                    return nullptr;
+                }
+            }
+#endif
             ggml_cuda_set_device(device);
             const auto created = cublasCreate(&cublas_handles[device][curr_stream_no]);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
