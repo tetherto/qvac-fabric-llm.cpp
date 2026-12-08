@@ -16,8 +16,8 @@ if (LLAMA_COREML OR LLAMA_COREML_FFN)
 endif()
 
 ### llama.cpp version
-set(LLAMA_VERSION_MAJOR 0)
-set(LLAMA_VERSION_MINOR 8)
+set(LLAMA_VERSION_MAJOR 1)
+set(LLAMA_VERSION_MINOR 0)
 set(LLAMA_VERSION_PATCH 0)
 set(LLAMA_VERSION_BASE "${LLAMA_VERSION_MAJOR}.${LLAMA_VERSION_MINOR}.${LLAMA_VERSION_PATCH}")
 
@@ -63,7 +63,9 @@ endif()
 
 option(LLAMA_USE_SYSTEM_GGML "Use system libggml" OFF)
 option(BUILD_LLAMA "Build, install LLAMA package artifacts as well." ON)
+option(FABRIC_BUILD_DIFFUSION "fabric: build the diffusion engine against Fabric ggml" OFF)
 option(FABRIC_BUILD_SPEECH "fabric: build the speech engines (engines/speech/) against the in-tree ggml" OFF)
+option(FABRIC_BUILD_TRANSLATION "fabric: build the translation engines (engines/translation/) against the shared ggml" OFF)
 set(FABRIC_SPEECH_COREML_OPTIONS WHISPER_COREML PARAKEET_COREML TTS_CPP_COREML AUDIOGEN_COREML AUDIOGEN_MINIMAX_COREML)
 
 function(fabric_speech_coreml_requested result)
@@ -84,6 +86,9 @@ macro(fabric_enable_objc_before_ggml_for_speech_coreml)
 endmacro()
 
 fabric_enable_objc_before_ggml_for_speech_coreml()
+if (APPLE AND FABRIC_BUILD_DIFFUSION AND SD_COREML)
+    enable_language(OBJC OBJCXX)
+endif()
 
 option(LLAMA_WASM_MEM64 "llama: use 64-bit memory in WASM builds" ON)
 
@@ -262,8 +267,18 @@ endif()
 if (NOT TARGET ggml AND NOT LLAMA_USE_SYSTEM_GGML)
     set(GGML_BUILD_NUMBER ${LLAMA_BUILD_NUMBER})
     set(GGML_BUILD_COMMIT ${LLAMA_BUILD_COMMIT})
+    if (FABRIC_BUILD_DIFFUSION AND NOT DEFINED GGML_MAX_NAME)
+        set(GGML_MAX_NAME 160)
+    endif()
     add_subdirectory(ggml)
     # ... otherwise assume ggml is added by a parent CMakeLists.txt
+endif()
+
+if (FABRIC_BUILD_DIFFUSION)
+    if (SD_BUILD_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/diffusion)
 endif()
 
 if (FABRIC_BUILD_SPEECH)
@@ -271,6 +286,13 @@ if (FABRIC_BUILD_SPEECH)
         enable_testing()
     endif()
     add_subdirectory(engines/speech)
+endif()
+
+if (FABRIC_BUILD_TRANSLATION)
+    if (LLAMA_BUILD_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/translation)
 endif()
 
 #
@@ -500,6 +522,10 @@ if (LLAMA_COREML_FFN)
     string(APPEND LLAMA_PC_LIBS_PRIVATE " -framework Metal")
 endif()
 
+set(LLAMA_PC_GGML_LIBS "-lggml -lggml-base")
+if (GGML_BACKEND_DL)
+    set(LLAMA_PC_GGML_LIBS "-lqvac-ggml-1 -lqvac-ggml-base-1")
+endif()
 configure_file(cmake/llama.pc.in
         "${CMAKE_CURRENT_BINARY_DIR}/llama.pc"
         @ONLY)

@@ -305,7 +305,7 @@ static __global__ void flash_attn_ext_vec(
             for (int j = 0; j < ncols; ++j) {
                 float sum;
                 if constexpr (use_rows) {
-                    const int row = __shfl_sync(0xFFFFFFFF, row_lane, i_KQ % WARP_SIZE, WARP_SIZE);
+                    const int row = ggml_cuda_shfl(row_lane, i_KQ % WARP_SIZE, WARP_SIZE);
                     sum = vec_dot_KQ(K_head + int64_t(row)*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
                 } else {
                     sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
@@ -332,7 +332,7 @@ static __global__ void flash_attn_ext_vec(
         for (int j = 0; j < ncols; ++j) {
 #pragma unroll
             for (int offset = nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
-                KQ_max_new[j] = fmaxf(KQ_max_new[j], __shfl_xor_sync(0xFFFFFFFF, KQ_max_new[j], offset, WARP_SIZE));
+                KQ_max_new[j] = fmaxf(KQ_max_new[j], ggml_cuda_shfl_xor(KQ_max_new[j], offset, WARP_SIZE));
             }
             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
             KQ_max[j] = KQ_max_new[j];
@@ -363,7 +363,7 @@ static __global__ void flash_attn_ext_vec(
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
             const char * V_k;
             if constexpr (use_rows) {
-                V_k = V_head + int64_t(__shfl_sync(0xFFFFFFFF, row_lane, k % WARP_SIZE, WARP_SIZE))*nb21;
+                V_k = V_head + int64_t(ggml_cuda_shfl(row_lane, k % WARP_SIZE, WARP_SIZE))*nb21;
             } else {
                 V_k = V + k*nb21;
             }

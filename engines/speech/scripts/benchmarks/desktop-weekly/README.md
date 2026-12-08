@@ -1,7 +1,7 @@
 # Weekly desktop benchmark on the shared Tailscale machines
 
 `weekly.sh` benchmarks the speech engines every Sunday evening on the team's shared machines, without any
-developer laptop in the loop: cron on each machine builds the current engine head, with the ggml commit that head pins (the ggml of qvac-fabric-llm.cpp), for every backend the
+developer laptop in the loop: cron on each machine checks out the branch head of qvac-fabric-llm.cpp and builds its speech engines (`engines/speech`) with the `ggml/` of that same commit, for every backend the
 machine has, provisions the pinned models, runs the matrix in `families.json` through
 `scripts/benchmarks/run-family.sh`, and writes a Markdown report with the numbers, the memory peaks, the exact
 machine and toolchain versions and the sha256 of every model file. The results everyone reads are the
@@ -69,7 +69,8 @@ and the TTS intelligibility WER (pinned Whisper tiny on CPU); music rows report 
 at seed 42. A family with its own input names it in `scenario` (`abcba`); the report keeps every input in its own chart.
 A provision entry with `as` links the file into the family directory under another name (CosyVoice3 requires
 `voice.gguf` even when cloning). Memory is the peak RSS from
-`/usr/bin/time` and, on NVIDIA backends, the rise of `nvidia-smi` memory.used over the run.
+`/usr/bin/time`, the process lifetime peak physical footprint when macOS `time -l` reports it, and the
+rise of `nvidia-smi` memory.used on NVIDIA backends. Interpret peak RSS and peak physical footprint independently.
 
 Next to the weekly rows the dashboards and task pages show two copied sets, never mixed with the weekly charts: the
 campaign rows of `comparisons.json` (ratios from the October 2026 report) and the report rows of `report-rows.json`,
@@ -132,8 +133,9 @@ Everything lives under `BENCH_HOME` (`~/speech-bench` by default):
 ```
 tools/                 this directory, copied by install.sh
 config.env             per-machine settings (see config.example.env)
-src/speech, src/ggml   shallow checkouts of the engine and ggml branches; the engine sources are src/speech/engines/speech
-builds/<backend>/      ggml, ggml-install and speech build trees, plus BUILT with the commit pair they came from
+src/speech             shallow checkout of qvac-fabric-llm.cpp: the engine sources are src/speech/engines/speech, ggml is src/speech/ggml
+src/ggml               only with GGML_PIN or GGML_BRANCH: the checkout of that other ggml
+builds/<backend>/      ggml, ggml-install and speech build trees, plus BUILT with the commits they came from
 registry-client/       the npm registry client, private to this account
 venv/                  python venv with gguf and numpy for the requantized cut, private to this account
 models/store/          one copy of every model file, with .sha256 and .source sidecars
@@ -227,10 +229,11 @@ report still goes out.
   every model file with its size, sha256 and origin (registry key, HuggingFace URL, repo fixture or derived cut).
 - **Results on &lt;backend&gt;** has one row per family: status (`ok (under load)` for a cell that started on a busy
   machine, see below), wall median with its min and max, speed (seconds of audio per second of wall clock), peak RSS,
-  GPU memory rise and peak, quality, the backend the driver observed in the logs, and the iteration count.
+  peak physical footprint, GPU memory rise and peak, quality, the backend the driver observed in the logs,
+  and the iteration count.
 - **Speed across backends** is the same matrix transposed for a quick look.
-- **Changes** compares every ok cell with the previous finished run: wall median and peak RSS moves over 5%, and
-  whether the engine, ggml or model pins changed in between. A slower cell with unchanged pins usually means
+- **Changes** compares every ok cell with the previous finished run. It records changes over 5% in wall
+  median, peak RSS or peak physical footprint, along with changes to engine, ggml or model pins. A slower cell with unchanged pins usually means
   another user loaded the machine, which the under-load flag confirms when that load was there as the cell started;
   a changed pin points at a commit or a model cut.
 - **Problems** lists build failures, timeouts, every non-ok cell with the driver's note, and every cell measured
