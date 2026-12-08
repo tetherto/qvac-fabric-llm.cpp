@@ -23,4 +23,6 @@ GGML_BACKEND_API int ggml_vk_with_cover_test_device(int (*test)(const ggml_vk_co
 // Order a graph on the same test device without consulting the process-wide HC_ACT switch.
 GGML_BACKEND_API void ggml_vk_test_order_graph(ggml_cgraph * graph, bool hc_act, struct ggml_backend_graph_optimize_params * params);
 GGML_BACKEND_API bool ggml_vk_test_indexer_fast_shape(const ggml_tensor * node);
+// Report a structural pair and whether the production size policy would enable it (no buffer/device checks).
+GGML_BACKEND_API bool ggml_vk_test_select_mask(const ggml_cgraph * graph, int i, bool * profitable);
 }

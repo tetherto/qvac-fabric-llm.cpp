@@ -211,7 +211,7 @@ static void usage(char ** argv) {
     LOG("  --qwen4-capture          Check Qwen4 layer features with fixed weights (CPU only)\n");
 #ifdef LLAMA_TEST_VK_QWEN4_ORDER
     LOG("  --vk-qwen4-order <module>  Check Vulkan ordering on one-token Qwen4 decode graphs (no GPU)\n");
-    LOG("  --vk-qwen4-indexer <module>  Check Vulkan indexer eligibility on Qwen4 mask graphs (no GPU)\n");
+    LOG("  --vk-qwen4-indexer <module>  Check Vulkan indexer and selection-mask eligibility at depth (no GPU)\n");
 #endif
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n");
@@ -4080,8 +4080,9 @@ static int test_qwen4_indexer_graphs(const char * module) {
     set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
     set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
     set_env_var("LLAMA_QSA_FORCE_INDEXER", nullptr);
-    auto model = qwen4_order_model(4); // one real QSA layer, H=4 D=128, no weight allocation
-    GGML_ASSERT(model);
+    set_env_var("GGML_VK_FUSE_SELECT_MASK", "1");
+    auto model = qwen4_order_model(40); // ten QSA layers, H=4 D=128
+    GGML_ASSERT(model && model->no_alloc());
     auto cp = llama_context_default_params();
     cp.n_ctx = 36864; // the cases below end at 35986 live cells
     cp.n_batch = cp.n_ubatch = 2048;
@@ -4109,6 +4110,7 @@ static int test_qwen4_indexer_graphs(const char * module) {
         GGML_ASSERT(!hyb->can_skip_kpool_indexer());
         printf("QSA live cells=%d padded KV=%u padded pools=%u N=%d\n", next_pos,
                 hyb->get_attn()->get_n_kv(), hyb->get_n_kpool(), n);
+        // Split only: the optimizer and both shape predicates need tensor headers, not activations.
         auto * graph = ctx->graph_reserve(n, 1, 1, mctx.get(), true);
         GGML_ASSERT(graph);
         status |= test_vk_qwen4_indexer_shape(graph, n, expect_fast, module);

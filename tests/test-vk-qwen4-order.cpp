@@ -189,46 +189,10 @@ int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module) {
 #endif
 }
 
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module);
-
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module) {
-#ifdef GGML_BACKEND_DL
-    dl_handle_ptr handle { dl_load_library(module) };
-    auto shape = handle ? reinterpret_cast<decltype(&ggml_vk_test_indexer_fast_shape)>(
-            dl_get_sym(handle.get(), "ggml_vk_test_indexer_fast_shape")) : nullptr;
-    if (!shape) {
-        std::fprintf(stderr, "cannot load indexer shape test hook from %s: %s\n", module, dl_error());
-        return 1;
-    }
-#else
-    GGML_UNUSED(module);
-    auto shape = ggml_vk_test_indexer_fast_shape;
-#endif
-    const ggml_tensor * score = nullptr;
-    const ggml_tensor * select = nullptr;
-    const int n_nodes = ggml_graph_n_nodes(graph);
-    for (int i = 0; i < n_nodes; ++i) {
-        const auto * node = ggml_graph_node(graph, i);
-        if (node->op == GGML_OP_LIGHTNING_INDEXER) {
-            GGML_ASSERT(!score); // four-layer fixture has exactly one QSA layer
-            score = node;
-        } else if (node->op == GGML_OP_TOP_K_MASK) {
-            GGML_ASSERT(!select);
-            select = node;
-        }
-    }
-    if (!score || !select || select->src[2] != score || select->src[1]->op != GGML_OP_TOP_K ||
-            select->src[1]->src[0] != score || score->src[4]) {
-        std::fprintf(stderr, "N=%d: expected plain LIGHTNING_INDEXER -> TOP_K -> TOP_K_MASK\n", n);
-        return 1;
-    }
+static bool check_indexer_shape(const ggml_tensor * score, int n, bool expect_fast, bool first,
+                                decltype(&ggml_vk_test_indexer_fast_shape) shape) {
     const auto * q = score->src[0];
     const auto * k = score->src[1];
-    print_layout("q", q);
-    print_layout("k", k);
-    print_layout("weights", score->src[2]);
-    print_layout("mask", score->src[3]);
-    print_layout("dst", score);
     const bool model_qk = q->ne[0] == 128 && q->ne[1] == 4 && k->type == GGML_TYPE_F32;
     const bool n_tile = q->ne[2] >= 64 && q->ne[2] % 32 == 0;
     const bool p_tile = k->ne[2] % 64 == 0;
@@ -237,9 +201,81 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, co
     const bool eligible = shape(score);
     const bool gathered = k->op == GGML_OP_RESHAPE && k->src[0]->op == GGML_OP_GET_ROWS;
     const bool pass = gathered && model_qk && q->ne[2] == n && eligible == expect_fast;
+    if (!first && pass) {
+        return true;
+    }
+    std::printf("  %s\n", ggml_get_name(score));
+    print_layout("q", q);
+    print_layout("k", k);
+    print_layout("weights", score->src[2]);
+    print_layout("mask", score->src[3]);
+    print_layout("dst", score);
     std::printf("  K via GET_ROWS=%d; W46 static=%s (plain=1 F32K/D128/H4=%d N_tile=%d P_tile=%d strides16=%d); "
                 "W46 absolute Q/K binding offsets=unknown; device/pipeline=unknown; fast_shape=%d expected=%d: %s\n",
             gathered, w46_static ? "pass" : "fail", model_qk, n_tile, p_tile, stride16, eligible, expect_fast,
             pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module);
+
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module) {
+#ifdef GGML_BACKEND_DL
+    dl_handle_ptr handle { dl_load_library(module) };
+    if (!handle) {
+        std::fprintf(stderr, "cannot load test module %s: %s\n", module, dl_error());
+        return 1;
+    }
+    auto shape = reinterpret_cast<decltype(&ggml_vk_test_indexer_fast_shape)>(
+            dl_get_sym(handle.get(), "ggml_vk_test_indexer_fast_shape"));
+    auto order = reinterpret_cast<order_fn>(dl_get_sym(handle.get(), "ggml_vk_test_order_graph"));
+    auto select_mask = reinterpret_cast<decltype(&ggml_vk_test_select_mask)>(
+            dl_get_sym(handle.get(), "ggml_vk_test_select_mask"));
+    if (!shape || !order || !select_mask) {
+        std::fprintf(stderr, "missing indexer, ordering, or select-mask test hook in %s\n", module);
+        return 1;
+    }
+#else
+    GGML_UNUSED(module);
+    auto shape = ggml_vk_test_indexer_fast_shape;
+    auto order = ggml_vk_test_order_graph;
+    auto select_mask = ggml_vk_test_select_mask;
+#endif
+    // Apply the production graph ordering before testing adjacency. Nothing is allocated or executed.
+    ggml_backend_graph_optimize_params params { [](void *, ggml_tensor * t, ggml_tensor * until) {
+        GGML_ASSERT(t && until);
+    }, nullptr };
+    order(graph, true, &params);
+
+    constexpr int layers = 10;
+    int indexers = 0, masks = 0, matched = 0, enabled_by_size = 0;
+    bool shapes_ok = true;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const auto * node = ggml_graph_node(graph, i);
+        indexers += node->op == GGML_OP_LIGHTNING_INDEXER;
+        if (node->op != GGML_OP_TOP_K_MASK) {
+            continue;
+        }
+        const auto * score = node->src[2];
+        const auto * top_k = node->src[1];
+        if (!score || score->op != GGML_OP_LIGHTNING_INDEXER || score->src[4] ||
+            top_k->op != GGML_OP_TOP_K || top_k->src[0] != score) {
+            std::fprintf(stderr, "N=%d %s: expected plain LIGHTNING_INDEXER -> TOP_K -> TOP_K_MASK\n", n, ggml_get_name(node));
+            return 1;
+        }
+        shapes_ok &= check_indexer_shape(score, n, expect_fast, masks == 0, shape);
+        ++masks;
+        bool profitable = false;
+        if (i > 0 && select_mask(graph, i - 1, &profitable)) {
+            ++matched;
+            enabled_by_size += profitable;
+        } else {
+            print_range("unmatched TOP_K_MASK after Vulkan ordering", ggml_graph_nodes(graph), std::max(0, i - 2), i);
+        }
+    }
+    const int expected_by_size = n >= 512 ? layers : 0;
+    const bool pass = shapes_ok && indexers == layers && masks == layers && matched == layers && enabled_by_size == expected_by_size;
+    std::printf("N=%d indexers=%d masks=%d select-mask pairs=%d/%d enabled by size=%d/%d: %s\n",
+                n, indexers, masks, matched, layers, enabled_by_size, expected_by_size, pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

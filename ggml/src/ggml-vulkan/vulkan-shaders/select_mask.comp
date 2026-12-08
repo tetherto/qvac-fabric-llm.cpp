@@ -1,0 +1,273 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// One workgroup per output row. Binding 2 is the TOP_K input; binding 1 is unused.
+// Specialize to 256 lanes and n_pick <= CAPACITY <= 65536 keys.
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint CAPACITY = 4096;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_kv;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;
+    uint n_extra;
+    uint has_score;
+    uint ninf;
+
+    uint ne1; uint ne2;
+
+    uint m1; uint m2; uint m3;
+    uint nbm1; uint nbm2; uint nbm3;
+    uint nbd1; uint nbd2; uint nbd3;
+
+    uint m_offset;
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer M { MASK_TYPE data_m[]; };
+layout(binding = 1, std430) readonly buffer K { int data_k[]; };
+layout(binding = 2, std430) readonly buffer S { uint data_s[]; };
+layout(binding = 3, std430) readonly buffer B { int data_b[]; };
+layout(binding = 4, std430) readonly buffer E { int data_e[]; };
+layout(binding = 5, std430) coherent writeonly buffer D { MASK_TYPE data_d[]; };
+
+// Striped private keys: all score loads are coalesced, and subsequent passes have
+// specialization-time constant indices when unrolled. No row-sized LDS allocation.
+const uint SLOTS = (CAPACITY + 255u) / 256u;
+uint keys[SLOTS];
+const uint BINS = 2048u;
+shared uint work[BINS]; // reused as a histogram, tie bitset, then destination-cell bitset
+shared uint lane_counts[256];
+shared uint group_counts[16];
+shared uint result_bin, result_rank, result_count;
+
+// The radix TOP_K bit ordering, including +0 > -0. Reserve 0 for padding,
+// 1 for NaNs and -inf; every live key sorts strictly above both sentinels.
+uint score_key(uint s) {
+    if (s == 0xff800000u || (s & 0x7fffffffu) > 0x7f800000u) {
+        return 1u;
+    }
+    return (s & 0x80000000u) != 0u ? ~s : (s ^ 0x80000000u);
+}
+
+void clear_work(uint n) {
+    for (uint i = gl_LocalInvocationIndex; i < n; i += BLOCK_SIZE) {
+        work[i] = 0u;
+    }
+    barrier();
+}
+
+// Rank is one-based; work[] is in best-first order. Each invocation scans a
+// short contiguous bin range. Two levels of 16 lanes locate the owning range
+// without subgroup features or a serial scan of the histogram. In bitset mode
+// the rank is in ascending pool-ID order, and the selected bit is the result.
+uvec3 locate(uint rank, uint n, bool bitset) {
+    uint tid = gl_LocalInvocationIndex;
+    uint span = (n + 255u) / 256u;
+    uint begin = tid * span;
+    uint end = min(begin + span, n);
+    uint count = 0u;
+    for (uint i = begin; i < end; ++i) {
+        count += bitset ? uint(bitCount(work[i])) : work[i];
+    }
+    lane_counts[tid] = count;
+    if (tid == 0u) {
+        result_bin = 0xffffffffu; // fewer than rank eligible keys
+        result_rank = 0u;
+        result_count = 0u;
+    }
+    barrier();
+
+    uint before = 0u;
+    for (uint i = tid & ~15u; i < tid; ++i) {
+        before += lane_counts[i];
+    }
+    if ((tid & 15u) == 15u) {
+        group_counts[tid >> 4u] = before + count;
+    }
+    barrier();
+    for (uint i = 0u; i < (tid >> 4u); ++i) {
+        before += group_counts[i];
+    }
+    if (before < rank && rank <= before + count) {
+        uint needed = rank - before;
+        for (uint i = begin; i < end; ++i) {
+            uint v = work[i];
+            uint c = bitset ? uint(bitCount(v)) : v;
+            if (needed <= c) {
+                result_rank = needed;
+                result_count = c;
+                if (bitset) {
+                    for (uint j = 1u; j < needed; ++j) {
+                        v &= v - 1u;
+                    }
+                    result_bin = i * 32u + uint(findLSB(v));
+                } else {
+                    result_bin = i;
+                }
+                break;
+            }
+            needed -= c;
+        }
+    }
+    barrier();
+    return uvec3(result_bin, result_rank, result_count);
+}
+
+// Return (minimum key, last allowed pool ID at that key). Like Gufo, first
+// place a fine histogram window using a sample; if its cutoff is clipped,
+// retry over the full range. Only a partially accepted bin needs refinement.
+uvec2 select_cutoff(uint dead) {
+    if (n_top == n_pick) {
+        return uvec2(0u, 0xffffffffu);
+    }
+    if (gl_LocalInvocationIndex == 0u) {
+        result_bin = 0u;
+    }
+    barrier();
+    atomicMax(result_bin, keys[0]);
+    barrier();
+    uint bits = 15u;
+    uint sample_bin = result_bin >> bits;
+    uint base = sample_bin - min(sample_bin, BINS / 2u - 1u);
+    uint prefix, remaining, count;
+    for (;;) {
+        clear_work(BINS);
+        [[unroll]] for (uint j = 0u; j < SLOTS; ++j) {
+            uint v = keys[j];
+            if (v > dead) {
+                uint b = v >> bits;
+                uint bin = min(b - min(b, base), BINS - 1u);
+                atomicAdd(work[BINS - 1u - bin], 1u);
+            }
+        }
+        barrier();
+        uvec3 hit = locate(n_top, BINS, false);
+        if (hit.x == 0xffffffffu) {
+            return uvec2(0u, 0xffffffffu); // all live pools fit
+        }
+        uint bin = BINS - 1u - hit.x;
+        if (bits == 15u && ((bin == 0u && base != 0u) || bin == BINS - 1u)) {
+            bits = 21u; // 11-bit histogram spanning the full 32-bit range
+            base = 0u;
+            continue;
+        }
+        prefix = (base + bin) << bits;
+        remaining = hit.y;
+        count = hit.z;
+        break;
+    }
+    while (bits != 0u && remaining != count) {
+        uint digit_bits = min(bits, 8u);
+        uint bins = 1u << digit_bits;
+        uint shift = bits - digit_bits;
+        clear_work(bins);
+        [[unroll]] for (uint j = 0u; j < SLOTS; ++j) {
+            uint v = keys[j];
+            if (v > dead && (v >> bits) == (prefix >> bits)) {
+                atomicAdd(work[bins - 1u - ((v >> shift) & (bins - 1u))], 1u);
+            }
+        }
+        barrier();
+        uvec3 hit = locate(remaining, bins, false);
+        prefix |= (bins - 1u - hit.x) << shift;
+        remaining = hit.y;
+        count = hit.z;
+        bits = shift;
+    }
+    if (remaining == count) {
+        return uvec2(prefix, 0xffffffffu); // entire bin fits, even if unrefined
+    }
+
+    uint words = (n_pick + 31u) / 32u;
+    clear_work(words);
+    [[unroll]] for (uint j = 0u; j < SLOTS; ++j) {
+        if (keys[j] == prefix) {
+            uint p = j * BLOCK_SIZE + gl_LocalInvocationIndex;
+            atomicOr(work[p >> 5u], 1u << (p & 31u));
+        }
+    }
+    barrier();
+    return uvec2(prefix, locate(remaining, words, true).x);
+}
+
+void mark_cell(int c, uint base, uint len) {
+    uint i = uint(c) - base;
+    if (c >= 0 && uint(c) >= base && i < len) {
+        atomicOr(work[i >> 5u], 1u << (i & 31u));
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint i1 = gl_WorkGroupID.x, i2 = gl_WorkGroupID.y, i3 = gl_WorkGroupID.z;
+    uint row = i1 + ne1 * (i2 + ne2 * i3);
+    uint m_row = m_offset + (i1 % m1)*nbm1 + (i2 % m2)*nbm2 + (i3 % m3)*nbm3;
+    uint d_row = d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3;
+    uint s_row = s_offset + row*n_pick;
+    uint dead = has_score != 0u ? 1u : 0u;
+
+    [[unroll]] for (uint j = 0u; j < SLOTS; ++j) {
+        uint p = j * BLOCK_SIZE + tid;
+        keys[j] = p < n_pick ? score_key(data_s[s_row + p]) : 0u;
+    }
+    uvec2 cutoff = select_cutoff(dead);
+    const uint PICK_WORDS = (SLOTS + 31u) / 32u;
+    uint picks[PICK_WORDS];
+    [[unroll]] for (uint w = 0u; w < PICK_WORDS; ++w) {
+        picks[w] = 0u;
+    }
+    [[unroll]] for (uint j = 0u; j < SLOTS; ++j) {
+        uint p = j * BLOCK_SIZE + tid;
+        uint v = keys[j];
+        if (v > dead && (v > cutoff.x || (v == cutoff.x && p <= cutoff.y))) {
+            picks[j >> 5u] |= 1u << (j & 31u);
+        }
+    }
+
+    // Deduplicate block and tail cells in LDS. Every output cell has exactly
+    // one writer, including when a destination is named by many inputs. Tile
+    // the bitset for large masks; this never reloads a score or repeats selection.
+    for (uint base = 0u; base < n_kv;) {
+        uint len = min(n_kv - base, BINS * 32u);
+        clear_work((len + 31u) / 32u);
+        [[unroll]] for (uint w = 0u; w < PICK_WORDS; ++w) {
+            uint v = picks[w];
+            while (v != 0u) {
+                uint p = (32u*w + uint(findLSB(v))) * BLOCK_SIZE + tid;
+                if (n_blk == 0u) {
+                    mark_cell(int(p), base, len);
+                } else {
+                    for (uint k = 0u; k < n_blk; ++k) {
+                        mark_cell(data_b[b_offset + p*n_blk + k], base, len);
+                    }
+                }
+                v &= v - 1u;
+            }
+        }
+        for (uint i = tid; i < n_extra; i += BLOCK_SIZE) {
+            mark_cell(data_e[e_offset + row*n_extra + i], base, len);
+        }
+        barrier();
+        for (uint i = tid; i < len; i += BLOCK_SIZE) {
+            if ((work[i >> 5u] & (1u << (i & 31u))) != 0u) {
+                data_d[d_row + base + i] = data_m[m_row + base + i];
+            } else {
+                data_d[d_row + base + i] = MASK_TYPE(ninf);
+            }
+        }
+        base += len;
+        if (base < n_kv) {
+            barrier(); // finish reading the bitset before clearing it for the next tile
+        }
+    }
+}

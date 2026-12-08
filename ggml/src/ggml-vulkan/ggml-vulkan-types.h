@@ -576,6 +576,8 @@ static constexpr uint32_t num_topk_moe_pipelines = 10;
 
 static constexpr uint32_t num_topk_pipelines = 11;
 
+static constexpr std::array<uint32_t, 3> select_mask_capacities = { 5120, 9216, 12288 };
+
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
 // exceed fwht_max_subgroup_el_w values, use the shared-memory shader with one row per
@@ -1236,6 +1238,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_moe_hc_combine[2]; // HC only / HC + weighted RMS norm
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+    std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
     vk_pipeline pipeline_hc_act_f32;
     vk_pipeline pipeline_situ_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1847,6 +1850,7 @@ struct ggml_backend_vk_context {
     vk_fa_scratch_gate fa_dequant_gate; // the K/V scratch alone
     vk_fa_scratch_gate fa_vt_gate;      // K/V scratch + V^T
     bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
+    bool select_mask_enabled = true;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
@@ -1913,6 +1917,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
+    vk_pipeline fused_select_mask;
     bool fused_hc_act {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
@@ -2021,6 +2026,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_mr_bias_count {};
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> indexer_fast_count {};
+    std::atomic<uint64_t> select_mask_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> merged_gates_fusion_count {};

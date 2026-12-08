@@ -5926,6 +5926,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
+    // select_mask.comp: radix/tie/cell scratch, two prefix tables and cutoff state.
+    constexpr size_t select_mask_lds = (2048 + 256 + 16 + 3) * sizeof(uint32_t);
+    for (size_t i = 0; i < select_mask_capacities.size(); ++i) {
+        const uint32_t capacity = select_mask_capacities[i];
+        if (top_k_mask_wg == 256 && select_mask_lds <= device->properties.limits.maxComputeSharedMemorySize) {
+            ggml_vk_create_pipeline2(device, device->pipeline_select_mask[i], "select_mask_f16_" + std::to_string(capacity),
+                                     select_mask_f16_len, select_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants),
+                                     {1, 1, 1}, {top_k_mask_wg, capacity}, 1);
+        }
+    }
 
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
@@ -11867,6 +11877,10 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
     VK_LOG_DEBUG("ggml_vk_top_k_mask(" << mask << ", " << top_k << ", " << score << ", " << blocks << ", " << extra << ", " << dst << ")");
 
     vk_pipeline pipeline = dst->type == GGML_TYPE_F16 ? ctx->device->pipeline_top_k_mask_f16 : ctx->device->pipeline_top_k_mask_f32;
+    if (ctx->fused_select_mask) {
+        pipeline = ctx->fused_select_mask;
+        ctx->select_mask_count.fetch_add(1, std::memory_order_relaxed);
+    }
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -20583,7 +20597,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_TOP_K:
-        ggml_vk_topk(ctx, compute_ctx, src0, node);
+        if (ctx->fused_select_mask) {
+            ggml_vk_top_k_mask(ctx, compute_ctx, cgraph->nodes[node_idx + 1]);
+        } else {
+            ggml_vk_topk(ctx, compute_ctx, src0, node);
+        }
 
         break;
     case GGML_OP_SUM:
@@ -23553,6 +23571,42 @@ static bool ggml_vk_match_ops(const struct ggml_cgraph * cgraph, int node_idx,
     return true;
 }
 
+static bool ggml_vk_can_fuse_select_mask(const ggml_cgraph * graph, int i) {
+    if (graph->nodes[i]->op != GGML_OP_TOP_K || i + 1 >= graph->n_nodes ||
+        graph->nodes[i + 1]->op != GGML_OP_TOP_K_MASK || !ggml_node_has_n_uses(graph, i, 1)) {
+        return false;
+    }
+    const ggml_tensor * top_k = graph->nodes[i];
+    const ggml_tensor * out   = graph->nodes[i + 1];
+    const ggml_tensor * score = top_k->src[0];
+    const ggml_tensor * pools = out->src[3];
+    const ggml_tensor * tail  = out->src[4];
+    return (out->flags & top_k->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+           out->src[1] == top_k && out->src[2] == score && score->type == GGML_TYPE_F32 &&
+           top_k->type == GGML_TYPE_I32 && out->type == GGML_TYPE_F16 && out->src[0]->type == out->type &&
+           top_k->ne[0] > 0 && top_k->ne[0] <= score->ne[0] && ggml_is_contiguous(score) && ggml_is_contiguous(top_k) &&
+           ggml_is_contiguous_rows(out->src[0]) && ggml_is_contiguous_rows(out) &&
+           (!pools || (pools->type == GGML_TYPE_I32 && pools->ne[1] == score->ne[0] && ggml_is_contiguous(pools))) &&
+           (!tail || (tail->type == GGML_TYPE_I32 && ggml_is_contiguous(tail)));
+}
+
+static bool ggml_vk_select_mask_profitable(const ggml_tensor * top_k) {
+    // Prompt traffic is priced; a bandwidth estimate is not a latency bound for 1/8 workgroups.
+    return ggml_nrows(top_k) >= 512;
+}
+
+static vk_pipeline ggml_vk_select_mask_pipeline(const vk_device & device, int64_t n_pick) {
+    const auto it = std::lower_bound(select_mask_capacities.begin(), select_mask_capacities.end(), n_pick);
+    return it == select_mask_capacities.end() ? nullptr : device->pipeline_select_mask[it - select_mask_capacities.begin()];
+}
+
+static vk_pipeline ggml_vk_select_mask_route(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    if (!ctx->select_mask_enabled || !ggml_vk_can_fuse_select_mask(graph, i) || !ggml_vk_select_mask_profitable(graph->nodes[i])) {
+        return nullptr;
+    }
+    return ggml_vk_select_mask_pipeline(ctx->device, graph->nodes[i]->src[0]->ne[0]);
+}
+
 bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (ctx->device->disable_fusion || !ctx->device->pipeline_topk_radix_qsa) {
         return false;
@@ -25372,6 +25426,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
+        ctx->fused_select_mask.reset();
         ctx->fused_hc_act = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_hc_post_rms_norm = false;
@@ -25680,6 +25735,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // with a data dependency on that register. The overlap check still
                 // rejects partial overlaps (different base or size).
                 std::fill_n(op_srcs_fused_elementwise, 5, true);
+            } else if ((ctx->fused_select_mask = ggml_vk_select_mask_route(ctx, cgraph, i))) {
+                ctx->num_additional_fused_ops = 1;
+                fusion_string = "FUSE_SELECT_MASK";
+                std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if (ggml_vk_can_fuse_topk_qsa(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = topk_qsa_pattern.size() - 1;
                 ctx->fused_topk_qsa = true;
@@ -25800,6 +25859,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
+                ctx->fused_select_mask.reset();
                 ctx->fused_hc_act = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_hc_post_rms_norm = false;
@@ -26745,7 +26805,7 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
                 }
                 if (used[j] || in_situ_pattern(j) || in_short_conv_pattern(j) || in_short_conv_state[j] || in_control_mix_pattern(j) ||
                     in_depth_mix_pattern(j) || in_l2_clip_pattern(j) || in_loop_ctrl_pattern(j) || !is_ready(j) ||
-                    unary_mul_head_waits(j) || pair_projection(j)) {
+                    unary_mul_head_waits(j) || pair_projection(j) || ggml_vk_can_fuse_select_mask(graph, j)) {
                     continue;
                 }
                 new_order.push_back(graph->nodes[j]);
@@ -26938,6 +26998,10 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
             continue;
         }
         if (keep_pattern(topk_qsa_pattern)) {
+            continue;
+        }
+        if (ggml_vk_can_fuse_select_mask(graph, first_unused)) {
+            keep_fused_block(2);
             continue;
         }
 
@@ -27225,6 +27289,7 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
                 in_qsa_pattern(j) ||
+                ggml_vk_can_fuse_select_mask(graph, j) ||
                 in_situ_pattern(j) ||
                 in_short_conv_pattern(j) ||
                 in_short_conv_state[j] ||
@@ -27594,6 +27659,8 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     VK_LOG_DEBUG("ggml_backend_vk_init(" << dev_num << ")");
 
     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
+    const char * select_mask = getenv("GGML_VK_FUSE_SELECT_MASK");
+    ctx->select_mask_enabled = !select_mask || strcmp(select_mask, "0") != 0;
     ggml_vk_init(ctx, dev_num);
     ggml_vk_start_keepalive(ctx);
 
@@ -29422,6 +29489,23 @@ static uint64_t ggml_backend_vk_indexer_fast_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->indexer_fast_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_select_mask_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->select_mask_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_select_mask_supported(ggml_backend_t backend, int64_t n_pick) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = (ggml_backend_vk_context *) backend->context;
+    return !ctx->device->disable_fusion && ggml_vk_select_mask_pipeline(ctx->device, n_pick) != nullptr;
+}
+
+static bool ggml_backend_vk_set_select_mask(ggml_backend_t backend, bool enabled) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    auto * ctx = (ggml_backend_vk_context *) backend->context;
+    return std::exchange(ctx->select_mask_enabled, enabled);
+}
+
 static bool ggml_backend_vk_set_fa_mr_groups(ggml_backend_t backend, bool enabled) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     auto * ctx = (ggml_backend_vk_context *) backend->context;
@@ -29702,6 +29786,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_indexer_fast_count") == 0) {
         return (void *) ggml_backend_vk_indexer_fast_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_select_mask_count") == 0) {
+        return (void *) ggml_backend_vk_select_mask_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_select_mask_supported") == 0) {
+        return (void *) ggml_backend_vk_select_mask_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_select_mask") == 0) {
+        return (void *) ggml_backend_vk_set_select_mask;
     }
     if (strcmp(name, "ggml_backend_vk_set_fa_mr_groups") == 0) {
         return (void *) ggml_backend_vk_set_fa_mr_groups;
@@ -30008,6 +30101,12 @@ void ggml_vk_test_order_graph(ggml_cgraph * graph, bool hc_act, ggml_backend_gra
 
 bool ggml_vk_test_indexer_fast_shape(const ggml_tensor * node) {
     return ggml_vk_indexer_fast_shape(node);
+}
+
+bool ggml_vk_test_select_mask(const ggml_cgraph * graph, int i, bool * profitable) {
+    const bool match = ggml_vk_can_fuse_select_mask(graph, i);
+    *profitable = match && ggml_vk_select_mask_profitable(graph->nodes[i]);
+    return match;
 }
 #endif
 

@@ -1512,6 +1512,8 @@ struct test_case {
         GGML_UNUSED(backend);
         return false;
     }
+    // Compare whole outputs to the reference in their native representation instead of expanding to float.
+    virtual bool bytewise_reference() { return false; }
     virtual bool same_output(ggml_tensor * t1, ggml_tensor * t2) {
         std::vector<uint8_t> t1_data(ggml_nbytes(t1));
         std::vector<uint8_t> t2_data(ggml_nbytes(t2));
@@ -1779,6 +1781,14 @@ struct test_case {
             callback_userdata * ud = (callback_userdata *) user_data;
             const char * bn1 = ggml_backend_name(ud->backend1);
             const char * bn2 = ggml_backend_name(ud->backend2);
+
+            if (ud->tc->bytewise_reference()) {
+                if (!ud->tc->same_output(t1, t2)) {
+                    printf("[%s] byte mismatch (%s vs %s) ", ggml_op_desc(t1), bn1, bn2);
+                    ud->ok = false;
+                }
+                return true;
+            }
 
             if (t1->op == GGML_OP_NONE) {
                 // sentinels must be unchanged
@@ -19616,6 +19626,226 @@ struct test_lightning_indexer_rows : public test_case {
     }
 };
 
+// QSA's TOP_K result is a set: its order is unspecified, and an unfused cutoff tie has no fixed winner.
+struct test_fuse_select_mask : public test_case {
+    enum variant { unique, cutoff_tie, offset_view, second_reader };
+    static constexpr int k = 512, higher = 253, tie_end = 1025;
+    static constexpr ggml_fp16_t ninf = 0xfc00;
+    const int pools, queries, cells;
+    const variant kind;
+    bool vulkan = false;
+    ggml_tensor * scores, * mask_base, * blocks, * tail, * picks, * out, * reader;
+    backend_dispatch_counter counter{"ggml_backend_vk_select_mask_count"};
+    std::vector<ggml_fp16_t> first_mask;
+
+    test_fuse_select_mask(int pools, int queries, variant kind = unique) :
+        pools(pools), queries(queries), cells(4*pools), kind(kind) {}
+
+    std::string op_desc(ggml_tensor *) override { return "FUSE_SELECT_MASK"; }
+    std::string vars() override {
+        static const char * const names[] = {"unique", "cutoff_tie", "offset_view", "second_reader"};
+        return VARS_TO_STR2(pools, queries) + ",case=" + names[kind];
+    }
+    bool run_whole_graph() override { return true; } // per-node comparison cannot exercise this fusion
+    bool serial_test() override { return true; }     // isolate counter/switch, bound peak storage
+    bool skip_backend(ggml_backend_t backend) override {
+        auto dev = ggml_backend_get_device(backend);
+        vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") == 0;
+        return !vulkan && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+    }
+    // Run CPU only once; for ties do not ask the harness to compare two different legal masks.
+    bool use_host_reference() override { return !vulkan || kind == cutoff_tie; }
+    bool bytewise_reference() override { return true; }
+    bool same_output(ggml_tensor * actual, ggml_tensor * cpu) override {
+        GGML_ASSERT(actual == out && ggml_backend_buffer_is_host(cpu->buffer));
+        std::vector<ggml_fp16_t> bytes(ggml_nelements(actual));
+        ggml_backend_tensor_get(actual, bytes.data(), 0, ggml_nbytes(actual));
+        if (memcmp(bytes.data(), cpu->data, ggml_nbytes(actual)) != 0) { return false; }
+        first_mask.swap(bytes); // save these same bytes for the opposite-switch replay
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pools, queries);
+        mask_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, cells + (kind == offset_view));
+        auto * mask = kind == offset_view ? ggml_view_1d(ctx, mask_base, cells, sizeof(ggml_fp16_t)) : mask_base;
+        blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, pools);
+        tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, queries);
+        picks = ggml_top_k(ctx, scores, k);
+        out = ggml_top_k_mask(ctx, mask, picks, scores, blocks, tail);
+        reader = kind == second_reader ? ggml_dup(ctx, picks) : nullptr;
+        if (gf && mask != mask_base) { ggml_build_forward_expand(gf, mask); }
+        return out;
+    }
+    void prepare_graph(ggml_cgraph * graph) override {
+        if (reader) { ggml_build_forward_expand(graph, reader); } // still adjacent; a later node needs the picks
+    }
+
+    int rank(int p, int q) const { return (131*p + 37*q) % pools; } // 131 is coprime to both pool widths
+    float score(int r, int q) const {
+        if (kind == cutoff_tie && q == 0 && r >= 17) {
+            // Dead cutoff: NaN ranks as -inf on Vulkan. Never pass NaNs to CPU std::partial_sort's comparator.
+            return vulkan && (r & 1) ? std::numeric_limits<float>::quiet_NaN() : -INFINITY;
+        }
+        if (r == 0) { return INFINITY; }
+        if (r == pools-1) { return -INFINITY; }
+        if (kind == cutoff_tie && r >= higher && r < tie_end) { r = higher; }
+        // Close scores on both sides of the cutoff require low-bit refinement, including in negative rows.
+        return (q & 1 ? -1.f : 1.f) - r*(1.f/1048576);
+    }
+    int cell(int p, int lane) const {
+        if (lane == 3 && (p < 3 || (p % 11 == 0))) { return p & 1 ? -1 : cells; }
+        return 4*(pools-1-p) + lane; // reversed physical pool order, not 4*p
+    }
+    int extra(int q, int lane) const {
+        if (lane == 1) { return q & 1 ? -1 : cells; }
+        return 4*(pools-1-(q+lane)%3) + 3; // reserved cells, never reachable through a block
+    }
+    static ggml_fp16_t mask_bits(int c) {
+        static const ggml_fp16_t bits[] = {0x8000, 0xbc37, 0x0000, 0xfc00, 0x3aba, 0x1001, 0xc111, 0x3555};
+        return bits[c % 8]; // lane zero is always observable; keep signed zero and nonzero bias bits
+    }
+    void poison_outputs() {
+        for (auto * t : {picks, out, reader}) {
+            if (t) { ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t)); }
+        }
+    }
+    void initialize_tensors(ggml_context *) override {
+        const int batch = std::min(32, queries);
+        std::vector<float> s(batch*pools);
+        for (int b = 0; b < queries; b += batch) {
+            const int n = std::min(batch, queries-b);
+            for (int i = 0; i < n; ++i) {
+                for (int p = 0; p < pools; ++p) { s[i*pools+p] = score(rank(p, b+i), b+i); }
+            }
+            ggml_backend_tensor_set(scores, s.data(), b*scores->nb[1], n*scores->nb[1]);
+        }
+        const int prefix = kind == offset_view;
+        std::vector<ggml_fp16_t> mask(cells+prefix, 0x7bff);
+        for (int c = 0; c < cells; ++c) { mask[prefix+c] = mask_bits(c); }
+        ggml_backend_tensor_set(mask_base, mask.data(), 0, ggml_nbytes(mask_base));
+        std::vector<int32_t> ids(4*pools);
+        for (int p = 0; p < pools; ++p) {
+            for (int j = 0; j < 4; ++j) { ids[4*p+j] = cell(p, j); }
+        }
+        ggml_backend_tensor_set(blocks, ids.data(), 0, ggml_nbytes(blocks));
+        ids.resize(3*queries);
+        for (int q = 0; q < queries; ++q) {
+            for (int j = 0; j < 3; ++j) { ids[3*q+j] = extra(q, j); }
+        }
+        ggml_backend_tensor_set(tail, ids.data(), 0, ggml_nbytes(tail));
+        poison_outputs();
+        for (auto * t : sentinels) { ggml_backend_tensor_memset(t, 0x3c, 0, ggml_nbytes(t)); }
+    }
+
+    template<typename T, typename F>
+    std::string check_rows(ggml_tensor * t, F check) const {
+        const int batch = std::min(32, queries);
+        std::vector<T> staging(vulkan ? batch*t->ne[0] : 0);
+        for (int b = 0; b < queries; b += batch) {
+            const int n = std::min(batch, queries-b);
+            const T * rows;
+            if (vulkan) {
+                ggml_backend_tensor_get(t, staging.data(), b*t->nb[1], n*t->nb[1]);
+                rows = staging.data();
+            } else {
+                rows = static_cast<const T *>(t->data) + b*t->ne[0];
+            }
+            for (int i = 0; i < n; ++i) {
+                auto error = check(b+i, rows+i*t->ne[0]);
+                if (!error.empty()) { return "query " + std::to_string(b+i) + ": " + error; }
+            }
+        }
+        return {};
+    }
+    std::string check_mask(bool fused) const {
+        std::vector<ggml_fp16_t> want(cells);
+        return check_rows<ggml_fp16_t>(out, [&](int q, const ggml_fp16_t * row) -> std::string {
+            std::fill(want.begin(), want.end(), ggml_fp16_t(0xfc00));
+            auto keep = [&](int c) { if (c >= 0 && c < cells) { want[c] = mask_bits(c); } };
+            int ties_seen = 0, ties_kept = 0;
+            for (int p = 0; p < pools; ++p) {
+                const int r = rank(p, q);
+                bool selected = r < k;
+                if (kind == cutoff_tie) {
+                    selected = r < (q == 0 ? 17 : higher);
+                    if (q != 0 && r >= higher && r < tie_end) {
+                        const bool visible = row[cell(p, 0)] != ninf;
+                        ties_kept += visible;
+                        selected = fused ? ties_seen < k-higher : visible; // p visited in ascending ID order
+                        ++ties_seen;
+                    }
+                }
+                if (selected) { for (int j = 0; j < 4; ++j) { keep(cell(p, j)); } }
+            }
+            if (kind == cutoff_tie && q != 0 && ties_kept != k-higher) {
+                return "kept " + std::to_string(ties_kept) + " cutoff ties, expected " + std::to_string(k-higher);
+            }
+            for (int j = 0; j < 3; ++j) { keep(extra(q, j)); }
+            auto diff = std::mismatch(want.begin(), want.end(), row);
+            return diff.first == want.end() ? "" : "mask bits differ at cell " + std::to_string(diff.first-want.begin());
+        });
+    }
+    std::string check_reader() const {
+        if (!reader) { return {}; }
+        return check_rows<int32_t>(reader, [&](int q, const int32_t * row) -> std::string {
+            bool seen[k] = {};
+            for (int i = 0; i < k; ++i) {
+                if (row[i] < 0 || row[i] >= pools) { return "second reader: invalid pool ID"; }
+                const int r = rank(row[i], q);
+                if (r >= k || seen[r]) { return "second reader: wrong top-k set"; }
+                seen[r] = true;
+            }
+            return {};
+        });
+    }
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        counter.sample(backend);
+        return counter.before;
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!vulkan) {
+            auto error = check_mask(false);
+            return error.empty() ? check_reader() : error;
+        }
+        using switch_fn = bool (*)(ggml_backend_t, bool);
+        using support_fn = bool (*)(ggml_backend_t, int64_t);
+        const auto set = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_select_mask");
+        const auto support = backend_proc<support_fn>(backend, "ggml_backend_vk_select_mask_supported");
+        const auto fusions = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
+        const auto first = std::move(first_mask); // release even on failure; cases live until the entire suite exits
+        if (!counter.read || !set || !support || !fusions) { return "missing Vulkan select-mask test proc"; }
+        const bool eligible = support(backend, pools) && fusions(backend) && queries >= 512 && !reader;
+        const char * env = getenv("GGML_VK_FUSE_SELECT_MASK");
+        const bool enabled = !env || strcmp(env, "0") != 0;
+        auto check = [&](uint64_t before, bool on) -> std::string {
+            const bool fused = eligible && on;
+            const uint64_t delta = counter.read(backend) - before;
+            if (delta != unsigned(fused)) {
+                return "switch=" + std::to_string(on) + ": counter delta " + std::to_string(delta) +
+                       ", expected " + std::to_string(fused);
+            }
+            if (kind == cutoff_tie) { return check_mask(fused); }
+            return check_reader();
+        };
+        auto error = check(counter.before, enabled);
+        if (!error.empty()) { return error; }
+
+        poison_outputs();
+        const uint64_t before = counter.read(backend);
+        const bool original = set(backend, !enabled);
+        const auto status = ggml_backend_graph_compute(backend, gf);
+        const bool replay_setting = set(backend, original);
+        if (original != enabled || replay_setting != !enabled) { return "Vulkan select-mask switch mismatch"; }
+        if (status != GGML_STATUS_SUCCESS) { return "opposite-switch replay failed"; }
+        error = check(before, !enabled);
+        if (!error.empty() || kind == cutoff_tie) { return error; }
+        return check_rows<ggml_fp16_t>(out, [&](int q, const ggml_fp16_t * row) -> std::string {
+            return memcmp(row, first.data() + size_t(q)*cells, out->nb[1]) ? "switch replay changed mask bytes" : "";
+        });
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -21553,6 +21783,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix(300, 5, 5, 7, true, false));
     test_cases.emplace_back(new test_depth_mix(300, 5, 3, 7, false, false));
     test_cases.emplace_back(new test_depth_mix(300, 5, 1, 1, false, false));
+
+    for (int pools : {4352, 8704}) {
+        for (int queries : {2048, 1901, 512, 8, 1}) {
+            test_cases.emplace_back(new test_fuse_select_mask(pools, queries));
+        }
+        test_cases.emplace_back(new test_fuse_select_mask(pools, 512, test_fuse_select_mask::cutoff_tie));
+    }
+    test_cases.emplace_back(new test_fuse_select_mask(4352, 512, test_fuse_select_mask::offset_view));
+    test_cases.emplace_back(new test_fuse_select_mask(4352, 512, test_fuse_select_mask::second_reader));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
