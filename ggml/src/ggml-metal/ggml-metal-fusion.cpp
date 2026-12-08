@@ -4052,6 +4052,39 @@ void ggml_metal_fusion_add_alloc_deps(
         add_alloc_dep(user_data, act->src[0], gated);
     }
 
+    // the gated RMS norm of a deferred GDN's output heads, which the GDN kernel makes (FC_gdn_deferred_norm, see
+    // ggml_metal_op_gated_delta_net_deferred): its output is written while the kernel still reads the GDN's inputs and
+    // writes its outputs, so they stay alive until it (the encoder also checks that their memory is apart)
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * gdn = gf->nodes[i];
+        if (gdn->op != GGML_OP_GATED_DELTA_NET_DEFERRED) {
+            continue;
+        }
+        for (int j = i + 1; j < gf->n_nodes && j < i + 24; ++j) {
+            ggml_tensor * nrm = gf->nodes[j];
+            if (nrm->op != GGML_OP_RMS_NORM || (nrm->src[0] != gdn && nrm->src[0]->view_src != gdn)) {
+                continue;
+            }
+            // the MUL by the gate of the MUL by the weight
+            ggml_tensor * out = nullptr;
+            for (int k = j + 1; k < gf->n_nodes && k < j + 8 && out == nullptr; ++k) {
+                ggml_tensor * m = gf->nodes[k];
+                if (m->op == GGML_OP_MUL && m->src[0]->op == GGML_OP_MUL && m->src[0]->src[0] == nrm) {
+                    out = m;
+                }
+            }
+            if (out) {
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (gdn->src[s]) {
+                        add_alloc_dep(user_data, gdn->src[s], out);
+                    }
+                }
+                add_alloc_dep(user_data, gdn, out);
+            }
+            break;
+        }
+    }
+
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_metal_fusion * best = nullptr;
         int best_raw = 0;

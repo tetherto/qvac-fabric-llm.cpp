@@ -156,6 +156,8 @@ constant short FC_gdn_deferred_S_v [[function_constant(FC_GATED_DELTA_NET_DEFERR
 constant short FC_gdn_deferred_G   [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 1)]];
 constant short FC_gdn_deferred_K   [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 2)]];
 constant short FC_gdn_deferred_RPS [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 3)]];
+// the gated RMS norm of the output heads after the scan, made by the last threadgroup of each head (see the norm_ args)
+constant bool  FC_gdn_deferred_norm [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 4)]];
 
 #define GDN_DEFERRED_RPS_MAX 8
 // the longest path of a tree verify block (K, see ggml_metal_device_supports_op)
@@ -197,7 +199,13 @@ kernel void kernel_gated_delta_net_deferred_impl(
         device       char * dst_fuse,
         device const char * dt,
         device const char * a,
+        device const char * zg,
+        device const char * wn,
+        device       char * nout,
+        device atomic_uint * cnt,
+        threadgroup  char * shmem [[threadgroup(0)]],
         uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tgpg [[threadgroups_per_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]])  {
 #define S_v FC_gdn_deferred_S_v
@@ -412,7 +420,13 @@ kernel void kernel_gated_delta_net_deferred_impl(
 
         if (tx == 0) {
             for (short r = 0; r < RPS; ++r) {
-                dst_attn[t*H*S_v + r] = y[r]*scale;
+                if (FC_gdn_deferred_norm) {
+                    // the last threadgroup of the head reads these back: an atomic store lands in the shared cache, not
+                    // in this core's (the threadgroups of a head write different parts of the same lines)
+                    atomic_store_explicit((device atomic_uint *) (dst_attn + t*H*S_v + r), as_type<uint>(y[r]*scale), memory_order_relaxed);
+                } else {
+                    dst_attn[t*H*S_v + r] = y[r]*scale;
+                }
             }
         }
 
@@ -422,6 +436,57 @@ kernel void kernel_gated_delta_net_deferred_impl(
 
         b_ptr = (device const float *) ((device const char *) b_ptr + args.nb42);
         g_ptr = (device const float *) ((device const char *) g_ptr + args.nb32);
+    }
+
+    if (FC_gdn_deferred_norm) {
+        // the gated RMS norm of the head's outputs over its S_v rows, as GGML_METAL_FUSION_RMS_NORM_GATE makes it:
+        // sigmoid(z)*((y*scale)*w). the last threadgroup of the head to finish its rows makes it for every row and token,
+        // the other threadgroups' outputs read back from dst, and zeroes the count for the next dispatch.
+        // both the atomic outputs and the fences are needed (M5 Ultra): without the fences the count can be seen before
+        // the outputs (test-backend-ops fails), with plain stores and loads tree verify reads stale lines (DFlash2 accepts
+        // 1.5 tokens a step instead of 2.2). the host merges the norm only where the kernels build as MSL 4.0
+#if __METAL_VERSION__ >= 320
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        threadgroup bool * last = (threadgroup bool *) shmem;
+        device atomic_uint * c = cnt + args.norm_cnt + i23*H + i21;
+        if (tx == 0 && ty == 0) {
+            const uint n_grp = args.ragged ? tgpg.y : tgpg.x;
+            const uint prev  = atomic_fetch_add_explicit(c, 1u, memory_order_relaxed);
+            *last = prev == n_grp - 1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!*last) {
+            return;
+        }
+#if __METAL_VERSION__ >= 320
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
+
+        const T wv = ((device const T *) wn)[tx];
+        for (int t = ty; t < ntok; t += ntg.y) {
+            const uint64_t gt = (uint64_t) i3*args.ne22 + tok0 + t; // the token in the batch
+
+            // atomic loads: past this core's cache, which may hold stale copies of the lines the others wrote
+            device atomic_uint * ap = (device atomic_uint *) ((device float *) dst + (gt*H + i21)*S_v) + tx*NSG;
+            T av;
+            thread float * avf = (thread float *) &av;
+            for (short e = 0; e < NSG; ++e) {
+                avf[e] = as_type<float>(atomic_load_explicit(ap + e, memory_order_relaxed));
+            }
+
+            const float mean  = simd_sum(gdn_dot(av, av))/S_v;
+            const float scale = 1.0f/sqrt(mean + args.norm_eps);
+            const T     zv    = ((device const T *) (zg + gt*args.nbz2 + i21*args.nbz1))[tx];
+
+            ((device T *) (nout + gt*args.nbo2 + i21*args.nbo1))[tx] = (1/(1 + exp(-zv)))*((av*scale)*wv);
+        }
+
+        if (tx == 0 && ty == 0) {
+            atomic_store_explicit(c, 0u, memory_order_relaxed);
+        }
     }
 
 #undef S_v

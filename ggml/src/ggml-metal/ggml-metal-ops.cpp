@@ -133,6 +133,9 @@ struct ggml_metal_op {
         return ggml_metal_fusion_info_enabled(finfo);
     }
 
+    // the zeroed counts of the deferred GDN's gated norm (see GGML_METAL_GDN_CNT_SLOTS), owned by the context
+    ggml_metal_buffer_id gdn_cnt = { nullptr, 0 };
+
     // record that a fusion fired, indexed by the matching table entry
     void count_fusions(const ggml_metal_fusion * fusion) const {
         ggml_metal_fusion_info_count_fusion(finfo, fusion);
@@ -161,6 +164,17 @@ private:
     std::vector<int> idxs;
 };
 
+// true if the bytes of a and b overlap: a kernel that merges two ops writes its output while it still reads the first op's
+// inputs, which the allocator may have handed to that output (they are dead after the first op in the graph's order)
+static bool ggml_metal_op_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
 ggml_metal_op_t ggml_metal_op_init(
         ggml_metal_device_t dev,
         ggml_metal_cmd_buf_t cmd_buf,
@@ -170,7 +184,8 @@ ggml_metal_op_t ggml_metal_op_init(
         int idx_end,
         bool use_concurrency,
         bool use_capture,
-        int debug_graph) {
+        int debug_graph,
+        ggml_metal_buffer_id gdn_cnt) {
     ggml_metal_op_t res = new ggml_metal_op(
         dev,
         cmd_buf,
@@ -181,6 +196,8 @@ ggml_metal_op_t ggml_metal_op_init(
         use_concurrency,
         use_capture,
         debug_graph);
+
+    res->gdn_cnt = gdn_cnt;
 
     return res;
 }
@@ -3478,6 +3495,13 @@ static void ggml_metal_op_gated_delta_net_encode(
     }
 }
 
+// every simdgroup of the deferred GDN kernel's threadgroups has state rows (none returns early), which the threadgroup
+// barriers of its gated norm need
+static bool ggml_metal_op_gdn_deferred_whole_groups(ggml_metal_library_t lib, const ggml_tensor * op) {
+    const auto p = ggml_metal_library_get_pipeline_gated_delta_net_deferred(lib, op, false);
+    return p.nr0 > 0 && p.nsg > 0 && (op->src[2]->ne[0]/p.nr0) % p.nsg == 0;
+}
+
 int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3497,8 +3521,6 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
     const int64_t H   = v->ne[1];
     const int64_t G   = op->src[3]->ne[0];
     const int64_t K   = ggml_get_op_params_i32(op, 0);
-
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net_deferred(lib, op);
 
     // when fused with the trailing cache cpy, the new base is written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_DEFERRED_CACHE)
@@ -3522,6 +3544,81 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
             }
         }
     }
+
+    // the gated RMS norm of the output heads right after (GGML_METAL_FUSION_RMS_NORM_GATE with a sigmoid over the S_v rows
+    // of a head, as qwen4exp's output norm), made by the last threadgroup of each head (FC_gdn_deferred_norm) at verify
+    // sizes; the attention output is still written for the norm to read. GGML_METAL_GDN_NORM=0 keeps the norm kernel
+    static const bool norm_env = getenv("GGML_METAL_GDN_NORM") == nullptr || atoi(getenv("GGML_METAL_GDN_NORM")) != 0;
+
+    const ggml_tensor * nrm_z   = nullptr;
+    const ggml_tensor * nrm_w   = nullptr;
+    const ggml_tensor * nrm_out = nullptr;
+    float nrm_eps = 0.0f;
+    int   n_norm  = 0;
+
+    const int64_t n_tok_all = v->ne[2]*v->ne[3];
+
+    // the kernels are built as MSL 4.0 on the devices with the tensor API: the norm's device-scope fences need MSL 3.2
+    const bool has_fences = ggml_metal_device_get_props(ctx->dev)->has_tensor;
+
+    if (use_fusion && norm_env && has_fences && ctx->gdn_cnt.metal != nullptr && idx + n_fuse < ctx->n_nodes() &&
+            n_tok_all <= 64 && st->ne[3]*H <= GGML_METAL_GDN_CNT_PER_SLOT) {
+        int n2 = 1;
+        const ggml_metal_fusion * f2 = ctx->can_fuse(idx + n_fuse, GGML_METAL_FUSION_FULL, &n2);
+        if (f2 && ggml_metal_fusion_get_id(f2) == GGML_METAL_FUSION_RMS_NORM_GATE && n2 == 4) {
+            const ggml_tensor * nrm = ctx->node(idx + n_fuse);
+            const ggml_tensor * mul = ctx->node(idx + n_fuse + 1);
+            const ggml_tensor * act = ctx->node(idx + n_fuse + 2);
+            const ggml_tensor * out = ctx->node(idx + n_fuse + 3);
+            const ggml_tensor * x   = nrm->src[0];
+            const ggml_tensor * z   = act->src[0];
+            const ggml_tensor * w   = mul->src[1];
+
+            // tokens of [S_v, H, ne2, ne3] f32 rows equally far apart
+            auto tok_ok = [&](const ggml_tensor * t) {
+                return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[0] == S_v && t->ne[1] == H &&
+                    t->ne[2]*t->ne[3] == n_tok_all && (t->ne[3] == 1 || t->nb[3] == t->nb[2]*t->ne[2]) && t->nb[1] % 16 == 0 &&
+                    t->nb[2] % 16 == 0;
+            };
+
+            // the norm's output is written while the other threadgroups still read the op's inputs and write its outputs:
+            // it may not take their memory (they are dead in the graph's order after the op)
+            bool disjoint = !ggml_metal_op_tensors_overlap(out, op) && !ggml_metal_op_tensors_overlap(out, z) &&
+                !ggml_metal_op_tensors_overlap(out, w) && (!fused || !ggml_metal_op_tensors_overlap(out, ctx->node(idx + 1)->src[1]));
+            for (int i = 0; i < GGML_MAX_SRC && disjoint; ++i) {
+                disjoint = !ggml_metal_op_tensors_overlap(out, op->src[i]);
+            }
+
+            // x is the attention output as the kernel writes it: [S_v, H, tokens] at the start of dst
+            if (disjoint && nrm->op == GGML_OP_RMS_NORM && ggml_get_unary_op(act) == GGML_UNARY_OP_SIGMOID &&
+                    x->view_src == op && x->view_offs == 0 && tok_ok(x) && x->nb[1] == S_v*sizeof(float) &&
+                    x->nb[2] == H*S_v*sizeof(float) && tok_ok(z) && tok_ok(out) &&
+                    w->type == GGML_TYPE_F32 && w->ne[0] == S_v && ggml_nelements(w) == S_v && ggml_is_contiguous(w) &&
+                    ggml_metal_op_gdn_deferred_whole_groups(lib, op)) {
+                nrm_z   = z;
+                nrm_w   = w;
+                nrm_out = out;
+                memcpy(&nrm_eps, nrm->op_params, sizeof(float));
+                n_norm  = 4;
+
+                ctx->count_fusions(f2);
+
+                // the norm's nodes join the work in flight check
+                for (int i = 0; i < n_norm; ++i) {
+                    if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + n_fuse + i))) {
+                        ggml_metal_op_concurrency_reset(ctx);
+                        break;
+                    }
+                }
+
+                if (debug_fusion > 1) {
+                    GGML_LOG_DEBUG("%s: fuse: GATED_DELTA_NET_DEFERRED + RMS_NORM_GATE\n", __func__);
+                }
+            }
+        }
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net_deferred(lib, op, n_norm > 0);
 
     ggml_metal_kargs_gated_delta_net_deferred args = {
         /*.ne01  =*/ (int32_t) q->ne[1],
@@ -3555,6 +3652,12 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         /*.gates =*/ ggml_get_op_params_i32(op, 1),
         /*.n_idx =*/ (int32_t) op->src[7]->ne[0],
         /*.ragged=*/ ggml_get_op_params_i32(op, 2),
+        /*.norm_cnt =*/ (int32_t) ((ctx->graph_idx(idx) % GGML_METAL_GDN_CNT_SLOTS)*GGML_METAL_GDN_CNT_PER_SLOT),
+        /*.norm_eps =*/ nrm_eps,
+        /*.nbz1     =*/ nrm_z   ? nrm_z->nb[1]   : 0,
+        /*.nbz2     =*/ nrm_z   ? nrm_z->nb[2]   : 0,
+        /*.nbo1     =*/ nrm_out ? nrm_out->nb[1] : 0,
+        /*.nbo2     =*/ nrm_out ? nrm_out->nb[2] : 0,
     };
 
     int ida = 0;
@@ -3574,6 +3677,12 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
     // the gate parameters, bound to dst when unused
     ggml_metal_encoder_set_buffer  (enc, op->src[8] ? ggml_metal_get_buffer_id(op->src[8]) : ggml_metal_get_buffer_id(op), ida++); // dt
     ggml_metal_encoder_set_buffer  (enc, op->src[9] ? ggml_metal_get_buffer_id(op->src[9]) : ggml_metal_get_buffer_id(op), ida++); // a
+    // the gated norm's z, w, output and counts, bound to dst when unused
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_z   ? nrm_z   : op), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_w   ? nrm_w   : op), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_out ? nrm_out : op), ida++);
+    ggml_metal_encoder_set_buffer  (enc, n_norm ? ctx->gdn_cnt : ggml_metal_get_buffer_id(op), ida++);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 16, 0);
 
     const int nsg = pipeline.nsg;
     const int rps = pipeline.nr0; // state rows per simdgroup
@@ -3587,7 +3696,7 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, n_rg, H, st->ne[3], 32, nsg, 1);
     }
 
-    return n_fuse;
+    return n_fuse + n_norm;
 }
 
 int ggml_metal_op_gdn_conv_deferred(ggml_metal_op_t ctx, int idx) {
@@ -9930,8 +10039,13 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
             const ggml_tensor * moe2 = add2->src[0] == mul2 ? add2->src[1] : add2->src[0];
             const ggml_tensor * sh2  = mul2->src[0] == sig2 ? mul2->src[1] : mul2->src[0];
 
-            // the sum is read as moe; the output rows and the shared expert rows are the sum's columns
-            if (moe2 == dst && add2->ne[0] == dst->ne[0] && add2->ne[1] == dst->ne[1] && ggml_is_contiguous(add2)) {
+            // the sum is read as moe; the output rows and the shared expert rows are the sum's columns. the output must
+            // not take the memory of anything the kernel reads (dead in the graph's order after the sum)
+            const bool disjoint =
+                !ggml_metal_op_tensors_overlap(add2, experts) && !ggml_metal_op_tensors_overlap(add2, weights) &&
+                !ggml_metal_op_tensors_overlap(add2, sh2)     && !ggml_metal_op_tensors_overlap(add2, mm2->src[0]) &&
+                !ggml_metal_op_tensors_overlap(add2, mm2->src[1]);
+            if (moe2 == dst && add2->ne[0] == dst->ne[0] && add2->ne[1] == dst->ne[1] && ggml_is_contiguous(add2) && disjoint) {
                 fusion_sh = f2;
                 sh_mm     = mm2;
                 sh        = sh2;

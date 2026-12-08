@@ -19,7 +19,8 @@ ggml_metal_op_t ggml_metal_op_init(
         int  idx_end,
         bool use_concurrency,
         bool use_capture,
-        int  debug_graph);
+        int  debug_graph,
+        struct ggml_metal_buffer_id gdn_cnt); // the zeroed counts of GGML_METAL_GDN_CNT_SLOTS, or a null buffer
 
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 

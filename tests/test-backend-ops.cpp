@@ -9254,6 +9254,7 @@ struct test_gated_delta_net_deferred : public test_case {
     const gdn_cache_state_src state_src; // with fuse_cache: the state may be read from the cache
     const bool    tree; // the tree layout of rec_idx: a replay path and the parents of the block's tokens
     const std::vector<int64_t> seq_lens; // ragged (ggml_gated_delta_net_deferred_ragged): the token counts of the seqs
+    const bool    norm_gate; // qwen4exp's gated RMS norm of the output heads after the op (Metal fuses it into the kernel)
 
     ggml_tensor * cpy_node = nullptr;
     ggml_tensor * out_node = nullptr;
@@ -9265,16 +9266,18 @@ struct test_gated_delta_net_deferred : public test_case {
             (gates ? ",gates=1" : "") +
             (state_src != GDN_STATE_SEPARATE ? ",state_src=" + var_to_str(state_src) : "") +
             (tree ? ",tree=1" : "") +
-            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens));
+            (seq_lens.empty() ? "" : ",seq_lens=" + var_to_str(seq_lens)) +
+            (norm_gate ? ",norm_gate=1" : "");
     }
 
     test_gated_delta_net_deferred(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 2, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
             int v_repeat = 1, bool kda = false, int64_t K = 4, bool fuse_cache = false, bool gates = false,
-            gdn_cache_state_src state_src = GDN_STATE_SEPARATE, bool tree = false, std::vector<int64_t> seq_lens = {})
+            gdn_cache_state_src state_src = GDN_STATE_SEPARATE, bool tree = false, std::vector<int64_t> seq_lens = {},
+            bool norm_gate = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), kda(kda), K(K), fuse_cache(fuse_cache), gates(gates), state_src(state_src), tree(tree),
-          seq_lens(std::move(seq_lens)) {
+          seq_lens(std::move(seq_lens)), norm_gate(norm_gate) {
         GGML_ASSERT(fuse_cache || state_src == GDN_STATE_SEPARATE);
         GGML_ASSERT(this->seq_lens.empty() || (int64_t) this->seq_lens.size() == n_seqs);
     }
@@ -9371,14 +9374,45 @@ struct test_gated_delta_net_deferred : public test_case {
             ggml_gated_delta_net_deferred       (ctx, q, k, v, g, beta, state, rec, idx, dt, a, K);
         ggml_set_name(out, "gdn_out");
 
+        // the gated RMS norm of each head's outputs, with z a slice of a wider tensor (as qwen4exp's z of the qkvz matmul)
+        auto norm_gated = [&](ggml_tensor * res) -> ggml_tensor * {
+            if (!norm_gate) {
+                return res;
+            }
+            const size_t es = ggml_element_size(out);
+            ggml_tensor * attn = ggml_view_4d(ctx, out, S, H, n_seq_tokens, n_seqs_x, S*es, S*H*es, S*H*n_seq_tokens*es, 0);
+            ggml_tensor * zz = ggml_new_tensor_4d(ctx, type, 2*S, H, n_seq_tokens, n_seqs_x);
+            ggml_set_name(zz, "zz");
+            ggml_tensor * z = ggml_view_4d(ctx, zz, S, H, n_seq_tokens, n_seqs_x, zz->nb[1], zz->nb[2], zz->nb[3], S*es);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, type, S);
+            ggml_set_name(w, "w_norm");
+            ggml_tensor * y = ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), w);
+            y = ggml_mul(ctx, y, ggml_sigmoid(ctx, z));
+            ggml_set_name(y, "gdn_norm_gated");
+            out_node = y;
+            if (res != out) {
+                // compare both
+                ggml_build_forward_expand(gf, y);
+                return res;
+            }
+            return y;
+        };
+
         if (!fuse_cache) {
-            return out;
+            return norm_gated(out);
         }
 
         ggml_tensor * base  = ggml_view_2d(ctx, out, D, n_seqs, ggml_row_size(out->type, D), ggml_row_size(out->type, n_attn));
 
         ggml_tensor * cpy = ggml_cpy(ctx, base, ggml_view_2d(ctx, cache, D, n_seqs, cache->nb[1], cache->nb[1]));
         cpy_node = cpy;
+
+        if (norm_gate) {
+            // the norm after the op and its cache cpy, as qwen4exp orders them; the cpy is the other output
+            ggml_build_forward_expand(gf, cpy);
+            ggml_build_forward_expand(gf, norm_gated(out));
+            return cpy;
+        }
 
         ggml_tensor * attn = ggml_view_1d(ctx, out, n_attn, 0);
         out_node = ggml_add(ctx, ggml_cont(ctx, ggml_view_1d(ctx, cpy, n_attn, 0)), attn);
@@ -9390,10 +9424,13 @@ struct test_gated_delta_net_deferred : public test_case {
         return fuse_cache ? "GATED_DELTA_NET_DEFERRED_CACHE" : "GATED_DELTA_NET_DEFERRED";
     }
 
-    bool run_whole_graph() override { return fuse_cache; }
+    bool run_whole_graph() override { return fuse_cache || norm_gate; }
     std::vector<ggml_tensor *> fusion_test_nodes() override {
         if (cpy_node) {
             return { cpy_node, out_node };
+        }
+        if (out_node) {
+            return { out_node };
         }
         return {};
     }
@@ -24728,6 +24765,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 4, 4, 3, false, 4, true, true, GDN_STATE_IN_PLACE));
     // a base state that the cpy overwrites in part keeps the cpy
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 128, 3, 2, 3, false, 9, true, true, GDN_STATE_SHIFTED));
+    // the gated norm of the output heads after the op, as qwen4exp's (Metal: made by the kernel's last threadgroup a head)
+    for (bool fuse : { false, true }) {
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 8, 1, 2, false, 8, fuse, true,
+            GDN_STATE_SEPARATE, false, {}, true));
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 4, 8, 2, false, 8, fuse, true,
+            GDN_STATE_SEPARATE, false, {}, true));
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 11, 1, 2, false, 8, fuse, true,
+            GDN_STATE_SEPARATE, true, {}, true));
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 4, 2, false, 8, fuse, true,
+            GDN_STATE_SEPARATE, false, { 5, 1, 12, 3 }, true));
+        test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 2, 64, 5, 2, 2, false, 4, fuse, true,
+            GDN_STATE_SEPARATE, false, {}, true));
+    }
+    // past the norm's token limit of the kernel (the separate norm kernel)
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 70, 1, 2, false, 8, false, true,
+        GDN_STATE_SEPARATE, false, {}, true));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 1, 1, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 4, 2, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(10240, 128, 32, 8, 1, 8));
