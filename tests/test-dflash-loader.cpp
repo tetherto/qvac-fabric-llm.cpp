@@ -778,10 +778,13 @@ static void inject_and_draft(llama_context * target, llama_context * draft, comm
 }
 
 // a draft that alternates injections of different sizes with drafts reuses its draft graph and never re-plans at the
-// same graph size
-static bool check_injection_reuse() {
+// same graph size, also when it drafts over a draft vocabulary
+static bool check_injection_reuse(bool draft_vocab) {
     dflash2_pair pair;
     if (!make_dflash2_pair(pair, case_type::batched_injection, 2 * N_EMBD, 2 * N_BLOCK, N_BLOCK)) {
+        return false;
+    }
+    if (draft_vocab && !llama_set_draft_vocab(pair.draft.get(), DRAFT_VOCAB_RANGES, N_DRAFT_VOCAB_RANGES)) {
         return false;
     }
 
@@ -792,8 +795,9 @@ static bool check_injection_reuse() {
 
     const auto perf = llama_perf_context(pair.draft.get());
     const bool ok = perf.n_reused >= N_REUSE_STEPS - 1 && perf.n_reallocs_same == 0;
-    printf("DFlash2 injection reuse: %d steps, graphs reused %d, reallocs %d same / %d changed (%s)\n",
-            N_REUSE_STEPS, perf.n_reused, perf.n_reallocs_same, perf.n_reallocs_diff, ok ? "OK" : "FAIL");
+    printf("DFlash2 injection reuse%s: %d steps, graphs reused %d, reallocs %d same / %d changed (%s)\n",
+            draft_vocab ? " (draft vocabulary)" : "", N_REUSE_STEPS, perf.n_reused, perf.n_reallocs_same,
+            perf.n_reallocs_diff, ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -964,8 +968,12 @@ int main() {
         fprintf(stderr, "FAIL: DFlash2 multi-sequence injection\n");
         ++failures;
     }
-    if (!check_injection_reuse()) {
+    if (!check_injection_reuse(false)) {
         fprintf(stderr, "FAIL: a DFlash2 draft that alternates injections and drafts did not reuse its draft graph\n");
+        ++failures;
+    }
+    if (!check_injection_reuse(true)) {
+        fprintf(stderr, "FAIL: a DFlash2 draft over a draft vocabulary did not reuse its draft graph\n");
         ++failures;
     }
     if (!check_draft_kv_growth()) {
