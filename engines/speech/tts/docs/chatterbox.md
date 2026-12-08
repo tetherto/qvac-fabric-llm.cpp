@@ -166,7 +166,9 @@ replaced by one they match, generates from then on). Each S3Gen call also
 checks the weights its generated models were made from against the model it
 renders with: when the path was reloaded from other weights since its set was
 made (an `Engine` whose GGUF was replaced while another `Engine` held the
-one-entry S3Gen cache), those stages run on ggml. After a failed S3Gen load
+one-entry S3Gen cache), those stages run on ggml; a sentence overlapping T3
+that loses its CFM or HiFT this way is handed back and rendered in sequence
+(see [Sentence overlap](#sentence-overlap)). After a failed S3Gen load
 the generated stages fail at once instead of waiting. Every generated slot
 takes the artifact the cache already holds before its first request (in the
 construction group, a prediction or a call's demand), so a call's bounded

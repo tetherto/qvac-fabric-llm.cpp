@@ -933,6 +933,18 @@ void overlap_lost_on_replacement(const std::string & cfm_twin, const std::string
     cb::defer_coreml_failures(*worker);
     check(cb::plan_bind_to_load(*worker, a.string()) && s3gen_coreml_plan_offloads(*worker),
           "on the weights it was made from, the worker renders the sentence on Core ML");
+    // A deferred call that never offloaded (no CFM width covers it, so CFM
+    // runs on ggml) loses nothing to the binding: it renders where it is.
+    const std::vector<int> cfm_widths = engine_a->buckets(cb::s3gen_stage::cfm);
+    require(!cfm_widths.empty(), "Engine A's CFM widths");
+    const auto uncovered =
+        engine_a->acquire(cb::s3gen_call_shape{10, cfm_widths.back() + 1}, std::chrono::steady_clock::now());
+    require(uncovered && !cb::plan_view(*uncovered, cb::s3gen_stage::cfm).model &&
+                cb::plan_view(*uncovered, cb::s3gen_stage::hift).model && !s3gen_coreml_plan_offloads(*uncovered),
+            "a call wider than every CFM width holds HiFT only");
+    cb::defer_coreml_failures(*uncovered);
+    check(cb::plan_bind_to_load(*uncovered, a.string()),
+          "a deferred call the binding takes nothing from renders where it is, although it does not offload");
     mark_loaded(b.string());  // Engine B's load evicts A's model
     const fs::path other = scratch.path / "other.gguf";
     fs::copy_file(merged, other);

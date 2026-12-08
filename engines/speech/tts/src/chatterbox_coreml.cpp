@@ -813,19 +813,20 @@ void plan_retire(const S3genCoremlPlan & plan, s3gen_stage stage, const std::str
 bool plan_bind_to_load(const S3genCoremlPlan & plan, const std::string & s3gen_gguf) {
     bool generated = false;
     for (const auto & st : plan.stages) generated = generated || (st.generated && st.usable());
-    if (generated && bound_identity(s3gen_gguf) != plan.bound) {
-        for (int s = 0; s < S3GEN_STAGES; ++s) {
-            const auto & st = plan.stages[s];
-            if (!st.generated || !st.usable()) continue;
-            // Not retired: the model is right for the weights it was made from.
-            st.dropped.store(true, std::memory_order_release);
-            std::fprintf(stderr, "chatterbox: the generated Core ML %s was made from other S3Gen weights than %s holds "
-                         "now; running it on ggml\n", STAGE_NAMES[s], s3gen_gguf.c_str());
-        }
+    if (!generated || bound_identity(s3gen_gguf) == plan.bound) return true;
+    const bool offloaded = s3gen_coreml_plan_offloads(plan);
+    for (int s = 0; s < S3GEN_STAGES; ++s) {
+        const auto & st = plan.stages[s];
+        if (!st.generated || !st.usable()) continue;
+        // Not retired: the model is right for the weights it was made from.
+        st.dropped.store(true, std::memory_order_release);
+        std::fprintf(stderr, "chatterbox: the generated Core ML %s was made from other S3Gen weights than %s holds "
+                     "now; running it on ggml\n", STAGE_NAMES[s], s3gen_gguf.c_str());
     }
     // A call overlapping T3 was dispatched because CFM and HiFT ran on Core
-    // ML; without them it would run ggml next to T3.
-    return !coreml_failures_deferred(plan) || s3gen_coreml_plan_offloads(plan);
+    // ML; when the binding took either away it would run ggml next to T3. A
+    // call the binding left as it was runs where it is, whatever it holds.
+    return !(coreml_failures_deferred(plan) && offloaded && !s3gen_coreml_plan_offloads(plan));
 }
 
 bool plan_encode(const S3genCoremlPlan & plan, const std::vector<float> & embedding, int tokens, int ratio,
