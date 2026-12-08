@@ -4574,9 +4574,12 @@ int ggml_metal_op_convrot(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// output tiles at or below which a tensor-path mat-mul is bound by its serial K loop, and the fewest 32-deep K steps
-// per slice when it is split to fill GGML_METAL_MIN_THREADGROUPS
-static constexpr int64_t GGML_METAL_MM_SPLITK_MAX_TILES = 16;
+// output tiles at or below which a tensor-path mat-mul is bound by its serial K loop, the threadgroups its K slices aim
+// for, and the fewest 32-deep K steps per slice. Qwen4-35B-A3B's mixer down projections [8192 -> 260] make 20 tiles of
+// 64x128 at 512 tokens and ran at ~6 TFLOPS unsplit, 20% of a prompt step; on an M5 Ultra 64 tiles and 256 threadgroups
+// (was 16 and 128) took llama-bench pp128/pp512/pp2048 54.8/152.1/617.0 -> 49.3/128.1/523.6 ms, 8-64 token steps the same
+static constexpr int64_t GGML_METAL_MM_SPLITK_MAX_TILES = 64;
+static constexpr int64_t GGML_METAL_MM_SPLITK_TG        = 256;
 static constexpr int64_t GGML_METAL_MM_SPLITK_MIN_STEPS = 8;
 
 // dst rows and columns of one tensor-path mul_mm tile
@@ -4585,7 +4588,7 @@ static constexpr int64_t GGML_METAL_MM_TILE_N = SZ_SIMDGROUP * N_MM_BLOCK_X * N_
 
 // balanced K slices for a grid of this many output tiles; never more for more tiles
 static int64_t ggml_metal_op_mul_mat_splitk_count(int64_t tiles, int64_t steps) {
-    const int64_t want = std::min((GGML_METAL_MIN_THREADGROUPS + tiles - 1)/tiles, steps/GGML_METAL_MM_SPLITK_MIN_STEPS);
+    const int64_t want = std::min((GGML_METAL_MM_SPLITK_TG + tiles - 1)/tiles, steps/GGML_METAL_MM_SPLITK_MIN_STEPS);
 
     if (tiles > GGML_METAL_MM_SPLITK_MAX_TILES || want < 2) {
         return 1;
