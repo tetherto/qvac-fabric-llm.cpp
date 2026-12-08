@@ -8254,8 +8254,13 @@ struct test_ssm_conv_state : public test_case {
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion()    override { return has_fusion_label &&   n_t == 1 && !extra_reader;  }
-    bool expect_no_fusion() override { return has_fusion_label && !(n_t == 1 && !extra_reader); }
+    // several new columns fuse only in the plain conv step, and only when the state is not updated in place
+    bool fuses() const {
+        return !extra_reader && (n_t == 1 || (n_norm == 0 && !resid && !inplace));
+    }
+
+    bool expect_fusion()    override { return has_fusion_label &&  fuses(); }
+    bool expect_no_fusion() override { return has_fusion_label && !fuses(); }
 
     test_ssm_conv_state(int64_t channels = 64, int64_t n_t = 1, int64_t n_s = 1, bool inplace = false, bool extra_reader = false,
             int64_t n_norm = 0, int64_t hd = 128, bool resid = false, bool res_add = false)
@@ -23405,7 +23410,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv_state(130,   1, ns, inplace));
             test_cases.emplace_back(new test_ssm_conv_state(10240, 1, ns, inplace));
         }
-        test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace));       // two new columns: no fusion
+        // a prompt: fused unless the state is updated in place; fewer new columns than the state has, and qwen4exp's 8192
+        test_cases.emplace_back(new test_ssm_conv_state(130,  2,    1, inplace));
+        test_cases.emplace_back(new test_ssm_conv_state(130,  7,    2, inplace));
+        test_cases.emplace_back(new test_ssm_conv_state(8192, 2048, 1, inplace));
         test_cases.emplace_back(new test_ssm_conv_state(130, 1, 1, inplace, true)); // another concat reader: no fusion
         // with the q/k L2 norms: 16 q + 16 k heads of 128 as in Qwen3.5 27B, and smaller heads
         for (int64_t ns : {1, 2}) {

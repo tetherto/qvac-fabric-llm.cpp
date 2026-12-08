@@ -249,7 +249,8 @@ static bool ggml_metal_fusion_ssm_conv_state_ok(
         const ggml_cgraph            * gf,
         const int                    * node_idxs,
               int                      idx,
-              ggml_metal_fusion_mode   mode) {
+              ggml_metal_fusion_mode   mode,
+              bool                     prefill = false) {
     const ggml_tensor * cc   = nodes[0];
     const ggml_tensor * cpy  = nodes[1];
     const ggml_tensor * conv = nodes[2];
@@ -269,8 +270,9 @@ static bool ggml_metal_fusion_ssm_conv_state_ok(
         return false;
     }
 
-    // a single new column: the decode step
-    if (mode == GGML_METAL_FUSION_FULL && x->ne[0] != 1) {
+    // a single new column: the decode step; several (a prompt) only for the plain conv step, see
+    // kernel_ssm_conv_state_prefill_f32
+    if (mode == GGML_METAL_FUSION_FULL && x->ne[0] != 1 && !prefill) {
         return false;
     }
 
@@ -314,8 +316,9 @@ static bool ggml_metal_fusion_ssm_conv_state_ok(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        // the state is read in place or from elsewhere; a partial overlap would let a thread overwrite another's state
-        if (ggml_metal_fusion_partial_overlap(st, dst)) {
+        // the state is read in place or from elsewhere; a partial overlap would let a thread overwrite another's state.
+        // with several new columns, other threads read the state than the one that writes the new state: no overlap
+        if (ggml_metal_fusion_partial_overlap(st, dst) || (x->ne[0] != 1 && ggml_metal_fusion_overlap(st, dst))) {
             return false;
         }
         if (ggml_metal_fusion_overlap(un, st) || ggml_metal_fusion_overlap(un, x) || ggml_metal_fusion_overlap(un, dst) ||
@@ -336,7 +339,7 @@ static bool ggml_metal_fusion_check_ssm_conv_state(
               ggml_metal_fusion_mode   mode) {
     GGML_UNUSED(fusion);
 
-    return ggml_metal_fusion_ssm_conv_state_ok(nodes, gf, node_idxs, idx, mode);
+    return ggml_metal_fusion_ssm_conv_state_ok(nodes, gf, node_idxs, idx, mode, /*prefill =*/ true);
 }
 
 // CONCAT + CPY + SSM_CONV + ADD + SCALE: the decode conv step of the Inkling short convs, scale*(x + conv(window)) with x

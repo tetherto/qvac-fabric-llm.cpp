@@ -1384,6 +1384,19 @@ typedef struct {
 } ggml_metal_kargs_ssm_conv_state;
 
 typedef struct {
+    int32_t  C;     // channels
+    int32_t  T;     // new columns
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb10;  // new input [T, C, n_seqs] strides
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;   // dst [C, T, n_seqs] strides
+    uint64_t nb2;
+    uint64_t nbs1;  // new conv state [3*C, n_seqs] row stride
+} ggml_metal_kargs_ssm_conv_state_prefill;
+
+typedef struct {
     int32_t  hd;    // head size (channels per simdgroup), at most 128
     int32_t  n_q;   // leading heads L2-normalized into dst_q
     int32_t  n_k;   // next heads L2-normalized into dst_k

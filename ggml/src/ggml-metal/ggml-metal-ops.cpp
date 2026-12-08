@@ -788,6 +788,43 @@ static int ggml_metal_op_ssm_conv_state(ggml_metal_op_t ctx, int idx, int n_fuse
         return n_fuse;
     }
 
+    if (x->ne[0] > 1) {
+        // a prompt: the conv step reads the state and the new columns where they are, see kernel_ssm_conv_state_prefill_f32
+        const int32_t T = (int32_t) x->ne[0];
+
+        ggml_metal_kargs_ssm_conv_state_prefill args = {
+            /*.C    =*/ C,
+            /*.T    =*/ T,
+            /*.nb01 =*/ st->nb[1],
+            /*.nb02 =*/ st->nb[2],
+            /*.nb10 =*/ x->nb[0],
+            /*.nb11 =*/ x->nb[1],
+            /*.nb12 =*/ x->nb[2],
+            /*.nb1  =*/ un->nb[1],
+            /*.nb2  =*/ un->nb[2],
+            /*.nbs1 =*/ ds->nb[1],
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_state_prefill(lib);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(st),           1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),            2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(conv->src[1]), 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(un),           4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ds),           5);
+
+        const int nth = 256;
+        ggml_metal_encoder_dispatch_threadgroups(enc, (C + nth - 1)/nth, T, n_seqs, nth, 1, 1);
+
+        if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+            GGML_LOG_DEBUG("%s: fuse: CONCAT + CPY + SSM_CONV + UNARY (prompt)\n", __func__);
+        }
+
+        return n_fuse;
+    }
+
     ggml_metal_kargs_ssm_conv_state args = {
         /*.C    =*/ C,
         /*.nb01 =*/ st->nb[1],
