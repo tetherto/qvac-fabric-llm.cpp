@@ -3445,13 +3445,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope(ggml_metal_
 }
 
 // fused RMS_NORM + MUL + ROPE (+ SET_ROWS into a tdst cache)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope(ggml_metal_library_t lib, bool neox, ggml_type tdst) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope(ggml_metal_library_t lib, int mode, int n_dims, ggml_type tdst) {
     GGML_ASSERT(tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16);
 
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_rms_norm_rope_%s_%s", neox ? "neox" : "norm", ggml_type_name(tdst));
+    if (mode == GGML_ROPE_TYPE_IMROPE || mode == GGML_ROPE_TYPE_MROPE) {
+        GGML_ASSERT(tdst == GGML_TYPE_F32 && (n_dims == 64 || n_dims == 128 || n_dims == 256));
+        snprintf(base, 256, "kernel_rms_norm_rope_%s_q%d_f32", mode == GGML_ROPE_TYPE_IMROPE ? "imrope" : "mrope", n_dims/64);
+    } else {
+        snprintf(base, 256, "kernel_rms_norm_rope_%s_%s", mode == GGML_ROPE_TYPE_NEOX ? "neox" : "norm", ggml_type_name(tdst));
+    }
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

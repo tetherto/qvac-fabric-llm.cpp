@@ -7570,9 +7570,14 @@ static int ggml_metal_op_rms_norm_rope(ggml_metal_op_t ctx, int idx, int n_fuse)
         /*.src2        =*/ rope->src[2] != nullptr,
         /*.set_rows    =*/ sr != nullptr,
         /*.idx_i32     =*/ sr && sr->src[1]->type == GGML_TYPE_I32,
+        /*.n_dims      =*/ rp[1],
+        /*.sect_0      =*/ rp[11],
+        /*.sect_1      =*/ rp[12],
+        /*.sect_2      =*/ rp[13],
+        /*.sect_3      =*/ rp[14],
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_norm_rope(lib, rp[2] == GGML_ROPE_TYPE_NEOX, dst->type);
+    auto pipeline = ggml_metal_library_get_pipeline_norm_rope(lib, rp[2], rp[1], dst->type);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
