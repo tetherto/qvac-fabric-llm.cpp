@@ -1283,6 +1283,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
 
+    // Store after the conv: Vulkan's direct conv reads an in-place state at the conv node, not at the concat.
+    ggml_build_forward_expand(gf, conv_output_silu);
+    build_conv_state_store(inp, conv_states_all, conv_input, conv_kernel_size - 1, 0);
+
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
     int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
@@ -1507,7 +1511,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
-// Read a conv history out of its own recurrent row and write the new tail back.
+// Read a conv history out of its own recurrent row; the caller writes the new tail back with build_conv_state_store.
 // The shared build_conv_state cannot do this: qwen4exp has two such rows per layer.
 ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         llm_graph_input_rs * inp,
@@ -1519,7 +1523,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     const int64_t n_seqs    = ubatch.n_seqs;
     const int64_t row_total = conv_states_all->ne[0];
 
-    // Only the layer's own GDN conv row is read in place (concat reads it before the new history is stored); PLE gathers.
+    // Only the layer's own GDN conv row is read in place; PLE gathers.
     GGML_ASSERT(state_cols * channels == row_total);
 
     auto it = rs_rows.find(conv_states_all);
@@ -1532,11 +1536,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
     cb(state, "conv_state_at", il);
 
-    ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
-
-    build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
-
-    return conv_input;
+    return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
@@ -1615,6 +1615,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
+    build_conv_state_store(inp, inp->mctx->get_p_l(il), padded, hist, 0);
 
     ggml_tensor * conv_out = nullptr;
     for (int64_t k = 0; k < kern; ++k) {

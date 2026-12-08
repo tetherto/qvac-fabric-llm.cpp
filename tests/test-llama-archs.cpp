@@ -3664,10 +3664,17 @@ static int test_conv_slot_order() {
     return 0;
 }
 
+static bool qwen4_rs_names(const ggml_tensor * t, const char * prefix) {
+    const ggml_tensor * source = t->view_src ? t->view_src : t;
+    return strncmp(source->name, prefix, strlen(prefix)) == 0;
+}
+
 struct qwen4_rs_trace {
-    int64_t ssm_rows  = 0;
-    int64_t conv_rows = 0;
-    int     layers    = 0;
+    int64_t ssm_rows          = 0;
+    int64_t conv_rows         = 0;
+    int     layers            = 0;
+    bool    conv_read_pending = false;
+    int     store_before_conv = 0;
 
     static bool observe(ggml_tensor * t, bool ask, void * data) {
         if (!ask || ggml_is_empty(t)) {
@@ -3677,12 +3684,19 @@ struct qwen4_rs_trace {
         if (t->op == GGML_OP_GATED_DELTA_NET) {
             ++trace.layers;
         } else if (t->op == GGML_OP_GET_ROWS) {
-            const ggml_tensor * source = t->src[0]->view_src ? t->src[0]->view_src : t->src[0];
-            if (strncmp(source->name, "cache_s_l", sizeof("cache_s_l") - 1) == 0) {
+            if (qwen4_rs_names(t->src[0], "cache_s_l")) {
                 trace.ssm_rows += t->ne[1];
-            } else if (strncmp(source->name, "cache_r_l", sizeof("cache_r_l") - 1) == 0) {
+            } else if (qwen4_rs_names(t->src[0], "cache_r_l")) {
                 trace.conv_rows += t->ne[1];
             }
+        } else if (t->op == GGML_OP_CONCAT && qwen4_rs_names(t->src[0], "cache_r_l")) {
+            trace.conv_read_pending = true;
+        } else if (t->op == GGML_OP_SSM_CONV) {
+            trace.conv_read_pending = false;
+        } else if (trace.conv_read_pending && (t->op == GGML_OP_CPY || t->op == GGML_OP_SET_ROWS) &&
+                   qwen4_rs_names(t, "cache_r_l")) {
+            // Vulkan's direct conv reads an in-place state at the conv node, so the store must come after it
+            ++trace.store_before_conv;
         }
         return false;
     }
@@ -3740,6 +3754,10 @@ static int test_qwen4_rs_inplace(const char * dump_path) {
         }
         trace = {};
         GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        if (trace.store_before_conv != 0) {
+            printf("%s: %d conv stores between an in-place concat and its conv, expected 0\n", phase, trace.store_before_conv);
+            ok = false;
+        }
         if (rows_per_layer >= 0) {
             printf("%s: %d GDN layers, %" PRId64 " SSM and %" PRId64 " conv gathered rows (expected %" PRId64 " each)\n",
                    phase, trace.layers, trace.ssm_rows, trace.conv_rows, rows_per_layer * trace.layers);
