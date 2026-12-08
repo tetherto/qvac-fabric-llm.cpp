@@ -583,6 +583,12 @@ struct vk_op_binary_push_constants {
     float param1; float param2; int32_t param3;
 };
 
+struct vk_op_hc_act_push_constants {
+    uint32_t count, width, low_width;
+    uint32_t src_offset, low_offset, inject_offset;
+    float scale_in, bias_in, scale_out, bias_out;
+};
+
 // the scale and bias of the four SCALE nodes of situ_pattern, in graph order
 struct vk_op_situ_push_constants {
     vk_op_binary_push_constants bin;

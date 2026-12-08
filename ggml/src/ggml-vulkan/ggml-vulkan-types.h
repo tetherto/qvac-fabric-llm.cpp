@@ -1229,6 +1229,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+    vk_pipeline pipeline_hc_act_f32;
     vk_pipeline pipeline_situ_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
@@ -1902,6 +1903,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
+    bool fused_hc_act {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
     bool fused_sigmoid_gated_norm {};
@@ -1992,6 +1994,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_bias_fold_fallback_count {};
     std::atomic<uint64_t> fa_mr_bias_count {};
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
+    std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};

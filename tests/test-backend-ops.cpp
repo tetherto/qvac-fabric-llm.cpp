@@ -1519,6 +1519,7 @@ struct test_case {
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() { return {nullptr, nullptr}; }
     virtual void prepare_graph(ggml_cgraph * graph) { GGML_UNUSED(graph); }
+    virtual bool needs_graph_optimizer(ggml_backend_t backend) { GGML_UNUSED(backend); return false; }
     virtual uint64_t fusion_count(ggml_backend_t backend) { GGML_UNUSED(backend); return 0; }
     virtual uint64_t begin_fusion_check(ggml_backend_t backend) { return fusion_count(backend); }
     virtual std::string check_outputs(ggml_backend_t backend) { GGML_UNUSED(backend); return {}; }
@@ -1722,6 +1723,19 @@ struct test_case {
         // build graph
         ggml_build_forward_expand(gf, out);
         prepare_graph(gf);
+        if (needs_graph_optimizer(backend1)) {
+            // Whole-graph comparison normally bypasses the scheduler. Its split pass reorders the
+            // nodes in place; all tensors here are already allocated on the backend under test.
+            const size_t size = ggml_graph_n_nodes(gf) + ggml_graph_n_leafs(gf);
+            ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, size, false, false));
+            if (!ggml_backend_sched_split_graph(sched.get(), gf) || ggml_backend_sched_get_n_splits(sched.get()) != 1 ||
+                ggml_backend_sched_get_tensor_backend(sched.get(), out) != backend1) {
+                test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test",
+                                   true, false, "could not optimize a single split on the selected backend");
+                print_test_result_locked(output_printer, result);
+                return test_status_t::FAIL;
+            }
+        }
 
         // add sentinels as graph nodes so that they are checked in the callback
         for (ggml_tensor * sentinel : sentinels) {
@@ -12866,6 +12880,102 @@ struct test_dsv4_bit_exact : public test_case {
 
 static size_t count_bit_differences(const float * a, const float * b, size_t n);
 
+// Split a scaled projection into low SiLU rows and inject sigmoid*2 rows. Compare each output to
+// CPU, then on Vulkan replay the two branches in separate graphs (the HC fusion cannot match).
+struct test_hc_act : public test_case {
+    const int64_t n_low, n_inject, n_tokens;
+    const bool extra_reader;
+    ggml_tensor * src = nullptr;
+    ggml_tensor * low = nullptr;
+    ggml_tensor * inject = nullptr;
+    ggml_tensor * reader = nullptr;
+    backend_dispatch_counter count{"ggml_backend_vk_hc_act_fusion_count"};
+    int expected_delta = -1;
+
+    test_hc_act(int64_t n_low, int64_t n_inject, int64_t n_tokens, bool extra_reader = false) :
+        n_low(n_low), n_inject(n_inject), n_tokens(n_tokens), extra_reader(extra_reader) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_ACT"; }
+    std::string vars() override { return VARS_TO_STR4(n_low, n_inject, n_tokens, extra_reader); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return {low, inject, reader}; }
+
+    static bool is_vulkan(ggml_backend_t backend) {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
+    }
+    bool needs_graph_optimizer(ggml_backend_t backend) override { return !extra_reader && is_vulkan(backend); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_low + n_inject, n_tokens);
+        ggml_tensor * scaled = ggml_scale(ctx, src, 1.0f / (float) n_inject);
+        low = ggml_silu(ctx, ggml_view_2d(ctx, scaled, n_low, n_tokens, scaled->nb[1], 0));
+        ggml_tensor * hi = ggml_view_2d(ctx, scaled, n_inject, n_tokens, scaled->nb[1], n_low * sizeof(float));
+        inject = ggml_scale(ctx, ggml_sigmoid(ctx, hi), 2.0f);
+        ggml_set_name(low, "hc_low");
+        ggml_set_name(inject, "hc_inject");
+        reader = ggml_sqr(ctx, extra_reader ? scaled : low);
+        if (gf) {
+            // Positive: a real consumer of low separates the branches, like the model's up GEMM.
+            // Red: all six nodes are already adjacent; only the additional scaled reader blocks fusion.
+            ggml_build_forward_expand(gf, extra_reader ? low : reader);
+            if (extra_reader) {
+                ggml_build_forward_expand(gf, inject);
+            }
+        }
+        return extra_reader ? reader : inject;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t == src) {
+                init_tensor_offset_pattern(src, -18.5f, 0.37f);
+                const float neg_zero = -0.0f;
+                ggml_backend_tensor_set(src, &neg_zero, 0, sizeof(neg_zero));
+            } else if (!t->view_src) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        count.sample(backend);
+        const auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_act_supported");
+        if (count.read && supported) {
+            const char * env = getenv("GGML_VK_FUSE_HC_ACT");
+            expected_delta = !extra_reader && supported(backend) && (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        return count.before;
+    }
+    uint64_t fusion_count(ggml_backend_t backend) override { return count.read ? count.read(backend) : 0; }
+    int expected_fusion_delta() override { return expected_delta; }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!is_vulkan(backend)) {
+            return {};
+        }
+        if (expected_delta < 0) {
+            return "missing Vulkan HC_ACT counter or support proc";
+        }
+        const uint64_t before = count.read(backend);
+        for (ggml_tensor * out : {low, inject}) {
+            const size_t size = ggml_nbytes(out);
+            std::vector<uint8_t> actual(size), separate(size);
+            ggml_backend_tensor_get(out, actual.data(), 0, size);
+            ggml_backend_tensor_memset(out, 0xff, 0, size); // stale output cannot pass the replay
+            ggml_graph_clear(gf);
+            ggml_build_forward_expand(gf, out);
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                return std::string("unfused compute failed: ") + out->name;
+            }
+            ggml_backend_tensor_get(out, separate.data(), 0, size);
+            if (actual != separate) {
+                return std::string("unfused byte mismatch: ") + out->name;
+            }
+        }
+        return count.read(backend) == before ? "" : "HC_ACT fired during unfused replay";
+    }
+};
+
 // DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL(weight), as the qwen4exp hc combine feeds the next hc mix's grouped
 // norm; a CONCAT reads the combine output again, as the next combine does. Vulkan runs the three as one norm pass.
 // self_compare: the same chain with an unrelated node between the combine and the norm (no fusion) on the same
@@ -20462,6 +20572,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    for (int64_t n_tokens : {1, 8, 512}) {
+        test_cases.emplace_back(new test_hc_act(256, 4, n_tokens));
+        test_cases.emplace_back(new test_hc_act(37, 5, n_tokens)); // ragged boundary and row pitch; non-power-of-two scale
+    }
+    test_cases.emplace_back(new test_hc_act(256, 4, 8, true));
+
     // hc combine + the next grouped norm (Qwen4-35B-A3B n_embd 2048, Qwen4-Exp 2560): decode, ragged and prompt batches
     for (int64_t n_tokens : {1, 7, 512}) {
         test_cases.emplace_back(new test_hc_post_rms_norm(2048, n_tokens));

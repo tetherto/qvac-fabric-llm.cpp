@@ -1,0 +1,29 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer Src { float src[]; };
+layout(binding = 1, std430) writeonly buffer Low { float low[]; };
+layout(binding = 2, std430) writeonly buffer Inject { float inject[]; };
+layout(push_constant) uniform Params {
+    uint count, width, low_width;
+    uint src_offset, low_offset, inject_offset;
+    float scale_in, bias_in, scale_out, bias_out;
+} p;
+
+void main() {
+    // Same grid as ggml_vk_elementwise_dispatch (512 x 512 panels).
+    uint i = gl_GlobalInvocationID.z * 262144u + gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    uint token = i / p.width;
+    uint row = i - token * p.width;
+    float x = src[p.src_offset + i] * p.scale_in + p.bias_in;
+    float denominator = 1.0f + exp(-x);
+    if (row < p.low_width) {
+        low[p.low_offset + token * p.low_width + row] = x / denominator;
+    } else {
+        float sigmoid = 1.0f / denominator;
+        inject[p.inject_offset + token * (p.width - p.low_width) + (row - p.low_width)] = sigmoid * p.scale_out + p.bias_out;
+    }
+}
