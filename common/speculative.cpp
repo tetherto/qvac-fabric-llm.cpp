@@ -2092,6 +2092,27 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        // LLAMA_SPEC_TREE=1: a tree of the most likely draft tokens instead of the greedy chain, LLAMA_SPEC_TREE_N nodes
+        // (default: as many as the chain)
+        static const bool    spec_tree   = getenv("LLAMA_SPEC_TREE") && atoi(getenv("LLAMA_SPEC_TREE")) != 0;
+        static const int32_t spec_tree_n = getenv("LLAMA_SPEC_TREE_N") ? atoi(getenv("LLAMA_SPEC_TREE_N")) : 0;
+
+        // a causal draft computes each row of a block from the rows before it only (the attention and the convs look
+        // back), so a block of the step's longest draft yields the same lattice rows as a full block, from fewer rows
+        // of the draft and its LM head. the blocks of a step have one size, and a tree reads the whole lattice
+        int32_t n_draft = params.n_max;
+        if (causal_attn) {
+            int32_t n_need = 0;
+            for (const auto & dp : dparams) {
+                if (!dp.drafting) {
+                    continue;
+                }
+                const bool tree = spec_tree && !(params.probabilistic && dp.result_q) && dp.result_parents;
+                n_need = std::max(n_need, tree || dp.n_max <= 0 ? params.n_max : std::min(params.n_max, dp.n_max));
+            }
+            n_draft = std::max(1, std::min(n_draft, n_need));
+        }
+
         // decodes the blocks in the batch and reads back their drafts
         auto decode_blocks = [&]() -> bool {
             if (batch.size() == 0) {
@@ -2126,10 +2147,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
                 }
 
-                // LLAMA_SPEC_TREE=1: a tree of the most likely draft tokens instead of the greedy chain, LLAMA_SPEC_TREE_N nodes
-                // (default: as many as the chain)
-                static const bool    spec_tree   = getenv("LLAMA_SPEC_TREE") && atoi(getenv("LLAMA_SPEC_TREE")) != 0;
-                static const int32_t spec_tree_n = getenv("LLAMA_SPEC_TREE_N") ? atoi(getenv("LLAMA_SPEC_TREE_N")) : 0;
                 if (spec_tree && !sample && dp.result_parents) {
                     common_speculative_lattice_tree(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
                             spec_tree_n > 0 ? spec_tree_n : n_block_tokens - 1, result, *dp.result_parents, dp.result_est);
@@ -2154,7 +2171,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             if (batch.size() + n_block_tokens > n_decode_max && !decode_blocks()) {
                 return;
