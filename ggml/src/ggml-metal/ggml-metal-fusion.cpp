@@ -1272,8 +1272,9 @@ static bool ggml_metal_fusion_check_fwht_signed(
     return ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 1);
 }
 
-// RMS_NORM + MUL + UNARY(SILU) + MUL: the gated norm silu(z)*(norm(x)*w); the UNARY reads the gate, not the chain, so
-// the checks live here (unsafe = true) and the norm, the weighted norm and the activation must have no other consumers
+// RMS_NORM + MUL + UNARY(SILU or SIGMOID) + MUL: the gated norm act(z)*(norm(x)*w) (Qwen3.5: silu, qwen4exp: sigmoid);
+// the UNARY reads the gate, not the chain, so the checks live here (unsafe = true) and the norm, the weighted norm and
+// the activation must have no other consumers
 static bool ggml_metal_fusion_check_rms_norm_gate(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
@@ -1291,7 +1292,8 @@ static bool ggml_metal_fusion_check_rms_norm_gate(
     const ggml_tensor * z = act->src[0];
 
     const bool ok =
-        mul->src[0] == norm && ggml_get_unary_op(act) == GGML_UNARY_OP_SILU && gated->src[0] == mul && gated->src[1] == act &&
+        mul->src[0] == norm && (ggml_get_unary_op(act) == GGML_UNARY_OP_SILU || ggml_get_unary_op(act) == GGML_UNARY_OP_SIGMOID) &&
+        gated->src[0] == mul && gated->src[1] == act &&
         x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && z->type == GGML_TYPE_F32 &&
         norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && act->type == GGML_TYPE_F32 && gated->type == GGML_TYPE_F32 &&
         w->ne[0] == x->ne[0] && ggml_is_contiguous_rows(w) && ggml_is_contiguous_rows(z) &&
@@ -1306,7 +1308,7 @@ static bool ggml_metal_fusion_check_rms_norm_gate(
         return false;
     }
 
-    // a RESHAPE of the gate is a view of an outside tensor, so only the non-empty nodes are checked for consumers
+    // a RESHAPE or VIEW of the gate is a view of an outside tensor, so only the non-empty nodes are checked for consumers
     const int outputs[1] = { node_idxs[idx + 3] };
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), outputs, 1)) {
         return false;
@@ -2393,6 +2395,9 @@ static const std::vector<ggml_op> ops_rms_norm_scale   = { GGML_OP_RMS_NORM, GGM
 static const std::vector<ggml_op> ops_rms_norm_gate    = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
 // the UNARY reads the gate through a RESHAPE that the graph places right before it
 static const std::vector<ggml_op> ops_rms_norm_rs_gate = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+// or through one or two VIEWs: qwen4exp's z is a slice of the qkvz matmul, viewed per head
+static const std::vector<ggml_op> ops_rms_norm_v_gate  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_rms_norm_vv_gate = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 
 static const std::vector<ggml_op> ops_l2_clip       = { GGML_OP_L2_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_l2_clip_f     = { GGML_OP_L2_NORM, GGML_OP_SCALE, GGML_OP_MUL };
@@ -3319,6 +3324,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_L2_CLIP,      ops_mul_l2_clip_f,    {}, false, ggml_metal_fusion_check_l2_clip },
     { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_gate,    {}, true,  ggml_metal_fusion_check_rms_norm_gate },
     { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_rs_gate, {}, true,  ggml_metal_fusion_check_rms_norm_gate },
+    { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_v_gate,  {}, true,  ggml_metal_fusion_check_rms_norm_gate },
+    { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_vv_gate, {}, true,  ggml_metal_fusion_check_rms_norm_gate },
 
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_2, {}, false, ggml_metal_fusion_check_add_chain },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_3, {}, false, ggml_metal_fusion_check_add_chain },
@@ -3844,6 +3851,26 @@ void ggml_metal_fusion_add_alloc_deps(
         ggml_tensor * cc = conv->src[0];
         add_alloc_dep(user_data, cc->src[0], un);
         add_alloc_dep(user_data, cc->src[1], un);
+    }
+
+    // the gated norm (GGML_METAL_FUSION_RMS_NORM_GATE) reads the norm input, its weight and the gate until it writes the
+    // gated output. a gate made after the norm (kimi-linear's sigmoid of g_b(g_a(x))) puts its projections between them
+    // in the build order and only the reorder brings the pattern together, so the raw walk below did not see it: a plan
+    // could then place the output over the norm input, and the fusion fell back to separate kernels
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * gated = gf->nodes[i];
+        if (gated->op != GGML_OP_MUL || gated->src[0]->op != GGML_OP_MUL || gated->src[1]->op != GGML_OP_UNARY) {
+            continue;
+        }
+        ggml_tensor * mul = gated->src[0];
+        ggml_tensor * act = gated->src[1];
+        const ggml_unary_op uop = ggml_get_unary_op(act);
+        if (mul->src[0]->op != GGML_OP_RMS_NORM || (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID)) {
+            continue;
+        }
+        add_alloc_dep(user_data, mul->src[0]->src[0], gated);
+        add_alloc_dep(user_data, mul->src[1], gated);
+        add_alloc_dep(user_data, act->src[0], gated);
     }
 
     for (int i = 0; i < gf->n_nodes; ++i) {

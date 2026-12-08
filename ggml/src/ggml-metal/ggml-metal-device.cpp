@@ -3338,6 +3338,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
                     GGML_ASSERT(n_fuse == 4);
                     snprintf(base, 256, "kernel_rms_norm_mul_silu_f32%s", suffix);
                     break;
+                case GGML_METAL_NORM_EPI_SIGMOID_GATE:
+                    GGML_ASSERT(n_fuse == 4);
+                    snprintf(base, 256, "kernel_rms_norm_mul_sigmoid_f32%s", suffix);
+                    break;
                 default: GGML_ABORT("fatal error");
             } break;
         default: GGML_ABORT("fatal error");
