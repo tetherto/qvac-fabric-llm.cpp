@@ -3340,6 +3340,34 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    // contiguous F32 -> F16: a flat pass, four elements per thread
+    {
+        ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
+        ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+
+        if (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16 &&
+            ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+            ggml_nelements(op) % 4 == 0 && ggml_nelements(op)/4 <= UINT32_MAX &&
+            bid_src0.offs % 16 == 0 && bid_dst.offs % 16 == 0) {
+            ggml_metal_kargs_cpy_c4 args = {
+                /*.n4 =*/ ggml_nelements(op)/4,
+            };
+
+            auto pipeline = ggml_metal_library_get_pipeline_cpy_c4(lib, op->src[0]->type, op->type);
+
+            const int nth = 256;
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (args.n4 + nth - 1)/nth, 1, 1, nth, 1, 1);
+
+            return 1;
+        }
+    }
+
     auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
 
     GGML_ASSERT(ne00 % ggml_blck_size(op->src[0]->type) == 0);

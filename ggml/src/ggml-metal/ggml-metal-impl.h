@@ -379,6 +379,10 @@ typedef struct {
 } ggml_metal_kargs_cpy;
 
 typedef struct {
+    int64_t n4; // number of 4-element groups
+} ggml_metal_kargs_cpy_c4;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
