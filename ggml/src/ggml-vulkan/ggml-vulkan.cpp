@@ -9882,7 +9882,8 @@ static vk_hc_pre_epilogue ggml_vk_match_hc_pre(const ggml_backend_vk_context * c
 static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k,
                                   const ggml_cgraph * graph = nullptr, int node_idx = 0,
                                   vk_buffer src0_override = nullptr, vk_buffer src1_override = nullptr, vk_buffer dst_override = nullptr,
-                                  uint32_t split_k_override = 0, uint64_t src1_override_offset = 0) {
+                                  uint32_t split_k_override = 0, uint64_t src1_override_offset = 0,
+                                  int64_t split_k_ne11 = 0) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
@@ -10017,9 +10018,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     constexpr uint32_t convrot_small_split_k = 2;
     const bool convrot_small_split = src0_override != nullptr && full_f32 && !disable_split_k &&
                                      ggml_vk_convrot_gemm_prefers_split_k(ctx->device, ne01, ne11, ne10);
-    const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
+    // a column chunk picks split_k for the whole GEMM's width (split_k_ne11), so it sums K in the same order
+    const uint32_t split_n = split_k_ne11 > 0 ? (uint32_t) split_k_ne11 : ne11;
+    const bool narrow_n = mmp_map->back().narrow_n_max != 0 && split_n <= mmp_map->back().narrow_n_max;
     const uint32_t split_k = split_k_override ? split_k_override :
-                             convrot_small_split ? convrot_small_split_k : ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, src0->type);
+                             convrot_small_split ? convrot_small_split_k : ggml_vk_guess_split_k(ctx, ne01, split_n, ne10, disable_split_k, pipeline, narrow_n, src0->type);
     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
     if (use_stream_k && stream_k_groups == 0) {
         pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
@@ -11815,8 +11818,14 @@ static int64_t ggml_vk_dense_n_chunk_cols(ggml_backend_vk_context * ctx, const g
     return wide && ggml_vk_match_hc_pre(ctx, cgraph, node_idx).out == nullptr ? dense_n_chunk_cols_radv_rdna3 : 0;
 }
 
-// One GEMM per column chunk, each converting its own B. The chunk copies share one address, which the B cache would
-// take for the B it already holds, so the cache is dropped before every chunk.
+// The columns of the next chunk: a remainder narrow enough for the producer-wave tile joins it, so every chunk keeps the
+// whole GEMM's tile.
+static int64_t ggml_vk_dense_n_chunk_width(int64_t rest, int64_t chunk) {
+    return rest <= chunk + int64_t(GGML_VK_Q8_0_WMMA_PW_COLS) ? rest : chunk;
+}
+
+// One GEMM per column chunk, each converting its own B and splitting K as the whole GEMM would. The chunk copies share
+// one address, which the B cache would take for the B it already holds, so the cache is dropped before every chunk.
 static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
                                       ggml_tensor * src1, ggml_tensor * dst, int64_t chunk) {
     ctx->dense_n_chunk_count.fetch_add(1, std::memory_order_relaxed);
@@ -11825,16 +11834,18 @@ static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context 
         GGML_LOG_INFO("ggml_vulkan: dense Q8_0 GEMM runs as %lld-column chunks (m=%lld n=%lld k=%lld)\n", (long long) chunk,
                       (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
     }
-    for (int64_t n0 = 0; n0 < src1->ne[1]; n0 += chunk) {
+    for (int64_t n0 = 0, width = 0; n0 < src1->ne[1]; n0 += width) {
+        width = ggml_vk_dense_n_chunk_width(src1->ne[1] - n0, chunk);
         ggml_tensor src1_chunk = *src1;
         ggml_tensor dst_chunk  = *dst;
         src1_chunk.view_src = src1->view_src ? src1->view_src : src1;
         dst_chunk.view_src  = dst->view_src ? dst->view_src : dst;
         src1_chunk.view_offs += n0 * src1->nb[1];
         dst_chunk.view_offs  += n0 * dst->nb[1];
-        src1_chunk.ne[1] = dst_chunk.ne[1] = std::min(chunk, src1->ne[1] - n0);
+        src1_chunk.ne[1] = dst_chunk.ne[1] = width;
         ctx->prealloc_y_last_tensor_used = nullptr;
-        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, &src1_chunk, &dst_chunk, false);
+        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, &src1_chunk, &dst_chunk, false, nullptr, 0, nullptr, nullptr, nullptr, 0, 0,
+                              src1->ne[1]);
     }
     ctx->prealloc_y_last_tensor_used = nullptr;
 }

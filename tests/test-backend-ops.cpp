@@ -22764,9 +22764,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2048, 1100, 1024));
     test_cases.emplace_back(new test_mul_mat_dense_n_chunk(2047, 1100, 1024));
-    // bit for bit at the Qwen4-35B-A3B shapes that chunk, with a ragged and a whole last chunk
+    // bit for bit at the Qwen4-35B-A3B shapes that chunk, with a whole last chunk and the ragged server prompt batches
     for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {12288, 2048}, {2048, 4096}, {8192, 2048}}) {
-        for (int64_t n : {1000, 2048}) {
+        for (int64_t n : {1000, 1029, 1759, 2044, 2048}) {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, k));
         }
     }
