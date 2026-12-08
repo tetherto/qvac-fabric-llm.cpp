@@ -84,17 +84,17 @@ shared f16vec4 vstage_sh[NSG * 16 * (KT / 4)];
 
 // skip the O rescale of a row block whose rows all kept their running max (eM == 1 exactly, so the
 // skipped multiply is an identity and the result is bit-identical); at depth the max rarely moves
-const bool MR_LAZY = (Flags & 256) != 0;
+const bool MR_LAZY = (Flags & 2048) != 0;
 // drop the loop-end barrier (hazard argument at the loop end)
-const bool MR_NOEB = (Flags & 512) != 0;
+const bool MR_NOEB = (Flags & 4096) != 0;
 // issue the tile's V^T loads right after the S store, before the softmax barrier
-const bool MR_VPOST = (Flags & 1024) != 0;
+const bool MR_VPOST = (Flags & 8192) != 0;
 
 // Folded bias table: binding 8 holds its weights [FOLD_K, BiasBins], binding 11 its inputs [FOLD_K, heads, queries].
 // A tile's window for row block rb starts at rb's lowest unmasked bin w0: S subgroup (rb, half h) computes bins
 // w0 + 16 h .. + 15 of rb's 16 rows with one f16 WMMA, the table GEMM's single K step. The softmax threads load the
 // next tile's bins and post their bounds, so the window's weights load during PV; a bin past it takes a scalar dot.
-const bool BIAS_FOLDED = (Flags & 16384) != 0;
+const bool BIAS_FOLDED = (Flags & 131072) != 0;
 // named spec constants per && operand: with an unnamed (Flags & k) != 0 operand glslang emits a branch, which RADV
 // 25.2 fails to compile
 const bool MR_BIAS = USE_BIAS && MASK_ENABLE && BIAS_FOLDED;
@@ -298,7 +298,6 @@ void main() {
     const uint32_t sm_row = tid / 4;
     const uint32_t sm_seg = tid % 4;
     const uint32_t sm_tok = ROW_TOK(sm_row);
-    const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
     float Mf = NEG_FLT_MAX_OVER_2;
     float Lf = 0.0;
 

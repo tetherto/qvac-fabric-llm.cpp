@@ -361,9 +361,9 @@ stay on ggml), its default units are `cpu_and_ane`, where the M2 places 1439
 of its 1449 operations on the Neural Engine and 10 on the CPU, and the
 k-means makes its generation take about 7 minutes on an M2 before the
 compile. Its memory envelope is validated for `cpu_and_ane` on an M2 and on
-the M4 Max CI runners: 714 MiB, the 440 MiB palettized weights as resident
-plus a 274 MiB preparation allowance (the settled footprint grew by at most
-35 MiB). See
+the M4 Max CI runners: 720 MiB, the 440 MiB palettized weights as resident
+plus a 280 MiB preparation allowance (the settled footprint grew by at most
+43 MiB). See
 [docs/backends.md](docs/backends.md#tdt-06b-v3-encoder-6-bit-palettized).
 
 The CTC 0.6B and Unified RNN-T 0.6B templates have the same 15 s capacity and
@@ -390,7 +390,7 @@ example the 1101-frame one from the `jfk.wav` export example) to use the
 generated encoder. Its memory envelope is validated for the default `all`
 compute units on an M2 and an M4 Max; other units report
 `unsupported(unvalidated_units)` and keep the encoder on ggml. The measured
-envelope is 807 MiB: 393 MiB resident plus a 414 MiB load allowance, set by
+envelope is 824 MiB: 400 MiB resident plus a 424 MiB load allowance, set by
 the M4 Max, where the settled footprint grew by up to 314 MiB (in most runs
 more than the fp16 weights) against at most 63 MiB on the M2. The template
 matches only the EOU geometry it was traced from and refuses a GGUF that
@@ -457,6 +457,7 @@ names; missing fixtures and runtime skips cannot satisfy a required test. See
 | MOSS-Transcribe-Diarize (conversion, CLI, API, tests) | [docs/moss-transcribe.md](docs/moss-transcribe.md) |
 | Benchmark method, CI snapshots, decode optimization history | [docs/performance.md](docs/performance.md) |
 | Desktop benchmark coverage (CTC, IndicConformer, TDT, Unified, EOU, Nemotron ASR, Sortformer batch and streaming, Nemotron 3 Diarization, MOSS-Transcribe-Diarize), metrics and runner limits | [Benchmark coverage](../docs/PERFORMANCE.md#benchmark-coverage) |
+| Metal memory benchmarks for Parakeet TDT, Unified and Nemotron | [Metal ASR memory on CI](../docs/PERFORMANCE.md#metal-asr-memory-on-ci) |
 
 ## License
 

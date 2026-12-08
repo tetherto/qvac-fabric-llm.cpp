@@ -41,6 +41,8 @@ struct Params {
     src1_ne1: u32,
     src1_ne2: u32,
     src1_ne3: u32,
+
+    offset_dst: u32,
 };
 
 @group(0) @binding(PARAMS_BINDING)
@@ -80,7 +82,10 @@ fn src1_idx_from_coords(coords: vec4<u32>) -> u32 {
 }
 
 fn in_set_view(rel: u32, coords: vec4<u32>) -> bool {
-    return view_rel_from_coords(coords) == rel;
+    // the view strides can be larger than src1, so every dim needs a bound check
+    return coords.x < params.src1_ne0 && coords.y < params.src1_ne1 &&
+           coords.z < params.src1_ne2 && coords.w < params.src1_ne3 &&
+           view_rel_from_coords(coords) == rel;
 }
 
 @compute @workgroup_size(WG_SIZE)
@@ -96,17 +101,25 @@ fn main(@builtin(num_workgroups) num_wg: vec3<u32>,
     let coords = decode_src1_coords(gid_i);
 
     let src1_idx = params.offset_src1 + src1_idx_from_coords(coords);
-    let dst_idx = params.offset_view + view_rel_from_coords(coords);
+    let dst_idx = params.offset_dst + params.offset_view + view_rel_from_coords(coords);
 
+#ifdef ACC
+    dst[dst_idx] = dst[dst_idx] + src1[src1_idx];
+#else
     dst[dst_idx] = src1[src1_idx];
+#endif
 #else
     let rel = select(params.ne, gid_i - params.offset_view, gid_i >= params.offset_view);
     let coords = decode_view_coords(rel);
 
     if (rel < params.stride_dst13 * params.src1_ne3 && in_set_view(rel, coords)) {
-        dst[gid_i] = src1[params.offset_src1 + src1_idx_from_coords(coords)];
+#ifdef ACC
+        dst[params.offset_dst + gid_i] = src0[params.offset_src0 + gid_i] + src1[params.offset_src1 + src1_idx_from_coords(coords)];
+#else
+        dst[params.offset_dst + gid_i] = src1[params.offset_src1 + src1_idx_from_coords(coords)];
+#endif
     } else {
-        dst[gid_i] = src0[params.offset_src0 + gid_i];
+        dst[params.offset_dst + gid_i] = src0[params.offset_src0 + gid_i];
     }
 #endif
 }
