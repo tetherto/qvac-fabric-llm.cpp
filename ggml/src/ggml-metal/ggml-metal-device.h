@@ -164,7 +164,7 @@ int    ggml_metal_op_mul_mat_mma_nsplit      (const struct ggml_tensor * op, int
 size_t ggml_metal_op_mul_mat_extra_splitk_mma(const struct ggml_tensor * op, int gpu_family);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_id     (ggml_metal_library_t lib, const struct ggml_tensor * op);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool sorted);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool sorted, bool glu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsplit);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_splitk_reduce(ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add, bool norm);

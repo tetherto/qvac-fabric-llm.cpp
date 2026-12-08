@@ -22613,6 +22613,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_stacked));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, false, 2048, n, 512,  mmid_repack_variant::mul));
     }
+    // gate and up of separate weights with their GLU from the sorted kernel's token counts (Metal: kernel_mul_mm_id_srt_glu
+    // on the devices with the sorted kernel), Qwen4-35B-A3B's shapes
+    for (int64_t n : { 12, 16, 32, 64, 128 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_split));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split));
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.

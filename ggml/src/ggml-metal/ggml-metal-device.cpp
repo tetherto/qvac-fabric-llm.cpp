@@ -1493,10 +1493,12 @@ static constexpr int GGML_METAL_MM_ID_GRP_NSG = 2;
 static constexpr int GGML_METAL_MM_ID_GRP_NSG_LONG_K = 8;
 static constexpr int GGML_METAL_MM_ID_GRP_LONG_K     = 2048;
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool sorted) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool sorted, bool glu) {
     char name[256];
 
-    snprintf(name, 256, "kernel_mul_mm_id_%s_%s%s_%s", sorted ? "srt" : "grp", ggml_type_name(op->src[0]->type),
+    GGML_ASSERT(!glu || (sorted && op->src[0]->type == GGML_TYPE_Q8_0));
+
+    snprintf(name, 256, "kernel_mul_mm_id_%s%s_%s%s_%s", sorted ? "srt" : "grp", glu ? "_glu" : "", ggml_type_name(op->src[0]->type),
             ggml_metal_tensor_is_r32(op->src[0]) ? "_r32" : "", ggml_type_name(op->src[1]->type));
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -1510,11 +1512,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(gg
         nsg /= 2;
     }
 
-    // 32 rows per threadgroup; the iq4_nl table (256 half2), then the parts of K of simdgroups 1.. (32 rows x 16 pairs)
+    // 32 rows per threadgroup; the iq4_nl table (256 half2), then the parts of K of simdgroups 1.. (32 rows x 16 pairs),
+    // with glu those of the up rows after them
     res.nsg  = nsg;
     res.nr0  = 32;
     res.nr1  = 16;
-    res.smem = std::max((size_t) 256*2*sizeof(uint16_t), (size_t) (nsg - 1)*32*16*sizeof(float));
+    res.smem = std::max((size_t) 256*2*sizeof(uint16_t), (size_t) (glu ? 2 : 1)*(nsg - 1)*32*16*sizeof(float));
 
     return res;
 }

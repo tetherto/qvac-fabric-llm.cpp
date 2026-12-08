@@ -316,6 +316,16 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                 res += ggml_metal_op_mul_mat_id_extra_tpe(tensor);
                 res += ggml_metal_op_mul_mat_id_extra_ids(tensor);
             } break;
+        case GGML_OP_GLU:
+            {
+                // a sorted MUL_MAT_ID pair fused with its GLU sorts its pairs into the GLU's buffer
+                // (GGML_METAL_FUSION_MUL_MV_GLU, ggml_metal_op_mul_mat_id_srt_glu)
+                const ggml_tensor * mm = tensor->src[0];
+                if (mm && mm->op == GGML_OP_MUL_MAT_ID) {
+                    res += ggml_metal_op_mul_mat_id_extra_tpe(mm);
+                    res += ggml_metal_op_mul_mat_id_extra_ids(mm);
+                }
+            } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
