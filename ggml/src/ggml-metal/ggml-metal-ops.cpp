@@ -2173,7 +2173,12 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
 
     const bool vec4 = ggml_metal_op_get_rows_use_vec4(op);
 
-    auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type, vec4);
+    // rows of fewer elements than a simdgroup (tree verify gathers single columns): a thread per row
+    const ggml_type t0 = op->src[0]->type;
+    const bool small = !vec4 && ne00 < 32 &&
+        (t0 == GGML_TYPE_F32 || t0 == GGML_TYPE_F16 || t0 == GGML_TYPE_BF16 || t0 == GGML_TYPE_I32);
+
+    auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type, vec4, small);
 
     ggml_metal_kargs_get_rows args = {
         /*.ne00t =*/ vec4 ? ne00/4 : ggml_is_quantized(op->src[0]->type) ? ne00/16 : ne00,
@@ -2190,15 +2195,21 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
         /*.nb3   =*/ nb3,
     };
 
-    const int nth = std::min(args.ne00t, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-
-    const int nw0 = (args.ne00t + nth - 1)/nth;
-
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+
+    if (small) {
+        const int nth = std::min(256, std::min(32*((ne10 + 31)/32), ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)));
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne10 + nth - 1)/nth, ne11, ne12, nth, 1, 1);
+        return 1;
+    }
+
+    const int nth = std::min(args.ne00t, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+    const int nw0 = (args.ne00t + nth - 1)/nth;
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
 

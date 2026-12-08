@@ -395,6 +395,34 @@ kernel void kernel_get_rows_f(
     }
 }
 
+// rows of a few elements (fewer than a simdgroup): a thread per row instead of a threadgroup per row. tree verify gathers
+// single columns this way (the conv windows of build_conv_state_store), hundreds of thousands of 1-element rows
+template<typename T0, typename T>
+kernel void kernel_get_rows_f_small(
+        constant ggml_metal_kargs_get_rows & args,
+        device const void * src0,
+        device const void * src1,
+        device       void * dst,
+        uint3               tgpig[[threadgroup_position_in_grid]],
+        ushort              tiitg[[thread_index_in_threadgroup]],
+        ushort3             ntg [[threads_per_threadgroup]]) {
+    const int32_t i10 = tgpig.x*ntg.x + tiitg;
+    if (i10 >= args.ne10) {
+        return;
+    }
+    const int32_t i11 = tgpig.y;
+    const int32_t i12 = tgpig.z;
+
+    const int32_t r = ((const device int32_t *) ((const device char *) src1 + i12*args.nb12 + i11*args.nb11 + i10*args.nb10))[0];
+
+    auto psrc = (const device T0 *) ((const device char *) src0 + i12*args.nb03 + i11*args.nb02 + r*args.nb01);
+    auto pdst = (      device T  *) ((      device char *)  dst + i12*args.nb3  + i11*args.nb2  + i10*args.nb1);
+
+    for (int ind = 0; ind < args.ne00t; ++ind) {
+        pdst[ind] = psrc[ind];
+    }
+}
+
 typedef decltype(kernel_get_rows_f<float, float>) get_rows_f_t;
 
 template [[host_name("kernel_get_rows_f32")]]  kernel get_rows_f_t kernel_get_rows_f<float, float>;
@@ -403,6 +431,12 @@ template [[host_name("kernel_get_rows_f16")]]  kernel get_rows_f_t kernel_get_ro
 template [[host_name("kernel_get_rows_i32")]]  kernel get_rows_f_t kernel_get_rows_f<int32_t, int32_t>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_get_rows_bf16")]] kernel get_rows_f_t kernel_get_rows_f<bfloat, float>;
+#endif
+template [[host_name("kernel_get_rows_f32_small")]] kernel get_rows_f_t kernel_get_rows_f_small<float, float>;
+template [[host_name("kernel_get_rows_f16_small")]] kernel get_rows_f_t kernel_get_rows_f_small<half,  float>;
+template [[host_name("kernel_get_rows_i32_small")]] kernel get_rows_f_t kernel_get_rows_f_small<int32_t, int32_t>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_get_rows_bf16_small")]] kernel get_rows_f_t kernel_get_rows_f_small<bfloat, float>;
 #endif
 
 typedef decltype(kernel_get_rows_q<block_q4_0, 2, dequantize_q4_0>) get_rows_q_t;

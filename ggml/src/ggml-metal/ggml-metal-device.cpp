@@ -169,11 +169,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_2d(ggml_met
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows(ggml_metal_library_t lib, ggml_type tsrc, bool vec4) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows(ggml_metal_library_t lib, ggml_type tsrc, bool vec4, bool small) {
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_get_rows_%s%s", ggml_type_name(tsrc), vec4 ? "_4" : "");
+    snprintf(base, 256, "kernel_get_rows_%s%s%s", ggml_type_name(tsrc), vec4 ? "_4" : "", small ? "_small" : "");
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

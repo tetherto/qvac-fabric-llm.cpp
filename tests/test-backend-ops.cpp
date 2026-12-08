@@ -19836,6 +19836,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_K, 4096, 5, 4, 1, 1, false, false, 0, 0.03f));
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // rows shorter than a simdgroup (Metal: a thread per row), as tree verify gathers single conv columns: 72 of 81 columns
+    // of each of 1024 channels
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  1, 81, 72, 1024, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  3, 40, 300, 3, 2, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16,  7, 9, 33, 2, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_BF16, 31, 5, 4, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32,  5, 6, 70, 3, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 8, 5, 4, 1, true));
     // per-expert scales: 128 experts, 8 used, decode to prefill; and wider rows
     for (int64_t tokens : {1, 7, 512}) {
         test_cases.emplace_back(new test_get_rows_repeat(1, 128, 8, tokens));
