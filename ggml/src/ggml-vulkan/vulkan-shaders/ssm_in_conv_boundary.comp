@@ -1,0 +1,39 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+#include "ssm_in_conv.glsl"
+
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer Raw    { vec4 raw[]; };
+layout(binding = 1) readonly buffer Filter { mat4 filter4[]; };
+layout(binding = 2) readonly buffer State  { float history[]; };
+layout(binding = 3) writeonly buffer Silu  { vec4 silu[]; };
+
+void main() {
+    const uint c4 = gl_GlobalInvocationID.x;
+    if (c4 >= p.C / 4) {
+        return;
+    }
+    const uint t = gl_WorkGroupID.y * TILE_T;
+    const uint m4 = p.M / 4, channels4 = p.C / 4;
+    const mat4 w = transpose(filter4[c4]);
+    vec4 prev[3];
+    [[unroll]] for (uint j = 0; j < 3; ++j) {
+        if (t == 0) {
+            // ggml stores history[channel][tap], not history[tap][channel].
+            const uint h = 12 * c4 + j;
+            prev[j] = vec4(history[h], history[h + 3], history[h + 6], history[h + 9]);
+        } else {
+            prev[j] = raw[(t - 3 + j) * m4 + c4];
+        }
+    }
+    [[unroll]] for (uint j = 0; j < 3; ++j) {
+        if (t + j < p.N) {
+            const vec4 x = raw[(t + j) * m4 + c4];
+            silu[(t + j) * channels4 + c4] = conv_silu(w, prev[0], prev[1], prev[2], x);
+            prev[0] = prev[1];
+            prev[1] = prev[2];
+            prev[2] = x;
+        }
+    }
+}

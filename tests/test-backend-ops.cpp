@@ -9886,8 +9886,9 @@ struct test_mul_mat : public test_case {
 };
 
 // quantizes random rows of k weights into data, each at a multiple of row_stride bytes
-static void init_quantized_rows(ggml_type type, int64_t k, int64_t n_rows, size_t row_stride, std::vector<uint8_t> & data) {
-    std::default_random_engine gen(std::random_device{}());
+static void init_quantized_rows(ggml_type type, int64_t k, int64_t n_rows, size_t row_stride, std::vector<uint8_t> & data,
+                                std::default_random_engine::result_type seed = std::random_device{}()) {
+    std::default_random_engine gen(seed);
     std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
     std::vector<float> row(k);
     for (int64_t r = 0; r < n_rows; ++r) {
@@ -9895,6 +9896,157 @@ static void init_quantized_rows(ggml_type type, int64_t k, int64_t n_rows, size_
         ggml_quantize_chunk(type, row.data(), data.data() + r*row_stride, 0, 1, k, nullptr);
     }
 }
+
+// GDN prefill: convolve only the leading QKV channels, preserve the raw Z rows and the raw history suffix.
+struct test_ssm_in_conv : public test_case {
+    static constexpr int64_t h = 3;
+    const int64_t n, m, c, k, slots;
+    const bool extra_reader;
+    const bool misaligned; // the conv taps start 4 bytes into their allocation
+    ggml_tensor * w = nullptr, * x = nullptr, * kernel = nullptr, * cache = nullptr;
+    ggml_tensor * read_index = nullptr, * slot_order = nullptr;
+    std::vector<ggml_tensor *> verify;
+    backend_dispatch_counter count{"ggml_backend_vk_ssm_in_conv_count"};
+    backend_supported_fn support = nullptr;
+    bool capable = false;
+    int expected = -1;
+
+    test_ssm_in_conv(int64_t n, int64_t m = 12288, int64_t c = 8192, int64_t k = 2048, int64_t slots = 1,
+                     bool extra_reader = false, bool misaligned = false)
+        : n(n), m(m), c(c), k(k), slots(slots), extra_reader(extra_reader), misaligned(misaligned) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_IN_CONV"; }
+    std::string vars() override { return VARS_TO_STR7(n, m, c, k, slots, extra_reader, misaligned); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+    bool needs_graph_optimizer(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        if (misaligned) {
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (h + 1) * c + 1);
+            kernel = ggml_view_2d(ctx, base, h + 1, c, (h + 1) * sizeof(float), sizeof(float));
+        } else {
+            kernel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h + 1, c);
+        }
+        ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * qkv = ggml_view_3d(ctx, mm, c, n, 1, mm->nb[1], mm->nb[2], 0);
+        ggml_tensor * z = ggml_view_2d(ctx, mm, m - c, n, mm->nb[1], c * sizeof(float));
+
+        // Read cell 1. The no-rollback CPY updates exactly that same storage; with rollback, two cells
+        // per slot make the destination pitched and the gather reads the old state before the store.
+        constexpr int64_t cells = 2;
+        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h*c, cells*slots);
+        const auto cell = [&] { return ggml_view_2d(ctx, cache, h*c, 1, cache->nb[1], cache->nb[1]); };
+        read_index = slots > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        ggml_tensor * rows = read_index ? ggml_get_rows(ctx, cache, read_index) : cell();
+        ggml_tensor * past = ggml_reshape_3d(ctx, rows, h, c, 1);
+        ggml_tensor * cc = ggml_concat(ctx, past, ggml_transpose(ctx, qkv), 0);
+        ggml_tensor * silu = ggml_silu(ctx, ggml_ssm_conv(ctx, cc, kernel));
+        ggml_set_name(silu, "convolved_qkv_silu");
+        if (gf) {
+            ggml_build_forward_expand(gf, silu);
+        }
+        ggml_tensor * history;
+        slot_order = nullptr;
+        if (slots == 1) {
+            ggml_tensor * tail = ggml_view_3d(ctx, cc, h, c, 1, cc->nb[1], cc->nb[2], n * sizeof(float));
+            history = ggml_cpy(ctx, tail, cell());
+        } else {
+            GGML_ASSERT(n >= slots);
+            ggml_tensor * windows = ggml_view_4d(ctx, cc, h, slots, c, 1, sizeof(float), cc->nb[1], cc->nb[2],
+                                                 (n - slots + 1) * sizeof(float));
+            ggml_tensor * dst = ggml_view_4d(ctx, cache, h, slots, c, 1, cells * cache->nb[1], h * sizeof(float),
+                                             cache->nb[1], cache->nb[1]);
+            slot_order = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, slots);
+            history = ggml_set_rows(ctx, dst, windows, slot_order);
+        }
+        ggml_set_name(history, "updated_raw_history");
+        if (gf) {
+            ggml_build_forward_expand(gf, history);
+        }
+
+        ggml_tensor * z_out = ggml_cont(ctx, z);
+        ggml_set_name(z_out, "later_raw_z");
+        verify = {silu, history, z_out};
+        if (!extra_reader) {
+            return z_out;
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, z_out);
+        }
+        ggml_tensor * reader = ggml_cont(ctx, qkv);
+        ggml_set_name(reader, "second_raw_qkv_reader");
+        verify.push_back(reader);
+        return reader;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // Fixed inputs across both switch arms. Scale the activation to keep projected values and history comparable.
+        std::vector<uint8_t> weights(ggml_nbytes(w));
+        init_quantized_rows(w->type, k, m, w->nb[1], weights, 349);
+        ggml_backend_tensor_set(w, weights.data(), 0, weights.size());
+        std::mt19937 rng(701);
+        const float range = 1.0f / sqrtf((float) k);
+        std::uniform_real_distribution<float> dist(-range, range);
+        std::vector<float> activation(ggml_nelements(x));
+        std::generate(activation.begin(), activation.end(), [&] { return dist(rng); });
+        ggml_backend_tensor_set(x, activation.data(), 0, ggml_nbytes(x));
+        init_tensor_offset_pattern(cache, -0.963f, 0.0193f);
+        init_tensor_offset_pattern(kernel, -0.873f, 0.0179f);
+        if (slot_order) {
+            std::vector<int32_t> order(slots);
+            std::iota(order.rbegin(), order.rend(), 0);
+            ggml_backend_tensor_set(slot_order, order.data(), 0, ggml_nbytes(slot_order));
+            const int32_t index = 1;
+            ggml_backend_tensor_set(read_index, &index, 0, sizeof(index));
+        }
+        // Poison non-view results: a skipped store in the last tile must not compare equal by accident.
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (!t->view_src && t->op != GGML_OP_NONE) {
+                ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    // Q8 CPU activation rounding vs the f16 projection. Bound relative RMS to 1% locally; a broken
+    // first/history row or a partial final token tile must not be diluted by 2048 good token rows.
+    double max_nmse_err() override { return 1e-4; }
+    double err(const float * got, const float * ref, size_t size) override {
+        double worst = 0.0;
+        for (size_t i = 0; i < size; i += 256) {
+            worst = std::max(worst, nmse(ref + i, got + i, std::min<size_t>(size - i, 256)));
+        }
+        return worst;
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        count.sample(backend);
+        support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_ssm_in_conv_supported");
+        capable = support && support(backend);
+        const auto fusions = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
+        const char * sw = getenv("GGML_VK_FUSE_SSM_IN_CONV");
+        const bool geometry = n >= 256 && m > c && c > 0 && m % 256 == 0 && c % 256 == 0 && k % 64 == 0;
+        expected = int(capable && fusions && fusions(backend) && (!sw || atoi(sw) != 0) && geometry && !extra_reader);
+        return count.before;
+    }
+    uint64_t fusion_count(ggml_backend_t backend) override { return count.read ? count.read(backend) : 0; }
+    int expected_fusion_delta() override { return expected; }
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!needs_graph_optimizer(backend)) {
+            return {};
+        }
+        if (!count.read || !support) {
+            return "missing Vulkan SSM_IN_CONV counter or support proc";
+        }
+        const char * require = getenv("GGML_TEST_VK_REQUIRE_SSM_IN_CONV");
+        return require && atoi(require) != 0 && !capable ? "SSM_IN_CONV capability required but unavailable" : "";
+    }
+};
 
 // NVFP4 weights on Metal in layouts the generic MUL_MAT cases miss: activations without a kernel (CPU fallback), a
 // partial final row tile at the end of the weight buffer, and rows padded by a byte count that is not a multiple of
@@ -25495,6 +25647,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_ssm_conv_silu_state(1, true));
     test_cases.emplace_back(new test_merged_gates(1, true));
+
+    for (int64_t n : {17, 1033, 1759, 2048}) {
+        test_cases.emplace_back(new test_ssm_in_conv(n)); // Q8_0 [2048,12288], QKV/Z = 8192/4096
+    }
+    for (int64_t n : {1, 16, 255, 256, 257}) {
+        test_cases.emplace_back(new test_ssm_in_conv(n, 768, 256, 64));
+    }
+    test_cases.emplace_back(new test_ssm_in_conv(257, 768, 256, 64, 17)); // overlapping windows across the tile boundary
+    test_cases.emplace_back(new test_ssm_in_conv(257, 768, 256, 64, 1, true));
+    test_cases.emplace_back(new test_ssm_in_conv(257, 640, 256, 64)); // ragged M
+    test_cases.emplace_back(new test_ssm_in_conv(257, 768, 384, 64)); // ragged channel split
+    test_cases.emplace_back(new test_ssm_in_conv(257, 768, 256, 64, 1, false, true)); // taps 4 bytes into their buffer
+    test_cases.emplace_back(new test_ssm_in_conv(257, 768, 256, 96)); // half a K tile
 
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {1, 1, 1, 2}, false));

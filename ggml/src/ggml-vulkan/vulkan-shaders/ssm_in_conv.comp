@@ -1,0 +1,195 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+#include "ssm_in_conv.glsl"
+
+layout(local_size_x = 256) in;
+// Two consecutive 34-byte Q8_0 blocks occupy exactly 17 aligned dwords.
+struct Q8Pair { uint word[17]; };
+layout(std430, binding = 0) readonly buffer Weights { Q8Pair weights[]; };
+layout(binding = 1) readonly buffer Activations { uvec4 x8[]; };
+layout(binding = 2) readonly buffer Filter { mat4 filter4[]; };
+layout(binding = 3) writeonly buffer Raw { vec4 raw[]; };
+layout(binding = 4) writeonly buffer Silu { vec4 silu[]; };
+layout(binding = 5) writeonly buffer Concat { float concat_data[]; };
+
+const uint BM = 256, BN = 128, BK = 64, F = 16;
+const uint NF = BN / F, WAVES = 8, ROWS = BM / WAVES;
+const uint OUT_STRIDE = (ROWS + 4) / 4;  // uvec4 per token, including bank padding
+#define W_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseA>
+#define X_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseB>
+#define ACC    coopmat<float, gl_ScopeSubgroup, F, F, gl_MatrixUseAccumulator>
+
+// Reuse the 36 KiB transpose slab for each 16 KiB F16 activation stage.
+shared uvec4 slab[WAVES * TILE_T * OUT_STRIDE];
+ACC acc[NF][2];
+
+// With the sign bit flipped, inserting a byte into the low mantissa of 1024h
+// gives 1024 + (q + 128) exactly; subtracting 1152h recovers the signed code.
+uvec2 decode4(uint codes, float16_t d) {
+    const uint u = codes ^ 0x80808080u;
+    const uint lo = 0x64006400u | (u & 255u) | ((u & 0xff00u) << 8);
+    const uint hi = 0x64006400u | ((u >> 16) & 255u) | ((u >> 8) & 0xff0000u);
+    const f16vec4 q = f16vec4(unpackFloat2x16(lo), unpackFloat2x16(hi)) - float16_t(1152.0);
+    const f16vec4 h = fma(q, f16vec4(d), f16vec4(0));
+    return uvec2(packFloat2x16(h.xy), packFloat2x16(h.zw));
+}
+
+// GFX11 wave32: fragment element k is K index k. Lane % 16 names a
+// weight row in A (a token column in B); the two half waves must agree.
+// Each lane fetches one distinct row. XOR 16 exchanges its rounded values
+// with the owner of the same row in the wave's other M16 fragment.
+void weight_fragments(Q8Pair pair, uint kf, out W_FRAG w[2]) {
+    const float16_t d = kf < 2 ? unpackFloat2x16(pair.word[0]).x : unpackFloat2x16(pair.word[8]).y;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint j = (kf % 2) * 4 + i;
+        const uint codes = kf < 2 ? ((pair.word[j] >> 16) | (pair.word[j + 1] << 16)) : pair.word[9 + j];
+        const uvec2 own = decode4(codes, d);
+        const uvec2 peer = subgroupShuffleXor(own, F);
+        [[unroll]] for (uint r = 0; r < 2; ++r) {
+            const uvec2 v = gl_SubgroupInvocationID / F == r ? own : peer;
+            const f16vec4 h = f16vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y));
+            [[unroll]] for (uint e = 0; e < 4; ++e) { w[r][4 * i + e] = h[e]; }
+        }
+    }
+}
+
+// One K32 row contains four 16-byte vectors. Swizzle them so a fragment's
+// sixteen token rows don't all read the same bank group.
+uint x_slot(uint kb, uint t, uint chunk) {
+    return (kb * BN + t) * 4 + (chunk ^ ((t >> 1) & 3u));
+}
+
+X_FRAG activation_fragment(uint j, uint kf) {
+    const uint t = j * F + gl_SubgroupInvocationID % F;
+    X_FRAG b;
+    [[unroll]] for (uint h = 0; h < 2; ++h) {
+        const uvec4 bits = slab[x_slot(kf / 2, t, 2 * (kf % 2) + h)];
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const f16vec2 v = unpackFloat2x16(bits[i]);
+            b[8 * h + 2 * i] = v.x;
+            b[8 * h + 2 * i + 1] = v.y;
+        }
+    }
+    return b;
+}
+
+void fetch_x(uint offset, bool live, out uvec4 chunks[4]) {
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        chunks[i] = live ? x8[offset + i] : uvec4(0);
+    }
+}
+
+void project(bool full, uint m0, uint n0) {
+    const uint tid = gl_SubgroupID * 32 + gl_SubgroupInvocationID;
+    const uint stages = p.K / BK, w_base = (m0 + tid) * stages;
+    const uint t = tid / 2, kb = tid % 2;
+    const uint x_base = (n0 + t) * (p.K / 8) + kb * 4;
+    const bool live = full || n0 + t < p.N;
+    Q8Pair next_w = weights[w_base];
+    uvec4 next_x[4];
+    fetch_x(x_base, live, next_x);
+    for (uint s = 0; s < stages; ++s) {
+        [[unroll]] for (uint i = 0; i < 4; ++i) { slab[x_slot(kb, t, i)] = next_x[i]; }
+        const Q8Pair cur_w = next_w;
+        barrier();
+        if (s + 1 < stages) {
+            next_w = weights[w_base + s + 1];
+            fetch_x(x_base + (s + 1) * (BK / 8), live, next_x);
+        }
+        // One ascending K16 WMMA chain per output, no block scaling or split-K.
+        [[unroll]] for (uint kf = 0; kf < BK / F; ++kf) {
+            W_FRAG w[2];
+            weight_fragments(cur_w, kf, w);
+            [[unroll]] for (uint j = 0; j < NF; ++j) {
+                if (full || n0 + j * F < p.N) {
+                    const X_FRAG b = activation_fragment(j, kf);
+                    [[unroll]] for (uint r = 0; r < 2; ++r) { acc[j][r] = coopMatMulAdd(w[r], b, acc[j][r]); }
+                }
+            }
+        }
+        barrier();
+    }
+}
+
+void wave_barrier() {
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void epilogue(uint m0, uint n0) {
+    const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
+    const uint scratch = wave * TILE_T * OUT_STRIDE;
+    const uint c4 = (m0 + wave * ROWS) / 4 + lane % 8;
+    const uint first_t = (lane / 8) * 8;
+    const bool qkv = m0 < p.C;  // C is a multiple of BM, so the entire workgroup agrees
+    mat4 taps;
+    if (qkv) { taps = transpose(filter4[c4]); }
+    [[unroll]] for (uint j = 0; j < NF; j += TILE_T / F) {
+        const uint t0 = n0 + j * F;
+        if (t0 >= p.N) { break; }
+        // acc = [weight row, token]. Column-major stores make the padded slab
+        // [token][32 channels], with four independent 16x16 quadrants per wave.
+        [[unroll]] for (uint g = 0; g < TILE_T / F; ++g) {
+            [[unroll]] for (uint r = 0; r < 2; ++r) {
+                coopMatStore(acc[j + g][r], slab, scratch + g * F * OUT_STRIDE + r * (F / 4),
+                             OUT_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+        }
+        wave_barrier();
+        // Eight lanes span a complete token. Each lane slides four channels'
+        // history across eight consecutive tokens without reloading each tap.
+        const uint base = scratch + first_t * OUT_STRIDE + lane % 8;
+        vec4 x0 = vec4(0), x1 = vec4(0), x2 = vec4(0);
+        if (qkv && first_t != 0) {
+            x0 = uintBitsToFloat(slab[base - 3 * OUT_STRIDE]);
+            x1 = uintBitsToFloat(slab[base - 2 * OUT_STRIDE]);
+            x2 = uintBitsToFloat(slab[base - OUT_STRIDE]);
+        }
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const uint local_t = first_t + i, t = t0 + local_t;
+            if (t < p.N) {
+                const vec4 x = uintBitsToFloat(slab[base + i * OUT_STRIDE]);
+                if (!qkv || local_t < 3 || local_t >= TILE_T - 3 || t + 3 >= p.N) {
+                    raw[t * (p.M / 4) + c4] = x;
+                }
+                if (qkv) {
+                    // Only the suffix needed by the original graph's state CPYs
+                    // is materialized. History in the live state is never touched.
+                    if (t + 3 >= p.tail_from) {
+                        [[unroll]] for (uint e = 0; e < 4; ++e) {
+                            concat_data[(4 * c4 + e) * (p.N + 3) + t + 3] = x[e];
+                        }
+                    }
+                    if (local_t >= 3) { silu[t * (p.C / 4) + c4] = conv_silu(taps, x0, x1, x2, x); }
+                    x0 = x1;
+                    x1 = x2;
+                    x2 = x;
+                }
+            }
+        }
+        wave_barrier();
+    }
+}
+
+void main() {
+    // Raster 4096 tokens at a time. Interleave pairs of M tiles within that
+    // window; if M/256 is odd the last row tile walks the same window alone.
+    const uint nt = gl_NumWorkGroups.x, mt = gl_NumWorkGroups.y;
+    const uint window = 4096 / BN, span = window * mt;
+    const uint linear = gl_WorkGroupID.y * nt + gl_WorkGroupID.x;
+    const uint begin = linear / span * window, width = min(window, nt - begin);
+    const uint within = linear % span, m_base = within / (2 * width) * 2;
+    const uint rem = within - m_base * width, height = min(2u, mt - m_base);
+    const uint m0 = (m_base + rem % height) * BM, n0 = (begin + rem / height) * BN;
+    [[unroll]] for (uint j = 0; j < NF; ++j) {
+        [[unroll]] for (uint r = 0; r < 2; ++r) { acc[j][r] = ACC(0.0); }
+    }
+    if (p.N - n0 >= BN) { project(true, m0, n0); }
+    else                 { project(false, m0, n0); }
+    epilogue(m0, n0);
+}

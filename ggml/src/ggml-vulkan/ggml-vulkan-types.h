@@ -1014,6 +1014,7 @@ struct vk_device_struct {
     matmul_tile_selector_t matmul_id_tile_selector;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f16acc;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
+    vk_pipeline pipeline_ssm_in_conv, pipeline_ssm_in_conv_boundary;
     vk_pipeline pipeline_q8_0_wmma_pw;
     vk_pipeline pipeline_q8_0_wmma_pw_wide;
     vk_pipeline pipeline_q8_0_wmma_hc_pre;
@@ -1938,6 +1939,8 @@ struct ggml_backend_vk_context {
     };
     std::vector<ssm_conv_direct_match> ssm_conv_direct_matches;
     bool fused_ssm_conv_silu_state {};
+    bool fused_ssm_in_conv {};
+    uint32_t ssm_in_conv_tail_from {};
     int fused_concat_tail {-1};      // current CONCAT writes only its tail (index into ssm_conv_direct_matches)
     int fused_ssm_conv_direct {-1};  // current SSM_CONV (+SILU) runs direct (index into ssm_conv_direct_matches)
     // set while the current node reads or writes tensors outside node->src and node (direct conv: x, state; a skipped
@@ -1973,6 +1976,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
+    std::atomic<uint64_t> ssm_in_conv_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
