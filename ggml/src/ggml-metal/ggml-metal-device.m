@@ -2309,8 +2309,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                    ggml_is_contiguous(op->src[5]) &&
                    (!op->src[6] || ggml_is_contiguous(op->src[6]));
         case GGML_OP_LIGHTNING_INDEXER:
-            // no K row list (ggml_lightning_indexer_rows)
-            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK || op->src[4] != NULL) {
+            // a K row list (ggml_lightning_indexer_rows) reads one K storage for all the slices of q
+            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK ||
+                (op->src[4] != NULL && (op->src[4]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[4])))) {
                 return false;
             }
             if (!has_simdgroup_mm ||
@@ -2371,6 +2372,21 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]) &&
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
+        case GGML_OP_TOP_K_ROWS:
+            {
+                // kernel_top_k_rows sorts the picks of a group in threadgroup memory
+                const int64_t n_group = ggml_get_op_params_i32(op, 1);
+                int64_t n_sort = 1;
+                while (n_sort < n_group*op->src[0]->ne[0]) {
+                    n_sort *= 2;
+                }
+                return n_group <= 8 && n_sort <= OP_TOP_K_ROWS_N_SORT_MAX &&
+                    op->nb[0] == ggml_type_size(op->type) &&
+                    op->src[0]->type == GGML_TYPE_I32 && op->src[0]->nb[0] == sizeof(int32_t) &&
+                    (op->src[1] == NULL || (op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float))) &&
+                    (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t))) &&
+                    (op->src[3] == NULL || (op->src[3]->type == GGML_TYPE_I32 && op->src[3]->nb[0] == sizeof(int32_t)));
+            }
         case GGML_OP_TOP_K_MASK:
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                 op->src[0]->type == op->type &&

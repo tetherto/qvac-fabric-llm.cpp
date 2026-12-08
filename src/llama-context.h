@@ -326,8 +326,16 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
         bool ragged = false);
 
-    // plan the compute buffers for the worst-case graph of ragged (or equal-split) ubatches
-    bool sched_plan_ragged(bool ragged);
+    // plan the compute buffers for the worst-case graph of ragged (or equal-split) ubatches, of those that take the QSA
+    // row lists (or the others)
+    bool sched_plan_kind(bool ragged, bool lists);
+
+    // a ubatch of this shape takes qwen4exp's QSA row lists where the prompt-size ubatches take the dense mask (Metal),
+    // a graph of another topology
+    bool ubatch_lists(uint32_t n_tokens, uint32_t n_seqs_unq) const;
+
+    // the largest ubatch of n_seq_max sequences that takes the row lists
+    uint32_t n_tokens_lists() const;
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
     bool set_sampler_active(llama_seq_id seq_id, bool active);
@@ -542,8 +550,10 @@ private:
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
 
-    // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones)
+    // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones), of the
+    // ubatches that take the QSA row lists (else of the others)
     bool sched_ragged = false;
+    bool sched_lists  = false;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
