@@ -468,13 +468,14 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
           /*.no_alloc   =*/true,
       };
 
-      ggml_context* ctx = ggml_init(params);
-      if (ctx == nullptr) {
+      ggml_context_ptr owned_ctx(ggml_init(params));
+      if (!owned_ctx) {
         throw std::runtime_error("failed to create ggml context");
       }
 
-      ctx_map[buft] = ctx;
-      model.ctxs.emplace_back(ctx);
+      model.ctxs.emplace_back(owned_ctx.get());
+      ggml_context* ctx = owned_ctx.release();
+      ctx_map.emplace(buft, ctx);
 
       return ctx;
     }
@@ -493,7 +494,11 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
         /*.no_alloc   =*/true,
     };
 
-    ggml_context* ctx = ggml_init(params);
+    const ggml_context_ptr meta_ctx(ggml_init(params));
+    if (!meta_ctx) {
+      return false;
+    }
+    ggml_context* ctx = meta_ctx.get();
 
     const auto& hparams = model.hparams;
 
@@ -521,25 +526,33 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model),
           GGML_OP_NONE,
           buft_list));
+      // Weight matrices are only used by matrix multiplications, so they can
+      // live in a buffer that stores them in a layout tuned for that (the CPU
+      // backend's repacked weights), as whisper.cpp does.
+      ggml_context* nmt_ctx_mat = get_ctx(select_weight_buft(
+          hparams,
+          ggml_new_tensor_2d(ctx, wtype, d_model, d_model),
+          GGML_OP_MUL_MAT,
+          buft_list));
 
       layer.attn_ln_0_w = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model));
       layer.attn_ln_0_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model));
       layer.attn_q_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
+          nmt_ctx_mat, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
       layer.attn_q_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model));
       layer.attn_k_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
+          nmt_ctx_mat, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
       layer.attn_k_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model));
       layer.attn_v_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
+          nmt_ctx_mat, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
       layer.attn_v_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model));
       layer.attn_ln_1_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
+          nmt_ctx_mat, ggml_new_tensor_2d(ctx, wtype, d_model, d_model));
       layer.attn_ln_1_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model));
       layer.mlp_ln_w = ggml_dup_tensor(
@@ -547,14 +560,14 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
       layer.mlp_ln_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_model));
       layer.mlp_0_w = ggml_dup_tensor(
-          nmt_ctx,
+          nmt_ctx_mat,
           ggml_new_tensor_2d(
               ctx, wtype, n_text_state, hparams.decoder_ffn_dim));
       layer.mlp_0_b = ggml_dup_tensor(
           nmt_ctx,
           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.decoder_ffn_dim));
       layer.mlp_1_w = ggml_dup_tensor(
-          nmt_ctx,
+          nmt_ctx_mat,
           ggml_new_tensor_2d(
               ctx, wtype, hparams.decoder_ffn_dim, n_text_state));
       layer.mlp_1_b = ggml_dup_tensor(
@@ -600,6 +613,14 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state),
           GGML_OP_NONE,
           buft_list));
+      // Weight matrices are only used by matrix multiplications, so they can
+      // live in a buffer that stores them in a layout tuned for that (the CPU
+      // backend's repacked weights), as whisper.cpp does.
+      ggml_context* nmt_ctx_mat = get_ctx(select_weight_buft(
+          hparams,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state),
+          GGML_OP_MUL_MAT,
+          buft_list));
 
       // Self-attention tensors
       layer.attn_ln_0_w = ggml_dup_tensor(
@@ -607,19 +628,23 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
       layer.attn_ln_0_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.attn_q_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.attn_q_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.attn_k_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.attn_k_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.attn_v_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.attn_v_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.attn_ln_1_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.attn_ln_1_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
 
@@ -629,19 +654,23 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
       layer.cross_attn_ln_0_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.cross_attn_q_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.cross_attn_q_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.cross_attn_k_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.cross_attn_k_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.cross_attn_v_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.cross_attn_v_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.cross_attn_ln_1_w = ggml_dup_tensor(
-          nmt_ctx, ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
+          nmt_ctx_mat,
+          ggml_new_tensor_2d(ctx, wtype, n_text_state, n_text_state));
       layer.cross_attn_ln_1_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
 
@@ -651,14 +680,14 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
       layer.mlp_ln_b = ggml_dup_tensor(
           nmt_ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_text_state));
       layer.mlp_0_w = ggml_dup_tensor(
-          nmt_ctx,
+          nmt_ctx_mat,
           ggml_new_tensor_2d(
               ctx, wtype, n_text_state, hparams.decoder_ffn_dim));
       layer.mlp_0_b = ggml_dup_tensor(
           nmt_ctx,
           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.decoder_ffn_dim));
       layer.mlp_1_w = ggml_dup_tensor(
-          nmt_ctx,
+          nmt_ctx_mat,
           ggml_new_tensor_2d(
               ctx, wtype, hparams.decoder_ffn_dim, n_text_state));
       layer.mlp_1_b = ggml_dup_tensor(
@@ -782,7 +811,21 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
     model.m_decoder_norm_w = ggml_dup_tensor(nmt_ctx, meta_dec_norm_w);
     model.m_decoder_norm_b = ggml_dup_tensor(nmt_ctx, meta_dec_norm_b);
 
-    model.m_lm_head_w = ggml_dup_tensor(nmt_ctx, meta_lm_head);
+    // The output projection is only used by a matrix multiplication, so it
+    // can live in a buffer laid out for that. When the model ties it to the
+    // decoder embeddings, it is filled from them after loading (the
+    // embeddings stay where they are, since token lookup reads them by row).
+    // A model without its own output projection reuses the decoder
+    // embeddings; a separate copy only pays off when the multiplication has a
+    // faster buffer (such as CPU_REPACK) than the one the embeddings are in.
+    ggml_backend_buffer_type_t lm_head_buft =
+        select_weight_buft(hparams, meta_lm_head, GGML_OP_MUL_MAT, buft_list);
+    if (model.type == MODEL_INDICTRANS && !hparams.has_lm_head &&
+        lm_head_buft == buft) {
+      model.m_lm_head_w = nullptr;
+    } else {
+      model.m_lm_head_w = ggml_dup_tensor(get_ctx(lm_head_buft), meta_lm_head);
+    }
     model.m_final_logits_bias = nullptr;
 
     if (model.type == MODEL_INDICTRANS && hparams.layernorm_embedding) {
@@ -818,22 +861,22 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
       model.tensors["decoder.final_layer_norm.bias"] = model.m_decoder_norm_b;
     }
 
-    model.tensors["lm_head.weight"] = model.m_lm_head_w;
-
-    ggml_free(ctx);
+    if (model.m_lm_head_w != nullptr) {
+      model.tensors["lm_head.weight"] = model.m_lm_head_w;
+    }
   }
 
   // allocate tensors in the backend buffers
   for (auto& p : ctx_map) {
     ggml_backend_buffer_type_t buft = p.first;
     ggml_context* ctx = p.second;
-    ggml_backend_buffer_t buf =
-        ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
-    if (buf) {
-      model.buffers.emplace_back(buf);
-
-      size_t size_main = ggml_backend_buffer_get_size(buf);
+    ggml_backend_buffer_ptr buf(
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft));
+    if (!buf) {
+      return false;
     }
+    model.buffers.emplace_back(buf.get());
+    buf.release();
   }
 
   // load weights
@@ -896,34 +939,59 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
         return false;
       }
 
-      if (ggml_backend_buffer_is_host(tensor->buffer)) {
-        // for the CPU and Metal backend, we can read directly into the tensor
-        loader->read(loader->context, tensor->data, ggml_nbytes(tensor));
-        BYTESWAP_TENSOR(tensor);
-      } else {
-        // read into a temporary buffer first, then copy to device memory
-        read_buf.resize(ggml_nbytes(tensor));
-
-        loader->read(loader->context, read_buf.data(), read_buf.size());
-
-        ggml_backend_tensor_set(
-            tensor, read_buf.data(), 0, ggml_nbytes(tensor));
+      const size_t tensor_size = ggml_nbytes(tensor);
+      const bool is_host = ggml_backend_buffer_is_host(tensor->buffer);
+      if (!is_host) {
+        read_buf.resize(tensor_size);
       }
 
-      total_size += ggml_nbytes(tensor);
+      void* dest = is_host ? tensor->data : read_buf.data();
+      if (loader->read(loader->context, dest, tensor_size) != tensor_size) {
+        nmt_log(GGML_LOG_LEVEL_ERROR, "Incomplete payload for tensor " + name);
+        return false;
+      }
+
+      if (is_host) {
+        BYTESWAP_TENSOR(tensor);
+      } else {
+        ggml_backend_tensor_set(tensor, read_buf.data(), 0, tensor_size);
+      }
+
+      total_size += tensor_size;
       model.n_loaded++;
     }
 
     if (model.n_loaded == 0) {
     } else {
       size_t expected = model.tensors.size();
-      if (model.type == MODEL_INDICTRANS && !hparams.has_lm_head) {
+      if (model.type == MODEL_INDICTRANS && !hparams.has_lm_head &&
+          model.m_lm_head_w != nullptr) {
         expected -= 1;
       }
       if ((size_t)model.n_loaded != expected) {
         return false;
       }
     }
+  }
+
+  if (model.type == MODEL_INDICTRANS && !hparams.has_lm_head &&
+      model.m_lm_head_w != nullptr && model.m_decoder_embeddings != nullptr &&
+      ggml_are_same_shape(model.m_lm_head_w, model.m_decoder_embeddings) &&
+      model.m_lm_head_w->type == model.m_decoder_embeddings->type) {
+    // The embeddings stay in a host buffer (token lookup reads them by row),
+    // so fill the copy straight from them instead of staging another
+    // full-size host copy, which would stay resident after loading.
+    const size_t n_bytes = ggml_nbytes(model.m_decoder_embeddings);
+    if (ggml_backend_buffer_is_host(model.m_decoder_embeddings->buffer)) {
+      ggml_backend_tensor_set(
+          model.m_lm_head_w, model.m_decoder_embeddings->data, 0, n_bytes);
+    } else {
+      std::vector<uint8_t> tied(n_bytes);
+      ggml_backend_tensor_get(
+          model.m_decoder_embeddings, tied.data(), 0, n_bytes);
+      ggml_backend_tensor_set(model.m_lm_head_w, tied.data(), 0, n_bytes);
+    }
+    model.lm_head_tied = true;
   }
 
   if (model.type == MODEL_INDICTRANS) {
@@ -952,20 +1020,27 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
   return true;
 }
 
+using nmt_context_ptr = std::unique_ptr<nmt_context, decltype(&nmt_free)>;
+
 struct nmt_context* nmtInitWithParamsNoState(
     struct nmt_model_loader* loader, struct nmt_context_params params) {
-  nmt_context* ctx = new nmt_context;
-  ctx->params = params;
-
-  if (!nmt_model_load(loader, *ctx)) {
-    loader->close(loader->context);
-    delete ctx;
-    return nullptr;
+  nmt_context_ptr ctx(nullptr, nmt_free);
+  bool loaded;
+  try {
+    ctx.reset(new nmt_context);
+    ctx->params = std::move(params);
+    loaded = nmt_model_load(loader, *ctx);
+  } catch (...) {
+    try {
+      loader->close(loader->context);
+    } catch (...) {
+      // Preserve the original load error.
+    }
+    throw;
   }
 
   loader->close(loader->context);
-
-  return ctx;
+  return loaded ? ctx.release() : nullptr;
 }
 
 struct nmt_context* nmtInitFromFileWithParamsNoState(
@@ -1012,13 +1087,13 @@ struct nmt_context* nmtInitFromFileWithParamsNoState(
     fin->close();
   };
 
-  auto ctx = nmtInitWithParamsNoState(&loader, params);
+  nmt_context_ptr ctx(nmtInitWithParamsNoState(&loader, std::move(params)), nmt_free);
 
   if (ctx) {
     ctx->path_model = pathModel;
   }
 
-  return ctx;
+  return ctx.release();
 }
 
 struct nmt_context* nmtInitFromFileWithParams(
@@ -1026,23 +1101,23 @@ struct nmt_context* nmtInitFromFileWithParams(
   nmt_log(
       GGML_LOG_LEVEL_DEBUG,
       "=== nmtInitFromFileWithParams called ===\n");
-  nmt_context* ctx = nmtInitFromFileWithParamsNoState(pathModel, params);
-  if (ctx == nullptr) {
+  nmt_context_ptr ctx(
+      nmtInitFromFileWithParamsNoState(pathModel, std::move(params)), nmt_free);
+  if (!ctx) {
     return nullptr;
   }
 
   nmt_log(
       GGML_LOG_LEVEL_DEBUG,
       "About to call nmtInitState");
-  ctx->state = nmtInitState(ctx);
+  ctx->state = nmtInitState(ctx.get());
   if (!ctx->state) {
-    nmt_free(ctx);
     return nullptr;
   }
   nmt_log(
       GGML_LOG_LEVEL_DEBUG,
       "nmtInitState returned successfully");
 
-  return ctx;
+  return ctx.release();
 }
 // NOLINTEND
