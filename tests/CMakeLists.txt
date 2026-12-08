@@ -267,6 +267,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-spec-n-auto.cpp)
     target_include_directories(test-server-spec-n-auto PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-spec-n-auto PRIVATE server-context)
+    llama_build(test-server-prompt-checkpoints.cpp)
+    target_include_directories(test-server-prompt-checkpoints PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-prompt-checkpoints PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -374,6 +377,16 @@ set_tests_properties(
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+
+# Hybrid (recurrent) model for the server prompt checkpoint test
+if (TARGET test-server-prompt-checkpoints)
+    set(HYBRID_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-server-models/hybrid")
+    file(MAKE_DIRECTORY "${HYBRID_TARGET_DIR}")
+    llama_test(test-llama-archs NAME test-generate-hybrid-target ARGS -a qwen4exp -s 999 -o "${HYBRID_TARGET_DIR}")
+    set_tests_properties(test-generate-hybrid-target PROPERTIES FIXTURES_SETUP hybrid-model)
+    llama_test(test-server-prompt-checkpoints LABEL behavior ARGS "${HYBRID_TARGET_DIR}/qwen4exp-dense.gguf")
+    set_tests_properties(test-server-prompt-checkpoints PROPERTIES FIXTURES_REQUIRED hybrid-model)
+endif()
 
 # The dummy-model decode tests below get no benefit from many threads, and a
 # high thread count makes them collapse on shared CI runners: every graph node

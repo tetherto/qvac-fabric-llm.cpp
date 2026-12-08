@@ -4396,6 +4396,10 @@ private:
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
 
+                    // checkpoints serve prompt reuse: a task that does not cache its prompt neither makes them nor
+                    // splits its prompt batches for them
+                    do_checkpoint = do_checkpoint && slot.task->params.cache_prompt;
+
                     // make a checkpoint of the parts of the memory that cannot be rolled back.
                     // checkpoints are created only if:
                     // - the model does not support partial sequence removal
