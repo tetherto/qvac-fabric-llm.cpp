@@ -3277,7 +3277,7 @@ static void swap_output_rows(const buffer_view<T> & view, uint64_t row_size, uin
 }
 
 void llama_context::output_reorder() {
-    if (output_swaps.empty()) {
+    if (output_swaps.empty() && embd_batch_idxs.empty()) {
         return;
     }
 
