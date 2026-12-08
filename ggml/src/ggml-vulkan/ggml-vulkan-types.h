@@ -321,6 +321,7 @@ using matmul_tile_selector_t = std::function<uint32_t(
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
+struct vk_irq_keeper;
 
 typedef std::shared_ptr<vk_device_struct> vk_device;
 
@@ -975,6 +976,9 @@ struct vk_device_struct {
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
 
     bool serialize_submissions {};
+
+    // GGML_VK_IRQ_KEEPER: keeps the CPU that takes the completion interrupts awake while the host waits
+    vk_irq_keeper * irq_keeper {};
 
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;

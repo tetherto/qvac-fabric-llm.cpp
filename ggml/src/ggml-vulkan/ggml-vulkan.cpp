@@ -3,9 +3,15 @@
 #include "ggml-vulkan-q8-wmma.h"
 #include "ggml-vulkan-mmid-routed.h"
 #include "ggml-vulkan-cover-check.h"
+#include "ggml-vulkan-irq-keeper.h"
 
 #ifdef __APPLE__
 #include <pthread.h>
+#endif
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
 #endif
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
@@ -346,7 +352,148 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
     return range;
 }
 
+// a core in deep idle wakes late for the device's completion interrupt (C3 exit is 350 us on Strix Halo), and every
+// fence the host waits on pays that. the keeper thread spins on that core around the host's waits on the device
+struct vk_irq_keeper {
+    int64_t spin_cap_us = 0;
+    int64_t grace_us    = 0;
+    std::atomic<int>     waiters {0};
+    std::atomic<int>     pollers {0};
+    std::atomic<int64_t> wait_start_us {0};
+    std::atomic<int64_t> last_wait_end_us {0};
+    std::atomic<bool>    asleep {false};
+    std::mutex              mutex;
+    std::condition_variable cv;
+};
+
+// times the keeper went from sleeping to spinning, over all devices
+static std::atomic<uint64_t> vk_irq_keeper_spins {0};
+
+static uint64_t ggml_backend_vk_irq_keeper_spin_count() {
+    return vk_irq_keeper_spins.load();
+}
+
+static void ggml_vk_irq_keeper_wake(vk_irq_keeper * k) {
+    if (k->asleep.load()) {
+        std::lock_guard<std::mutex> lock(k->mutex);
+        k->cv.notify_one();
+    }
+}
+
+// marks a host wait on the device for the keeper, if there is one
+struct vk_irq_keeper_wait {
+    vk_irq_keeper * k;
+
+    explicit vk_irq_keeper_wait(vk_irq_keeper * k) : k(k) {
+        if (!k) {
+            return;
+        }
+        if (k->waiters.fetch_add(1) == 0) {
+            k->wait_start_us.store(ggml_time_us());
+        }
+        ggml_vk_irq_keeper_wake(k);
+    }
+
+    ~vk_irq_keeper_wait() {
+        if (!k) {
+            return;
+        }
+        k->last_wait_end_us.store(ggml_time_us());
+        k->waiters.fetch_sub(1);
+    }
+};
+
+// marks the last part of a wait, where the host polls for the end of the graph
+struct vk_irq_keeper_poll {
+    vk_irq_keeper * k;
+
+    explicit vk_irq_keeper_poll(vk_irq_keeper * k) : k(k) {
+        if (!k) {
+            return;
+        }
+        k->pollers.fetch_add(1);
+        ggml_vk_irq_keeper_wake(k);
+    }
+
+    ~vk_irq_keeper_poll() {
+        if (k) {
+            k->pollers.fetch_sub(1);
+        }
+    }
+};
+
+#if defined(__linux__)
+static std::string ggml_backend_vk_get_device_pci_id(int device_idx);
+
+static constexpr int64_t VK_IRQ_KEEPER_SPIN_CAP_US = 50000;
+static constexpr int64_t VK_IRQ_KEEPER_GRACE_US    = 2000;
+static constexpr int     VK_IRQ_KEEPER_SPIN_BATCH  = 64;
+
+static bool ggml_vk_irq_keeper_is_busy(const vk_irq_keeper * k) {
+    return ggml_vk_irq_keeper_busy(k->waiters.load(), k->pollers.load(), ggml_time_us(), k->wait_start_us.load(),
+                                   k->last_wait_end_us.load(), k->spin_cap_us, k->grace_us);
+}
+
+static void ggml_vk_irq_keeper_spin(const vk_irq_keeper * k) {
+    while (ggml_vk_irq_keeper_is_busy(k)) {
+        for (int i = 0; i < VK_IRQ_KEEPER_SPIN_BATCH; ++i) {
+            YIELD();
+        }
+    }
+}
+
+[[noreturn]] static void ggml_vk_irq_keeper_run(vk_irq_keeper * k) {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(k->mutex);
+            k->asleep = true;
+            k->cv.wait(lock, [k] { return ggml_vk_irq_keeper_is_busy(k); });
+            k->asleep = false;
+        }
+        vk_irq_keeper_spins.fetch_add(1);
+        ggml_vk_irq_keeper_spin(k);
+    }
+}
+
+static void ggml_vk_irq_keeper_pin(pthread_t thread, int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    pthread_setaffinity_np(thread, sizeof(set), &set);
+    pthread_setname_np(thread, "vk-irq-keeper");
+}
+
+static void ggml_vk_start_irq_keeper(vk_device & device) {
+    const char * env = getenv("GGML_VK_IRQ_KEEPER");
+    if (!ggml_vk_irq_keeper_wanted(env, device->vendor_id == VK_VENDOR_ID_AMD && device->uma)) {
+        return;
+    }
+    const int cpu = ggml_vk_irq_cpu("/sys", "/proc", ggml_backend_vk_get_device_pci_id((int) device->idx));
+    if (cpu < 0) {
+        GGML_LOG_INFO("ggml_vulkan: GGML_VK_IRQ_KEEPER off for %s: no single interrupt CPU found\n", device->name.c_str());
+        return;
+    }
+    // lives as long as the process, like the device it serves
+    vk_irq_keeper * k = new vk_irq_keeper;
+    k->spin_cap_us = VK_IRQ_KEEPER_SPIN_CAP_US;
+    k->grace_us    = VK_IRQ_KEEPER_GRACE_US;
+    std::thread thread(ggml_vk_irq_keeper_run, k);
+    ggml_vk_irq_keeper_pin(thread.native_handle(), cpu);
+    thread.detach();
+    device->irq_keeper = k;
+    GGML_LOG_INFO("ggml_vulkan: GGML_VK_IRQ_KEEPER on CPU %d for %s\n", cpu, device->name.c_str());
+}
+#else
+static void ggml_vk_start_irq_keeper(vk_device & device) {
+    if (getenv("GGML_VK_IRQ_KEEPER")) {
+        GGML_LOG_INFO("ggml_vulkan: GGML_VK_IRQ_KEEPER is only supported on Linux, off for %s\n", device->name.c_str());
+    }
+}
+#endif
+
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+    vk_irq_keeper_wait keeper_wait(ctx->device->irq_keeper);
+
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
     if (ctx->almost_ready_fence_pending) {
@@ -354,6 +501,7 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         ctx->device->device.resetFences({ ctx->almost_ready_fence });
         ctx->almost_ready_fence_pending = false;
     }
+    vk_irq_keeper_poll keeper_poll(ctx->device->irq_keeper);
 
     // Spin (w/pause) waiting for the graph to finish executing.
     vk::Result result;
@@ -7383,6 +7531,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         } else if (getenv("GGML_VK_FORCE_MMVQ")) {
             device->mmvq_mode = 1;
         }
+
+        ggml_vk_start_irq_keeper(device);
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
@@ -28111,7 +28261,10 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         vk::Semaphore sem = vkev->tl_semaphore.s;
         uint64_t val = vkev->tl_semaphore.value;
         vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
-        VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+        {
+            vk_irq_keeper_wait keeper_wait(device->irq_keeper);
+            VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+        }
 
         // Reset and move submitted events
         for (auto& event : vkev->events_submitted) {
@@ -28616,6 +28769,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
         return (void *) ggml_backend_vk_comm_allreduce_tensor;
     }
 #endif
+    if (strcmp(name, "ggml_backend_vk_irq_keeper_spin_count") == 0) {
+        return (void *) ggml_backend_vk_irq_keeper_spin_count;
+    }
     if (strcmp(name, "ggml_backend_supports_efficient_fa") == 0) {
         return (void *)ggml_backend_vk_supports_efficient_fa;
     }
