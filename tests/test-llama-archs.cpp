@@ -16,6 +16,10 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 #include "../src/llama-model.h"
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+#include "../src/llama-memory-hybrid-idx.h"
+int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
+#endif
 
 #include <algorithm>
 #include <bitset>
@@ -204,6 +208,9 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --qwen4-capture          Check Qwen4 layer features with fixed weights (CPU only)\n");
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+    LOG("  --vk-qwen4-order <module>  Check Vulkan ordering on one-token Qwen4 decode graphs (no GPU)\n");
+#endif
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n");
     LOG("  --mtp-shared[-cpu]       Run only the shared native-MTP buffer test (must be the sole argument)\n");
@@ -3910,10 +3917,174 @@ static int test_qwen4_capture(uint32_t n_layer) {
     return 0;
 }
 
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+static gguf_context_ptr qwen4_order_metadata(uint32_t layers) {
+    auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, layers);
+    kv_writer kv(LLM_ARCH_QWEN4EXP, meta.get());
+    kv.add_kv(LLM_KV_EMBEDDING_LENGTH,             2048u);
+    kv.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,    512u); // 4 PLE heads in the fixture
+    kv.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,     256u);
+    kv.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,           16u);
+    kv.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,         2u);
+    kv.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,          256u);
+    kv.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,        256u);
+    kv.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS,      0.0f);
+    kv.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,           64u);
+    kv.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,    4u);
+    kv.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,  128u);
+    kv.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      2048u); // 512 complete pools of four
+    kv.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,         4u);
+    // A non-initial PLE makes the preceding FFN post feed PLE instead of another HC mixer.
+    // Choose the first interior recurrent layer for this boundary; its checkpoint ID is not required.
+    kv.add_kv(LLM_KV_PLE_LAYERS, std::vector<uint32_t>{1});
+    std::vector<uint32_t> ratios(layers, 0);
+    for (uint32_t il = 3; il < layers; il += 4) {
+        ratios[il] = 4;
+    }
+    kv.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, ratios);
+    kv.add_kv(LLM_KV_SSM_GROUP_COUNT,                16u);
+    kv.add_kv(LLM_KV_SSM_TIME_STEP_RANK,             32u);
+    kv.add_kv(LLM_KV_SSM_INNER_SIZE,               4096u);
+    kv.add_kv(LLM_KV_EXPERT_COUNT,                  256u);
+    kv.add_kv(LLM_KV_EXPERT_USED_COUNT,               8u);
+    kv.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,    512u);
+    kv.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, 512u);
+    return meta;
+}
+
+static llama_model_ptr qwen4_order_model() {
+    constexpr uint32_t layers = 40;
+    auto meta = qwen4_order_metadata(layers);
+
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    auto mp = llama_model_default_params();
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    mp.no_alloc = true;
+    mp.use_extra_bufts = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
+    llama_model_ptr shapes(llama_model_init_from_user(meta.get(), nullptr, nullptr, mp));
+    GGML_ASSERT(shapes);
+
+    // The virtual loader synthesizes optional scale tensors and skips merged weights. Emit a
+    // metadata-only GGUF in the converter's layout and reload it through the normal tensor loader.
+    gguf_context_ptr file(gguf_init_empty());
+    gguf_set_kv(file.get(), meta.get());
+    ggml_context_ptr headers(ggml_init({ 6*layers*ggml_tensor_overhead(), nullptr, true }));
+    std::set<const ggml_tensor *> replaced;
+    const auto tn = LLM_TN(LLM_ARCH_QWEN4EXP);
+    for (uint32_t il = 0; il < layers; ++il) {
+        const auto & l = shapes->layers[il];
+        auto merge = [&](llm_tensor name, const ggml_tensor * a, const ggml_tensor * b, ggml_type type) {
+            GGML_ASSERT(a->ne[0] == b->ne[0]);
+            auto * t = ggml_new_tensor_2d(headers.get(), type, a->ne[0], a->ne[1] + b->ne[1]);
+            ggml_set_name(t, tn(name, "weight", il).str().c_str());
+            gguf_add_tensor(file.get(), t);
+            replaced.insert(a);
+            replaced.insert(b);
+        };
+        merge(LLM_TENSOR_HC_ATTN_DOWN_INJECT, l.hc_attn_down, l.hc_attn_inject, GGML_TYPE_BF16);
+        merge(LLM_TENSOR_HC_FFN_DOWN_INJECT,  l.hc_ffn_down,  l.hc_ffn_inject,  GGML_TYPE_BF16);
+        if (shapes->hparams.is_recr(il)) {
+            merge(LLM_TENSOR_ATTN_QKV_GATE, l.wqkv, l.wqkv_gate, GGML_TYPE_Q8_0);
+            merge(LLM_TENSOR_SSM_BETA_ALPHA_CAT, l.ssm_beta, l.ssm_alpha, GGML_TYPE_BF16);
+        }
+        // Exercise separate routed projections, the converter's default without --fuse-gate-up-exps.
+        const auto * gu = l.ffn_gate_up_exps;
+        for (llm_tensor name : {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS}) {
+            auto * t = ggml_new_tensor_3d(headers.get(), GGML_TYPE_Q4_K, gu->ne[0], gu->ne[1]/2, gu->ne[2]);
+            ggml_set_name(t, tn(name, "weight", il).str().c_str());
+            gguf_add_tensor(file.get(), t);
+        }
+        replaced.insert(gu);
+    }
+    for (const auto & entry : shapes->tensors_by_name) {
+        const auto & name = entry.first;
+        if (name.find("scale") != std::string::npos || replaced.count(entry.second)) {
+            continue;
+        }
+        gguf_add_tensor(file.get(), entry.second);
+        if (name.find(".ffn_down_exps.weight") != std::string::npos) {
+            gguf_set_tensor_type(file.get(), name.c_str(), GGML_TYPE_Q6_K);
+        } else if (name.find(".hc_attn_up.weight") != std::string::npos || name.find(".hc_ffn_up.weight") != std::string::npos) {
+            gguf_set_tensor_type(file.get(), name.c_str(), GGML_TYPE_BF16);
+        }
+    }
+    std::vector<uint8_t> metadata(gguf_get_meta_size(file.get()));
+    gguf_get_meta_data(file.get(), metadata.data());
+    return llama_model_ptr(llama_model_load_from_buffer(std::move(metadata), mp));
+}
+
+static int test_qwen4_decode_order(const char * module) {
+    // Match the Vulkan probe results: flash attention with the QSA TOP_K_MASK,
+    // not TOP_K_ROWS (unsupported on Vulkan). A CPU probe alone would select the latter.
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    set_env_var("LLAMA_QSA_FORCE_INDEXER", nullptr);
+    auto model = qwen4_order_model();
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 1024 + 8; // llama-bench -p 0 -d 1024 -n 8, padded to 1280 cells
+    cp.n_batch = 1024;
+    cp.n_ubatch = 1;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    const auto & c = ctx->get_cparams();
+    GGML_ASSERT(c.flash_attn && c.fused_dsv4_hc_pre && c.fused_dsv4_hc_post &&
+                !c.fused_kv_rows && c.fused_top_k_mask && c.qsa_skip_indexer);
+
+    // Apply the same cache slot bookkeeping as decode, but do not execute any graph.
+    // init_full() is not equivalent: it re-pools the entire cache and reserves recurrent copies.
+    auto * mem = llama_get_memory(ctx.get());
+    llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
+    common_batch batch(ctx.get());
+    int next_pos = 0, status = 0;
+    auto append = [&](int n, int expected_kv) {
+        batch.clear();
+        for (int i = 0; i < n; ++i) {
+            batch.add(1, next_pos++, 0, i == n - 1);
+        }
+        GGML_ASSERT(balloc.init(*batch.get(), model->vocab, false));
+        auto mctx = mem->init_batch(balloc, n, false);
+        GGML_ASSERT(mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS && mctx->apply());
+        if (expected_kv) {
+            const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
+            const auto kv = hyb->get_attn()->get_n_kv();
+            GGML_ASSERT(n == 1 && kv == uint32_t(expected_kv) && hyb->can_skip_kpool_indexer());
+            printf("decode position=%d kv=%u padded QSA pools=%u/512 pool-update width=%u recurrent zero cell=%d\n",
+                    next_pos - 1, kv, hyb->get_n_kpool(), hyb->get_n_kpool_new(), hyb->get_recr()->get_rs_z());
+            // CPU graph_optimize is null. Split-only preserves the builder's order and use counts.
+            ggml_cgraph * graph = ctx->graph_reserve(1, 1, 1, mctx.get(), true);
+            GGML_ASSERT(graph);
+            status |= test_vk_qwen4_order(graph, kv, module);
+        }
+        GGML_ASSERT(!mctx->next());
+    };
+    append(1, 256);   // warmup on an empty sequence
+    append(1022, 0);
+    append(1, 1024);  // requested exact KV width
+    append(1, 1280);  // first generated token after the benchmark's 1024-token prompt
+    return status;
+}
+#endif
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
     common_init();
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
+    if (argc == 3 && strcmp(argv[1], "--vk-qwen4-order") == 0) {
+        common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+        set_env_var("GGML_DISABLE_VULKAN", "1");
+#ifdef LLAMA_TEST_CPU_MODULE
+        GGML_ASSERT(ggml_backend_load(LLAMA_TEST_CPU_MODULE));
+#endif
+        llama_backend_init();
+        return test_qwen4_decode_order(argv[2]);
+    }
+#endif
     llama_backend_init();
 
     if (argc == 2 && (strcmp(argv[1], "--mtp-shared") == 0 || strcmp(argv[1], "--mtp-shared-cpu") == 0)) {

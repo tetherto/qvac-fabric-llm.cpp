@@ -20,4 +20,6 @@ struct ggml_vk_cover_test_device {
 
 extern "C" {
 GGML_BACKEND_API int ggml_vk_with_cover_test_device(int (*test)(const ggml_vk_cover_test_device &));
+// Order a graph on the same test device without consulting the process-wide HC_ACT switch.
+GGML_BACKEND_API void ggml_vk_test_order_graph(ggml_cgraph * graph, bool hc_act, struct ggml_backend_graph_optimize_params * params);
 }

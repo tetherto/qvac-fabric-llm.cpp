@@ -688,20 +688,40 @@ endif()
 
 # graph_optimize's pattern cover, checked on a test device; the entry point exists only in GGML_VULKAN_TEST_HOOKS builds
 if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
+    function(llama_link_vk_test_device target)
+        target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+        if (GGML_BACKEND_DL)
+            # Load the test entry point without registering the backend (registration initializes Vulkan).
+            target_sources(${target} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-backend-dl.cpp)
+            target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+            add_dependencies(${target} ggml-vulkan)
+        else()
+            target_link_libraries(${target} PRIVATE ggml-vulkan)
+        endif()
+    endfunction()
+
     llama_build(test-vk-cover-check.cpp LINK ggml-base)
-    target_include_directories(test-vk-cover-check PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-    if (GGML_BACKEND_DL)
-        # Load the test entry point without registering the backend (registration initializes Vulkan).
-        target_sources(test-vk-cover-check PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-backend-dl.cpp)
-        target_link_libraries(test-vk-cover-check PRIVATE ${CMAKE_DL_LIBS})
-        add_dependencies(test-vk-cover-check ggml-vulkan)
-    else()
-        target_link_libraries(test-vk-cover-check PRIVATE ggml-vulkan)
-    endif()
+    llama_link_vk_test_device(test-vk-cover-check)
     llama_test(test-vk-cover-check ARGS $<TARGET_FILE:ggml-vulkan>)
     set_property(TEST test-vk-cover-check PROPERTY ENVIRONMENT
         GGML_VK_FUSE_SITU=1 GGML_VK_FUSE_SHORT_CONV=1 GGML_VK_FUSE_CONTROL_MIX=1 GGML_VK_FUSE_DEPTH_MIX=1
         GGML_VK_FUSE_L2_CLIP=1 GGML_VK_FUSE_LOOP_CTRL=1)
+
+    # The model needs only the CPU. Linked registries enumerate built-in devices at startup;
+    # don't run in that configuration with an accelerator we cannot disable.
+    set(vk_order_other_backends ${GGML_AVAILABLE_BACKENDS})
+    list(REMOVE_ITEM vk_order_other_backends ggml-cpu ggml-blas ggml-vulkan ggml-cuda)
+    if (TARGET ggml-cpu AND (GGML_BACKEND_DL OR NOT vk_order_other_backends) AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+        target_sources(test-llama-archs PRIVATE test-vk-qwen4-order.cpp)
+        target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_VK_QWEN4_ORDER)
+        llama_link_vk_test_device(test-llama-archs)
+        if (GGML_BACKEND_DL)
+            target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_CPU_MODULE="$<TARGET_FILE:ggml-cpu>")
+            add_dependencies(test-llama-archs ggml-cpu)
+        endif()
+        llama_test(test-llama-archs NAME test-vk-qwen4-order ARGS --vk-qwen4-order $<TARGET_FILE:ggml-vulkan>)
+        set_property(TEST test-vk-qwen4-order PROPERTY ENVIRONMENT GGML_DISABLE_VULKAN=1 GGML_DISABLE_CUDA=1)
+    endif()
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)

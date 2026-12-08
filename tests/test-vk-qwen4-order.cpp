@@ -1,0 +1,157 @@
+#include "ggml-vulkan/ggml-vulkan-cover-test.h"
+#include "ggml-backend-impl.h"
+
+#ifdef GGML_BACKEND_DL
+#include "ggml-backend-dl.h"
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+bool unary(const ggml_tensor * node, ggml_unary_op op) {
+    return node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == op;
+}
+
+void print_range(const char * label, ggml_tensor * const * nodes, int first, int last) {
+    std::fprintf(stderr, "  %s:", label);
+    for (int i = first; i <= last; ++i) {
+        std::fprintf(stderr, " [%d] %s '%s'", i, ggml_op_desc(nodes[i]), ggml_get_name(nodes[i]));
+    }
+    std::fprintf(stderr, "\n");
+}
+
+// Count raw consecutive nodes (including views), as in the backend's fusion matcher.
+int post_group(ggml_tensor * const * nodes, int i, int n) {
+    const ggml_tensor * post = nodes[i];
+    if (post->op != GGML_OP_DSV4_HC_POST || i + 1 == n) {
+        return 0;
+    }
+    const ggml_tensor * rms = nodes[i + 1];
+    if (rms->op != GGML_OP_RMS_NORM || rms->src[0] != post) {
+        return 0;
+    }
+    const ggml_tensor * mul = i + 2 < n ? nodes[i + 2] : nullptr;
+    return mul && mul->op == GGML_OP_MUL && (mul->src[0] == rms || mul->src[1] == rms) ? 3 : 2;
+}
+
+using order_fn = decltype(&ggml_vk_test_order_graph);
+
+// Ignore only the branch nodes pulled to each SCALE. Keep the SCALE anchors in the comparison.
+bool same_remaining_order(int kv, const std::vector<ggml_tensor *> & off, ggml_tensor * const * on,
+                          const std::unordered_set<const ggml_tensor *> & moved) {
+    const int n = int(off.size());
+    for (int a = 0, b = 0; a < n; ++a) {
+        if (moved.count(off[a])) {
+            continue;
+        }
+        while (b < n && moved.count(on[b])) { ++b; }
+        GGML_ASSERT(b < n);
+        if (off[a] != on[b]) {
+            std::fprintf(stderr, "kv=%d non-HC_ACT order changed:\n", kv);
+            print_range("off", off.data(), a, a);
+            print_range("on", on, b, b);
+            return false;
+        }
+        ++b;
+    }
+    return true;
+}
+
+int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
+    const int n = ggml_graph_n_nodes(graph);
+    ggml_tensor ** nodes = ggml_graph_nodes(graph);
+    const std::vector<ggml_tensor *> original(nodes, nodes + n);
+    ggml_backend_graph_optimize_params params { [](void *, ggml_tensor *, ggml_tensor *) {}, nullptr };
+    order(graph, false, &params);
+    const std::vector<ggml_tensor *> off(nodes, nodes + n);
+    std::copy(original.begin(), original.end(), nodes);
+    order(graph, true, &params);
+
+    // Compare tensor identities, not label totals. A newly contiguous trio cannot make up for a lost one.
+    std::unordered_map<const ggml_tensor *, int> pos;
+    pos.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        pos.emplace(nodes[i], i);
+    }
+    int pairs = 0, trios = 0, on_trios = 0, lost = 0;
+    for (int i = 0; i < n; ++i) {
+        on_trios += post_group(nodes, i, n) == 3;
+        const int group = post_group(off.data(), i, n);
+        if (!group) {
+            continue;
+        }
+        ++pairs;
+        const bool trio = group == 3;
+        trios += trio;
+        const int p = pos.at(off[i]), r = pos.at(off[i + 1]), m = trio ? pos.at(off[i + 2]) : r;
+        if (r != p + 1 || (trio && m != r + 1)) {
+            ++lost;
+            std::fprintf(stderr, "kv=%d lost HC_POST/RMS_NORM%s\n", kv, trio ? "/MUL" : "");
+            print_range("off", off.data(), i, i + 1 + int(trio));
+            print_range("on", nodes, std::min({ p, r, m }), std::max({ p, r, m }));
+        }
+    }
+
+    // Walk back from each real combine's injection weight. Only the final attention mix crops its inject
+    // view with GET_ROWS; the other 79 must each yield their own contiguous six-node HC_ACT.
+    std::unordered_set<const ggml_tensor *> moved;
+    int mixers = 0, packed = 0;
+    for (const ggml_tensor * post : original) {
+        if (post->op != GGML_OP_DSV4_HC_POST) {
+            continue;
+        }
+        const ggml_tensor * out = post->src[2];
+        if (out->op != GGML_OP_SCALE || !unary(out->src[0], GGML_UNARY_OP_SIGMOID)) {
+            continue;
+        }
+        const ggml_tensor * sig = out->src[0], * hi = sig->src[0];
+        if (hi->op != GGML_OP_VIEW || hi->src[0]->op != GGML_OP_SCALE) {
+            continue;
+        }
+        const ggml_tensor * head = hi->src[0];
+        const int h = pos.at(head);
+        ++mixers;
+        if (h + 5 < n && !moved.count(hi) && nodes[h + 1]->op == GGML_OP_VIEW &&
+                nodes[h + 1]->src[0] == head && nodes[h + 1]->view_offs == 0 &&
+                unary(nodes[h + 2], GGML_UNARY_OP_SILU) && nodes[h + 2]->src[0] == nodes[h + 1] &&
+                nodes[h + 3] == hi && nodes[h + 4] == sig && nodes[h + 5] == out) {
+            ++packed;
+            moved.insert(nodes + h + 1, nodes + h + 6);
+        } else {
+            std::fprintf(stderr, "kv=%d HC_ACT not packed for '%s', tail [%d] '%s'\n", kv,
+                    ggml_get_name(post), pos.at(out), ggml_get_name(out));
+            print_range("on", nodes, h, std::min(h + 5, n - 1));
+        }
+    }
+    const bool stable = same_remaining_order(kv, off, nodes, moved);
+    std::copy(original.begin(), original.end(), nodes);
+    // A truncated or unfused fixture must not pass the differential check vacuously.
+    const bool ok = trios >= 78 && lost == 0 && packed == 79 && mixers == packed && stable;
+    std::fprintf(stderr, "kv=%d nodes=%d off pairs=%d trios(off/on)=%d/%d lost=%d HC_ACT packed=%d/%d stable=%d: %s\n",
+            kv, n, pairs, trios, on_trios, lost, packed, mixers, int(stable), ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+} // namespace
+
+int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
+
+int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module) {
+#ifdef GGML_BACKEND_DL
+    dl_handle_ptr handle { dl_load_library(module) };
+    auto order = handle ? reinterpret_cast<order_fn>(
+                              dl_get_sym(handle.get(), "ggml_vk_test_order_graph")) : nullptr;
+    if (!order) {
+        std::fprintf(stderr, "cannot load test ordering entry point from %s: %s\n", module, dl_error());
+        return 1;
+    }
+    return compare_orders(graph, kv, order);
+#else
+    GGML_UNUSED(module);
+    return compare_orders(graph, kv, ggml_vk_test_order_graph);
+#endif
+}

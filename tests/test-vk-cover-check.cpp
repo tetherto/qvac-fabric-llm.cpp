@@ -161,8 +161,49 @@ static bool check_routed_pair_order(const ggml_vk_cover_test_device & d, int tok
     return false;
 }
 
+// Independent work near the end of the lookahead must not land inside the combine's norm.
+bool check_hc_act_order(const ggml_vk_cover_test_device & d, bool competing_mul) {
+    planted_graph g;
+    constexpr int channels = 2048, streams = 4, pending = 17;
+    auto * scaled = ggml_scale(g.ctx, f32(g.ctx, channels + streams), 1.0f / streams);
+    auto * low = ggml_silu(g.ctx, ggml_view_1d(g.ctx, scaled, channels, 0));
+    auto * inject = ggml_view_1d(g.ctx, scaled, streams, channels * sizeof(float));
+    auto * weights = ggml_scale(g.ctx, ggml_sigmoid(g.ctx, inject), 2.0f);
+    auto * x = competing_mul ? ggml_mul(g.ctx, low, f32(g.ctx, channels)) : ggml_sqr(g.ctx, low);
+    ggml_build_forward_expand(g.graph, x);
+    auto * other = f32(g.ctx, channels);
+    for (int i = 0; i < pending; ++i) {
+        other = ggml_sqr(g.ctx, other);
+    }
+    ggml_build_forward_expand(g.graph, other);
+    auto * post = ggml_dsv4_hc_post(g.ctx, x, f32(g.ctx, channels, streams), weights, nullptr);
+    auto * rms = ggml_rms_norm(g.ctx, post, 1e-6f);
+    auto * mul = ggml_mul(g.ctx, rms, f32(g.ctx, channels));
+    ggml_build_forward_expand(g.graph, mul);
+    ggml_backend_graph_optimize_params params { ignore_dep, nullptr };
+    d.backend->iface.graph_optimize(d.backend, g.graph, &params);
+    if (competing_mul) {
+        // SiLU is also the head of a valid UNARY_MUL: the two dispatches cannot both own it.
+        for (int i = 1; i < ggml_graph_n_nodes(g.graph); ++i) {
+            if (ggml_graph_node(g.graph, i) == x) {
+                return ggml_graph_node(g.graph, i - 1) == low;
+            }
+        }
+        return false;
+    }
+    for (int i = 0; i + 2 < ggml_graph_n_nodes(g.graph); ++i) {
+        if (ggml_graph_node(g.graph, i) == post) {
+            const auto * next = ggml_graph_node(g.graph, i + 1);
+            std::printf("  HC_POST at %d, next: %s\n", i, ggml_op_desc(next));
+            return next == rms && ggml_graph_node(g.graph, i + 2) == mul;
+        }
+    }
+    return false;
+}
+
 int test_cover(const ggml_vk_cover_test_device & d) {
-    bool ok = true;
+    bool ok = check_hc_act_order(d, false);
+    ok &= check_hc_act_order(d, true);
     for (const planted_pattern & p : planted_patterns) {
         ok &= check_pattern(d, p);
     }

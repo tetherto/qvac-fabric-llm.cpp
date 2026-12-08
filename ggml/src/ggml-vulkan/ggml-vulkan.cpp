@@ -25318,6 +25318,13 @@ static std::vector<vk_hc_act_nodes> ggml_vk_find_hc_act_blocks(const ggml_cgraph
         if (std::find(idx.begin(), idx.end(), -1) != idx.end() || !ggml_vk_hc_act_nodes_ok(graph, idx)) {
             continue;
         }
+        // Do not steal a terminal from an adjacent fusion (SiLU/MUL, or a second HC gate).
+        const int tail = idx[5];
+        if (ggml_vk_can_fuse_unary_mul_pair(graph, idx[2]) ||
+            (tail + 1 < graph->n_nodes && graph->nodes[tail + 1]->src[0] == graph->nodes[tail] &&
+             (graph->nodes[tail + 1]->op == GGML_OP_UNARY || by_scale.count(graph->nodes[tail])))) {
+            continue;
+        }
         if (owner.empty()) {
             owner.assign(graph->n_nodes, -1);
         }
@@ -25328,6 +25335,40 @@ static std::vector<vk_hc_act_nodes> ggml_vk_find_hc_act_blocks(const ggml_cgraph
         }
     }
     return blocks;
+}
+
+// Pack into the SCALE's slot in the finished schedule, never into lookahead's pending work.
+// Removing only the private branches cannot open a gap inside another block.
+static bool ggml_vk_pack_hc_act(const ggml_cgraph * graph, const ggml_backend_graph_optimize_params * params,
+                                ggml_tensor ** dst) {
+    std::vector<int> owner;
+    const auto blocks = ggml_vk_find_hc_act_blocks(graph, owner);
+    if (owner.empty()) {
+        return false;
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (owner[i] < 0) {
+            *dst++ = graph->nodes[i];
+            continue;
+        }
+        const auto & idx = blocks[owner[i]];
+        if (i != idx[0]) {
+            continue;
+        }
+        for (int n : idx) {
+            *dst++ = graph->nodes[n];
+        }
+        if (params && params->add_alloc_dep) {
+            ggml_tensor * x = graph->nodes[i]->src[0];
+            ggml_tensor * out = graph->nodes[idx[5]];
+            params->add_alloc_dep(params->user_data, x, out);
+            if (x->view_src) {
+                params->add_alloc_dep(params->user_data, x->view_src, out);
+            }
+            params->add_alloc_dep(params->user_data, graph->nodes[idx[2]], out);
+        }
+    }
+    return true;
 }
 
 // Finish the schedule after ordinary lookahead has placed the two branches, their input views, and
@@ -25406,7 +25447,8 @@ static void ggml_vk_order_merged_gates(ggml_cgraph * graph, const ggml_backend_g
     }
 }
 
-void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
+static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * graph,
+                                        ggml_backend_graph_optimize_params * params, bool hc_act)
 {
     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -25448,11 +25490,6 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 
     std::vector<ggml_tensor *> new_order;
     std::vector<bool> used(graph->n_nodes, false);
-
-    std::vector<int> hc_act_owner;
-    const auto hc_act_blocks = ggml_vk_hc_act_enabled() && !ctx->device->disable_fusion ?
-        ggml_vk_find_hc_act_blocks(graph, hc_act_owner) : std::vector<vk_hc_act_nodes>{};
-    auto in_hc_act = [&](int n) { return !hc_act_owner.empty() && hc_act_owner[n] >= 0; };
 
     // how many nodes past first_unused the lookahead and the view pass consider
     const int NUM_TO_CHECK = 20;
@@ -25604,38 +25641,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     while (first_unused < graph->n_nodes) {
         current_set.clear();
 
-        if (in_hc_act(first_unused)) {
-            const auto & idx = hc_act_blocks[hc_act_owner[first_unused]];
-            if (idx[0] == first_unused && std::none_of(idx.begin(), idx.end(), [&](int n) { return used[n]; })) {
-                // Move the private branch computations to the SCALE, before either output's consumers.
-                // They have no other inputs or in-place effects; all other nodes keep their relative order.
-                if (params && params->add_alloc_dep) {
-                    ggml_tensor * x = graph->nodes[idx[0]]->src[0];
-                    ggml_tensor * out = graph->nodes[idx[5]];
-                    params->add_alloc_dep(params->user_data, x, out);
-                    if (x->view_src) {
-                        params->add_alloc_dep(params->user_data, x->view_src, out);
-                    }
-                    params->add_alloc_dep(params->user_data, graph->nodes[idx[2]], out);
-                }
-                for (int n : idx) {
-                    new_order.push_back(graph->nodes[n]);
-                    used_node_set.insert(graph->nodes[n]);
-                    used[n] = true;
-                }
-                while (first_unused < graph->n_nodes && used[first_unused]) {
-                    first_unused++;
-                }
-                continue;
-            }
-        }
-
         // Check for fusion patterns and avoid reordering them
         auto const &match_pattern = [&](const std::initializer_list<ggml_op> &pattern, int start) -> bool {
             if (start + (int)pattern.size() <= graph->n_nodes) {
                 bool is_pattern = true;
                 for (size_t j = 0; j < pattern.size(); ++j) {
-                    if (graph->nodes[start + j]->op != pattern.begin()[j] || used[start + j] || in_hc_act(start + j)) {
+                    if (graph->nodes[start + j]->op != pattern.begin()[j] || used[start + j]) {
                         is_pattern = false;
                     }
                 }
@@ -25870,7 +25881,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 if (ggml_vk_ssm_conv_silu_state_block(graph, j)) {
                     continue;
                 }
-                if (used[j] || in_hc_act(j) || in_situ_pattern(j) || in_short_conv_pattern(j) || in_short_conv_state[j] || in_control_mix_pattern(j) ||
+                if (used[j] || in_situ_pattern(j) || in_short_conv_pattern(j) || in_short_conv_state[j] || in_control_mix_pattern(j) ||
                     in_depth_mix_pattern(j) || in_l2_clip_pattern(j) || in_loop_ctrl_pattern(j) || !is_ready(j) ||
                     unary_mul_head_waits(j) || pair_projection(j)) {
                     continue;
@@ -26326,7 +26337,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (ggml_vk_ssm_conv_silu_state_block(graph, j)) {
                 continue;
             }
-            if (used[j] || in_hc_act(j)) {
+            if (used[j]) {
                 continue;
             }
             if (is_empty(graph->nodes[j])) {
@@ -26530,7 +26541,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // Skip this if it would break a fusion optimization (don't split up add->rms_norm or add->add).
         if (graph->nodes[current_set.back()]->op != GGML_OP_ADD) {
             for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-                if (used[j] || in_hc_act(j)) {
+                if (used[j]) {
                     continue;
                 }
                 if (!is_empty(graph->nodes[j]) || in_situ_pattern(j) || in_short_conv_pattern(j) || in_short_conv_state[j] ||
@@ -26566,12 +26577,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     }
     // Replace the graph with the new order.
     GGML_ASSERT((int) new_order.size() == graph->n_nodes);
-    for (int i = 0; i < graph->n_nodes; ++i) {
-        graph->nodes[i] = new_order[i];
-    }
-
+    ggml_cgraph ordered = *graph;
+    ordered.nodes = new_order.data();
     if (!ctx->device->disable_fusion) {
-        ggml_vk_order_merged_gates(graph, params, is_src_of);
+        ggml_vk_order_merged_gates(&ordered, params, is_src_of);
+    }
+    if (ctx->device->disable_fusion || !hc_act || !ggml_vk_pack_hc_act(&ordered, params, graph->nodes)) {
+        std::copy(new_order.begin(), new_order.end(), graph->nodes);
     }
 
     // direct GDN conv: x and the state are read at the conv, after the concat that names them, and while the
@@ -26599,6 +26611,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     if (ggml_vk_fuse_short_conv_dyn_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_short_conv_dyn_add_alloc_deps(ctx, graph, params);
     }
+}
+
+void ggml_vk_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    ggml_vk_graph_optimize_impl(backend, graph, params, ggml_vk_hc_act_enabled());
 }
 
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -29039,9 +29055,11 @@ static void ggml_vk_configure_cover_device(vk_device_struct & device) {
     device.pipeline_loop_ctrl_down_f32 = device.pipeline_loop_ctrl_up_f32 = pipeline;
     device.pipeline_depth_mix_f32[DEPTH_MIX_LAST_NONE] = device.pipeline_l2_clip_f32 = pipeline;
     device.pipeline_mmid_routed[GGML_TYPE_Q4_K] = pipeline;
+    device.pipeline_q8_0_wmma_hc_pre = device.pipeline_bf16_wmma_hc_pre = pipeline;
 }
 
-int ggml_vk_with_cover_test_device(int (*test)(const ggml_vk_cover_test_device &)) {
+template<class Test>
+static auto with_cover_test_device(Test test) {
     ggml_backend_vk_context ctx {};
     ctx.device = std::make_shared<vk_device_struct>();
     ggml_vk_configure_cover_device(*ctx.device);
@@ -29049,6 +29067,16 @@ int ggml_vk_with_cover_test_device(int (*test)(const ggml_vk_cover_test_device &
     backend.context = &ctx;
     backend.iface.graph_optimize = ggml_vk_graph_optimize;
     return test({ &backend, ggml_vk_test_cover_check });
+}
+
+int ggml_vk_with_cover_test_device(int (*test)(const ggml_vk_cover_test_device &)) {
+    return with_cover_test_device(test);
+}
+
+void ggml_vk_test_order_graph(ggml_cgraph * graph, bool hc_act, ggml_backend_graph_optimize_params * params) {
+    with_cover_test_device([&](const ggml_vk_cover_test_device & d) {
+        ggml_vk_graph_optimize_impl(d.backend, graph, params, hc_act);
+    });
 }
 #endif
 
