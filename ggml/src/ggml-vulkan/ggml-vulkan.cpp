@@ -1,6 +1,7 @@
 #include "ggml-vulkan-common.h"
 #include "ggml-vulkan-capacity.h"
 #include "ggml-vulkan-q8-wmma.h"
+#include "ggml-vulkan-mmid-routed.h"
 #include "ggml-vulkan-cover-check.h"
 
 #ifdef __APPLE__
@@ -4302,6 +4303,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mm_pipelines({GGML_TYPE_Q6_K, GGML_TYPE_F16, true, false, false, true}, tc_mmid_pf_q4_k, "matmul_id_subgroup_q6_k_f16_pf",
                                 matmul_id_subgroup_q6_k_f16_pf_cm1_len, matmul_id_subgroup_q6_k_f16_pf_cm1_data,
                                 sizeof(vk_mat_mat_id_push_constants), mul_mat_id_mmq_cm1_param_count, cm1_spec, false, true, 0, true, true);
+        }
+        // GGML_VK_MMID_ROUTED=0 keeps every MUL_MAT_ID off the routed route
+        const char * routed = getenv("GGML_VK_MMID_ROUTED");
+        const bool routed_enabled = routed == nullptr || strcmp(routed, "0") != 0;
+        const auto & limits = device->properties.limits;
+        if (routed_enabled && ggml_vk_gfx11_wmma_f16_device(device) && device->fp16 &&
+            MMID_ROUTED_WG <= limits.maxComputeWorkGroupInvocations && MMID_ROUTED_WG <= limits.maxComputeWorkGroupSize[0] &&
+            MMID_ROUTED_LDS_BYTES <= limits.maxComputeSharedMemorySize) {
+            const auto create_routed = [&](ggml_type type, const char * name, size_t len, const void * data) {
+                ggml_vk_create_pipeline(device, device->pipeline_mmid_routed[type], name, len, data, "main",
+                                        mul_mat_id_mmq_cm1_param_count, sizeof(vk_mat_mat_id_push_constants),
+                                        { MMID_ROUTED_BM, MMID_ROUTED_BN, 1 }, {}, 1, false, true, wmma_subgroup_size);
+            };
+            create_routed(GGML_TYPE_Q4_K, "matmul_id_subgroup_q4_k_f16_routed",
+                          matmul_id_subgroup_q4_k_f16_routed_cm1_len, matmul_id_subgroup_q4_k_f16_routed_cm1_data);
+            create_routed(GGML_TYPE_Q5_K, "matmul_id_subgroup_q5_k_f16_routed",
+                          matmul_id_subgroup_q5_k_f16_routed_cm1_len, matmul_id_subgroup_q5_k_f16_routed_cm1_data);
+            create_routed(GGML_TYPE_Q6_K, "matmul_id_subgroup_q6_k_f16_routed",
+                          matmul_id_subgroup_q6_k_f16_routed_cm1_len, matmul_id_subgroup_q6_k_f16_routed_cm1_data);
         }
     } else
 #endif  // defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
@@ -8855,7 +8875,7 @@ static void ggml_vk_matmul_id(
         "m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", " <<
         "batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", " <<
         "n_as: " << n_as << ", nei0: " << nei0 << ", nei1: " << nei1 << ", nbi1: " << nbi1 << ", ne11: " << ne11 << ")");
-    // fusion_flags (int8 MMQ cm1 and prefetch only): bit 0 scales rows by the first MUL's weights, bit 1 then by the second's
+    // fusion_flags: bit 0 scales rows by the first MUL's weights, bit 1 then by the second's
     GGML_ASSERT(scale2 == nullptr || scale != nullptr);
     const uint32_t fusion_flags = (scale ? 1u : 0u) | (scale2 ? 2u : 0u);
     const vk_mat_mat_id_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d,
@@ -8963,6 +8983,36 @@ static bool ggml_vk_mmid_prefetch_route(const ggml_backend_vk_context * ctx, con
         return src0->ne[1] % mmid_prefetch_k_row_align == 0 && rows <= mmid_prefetch_k_max_rows_per_expert;
     }
     return ggml_vk_mmid_prefetch_shape(src0, ids);
+}
+
+static constexpr uint64_t mmid_routed_min_mean_rows = 64;
+
+// The routed MUL_MAT_ID takes K-quant experts (the types with a routed pipeline) from 64 routed rows per expert on average.
+static bool ggml_vk_mmid_routed_width(const vk_device & device, ggml_type type, uint64_t n_experts, uint64_t slots) {
+    return device->pipeline_mmid_routed[type] != nullptr && slots >= mmid_routed_min_mean_rows * n_experts;
+}
+
+// N128 expert tiles over the rows of each expert, picked before the register-prefetch route
+static bool ggml_vk_mmid_routed_route(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                     const ggml_tensor * ids, const ggml_tensor * dst) {
+    const uint64_t slots = uint64_t(ids->ne[0]) * ids->ne[1];
+    if (!ggml_vk_mmid_routed_width(ctx->device, src0->type, src0->ne[2], slots) || !ggml_vk_dim01_contiguous(src0) ||
+        (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) || !ggml_is_contiguous(src1) ||
+        !ggml_is_contiguous(dst) || src0->nb[2] % ggml_type_size(src0->type) != 0) {
+        return false;
+    }
+    if (ids->ne[0] > int64_t(UINT16_MAX) + 1 || ids->ne[1] > int64_t(UINT16_MAX) + 1 || slots > UINT32_MAX) {
+        return false;
+    }
+    const auto & limits = ctx->device->properties.limits;
+    const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(src0->ne[2], slots, MMID_ROUTED_BN);
+    const uint64_t row_map_bytes = sizeof(uint32_t) * (1 + max_tiles * (2 + MMID_ROUTED_BN));
+    const uint64_t expert_elements = src0->nb[2] / ggml_type_size(src0->type) * ggml_blck_size(src0->type);
+    return ggml_vk_mmid_prefetch_weights_fit(ggml_nbytes(src0), expert_elements) &&
+           std::max({ggml_nbytes(src0), ggml_nbytes(src1), ggml_nbytes(dst)}) <= limits.maxStorageBufferRange &&
+           row_map_bytes <= limits.maxStorageBufferRange &&
+           max_tiles <= uint64_t(limits.maxComputeWorkGroupCount[1]) * limits.maxComputeWorkGroupCount[2] &&
+           CEIL_DIV(src0->ne[1], MMID_ROUTED_BM) <= limits.maxComputeWorkGroupCount[0];
 }
 
 // GGML_VK_MMID_PREFETCH_LOG=1 prints the MUL_MAT_ID GEMM pipeline each time it changes
@@ -11680,31 +11730,33 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #else
     const bool y_decode_vector_staging = false;
 #endif
-    const bool mmid_prefetch = ggml_vk_mmid_prefetch_route(ctx, src0, src1, ids, dst);
-    const bool can_quantize_y = !mmid_prefetch && ggml_vk_mmid_can_quantize_y(ctx, src1, dst);
+    const bool mmid_routed = ggml_vk_mmid_routed_route(ctx, src0, src1, ids, dst);
+    const bool mmid_prefetch = !mmid_routed && ggml_vk_mmid_prefetch_route(ctx, src0, src1, ids, dst);
+    const bool f16_mmid = mmid_routed || mmid_prefetch;
+    const bool can_quantize_y = !f16_mmid && ggml_vk_mmid_can_quantize_y(ctx, src1, dst);
     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
                               ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
-    const ggml_type y_kernel_type = mmid_prefetch ? GGML_TYPE_F16 : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+    const ggml_type y_kernel_type = f16_mmid ? GGML_TYPE_F16 : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
                                         ggml_prec_get_acc(dst), true, can_quantize_y, prefer_f16_b);
 
     const bool quantize_y   = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel = y_kernel_type == GGML_TYPE_F32;
 
-    const std::vector<vk_matmul_pipeline_pair>* mmp_map = mmid_prefetch ?
-        ggml_vk_get_mmid_prefetch_pipeline_map(ctx->device, src0->type) :
+    const std::vector<vk_matmul_pipeline_pair>* mmp_map = mmid_routed ? nullptr :
+        mmid_prefetch ? ggml_vk_get_mmid_prefetch_pipeline_map(ctx->device, src0->type) :
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true);
 
-    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
+    const bool qx_needs_dequant = !mmid_routed && (mmp_map == nullptr || x_non_contig);
 
     if (qx_needs_dequant) {
         // dequant src0 to f16
         mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, f16_type, y_kernel_type, ggml_prec_get_acc(dst), true);
     }
 
-    GGML_ASSERT(mmp_map != nullptr);
+    GGML_ASSERT(mmid_routed || mmp_map != nullptr);
 
     // Coopmat2 MUL_MAT_ID BK specialization constants in ggml_vk_load_shaders are at most 64.
     const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y ? ggml_vk_align_size(ne10, 64) : ne10;
@@ -11715,13 +11767,15 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool qy_needs_dequant = y_needs_reformat;
 
     // with the 128x32 tile (and the prefetch tiles) the tile is chosen for one expert's rows rather than all tokens
-    const bool rows_tile = (quantize_y && !qx_needs_dequant && ctx->device->mul_mat_id_rows_tile[src0->type]) || mmid_prefetch;
+    const bool rows_tile = (quantize_y && !qx_needs_dequant && ctx->device->mul_mat_id_rows_tile[src0->type]) || f16_mmid;
     const uint32_t tile_n = rows_tile ? ggml_vk_mul_mat_id_rows_per_expert(n_as, nei0, nei1) : (uint32_t) nei1;
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n, true));
+    const uint32_t kpad = quantize_y || mmid_routed ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n, true));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
     vk_pipeline pipeline;
-    if (mmid_prefetch && ggml_vk_mmid_prefetch_k_high_rows(src0->type, tile_n)) {
+    if (mmid_routed) {
+        pipeline = ctx->device->pipeline_mmid_routed[src0->type];
+    } else if (mmid_prefetch && ggml_vk_mmid_prefetch_k_high_rows(src0->type, tile_n)) {
         const vk_matmul_pipeline_pair & high_rows = (*mmp_map)[mmid_prefetch_k_64_row_slot];
         pipeline = aligned && high_rows.aligned ? high_rows.aligned : high_rows.unaligned;
         ctx->mmid_prefetch_k_high_rows_count.fetch_add(1, std::memory_order_relaxed);
@@ -11969,8 +12023,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     vk_subbuffer d_scale;
     vk_subbuffer d_scale2;
     if (scale != nullptr) {
-        // ggml_vk_mmid_scale_epilogue_ok admitted this node only for the int8 MMQ coopmat1 and the prefetch pipelines
-        GGML_ASSERT((quantize_y || mmid_prefetch) && !qx_needs_dequant && pipeline->parameter_count == 7);
+        GGML_ASSERT((quantize_y || f16_mmid) && !qx_needs_dequant && pipeline->parameter_count == 7);
         d_scale = ggml_vk_tensor_subbuffer(ctx, scale);
     }
     if (scale2 != nullptr) {
@@ -11988,6 +12041,12 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), ne11, row_ids_offset, max_tiles,
         scale != nullptr ? &d_scale : nullptr, scale2 != nullptr ? &d_scale2 : nullptr
     );  // NOLINT
+    if (mmid_routed) {
+        ctx->mmid_routed_count.fetch_add(1, std::memory_order_relaxed);
+        if (scale != nullptr) {
+            ctx->mmid_routed_scale_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 
     if (x_non_contig || qx_needs_dequant) {
         ctx->prealloc_x_need_sync = true;
@@ -21070,8 +21129,7 @@ static bool ggml_vk_mmid_row_scale_ok(const ggml_backend_vk_context * ctx, const
            mul->ne[3] == 1;
 }
 
-// true when ggml_vk_mul_mat_id_q_f16 will run this MUL_MAT_ID on an int8 MMQ coopmat1 or a prefetch pipeline (the
-// MUL_MAT_ID GEMMs with the scale bindings) and the MUL is a per-row scale it can apply
+// Admit a per-row scale only when the selected MUL_MAT_ID pipeline has the scale bindings.
 static bool ggml_vk_mmid_scale_epilogue_ok(const ggml_backend_vk_context * cctx, const ggml_tensor * mmid, const ggml_tensor * mul) {
     if (!ggml_vk_mmid_epilogue_enabled()) {
         return false;
@@ -21084,8 +21142,11 @@ static bool ggml_vk_mmid_scale_epilogue_ok(const ggml_backend_vk_context * cctx,
         !ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32) {
         return false;
     }
+    // The fused node reaches ggml_vk_mul_mat_id_q_f16 with the MUL as dst.
+    if (ggml_vk_mmid_routed_route(ctx, src0, src1, mmid->src[2], mul)) {
+        return ggml_vk_mmid_row_scale_ok(ctx, mmid, mul);
+    }
     const std::vector<vk_matmul_pipeline_pair> * mmp = nullptr;
-    // the fused node reaches ggml_vk_mul_mat_id_q_f16 with the MUL as dst
     if (ggml_vk_mmid_prefetch_route(ctx, src0, src1, mmid->src[2], mul)) {
         mmp = ggml_vk_get_mmid_prefetch_pipeline_map(ctx->device, src0->type);
     } else {
@@ -27489,6 +27550,23 @@ static uint64_t ggml_backend_vk_mmid_vec_max_tokens(ggml_backend_t backend) {
     return ggml_vk_mul_mat_vec_id_max_tokens(ctx->device);
 }
 
+static uint64_t ggml_backend_vk_mmid_routed_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmid_routed_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_mmid_routed_scale_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmid_routed_scale_count.load(std::memory_order_relaxed);
+}
+
+// whether a K-quant MUL_MAT_ID with n_experts and slots routed rows is wide enough for the routed route on this backend
+static bool ggml_backend_vk_mmid_routed_takes(ggml_backend_t backend, ggml_type type, int64_t n_experts, int64_t slots) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const ggml_backend_vk_context * ctx = (const ggml_backend_vk_context *) backend->context;
+    return ggml_vk_mmid_routed_width(ctx->device, type, (uint64_t) n_experts, (uint64_t) slots);
+}
+
 static uint64_t ggml_backend_vk_mmid_prefetch_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -27749,6 +27827,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_l2_clip_supported") == 0) {
         return (void *) ggml_backend_vk_l2_clip_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_routed_count") == 0) {
+        return (void *) ggml_backend_vk_mmid_routed_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_routed_scale_count") == 0) {
+        return (void *) ggml_backend_vk_mmid_routed_scale_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_routed_takes") == 0) {
+        return (void *) ggml_backend_vk_mmid_routed_takes;
     }
     if (strcmp(name, "ggml_backend_vk_mmid_prefetch_count") == 0) {
         return (void *) ggml_backend_vk_mmid_prefetch_count;

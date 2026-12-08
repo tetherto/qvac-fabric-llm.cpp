@@ -11634,6 +11634,22 @@ static uint64_t mmid_prefetch_count(ggml_backend_t backend, bool & supported) {
     return counter != nullptr ? counter(backend) : 0;
 }
 
+using backend_mmid_routed_fn = bool (*)(ggml_backend_t, ggml_type, int64_t, int64_t);
+
+// whether backend runs a MUL_MAT_ID of type experts with these routed slots on its routed route, which it picks before the
+// register-prefetch route
+static bool mmid_routed_takes(ggml_backend_t backend, ggml_type type, int64_t n_experts, int64_t slots) {
+    auto takes = backend_proc<backend_mmid_routed_fn>(backend, "ggml_backend_vk_mmid_routed_takes");
+    return takes != nullptr && takes(backend, type, n_experts, slots);
+}
+
+// the routed counter of backend (the scaled one for a MUL_MAT_ID whose router-weight MUL is fused), 0 without it
+static uint64_t mmid_routed_count(ggml_backend_t backend, bool scaled) {
+    auto counter = backend_proc<backend_counter_fn>(backend, scaled ? "ggml_backend_vk_mmid_routed_scale_count" :
+                                                                      "ggml_backend_vk_mmid_routed_count");
+    return counter != nullptr ? counter(backend) : 0;
+}
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -11649,13 +11665,20 @@ struct test_mul_mat_id : public test_case {
     const bool skip; // set some ids to a negative value
     mmid_prefetch_check prefetch_check = mmid_prefetch_check::none;
     mutable bool prefetch_supported = false;
+    // a taken case that the routed route runs (64 or more rows per expert, K-quant) asserts the routed counter instead
+    mutable bool routed_taken = false;
 
     std::string vars() override {
         const std::string v = VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, m_v, ids_offset, skip);
         return prefetch_check != mmid_prefetch_check::none ? v + ",prefetch=" + var_to_str(prefetch_check) : v;
     }
 
-    uint64_t fusion_count(ggml_backend_t backend) override { return mmid_prefetch_count(backend, prefetch_supported); }
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        routed_taken = prefetch_check == mmid_prefetch_check::taken &&
+                       mmid_routed_takes(backend, type_a, n_mats, int64_t(n_used) * n);
+        const uint64_t prefetch = mmid_prefetch_count(backend, prefetch_supported);
+        return routed_taken ? mmid_routed_count(backend, false) : prefetch;
+    }
 
     bool expect_fusion() override { return prefetch_check == mmid_prefetch_check::taken && prefetch_supported; }
 
@@ -11796,7 +11819,8 @@ struct test_mmid_k_gate_up : public Base {
             return "missing K-quant gate/up tile counter";
         }
         const bool ran = gate_up.read != nullptr && gate_up.read(backend) > gate_up.before;
-        if (ran != (GateUp && supported)) {
+        const bool routed = mmid_routed_takes(backend, this->type_a, this->n_mats, int64_t(this->n_used) * this->n);
+        if (ran != (GateUp && supported && !routed)) {
             return ran ? "K-quant gate/up override ran unexpectedly" : "K-quant gate/up override did not run";
         }
         return Base::check_outputs(backend);
@@ -11825,7 +11849,7 @@ struct test_mmid_k_high_rows : public test_mul_mat_id {
             return "missing K-quant high-row tile counter";
         }
         const bool ran = high_rows.read && high_rows.read(backend) > high_rows.before;
-        if (ran != (high_slot && prefetch_supported)) {
+        if (ran != (high_slot && prefetch_supported && !routed_taken)) {
             return ran ? "K-quant high-row override ran unexpectedly" : "K-quant high-row override did not run";
         }
         return test_mul_mat_id::check_outputs(backend);
@@ -12363,6 +12387,8 @@ struct test_mul_mat_id_fusion : public test_case {
     bool vec_scale_check = false; // assert that the mat-vec widths fuse the MUL, with one row of scales per token
     mutable bool counter_supported = false;
     int64_t vec_max_tokens = MMID_VEC_MAX_TOKENS;
+    // a taken case that the routed route runs (64 or more rows per expert, K-quant) asserts the routed counter instead
+    mutable bool routed_taken = false;
 
     std::string vars() override {
         std::string v = VARS_TO_STR12(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip, mul2);
@@ -12375,7 +12401,10 @@ struct test_mul_mat_id_fusion : public test_case {
     // mul2 counts the mat-vec's second scale, vec_scale_check its first; the scales have one row per token
     uint64_t fusion_count(ggml_backend_t backend) override {
         if (!mul2 && !vec_scale_check) {
-            return mmid_prefetch_count(backend, counter_supported);
+            routed_taken = prefetch_check == mmid_prefetch_check::taken &&
+                           mmid_routed_takes(backend, type_a, n_mats, int64_t(n_used) * n);
+            const uint64_t prefetch = mmid_prefetch_count(backend, counter_supported);
+            return routed_taken ? mmid_routed_count(backend, mul) : prefetch;
         }
         const char * name = mul2 ? "ggml_backend_vk_mmid_mul_mul_fusion_count" : "ggml_backend_vk_mmid_vec_scale_fusion_count";
         vec_max_tokens = mmid_vec_max_tokens(backend);
@@ -12461,6 +12490,30 @@ struct test_mul_mat_id_fusion : public test_case {
         GGML_UNUSED(t);
         return "MUL_MAT_ID_FUSION";
     }
+};
+
+// a MUL_MAT_ID case asserting through the routed counters whether the routed route runs it: Routed cases where the backend has
+// a routed pipeline for the type, the others wherever the counter exists
+template <typename Base, bool Scaled = false, bool Routed = true>
+struct test_mmid_routed : public Base {
+    using Base::Base;
+
+    bool has_counter = false;
+    bool routed_supported = false;
+
+    std::string vars() override { return Base::vars() + (Routed ? ",routed=1" : ",routed=0"); }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const auto counter = backend_proc<backend_counter_fn>(backend, Scaled ?
+            "ggml_backend_vk_mmid_routed_scale_count" : "ggml_backend_vk_mmid_routed_count");
+        has_counter = counter != nullptr;
+        // the type's widest possible slot count: true wherever the backend has a routed pipeline for the type
+        routed_supported = mmid_routed_takes(backend, this->type_a, 1, INT32_MAX);
+        return counter ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return has_counter && routed_supported && Routed; }
+    bool expect_no_fusion() override { return has_counter && !Routed; }
 };
 
 struct test_mul_mat_id_shared : public test_case {
@@ -22518,6 +22571,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     fallback_rows * tokens_per_mean_row, k, mmid_prefetch_check::not_taken, false));
         }
     }
+    {
+        constexpr int experts = 16, used = 4, tokens_per_mean_row = experts / used;
+        constexpr int gate_m = 128, gate_k = 768, down_m = 384, down_k = 256;
+        constexpr int first_mean = 64, full_tile = 128, two_tiles = 256;
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            for (int mean : {first_mean, full_tile, two_tiles}) {
+                const int tokens = mean * tokens_per_mean_row;
+                test_cases.emplace_back(new test_mmid_routed<test_mul_mat_id>(type, GGML_TYPE_F32,
+                        experts, used, true, gate_m, tokens, gate_k, gate_m + 1));
+                test_cases.emplace_back(new test_mmid_routed<test_mul_mat_id_fusion, true>(type, GGML_TYPE_F32,
+                        experts, used, false, down_m, tokens, down_k, 1, true, mean == first_mean, mean == full_tile));
+            }
+            // Expert 0 takes 128 + 33 rows; the others take 40 or 41. The last M tile has three rows.
+            test_cases.emplace_back(new test_mmid_routed<test_mul_mat_id_skewed>(type, 5, gate_m + 3, full_tile + 33, gate_k));
+        }
+        // A fractional mean below 64 must not enter the route even though the legacy selector rounds it up.
+        test_cases.emplace_back(new test_mmid_routed<test_mul_mat_id, false, false>(GGML_TYPE_Q4_K, GGML_TYPE_F32,
+                experts, used, true, gate_m, first_mean * tokens_per_mean_row - 1, gate_k));
+        auto * exact = new test_mmid_routed<test_mul_mat_id_k_decode>(GGML_TYPE_Q6_K);
+        exact->prefetch_check = mmid_prefetch_check::none;
+        test_cases.emplace_back(exact);
+    }
     // the 128x32 Q4_K tile: Qwen4-35B-A3B gate/up from 4 to 33 rows per expert with a ragged tail, its down (K < M), a
     // skewed load and other expert heights
     for (int n : {100, 352, 384, 512, 1000, 1024, 1032}) {
@@ -25462,6 +25537,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int bs : {16, 32, 64, 192, 512}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true, 512, bs, 2048));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512));
+    }
+    for (int bs : {2048, 4096, 8192}) {
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, true, 512, bs, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512));
+        }
     }
 
     // Inkling 2 Mini experts: gate + up (k 2304) and down (k 1152)

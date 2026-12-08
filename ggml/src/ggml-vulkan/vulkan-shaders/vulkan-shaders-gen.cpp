@@ -853,6 +853,12 @@ void process_shaders() {
 #endif
         }
     }
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    for (const std::string t : {"q4_k", "q5_k", "q6_k"}) {
+        string_to_spv("matmul_id_subgroup_" + t + "_f16_routed", "mul_mm_id_routed.comp",
+                      {{"DATA_A_" + to_uppercase(t), "1"}}, true, true, false, false);
+    }
+#endif
 
     for (const bool& fp16 : {false, true}) {
         std::map<std::string, std::string> base_dict;

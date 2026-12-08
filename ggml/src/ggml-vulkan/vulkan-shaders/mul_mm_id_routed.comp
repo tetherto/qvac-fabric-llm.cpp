@@ -1,0 +1,304 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#if defined(DATA_A_Q6_K)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "../ggml-vulkan-mmid-routed.h"
+
+layout(local_size_x = MMID_ROUTED_WG) in;
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+#if defined(DATA_A_Q6_K)
+layout(binding = 0) readonly buffer A16 { uint16_t data_a16[]; };
+#else
+layout(binding = 0) readonly buffer A4 { uvec4 data_a4[]; };
+#endif
+layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 2) writeonly buffer D4 { vec4 data_d4[]; };
+layout(binding = 4) readonly buffer RowMap { uint data_map[]; };
+layout(binding = 5) readonly buffer Scale { float data_scale[]; };
+layout(binding = 6) readonly buffer Scale2 { float data_scale2[]; };
+
+// vk_mat_mat_id_push_constants; count_experts consumes binding 3 (ids).
+layout(push_constant) uniform parameter {
+    uint M, N, K;
+    uint stride_a, stride_b, stride_d;
+    uint batch_stride_a, batch_stride_b, batch_stride_d;
+    uint nei0, nei1, nbi1, ne11, n_experts, row_ids_offset, fusion_flags;
+} p;
+
+const uint BM = MMID_ROUTED_BM, BN = MMID_ROUTED_BN, BK = MMID_ROUTED_BK, F = MMID_ROUTED_F;
+const uint NF = BN / F, QUANT_K = 256, GROUP_K = 32, GROUPS = BK / GROUP_K;
+const uint VEC_K = 8, LDS_STRIDE = MMID_ROUTED_LDS_K / VEC_K;
+const uint B_LOAD_ROWS = MMID_ROUTED_WG / (BK / VEC_K), B_LOADS = BN / B_LOAD_ROWS;
+const uint OUT_VECS = F / 4, OUT_COL_STEP = 32 / OUT_VECS;
+
+shared uvec4 lds_b[BN * LDS_STRIDE];
+shared uint row_ids[BN];
+
+#define A_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseA>
+#define B_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseB>
+#define ACC_FRAG coopmat<float, gl_ScopeSubgroup, F, F, gl_MatrixUseAccumulator>
+
+// Raw weight words of one row's K16 half in both K32 groups of a stage: the loads take no loaded value, so the next
+// stage's fetch stays in flight across the barrier and the WMMAs; decode_weight does the scale and code math.
+struct WeightRaw {
+#if defined(DATA_A_Q6_K)
+    uvec4 ql[GROUPS], qh;
+    uvec4 tail;      // the fifth word of each ql run and of the qh run, for a run that starts at a 2-byte offset
+    uvec4 scale_d;   // the word holding each group's K16 scale, then the block's f16 d
+#else
+    uvec4 head;     // d and dmin, then the 12 packed scale and min bytes
+    uvec4 codes;
+#if defined(DATA_A_Q5_K)
+    uvec4 high;
+#endif
+#endif
+};
+
+WeightRaw fetch_weight(uint block, uint k0, uint half_k) {
+    const uint group = (k0 % QUANT_K) / GROUP_K;  // the stage's first group; BK = 2 groups, so it is even
+    block += k0 / QUANT_K;
+    WeightRaw raw;
+#if defined(DATA_A_Q6_K)
+    const uint base = block * 210;
+    const uint h = group / 4;
+    const uint qh_word = (base + 128 + 32 * h + half_k * F) / 4;
+    [[unroll]] for (uint g = 0; g < GROUPS; ++g) {
+        const uint ql_word = (base + 64 * h + 32 * ((group + g) & 1u) + half_k * F) / 4;
+        raw.ql[g] = uvec4(data_a[ql_word], data_a[ql_word + 1], data_a[ql_word + 2], data_a[ql_word + 3]);
+        raw.tail[g] = data_a[ql_word + 4];
+        raw.scale_d[g] = data_a[(base + 192 + 2 * (group + g) + half_k) / 4];
+    }
+    raw.qh = uvec4(data_a[qh_word], data_a[qh_word + 1], data_a[qh_word + 2], data_a[qh_word + 3]);
+    raw.tail[GROUPS] = data_a[qh_word + 4];
+    raw.scale_d[3] = uint(data_a16[(base + 208) / 2]);
+#else
+#if defined(DATA_A_Q4_K)
+    const uint base = block * 36, qs_offset = 4;
+#else
+    const uint base = block * 44, qs_offset = 12;
+#endif
+    // the low nibbles of these 16 bytes are the first group's codes and the high nibbles the second's
+    const uint chunk = half_k * (F / 4);
+    raw.head = data_a4[base / 4];
+    raw.codes = data_a4[(base + qs_offset + 8 * (group / 2) + chunk) / 4];
+#if defined(DATA_A_Q5_K)
+    raw.high = data_a4[(base + 4 + chunk) / 4];
+#endif
+#endif
+    return raw;
+}
+
+uvec2 decode_word(uint word, vec2 dm) {
+    vec4 q = vec4((uvec4(word) >> uvec4(0, 8, 16, 24)) & 255u);
+#if defined(DATA_A_Q6_K)
+    q -= 32.0f;
+#endif
+    const vec4 v = fma(vec4(dm.x), q, vec4(dm.y));
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+// one row's K16 half as eight packed f16 words, element order = K order
+uvec4[2] decode_weight(WeightRaw raw, uint block, uint k0, uint half_k, uint sub, bool live) {
+    const uint group = (k0 % QUANT_K) / GROUP_K + sub;
+#if defined(DATA_A_Q6_K)
+    const uint q = group % 4;
+    // 210-byte blocks: an odd block starts 2 bytes into a word, so its code runs span five words
+    const bool odd = ((block + k0 / QUANT_K) & 1u) != 0;
+    const uvec4 ql = odd ? (raw.ql[sub] >> 16) | (uvec4(raw.ql[sub].yzw, raw.tail[sub]) << 16) : raw.ql[sub];
+    const uvec4 qh = odd ? (raw.qh >> 16) | (uvec4(raw.qh.yzw, raw.tail[GROUPS]) << 16) : raw.qh;
+    const uint scale_byte = (odd ? 2u : 0u) + 2 * group + half_k;
+    const int sc = bitfieldExtract(int(raw.scale_d[sub]), int(8 * (scale_byte % 4)), 8);
+    const vec2 dm = vec2(unpackHalf2x16(raw.scale_d[3]).x * float(sc), 0.0f);
+    const uvec4 codes = ((ql >> (4 * (q / 2))) & 0x0f0f0f0fu) | (((qh >> (2 * q)) & 0x03030303u) << 4);
+#else
+    const uint shift = 8 * (group & 3u);
+    const uint scale_byte = raw.head.y >> shift;
+    const uint min_byte = raw.head.z >> shift;
+    uint sc = scale_byte & 63u;
+    uint mn = min_byte & 63u;
+    if (group >= 4) {
+        const uint extra = raw.head.w >> shift;
+        sc = (extra & 15u) | ((scale_byte >> 2) & 48u);
+        mn = ((extra >> 4) & 15u) | ((min_byte >> 2) & 48u);
+    }
+    const vec2 dm = unpackHalf2x16(raw.head.x) * vec2(sc, -float(mn));
+    uvec4 codes = (raw.codes >> (4 * sub)) & 0x0f0f0f0fu;
+#if defined(DATA_A_Q5_K)
+    codes |= ((raw.high >> group) & 0x01010101u) << 4;
+#endif
+#endif
+    if (!live) {
+        return uvec4[2](uvec4(0), uvec4(0));
+    }
+    return uvec4[2](uvec4(decode_word(codes.x, dm), decode_word(codes.y, dm)),
+                    uvec4(decode_word(codes.z, dm), decode_word(codes.w, dm)));
+}
+
+// RADV GFX11 wave32: an A fragment lane holds row lane % 16 with element i = K index i, replicated in both half-waves
+A_FRAG a_fragment(uvec4 lo, uvec4 hi) {
+    const uint words[8] = uint[8](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+    A_FRAG a;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const f16vec2 h = unpackFloat2x16(words[i]);
+        a[2 * i] = h.x;
+        a[2 * i + 1] = h.y;
+    }
+    return a;
+}
+
+uint activation_offset(uint packed, uint chunk) {
+    const uint token = packed >> 16, slot = packed & 0xffffu;
+    return token * (p.batch_stride_b / VEC_K) + (slot % p.ne11) * (p.stride_b / VEC_K) + chunk;
+}
+
+void accumulate(A_FRAG a[GROUP_K / F], uint kf0, uint live_rows, inout ACC_FRAG sums[NF]) {
+    if (live_rows >= BN) {
+        // a full tile has no per-fragment branch, so the B loads can be scheduled ahead of their WMMAs
+        [[unroll]] for (uint kf = 0; kf < GROUP_K / F; ++kf) {
+            const uint kvec = (kf0 + kf) * F / VEC_K;
+            [[unroll]] for (uint j = 0; j < NF; ++j) {
+                B_FRAG b;
+                coopMatLoad(b, lds_b, j * F * LDS_STRIDE + kvec, LDS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                sums[j] = coopMatMulAdd(a[kf], b, sums[j]);
+            }
+        }
+        return;
+    }
+    [[unroll]] for (uint kf = 0; kf < GROUP_K / F; ++kf) {
+        const uint kvec = (kf0 + kf) * F / VEC_K;
+        [[unroll]] for (uint j = 0; j < NF; ++j) {
+            if (j * F < live_rows) {
+                B_FRAG b;
+                coopMatLoad(b, lds_b, j * F * LDS_STRIDE + kvec, LDS_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                sums[j] = coopMatMulAdd(a[kf], b, sums[j]);
+            }
+        }
+    }
+}
+
+void scatter_fragment(ACC_FRAG sum, uint wave, uint m0, uint n0, uint live_rows) {
+    const uint scratch = wave * F * OUT_VECS;
+    // the K loop's last barrier has retired every read of lds_b, so each wave's output fragment reuses it
+    coopMatStore(sum, lds_b, scratch, OUT_VECS, gl_CooperativeMatrixLayoutColumnMajor);
+    subgroupBarrier();
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint m = m0 + 4 * (lane % OUT_VECS);
+    [[unroll]] for (uint c = lane / OUT_VECS; c < F; c += OUT_COL_STEP) {
+        if (n0 + c < live_rows && m < p.M) {
+            const uint packed = row_ids[n0 + c];
+            const uint token = packed >> 16, slot = packed & 0xffffu;
+            const uint d = token * p.batch_stride_d + slot * p.stride_d + m;
+            const uint s = token * p.nei0 + slot;
+            precise vec4 v = uintBitsToFloat(lds_b[scratch + c * OUT_VECS + lane % OUT_VECS]);
+            if ((p.fusion_flags & 1u) != 0) {
+                v *= data_scale[s];
+            }
+            if ((p.fusion_flags & 2u) != 0) {
+                v *= data_scale2[s];
+            }
+            if (p.M % 4 == 0) {
+                data_d4[d / 4] = v;
+            } else {
+                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                    if (m + i < p.M) {
+                        data_d[d + i] = v[i];
+                    }
+                }
+            }
+        }
+    }
+    subgroupBarrier();
+}
+
+// one K loop per tile kind, so the full-tile accumulate has no per-fragment branch
+void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B_LOADS], uint b_dst, uint live_rows,
+            inout ACC_FRAG sums[NF]) {
+    WeightRaw raw_a = fetch_weight(weight, 0, a_half);
+    uvec4 raw_b[B_LOADS];
+    [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
+        raw_b[i] = data_b[b_off[i]];
+    }
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
+            lds_b[b_dst + i * B_LOAD_ROWS * LDS_STRIDE] = raw_b[i];
+        }
+        const WeightRaw cur = raw_a;
+        barrier();
+
+        const uint next_k = k0 + BK;
+        if (next_k < p.K) {
+            raw_a = fetch_weight(weight, next_k, a_half);
+            [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
+                raw_b[i] = data_b[b_off[i] + next_k / VEC_K];
+            }
+        }
+        [[unroll]] for (uint sub = 0; sub < GROUPS; ++sub) {
+            const uvec4 own[2] = decode_weight(cur, weight, k0, a_half, sub, live_m);
+            uvec4 peer[2];
+            [[unroll]] for (uint i = 0; i < 2; ++i) {
+                peer[i] = subgroupShuffleXor(own[i], F);
+            }
+            A_FRAG a[GROUP_K / F];
+            a[0] = a_half == 0 ? a_fragment(own[0], own[1]) : a_fragment(peer[0], peer[1]);
+            a[1] = a_half == 0 ? a_fragment(peer[0], peer[1]) : a_fragment(own[0], own[1]);
+            accumulate(a, sub * (GROUP_K / F), full ? BN : live_rows, sums);
+        }
+        barrier();
+    }
+}
+
+void main() {
+    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile >= data_map[0]) {
+        return;
+    }
+    const uint expert = data_map[1 + 2 * tile];
+    const uint live_rows = data_map[2 + 2 * tile];
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < live_rows) {
+        row_ids[tid] = data_map[p.row_ids_offset + tile * BN + tid];
+    }
+    barrier();
+
+    const uint m0 = gl_WorkGroupID.x * BM;
+    // lane l of wave w decodes row 16 w + l % 16, K16 half l / 16, which is its own A fragment row
+    const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint a_row = wave * F + lane % F, a_half = lane / F;
+    const bool live_m = m0 + a_row < p.M;
+    // a tail row reads the last live row's weights and stages zeros
+    const uint weight = expert * (p.batch_stride_a / QUANT_K) + min(m0 + a_row, p.M - 1) * (p.stride_a / QUANT_K);
+    const uint b_row = tid / (BK / VEC_K), b_chunk = tid % (BK / VEC_K);
+    // Tail columns repeat the last live input row. They are never scattered.
+    uint b_off[B_LOADS];
+    [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
+        b_off[i] = activation_offset(row_ids[min(b_row + i * B_LOAD_ROWS, live_rows - 1)], b_chunk);
+    }
+    const uint b_dst = b_row * LDS_STRIDE + b_chunk;
+    ACC_FRAG sums[NF];
+    [[unroll]] for (uint j = 0; j < NF; ++j) {
+        sums[j] = ACC_FRAG(0.0f);
+    }
+
+    if (live_rows >= BN) {
+        k_loop(true, weight, a_half, live_m, b_off, b_dst, live_rows, sums);
+    } else {
+        k_loop(false, weight, a_half, live_m, b_off, b_dst, live_rows, sums);
+    }
+
+    [[unroll]] for (uint j = 0; j < NF; ++j) {
+        if (j * F < live_rows) {
+            scatter_fragment(sums[j], wave, m0 + wave * F, j * F, live_rows);
+        }
+    }
+}
