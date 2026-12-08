@@ -690,6 +690,9 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    float    epi_scale; // FC_mul_mm_epi: the scale of dst and the rows of dst2 with their row size
+    int32_t  epi_n;
+    uint64_t epi_nb1;
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {

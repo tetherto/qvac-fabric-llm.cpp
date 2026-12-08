@@ -14299,6 +14299,52 @@ static std::string var_to_str(mul_mat_add_mode mode) {
 }
 
 // mul_mat followed by an add of a residual, which backends may fuse into the mat-mul
+// MUL_MAT -> SCALE -> SILU of the leading rows, the hyper-connection mix of qwen4exp: Metal folds the scale and the silu
+// into the store of the tiled mat-mul (not with the tensor API). The output also carries the scaled trailing rows, which
+// the fused kernel writes too
+struct test_mul_mat_scale_silu : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t m_silu;
+
+    test_mul_mat_scale_silu(ggml_type type_a = GGML_TYPE_BF16, int64_t m = 260, int64_t n = 128, int64_t k = 512, int64_t m_silu = 256)
+        : type_a(type_a), m(m), n(n), k(k), m_silu(m_silu) {
+        GGML_ASSERT(m_silu < m);
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, m_silu);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SCALE_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a,        k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+
+        ggml_tensor * sc  = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), 0.25f);
+        ggml_tensor * lo  = ggml_silu(ctx, ggml_view_2d(ctx, sc, m_silu, n, sc->nb[1], 0));
+        ggml_tensor * hi  = ggml_cont(ctx, ggml_view_2d(ctx, sc, m - m_silu, n, sc->nb[1], ggml_row_size(sc->type, m_silu)));
+        ggml_tensor * out = ggml_concat(ctx, lo, hi, 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_mul_mat_add : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -20934,6 +20980,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_PQ2_0, 1000, 1, 1024, mode));
     }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_PQ2_0, 2048, 1, 2048, MUL_MAT_ADD_B_INPLACE));
+    for (ggml_type type_a : { GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 128, 512, 256));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 300, 129, 512, 200)); // partial tiles
+    }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_PQ2_0, 5120, 1, 6144));
 
     // RMS_NORM + MUL folded into the consuming mat-vecs

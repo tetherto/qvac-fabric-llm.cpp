@@ -4296,30 +4296,40 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
         const int nsplit = ggml_metal_op_mul_mat_splitk(op, props_dev->has_tensor);
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, nsplit);
+        // SCALE + SILU of the leading rows in the store of the mat-mul (the hc mix of qwen4exp)
+        const int n_fuse = !props_dev->has_tensor && nsplit == 1 ? ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MM_SCALE_SILU) : 1;
+
+        const ggml_tensor * sc = n_fuse > 1 ? ctx->node(idx + 1)         : nullptr;
+        const ggml_tensor * un = n_fuse > 1 ? ctx->node(idx + n_fuse - 1) : nullptr;
+
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm_epi(lib, op, nsplit, n_fuse > 1);
 
         ggml_metal_kargs_mul_mm args = {
-            /*.ne00 =*/ ne00,
-            /*.ne02 =*/ ne02,
-            /*.nb01 =*/ nb01,
-            /*.nb02 =*/ nb02,
-            /*.nb03 =*/ nb03,
-            /*.ne12 =*/ ne12,
-            /*.nb10 =*/ nb10,
-            /*.nb11 =*/ nb11,
-            /*.nb12 =*/ nb12,
-            /*.nb13 =*/ nb13,
-            /*.ne0  =*/ ne0,
-            /*.ne1  =*/ ne1,
-            /*.r2   =*/ r2,
-            /*.r3   =*/ r3,
+            /*.ne00      =*/ ne00,
+            /*.ne02      =*/ ne02,
+            /*.nb01      =*/ nb01,
+            /*.nb02      =*/ nb02,
+            /*.nb03      =*/ nb03,
+            /*.ne12      =*/ ne12,
+            /*.nb10      =*/ nb10,
+            /*.nb11      =*/ nb11,
+            /*.nb12      =*/ nb12,
+            /*.nb13      =*/ nb13,
+            /*.ne0       =*/ ne0,
+            /*.ne1       =*/ ne1,
+            /*.r2        =*/ r2,
+            /*.r3        =*/ r3,
+            /*.epi_scale =*/ sc ? ggml_get_op_params_f32(sc, 0) : 1.0f,
+            /*.epi_n     =*/ un ? (int32_t) un->ne[0] : 0,
+            /*.epi_nb1   =*/ un ? un->nb[1] : 0,
         };
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_op_mul_mat_mm_out(op, nsplit), 3);
+        ggml_metal_encoder_set_buffer  (enc, sc ? ggml_metal_get_buffer_id(sc) : ggml_metal_op_mul_mat_mm_out(op, nsplit), 3);
+        ggml_metal_encoder_set_buffer  (enc, un ? ggml_metal_get_buffer_id(un) : ggml_metal_op_mul_mat_mm_out(op, nsplit), 4);
 
         const size_t smem = pipeline.smem;
 
@@ -4338,6 +4348,8 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
                 GGML_LOG_DEBUG("%s: split K: %s into %d slices\n", __func__, ggml_get_name(op), nsplit);
             }
         }
+
+        return n_fuse;
     } else {
         return ggml_metal_op_mul_mat_mv(ctx, idx);
     }

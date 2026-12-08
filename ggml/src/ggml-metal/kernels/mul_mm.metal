@@ -8,6 +8,7 @@ constant short FC_mul_mm_ne13  [[function_constant(FC_MUL_MM + 3)]];
 constant short FC_mul_mm_r2    [[function_constant(FC_MUL_MM + 4)]];
 constant short FC_mul_mm_r3    [[function_constant(FC_MUL_MM + 5)]];
 constant short FC_mul_mm_nsplit [[function_constant(FC_MUL_MM + 8)]];
+constant bool  FC_mul_mm_epi    [[function_constant(FC_MUL_MM + 9)]]; // dst = scale*acc, dst2 = silu(dst) for the first epi_n rows
 
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
@@ -163,9 +164,11 @@ kernel void kernel_mul_mm(
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        device       char * dst2,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
     threadgroup S0 * sa = (threadgroup S0 *)(shmem);
@@ -325,7 +328,7 @@ kernel void kernel_mul_mm(
         }
     }
 
-    if (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1)) {
+    if (!FC_mul_mm_epi && (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1))) {
         // if no bounds checks on the output are needed, we can directly write to device memory
         device float * C = (device float *) dst +
             (r0 + 32*(sgitg &  1)) + \
@@ -346,7 +349,24 @@ kernel void kernel_mul_mm(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sgitg == 0) {
+        if (FC_mul_mm_epi) {
+            // every simdgroup stores rows, its threads along the row: dst = scale*acc, dst2 = silu(dst) for the
+            // first epi_n entries of the row
+            for (short j = sgitg; j < nr1; j += 4) {
+                device float * D = (device float *) dst + r0 + (uint64_t) (r1 + j)*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
+                device float * E = (device float *) (dst2 + (uint64_t) (r1 + j)*args.epi_nb1) + r0;
+
+                threadgroup const float * C = (threadgroup const float *) shmem + j*NR0;
+
+                for (short i = tiisg; i < nr0; i += 32) {
+                    const float v = args.epi_scale*C[i];
+                    D[i] = v;
+                    if (r0 + i < args.epi_n) {
+                        E[i] = v/(1.0f + exp(-v));
+                    }
+                }
+            }
+        } else if (sgitg == 0) {
             for (int j = tiitg; j < nr1; j += NR1) {
                 device float  * D  = (device float  *) dst + r0 + (uint64_t) (r1 + j)*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
                 device float4 * D4 = (device float4 *) D;

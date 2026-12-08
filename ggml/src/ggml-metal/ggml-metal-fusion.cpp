@@ -1666,6 +1666,62 @@ static const struct ggml_tensor * ggml_metal_mul_mat_add_residual(const struct g
 // MUL_MAT + ADD of an f32 non-weight: the reorder packs it without reading row counts, so ubatch sizes share one order;
 // the encoder fuses only a same-shape residual in the few-row MMA or one-row PQ2_0 mat-vec store, which the sum may
 // overlap only in place
+// silu(scale*(W x)) over the leading rows of the scaled result, written by the tiled mat-mul store. the mat-mul
+// result is elided; the scaled result stays an output, since other views of it (the hc inject columns) read it
+static bool ggml_metal_fusion_check_mul_mm_scale_silu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    const int raw_count = ggml_metal_fusion_raw_span(fusion, gf, node_idxs, idx, raw_idxs);
+    if (raw_count != 4) {
+        return false;
+    }
+
+    const ggml_tensor * mm = nodes[0];
+    const ggml_tensor * sc = nodes[1];
+    const ggml_tensor * un = nodes[2];
+    const ggml_tensor * vw = un->src[0];
+
+    if (vw != gf->nodes[raw_idxs[2]]) {
+        return false;
+    }
+
+    if (sc->src[0] != mm || vw == nullptr || vw->op != GGML_OP_VIEW || vw->view_src != sc ||
+        ggml_get_unary_op(un) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    if (mm->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || un->type != GGML_TYPE_F32 ||
+        mm->src[1]->type != GGML_TYPE_F32 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+        !ggml_is_contiguous(mm) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(un) ||
+        ggml_get_op_params_f32(sc, 1) != 0.0f) {
+        return false;
+    }
+
+    // the leading rows of every column
+    if (vw->view_offs != 0 || vw->nb[1] != sc->nb[1] || vw->ne[1] != sc->ne[1] || vw->ne[0] > sc->ne[0] ||
+        vw->ne[2] != 1 || vw->ne[3] != 1 || !ggml_are_same_shape(un, vw)) {
+        return false;
+    }
+
+    // only the tiled mat-mul has the store
+    if (ggml_metal_op_mul_mat_use_mma(mm) || !ggml_metal_op_mul_mat_use_mm(mm, true) ||
+        ggml_metal_fusion_overlap(un, sc) || ggml_metal_fusion_overlap(un, mm->src[1]) || ggml_metal_fusion_overlap(sc, mm->src[1])) {
+        return false;
+    }
+
+    const int outputs[2] = { raw_idxs[1], raw_idxs[3] };
+    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 2);
+}
+
 static bool ggml_metal_fusion_check_mul_mat_add(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -2287,6 +2343,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 };
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+// the UNARY reads the SCALE through a VIEW, which is not a chain link: the checks live in the callback
+static const std::vector<ggml_op> ops_mul_mm_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
 
 static const std::vector<ggml_op> ops_hc_post_gate = {
     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST
@@ -2839,6 +2897,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_STATE_RESID, ops_ssm_conv_state_resid_add, {1}, true, ggml_metal_fusion_check_ssm_conv_state_resid },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+    { GGML_METAL_FUSION_MUL_MM_SCALE_SILU, ops_mul_mm_scale_silu, {}, true, ggml_metal_fusion_check_mul_mm_scale_silu },
 
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_glu,         {}, true, ggml_metal_fusion_check_mul_mv_glu },
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu,      {}, true, ggml_metal_fusion_check_mul_mv_glu },
