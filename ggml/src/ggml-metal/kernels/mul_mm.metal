@@ -1368,7 +1368,9 @@ struct mmid_mm_iq4_xs {
     }
 };
 
-template<typename Q, bool SORTED, bool R32 = false>
+// GLU: gate (src0) and up (src0b) experts of the same layout, dst = silu(gate)*up (GGML_METAL_FUSION_MUL_MV_GLU of a
+// sorted MUL_MAT_ID pair): a threadgroup runs the same rows of both for its pairs, the src1 operand shared
+template<typename Q, bool SORTED, bool R32 = false, bool GLU = false>
 kernel void kernel_mul_mm_id_grp(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
@@ -1377,6 +1379,7 @@ kernel void kernel_mul_mm_id_grp(
         device const char * src2,
         device const char * htpe,
         device const char * hids,
+        device const char * src0b,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -1434,8 +1437,15 @@ kernel void kernel_mul_mm_id_grp(
     auto cR = mm.get_right_input_cooperative_tensor<half, half, float>();
     auto cT = mm.get_destination_cooperative_tensor<decltype(cL), decltype(cR), float>();
 
+    // GLU: the up rows
+    auto cR2 = mm.get_right_input_cooperative_tensor<half, half, float>();
+    auto cT2 = mm.get_destination_cooperative_tensor<decltype(cL), decltype(cR2), float>();
+
     FOR_UNROLL (int16_t i = 0; i < cT.get_capacity(); ++i) {
         cT[i] = 0.0f;
+        if (GLU) {
+            cT2[i] = 0.0f;
+        }
     }
 
     const short m0 = (tiisg%8)/2 + 4*(tiisg/16);
@@ -1452,11 +1462,16 @@ kernel void kernel_mul_mm_id_grp(
 
     // src0 rows m0 + 8*t, clamped; R32: the tiles of rows r0 .. r0 + 31 (ne01 is a multiple of 32)
     device const uchar * x[4];
+    device const uchar * x2[4];
     FOR_UNROLL (short t = 0; t < 4; ++t) {
         const int row = min(r0 + m0 + 8*t, args.ne01 - 1);
         x[t] = (device const uchar *) (src0 + (uint64_t) g.ex*args.nb02 + (uint64_t) row*args.nb01);
+        if (GLU) {
+            x2[t] = (device const uchar *) (src0b + (uint64_t) g.ex*args.nb02 + (uint64_t) row*args.nb01);
+        }
     }
-    device const char * tile0 = src0 + (uint64_t) g.ex*args.nb02 + (uint64_t) r0*args.nb01;
+    device const char * tile0  = src0 + (uint64_t) g.ex*args.nb02 + (uint64_t) r0*args.nb01;
+    device const char * tile0b = GLU ? src0b + (uint64_t) g.ex*args.nb02 + (uint64_t) r0*args.nb01 : tile0;
 
     typedef mmid_mm_r32<Q, R32> T;
 
@@ -1464,28 +1479,45 @@ kernel void kernel_mul_mm_id_grp(
 
     // the weight bytes of the next unit of the simdgroup are loaded while the current unit is decoded and multiplied
     typename Q::raw w[4];
+    typename Q::raw w2[4];
     if (sgitg < n_blk) {
         if (R32) {
             T::load(tile0 + (uint64_t) sgitg*T::tile_bytes, tiisg, m0, w);
+            if (GLU) {
+                T::load(tile0b + (uint64_t) sgitg*T::tile_bytes, tiisg, m0, w2);
+            }
         } else {
             FOR_UNROLL (short t = 0; t < 4; ++t) {
                 w[t] = Q::load(x[t], sgitg, kb);
+                if (GLU) {
+                    w2[t] = Q::load(x2[t], sgitg, kb);
+                }
             }
         }
     }
 
     for (int ib = sgitg; ib < n_blk; ib += nsg) {
         typename Q::raw wc[4];
+        typename Q::raw wc2[4];
         FOR_UNROLL (short t = 0; t < 4; ++t) {
             wc[t] = w[t];
+            if (GLU) {
+                wc2[t] = w2[t];
+            }
         }
 
         if (ib + nsg < n_blk) {
             if (R32) {
                 T::load(tile0 + (uint64_t) (ib + nsg)*T::tile_bytes, tiisg, m0, w);
+                if (GLU) {
+                    T::load(tile0b + (uint64_t) (ib + nsg)*T::tile_bytes, tiisg, m0, w2);
+                }
             } else {
                 FOR_UNROLL (short t = 0; t < 4; ++t) {
                     w[t] = Q::load(x[t], ib + nsg, kb);
+                    if (GLU) {
+                        w2[t] = Q::load(x2[t], ib + nsg, kb);
+                    }
                 }
             }
         }
@@ -1500,6 +1532,15 @@ kernel void kernel_mul_mm_id_grp(
                     cR[     4*t + e] = lo[e];
                     cR[16 + 4*t + e] = hi[e];
                 }
+
+                if (GLU) {
+                    Q::decode(wc2[t], tab, u, lo, hi);
+
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        cR2[     4*t + e] = lo[e];
+                        cR2[16 + 4*t + e] = hi[e];
+                    }
+                }
             }
 
             FOR_UNROLL (short s = 0; s < 2; ++s) {
@@ -1512,19 +1553,26 @@ kernel void kernel_mul_mm_id_grp(
             }
 
             mm.run(cL, cR, cT);
+            if (GLU) {
+                mm.run(cL, cR2, cT2);
+            }
         }
     }
 
     // simdgroup 0 sums the parts of K; the other parts reuse the table's threadgroup memory
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float * red = (threadgroup float *) shmem;
+    threadgroup float * red  = (threadgroup float *) shmem;
+    threadgroup float * red2 = red + (nsg - 1)*NC*NR0; // GLU: the up parts
 
     if (sgitg > 0) {
         FOR_UNROLL (short h = 0; h < 2; ++h) {
             FOR_UNROLL (short c = 0; c < 2; ++c) {
                 FOR_UNROLL (short e = 0; e < 4; ++e) {
                     red[((sgitg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT[8*h + 4*c + e];
+                    if (GLU) {
+                        red2[((sgitg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = cT2[8*h + 4*c + e];
+                    }
                 }
             }
         }
@@ -1551,6 +1599,13 @@ kernel void kernel_mul_mm_id_grp(
                 float sum = cT[8*h + 4*c + e];
                 for (short sg = 1; sg < nsg; ++sg) {
                     sum += red[((sg - 1)*NC + j)*NR0 + kb + 16*h + e];
+                }
+                if (GLU) {
+                    float up = cT2[8*h + 4*c + e];
+                    for (short sg = 1; sg < nsg; ++sg) {
+                        up += red2[((sg - 1)*NC + j)*NR0 + kb + 16*h + e];
+                    }
+                    sum = sum/(1.0f + exp(-sum))*up;
                 }
                 v[e] = sum;
             }
@@ -1584,4 +1639,6 @@ template [[host_name("kernel_mul_mm_id_srt_q6_K_f32")]] kernel mul_mm_id_grp_t k
 template [[host_name("kernel_mul_mm_id_grp_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, false>;
 template [[host_name("kernel_mul_mm_id_srt_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true >;
 template [[host_name("kernel_mul_mm_id_srt_q8_0_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true, true>;
+template [[host_name("kernel_mul_mm_id_srt_glu_q8_0_f32")]]     kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true, false, true>;
+template [[host_name("kernel_mul_mm_id_srt_glu_q8_0_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, true, true,  true>;
 #endif // GGML_METAL_HAS_TENSOR

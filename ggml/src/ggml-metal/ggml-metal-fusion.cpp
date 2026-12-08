@@ -2060,7 +2060,9 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
         if (mm->op == GGML_OP_MUL_MAT && mm->ne[1] != 1) {
             return false;
         }
-        if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1 && !ggml_metal_fusion_mul_mv_id_glu_tokens_ok(mm)) {
+        // several tokens: the mat-vec path, or q8_0 on the sorted kernel (kernel_mul_mm_id_srt_glu)
+        if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1 && !ggml_metal_fusion_mul_mv_id_glu_tokens_ok(mm) &&
+            !(src0->type == GGML_TYPE_Q8_0 && ggml_metal_op_mul_mat_id_use_srt(mm))) {
             return false;
         }
     }
@@ -2189,6 +2191,11 @@ static bool ggml_metal_fusion_check_mul_mv_glu_stacked(
     }
 
     if (!ggml_metal_fusion_mul_mv_glu_decode_ok(gate_up, mode)) {
+        return false;
+    }
+    // several tokens on the sorted kernel: only the split weights have a fused kernel there (kernel_mul_mm_id_srt_glu)
+    if (mode == GGML_METAL_FUSION_FULL && gate_up->op == GGML_OP_MUL_MAT_ID && gate_up->ne[2] != 1 &&
+        !ggml_metal_fusion_mul_mv_id_glu_tokens_ok(gate_up)) {
         return false;
     }
 
