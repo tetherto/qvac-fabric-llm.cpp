@@ -548,6 +548,114 @@ kernel void kernel_topk_moe_f32(
     device       float * weights_row = weights + row * top_k;
     device      int32_t * ids_row   = ids + row * (args.nb1_ids / sizeof(int32_t));
 
+    // up to 256 experts and a top 32 in registers: the arrays of the general path below are indexed by the selected expert
+    // and by k, values only known at run time, which puts them in thread memory. here every index is a compile-time one,
+    // and the k-th output weight stays on lane k. same operations in the same order as the general path. normalized
+    // weights only: without the norm the softmax cases of test-backend-ops TOPK_MOE failed on this path (not understood),
+    // so those keep the general path
+    if (n_expert <= 256 && top_k <= 32 && FC_topk_moe_with_norm) {
+        constexpr int NPL = 8;
+
+        float w8[NPL];
+        FOR_UNROLL (int i = 0; i < NPL; ++i) {
+            const int e = lane + 32*i;
+            const float v = e < n_expert ? logits_row[e] : -INFINITY;
+            w8[i] = e < n_expert && isnan(v) ? -FLT_MAX : v;
+        }
+
+        if (FC_topk_moe_gating == 1) {
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                const float v = w8[i];
+                w8[i] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
+            }
+        } else if (FC_topk_moe_gating == 2) {
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                w8[i] = 1.0f / (1.0f + exp(-w8[i]));
+            }
+        } else {
+            float max_val = -INFINITY;
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                max_val = max(max_val, w8[i]);
+            }
+            max_val = simd_max(max_val);
+
+            float sum_val = 0.0f;
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                w8[i] = exp(w8[i] - max_val);
+                sum_val += w8[i];
+            }
+            sum_val = simd_sum(sum_val);
+
+            const float inv_sum = 1.0f / sum_val;
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                w8[i] *= inv_sum;
+            }
+        }
+
+        // the ranking keys add the selection bias, the output weights stay unbiased
+        float s8[NPL];
+        FOR_UNROLL (int i = 0; i < NPL; ++i) {
+            const int e = lane + 32*i;
+            s8[i] = e >= n_expert ? -INFINITY : FC_topk_moe_pbias ? w8[i] + probs_bias[e] : w8[i];
+        }
+
+        float my_w   = 0.0f;
+        float wt_sum = 0.0f;
+
+        for (int k = 0; k < top_k; ++k) {
+            float best_val    = -INFINITY;
+            float best_key    = -INFINITY;
+            int   best_expert = -1;
+
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                const int e = lane + 32*i;
+                if (e < n_expert && (s8[i] > best_key || (s8[i] == best_key && e < best_expert))) {
+                    best_val    = w8[i];
+                    best_key    = s8[i];
+                    best_expert = e;
+                }
+            }
+
+            FOR_UNROLL (int mask = 16; mask > 0; mask >>= 1) {
+                const float val    = simd_shuffle_xor(best_val, mask);
+                const float key    = simd_shuffle_xor(best_key, mask);
+                const int   expert = simd_shuffle_xor(best_expert, mask);
+                if (key > best_key || (key == best_key && expert < best_expert)) {
+                    best_val    = val;
+                    best_key    = key;
+                    best_expert = expert;
+                }
+            }
+
+            // every lane holds the winner now; its owner drops it and adds it to the norm, as the general path
+            FOR_UNROLL (int i = 0; i < NPL; ++i) {
+                if (lane + 32*i == best_expert) {
+                    s8[i] = -INFINITY;
+                    if (FC_topk_moe_with_norm) {
+                        wt_sum += best_val;
+                    }
+                }
+            }
+
+            if (k == lane) {
+                my_w       = best_val;
+                ids_row[k] = best_expert;
+            }
+        }
+
+        if (FC_topk_moe_with_norm) {
+            wt_sum = simd_sum(wt_sum);
+            wt_sum = max(wt_sum, args.clamp) + args.bias;
+            my_w *= 1.0f / wt_sum;
+        }
+
+        if (lane < top_k) {
+            weights_row[lane] = my_w * args.scale;
+        }
+
+        return;
+    }
+
     float wt[32];
     float output_weights[32];
     FOR_UNROLL (int i = 0; i < 32; ++i) {
