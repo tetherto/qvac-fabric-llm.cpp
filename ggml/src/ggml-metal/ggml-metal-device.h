@@ -414,6 +414,9 @@ typedef struct ggml_metal_event * ggml_metal_event_t;
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
 void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
 
+// queue of the command buffer the last signal of the event was encoded in (id<MTLCommandQueue>), NULL before the first
+void * ggml_metal_event_get_queue(ggml_metal_event_t ev);
+
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices);
 void ggml_metal_device_free(ggml_metal_device_t dev);
 

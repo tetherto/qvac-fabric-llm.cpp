@@ -780,6 +780,11 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
     }
 }
 
+bool ggml_metal_event_is_ordered(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    // the signals are committed right after they are encoded
+    return ggml_metal_event_get_queue(ev) == ggml_metal_device_get_queue(ctx->dev);
+}
+
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);

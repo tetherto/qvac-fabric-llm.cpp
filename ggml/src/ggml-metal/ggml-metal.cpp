@@ -1113,6 +1113,14 @@ static void ggml_backend_metal_event_wait(ggml_backend_t backend, ggml_backend_e
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
     ggml_metal_event_t ev = (ggml_metal_event_t)event->context;
 
+    // the backends of a device share its queue, which starts command buffers in commit order, and the buffers are
+    // hazard-tracked: the wait is a no-op when the signal is on that queue. a wait command buffer would also make the next
+    // synchronize of this backend wait for the signal, i.e. the host would wait for the work of the other backend, e.g.
+    // in the input copies of the scheduler before the next graph of this backend
+    if (ggml_metal_event_is_ordered(ctx, ev)) {
+        return;
+    }
+
     ggml_metal_event_wait(ctx, ev);
 }
 
