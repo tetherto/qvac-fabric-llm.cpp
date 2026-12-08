@@ -24674,6 +24674,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 4, 8, true));
     }
 
+    // q8_0 projections of 2048 or more rows at 16-64 tokens (Metal: kernel_mul_mm_mpp on the matrix units), a partial row tile,
+    // token counts that are not a multiple of 16, and the edges of the range
+    for (int64_t n : {15, 16, 17, 31, 32, 33, 48, 64, 65}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {16, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2080, n, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+    }
+
     // qwen4exp's shared expert: SWIGLU of the merged gate/up rows into the q8_0 down projection, 1 to 64 tokens
     for (int64_t n : {1, 2, 5, 8, 13, 16, 24, 32, 48, 64}) {
         test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 2048, n, 512));
@@ -25808,6 +25819,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_lstm_cell(640, 5));
     test_cases.emplace_back(new test_tdt_step(1024, 2, 3, 0, 8));
     test_cases.emplace_back(new test_glu(GGML_GLU_OP_SIGLU, GGML_TYPE_F32, { 2048, 139, 1, 1 }, 0, false));
+
+    // Qwen4-35B-A3B dense q8_0 projections at verify sizes: qkvz, ssm_out/wo, q, and the LM head
+    for (int64_t n : {8, 16, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {8, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 248320, n, 2048, {1, 1}, {1, 1}));
+    }
 
     // Qwen4-35B-A3B hyper-connection mixer: the down projection (8192 -> 260: few rows, long K), the up projection and the
     // fused up + gated stream mean, decode to 32-token verify batches

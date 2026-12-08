@@ -4702,6 +4702,127 @@ static int ggml_metal_op_shexp_gate(ggml_metal_op_t ctx, int idx, int n_fuse) {
     return n_fuse;
 }
 
+// a src1 precision request (ggml_prec_set_src, [TAG_GGML_PREC]) names the lowest precision src1 may be converted to:
+// a mat-mul path that converts src1 to prec runs only without a request or with one that allows it
+static bool ggml_metal_op_src1_prec_allows(const ggml_tensor * op, enum ggml_prec prec) {
+    const enum ggml_prec req = ggml_prec_get_src(op, 1);
+    return req == GGML_PREC_UNDEFINED || req >= prec;
+}
+
+// q8_0 MUL_MAT of 16-64 src1 rows on the matrix units (kernel_mul_mm_mpp), where it beats the few-row MMA kernels: from 32
+// rows, and from 16 rows for 4096 or more src0 rows. M5 Ultra, Qwen4-35B-A3B's projections (us, few-row MMA -> mpp):
+// [2048 -> 12288] 16/32/64 rows 41.5/77.2/148.3 -> 31.9/46.8/81.5, [2048 -> 8192] 29.5/53.4/101.0 -> 22.8/28.2/49.2,
+// [4096 -> 2048] 32/64 rows 30.2/60.7 -> 26.1/38.3. Narrower matrices make too few threadgroups and lose (in the model at
+// 32 rows [8192 -> 260] 22.9 -> 47.1, [2048 -> 1024] 13 -> 24), so they keep the MMA kernels. GGML_METAL_MPP_DENSE=0 turns it off
+static bool ggml_metal_op_mul_mat_use_mpp(const ggml_metal_device_props * props, const ggml_tensor * op) {
+    static const bool enabled = getenv("GGML_METAL_MPP_DENSE") == nullptr || atoi(getenv("GGML_METAL_MPP_DENSE")) != 0;
+
+    // takes src1 as half: a src1 precision request (ggml_prec_set_src) below that keeps the other kernels
+    if (!ggml_metal_op_src1_prec_allows(op, GGML_PREC_F16)) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    const int64_t n = src1->ne[1];
+
+    return enabled && props->has_tensor_mmid && src0->type == GGML_TYPE_Q8_0 && !ggml_metal_tensor_is_r32(src0) &&
+        src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && n <= 64 && src0->ne[1] >= 2048 &&
+        (n >= 32 || (n >= 16 && src0->ne[1] >= 4096)) &&
+        src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src1->ne[2] == 1 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
+        ggml_is_contiguous(op) && ggml_get_op_params_i32(op, 1) != GGML_HINT_SRC0_IS_HADAMARD;
+}
+
+static int ggml_metal_op_mul_mat_mpp(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+
+    // GGML_METAL_DENSE_NCT (token tiles of 16 a threadgroup: 1, 2, 4) and GGML_METAL_DENSE_NSG (simdgroups) override the choice
+    static const int nct_env = getenv("GGML_METAL_DENSE_NCT") ? atoi(getenv("GGML_METAL_DENSE_NCT")) : 0;
+    static const int nsg_env = getenv("GGML_METAL_DENSE_NSG") ? atoi(getenv("GGML_METAL_DENSE_NSG")) : 0;
+
+    // about 1536 simdgroups in flight: a second token tile per threadgroup past 1024 threadgroups, then the fewest simdgroups
+    // (2, 4, 8) that reach it (the best of the nct/nsg sweep at every shape above)
+    const int64_t tiles_r = (ne01 + 31)/32;
+
+    int     nct = 1;
+    int64_t tgs = tiles_r*((ne11 + 15)/16);
+    if (tgs > 1024) {
+        nct = 2;
+        tgs = tiles_r*((ne11 + 31)/32);
+    }
+
+    int nsg = 2;
+    while (nsg < 8 && tgs*nsg < 1536) {
+        nsg *= 2;
+    }
+
+    if (nct_env > 0) {
+        nct = nct_env;
+    }
+    if (nsg_env > 0) {
+        nsg = nsg_env;
+    }
+
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_mul_mm_mpp_q8_0_f32_nct%d", nct);
+
+    ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < nsg*32) {
+        nsg /= 2;
+    }
+
+    ggml_metal_kargs_mul_mv_ext args = {
+        /*.ne00  =*/ ne00,
+        /*.ne01  =*/ ne01,
+        /*.ne02  =*/ 1,
+        /*.nb00  =*/ nb00,
+        /*.nb01  =*/ nb01,
+        /*.nb02  =*/ nb02,
+        /*.nb03  =*/ nb03,
+        /*.ne10  =*/ ne10,
+        /*.ne11  =*/ ne11,
+        /*.ne12  =*/ 1,
+        /*.nb10  =*/ nb10,
+        /*.nb11  =*/ nb11,
+        /*.nb12  =*/ nb12,
+        /*.nb13  =*/ nb13,
+        /*.ne0   =*/ ne0,
+        /*.ne1   =*/ ne1,
+        /*.r2    =*/ 1,
+        /*.r3    =*/ 1,
+        /*.nei0  =*/ 0,
+        /*.nei1  =*/ 0,
+        /*.nbi1  =*/ 0,
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+
+    // the parts of K of simdgroups 1.. for one token tile (32 rows x 16 tokens)
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, std::max<size_t>(16, (size_t) (nsg - 1)*32*16*sizeof(float)), 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 31)/32, (ne11 + 16*nct - 1)/(16*nct), 1, 32, nsg, 1);
+
+    return 1;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
@@ -4741,6 +4862,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
         return ggml_metal_op_fwht(ctx, idx);
+    }
+
+    if (ggml_metal_op_mul_mat_use_mpp(props_dev, op)) {
+        return ggml_metal_op_mul_mat_mpp(ctx, idx);
     }
 
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {

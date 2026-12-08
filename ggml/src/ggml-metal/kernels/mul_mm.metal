@@ -1624,6 +1624,180 @@ kernel void kernel_mul_mm_id_grp(
     }
 }
 
+
+// dense few-row mat-mul on the matrix units (ggml_metal_op_mul_mat_mpp): a threadgroup computes 32 src0 rows for 16*NCT src1 rows
+// (tokens), its simdgroups splitting K; each K step's weights are decoded once in registers for all NCT token tiles, laid
+// out as kernel_mul_mm_id_grp's tiles. The parts of K meet in threadgroup memory one token tile at a time
+template<typename Q, short NCT>
+kernel void kernel_mul_mm_mpp(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort nsg  [[simdgroups_per_threadgroup]]) {
+    constexpr short NC  = 16; // tokens per tile, the src1 columns of a matmul
+    constexpr short NR0 = 32; // src0 rows per threadgroup
+    constexpr short NK  = 32; // K per matmul, one block
+
+    const int r0 = tgpig.x*NR0;
+    const int c0 = tgpig.y*(NC*NCT);
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NC, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    auto cR  = mm.get_right_input_cooperative_tensor<half, half, float>();
+    auto cL0 = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cL1 = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cL2 = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cL3 = mm.get_left_input_cooperative_tensor<half, half, float>();
+    auto cT0 = mm.get_destination_cooperative_tensor<decltype(cL0), decltype(cR), float>();
+    auto cT1 = mm.get_destination_cooperative_tensor<decltype(cL0), decltype(cR), float>();
+    auto cT2 = mm.get_destination_cooperative_tensor<decltype(cL0), decltype(cR), float>();
+    auto cT3 = mm.get_destination_cooperative_tensor<decltype(cL0), decltype(cR), float>();
+
+    FOR_UNROLL (int16_t i = 0; i < cT0.get_capacity(); ++i) {
+        cT0[i] = 0.0f;
+        if (NCT > 1) { cT1[i] = 0.0f; }
+        if (NCT > 2) { cT2[i] = 0.0f; cT3[i] = 0.0f; }
+    }
+
+    const short m0 = (tiisg%8)/2 + 4*(tiisg/16);
+    const short kb = 4*(tiisg%2) + 8*((tiisg/8)%2);
+
+    // src1 rows m0 and m0 + 8 of each token tile, zeros past the last token
+    bool bv[4][2];
+    device const float4 * y[4][2];
+    FOR_UNROLL (short t = 0; t < NCT; ++t) {
+        FOR_UNROLL (short c = 0; c < 2; ++c) {
+            const int tok = c0 + NC*t + m0 + 8*c;
+            bv[t][c] = tok < args.ne11;
+            y[t][c] = (device const float4 *) (src1 + (uint64_t) min(tok, args.ne11 - 1)*args.nb11) + (Q::C8 ? 2*kb : kb)/4;
+        }
+    }
+
+    device const uchar * x[4];
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        const int row = min(r0 + m0 + 8*r, args.ne01 - 1);
+        x[r] = (device const uchar *) (src0 + (uint64_t) row*args.nb01);
+    }
+
+    const int n_blk = args.ne00/(NK*Q::NS);
+
+    typename Q::raw w[4];
+    if (sgitg < n_blk) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            w[r] = Q::load(x[r], sgitg, kb);
+        }
+    }
+
+    for (int ib = sgitg; ib < n_blk; ib += nsg) {
+        typename Q::raw wc[4];
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            wc[r] = w[r];
+        }
+        if (ib + nsg < n_blk) {
+            FOR_UNROLL (short r = 0; r < 4; ++r) {
+                w[r] = Q::load(x[r], ib + nsg, kb);
+            }
+        }
+
+        FOR_UNROLL (short u = 0; u < Q::NS; ++u) {
+            FOR_UNROLL (short r = 0; r < 4; ++r) {
+                half4 lo;
+                half4 hi;
+                Q::decode(wc[r], (threadgroup const half2 *) shmem, u, lo, hi);
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    cR[     4*r + e] = lo[e];
+                    cR[16 + 4*r + e] = hi[e];
+                }
+            }
+
+            FOR_UNROLL (short t = 0; t < NCT; ++t) {
+                FOR_UNROLL (short s = 0; s < 2; ++s) {
+                    FOR_UNROLL (short c = 0; c < 2; ++c) {
+                        const half4 v = bv[t][c] ? (half4) y[t][c][(NK*(Q::NS*ib + u))/4 + (Q::C8 ? s : 4*s)].xzyw : half4(0.0h);
+                        FOR_UNROLL (short e = 0; e < 4; ++e) {
+                            if (t == 0) { cL0[8*s + 4*c + e] = v[e]; }
+                            if (t == 1) { cL1[8*s + 4*c + e] = v[e]; }
+                            if (t == 2) { cL2[8*s + 4*c + e] = v[e]; }
+                            if (t == 3) { cL3[8*s + 4*c + e] = v[e]; }
+                        }
+                    }
+                }
+            }
+
+            mm.run(cL0, cR, cT0);
+            if (NCT > 1) { mm.run(cL1, cR, cT1); }
+            if (NCT > 2) { mm.run(cL2, cR, cT2); mm.run(cL3, cR, cT3); }
+        }
+    }
+
+    threadgroup float * red = (threadgroup float *) shmem;
+
+    FOR_UNROLL (short t = 0; t < NCT; ++t) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg > 0) {
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                FOR_UNROLL (short c = 0; c < 2; ++c) {
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        const short i = 8*h + 4*c + e;
+                        const float v = t == 0 ? cT0[i] : t == 1 ? cT1[i] : t == 2 ? cT2[i] : cT3[i];
+                        red[((sgitg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e] = v;
+                    }
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg == 0) {
+            FOR_UNROLL (short c = 0; c < 2; ++c) {
+                const int tok = c0 + NC*t + m0 + 8*c;
+                if (tok >= args.ne11) {
+                    continue;
+                }
+                device float * dj = (device float *) dst + (uint64_t) tok*args.ne0 + r0;
+
+                FOR_UNROLL (short h = 0; h < 2; ++h) {
+                    float4 v;
+                    FOR_UNROLL (short e = 0; e < 4; ++e) {
+                        const short i = 8*h + 4*c + e;
+                        float sum = t == 0 ? cT0[i] : t == 1 ? cT1[i] : t == 2 ? cT2[i] : cT3[i];
+                        for (short sg = 1; sg < nsg; ++sg) {
+                            sum += red[((sg - 1)*NC + m0 + 8*c)*NR0 + kb + 16*h + e];
+                        }
+                        v[e] = sum;
+                    }
+
+                    const short r = kb + 16*h;
+                    if (r0 + r + 3 < args.ne01) {
+                        *((device float4 *) (dj + r)) = v;
+                    } else {
+                        FOR_UNROLL (short e = 0; e < 4; ++e) {
+                            if (r0 + r + e < args.ne01) {
+                                dj[r + e] = v[e];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_mpp<mmid_mm_q8_0, 1>) mul_mm_mpp_t;
+
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct1")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 1>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct2")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 2>;
+template [[host_name("kernel_mul_mm_mpp_q8_0_f32_nct4")]] kernel mul_mm_mpp_t kernel_mul_mm_mpp<mmid_mm_q8_0, 4>;
+
 typedef decltype(kernel_mul_mm_id_grp<mmid_mm_iq4_nl, false>) mul_mm_id_grp_t;
 
 template [[host_name("kernel_mul_mm_id_grp_iq4_nl_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_nl, false>;
