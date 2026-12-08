@@ -358,24 +358,25 @@ The Core ML lane of `parakeet-ci.yml` runs it twice on its runner. The
 template's constants follow the runtime's convention
 ([measured memory constants](../../coreml/README.md#measured-memory-constants)):
 each is 1.25 times the largest value over every run on every host in
-`validated_for`, rounded up to 1 MiB, and the envelope's own margin is 1.0.
-Measured on the q8_0 GGUF with the `all` compute units (19 runs: 7 on an M2,
-macOS 27.2.1; 12 on the M4 Max CI runners, macOS 26.7.2):
+`validated_for`, rounded up to 8 MiB, and the envelope's own margin is 1.0.
+Measured on the q8_0 GGUF with the `all` compute units (55 runs: 7 on an M2,
+macOS 27.2.1; 48 on the M4 Max CI runners, macOS 26.7.2):
 
 | Measurement | M2 | M4 Max | Constant |
 |---|---:|---:|---:|
-| Prepare (generate and compile), over the footprint before it | 10.7–140.6 MiB | 128.8–159.1 MiB | 199 MiB (`compile_peak_bytes` 167 MiB + generation 24 MiB + 8 MiB) |
-| Load and warm, over the footprint before it | 6.7–66.0 MiB | 580.6–651.0 MiB | `load_peak_bytes.all` 814 MiB |
-| Settled footprint once ready, over the ggml-only run | 0 | 0 | resident 598.4 MiB (the weights and twice the I/O; `workspace_bytes` 0) |
-| `ANECompilerService` while loading | 744.7–1150.3 MiB (growth 594–755 MiB; 2 clean baselines) | 959.3–1209.8 MiB (dirty baselines) | `ane_compile_reserve_bytes` 1513 MiB |
-| Peak increment over the ggml-only run | up to 83.9 MiB | up to 658.8 MiB | fit charges 1412 MiB |
+| Prepare (generate and compile), over the footprint before it | 10.7–140.6 MiB | 128.8–159.1 MiB | 200 MiB (`compile_peak_bytes` 168 MiB + generation 24 MiB + 8 MiB) |
+| Load and warm, over the footprint before it | 6.7–66.0 MiB | 580.6–652.0 MiB | `load_peak_bytes.all` 816 MiB |
+| Settled footprint once ready, over the ggml-only run | 0 | 0–403.9 MiB | resident 598.4 MiB (the weights and twice the I/O; `workspace_bytes` 0) |
+| `ANECompilerService` while loading | 744.7–1150.3 MiB (growth 594–755 MiB; 2 clean baselines) | 633.2–1418.9 MiB (1 clean baseline) | `ane_compile_reserve_bytes` 1776 MiB |
+| Peak increment over the ggml-only run | up to 83.9 MiB | up to 658.8 MiB | fit charges 1414 MiB |
 
 The two chips place `all` differently. On the M2 all 564 operations run on
 the Neural Engine and the load adds little to the process. On the M4 Max the
-load and warm-up add about 650 MiB to the process. Neither keeps more than the
-ggml-only run's footprint once the encoder is ready. Not every host has a
-run that starts from a clean `ANECompilerService`, so the reserve is 1.25
-times the largest size the service reached while loading.
+load and warm-up add about 650 MiB to the process. The M2 keeps no more than
+the ggml-only run's footprint once the encoder is ready; three M4 Max runs
+settled up to 403.9 MiB above it, within the resident part. Few runs start
+from a clean `ANECompilerService` (two on the M2, one on the M4 Max), so the
+reserve is 1.25 times the largest size the service reached while loading.
 
 `bench-moss-transcribe-coreml` times one 30 s window of
 `test/samples/diarization-sample-16k.wav` with the f16 GGUF (median of five

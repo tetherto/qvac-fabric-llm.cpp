@@ -39,7 +39,7 @@ CoremlCharge generated_charge(const pcm::generation::TemplateMemory & memory, pc
 constexpr TranscribeEncoderWindow TEMPLATE_WINDOW{80, 3000, 375, 1024};
 constexpr TranscribeEncoderShape TEMPLATE_SHAPE{24, 1024, 4096, 16, 1500, 4, 1e-5f, 1e-6f};
 constexpr uint64_t TEMPLATE_RUNTIME_WEIGHT_BYTES = 624952768;
-constexpr uint64_t TEMPLATE_ANE_COMPILE_RESERVE_BYTES = 1586495488;
+constexpr uint64_t TEMPLATE_ANE_COMPILE_RESERVE_BYTES = 1862270976;
 
 pcm::generation::TemplateMemory template_measured_memory() {
     pcm::generation::TemplateMemory m;

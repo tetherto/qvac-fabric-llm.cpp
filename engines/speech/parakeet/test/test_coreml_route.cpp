@@ -2346,7 +2346,7 @@ void case_transcribe_encoder_measured_admission() {
     fs::resize_file(weights, weight_file);
     const uint64_t file_reserve = static_cast<uint64_t>(1.6 * static_cast<double>(weight_file));
     const uint64_t measured_reserve = *measured->ane_compile_reserve_bytes;
-    CHECK(file_reserve == 999924428 && measured_reserve == 1586495488, "the two reserves of the q8_0 bundle");
+    CHECK(file_reserve == 999924428 && measured_reserve == 1862270976, "the two reserves of the q8_0 bundle");
 
     pcm::Config reading = fast_config();
     reading.platform = pcm::Platform::macos;
@@ -2393,13 +2393,13 @@ void case_transcribe_encoder_measured_admission() {
     }
 
     // A file-based reserve larger than the measured one is kept.
-    fs::resize_file(weights, uint64_t(1) << 30);
+    fs::resize_file(weights, uint64_t(2) << 30);
     {
         CoremlSidecars sidecars(opts, pcm::Manager::create(reading), false, moss::TRANSCRIBE_COREML_ENV_PREFIX);
         auto slot = sidecars.add(moss::transcribe_encoder_request(gguf.string(), window, shape, &unprobed,
                                                                   &fake_load, {}));
         CHECK(slot->spec().ane_compile_reserve_bytes ==
-                  static_cast<uint64_t>(1.6 * static_cast<double>(uint64_t(1) << 30)),
+                  static_cast<uint64_t>(1.6 * static_cast<double>(uint64_t(2) << 30)),
               "a larger file-based reserve is kept");
     }
     fs::remove_all(dir);
