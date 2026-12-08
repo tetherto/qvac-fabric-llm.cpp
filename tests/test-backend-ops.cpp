@@ -19419,6 +19419,135 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// Plain QSA scores, compared to the CPU. The shape expectations are fixtures, not calls to the dispatch predicate.
+struct test_lightning_indexer_fast : public test_case {
+    static constexpr int64_t d = 128, heads = 4;
+    const int64_t n_pool, n_tokens;
+    const bool eligible;
+    const int view_bytes;
+    const ggml_type type_k;
+    backend_dispatch_counter counter{"ggml_backend_vk_indexer_fast_count"};
+    bool vulkan = false, enabled = false, has_support_proc = false, supported = false;
+    double max_abs = NAN;
+
+    test_lightning_indexer_fast(int64_t n_pool, int64_t n_tokens, bool eligible, int view_bytes = 0,
+                                ggml_type type_k = GGML_TYPE_F32) :
+        n_pool(n_pool), n_tokens(n_tokens), eligible(eligible), view_bytes(view_bytes), type_k(type_k) {}
+
+    std::string op_desc(ggml_tensor *) override { return "LIGHTNING_INDEXER_FAST"; }
+    std::string vars() override { return VARS_TO_STR5(n_pool, n_tokens, type_k, view_bytes, eligible); }
+    bool run_whole_graph() override { return true; } // err() sees only the score matrix
+    bool serial_test() override { return true; } // isolate the exact dispatch count
+    double max_nmse_err() override { return 1e-6; } // same F16 operand narrowing as test_lightning_indexer
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto input = [&](const char * name, ggml_type type, int64_t x, int64_t y, int64_t z) {
+            if (view_bytes) {
+                const size_t stride = ggml_row_size(type, x);
+                auto * base = ggml_new_tensor_1d(ctx, type, x*y*z + view_bytes/ggml_type_size(type));
+                ggml_set_name(base, name);
+                return ggml_view_3d(ctx, base, x, y, z, stride, y*stride, view_bytes);
+            }
+            auto * t = ggml_new_tensor_3d(ctx, type, x, y, z);
+            ggml_set_name(t, name);
+            return t;
+        };
+        auto * q = input("q", GGML_TYPE_F32, d, heads, n_tokens);
+        auto * k = input("k", type_k, d, 1, n_pool);
+        auto * w = input("w", GGML_TYPE_F32, heads, n_tokens, 1);
+        auto * m = input("m", GGML_TYPE_F16, n_pool, n_tokens, 1);
+        return ggml_lightning_indexer(ctx, q, k, w, m);
+    }
+
+    template <typename T, typename F>
+    static void fill(ggml_tensor * t, F value) {
+        std::vector<T> data(ggml_nelements(t));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = value(i);
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(T));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0xC011);
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            const bool q = strcmp(t->name, "q") == 0, k = strcmp(t->name, "k") == 0;
+            const bool w = strcmp(t->name, "w") == 0, m = strcmp(t->name, "m") == 0;
+            if (!q && !k && !w && !m) {
+                // An unwritten output must fail even if both backends leave it untouched.
+                ggml_backend_tensor_memset(t, t->op == GGML_OP_LIGHTNING_INDEXER ? 0xff : 0, 0, ggml_nbytes(t));
+                continue;
+            }
+            const int64_t prefix = view_bytes/ggml_type_size(t->type);
+            auto value = [&](int64_t i) -> float {
+                i -= prefix;
+                if (i < 0) { return 71.0f; }
+                // q[0] heads (+1,-2,+3,-4) dotted with k[0] = 1/d: one exact score on every backend.
+                if (q && i < heads*d) { return float(1 + i/d) * (i/d % 2 ? -1 : 1); }
+                if (k && i < d)       { return 1.0f/d; }
+                if (w) { return (1 + i%heads + i/heads%3)*0.125f; }
+                if (m) { return i%17 == 8 ? -INFINITY : -(i%7)*0.03125f; }
+                // Signed Q/K vary across dimensions, heads, tokens and pools, including digits lost on F16 narrowing.
+                return (int(rng() >> 8) - 8388608) * (1.0f/8388608);
+            };
+            if (t->type == GGML_TYPE_F16) {
+                fill<ggml_fp16_t>(t, [&](int64_t i) { return ggml_fp32_to_fp16(value(i)); });
+            } else {
+                fill<float>(t, value);
+            }
+        }
+    }
+
+    double err(const float * actual, const float * cpu, size_t n) override {
+        if (actual[0] != 1.25f || cpu[0] != 1.25f) { // (1*1 + 3*3)/8, mask zero
+            fprintf(stderr, "first indexer score: backend=%g CPU=%g expected=1.25\n", actual[0], cpu[0]);
+            return INFINITY;
+        }
+        double squared = 0, reference = 0;
+        max_abs = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (isinf_or_max(cpu[i])) { continue; } // the harness already checked infinity locations and signs
+            const double diff = double(actual[i]) - cpu[i];
+            max_abs = std::max(max_abs, std::abs(diff));
+            squared += diff*diff;
+            reference += double(cpu[i])*cpu[i];
+        }
+        return squared/reference;
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        vulkan = strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+        if (!vulkan) { return 0; }
+        const char * sw = getenv("GGML_VK_INDEXER_FAST");
+        enabled = !sw || strcmp(sw, "0") != 0;
+        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_indexer_fast_supported");
+        has_support_proc = support != nullptr;
+        supported = support && support(backend);
+        counter.sample(backend);
+        return counter.before;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        if (!vulkan || !counter.read) { return 0; }
+        const uint64_t after = counter.read(backend);
+        fprintf(stderr, "indexer %s vs CPU: %s enabled=%d supported=%d delta=%" PRIu64 " max_abs=%.9g\n",
+                ggml_backend_name(backend), vars().c_str(), enabled, supported, after - counter.before, max_abs);
+        return after;
+    }
+
+    int expected_fusion_delta() override { return vulkan ? int(enabled && supported && eligible) : -1; }
+
+    std::string check_outputs(ggml_backend_t) override {
+        if (vulkan && (!counter.read || !has_support_proc)) { return "missing Vulkan indexer fast counter/support proc"; }
+        if (vulkan && !enabled && supported) { return "Vulkan reports indexer fast support with the switch disabled"; }
+        return {};
+    }
+};
+
 // GGML_OP_LIGHTNING_INDEXER over a row list of a larger K storage (ggml_lightning_indexer_rows)
 struct test_lightning_indexer_rows : public test_case {
     const int64_t hsk;     // indexer K head size
@@ -26259,6 +26388,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     // lightning_indexer
+    // The indexer sees one pooled key per four KV cells, not the unpooled cache depth.
+    test_cases.emplace_back(new test_lightning_indexer_fast(2048/4, 2048, true));
+    for (int n_kv : {6144, 18432, 34816}) {
+        test_cases.emplace_back(new test_lightning_indexer_fast(n_kv/4, 512, true));
+    }
+    // server prompts split into ragged ubatches: the last token tile is partial
+    test_cases.emplace_back(new test_lightning_indexer_fast(6144/4, 509, true));
+    test_cases.emplace_back(new test_lightning_indexer_fast(34816/4, 1901, true));
+    // Independent gate probes around a supported tile. Four bytes is a legal RADV descriptor offset, not a vec4.
+    test_cases.emplace_back(new test_lightning_indexer_fast(512, 64, true));
+    test_cases.emplace_back(new test_lightning_indexer_fast(512, 64, true, 4));
+    test_cases.emplace_back(new test_lightning_indexer_fast(513, 64, false));
+    test_cases.emplace_back(new test_lightning_indexer_fast(512, 64, false, 0, GGML_TYPE_F16));
+    for (int n_tokens : {1, 8, 32}) {
+        test_cases.emplace_back(new test_lightning_indexer_fast(512, n_tokens, false));
+    }
+
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
             for (int nh : { 4, 32, 64 }) {

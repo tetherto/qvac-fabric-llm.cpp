@@ -19,6 +19,7 @@
 #ifdef LLAMA_TEST_VK_QWEN4_ORDER
 #include "../src/llama-memory-hybrid-idx.h"
 int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module);
 #endif
 
 #include <algorithm>
@@ -210,6 +211,7 @@ static void usage(char ** argv) {
     LOG("  --qwen4-capture          Check Qwen4 layer features with fixed weights (CPU only)\n");
 #ifdef LLAMA_TEST_VK_QWEN4_ORDER
     LOG("  --vk-qwen4-order <module>  Check Vulkan ordering on one-token Qwen4 decode graphs (no GPU)\n");
+    LOG("  --vk-qwen4-indexer <module>  Check Vulkan indexer eligibility on Qwen4 mask graphs (no GPU)\n");
 #endif
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n");
@@ -3952,8 +3954,7 @@ static gguf_context_ptr qwen4_order_metadata(uint32_t layers) {
     return meta;
 }
 
-static llama_model_ptr qwen4_order_model() {
-    constexpr uint32_t layers = 40;
+static llama_model_ptr qwen4_order_model(uint32_t layers) {
     auto meta = qwen4_order_metadata(layers);
 
     ggml_backend_dev_t cpu_only[] = { nullptr };
@@ -4015,13 +4016,26 @@ static llama_model_ptr qwen4_order_model() {
     return llama_model_ptr(llama_model_load_from_buffer(std::move(metadata), mp));
 }
 
+// Apply the same cache slot bookkeeping as decode without executing the graph.
+static llama_memory_context_ptr qwen4_prepare_batch(llama_context * ctx, common_batch & batch,
+        llama_batch_allocr & balloc, int & next_pos, int n) {
+    batch.clear();
+    for (int i = 0; i < n; ++i) {
+        batch.add(1, next_pos++, 0, i == n - 1);
+    }
+    GGML_ASSERT(balloc.init(*batch.get(), llama_get_model(ctx)->vocab, false));
+    auto mctx = llama_get_memory(ctx)->init_batch(balloc, n, false);
+    GGML_ASSERT(mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS && mctx->apply());
+    return mctx;
+}
+
 static int test_qwen4_decode_order(const char * module) {
     // Match the Vulkan probe results: flash attention with the QSA TOP_K_MASK,
     // not TOP_K_ROWS (unsupported on Vulkan). A CPU probe alone would select the latter.
     set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
     set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
     set_env_var("LLAMA_QSA_FORCE_INDEXER", nullptr);
-    auto model = qwen4_order_model();
+    auto model = qwen4_order_model(40);
     GGML_ASSERT(model);
     auto cp = llama_context_default_params();
     cp.n_ctx = 1024 + 8; // llama-bench -p 0 -d 1024 -n 8, padded to 1280 cells
@@ -4035,20 +4049,12 @@ static int test_qwen4_decode_order(const char * module) {
     GGML_ASSERT(c.flash_attn && c.fused_dsv4_hc_pre && c.fused_dsv4_hc_post &&
                 !c.fused_kv_rows && c.fused_top_k_mask && c.qsa_skip_indexer);
 
-    // Apply the same cache slot bookkeeping as decode, but do not execute any graph.
     // init_full() is not equivalent: it re-pools the entire cache and reserves recurrent copies.
-    auto * mem = llama_get_memory(ctx.get());
     llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
     common_batch batch(ctx.get());
     int next_pos = 0, status = 0;
     auto append = [&](int n, int expected_kv) {
-        batch.clear();
-        for (int i = 0; i < n; ++i) {
-            batch.add(1, next_pos++, 0, i == n - 1);
-        }
-        GGML_ASSERT(balloc.init(*batch.get(), model->vocab, false));
-        auto mctx = mem->init_batch(balloc, n, false);
-        GGML_ASSERT(mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS && mctx->apply());
+        auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, n);
         if (expected_kv) {
             const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
             const auto kv = hyb->get_attn()->get_n_kv();
@@ -4068,6 +4074,48 @@ static int test_qwen4_decode_order(const char * module) {
     append(1, 1280);  // first generated token after the benchmark's 1024-token prompt
     return status;
 }
+
+static int test_qwen4_indexer_graphs(const char * module) {
+    // Match Vulkan's mask route; leave the normal skip-when-all-pools-fit optimization enabled.
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    set_env_var("LLAMA_QSA_FORCE_INDEXER", nullptr);
+    auto model = qwen4_order_model(4); // one real QSA layer, H=4 D=128, no weight allocation
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 36864; // the cases below end at 35986 live cells
+    cp.n_batch = cp.n_ubatch = 2048;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    const auto & c = ctx->get_cparams();
+    GGML_ASSERT(c.flash_attn && !c.fused_kv_rows && c.fused_top_k_mask && c.qsa_skip_indexer);
+
+    common_batch batch(ctx.get());
+    llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
+    int next_pos = 0, status = 0;
+    // Advance a single sequence without computing its activations. The measured-width
+    // prompt cases then end at 32768 and 34816 live cells, past the 2048-token budget.
+    constexpr int prefix = 32768 - 512;
+    while (next_pos < prefix) {
+        auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, std::min(2048, prefix - next_pos));
+        GGML_ASSERT(!mctx->next());
+    }
+    constexpr std::pair<int, bool> cases[] = {{512, true}, {2048, true}, {1033, true}, {65, true}, {1, false}, {8, false}, {63, false}};
+    for (auto [n, expect_fast] : cases) {
+        auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, n);
+        const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
+        GGML_ASSERT(!hyb->can_skip_kpool_indexer());
+        printf("QSA live cells=%d padded KV=%u padded pools=%u N=%d\n", next_pos,
+                hyb->get_attn()->get_n_kv(), hyb->get_n_kpool(), n);
+        auto * graph = ctx->graph_reserve(n, 1, 1, mctx.get(), true);
+        GGML_ASSERT(graph);
+        status |= test_vk_qwen4_indexer_shape(graph, n, expect_fast, module);
+        GGML_ASSERT(!mctx->next());
+    }
+    return status;
+}
 #endif
 
 int main(int argc, char ** argv) {
@@ -4075,14 +4123,15 @@ int main(int argc, char ** argv) {
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
     common_init();
 #ifdef LLAMA_TEST_VK_QWEN4_ORDER
-    if (argc == 3 && strcmp(argv[1], "--vk-qwen4-order") == 0) {
+    if (argc == 3 && (strcmp(argv[1], "--vk-qwen4-order") == 0 || strcmp(argv[1], "--vk-qwen4-indexer") == 0)) {
         common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
         set_env_var("GGML_DISABLE_VULKAN", "1");
+        set_env_var("GGML_DISABLE_CUDA", "1");
 #ifdef LLAMA_TEST_CPU_MODULE
         GGML_ASSERT(ggml_backend_load(LLAMA_TEST_CPU_MODULE));
 #endif
         llama_backend_init();
-        return test_qwen4_decode_order(argv[2]);
+        return strcmp(argv[1], "--vk-qwen4-indexer") == 0 ? test_qwen4_indexer_graphs(argv[2]) : test_qwen4_decode_order(argv[2]);
     }
 #endif
     llama_backend_init();

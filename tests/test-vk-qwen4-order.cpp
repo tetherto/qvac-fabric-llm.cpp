@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdio>
 #include <set>
 #include <unordered_map>
@@ -162,6 +163,12 @@ int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
             kv, n, pairs, trios, on_trios, lost, unpinned, packed, mixers, int(stable), ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+void print_layout(const char * label, const ggml_tensor * t) {
+    std::printf("  %s: %s %s ne=[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] nb(bytes)=[%zu,%zu,%zu,%zu]\n",
+            label, ggml_op_name(t->op), ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+            t->nb[0], t->nb[1], t->nb[2], t->nb[3]);
+}
 } // namespace
 
 int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
@@ -180,4 +187,59 @@ int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module) {
     GGML_UNUSED(module);
     return compare_orders(graph, kv, ggml_vk_test_order_graph);
 #endif
+}
+
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module);
+
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module) {
+#ifdef GGML_BACKEND_DL
+    dl_handle_ptr handle { dl_load_library(module) };
+    auto shape = handle ? reinterpret_cast<decltype(&ggml_vk_test_indexer_fast_shape)>(
+            dl_get_sym(handle.get(), "ggml_vk_test_indexer_fast_shape")) : nullptr;
+    if (!shape) {
+        std::fprintf(stderr, "cannot load indexer shape test hook from %s: %s\n", module, dl_error());
+        return 1;
+    }
+#else
+    GGML_UNUSED(module);
+    auto shape = ggml_vk_test_indexer_fast_shape;
+#endif
+    const ggml_tensor * score = nullptr;
+    const ggml_tensor * select = nullptr;
+    const int n_nodes = ggml_graph_n_nodes(graph);
+    for (int i = 0; i < n_nodes; ++i) {
+        const auto * node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_LIGHTNING_INDEXER) {
+            GGML_ASSERT(!score); // four-layer fixture has exactly one QSA layer
+            score = node;
+        } else if (node->op == GGML_OP_TOP_K_MASK) {
+            GGML_ASSERT(!select);
+            select = node;
+        }
+    }
+    if (!score || !select || select->src[2] != score || select->src[1]->op != GGML_OP_TOP_K ||
+            select->src[1]->src[0] != score || score->src[4]) {
+        std::fprintf(stderr, "N=%d: expected plain LIGHTNING_INDEXER -> TOP_K -> TOP_K_MASK\n", n);
+        return 1;
+    }
+    const auto * q = score->src[0];
+    const auto * k = score->src[1];
+    print_layout("q", q);
+    print_layout("k", k);
+    print_layout("weights", score->src[2]);
+    print_layout("mask", score->src[3]);
+    print_layout("dst", score);
+    const bool model_qk = q->ne[0] == 128 && q->ne[1] == 4 && k->type == GGML_TYPE_F32;
+    const bool n_tile = q->ne[2] >= 64 && q->ne[2] % 32 == 0;
+    const bool p_tile = k->ne[2] % 64 == 0;
+    const bool stride16 = ((q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2] | k->nb[3]) % 16) == 0;
+    const bool w46_static = model_qk && n_tile && p_tile && stride16;
+    const bool eligible = shape(score);
+    const bool gathered = k->op == GGML_OP_RESHAPE && k->src[0]->op == GGML_OP_GET_ROWS;
+    const bool pass = gathered && model_qk && q->ne[2] == n && eligible == expect_fast;
+    std::printf("  K via GET_ROWS=%d; W46 static=%s (plain=1 F32K/D128/H4=%d N_tile=%d P_tile=%d strides16=%d); "
+                "W46 absolute Q/K binding offsets=unknown; device/pipeline=unknown; fast_shape=%d expected=%d: %s\n",
+            gathered, w46_static ? "pass" : "fail", model_qk, n_tile, p_tile, stride16, eligible, expect_fast,
+            pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
 }

@@ -2784,6 +2784,27 @@ static bool ggml_vk_gfx11_wmma_f16_device(const vk_device & device) {
            device->subgroup_min_size <= wmma_subgroup_size && device->subgroup_max_size >= wmma_subgroup_size;
 }
 
+static constexpr uint32_t indexer_keys = 64;
+static constexpr uint32_t indexer_cm1_queries = 32;
+
+static bool ggml_vk_indexer_fast_shape(const ggml_tensor * dst) {
+    if (dst->op != GGML_OP_LIGHTNING_INDEXER || dst->src[4]) {
+        return false;
+    }
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * m = dst->src[3];
+    // Q and K use vec4 row strides relative to the binding. The ordinary indexer
+    // supports_op check already enforces minStorageBufferOffsetAlignment on every binding.
+    return q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] >= 2 * indexer_cm1_queries && k->ne[2] % indexer_keys == 0 &&
+           q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+           m->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32 &&
+           q->nb[0] == 4 && k->nb[0] == 4 && w->nb[0] == 4 && m->nb[0] == 2 && dst->nb[0] == 4 &&
+           ((q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2] | k->nb[3]) % 16) == 0 &&
+           ((w->nb[1] | w->nb[3] | dst->nb[1] | dst->nb[3]) % 4) == 0 && ((m->nb[1] | m->nb[3]) % 2) == 0;
+}
+
 struct vk_ssm_in_conv_push_constants {
     uint32_t m, n, k, channels, tail_from;
 };
@@ -5958,6 +5979,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    {
+        static const bool enabled = [] {
+            const char * value = getenv("GGML_VK_INDEXER_FAST");
+            return !value || strcmp(value, "0") != 0;
+        }();
+        constexpr uint32_t threads = 256;
+        constexpr uint32_t shared_bytes = (4 * indexer_cm1_queries + indexer_keys) * 72 * sizeof(ggml_fp16_t) +
+                                          4 * indexer_cm1_queries * sizeof(float);
+        const auto & limits = device->properties.limits;
+        if (enabled && ggml_vk_gfx11_wmma_f16_device(device) && device->fp16 && device->vulkan_memory_model &&
+            device->subgroup_basic && threads <= limits.maxComputeWorkGroupInvocations &&
+            threads <= limits.maxComputeWorkGroupSize[0] && shared_bytes <= limits.maxComputeSharedMemorySize) {
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1, "lightning_indexer_cm1",
+                                    lightning_indexer_cm1_len, lightning_indexer_cm1_data, "main", 5,
+                                    sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1},
+                                    {}, 1, false, true, wmma_subgroup_size);
+        }
+    }
+#endif
 
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
@@ -14940,7 +14981,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_LIGHTNING_INDEXER:
-        // only the k type selects a pipeline, the other types are fixed by ggml_lightning_indexer()
+        if (ctx->device->pipeline_lightning_indexer_cm1 && ggml_vk_indexer_fast_shape(dst)) {
+            return ctx->device->pipeline_lightning_indexer_cm1;
+        }
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
@@ -16321,9 +16364,18 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const bool fast = pipeline == ctx->device->pipeline_lightning_indexer_cm1;
+    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, indexer_keys);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, (fast ? indexer_cm1_queries : 8));
+    if (fast) {
+        ctx->indexer_fast_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    static const bool trace = getenv("GGML_VK_INDEXER_TRACE") != nullptr;
+    if (trace) {
+        GGML_LOG_INFO("ggml_vulkan: indexer %s %s N=%u P=%u H=%u K=%s q_offset=%zu k_offset=%zu\n",
+                      dst->name, pipeline->name.c_str(), n_tokens, n_kv, n_heads, ggml_type_name(k->type),
+                      ggml_vk_tensor_buffer_offset(ctx, q), ggml_vk_tensor_buffer_offset(ctx, k));
+    }
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
@@ -29360,6 +29412,16 @@ static uint64_t ggml_backend_vk_fa_mr_groups_count(ggml_backend_t backend) {
     return ctx->fa_mr_groups_count.load(std::memory_order_relaxed);
 }
 
+static bool ggml_backend_vk_indexer_fast_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->device->pipeline_lightning_indexer_cm1 != nullptr;
+}
+
+static uint64_t ggml_backend_vk_indexer_fast_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->indexer_fast_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_set_fa_mr_groups(ggml_backend_t backend, bool enabled) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     auto * ctx = (ggml_backend_vk_context *) backend->context;
@@ -29634,6 +29696,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_mr_groups_count") == 0) {
         return (void *) ggml_backend_vk_fa_mr_groups_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_indexer_fast_supported") == 0) {
+        return (void *) ggml_backend_vk_indexer_fast_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_indexer_fast_count") == 0) {
+        return (void *) ggml_backend_vk_indexer_fast_count;
     }
     if (strcmp(name, "ggml_backend_vk_set_fa_mr_groups") == 0) {
         return (void *) ggml_backend_vk_set_fa_mr_groups;
@@ -29936,6 +30004,10 @@ void ggml_vk_test_order_graph(ggml_cgraph * graph, bool hc_act, ggml_backend_gra
     with_cover_test_device([&](const ggml_vk_cover_test_device & d) {
         ggml_vk_graph_optimize_impl(d.backend, graph, params, hc_act);
     });
+}
+
+bool ggml_vk_test_indexer_fast_shape(const ggml_tensor * node) {
+    return ggml_vk_indexer_fast_shape(node);
 }
 #endif
 
