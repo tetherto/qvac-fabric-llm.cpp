@@ -385,30 +385,32 @@ load 0.9-1.0 s, warm-up 5 ms).
 1.25 times the largest value measured over the overlapped memory schedule
 (`test-supertonic-coreml-parity --memory-schedule`: ggml vocoder calls while
 the sidecar is generated, compiled, loaded and warmed in the background) on
-every validated host, rounded up to 1 MiB, with no further envelope margin.
-Hosts: an M2 (macOS 27.2.1, 14 runs) and the M4 Max CI runner (macOS 26.7.2,
-60 runs). Both templates compile the same program with the same weights, so
+every validated host, rounded up to 8 MiB, with no further envelope margin.
+Hosts: an M2 (macOS 27.2.1, 14 runs) and the M4 Max CI runners (macOS 26.7.2,
+321 runs). Both templates compile the same program with the same weights, so
 the load, resident and compiler-reserve charges are taken over both
 templates' runs; the prepare is each template's own.
 
 | Largest measured (MiB) | M2 | M4 Max | charged |
 |---|---:|---:|---:|
-| prepare, `supertonic-vocoder-w64` | 23.3 | 27.0 | 34 |
-| prepare, `supertonic-vocoder-pw2d-w64` | 37.7 | 52.5 | 66 |
-| load and warm-up | 6.1 | 51.5 | 65 |
-| steady state from the load start | 6.5 | 52.0 | 66 (resident) |
-| `ANECompilerService` while loading (absolute) | 297.9 | 788.2 | 986 (reserve) |
+| prepare, `supertonic-vocoder-w64` | 23.3 | 28.6 | 40 |
+| prepare, `supertonic-vocoder-pw2d-w64` | 37.7 | 52.5 | 72 |
+| load and warm-up | 6.1 | 51.5 | 72 |
+| steady state from the load start | 6.5 | 52.8 | 72 (resident) |
+| `ANECompilerService` while loading (absolute) | 297.9 | 788.2 | 992 (reserve) |
 
-Envelope fit charges: 131 MiB for `supertonic-vocoder-w64` (resident 66 +
-its load, 65) and 132 MiB for `supertonic-vocoder-pw2d-w64` (resident 66 +
-its prepare, 66). The requantised template's prepare is larger
-because generation dequantises the q8_0 pointwise weights. On the M2 the
+Envelope fit charges: 144 MiB for each template (resident 72 + its larger
+transient, 72: the load for `supertonic-vocoder-w64`, the prepare and the
+load alike for `supertonic-vocoder-pw2d-w64`). The requantised template's
+prepare is larger because generation dequantises the q8_0 pointwise weights. On the M2 the
 Neural Engine keeps the weights outside the process, so load and steady state
-stay under 7 MiB; some M4 Max runs hold a weight-sized copy in the
-process (32-52 MiB), and the largest set the load and resident charges. `ANECompilerService`
-held 74-244 MiB before every M2 load and 168-622 MiB before every M4 Max load
-(no clean start; on the CI runner it depends on other jobs' compiles), so its growth during the load (at most 53 MiB) would
-understate a cold compile on a clean host; the reserve is 1.25 times its
+stay under 7 MiB; most M4 Max runs hold a weight-sized copy in the
+process (30-52 MiB), and the largest set the load and resident charges. `ANECompilerService`
+held 74-244 MiB before every M2 load; on the M4 Max 8 runs found it clean
+(it grew at most 93.2 MiB in them) and the others 37-622 MiB, depending on
+other jobs' compiles on the CI runner, so its growth during the load (at most
+431.3 MiB there, other jobs' compiles included) does not measure a cold
+compile on a clean host; the reserve is 1.25 times its
 largest absolute size while loading on any validated host (788.2 MiB on the
 M4 Max CI runners), as for the Parler DAC. The CI step "Memory schedule (generated
 Supertonic vocoder, overlapped, this runner)" reruns the schedule on every

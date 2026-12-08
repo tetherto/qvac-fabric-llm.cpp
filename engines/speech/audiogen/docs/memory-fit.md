@@ -69,7 +69,8 @@ The template's constants (`coreml-templates/acestep-vae-t64/template.json`,
 `memory`) are 1.25 times the largest value measured by the overlapped memory
 schedule (`test-acestep-vae-coreml --memory-schedule`, early and late
 completion) on every host in `validated_for` (an M2 on macOS 27.2.1 and the
-CI runner's M4 Max on macOS 26.7.2), so the envelope adds no margin of its own.
+CI runners' M4 Max on macOS 26.7.2), rounded up to 8 MiB, so the envelope adds
+no margin of its own.
 The largest generation and compile came from the M4 Max: 525.8 MiB over the
 footprint just before it began, in a process whose footprint started at
 403 MiB (most M4 Max runs started near 710 MiB and stayed near 240 MiB; the
@@ -79,18 +80,18 @@ run's eviction, 1097.4 MiB over the warmed ggml-only baseline (preparation
 leftovers included, since that is what the transient covers outside the VAE
 decode phase; the load and warm-up alone peaked at 854.4 MiB over the
 footprint just before the load). The M4 Max stayed below those (load 603.4
-and steady 563.4 MiB; at most 797.0 MiB over the baseline after an
-eviction). The charges are a transient of 1372 MiB (the load; the generation
-charge is 658 MiB) and a resident decoder of 1068 MiB, 2440 MiB together,
+and steady 563.8 MiB; at most 802.3 MiB over the baseline after an
+eviction). The charges are a transient of 1376 MiB (the load; the generation
+charge is 664 MiB) and a resident decoder of 1072 MiB, 2448 MiB together,
 while a whole run peaked at 1130.3 MiB (M4 Max) over the ggml baseline: the
 load's plateau is the resident decoder's memory, which the envelope's
 resident + transient form counts twice. A cold Neural Engine compile is
-admitted only while 1465 MiB are free (`ane_compile_reserve_bytes`, 1.25
+admitted only while 1472 MiB are free (`ane_compile_reserve_bytes`, 1.25
 times `ANECompilerService`'s largest absolute size while a load ran,
-1172.0 MiB on the M4 Max. 18 of its runs found the service clean; the others
-held 35-455 MiB of other jobs' compiles before the load, and growth over a
-service that already holds memory understates a cold compile, so the
-absolute size bounds it. On the M2 it never exceeded 466.6 MiB).
+1172.0 MiB on the M4 Max, rounded up to 8 MiB. 86 of its runs found the
+service clean; the others held 35-582 MiB of other jobs' compiles before the
+load, and growth over a service that already holds memory understates a cold
+compile, so the absolute size bounds it. On the M2 it never exceeded 466.6 MiB).
 
 With `coreml.memory_budget_bytes`, a budget that only the ggml projection
 fits resolves `use = off` instead (memory-degrade): `coreml.disabled_reason`

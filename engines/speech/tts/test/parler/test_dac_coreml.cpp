@@ -1393,18 +1393,46 @@ void generated_gates(parler_model & model, const std::string & gguf, const std::
               kept.coreml.disabled_reason + "' with room");
     // Near the free memory with a budget far above it: a margin that leaves
     // room for ggml but not for ggml + Core ML degrades on the free memory,
-    // and the fit stands.
+    // and the fit stands. The margin aims at the middle of that window, half
+    // the Core ML charge from either edge, from the free memory a fresh fit
+    // reads just before the attempt. On a shared host the free memory moves
+    // between two fits, so an attempt whose fit read free memory more than a
+    // quarter of the Core ML charge away from that reading is retried (up to
+    // three attempts); only an attempt that stayed within it judges the
+    // verdict.
     const uint64_t ggml_no_margin = ggml_need - fit.margin_bytes;
-    if (fr.device_free_bytes > ggml_no_margin + fr.coreml.bytes) {
+    const uint64_t drift_limit = fr.coreml.bytes / 4;
+    constexpr int near_free_attempts = 3;
+    bool judged = false;
+    std::string drifts;
+    for (int attempt = 1; attempt <= near_free_attempts && !judged; ++attempt) {
+        const uint64_t free_before = tts_cpp::parler::fit_params(fit).device_free_bytes;
+        if (free_before <= ggml_no_margin + fr.coreml.bytes) {
+            check(false, "free memory too small for the near-free-memory memory-degrade case (" +
+                             std::to_string(free_before) + " bytes free)");
+            judged = true;
+            break;
+        }
         tts_cpp::parler::FitOptions tight = fit;
         tight.coreml.memory_budget_bytes = (int64_t) 1 << 50;
-        tight.margin_bytes = fr.device_free_bytes - ggml_no_margin - fr.coreml.bytes / 2;
+        tight.margin_bytes = free_before - ggml_no_margin - fr.coreml.bytes / 2;
         const tts_cpp::FitResult t = tts_cpp::parler::fit_params(tight);
+        const uint64_t drift = t.device_free_bytes > free_before ? t.device_free_bytes - free_before
+                                                                 : free_before - t.device_free_bytes;
+        if (drift > drift_limit) {
+            drifts += (drifts.empty() ? "" : ", ") + std::to_string(drift);
+            continue;
+        }
+        judged = true;
         check(t.coreml.disabled_reason == "memory" && t.status == tts_cpp::FitStatus::Success &&
                   t.coreml.ggml_only_fits && !t.coreml.fits,
-              "near the free memory, huge budget: '" + t.coreml.disabled_reason + "', " + t.reason);
-    } else {
-        check(false, "free memory too small for the near-free-memory memory-degrade case");
+              "near the free memory, huge budget (attempt " + std::to_string(attempt) + ", free memory moved " +
+                  std::to_string(drift) + " bytes): '" + t.coreml.disabled_reason + "', " + t.reason);
+    }
+    if (!judged) {
+        check(false, "near the free memory, huge budget: the free memory moved by more than " +
+                         std::to_string(drift_limit) + " bytes between the two fits of every attempt (" + drifts +
+                         " bytes)");
     }
 
     tts_cpp::parler::EngineOptions eo;

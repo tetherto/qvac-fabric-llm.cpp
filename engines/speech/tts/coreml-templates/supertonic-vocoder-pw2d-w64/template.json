@@ -108,12 +108,12 @@
   ],
   "memory": {
     "runtime_weight_bytes": 50670336,
-    "workspace_bytes": 17712384,
-    "compile_peak_bytes": 41943040,
-    "ane_compile_reserve_bytes": 1033895936,
+    "workspace_bytes": 24003840,
+    "compile_peak_bytes": 48234496,
+    "ane_compile_reserve_bytes": 1040187392,
     "load_peak_bytes": {
       "cpu_and_ane": null,
-      "all": 68157440,
+      "all": 75497472,
       "cpu_and_gpu": null,
       "cpu_only": null
     },
@@ -133,9 +133,9 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 37,
-      "resident_bytes": 66060288,
-      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts (7 per template on the M2, 30 per template on the M4 Max CI runner), rounded up to 1 MiB, so the envelope's own margin is 1.0. The prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this template's prepare, from the start of generation to the end of the compile (largest 52.5 MiB, an M4 Max CI run; the M2's largest is 37.7 MiB). The two Supertonic vocoder templates compile the same program with the same weights, so load_peak_bytes.all, the resident part and the compiler reserve are taken over both templates' runs: load_peak_bytes.all covers the load and warm-up increment (largest 51.5 MiB, an M4 Max CI run; some M4 Max runs hold a weight-sized copy in the process, 32-52 MiB, while the M2 runs stay under 10 MiB); the resident part (weight.bin's size, twice the I/O and workspace_bytes) covers the steady state from the load start (largest 52.0 MiB, the same run); and ane_compile_reserve_bytes is 1.25 x ANECompilerService's largest absolute size while loading on any validated host (788.2 MiB, on the M4 Max CI runners; the M2's largest is 297.9 MiB). No run found the service clean (it held 74-244 MiB before every M2 load and 168-622 MiB before every M4 Max load, depending on the compiles of other jobs on that Mac), so its growth (at most 53.0 MiB) would understate a cold compile on a clean host, and its absolute size is the conservative basis."
+      "runs": 169,
+      "resident_bytes": 75497472,
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts (7 per template on the M2, 162 for this template on the M4 Max CI runners), rounded up to 8 MiB, so the envelope's own margin is 1.0. The prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this template's prepare, from the start of generation to the end of the compile (largest 52.5 MiB, an M4 Max CI run; the M2's largest is 37.7 MiB). The two Supertonic vocoder templates compile the same program with the same weights, so load_peak_bytes.all, the resident part and the compiler reserve are taken over both templates' runs: load_peak_bytes.all covers the load and warm-up increment (largest 51.5 MiB, an M4 Max CI run; most M4 Max runs hold a weight-sized copy in the process, 30-52 MiB, while the M2 runs stay under 10 MiB); the resident part (weight.bin's size, twice the I/O and workspace_bytes) covers the steady state from the load start (largest 52.8 MiB, an M4 Max CI run); and ane_compile_reserve_bytes is 1.25 x ANECompilerService's largest absolute size while loading on any validated host (788.2 MiB, on the M4 Max CI runners; the M2's largest is 297.9 MiB). Only 8 M4 Max runs found the service clean (it grew at most 93.2 MiB in them); it held 74-244 MiB before every M2 load and 37-622 MiB before the other M4 Max loads, depending on the compiles of other jobs on that Mac, so its growth there (at most 431.3 MiB, other jobs' compiles included) does not measure a cold compile on a clean host, and its absolute size is the conservative basis."
     }
   },
   "generation_peak_bytes": 18874368
