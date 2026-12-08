@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -40,6 +41,26 @@ int post_group(ggml_tensor * const * nodes, int i, int n) {
 }
 
 using order_fn = decltype(&ggml_vk_test_order_graph);
+using dep_set = std::set<std::pair<const ggml_tensor *, const ggml_tensor *>>;
+
+// A fused trio's MUL may be placed over a dead HC_POST input: each input must stay allocated until the MUL.
+int unpinned_trios(int kv, ggml_tensor * const * nodes, int n, const dep_set & deps) {
+    int missing = 0;
+    for (int i = 0; i < n; ++i) {
+        if (post_group(nodes, i, n) != 3) {
+            continue;
+        }
+        for (int s = 0; s < 3; ++s) {
+            const ggml_tensor * t = nodes[i]->src[s];
+            if (!deps.count({ t->view_src ? t->view_src : t, nodes[i + 2] })) {
+                ++missing;
+                std::fprintf(stderr, "kv=%d HC_POST '%s' input %d not kept until its MUL\n", kv, ggml_get_name(nodes[i]), s);
+                break;
+            }
+        }
+    }
+    return missing;
+}
 
 // Ignore only the branch nodes pulled to each SCALE. Keep the SCALE anchors in the comparison.
 bool same_remaining_order(int kv, const std::vector<ggml_tensor *> & off, ggml_tensor * const * on,
@@ -66,11 +87,16 @@ int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
     const int n = ggml_graph_n_nodes(graph);
     ggml_tensor ** nodes = ggml_graph_nodes(graph);
     const std::vector<ggml_tensor *> original(nodes, nodes + n);
-    ggml_backend_graph_optimize_params params { [](void *, ggml_tensor *, ggml_tensor *) {}, nullptr };
+    dep_set deps;
+    ggml_backend_graph_optimize_params params { [](void * deps, ggml_tensor * t, ggml_tensor * until) {
+        static_cast<dep_set *>(deps)->emplace(t, until);
+    }, &deps };
     order(graph, false, &params);
     const std::vector<ggml_tensor *> off(nodes, nodes + n);
     std::copy(original.begin(), original.end(), nodes);
+    deps.clear();
     order(graph, true, &params);
+    const int unpinned = unpinned_trios(kv, nodes, n, deps);
 
     // Compare tensor identities, not label totals. A newly contiguous trio cannot make up for a lost one.
     std::unordered_map<const ggml_tensor *, int> pos;
@@ -131,9 +157,9 @@ int compare_orders(ggml_cgraph * graph, int kv, order_fn order) {
     const bool stable = same_remaining_order(kv, off, nodes, moved);
     std::copy(original.begin(), original.end(), nodes);
     // A truncated or unfused fixture must not pass the differential check vacuously.
-    const bool ok = trios >= 78 && lost == 0 && packed == 79 && mixers == packed && stable;
-    std::fprintf(stderr, "kv=%d nodes=%d off pairs=%d trios(off/on)=%d/%d lost=%d HC_ACT packed=%d/%d stable=%d: %s\n",
-            kv, n, pairs, trios, on_trios, lost, packed, mixers, int(stable), ok ? "PASS" : "FAIL");
+    const bool ok = trios >= 78 && lost == 0 && unpinned == 0 && packed == 79 && mixers == packed && stable;
+    std::fprintf(stderr, "kv=%d nodes=%d off pairs=%d trios(off/on)=%d/%d lost=%d unpinned=%d HC_ACT packed=%d/%d stable=%d: %s\n",
+            kv, n, pairs, trios, on_trios, lost, unpinned, packed, mixers, int(stable), ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 } // namespace

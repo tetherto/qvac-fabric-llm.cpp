@@ -24225,6 +24225,21 @@ static void ggml_vk_sigmoid_gated_norm_add_alloc_deps(ggml_cgraph * graph, const
     }
 }
 
+// HC_POST_RMS_NORM_MUL workgroups read all of the HC_POST inputs while others write the MUL: keep them until the MUL.
+static void ggml_vk_hc_post_rms_norm_add_alloc_deps(ggml_cgraph * graph, const ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i + 2 < graph->n_nodes; ++i) {
+        ggml_tensor * hc  = graph->nodes[i];
+        ggml_tensor * mul = graph->nodes[i + 2];
+        if (!ggml_vk_hc_post_rms_norm_pair_ok(graph, i) || mul->op != GGML_OP_MUL ||
+            (mul->src[0] != graph->nodes[i + 1] && mul->src[1] != graph->nodes[i + 1])) {
+            continue;
+        }
+        for (ggml_tensor * t : { hc->src[0], hc->src[1], hc->src[2] }) {
+            params->add_alloc_dep(params->user_data, t->view_src ? t->view_src : t, mul);
+        }
+    }
+}
+
 // FA_BIAS_FOLD reads the table MUL_MAT's inputs at the attention: keep them allocated until then
 static void ggml_vk_fa_bias_fold_add_alloc_deps(const ggml_backend_vk_context * ctx, ggml_cgraph * graph,
                                                 const ggml_backend_graph_optimize_params * params) {
@@ -26586,6 +26601,9 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
         std::copy(new_order.begin(), new_order.end(), graph->nodes);
     }
 
+    if (!ctx->device->disable_fusion && params && params->add_alloc_dep) {
+        ggml_vk_hc_post_rms_norm_add_alloc_deps(graph, params);
+    }
     // direct GDN conv: x and the state are read at the conv, after the concat that names them, and while the
     // SiLU output is written; keep them allocated through the SiLU (the runtime match re-checks the addresses)
     if (ggml_vk_ssm_conv_direct_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
