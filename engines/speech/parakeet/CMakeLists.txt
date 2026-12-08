@@ -480,7 +480,8 @@ if (PARAKEET_BUILD_LIBRARY)
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f358
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f745
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f1125
-        ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/sortformer-diar-f410)
+        ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/sortformer-diar-f410
+        ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-eou-120m-f1301)
     qvac_coreml_add_to(qvac-parakeet NAMESPACE ${PARAKEET_COREML_RUNTIME_NS} PREFIX PARAKEET ENABLE ${PARAKEET_COREML}
                        TEMPLATES ${PARAKEET_COREML_TEMPLATE_DIRS})
 
@@ -677,6 +678,43 @@ if (PARAKEET_BUILD_TESTS)
                     ${_qvp_sf_match_args})
         set_tests_properties(test-sortformer-diarizer-template-match PROPERTIES
             LABELS "unit;coreml-runtime" TIMEOUT 300)
+    endif()
+
+    # GGUFs whose encoder the device tests generate (no bundle beside them):
+    # `<family>=<gguf>` entries. This library has an encoder template for one
+    # family, `eou` (EOU 120M at its stream window).
+    set(PARAKEET_TEST_GENERATED_ENCODER_GGUFS "" CACHE STRING
+        "Semicolon-separated <family>=<gguf> entries, each GGUF with no encoder bundle beside it (generated Core ML encoders; families: eou)")
+    set(_qvp_gen_eou_gguf "")
+    foreach (_qvp_gen_entry IN LISTS PARAKEET_TEST_GENERATED_ENCODER_GGUFS)
+        if (NOT _qvp_gen_entry MATCHES "^([a-z][a-z0-9_]*)=(.+)$")
+            message(FATAL_ERROR "PARAKEET_TEST_GENERATED_ENCODER_GGUFS: '${_qvp_gen_entry}' is not "
+                                "<family>=<gguf> with a lower-case identifier as the family")
+        endif()
+        if (NOT CMAKE_MATCH_1 STREQUAL "eou")
+            message(FATAL_ERROR "PARAKEET_TEST_GENERATED_ENCODER_GGUFS: no encoder template for family "
+                                "'${CMAKE_MATCH_1}' (this library has one for: eou)")
+        endif()
+        set(_qvp_gen_eou_gguf "${CMAKE_MATCH_2}")
+    endforeach()
+
+    # The EOU encoder template matches the GGUFs its traced graph computes
+    # (the reference geometry, mixed q8_0 / q4_0 matrices, the registry's
+    # recorded subsampling_freq_bins) and refuses another model type, layer
+    # count or a GGUF holding an optional encoder bias the graph has not; its
+    # matrix sources accept every block type ggml reads. With the staged EOU
+    # GGUF, that file matches. No skip path.
+    if (TARGET qvac-coreml-tool AND Python3_Interpreter_FOUND)
+        set(_qvp_eou_match_args --tool $<TARGET_FILE:qvac-coreml-tool>
+            --template-dir "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-eou-120m-f1301")
+        if (_qvp_gen_eou_gguf)
+            list(APPEND _qvp_eou_match_args --gguf "${_qvp_gen_eou_gguf}")
+        endif()
+        add_test(NAME test-parakeet-eou-encoder-template-match
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_eou_encoder_template_match.py"
+                    ${_qvp_eou_match_args})
+        set_tests_properties(test-parakeet-eou-encoder-template-match PROPERTIES
+            LABELS "unit;coreml-runtime" TIMEOUT 600)
     endif()
 
     # Helper: register a built test target with CTest. Same shape as
@@ -2472,6 +2510,65 @@ if (PARAKEET_BUILD_TESTS)
             EXE      test-transcribe-coreml-parity
             ARGS     "${_qvp_indic_f16_gguf}" "${_qvp_hi_wav}" "hi"
             REQUIRES "${_qvp_indic_f16_gguf}" "${_qvp_hi_wav}" "${_qvp_indic_coreml}")
+
+        # The stream-window gate for an encoder whose capacity is the live
+        # stream window (EOU): a StreamSession at the default options runs
+        # every full window on Core ML, with the tokens of a ggml session and
+        # its end-of-utterance boundaries at the same chunks (one may differ);
+        # with a reference transcript, its word error rate is within 0.1 of
+        # ggml's.
+        add_executable(test-parakeet-coreml-stream-window-gate test/test_coreml_stream_window_gate.cpp)
+        target_link_libraries(test-parakeet-coreml-stream-window-gate PRIVATE qvac-parakeet)
+        target_include_directories(test-parakeet-coreml-stream-window-gate PRIVATE include src
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+        parakeet_apply_ccache(test-parakeet-coreml-stream-window-gate)
+
+        # The EOU encoder generated from the GGUF alone (the `eou` entry of
+        # PARAKEET_TEST_GENERATED_ENCODER_GGUFS). Each gate starts from its own
+        # empty cache and fails unless the encoder stage was generated into it:
+        #   - the stream-window gate on the 160 s sample;
+        #   - the same gate on the pinned WER clip (jfk.wav) played three times
+        #     with its reference transcript three times;
+        #   - fit: the generated encoder's charge through fit_params, fit-stable
+        #     with an empty and a full cache and with fresh and stale hints, and
+        #     the memory-degrade of an Engine near the budget.
+        if (PARAKEET_COREML AND _qvp_gen_eou_gguf)
+            set(_qvp_gen_cache_root "${CMAKE_CURRENT_BINARY_DIR}/coreml-generated-encoder-cache")
+            set(_qvp_gen_eou_template parakeet-eou-120m-f1301)
+            foreach (_qvp_gate stream wer)
+                set(_qvp_gate_cache "${_qvp_gen_cache_root}/eou-${_qvp_gate}")
+                if (_qvp_gate STREQUAL "stream")
+                    set(_qvp_gate_name test-parakeet-coreml-stream-window-gate-generated-eou)
+                    set(_qvp_gate_args "${CMAKE_CURRENT_SOURCE_DIR}/test/samples/abcba.wav" 60)
+                else()
+                    set(_qvp_gate_name test-parakeet-coreml-stream-wer-generated-eou)
+                    set(_qvp_gate_args "${CMAKE_CURRENT_SOURCE_DIR}/test/samples/jfk.wav" 30 --tile 3
+                        --reference "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/whisper.cpp/tests/parakeet-expected-jfk-output.txt")
+                endif()
+                add_test(NAME ${_qvp_gate_name}
+                    COMMAND ${CMAKE_COMMAND} "-DEMPTY_DIR=${_qvp_gate_cache}" "-DEMPTY_ROOT=${_qvp_gen_cache_root}"
+                            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/run-with-empty-dir.cmake" --
+                            $<TARGET_FILE:test-parakeet-coreml-stream-window-gate> "${_qvp_gen_eou_gguf}"
+                            ${_qvp_gate_args} --require-generated ${_qvp_gen_eou_template})
+                set_tests_properties(${_qvp_gate_name} PROPERTIES
+                    LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400
+                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gate_cache}")
+            endforeach()
+
+            add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
+            target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
+            target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
+                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+            # The expected charge is recomputed from the embedded template's memory section.
+            target_compile_definitions(test-fit-coreml-generated-encoder PRIVATE
+                PARAKEET_TEST_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
+            parakeet_apply_ccache(test-fit-coreml-generated-encoder)
+            add_test(NAME test-fit-coreml-generated-eou-encoder
+                COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_eou_gguf}"
+                        "${_qvp_gen_cache_root}/eou-fit" ${_qvp_gen_eou_template})
+            set_tests_properties(test-fit-coreml-generated-eou-encoder PROPERTIES
+                LABELS "fixture;coreml;coreml-generated" TIMEOUT 1800)
+        endif()
 
         add_executable(test-diarize-coreml-short-parity
             test/test_diarize_coreml_short_parity.cpp)

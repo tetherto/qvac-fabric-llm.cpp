@@ -108,9 +108,9 @@ class CheckerTest(unittest.TestCase):
                          (30 * MIB, 30 * MIB, 300 * MIB, RESIDENT))
 
     def test_sortformer_prepare_charge_covers_recorded_ci_peaks(self):
-        # M4 Max CI, macOS 26.7.2: the two largest (2026-11-23) and both
-        # overlapped runs recorded on 2026-11-25.
-        recorded_prepare_peaks = (106365336, 104481032, 101990880, 98582960)
+        # M4 Max CI, macOS 26.7.2: the largest (2026-12-03), the two largest
+        # of 2026-11-23 and both overlapped runs recorded on 2026-11-25.
+        recorded_prepare_peaks = (108020168, 106365336, 104481032, 101990880, 98582960)
         measured_template = json.loads(SORTFORMER_TEMPLATE.read_text())
         margin = checker.margin_of(measured_template)
         self.assertEqual(margin, 1.25)
@@ -348,6 +348,50 @@ class CheckerTest(unittest.TestCase):
         del r["coreml_passes_by_capacity"]
         self.assertFails(r, "no coreml_passes_by_capacity")
 
+    def test_an_encoder_stage_counts_passes_by_its_input_frames(self):
+        # An encoder template has one stage, "encoder", whose capacity is the
+        # frames of its first input (here 256, from template()).
+        self.templates = [template("encoder")]
+        r = run_report()
+        r["segments"] = [dict(s, stage="encoder") for s in r["segments"] if s["stage"] == "diarizer-358"]
+        r["status"]["stages"] = [{"stage": "encoder", "compute_units": "cpu_and_ane", "state": "ready"}]
+        r["coreml_passes_by_capacity"] = {"256": 3}
+        r["first_coreml_pass"] = {"t0": 9.0, "t1": 9.1, "before": 105 * MIB, "peak": 115 * MIB,
+                                  "increment": 10 * MIB}
+        rc, out = self.check(r)
+        self.assertEqual(rc, 0, out)
+        r["coreml_passes_by_capacity"] = {"358": 3}
+        self.assertFails(r, "encoder served no Core ML pass after every capacity was ready")
+
+    def encoder_report(self, first_increment):
+        self.templates = [template("encoder")]
+        r = run_report()
+        r["segments"] = [dict(s, stage="encoder") for s in r["segments"] if s["stage"] == "diarizer-358"]
+        r["status"]["stages"] = [{"stage": "encoder", "compute_units": "cpu_and_ane", "state": "ready"}]
+        r["coreml_passes_by_capacity"] = {"256": 3}
+        if first_increment is not None:
+            r["first_coreml_pass"] = {"t0": 9.0, "t1": 9.1, "before": 105 * MIB,
+                                      "peak": 105 * MIB + first_increment, "increment": first_increment}
+        return r
+
+    def test_an_encoder_first_prediction_is_held_to_the_load_charge(self):
+        # The encoder's load has no warm-up: its first Core ML prediction is
+        # measured on its own and held to load_peak_bytes (30 MiB) with the
+        # 1.25 margin, as a warm-up in the load phase would be.
+        rc, out = self.check(self.encoder_report(24 * MIB))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("| 24.0 |", out)
+        self.assertIn("first encoder prediction 24.0 MiB", out)
+        self.assertFails(self.encoder_report(25 * MIB), "encoder first Core ML prediction +25.0 MiB")
+
+    def test_an_encoder_report_without_its_first_prediction_fails(self):
+        self.assertFails(self.encoder_report(None), "no first_coreml_pass")
+
+    def test_diarizer_reports_need_no_first_prediction(self):
+        rc, out = self.check(run_report())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("first_coreml_pass", out)
+
     def test_a_compile_without_a_generate_before_it_fails(self):
         r = run_report()
         # A compile of 358 before its generate (a +512 MiB peak the prepare would not see).
@@ -371,6 +415,24 @@ class CheckerTest(unittest.TestCase):
         for s in r["segments"]:
             if s["phase"] == "load":
                 s["ane_compiler_before"] = s["ane_compiler_peak"] - 20 * MIB
+        self.assertFails(r, "below the 64.0 MiB of a cold run")
+
+    def test_a_small_compile_under_all_is_not_a_warm_run(self):
+        # Under all Core ML may compile only part of the program for the Neural
+        # Engine: a cold run can grow the compiler by a few MiB.
+        self.templates = [template(s, load_peak_bytes={"cpu_and_ane": None, "all": 30 * MIB, "cpu_and_gpu": None,
+                                                        "cpu_only": None}) for s in STAGES]
+        r = run_report()
+        r["ane_compiler_before_loads"] = 495 * MIB  # growth 5 MiB
+        for s in r["segments"]:
+            if s["phase"] == "load":
+                s["ane_compiler_before"] = s["ane_compiler_peak"] - 5 * MIB
+        r["status"]["stages"] = [{"stage": s, "compute_units": "all", "state": "ready"} for s in STAGES]
+        rc, out = self.check(r)
+        self.assertEqual(rc, 0, out)
+        # The same growth with one stage on cpu_and_ane is a warm run.
+        r["status"]["stages"][0]["compute_units"] = "cpu_and_ane"
+        self.templates[0] = template(STAGES[0])
         self.assertFails(r, "below the 64.0 MiB of a cold run")
 
     def test_a_run_without_a_ggml_pass_during_a_prepare_fails(self):

@@ -618,6 +618,136 @@ then local to each overlapping window. The stitched result should therefore be
 treated as close to, rather than bit-identical with, a single full-length encode;
 validate accuracy on representative long recordings before production use.
 
+### Generated encoders
+
+With no `<model>-encoder.mlmodelc` beside the GGUF, the encoder slot of an
+EOU model probes the library's encoder templates against the GGUF. A matching
+template gives the slot route
+`generate`: the runtime writes the bundle's weights from the GGUF's tensors
+(dequantised by ggml, cast to fp16), compiles it on the device and publishes
+it in `cache_dir`, in the background, as for the
+[generated diarizers](#generated-diarizers). A GGUF that no template matches
+reports `no_template`; a bundle beside the GGUF always wins. `parakeet-fit-params`
+charges a generated encoder its template's memory envelope in the Core
+ML-inclusive verdict and reports `encoder_route: "generate"`; the route never
+reads the cache, so fit is the same before and after generation.
+
+The library embeds one encoder template, so only the EOU encoder is generated
+today; the encoder of an offline CTC, RNN-T or TDT GGUF is not probed, keeps
+the status it had before generation (`absent` with no bundle beside it) and
+runs on ggml. On an M2 (macOS 27.2.1) the
+fixed-window Neural Engine export of TDT 0.6B v3 at fp16 (1501 mel frames,
+1.1 GB of weights) places none of its 1489 operations on the Neural Engine
+with `cpu_and_ane` and all of them on the GPU with `all`, while the same graph
+cut to 12 or 6 layers places every operation on the Neural Engine. The larger
+families (TDT 0.6B and 1.1B, CTC and IndicConformer, Unified, Mosaic) need
+compressed weights, such as the 6-bit grouped-channel palettized weights of
+the exports above and of the
+[Neural Engine fixed-window export](#neural-engine-fixed-window-encoder-and-tdt-decoder-sidecars),
+before they are generated.
+
+The EOU template, `parakeet-eou-120m-f1301`, is made from
+`export-encoder-coreml.py --n-mel-frames 1301 --precision fp16` (the EOU
+exact-shape export, without palettization):
+
+- its capacity is the default EOU stream window, 10 s left context, 1 s chunk
+  and 2 s lookahead, 208000 samples, so 1 + 208000 / 160 = 1301 mel frames;
+  every steady-state streaming window has exactly that shape, and EOU never
+  pads, so other lengths (a batch call, the first windows of a stream before
+  the left context fills, the final flush) run on ggml. The preprocessor
+  masks a window's last mel frame to zero (NeMo's length is 208000 / 160 =
+  1300 frames), and the window still runs on Core ML as a full exact-shape
+  call: the first causal subsampling stage has `n / 2 + 1` outputs, output
+  `j` reading frames `2j - 2` to `2j`, so the 1300-frame valid prefix ggml
+  subsamples and the 1301-frame window Core ML reads give the same 651
+  outputs (the one extra frame Core ML reads is the zeroed one, where ggml
+  reads its causal zero padding), and every later stage sees the same input.
+  A window with fewer valid frames is a padded call and runs on ggml: 1299
+  valid frames give the same final 164 encoder frames but 650 first-stage
+  outputs against Core ML's 651;
+- most weights are the GGUF tensor cast to fp16; the graph has no linear or
+  convolution biases in its layers (the compiler folded the zero biases of
+  the bias-free export into shared `zeros` constants), so a GGUF that holds
+  one of those optional biases (`ff1`/`ff2` linear, `attn.q`/`k`/`v`/`qkv`/`out`,
+  `conv.pw1`/`dw`/`pw2`), which the ggml encoder would add, gets
+  `no_template` (`match.absent_tensors`) and keeps its encoder on ggml;
+- the relative positional table over `pos_emb_max_len` (sin and cos of
+  position x frequency, 9999 x 256 each) is computed by the recipe (`sin`,
+  `cos`, `exp`) instead of being stored as the exporter's literal, which would
+  add 9.8 MiB of fp16 data to the template; the chunked attention mask of the
+  window is a literal. The computed table is not bit-identical to the
+  exporter's (torch's float32 `sin` and `cos`): on the registry f16 GGUF, 512
+  of the 2,559,744 sine entries and 532 of the cosine entries differ, each by
+  one fp16 step (at most 4.9e-4 absolute; at most 0.10 % and 0.23 % relative
+  where the entry is 0.01 or more), so the template gates compare those two
+  blobs with the `ulp` tolerance. The computed entries are the closer ones to
+  float64 `sin` and `cos` of the same float32 arguments in 1,002 of those
+  1,044 entries (largest error 2.44e-4 against the exporter's 2.61e-4). On
+  seven 13 s windows of the 160 s sample, the generated bundle's encoder
+  output differs from the exporter bundle's by 2.7e-4 to 4.1e-4 on average
+  (largest 0.21 on values up to 9.9, per-frame cosine at least 0.9995), about
+  a tenth of the exporter bundle's own difference between `cpu_only` and
+  `all` (3.1e-3 to 4.2e-3 on average, largest 1.14). Both bundles give the same
+  tokens and end-of-utterance chunks on the 160 s sample and on the tiled WER
+  clip;
+- matrices may be f32, f16, bf16, the legacy and K-quant block types, or any
+  of the nine IQ types (`iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`,
+  `iq3_xxs`, `iq3_s`, `iq4_nl`, `iq4_xs`), each read through ggml's
+  dequantisation (`to_float`); norms are f32.
+
+Its default compute units are `all`: on an M2 (macOS 27.2.1) the exporter's
+fp16 bundle predicts one window in 25 ms warm with `all` (the Neural Engine
+plus a few GPU operations), 39 ms with `cpu_and_gpu`, and 91 ms with
+`cpu_and_ane`, where the attention-mask additions and casts fall back to the
+CPU in every layer.
+
+Its memory envelope is validated for `all` (`memory.validated_for`) on an M2
+(macOS 27.2.1) and an M4 Max (macOS 26.7.2, the CI macOS runner); other
+compute units report `unsupported(unvalidated_units)` and keep the encoder on
+ggml. Each constant is 1.25 x the largest value of the overlapped schedule
+(`diarizer-coreml-memory` on the EOU GGUF: encoder passes over one window
+while the encoder is generated, compiled, loaded and warmed in the background)
+over every run on both hosts, rounded up to 8 MiB, so the envelope's own
+margin is 1.0. The encoder has no warm-up prediction at load: its slot is
+ready once the model is open, and its first prediction runs on the first full
+window. The schedule therefore reports the load alone and the first Core ML
+pass separately, and the checker holds that first prediction to the same load
+charge. The M4 Max sets every constant: there the settled footprint
+grew by up to 314 MiB, in most runs more than the fp16 `weight.bin` (229 MiB),
+and on the M2 by at most 63 MiB. Under `all` the M4 Max's compiler grew by 5
+to 427 MiB in cold runs, so the schedule checker's cold-run floor (64 MiB)
+applies only to runs with a `cpu_and_ane` stage. The 427.4 MiB, which raised
+the compiler reserve from 288 to 536 MiB, came from one load on the CI M4 Max
+in a run that started dirty: the service already held 183 MiB when the load
+began, so a cold compile on a clean host may grow it further.
+
+| Host | Runs | Prepare (MiB, charged 96) | Load (MiB, charged 424) | Resident step (MiB, charged 400) | ANECompilerService growth (MiB, reserve 536) | Peak increment (MiB, fit 824) |
+|---|---:|---:|---:|---:|---:|---:|
+| Apple M2, macOS 27.2.1 | 3 | 67.9 | 77.3 | 63.0 | 215.6 | 77.0 |
+| Apple M4 Max, macOS 26.7.2 | 20 | 72.1 | 337.5 | 313.7 | 427.4 | 313.7 |
+
+The CI macOS runner runs the same schedule on every change and fails when a
+measurement times 1.25 exceeds a constant. Three further cold runs on the M2
+that also measured the first prediction gave first-prediction increments of
+47.2 to 47.4 MiB (charged 424), loads of 75.2 to 77.8 MiB, prepares up to
+70.3 MiB and peak increments up to 79.6 MiB, all within the constants. On the
+M4 Max the CI runs that measured it gave first-prediction increments of 56.7
+to 62.9 MiB.
+
+`test-parakeet-coreml-stream-window-gate` streams a 160 s clip at the default
+options and checks that every full window ran on the generated encoder, with
+the tokens of a ggml stream and its end-of-utterance boundaries on the same
+chunks as ggml's, at most one differing (ggml alone differs by one boundary
+on that clip between the q8_0 and f16 GGUFs). On the M2 the generated encoder
+ran all 148 full windows with the ggml tokens from both GGUFs. The same gate
+plays the pinned WER clip (`jfk.wav`) three times against its reference
+transcript and holds the Core ML word error rate within 0.1 of ggml's (see
+[the test guide](testing.md#generated-core-ml-encoder)).
+
+A registry or hand-exported EOU bundle beside the GGUF outranks generation.
+The `jfk.wav` export example above makes a 1101-frame bundle, which serves no
+default streaming window; remove it to use the generated encoder.
+
 ## Neural Engine fixed-window encoder and TDT decoder sidecars
 
 Full TranscribePsy EU additionally needs separate English/adapted encoders and a
@@ -1005,28 +1135,28 @@ ggml-only run of the same passes:
 | Host | Runs | Peak increment | Prepare | Load and warm | Resident step | `ANECompilerService` growth |
 |---|---:|---:|---:|---:|---:|---:|
 | M2, macOS 27.2.1 | 22 | 62.5-108.9 MiB | 72.8-82.5 MiB | 36.5-90.3 MiB | 0.0-108.9 MiB | 252.1-674.2 MiB |
-| M4 Max, macOS 26.7.2 (CI) | 248 | 49.7-106.8 MiB | 63.1-101.4 MiB | 31.0-93.2 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
+| M4 Max, macOS 26.7.2 (CI) | 330 | 49.7-106.8 MiB | 63.1-103.0 MiB | 31.0-96.3 MiB | 0.0-105.0 MiB | 100.5-988.8 MiB |
 
-The M4 Max row is every CI run of the current tool (248 runs). Each constant
-is 1.25 times the largest value over the 270 runs, rounded up to 1 MiB:
+The M4 Max row is every CI run of the current tool (330 runs). Each constant
+is 1.25 times the largest value over the 352 runs, rounded up to 1 MiB:
 
 | Constant | Largest measured | Recorded |
 |---|---:|---:|
-| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 101.4 MiB (M4 Max) | 127 MiB |
-| `load_peak_bytes.cpu_and_ane` | 93.2 MiB (M4 Max) | 117 MiB |
+| prepare: `generation_peak_bytes` (8 MiB) + 8 MiB + `compile_peak_bytes` | 103.0 MiB (M4 Max) | 129 MiB |
+| `load_peak_bytes.cpu_and_ane` | 96.3 MiB (M4 Max) | 121 MiB |
 | resident part: `runtime_weight_bytes` + 2 x I/O (`workspace_bytes` 0) | 108.9 MiB (M2) | 137 MiB |
 | `ane_compile_reserve_bytes` | 988.8 MiB (M4 Max) | 1237 MiB |
 
-The largest preparation increment, 106,365,336 bytes, came from a
-[2026-11-23 CI run](https://github.com/tetherto/qvac-fabric-speech.cpp/actions/runs/45190140829).
-Its 1.25 margin requires 127 MiB after rounding; the checker and its safety
+The largest preparation increment, 108,020,168 bytes, came from a
+2026-12-03 CI run.
+Its 1.25 margin requires 129 MiB after rounding; the checker and its safety
 margin are unchanged.
 
-Fit charges the capacity 137 + 127 = 264 MiB, against a largest measured
+Fit charges the capacity 137 + 129 = 266 MiB, against a largest measured
 peak increment of 108.9 MiB. As with Nemotron, a load sometimes stays mostly
-resident: in 3 of 22 runs on the M2 and 10 of 248 on the M4 Max the load
-grew the footprint by 83-93 MiB and the step to the settled footprint was
-96-109 MiB. The
+resident: in 3 of 22 runs on the M2 and 20 of 330 on the M4 Max the load
+grew the footprint by 83-96 MiB and the step to the settled footprint was
+89-109 MiB. The
 schedule checker accepts only runs from the current tool, which report no
 sampler errors, a compile segment, an `ANECompilerService` sample during the
 load and the passes that overlapped the background work. Runs recorded before

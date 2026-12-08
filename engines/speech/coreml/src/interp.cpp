@@ -896,17 +896,20 @@ private:
                 }
             });
         }
-        if (op == "exp") {
-            // round_to_dtype(libm exp in f64).
+        if (op == "exp" || op == "sin" || op == "cos") {
+            // round_to_dtype(libm in f64), element-wise.
+            double (*fn)(double) = op == "exp"   ? static_cast<double (*)(double)>(std::exp)
+                                   : op == "sin" ? static_cast<double (*)(double)>(std::sin)
+                                                 : static_cast<double (*)(double)>(std::cos);
             V x = eval(*e.args[0]);
             V o = fresh();
             if (x->dt == DType::weak) {
-                o->weak = std::exp(x->weak);
+                o->weak = fn(x->weak);
                 return o;
             }
             o->alloc(x->dt, x->shape);
-            for (size_t i = 0; i < x->f.size(); ++i) o->f[i] = static_cast<float>(std::exp(static_cast<double>(x->f[i])));
-            for (size_t i = 0; i < x->g.size(); ++i) o->g[i] = std::exp(x->g[i]);
+            for (size_t i = 0; i < x->f.size(); ++i) o->f[i] = static_cast<float>(fn(static_cast<double>(x->f[i])));
+            for (size_t i = 0; i < x->g.size(); ++i) o->g[i] = fn(x->g[i]);
             return o;
         }
         if (op == "l2norm") {
