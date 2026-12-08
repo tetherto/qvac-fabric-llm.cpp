@@ -885,14 +885,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+    // mean over the members, then the norm; kpool is small, so summing slices beats a transpose plus sum_rows.
+    // the norm takes the sum: rms_norm(x/k, eps) = rms_norm(x, k^2*eps), so the mean needs no scale of its own
     ggml_tensor * pooled_new = nullptr;
     for (int64_t i = 0; i < kpool; ++i) {
         ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : slice;
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+    if (kpool == 1) {
+        pooled_new = ggml_cont(ctx0, pooled_new);
+    }
+    pooled_new = ggml_rms_norm(ctx0, pooled_new, hparams.f_norm_rms_eps*(float) (kpool*kpool));
+    pooled_new = ggml_mul(ctx0, pooled_new, model.layers[il].index_k_norm);
+    cb(pooled_new, "norm", il);
 
     pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
     pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
