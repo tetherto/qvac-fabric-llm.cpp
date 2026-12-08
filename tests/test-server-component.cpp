@@ -2,6 +2,7 @@
 
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
+#include "../tools/server/server-context.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <regex>
 #include <string>
 #include <thread>
@@ -982,7 +984,208 @@ static void test_server_queue_yield(testing & t) {
     });
 }
 
+static server_slot_stats run_copy_request(server_context & ctx, const llama_tokens & prompt, const llama_tokens & expected,
+        const common_params_sampling & sampling, int slot, bool truncated) {
+    auto reader = ctx.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.id_slot = slot;
+    task.tokens = server_tokens(prompt, false);
+    task.params.cache_prompt = false;
+    task.params.return_tokens = true;
+    task.params.n_predict = (int32_t) expected.size() + (truncated ? 1 : 0);
+    task.params.sampling = sampling;
+    reader.post_task(std::move(task));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto res = reader.next([&] { return std::chrono::steady_clock::now() > deadline; });
+    const auto * result = dynamic_cast<const server_task_result_cmpl_final *>(res.get());
+    GGML_ASSERT(result && result->id_slot == slot && result->tokens == expected);
+    GGML_ASSERT(result->stop == STOP_TYPE_LIMIT && result->truncated == truncated);
+    return result->stats;
+}
+
+static void check_copy_request(server_context & ctx, const llama_tokens & prompt, const llama_tokens & expected,
+        const common_params_sampling & sampling, size_t drafted, size_t accepted, int slot = 0, bool truncated = false) {
+    const auto stats = run_copy_request(ctx, prompt, expected, sampling, slot, truncated);
+    GGML_ASSERT(stats.n_draft_tokens == drafted && stats.n_draft_accepted == accepted);
+}
+
+static server_slot_stats run_auto_miss(common_params params, bool with_copy, std::vector<int32_t> & observed_rows) {
+    if (with_copy) {
+        params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
+    }
+    // Replay timestamp inputs only. The server chooses k, drafts, verifies and updates the controller.
+    int64_t base = 0;
+    server_context ctx([&](server_spec_time_point point, int32_t rows) -> int64_t {
+        const int64_t lookup_us = with_copy && observed_rows.size() >= 2 ? 4000 : 0;
+        switch (point) {
+            case server_spec_time_point::step_begin:   return base;
+            case server_spec_time_point::lookup_begin: return base + 100;
+            case server_spec_time_point::lookup_end:   return base + 100 + lookup_us;
+            case server_spec_time_point::step_end:
+                observed_rows.push_back(rows);
+                return base += 1000 + lookup_us;
+        }
+        GGML_ABORT("unknown timestamp");
+    });
+    GGML_ASSERT(ctx.load_model(params));
+    common_params_sampling sampling;
+    sampling.temp = 0.0f;
+    sampling.logit_bias = {{8, 1000.0f}};
+    llama_tokens prompt(32, 7);
+    std::fill_n(prompt.begin() + 8, 4, 8); // ordinary unigram hits; never a 12-token copy match
+    std::thread loop([&] { ctx.start_loop(); });
+    const auto stats = run_copy_request(ctx, prompt, llama_tokens(17, 8), sampling, 0, false);
+    ctx.terminate();
+    loop.join();
+    fprintf(stderr, "auto-miss %s timed target rows:", with_copy ? "B" : "A");
+    for (int32_t rows : observed_rows) {
+        fprintf(stderr, " %d", rows);
+    }
+    fprintf(stderr, "\n");
+    return stats;
+}
+
+static void test_prompt_copy_server(const std::string & which, const char * model) {
+    constexpr int prompt_length = 72;
+    constexpr int match = 12;
+    constexpr int draft = 7;
+    constexpr int context_generated = 18;
+    common_params params;
+    params.model.path = model;
+    params.n_parallel = which == "slots" ? 2 : 1;
+    params.n_ctx = params.n_parallel * 256;
+    params.n_batch = params.n_ubatch = 128;
+    params.n_gpu_layers = 0;
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 2;
+    params.ctx_shift = false;
+    if (which == "auto-miss") {
+        params.speculative.draft.n_auto = true;
+        params.speculative.ngram_simple.size_n = 1;
+        params.speculative.ngram_simple.size_m = 1;
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE};
+        std::vector<int32_t> rows_a, rows_b;
+        const auto ordinary = run_auto_miss(params, false, rows_a);
+        const auto copy = run_auto_miss(params, true, rows_b);
+        fprintf(stderr, "auto-miss drafted/accepted: A=%zu/%zu B=%zu/%zu\n",
+                size_t(ordinary.n_draft_tokens), size_t(ordinary.n_draft_accepted),
+                size_t(copy.n_draft_tokens), size_t(copy.n_draft_accepted));
+        GGML_ASSERT(ordinary.n_draft_tokens == 7 && ordinary.n_draft_accepted == 7);
+        GGML_ASSERT(rows_a == rows_b);
+        GGML_ASSERT(ordinary.n_draft_tokens == copy.n_draft_tokens && ordinary.n_draft_accepted == copy.n_draft_accepted);
+        return;
+    }
+    params.speculative.draft.n_auto = which == "replay" || which == "terminal";
+    if (which != "default") {
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_NGRAM_COPY};
+    }
+    if (which == "stateful") {
+        // No EAGLE3 model: a copy would be the only producer if the server ignored the conflict.
+        params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3);
+    }
+    if (which == "context-limit") {
+        params.kv_unified = true;
+        params.kv_unified_per_slot = prompt_length + context_generated;
+    }
+    server_context ctx;
+    GGML_ASSERT(ctx.load_model(params));
+    auto * target = ctx.get_llama_context();
+    if (which == "replay") {
+        GGML_ASSERT(common_context_can_seq_rm(target) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+        llama_perf_context_reset(target);
+    }
+    std::thread loop([&] { ctx.start_loop(); });
+
+    llama_tokens prompt(prompt_length);
+    std::iota(prompt.begin(), prompt.end(), 8);
+    const auto prefix = [&](int n) { return llama_tokens(prompt.begin(), prompt.begin() + n); };
+    common_params_sampling sampling;
+    sampling.temp = 0.0f;
+    sampling.seed = 42;
+    const auto check = [&](const llama_tokens & expected, int drafted, int accepted, int slot = 0, bool truncated = false) {
+        std::string grammar = "root ::=";
+        for (auto id : expected) {
+            grammar += " <[" + std::to_string(id) + "]>";
+        }
+        grammar += " <[120]>"; // the request or context limit must stop before this token
+        sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, std::move(grammar)};
+        check_copy_request(ctx, prompt, expected, sampling, drafted, accepted, slot, truncated);
+    };
+
+    if (which == "replay") {
+        for (const int accepted : {0, draft - 1}) {
+            auto expected = prefix(match + draft + 1);
+            std::iota(expected.begin() + match + accepted, expected.end(), 100);
+            check(expected, draft, accepted);
+        }
+    } else if (which == "terminal") {
+        for (const int remaining : {1, 3, 4, draft + 1}) {
+            const int drafted = remaining >= 4 ? remaining - 1 : 0;
+            check(prefix(match + remaining), drafted, drafted);
+        }
+    } else if (which == "context-limit") {
+        check(prefix(context_generated), 4, 4, 0, true);
+    } else if (which == "slots" || which == "stateful" || which == "default") {
+        for (int slot = 0; slot < params.n_parallel; ++slot) {
+            check(prefix(match + draft + 1), 0, 0, slot);
+        }
+    } else if (which == "sampling") {
+        const auto expected = prefix(match + 4);
+        check(expected, 3, 3);
+        sampling.temp = 0.5f;
+        check(expected, 0, 0);
+        sampling.temp = 0.0f;
+        sampling.dynatemp_range = 0.5f;
+        check(expected, 0, 0);
+        sampling.dynatemp_range = 0.0f;
+        sampling.samplers = {COMMON_SAMPLER_TYPE_TOP_K}; // no temperature sampler applies temp=0
+        check(expected, 0, 0);
+        sampling.samplers = {COMMON_SAMPLER_TYPE_TEMPERATURE};
+        sampling.mirostat = 2;
+        check(expected, 0, 0);
+        sampling.mirostat = 0;
+        sampling.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P);
+        sampling.adaptive_target = 0.5f;
+        check(expected, 0, 0);
+        sampling.samplers = {COMMON_SAMPLER_TYPE_XTC, COMMON_SAMPLER_TYPE_TEMPERATURE};
+        sampling.xtc_probability = 1.0f;
+        check(expected, 0, 0);
+    } else if (which == "attached") {
+        std::fill(prompt.begin(), prompt.end(), 8);
+        const auto expected = prefix(match + 4);
+        sampling.samplers = {COMMON_SAMPLER_TYPE_TEMPERATURE};
+        sampling.logit_bias = {{8, 1000.0f}};
+        sampling.backend_sampling = true;
+        sampling.n_probs = 1; // pre-sample probabilities prevent attachment despite the request
+        check_copy_request(ctx, prompt, expected, sampling, 3, 3);
+        sampling.n_probs = 0;
+        check_copy_request(ctx, prompt, expected, sampling, 0, 0);
+    } else {
+        GGML_ABORT("unknown prompt-copy case: %s", which.c_str());
+    }
+
+    ctx.terminate();
+    loop.join();
+    if (which == "attached") {
+        GGML_ASSERT(llama_get_sampled_token_ith(target, -1) == 8); // actually sampled by the backend
+    }
+    if (which == "replay") {
+        // Each miss discards the full verification batch, including the anchor, before replay.
+        const auto perf = llama_perf_context(target);
+        const int logical_rows = prompt_length + match + draft;
+        GGML_ASSERT(perf.n_p_eval + perf.n_eval == 2 * (logical_rows + draft + 1));
+    }
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--prompt-copy") == 0) {
+        common_init();
+        llama_backend_init();
+        test_prompt_copy_server(argv[2], argv[3]);
+        llama_backend_free();
+        return 0;
+    }
+
     testing t;
 
     const char * verbose = getenv("LLAMA_TEST_VERBOSE");

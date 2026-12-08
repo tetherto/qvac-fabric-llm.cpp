@@ -388,6 +388,25 @@ if (TARGET test-server-prompt-checkpoints)
     set_tests_properties(test-server-prompt-checkpoints PROPERTIES FIXTURES_REQUIRED hybrid-model)
 endif()
 
+if (TARGET test-server-component)
+    set(COPY_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/copy-target")
+    file(MAKE_DIRECTORY "${COPY_TARGET_DIR}")
+    llama_test(test-llama-archs NAME test-generate-copy-target
+        ARGS -a qwen4exp -s 999 -o "${COPY_TARGET_DIR}")
+    set_tests_properties(test-generate-copy-target PROPERTIES
+        FIXTURES_SETUP copy-model ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
+    llama_test(test-server-component NAME test-server-ngram-copy-replay LABEL behavior
+        ARGS --prompt-copy replay "${COPY_TARGET_DIR}/qwen4exp-dense.gguf")
+    set_tests_properties(test-server-ngram-copy-replay PROPERTIES
+        FIXTURES_REQUIRED copy-model ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_TRACE=1")
+    foreach(case auto-miss terminal context-limit slots stateful sampling attached default)
+        llama_test(test-server-component NAME test-server-ngram-copy-${case} LABEL behavior
+            ARGS --prompt-copy ${case} "${SPEC_TARGET_DIR}/llama-dense.gguf")
+        set_tests_properties(test-server-ngram-copy-${case} PROPERTIES
+            FIXTURES_REQUIRED speculative-model ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
+    endforeach()
+endif()
+
 # The dummy-model decode tests below get no benefit from many threads, and a
 # high thread count makes them collapse on shared CI runners: every graph node
 # is a threadpool barrier that needs all n_threads scheduled, so under external
@@ -507,6 +526,8 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 llama_build(test-multi-instance-repro.cpp)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-ngram-copy.cpp LABEL behavior)
+set_tests_properties(test-ngram-copy PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-model-load-meta-only.cpp  LABEL behavior)
 llama_build_and_test(test-speculative-draft-mismatch.cpp LABEL behavior)

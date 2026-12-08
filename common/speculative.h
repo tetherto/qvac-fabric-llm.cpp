@@ -32,10 +32,13 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
 std::string common_speculative_type_to_str(enum common_speculative_type type);
 
 // return the max number of draft tokens based on the speculative parameters
-int32_t common_speculative_n_max(const common_params_speculative * spec);
+int32_t common_speculative_n_max(const common_params_speculative * spec, bool include_prompt_copy = true);
 
 // return the max number of draft tokens from the initialized implementations
-int32_t common_speculative_n_max(const common_speculative * spec);
+int32_t common_speculative_n_max(const common_speculative * spec, bool include_prompt_copy = true);
+
+// Stateful drafters that consume their own verification rows cannot follow a prompt-copy draft.
+bool common_speculative_supports_prompt_copy(const common_params_speculative & spec, const llama_model * draft = nullptr);
 
 // draft-dflash, draft-dflash2 and draft-lilicorr draft n_max_dflash tokens unless n_max is explicit or the draft has a Markov
 // head (DSpark); call once the spec types and the draft model path are final
@@ -103,9 +106,11 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
-    // the target's temp and seed, read only when the drafter samples probabilistically
+    // target temperature and seed
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    bool prompt_copy = false; // materialize the match found for this sequence instead of an ordinary draft
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -120,8 +125,15 @@ void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id s
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// Probe the configured prompt-copy producer, without invoking a drafter or modifying its result.
+bool common_speculative_match_prompt(common_speculative * spec, llama_seq_id seq_id,
+        const llama_tokens & history, llama_token anchor, int32_t cap, float temp);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
+
+// Producer of the current draft, including when it is replayed after a checkpoint restore.
+common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

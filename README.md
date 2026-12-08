@@ -69,6 +69,12 @@ Tensor split across a power-of-two number of RPC devices (2, 4, 8, 16) uses a di
 
 For usage details and CLI reference, see the [Finetuning Guide](examples/training/README.md).
 
+### Prompt-copy speculative decoding
+
+For greedy rewrites, use `llama-server -m TARGET.gguf -md DRAFT.gguf -np 1 --temp 0 --spec-type ngram-copy,draft-dflash`.
+The target verifies continuations copied from the original prompt. When no copy qualifies, DFlash drafts as usual.
+Copy is opt-in and disabled with a target backend sampler. See [speculative decoding](docs/speculative.md#prompt-copy-ngram-copy) for eligibility and limits.
+
 ### TurboVec / Local Vector Search
 
 `ggml-vector-index` provides a standalone C API for local vector search, including compressed CPU indexes for applications that need on-device retrieval.
