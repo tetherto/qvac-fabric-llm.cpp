@@ -288,6 +288,10 @@ SlotState Slot::state() const { return core_->rt->state(core_); }
 
 SlotStatus Slot::status() const { return core_->rt->status(core_); }
 
+void Slot::adopt_cached() {
+    if (!detail::finalizing()) core_->rt->adopt_cached(core_);
+}
+
 std::optional<HintView> Slot::hint() const { return status().hint; }
 
 std::string Slot::hint_path() const { return core_->rt->hint_path(core_); }

@@ -78,6 +78,12 @@ struct Candidate {
     // the bounded wait's expected warm load before this host observed one
     // (SlotSpec::expected_warm_load_ms).
     std::map<std::string, int64_t> expected_warm_load_ms;
+    // template.json functions[].name, in order ("main" for a one-function
+    // template): the functions of the generated artifact, one slot each.
+    std::vector<std::string> functions;
+    // template.json multifunction_ane: generation needs macOS 15.7
+    // (PlanInput::multifunction_ane).
+    bool multifunction_ane = false;
 };
 
 // Looks the templates up (embedded, or <resolved.template_dir>/<id> where the

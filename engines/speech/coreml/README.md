@@ -180,13 +180,15 @@ route `generate`:
    or under the development override) and matches each against the GGUF:
    `general.architecture`, `match.metadata` and every recipe `source` (name,
    allowed type, shape). It reads the GGUF's header only, never the cache. A
-   `Candidate` carries the template, its match result and its `memory` section.
+   `Candidate` carries the template, its match result, its `memory` section,
+   its function names (`functions`, one slot each for a multi-function
+   template such as Chatterbox's encoder and CFM) and `multifunction_ane`.
 2. `plan()` gets `generation_built`, `template_available`,
-   `template_matched` and the template's `validated_for` units in its
-   `PlanInput`. With no adjacent prebuilt it returns `generate` when the
-   build has the generator, the GGUF matches, a cache directory is set,
-   `generate` is not `never`, the OS is macOS 15 or later and the resolved
-   units are validated.
+   `template_matched`, `multifunction_ane` and the template's `validated_for`
+   units in its `PlanInput`. With no adjacent prebuilt it returns `generate`
+   when the build has the generator, the GGUF matches, a cache directory is
+   set, `generate` is not `never`, the OS is macOS 15 or later (15.7 for a
+   `multifunction_ane` template) and the resolved units are validated.
 3. The slot's `SlotSpec` gets `prepare = generation::prepare_request(...)`
    (the template, the identity of the GGUF the engine loaded its weights
    from, the cache directory), `prepare_fn = generation::prepare` (the cache
@@ -543,8 +545,9 @@ permute take concat`, `let` bindings, and:
 | `tile(x, axis, n)` | `n` copies of `x` one after the other along `axis` (`np.tile` on that axis); on a 1-D array, torch's `x.repeat(n)`: `[a,b,c]` → `[a,b,c,a,b,c]`, not NumPy's element-wise `repeat` |
 | `exp(x)` | `exp` computed in f64 by libm, rounded to `x`'s dtype |
 | `l2norm(x, [axes...])` | `sqrt` of the sum of squares over the distinct `axes`, which are kept with size 1 (so the result broadcasts against `x`); the squares are summed in f64 in row-major order over the reduced elements and the f64 root is rounded to `x`'s dtype |
+| `matmul(x, y)` | the matrix product of a `[M, K]` and a `[K, N]` array, `[M, N]` in the promoted dtype; each output sums its `K` products in f64, `k` ascending, and is rounded once (a projection `x·Wᵀ` is `matmul(x, permute(w, [1, 0]))`) |
 
-A blob whose expression contains `exp`, `l2norm`, or `provided()` is compared in the `ulp`
+A blob whose expression contains `exp`, `l2norm`, `matmul` or `provided()` is compared in the `ulp`
 class (at most 1 ulp, or within 2^-10 of the blob's largest magnitude): libm
 and the exporter's own arithmetic (NumPy's `float32` `exp`, a pairwise `f32`
 sum) may round differently in the last place. Every other blob must be

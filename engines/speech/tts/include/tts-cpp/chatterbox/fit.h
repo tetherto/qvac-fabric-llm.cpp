@@ -23,12 +23,22 @@
 //               HiFT) at the shapes one full generation produces; these
 //               caches stay alive after the first synthesis
 //
-// Core ML: when the Engine would run S3Gen stages on Core ML sidecars (any of
-// `<s3gen stem>-{encoder,cfm,hift}.mlmodelc` next to the S3Gen GGUF, in a
-// TTS_CPP_COREML build, not disabled by CHATTERBOX_COREML_DISABLE), the result
-// is Error with reason "coreml-memory-estimate-unavailable": resident Core ML
-// models and their prediction buffers cannot be projected by the native
-// fitter.
+// Core ML (FitResult::coreml): the S3Gen stages' route, from FitOptions::coreml
+// and the CHATTERBOX_COREML_* environment, decided without reading the cache.
+//   - A prebuilt sidecar (any of `<s3gen stem>-{encoder,cfm,hift}.mlmodelc`
+//     next to the S3Gen GGUF, in a TTS_CPP_COREML build, not disabled by
+//     CHATTERBOX_COREML_DISABLE) keeps the result Error with reason
+//     "coreml-memory-estimate-unavailable": its resident models and
+//     prediction buffers are not projected.
+//   - Generated sidecars (coreml.cache_dir set, the templates match, macOS
+//     15.7) add the templates' Core ML envelope to the projection: each
+//     stage's resident part (a CFM function's weights per resident function,
+//     the resident cap or every function with prewarm all; the encoder's
+//     functions share theirs) plus the largest stage transient. With
+//     coreml.memory_budget_bytes every verdict compares against
+//     min(free, budget), and when only the ggml projection fits, the Engine
+//     resolves use = off (coreml.disabled_reason "memory", the ggml
+//     verdict).
 //
 // Scope: the projection covers steady-state synthesis with the built-in
 // voice (reference-audio conditioning is capped to the same prompt lengths,
@@ -80,8 +90,9 @@ struct FitOptions {
     std::string backend;
 
     // Same semantics as EngineOptions::coreml. The verdict depends only on
-    // whether a Core ML sidecar route applies (Core ML built, not off, a
-    // sidecar next to the S3Gen GGUF), never on what is loaded or cached.
+    // which Core ML route applies (Core ML built, not off, a sidecar next to
+    // the S3Gen GGUF, or the generated route), never on what is loaded or
+    // cached.
     CoremlOptions coreml;
 };
 

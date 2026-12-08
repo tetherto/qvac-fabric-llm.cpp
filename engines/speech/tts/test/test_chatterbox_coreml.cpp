@@ -1648,6 +1648,10 @@ void cfm_rollback_check(const std::string & s3gen, const fs::path & root) {
 // initial noise, equal to use = off sample for sample, although a wider
 // covering CFM width is ready (a fresh plan would take that one). Only the
 // CFM sidecar is present, so the encoder and HiFT run on ggml in both.
+// The absent stages are matched against the templates, which binds the set
+// to the path's S3Gen load: a set planned before that load is the caller's
+// own, so the widths are predicted on the shared set planned after the
+// reference call loaded the weights, the one every call below acquires from.
 void cfm_replay_check(const std::string & s3gen, const fs::path & root) {
     const fs::path dir = stage_dir(root, s3gen, {cb::COREML_CFM_SUFFIX}, "cfm-replay");
     const std::string gguf = (dir / fs::path(s3gen).filename()).string();
@@ -1655,11 +1659,15 @@ void cfm_replay_check(const std::string & s3gen, const fs::path & root) {
     waited.wait = CoremlOptions::Wait::call;
     waited.compute_units = "cpu_only";
     waited.prewarm = CoremlOptions::Prewarm::predicted;  // predict() below loads the two widths
-    auto sidecars = cb::s3gen_sidecars::get(gguf, waited);
-    require(sidecars != nullptr, "replay: the CFM sidecar is found");
-    const std::vector<int> widths = sidecars->buckets(cb::s3gen_stage::cfm);
+    std::vector<int> widths;
+    cb::s3gen_gguf_facts facts;
+    {
+        const auto planned = cb::s3gen_sidecars::get(gguf, waited);
+        require(planned != nullptr, "replay: the CFM sidecar is found");
+        widths = planned->buckets(cb::s3gen_stage::cfm);
+        facts = planned->facts();
+    }
     require(widths.size() >= 2, "replay: the CFM sidecar has two widths");
-    const cb::s3gen_gguf_facts & facts = sidecars->facts();
     // The call fits a width below the widest, so a wider one covers it too.
     const int speech = std::min(90, widths[widths.size() - 2] / facts.token_mel_ratio - facts.builtin_prompt_tokens -
                                         cb::S3GEN_LOOKAHEAD_TOKENS);
@@ -1674,15 +1682,6 @@ void cfm_replay_check(const std::string & s3gen, const fs::path & root) {
     const int exact = cb::coreml_pick_bucket(widths, call.frames);
     require(exact > 0 && exact < widths.back(), "replay: the call's width is not the widest");
     const int next = *std::upper_bound(widths.begin(), widths.end(), exact);
-    cb::s3gen_call_shape wider = call;
-    wider.frames = next;
-    sidecars->predict({call, wider});
-    require(wait_for([&] {
-                return sidecars->state(cb::s3gen_stage::cfm, exact) == "ready" &&
-                       sidecars->state(cb::s3gen_stage::cfm, next) == "ready";
-            }, 900000),
-            "replay: the call's width and a wider one load");
-    sidecars->end_call();
 
     auto run = [&](std::shared_ptr<const S3genCoremlPlan> plan, const CoremlOptions & coreml, int & rc) {
         s3gen_synthesize_opts o = opts;
@@ -1699,6 +1698,19 @@ void cfm_replay_check(const std::string & s3gen, const fs::path & root) {
     int rc = -1;
     const run_result reference = run(nullptr, off, rc);
     require(rc == 0, "replay: the use = off reference");
+
+    auto sidecars = cb::s3gen_sidecars::get(gguf, waited);
+    require(sidecars && cb::s3gen_sidecars::get(gguf, waited) == sidecars,
+            "replay: after the S3Gen load the calls share one set");
+    cb::s3gen_call_shape wider = call;
+    wider.frames = next;
+    sidecars->predict({call, wider});
+    require(wait_for([&] {
+                return sidecars->state(cb::s3gen_stage::cfm, exact) == "ready" &&
+                       sidecars->state(cb::s3gen_stage::cfm, next) == "ready";
+            }, 900000),
+            "replay: the call's width and a wider one load");
+    sidecars->end_call();
 
     auto plan = s3gen_acquire_coreml_plan(opts, tokens, std::chrono::steady_clock::now());
     require(plan && cb::plan_view(*plan, cb::s3gen_stage::cfm).bucket == exact,
