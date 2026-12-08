@@ -7699,8 +7699,10 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
         }
 
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_RMS_NORM_GATE) {
+            const bool sigmoid = ggml_get_unary_op(ctx->node(idx + 2)) == GGML_UNARY_OP_SIGMOID;
+
             n_fuse   = n;
-            epilogue = GGML_METAL_NORM_EPI_SILU_GATE;
+            epilogue = sigmoid ? GGML_METAL_NORM_EPI_SIGMOID_GATE : GGML_METAL_NORM_EPI_SILU_GATE;
 
             ctx->count_fusions(fusion);
 
@@ -7708,7 +7710,7 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_norm_set_operand(args, bid_fuse, 2, ctx->node(idx + 2)->src[0]);
 
             if (debug_fusion > 1) {
-                GGML_LOG_DEBUG("%s: fuse: %s + MUL + UNARY(SILU) + MUL\n", __func__, ggml_op_name(op->op));
+                GGML_LOG_DEBUG("%s: fuse: %s + MUL + UNARY(%s) + MUL\n", __func__, ggml_op_name(op->op), sigmoid ? "SIGMOID" : "SILU");
             }
         }
 

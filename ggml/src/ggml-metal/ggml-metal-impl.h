@@ -889,6 +889,7 @@ typedef struct {
 // epilogues of the fused rms_norm kernel, with the arithmetic of the unfused kernels
 #define GGML_METAL_NORM_EPI_NONE      0
 #define GGML_METAL_NORM_EPI_SILU_GATE 1 // silu(g)*y (UNARY(SILU) + MUL)
+#define GGML_METAL_NORM_EPI_SIGMOID_GATE 2 // sigmoid(g)*y (UNARY(SIGMOID) + MUL)
 
 // NORM
 // RMS_NORM

@@ -5453,16 +5453,19 @@ static int64_t backend_fusion_label_count(ggml_backend_t backend, const char * l
     return total;
 }
 
-// GGML_OP_RMS_NORM + GGML_OP_MUL + SILU gate (the gated norm of the gated delta net output)
+// GGML_OP_RMS_NORM + GGML_OP_MUL + SILU or SIGMOID gate (the gated norm of the gated delta net output; qwen4exp: sigmoid)
 struct test_rms_norm_mul_gate : public test_case {
     const std::array<int64_t, 4> ne;
     const bool norm_used; // the weighted norm also feeds the output, so the fusion must not fire
     const int64_t z_offs; // the gate starts this many floats into its buffer
     const int64_t z_pad;  // floats of padding after each gate row
+    const bool sigmoid;   // sigmoid gate instead of silu
+    const int64_t n_qkv;  // > 0: the gate is a per-head view of the last ne[0]*ne[1] columns of a [n_qkv + ne[0]*ne[1], tokens]
+                          // matmul output (two VIEWs, as qwen4exp slices z from its qkvz projection)
 
     // the fused kernel reads float4 gate rows when ne[0] % 4 == 0, so they must be 16-byte aligned
     bool z_misaligned() const {
-        return ne[0] % 4 == 0 && (z_offs % 4 != 0 || z_pad % 4 != 0);
+        return ne[0] % 4 == 0 && (z_offs % 4 != 0 || z_pad % 4 != 0 || n_qkv % 4 != 0);
     }
 
     static constexpr const char * fusion_label = "RMS_NORM+MUL+UNARY+MUL";
@@ -5477,7 +5480,7 @@ struct test_rms_norm_mul_gate : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(ne, norm_used, z_offs, z_pad);
+        return VARS_TO_STR6(ne, norm_used, z_offs, z_pad, sigmoid, n_qkv);
     }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
@@ -5494,8 +5497,9 @@ struct test_rms_norm_mul_gate : public test_case {
         return has_fusion_label && (norm_used || z_misaligned());
     }
 
-    test_rms_norm_mul_gate(std::array<int64_t, 4> ne = {128, 48, 1, 1}, bool norm_used = false, int64_t z_offs = 0, int64_t z_pad = 0)
-        : ne(ne), norm_used(norm_used), z_offs(z_offs), z_pad(z_pad) {}
+    test_rms_norm_mul_gate(std::array<int64_t, 4> ne = {128, 48, 1, 1}, bool norm_used = false, int64_t z_offs = 0, int64_t z_pad = 0,
+            bool sigmoid = false, int64_t n_qkv = 0)
+        : ne(ne), norm_used(norm_used), z_offs(z_offs), z_pad(z_pad), sigmoid(sigmoid), n_qkv(n_qkv) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -5505,7 +5509,13 @@ struct test_rms_norm_mul_gate : public test_case {
         ggml_set_name(w, "w");
 
         ggml_tensor * z = nullptr;
-        if (z_offs == 0 && z_pad == 0) {
+        if (n_qkv > 0) {
+            const int64_t n_z = ne[0]*ne[1];
+            ggml_tensor * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_qkv + n_z, ne[2]*ne[3]);
+            ggml_set_name(qkvz, "qkvz");
+            ggml_tensor * z2 = ggml_view_2d(ctx, qkvz, n_z, ne[2]*ne[3], qkvz->nb[1], n_qkv*sizeof(float));
+            z = ggml_view_4d(ctx, z2, ne[0], ne[1], ne[2], ne[3], ne[0]*sizeof(float), z2->nb[1], z2->nb[1]*ne[2], 0);
+        } else if (z_offs == 0 && z_pad == 0) {
             z = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         } else {
             const int64_t row = ne[0] + z_pad;
@@ -5517,7 +5527,7 @@ struct test_rms_norm_mul_gate : public test_case {
         ggml_set_name(z, "z");
 
         ggml_tensor * y    = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
-        ggml_tensor * gate = ggml_silu(ctx, z);
+        ggml_tensor * gate = sigmoid ? ggml_sigmoid(ctx, z) : ggml_silu(ctx, z);
         ggml_tensor * out  = ggml_mul(ctx, y, gate);
 
         if (norm_used) {
@@ -21208,6 +21218,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 1, 1 }, true));
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 1, 1 }, false, 1, 0));
     test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 2, 1 }, false, 0, 1));
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 2, 1 }, false, 4, 0));       // an aligned VIEW of the gate
+    // qwen4exp: sigmoid gate, read through two VIEWs of the qkvz matmul output (32 heads of 128, verify sizes)
+    for (int64_t nt : { 1, 8, 32 }) {
+        test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 32, nt, 1 }, false, 0, 0, true, 8192));
+    }
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 48, 8, 1 }, false, 0, 0, true));
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 30, 7, 3, 2 }, false, 0, 0, true, 6));
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 32, 8, 1 }, false, 0, 0, true, 2)); // misaligned: no fusion
+    test_cases.emplace_back(new test_rms_norm_mul_gate({ 128, 32, 8, 1 }, true,  0, 0, true, 8192));
 
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, true));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, true));

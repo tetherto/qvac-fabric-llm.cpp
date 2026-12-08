@@ -49,7 +49,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_UNARY_MUL,    // UNARY (silu/sigmoid/softplus) + MUL
     GGML_METAL_FUSION_GDN_DEFERRED_CACHE, // GATED_DELTA_NET_DEFERRED + CPY (write the new base into the recurrent cache)
     GGML_METAL_FUSION_FWHT_SIGNED,  // MUL + MUL_MAT(hadamard) (sign vector folded into the FWHT)
-    GGML_METAL_FUSION_RMS_NORM_GATE, // RMS_NORM + MUL + UNARY(silu) + MUL (gated norm)
+    GGML_METAL_FUSION_RMS_NORM_GATE, // RMS_NORM + MUL + UNARY(silu or sigmoid) + MUL (gated norm)
     GGML_METAL_FUSION_RMS_NORM_FWHT, // RMS_NORM + MUL + MUL + MUL_MAT(hadamard) (norm folded into the signed FWHT)
     GGML_METAL_FUSION_CONT_FWHT,     // CONT + MUL + MUL_MAT(hadamard) (gather folded into the signed FWHT)
     GGML_METAL_FUSION_RMS_NORM_MUL_MV, // RMS_NORM + MUL + MUL_MAT x N (norm folded into each single-row mat-vec)

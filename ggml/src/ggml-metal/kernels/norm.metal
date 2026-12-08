@@ -107,7 +107,7 @@ template [[host_name("kernel_norm_mul_add_f32_4")]] kernel kernel_norm_fuse_t ke
 // F == 1 : rms_norm (no fuse)
 // F == 2 : rms_norm + mul
 // F == 3 : rms_norm + mul + add
-// E      : epilogue (GGML_METAL_NORM_EPI_*): SILU_GATE (gate in src1_1) with F == 2
+// E      : epilogue (GGML_METAL_NORM_EPI_*): SILU_GATE or SIGMOID_GATE (gate in src1_1) with F == 2
 template <typename T, short F, short E = GGML_METAL_NORM_EPI_NONE>
 kernel void kernel_rms_norm_fuse_impl(
         constant ggml_metal_kargs_norm & args,
@@ -164,6 +164,9 @@ kernel void kernel_rms_norm_fuse_impl(
         if (F == 2 && E == GGML_METAL_NORM_EPI_SILU_GATE) {
             const T g = f1[i00];
             y[i00] = (g/(1 + exp(-g)))*((x[i00]*scale)*f0[i00]);
+        } else if (F == 2 && E == GGML_METAL_NORM_EPI_SIGMOID_GATE) {
+            const T g = f1[i00];
+            y[i00] = (1/(1 + exp(-g)))*((x[i00]*scale)*f0[i00]);
         } else if (F == 2) {
             if (FC_norm_use_scale) {
                 y[i00] = (x[i00]*scale) * args.scale + args.bias;
@@ -188,6 +191,7 @@ template [[host_name("kernel_rms_norm_mul_f32_4")]]     kernel kernel_rms_norm_f
 template [[host_name("kernel_rms_norm_mul_add_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 3>;
 
 template [[host_name("kernel_rms_norm_mul_silu_f32")]]   kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float,  2, GGML_METAL_NORM_EPI_SILU_GATE>;
+template [[host_name("kernel_rms_norm_mul_sigmoid_f32")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float,  2, GGML_METAL_NORM_EPI_SIGMOID_GATE>;
 
 static float loop_ctrl_sum_partials(threadgroup const float * part, short nsg) {
     float sum = 0.0f;
@@ -308,6 +312,7 @@ kernel void kernel_loop_ctrl_up_f32(
     }
 }
 template [[host_name("kernel_rms_norm_mul_silu_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 2, GGML_METAL_NORM_EPI_SILU_GATE>;
+template [[host_name("kernel_rms_norm_mul_sigmoid_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 2, GGML_METAL_NORM_EPI_SIGMOID_GATE>;
 
 kernel void kernel_rms_norm_back(
         constant ggml_metal_kargs_rms_norm_back & args,
