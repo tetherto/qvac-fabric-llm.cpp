@@ -4724,6 +4724,7 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     opt_params.get_opt_pars    = lopt_params.get_opt_pars;
     opt_params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
     opt_params.optimizer       = lopt_params.optimizer_type;
+    opt_params.labels_from_ids = true; // upload token ids, not one-hot labels and masks
     // Seed the backward pass from a down-scaled loss for architectures (mixture-of-experts)
     // whose gradients overflow fp32 before reaching the optimizer.
     if (model->hparams.n_expert > 0 || llm_arch_is_hybrid(model->arch) || llm_arch_is_recurrent(model->arch)) {
@@ -4900,45 +4901,30 @@ void llama_context::opt_epoch_iter(
 
             res->set_inputs(&ubatch);
             {
-                struct ggml_tensor * labels = ggml_opt_labels(opt_ctx);
-                struct ggml_tensor * masks  = (opt_loss_type == GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_MASKED && ggml_opt_dataset_masks(dataset)) ? ggml_opt_masks(opt_ctx) : nullptr;  // Only get masks if using masked loss
+                // the one-hot labels (and masks) are built in the graph from these small inputs (labels_from_ids)
+                struct ggml_tensor * labels    = ggml_opt_labels(opt_ctx);
+                struct ggml_tensor * label_idx = ggml_opt_label_idx(opt_ctx);
+                struct ggml_tensor * mask_idx  = ggml_opt_mask_idx(opt_ctx); // masked loss only
+                struct ggml_tensor * mask_val  = ggml_opt_mask_val(opt_ctx); // masked loss only
                 GGML_ASSERT(labels->ne[1] == n_ubatch);
-                GGML_ASSERT(labels->type == GGML_TYPE_F32);
-                if (masks) {
-                    GGML_ASSERT(masks->ne[1] == n_ubatch);
-                    GGML_ASSERT(masks->type == GGML_TYPE_F32);
-                }
-                ggml_set_zero(labels);
-                const float onef = 1.0f;
+                GGML_ASSERT(label_idx->ne[0] == n_ubatch);
+                const int64_t n_classes = labels->ne[0];
+                const bool use_masks = mask_val && ggml_opt_dataset_masks(dataset);
+
+                std::vector<int64_t> label_idx_data(n_ubatch);
+                std::vector<int64_t> mask_idx_data(n_ubatch);
+                std::vector<float>   mask_val_data(n_ubatch);
                 for (uint32_t pos_ubatch = 0; pos_ubatch < n_ubatch; ++pos_ubatch) {
-                    const uint32_t ilabel = pos_ctx + pos_batch + pos_ubatch;
-                    const uint32_t imask = pos_ctx + pos_batch + pos_ubatch;
-                    if (masks && imask < masks_sparse.size() && masks_sparse[imask] == 0) {
-                        continue;
-                    }
-
-                    GGML_ASSERT(labels_sparse[ilabel] < labels->ne[0]);
-                    ggml_backend_tensor_set(labels, &onef, (pos_ubatch*labels->ne[0] + labels_sparse[ilabel])*sizeof(float), sizeof(float));
+                    const uint32_t i = pos_ctx + pos_batch + pos_ubatch;
+                    GGML_ASSERT(labels_sparse[i] >= 0 && labels_sparse[i] < n_classes);
+                    label_idx_data[pos_ubatch] = pos_ubatch*n_classes + labels_sparse[i];
+                    mask_idx_data[pos_ubatch]  = pos_ubatch*n_classes;
+                    mask_val_data[pos_ubatch]  = (!use_masks || masks_sparse[i] == 1) ? 1.0f : 0.0f;
                 }
-
-                if (masks) {
-                    // Zero the mask every ubatch: like `labels` above, `masks` is a
-                    // persistent input tensor reused across ubatches, and the loop
-                    // below only sets the rows that should be 1, relying on a prior
-                    // clear for the rest. Skipping the clear on pos_batch > 0 leaves
-                    // stale 1-bits from the previous ubatch in masked-out rows.
-                    ggml_set_zero(masks);
-                    const float onef = 1.0f;
-                    for (uint32_t pos_ubatch = 0; pos_ubatch < n_ubatch; ++pos_ubatch) {
-                        const uint32_t imask = pos_ctx + pos_batch + pos_ubatch;
-
-                        if (imask < masks_sparse.size() && masks_sparse[imask] == 1) {
-                            const size_t offset = (pos_ubatch * masks->ne[0] + 0) * sizeof(float);
-                            ggml_backend_tensor_set(masks, &onef, offset, sizeof(float));
-                        }
-                    }
-
-                    ggml_backend_sched_synchronize(get_sched());
+                ggml_backend_tensor_set(label_idx, label_idx_data.data(), 0, ggml_nbytes(label_idx));
+                if (mask_val) {
+                    ggml_backend_tensor_set(mask_idx, mask_idx_data.data(), 0, ggml_nbytes(mask_idx));
+                    ggml_backend_tensor_set(mask_val, mask_val_data.data(), 0, ggml_nbytes(mask_val));
                 }
             }
             copy_experts.reset();
