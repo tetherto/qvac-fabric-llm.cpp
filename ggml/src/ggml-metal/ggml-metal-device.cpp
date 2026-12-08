@@ -996,7 +996,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_deferre
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_deferred(ggml_metal_library_t lib, const ggml_tensor * op, bool norm) {
     char base[256];
     char name[256];
 
@@ -1014,7 +1014,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_
     const int rps = rps_env == 1 || rps_env == 2 || rps_env == 4 || rps_env == 8 ? rps_env : (op->src[2]->ne[3] == 1 ? 4 : 8);
 
     snprintf(base, 256, "kernel_gated_delta_net_deferred_f32_%d", nsg);
-    snprintf(name, 256, "%s_S_v=%d_G=%d_K=%d_rps=%d", base, S_v, G, K, rps);
+    snprintf(name, 256, "%s_S_v=%d_G=%d_K=%d_rps=%d_norm=%d", base, S_v, G, K, rps, norm ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1024,6 +1024,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_
         ggml_metal_cv_set_int16(cv, G,   FC_GATED_DELTA_NET_DEFERRED + 1);
         ggml_metal_cv_set_int16(cv, K,   FC_GATED_DELTA_NET_DEFERRED + 2);
         ggml_metal_cv_set_int16(cv, rps, FC_GATED_DELTA_NET_DEFERRED + 3);
+        ggml_metal_cv_set_bool (cv, norm, FC_GATED_DELTA_NET_DEFERRED + 4);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

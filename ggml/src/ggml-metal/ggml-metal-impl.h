@@ -1609,7 +1609,21 @@ typedef struct {
     int32_t  gates; // 1 => g and beta are raw: g = softplus(g + dt) * a, beta = sigmoid(beta)
     int32_t  n_idx; // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify), + 2 if ragged
     int32_t  ragged; // 1 => the row ends with {tok_off, n_tok}: the tokens of the seq in the one sequence axis of the inputs
+    // FC_gdn_deferred_norm: the gated RMS norm of the output heads, sigmoid(z)*((y*scale)*w), made by the last threadgroup
+    // of each head (see GGML_METAL_GDN_CNT_SLOTS)
+    int32_t  norm_cnt; // the first count of the dispatch's slot
+    float    norm_eps;
+    uint64_t nbz1;     // z: bytes between heads and between tokens
+    uint64_t nbz2;
+    uint64_t nbo1;     // the normed output: bytes between heads and between tokens
+    uint64_t nbo2;
 } ggml_metal_kargs_gated_delta_net_deferred;
+
+// the zeroed counts of the deferred GDN's gated norm (the last threadgroup of a head to finish makes it), owned by the
+// context: GGML_METAL_GDN_CNT_SLOTS slots of GGML_METAL_GDN_CNT_PER_SLOT counts (seqs x heads), the slot of a dispatch
+// its graph node modulo the slots. the last threadgroup zeroes its count again
+#define GGML_METAL_GDN_CNT_SLOTS    16
+#define GGML_METAL_GDN_CNT_PER_SLOT 4096
 
 typedef struct {
     int32_t  C;        // channels
