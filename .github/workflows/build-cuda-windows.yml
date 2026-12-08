@@ -40,19 +40,19 @@ jobs:
           - cuda: '12.4'
             arch: x64
             defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
-          - cuda: '13.4'
+          - cuda: '13.5'
             arch: x64
-            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+            defines: ''
           # QVAC divergence from upstream: build the NVRTC fusion pass with MSVC. A separate entry, so that
-          # the release's 13.4 x64 build and its ccache key stay unchanged (release.yml builds without it).
+          # the release's 13.5 x64 build and its ccache key stay unchanged (release.yml builds without it).
           # The variant leads its ccache key: keys are matched by prefix when restored and cleared.
-          - cuda: '13.4'
+          - cuda: '13.5'
             arch: x64
             variant: 'nvrtc'
-            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3 -DGGML_CUDA_NVRTC_FUSION=ON'
-          - cuda: '13.4'
+            defines: '-DGGML_CUDA_NVRTC_FUSION=ON'
+          - cuda: '13.5'
             arch: arm64
-            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3 -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake'
+            defines: '-DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake'
 
     steps:
       - name: Clone

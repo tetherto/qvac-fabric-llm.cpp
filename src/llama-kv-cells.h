@@ -29,8 +29,16 @@
 static inline int ctz64(uint64_t x) {
 #if defined(_MSC_VER)
     unsigned long i;
+#if defined(_WIN64)
     _BitScanForward64(&i, x);
     return (int) i;
+#else
+    if (_BitScanForward(&i, (unsigned long) x)) {
+        return (int) i;
+    }
+    _BitScanForward(&i, (unsigned long) (x >> 32));
+    return (int) i + 32;
+#endif
 #else
     return __builtin_ctzll(x);
 #endif
@@ -55,6 +63,14 @@ struct llama_kv_cell_ext {
 
         *this = llama_kv_cell_ext{};
     }
+};
+
+// the data of one slice of a ubatch, used to build the cell rows of the kv_rows attention (see ggml_flash_attn_ext_rows)
+struct llama_kv_rows_slice {
+    std::vector<llama_seq_id> seq_ids; // the sequences whose cells form the list of the slice
+
+    // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
+    llama_pos p_min = -1;
 };
 
 struct llama_kv_cell_shift {
@@ -82,14 +98,6 @@ struct llama_kv_cell_shift {
     void reset() {
         v = {};
     }
-};
-
-// the data of one slice of a ubatch, used to build the cell rows of the kv_rows attention (see ggml_flash_attn_ext_rows)
-struct llama_kv_rows_slice {
-    std::vector<llama_seq_id> seq_ids; // the sequences whose cells form the list of the slice
-
-    // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
-    llama_pos p_min = -1;
 };
 
 // meta information about KV cells that can be part of multiple sequences at the same time

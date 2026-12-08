@@ -47,10 +47,10 @@ int main() {
         auto mparams = llama_model_default_params();
         auto cparams = llama_context_default_params();
         std::vector<ggml_backend_dev_t> devices;
-        uint32_t layers = 0, context = 0, experts = 0;
+        uint32_t layers = 0, layers_skip = 0, context = 0, experts = 0;
         try {
-            common_get_device_memory_data("fit-logger-missing.gguf", &mparams, &cparams,
-                devices, layers, context, experts, GGML_LOG_LEVEL_ERROR);
+            common_get_device_memory_data({"fit-logger-missing.gguf"}, &mparams, &cparams,
+                devices, layers, layers_skip, context, experts, GGML_LOG_LEVEL_ERROR);
         } catch (const std::exception &) {
         }
         ggml_log_internal(GGML_LOG_LEVEL_INFO, "probe finished\n");

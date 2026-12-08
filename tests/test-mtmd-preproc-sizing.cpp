@@ -40,7 +40,7 @@ static const int M = 2048;
 
 static void expect_sizing(const char * what, int w, int h, bool no_upscale,
                           int exp_rw, int exp_rh, int exp_gx, int exp_gy) {
-    const mtmd_idefics3_sizing got = mtmd_calc_idefics3_sizing(clip_image_size{w, h}, P, M, no_upscale);
+    const mtmd_idefics3_sizing got = mtmd_calc_idefics3_sizing(mtmd_image_size{w, h}, P, M, no_upscale);
     const int exp_slices = exp_gx * exp_gy;
     if (got.refined_size.width != exp_rw || got.refined_size.height != exp_rh ||
         got.grid_size.width != exp_gx || got.grid_size.height != exp_gy ||
@@ -138,7 +138,7 @@ int main() {
 
     // A degenerate input must not produce a grid: preprocess would otherwise slice nothing and
     // silently send the overview alone.
-    const mtmd_idefics3_sizing empty = mtmd_calc_idefics3_sizing(clip_image_size{0, 0}, P, M, false);
+    const mtmd_idefics3_sizing empty = mtmd_calc_idefics3_sizing(mtmd_image_size{0, 0}, P, M, false);
     if (empty.refined_size.width != 0 || empty.refined_size.height != 0) {
         std::printf("FAIL zero-size input: refined %dx%d, expected 0x0\n",
                     empty.refined_size.width, empty.refined_size.height);

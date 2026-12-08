@@ -1644,7 +1644,7 @@ int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
-    GGML_ABORT("fatal error");
+    GGML_ABORT("few-row MMQ is not supported on HIP or MUSA");
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {

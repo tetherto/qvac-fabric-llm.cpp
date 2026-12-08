@@ -179,6 +179,14 @@ int main() {
         expect(std::strcmp(r.reason, "model-unreadable") == 0,
                "missing model reason is model-unreadable");
         expect(!r.fits, "missing model must not report fits");
+
+        // a VAD model passed as the whisper model reads its header as whisper settings
+        o = defaults;
+        o.model_path = WHISPER_FIT_TEST_VAD_MODEL;
+        o.use_gpu    = false;
+        expect(whisper_fit_params(&o, &r) == (int) WHISPER_FIT_ERROR &&
+               std::strcmp(r.reason, "model-unreadable") == 0,
+               "a VAD model as the whisper model is Error/model-unreadable");
     }
 
     if (g_failures == 0) {
