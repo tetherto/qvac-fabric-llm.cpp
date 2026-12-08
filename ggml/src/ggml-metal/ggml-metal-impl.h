@@ -720,6 +720,11 @@ typedef struct {
 
 typedef struct {
     int32_t  nrows;
+    // the attention gate (FC_flash_attn_ext_vec_reduce_gate): output row r, head r % ne1 of token r / ne1, is also written
+    // multiplied by sigmoid of its gate row at token*nbg2 + head*nbg1
+    int32_t  ne1;
+    uint64_t nbg1;
+    uint64_t nbg2;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
 
 typedef struct {
