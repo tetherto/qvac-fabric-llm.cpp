@@ -185,7 +185,7 @@ sidecars stay loaded while the LM, flow and HiFT phases run. The envelope is
 the three stages' resident parts (weights, twice their I/O, the prediction
 workspace) plus the largest one-off charge of a single stage (a generation
 and compile, or a load and warm-up; the runtime runs one Core ML job at a
-time): 412.0 MiB under `cpu_and_ane`. With `coreml.memory_budget_bytes`,
+time): 417.7 MiB under `cpu_and_ane`. With `coreml.memory_budget_bytes`,
 every verdict is taken against the smaller of the free memory and the budget,
 so fit never approves more than the budget: a budget only the ggml
 projection fits reports `coreml.disabled_reason` `"memory"` and the ggml
@@ -200,27 +200,28 @@ CACHE`: ggml F0 calls run while the three sidecars are generated, compiled,
 loaded and warmed in the background, then every stage runs on Core ML; the
 test samples the process footprint and `ANECompilerService` and holds each
 phase to the template constant that charges it. Each constant is 1.25 times
-the largest value measured over every run on every validated host (shared
-rule: `coreml/README.md`, "Measured memory constants"); the hosts are
-listed in each template's `memory.validated_for`. They are, under `cpu_and_ane`:
+the largest value measured over every run on every validated host, rounded
+up to 8 MiB (shared rule: `coreml/README.md`, "Measured memory constants");
+the hosts are listed in each template's `memory.validated_for`. They are,
+under `cpu_and_ane`:
 
 | Stage | Template | `weight.bin` | Prepare (largest measured) | Load and warm-up | Compiler reserve (stage’s measured peak) |
 |---|---|---|---|---|---|
-| Flow front-end | `cosyvoice3-frontend-f1024` | 2.1 MiB fp16 | 17.0 MiB (13.4, M4 Max) | 4.0 MiB (3.2) | 1334 MiB (1066.6, M4 Max) |
-| F0 predictor | `cosyvoice3-hift-f0-m512` | 6.6 MiB | 15.0 MiB (11.2) | 9.0 MiB (7.1) | 1334 MiB (573.5, M4 Max) |
-| HiFT decoder | `cosyvoice3-hift-m512` | 66.6 MiB fp32 | 61.0 MiB (48.1, M4 Max) | 157.0 MiB (125.5) | 1334 MiB (573.5, M4 Max) |
+| Flow front-end | `cosyvoice3-frontend-f1024` | 2.1 MiB fp16 | 24.0 MiB (13.4, M4 Max) | 8.0 MiB (3.2) | 1336 MiB (1066.6, M4 Max) |
+| F0 predictor | `cosyvoice3-hift-f0-m512` | 6.6 MiB | 16.0 MiB (11.2) | 16.0 MiB (7.1) | 1336 MiB (573.5, M4 Max) |
+| HiFT decoder | `cosyvoice3-hift-m512` | 66.6 MiB fp32 | 64.0 MiB (48.1, M4 Max) | 160.0 MiB (125.5) | 1336 MiB (573.5, M4 Max) |
 
-The resident parts (weights, twice the I/O, and 161.5 MiB of prediction
-workspace held by the HiFT stage) total 255.0 MiB, 1.25 times the largest
-steady state with the three stages ready (203.8 MiB over the warm ggml
-baseline), and the envelope is 412.0 MiB (432,013,312 bytes). Measured on
-an M2 (macOS 27.2.1, seven runs) and an M4 Max (macOS 26.7.2, thirty-nine CI runs).
+The resident parts (weights, twice the I/O, and 164.2 MiB of prediction
+workspace held by the HiFT stage) total 257.7 MiB, which covers 1.25 times
+the largest steady state with the three stages ready (203.8 MiB over the warm
+ggml baseline), and the envelope is 417.7 MiB (438,002,592 bytes). Measured on
+an M2 (macOS 27.2.1, seven runs) and an M4 Max (macOS 26.7.2, fifty-seven CI runs).
 
 The process keeps part of what the three generations allocated (about
 65 MiB on an M2) while the stages run, so the resident parts cover the
 steady state over the warm ggml baseline, not over the footprint just
 before the first load.
-All three stages share a 1334 MiB cold-load compiler reserve, based on the
+All three stages share a 1336 MiB cold-load compiler reserve, based on the
 largest absolute `ANECompilerService` footprint during any of their loads
 (1066.6 MiB). Each measurement includes memory already held by the service
 on the shared runner. Under `cpu_and_ane`, Core ML places most of the fp32

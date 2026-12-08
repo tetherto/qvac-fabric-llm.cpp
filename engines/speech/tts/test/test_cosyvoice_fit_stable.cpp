@@ -259,7 +259,7 @@ constexpr const char * TEMPLATE_IDS[COSYVOICE_STAGE_COUNT] = {
 // The templates' charges under cpu_and_ane (the default) and the envelope fit
 // charges. Each constant is 1.25 x the largest value measured over every
 // overlapped generated-schedule run on the validated hosts, rounded up to
-// 1 MiB, so the envelope's own margin is 1.0 (template.json memory.measured):
+// 8 MiB, so the envelope's own margin is 1.0 (template.json memory.measured):
 //   resident  weights + 2 x I/O, and for HiFT the workspace that makes the
 //             three cover 1.25 x the steady state over the warm ggml baseline
 //             (203.8 MiB, M2);
@@ -273,13 +273,13 @@ constexpr const char * TEMPLATE_IDS[COSYVOICE_STAGE_COUNT] = {
 struct stage_charges {
     uint64_t resident, prepare, load, reserve;
 };
-constexpr uint64_t ANE_COMPILER_RESERVE = 1334 * (1ull << 20);
+constexpr uint64_t ANE_COMPILER_RESERVE = 1336 * (1ull << 20);
 [[maybe_unused]] constexpr stage_charges CHARGES[COSYVOICE_STAGE_COUNT] = {
-    {2896032, 17825792, 4194304, ANE_COMPILER_RESERVE},
-    {7287552, 15728640, 9437184, ANE_COMPILER_RESERVE},
-    {257203296, 63963136, 164626432, ANE_COMPILER_RESERVE},
+    {2896032, 25165824, 8388608, ANE_COMPILER_RESERVE},
+    {7287552, 16777216, 16777216, ANE_COMPILER_RESERVE},
+    {260046848, 67108864, 167772160, ANE_COMPILER_RESERVE},
 };
-[[maybe_unused]] constexpr uint64_t ENVELOPE = 2896032 + 7287552 + 257203296 + 164626432;  // 412 MiB
+[[maybe_unused]] constexpr uint64_t ENVELOPE = 2896032 + 7287552 + 260046848 + 167772160;  // 417.7 MiB
 
 void template_charges(const cosyvoice_coreml_plan & p) {
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__) && TARGET_OS_OSX

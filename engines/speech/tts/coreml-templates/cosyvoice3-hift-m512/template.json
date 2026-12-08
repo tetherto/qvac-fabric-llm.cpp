@@ -32,11 +32,11 @@
   },
   "memory": {
     "runtime_weight_bytes": 69874240,
-    "workspace_bytes": 169306368,
-    "compile_peak_bytes": 36700160,
-    "ane_compile_reserve_bytes": 1398800384,
+    "workspace_bytes": 172149920,
+    "compile_peak_bytes": 39845888,
+    "ane_compile_reserve_bytes": 1400897536,
     "load_peak_bytes": {
-      "cpu_and_ane": 164626432,
+      "cpu_and_ane": 167772160,
       "all": null,
       "cpu_and_gpu": null,
       "cpu_only": null
@@ -57,9 +57,9 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 46,
+      "runs": 64,
       "resident_bytes": 257203296,
-      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run of the three CosyVoice3 stages on the validated_for hosts (46 run reports: 7 on M2, 39 on the CI runner’s M4 Max), rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this stage's prepare, from the start of its generation to the end of its compile (48.1 MiB, M4 Max); load_peak_bytes.cpu_and_ane its load and warm-up (125.5 MiB, M4 Max); ane_compile_reserve_bytes covers ANECompilerService's largest absolute size during the load of any of the three stages (1066.6 MiB, M4 Max). The stages share the compiler service, including memory retained between stage loads. The three stages' resident parts (runtime_weight_bytes + 2 x I/O + workspace_bytes, the workspace held by the HiFT stage) cover the steady state with every stage ready over the warm ggml baseline (203.8 MiB), which includes what Core ML keeps after the first generation in a process"
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run of the three CosyVoice3 stages on the validated_for hosts (64 run reports: 7 on M2, 57 on the CI runner’s M4 Max), rounded up to 8 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this stage's prepare, from the start of its generation to the end of its compile (48.1 MiB, M4 Max); load_peak_bytes.cpu_and_ane its load and warm-up (125.5 MiB, M4 Max); ane_compile_reserve_bytes covers ANECompilerService's largest absolute size during the load of any of the three stages (1066.6 MiB, M4 Max). The stages share the compiler service, including memory retained between stage loads. The three stages' resident parts (runtime_weight_bytes + 2 x I/O + workspace_bytes, the workspace held by the HiFT stage) cover the steady state with every stage ready over the warm ggml baseline (203.8 MiB), which includes what Core ML keeps after the first generation in a process"
     }
   },
   "patches": [
