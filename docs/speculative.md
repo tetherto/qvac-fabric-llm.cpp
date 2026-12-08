@@ -268,6 +268,19 @@ See:
 
 - #5479, #6828, #6848
 
+### Prompt copy (`ngram-copy`)
+
+With one server slot and greedy sampling (`--temp 0`), `ngram-copy` looks for the generated suffix in the
+original prompt. The target verifies up to 8 rows (anchor included). Two full accepts at each width grow it
+to 16, 32, then 64 rows; a rejection resets it to 8. Context, remaining generation and batch limits still apply.
+Other speculators take over when no copy qualifies. `--spec-draft-n-max` and `--spec-draft-n-auto` govern
+the fallback, not the copy. Copy is disabled for non-greedy requests, with a target backend sampler attached,
+with more than one configured slot, or with EAGLE3, MTP, DSpark or LiliCorr (including `draft-dflash` aliases).
+
+```
+llama-server -m TARGET.gguf -md DRAFT.gguf -np 1 --temp 0 --spec-type ngram-copy,draft-dflash --spec-draft-n-max 7
+```
+
 ### n-gram Map (`ngram-simple`, `ngram-map-*`)
 
 These implementations search the token history for patterns and use matching sequences as draft candidates.
@@ -372,7 +385,7 @@ A DSpark draft keeps 3, also under `draft-dflash`, so it takes 3 rates and `L` w
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-copy]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -539,6 +552,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
 | `ngram-mod` | Use basic ngram hasher for speculative decoding with shared pool |
+| `ngram-copy` | Copy matching portions of the prompt at adaptive widths for greedy requests |
 
 **Example:** Server-instance used to refactor source code.
 ```bash

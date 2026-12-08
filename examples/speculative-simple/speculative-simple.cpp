@@ -25,6 +25,12 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    const auto & types = params.speculative.types;
+    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) != types.end()) {
+        LOG_ERR("%s: --spec-type ngram-copy requires the server generation loop\n", __func__);
+        return 1;
+    }
+
     if (params.n_predict < -1) {
         LOG_ERR("%s: --n-predict must be >= -1\n", __func__);
         return 1;
