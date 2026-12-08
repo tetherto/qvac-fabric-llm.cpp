@@ -1462,7 +1462,7 @@ sizes plus its 2 GiB turn headroom, so a roomy budget keeps the generated
 tokenizer and one only that projection fits keeps it on ggml.
 
 **Memory envelope.** Each charge covers 1.25 times the largest observed
-phase of the overlapped schedule, rounded up to 1 MiB. The schedule runs
+phase of the overlapped schedule, rounded up to 8 MiB. The schedule runs
 ggml calls while the sidecar is generated, compiled, loaded and warmed
 in the background, then for the generated and an adjacent copy alike; each
 tokenizer call is the production full-segment path (log-mel, encoder, ggml
@@ -1471,13 +1471,13 @@ of the prepare and load charges, with no additional margin.
 
 | Template | Prepare | Load and warm-up | Resident | Envelope |
 |---|---:|---:|---:|---:|
-| `moss-speech-tokenizer-30s` | 125 MiB (99.9) | 969 MiB (774.6) | 972 MiB (777.5) | 1,941 MiB |
-| `moss-sfx-vae-w320` | 517 MiB (413.0) | 1,290 MiB (1031.6) | 1,309 MiB (1047.3) | 2,599 MiB |
+| `moss-speech-tokenizer-30s` | 128 MiB (99.9) | 976 MiB (776.3) | 976 MiB (777.5) | 1,952 MiB |
+| `moss-sfx-vae-w320` | 520 MiB (413.0) | 1,296 MiB (1031.6) | 1,312 MiB (1047.3) | 2,608 MiB |
 
 Parentheses show the largest measurement in MiB across twelve Apple M2 runs
 (macOS 27.2.1) and Apple M4 Max CI runs (macOS 26.7.2) in `cpu_and_gpu`.
-The M4 Max results include sixty-three runs for each template.
-The largest whole-run increases above the warm ggml footprint were 864 MiB
+The M4 Max results include seventy-two runs for each template.
+The largest whole-run increases above the warm ggml footprint were 866 MiB
 for the tokenizer and 1,235 MiB for the VAE. Both resident charges include
 fp16 weights, twice the function I/O, and workspace to cover the observed
 steady state. Neither GPU route needs a compiler reserve. CI rechecks the

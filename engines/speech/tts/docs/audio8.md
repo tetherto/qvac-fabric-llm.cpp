@@ -804,7 +804,7 @@ the resident part with the stream buffers against the steady state,
 `ane_compile_reserve_bytes` against ANECompilerService's absolute size while
 loading, and the whole run against the fit charge. Each constant is 1.25
 times the largest value measured over every run on the validated hosts,
-rounded up to 1 MiB, so `memory.margin` is 1.0 (`memory.measured` records the
+rounded up to 8 MiB, so `memory.margin` is 1.0 (`memory.measured` records the
 runs and their basis). CI runs it three times on fresh identities; a run that
 records a new maximum fails until the constant is raised. `bench-audio8-codec-coreml` prints
 the existing warm prebuilt comparison against ggml GPU synthesis using
