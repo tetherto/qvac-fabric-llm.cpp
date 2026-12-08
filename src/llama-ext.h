@@ -134,6 +134,8 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 
 // whether the recurrent states run the deferred gated delta net commit; init turns a request off where a device lacks its ops
 LLAMA_API bool llama_memory_gdn_deferred(const llama_memory_t mem);
+// the deferred gdn commit also verifies trees (llama_batch_ext_set_tree_parent)
+LLAMA_API bool llama_memory_gdn_tree(const llama_memory_t mem);
 
 // a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
 LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,
@@ -171,7 +173,7 @@ LLAMA_API bool llama_batch_ext_set_tree_parent(struct llama_batch_ext * batch, i
 
 // Whether ctx verifies trees: every op of its model's graph that mixes tokens reads along the tree paths (qwen4exp, the
 // Qwen4-35B-A3B arch), and every part of its memory implements llama_memory_tree_accept() (a KV cache; recurrent states
-// with rollback slots, n_rs_seq > 0, and without the deferred gated delta net commit)
+// with rollback slots, n_rs_seq > 0, on the deferred gated delta net commit only where llama_memory_gdn_tree())
 LLAMA_API bool llama_tree_verify_supported(const struct llama_context * ctx);
 
 // After a tree verify of seq_id: keep[i] (n_tokens entries, in batch order) tells whether entry i is on the accepted

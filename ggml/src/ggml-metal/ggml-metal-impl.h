@@ -1598,6 +1598,7 @@ typedef struct {
     int32_t  rec_b;
     int32_t  fused; // 1 => the new base is written to dst_fuse (the recurrent cache)
     int32_t  gates; // 1 => g and beta are raw: g = softplus(g + dt) * a, beta = sigmoid(beta)
+    int32_t  n_idx; // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify)
 } ggml_metal_kargs_gated_delta_net_deferred;
 
 typedef struct {
@@ -1611,6 +1612,7 @@ typedef struct {
     uint64_t nb1;      // dst
     uint64_t nb2;
     uint64_t nb_h1;    // history row stride
+    int32_t  n_idx;    // rec_idx row: 3, or 3 + 2*K with the replay path and the block's parents (tree verify)
 } ggml_metal_kargs_gdn_conv_deferred;
 
 typedef struct {

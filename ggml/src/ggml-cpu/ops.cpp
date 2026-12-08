@@ -13211,9 +13211,14 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
     float * attn_out_base = (float *) dst->data;
     float * base_out_base = attn_out_base + S_v * H * n_tokens * n_seqs;
 
-    const int64_t per_thread = S_v + S_v * S_v;
-    float * delta = (float *) params->wdata + params->ith * per_thread + CACHE_LINE_SIZE_F32;
-    float * s     = delta + S_v;
+    const int64_t per_thread = S_v + 2 * S_v * S_v;
+    float * delta  = (float *) params->wdata + params->ith * per_thread + CACHE_LINE_SIZE_F32;
+    float * s      = delta + S_v;
+    float * s_base = s + S_v * S_v; // the state after the replay, for tree tokens
+
+    // the tree layout of rec_idx: {pending, read_row, write_row, path[K], parents[K]}
+    const int64_t n_idx = src_idx->ne[0];
+    const bool    tree  = n_idx > 3;
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
@@ -13249,41 +13254,72 @@ static void ggml_compute_forward_gated_delta_net_deferred_one_chunk(
         const float * s_in = (const float *) ((const char *) src_state->data + iv3 * src_state->nb[3] + iv1 * src_state->nb[2]);
         memcpy(s, s_in, S_v * S_v * sizeof(float));
 
-        const int32_t * idx = (const int32_t *) src_idx->data + 3 * iv3;
+        const int32_t * idx = (const int32_t *) src_idx->data + n_idx * iv3;
+
+        // the recorded row of replay step r, and the token whose state token t continues
+        const auto path_row = [&](int64_t r) -> int64_t { return tree ? idx[3 + r] : r; };
+        const auto parent   = [&](int64_t t) -> int64_t { return tree && t < K ? idx[3 + K + t] : t - 1; };
 
         // bring the base up to date with the rows of the previous call that were kept
         const float * rec_in  = (const float *) ((const char *) src_rec->data + idx[1] * src_rec->nb[1]);
               float * rec_out = (float *)       ((char *)       src_rec->data + idx[2] * src_rec->nb[1]);
         const int64_t pending = MAX(0, MIN((int64_t) idx[0], K));
-        for (int64_t r = 0; r < pending; ++r) {
+        for (int64_t p = 0; p < pending; ++p) {
+            const int64_t r = path_row(p);
             update(rec_in + (r * H_k + ik1) * S_k,
                    rec_in + rec_v + (r * H + iv1) * S_v,
                    rec_in + rec_g + (r * H + iv1) * G,
                    rec_in[rec_b + r * H + iv1]);
         }
+        if (tree) {
+            memcpy(s_base, s, S_v * S_v * sizeof(float));
+        }
 
         float * base_out = base_out_base + (iv3 * H + iv1) * S_v * S_v;
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
-        for (int64_t t = 0; t < n_tokens; t++) {
-            if (t == t_base) {
-                memcpy(base_out, s, S_v * S_v * sizeof(float));
-            }
-
-            const float * q_d = (const float *)((const char *)src_q->data + iv3 * nbq3 + t * nbq2 + iq1 * nbq1);
-            const float * k_d = (const float *)((const char *)src_k->data + iv3 * nbk3 + t * nbk2 + ik1 * nbk1);
-            const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
-
-            float         beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-            const float * g_d      =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
-
-            float g_act;
+        // the k, v, gate and beta of token t, the gates activated for raw ones
+        const auto token = [&](int64_t t, const float *& k_d, const float *& v_d, const float *& g_d, float & g_act, float & beta_val) {
+            k_d      = (const float *)((const char *)src_k->data + iv3 * nbk3 + t * nbk2 + ik1 * nbk1);
+            v_d      = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+            beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            g_d      =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
             if (gates) {
                 const float x = g_d[0] + dt_d[iv1];
                 g_act    = ((x > 20.0f) ? x : logf(1.0f + expf(x))) * a_d[iv1];
                 g_d      = &g_act;
                 beta_val = 1.0f / (1.0f + expf(-beta_val));
             }
+        };
+
+        for (int64_t t = 0; t < n_tokens; t++) {
+            if (t == t_base) {
+                memcpy(base_out, s, S_v * S_v * sizeof(float));
+            }
+
+            // a tree token whose parent is not the previous token: the base, then the tokens from the root to the parent
+            const int64_t par = parent(t);
+            if (par != t - 1) {
+                memcpy(s, s_base, S_v * S_v * sizeof(float));
+                int64_t anc[64];
+                int64_t n_anc = 0;
+                for (int64_t u = par; u >= 0 && n_anc < 64; u = parent(u)) {
+                    anc[n_anc++] = u;
+                }
+                for (int64_t i = n_anc - 1; i >= 0; --i) {
+                    const float * ka; const float * va; const float * ga; float gx; float ba;
+                    token(anc[i], ka, va, ga, gx, ba);
+                    update(ka, va, ga, ba);
+                }
+            }
+
+            const float * q_d = (const float *)((const char *)src_q->data + iv3 * nbq3 + t * nbq2 + iq1 * nbq1);
+            const float * k_d;
+            const float * v_d;
+            const float * g_d;
+            float         g_act;
+            float         beta_val;
+            token(t, k_d, v_d, g_d, g_act, beta_val);
 
             if (t >= t_base) {
                 const int64_t r = t - t_base;
@@ -13381,18 +13417,40 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
         const int64_t ih = ir % n_heads;
         const int64_t c0 = ih * head_dim;
 
-        const int32_t * idx = (const int32_t *) src_idx->data + 3 * is;
+        const int64_t   n_idx = src_idx->ne[0];
+        const bool      tree  = n_idx > 3; // {pending, read_row, write_row, path[K], parents[K]}
+        const int32_t * idx   = (const int32_t *) src_idx->data + n_idx * is;
         const int64_t pending = MAX(0, MIN((int64_t) idx[0], K));
 
         const float * h_in  = (const float *) ((const char *) src_hist->data + idx[1] * src_hist->nb[1]);
               float * h_out = (float *)       ((char *)       src_hist->data + idx[2] * src_hist->nb[1]);
 
+        // history column of window column i: the last n_win of the columns 0 .. n_win - 1 and n_win + path[p]
+        // (with a chain path[p] = p, so pending + i)
+        const auto win_col = [&](int64_t i) -> int64_t {
+            const int64_t e = pending + i;
+            return !tree || e < n_win ? e : n_win + idx[3 + (e - n_win)];
+        };
+
+        // the token whose input precedes token t's on its path: t - 1 for a chain, parents[t] in a tree
+        const auto parent = [&](int64_t t) -> int64_t { return tree && t < K ? idx[3 + K + t] : t - 1; };
+
         // conv input column i of channel c: the window for i < n_win, then the new inputs
         auto ci = [&](int64_t i, int64_t c) -> float {
             if (i < n_win) {
-                return h_in[(pending + i) * C + c];
+                return h_in[win_col(i) * C + c];
             }
             return *(const float *) ((const char *) src_x->data + (i - n_win) * src_x->nb[1] + is * src_x->nb[2] + c * sizeof(float));
+        };
+
+        // the column index (as ci) of the input s steps back from token t along its path: a token index while it
+        // stays in the block, then the window from its last column down
+        const auto col_back = [&](int64_t t, int64_t steps) -> int64_t {
+            int64_t e = t;
+            for (int64_t j = 0; j < steps; ++j) {
+                e = e >= 0 ? parent(e) : e - 1;
+            }
+            return n_win + e;
         };
 
         for (int64_t t = 0; t < n_tokens; ++t) {
@@ -13401,7 +13459,7 @@ static void ggml_compute_forward_gdn_conv_deferred_f32(
             for (int64_t c = 0; c < head_dim; ++c) {
                 float sum = 0.0f;
                 for (int64_t j = 0; j < d_conv; ++j) {
-                    sum += ci(t + j, c0 + c) * w[(c0 + c) * d_conv + j];
+                    sum += ci(col_back(t, d_conv - 1 - j), c0 + c) * w[(c0 + c) * d_conv + j];
                 }
                 y[c] = sum / (1.0f + expf(-sum));
             }

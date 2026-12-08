@@ -4363,7 +4363,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->s_copy_base_main  = ggml_view_1d(ctx0, inp->s_copy_base, n_seqs, 0);
         inp->s_copy_base_extra = ggml_view_1d(ctx0, inp->s_copy_base, n_rs - n_seqs, n_seqs * inp->s_copy_base->nb[0]);
 
-        inp->rec_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 3, n_seqs);
+        // {pending, read_row, write_row} per seq, with tree verify on the replay also the path and the parents
+        inp->rec_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, mctx_cur->get_gdn_n_idx(), n_seqs);
         ggml_set_input(inp->rec_idx);
     }
 

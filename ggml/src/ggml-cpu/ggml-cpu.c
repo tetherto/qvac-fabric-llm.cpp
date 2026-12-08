@@ -3347,8 +3347,9 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_GATED_DELTA_NET_DEFERRED:
                     {
+                        // delta, the state, and the base a tree token whose parent is not the previous token restarts from
                         const int64_t S_v = node->src[2]->ne[0];
-                        cur = (S_v + S_v * S_v) * sizeof(float) * n_tasks;
+                        cur = (S_v + 2 * S_v * S_v) * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_GATED_DELTA_NET_RAGGED:
                     {

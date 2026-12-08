@@ -245,7 +245,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const bool keep = cparams.n_rs_seq > 0;
 
-    GGML_ASSERT((!ubatch.is_tree() || (keep && !inp->rec_idx)) && "tree verify needs rollback snapshots, not the deferred commit");
+    // the deferred commit verifies a tree with the tree layout of rec_idx (its path and parents, see ggml_gated_delta_net_deferred)
+    GGML_ASSERT((!ubatch.is_tree() || (keep && (!inp->rec_idx || inp->rec_idx->ne[0] > 3))) &&
+            "tree verify needs rollback snapshots or the tree layout of the deferred commit");
 
     if (inp->rec_idx) {
         // deferred commit: replay the kept rows of the previous ubatch, run the block, record its

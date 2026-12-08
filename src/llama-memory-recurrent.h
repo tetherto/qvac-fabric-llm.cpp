@@ -46,8 +46,9 @@ public:
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     bool tree_accept(llama_seq_id seq_id, const std::vector<bool> & keep, llama_pos pos_last) override;
-    // a tree rolls back to the snapshot of its accepted path's last token: rollback slots, not the deferred commit
-    bool can_tree_accept() const override { return n_rs_seq > 0 && !gdn_deferred; }
+    // a tree rolls back to the snapshot of its accepted path's last token, or the deferred commit replays the accepted
+    // path where its ops take the tree layout (gdn_tree)
+    bool can_tree_accept() const override { return n_rs_seq > 0 && (!gdn_deferred || gdn_tree); }
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -92,6 +93,9 @@ public:
     // overwrites the slot it replays from. rollback then only changes how many rows get replayed.
     bool    gdn_deferred = false;
     bool    gdn_inplace  = false; // update the base states in place (single cell only)
+    // tree verify on the deferred commit: the ops take the tree layout of rec_idx (the replay path and the parents of the
+    // block's tokens), and a tree's accepted path (tree_accept) is what the next ubatch replays
+    bool    gdn_tree     = false;
 
     // a PLE conv history row (qwen4exp) with its rollback planes: it keeps them with the deferred gdn commit too
     bool    ple_planes   = false;
@@ -110,9 +114,23 @@ public:
     std::vector<uint8_t>  rec_slot; // per cell: the record slot holding the current rows
     std::vector<uint32_t> rec_rows; // per cell: rows recorded by the last ubatch
 
-    // fills the base-state copy indices and the {pending, read_row, write_row} triples of a ubatch,
-    // then advances the record metadata. must run before s_copy() consumes the rollback indices.
-    void set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens);
+    // gdn_tree, per cell: the rows of the last ubatch form a tree, and the accepted path that tree_accept() keeps of it
+    // (rec_plen rows of rec_path, -1 before tree_accept())
+    std::vector<uint8_t>  rec_tree;
+    std::vector<int32_t>  rec_plen;
+    std::vector<int32_t>  rec_path; // [size * (n_rs_seq + 1)]
+
+    // the recorded rows to replay into the base of a cell, in order: the accepted path of a tree, else the first
+    // rec_rows - rollback rows
+    std::vector<int32_t> gdn_replay_rows(uint32_t cell_id, uint32_t rollback) const;
+
+    // the rec_idx row of a sequence: {pending, read_row, write_row}, with gdn_tree also path[K] and parents[K]
+    int64_t gdn_n_idx() const { return gdn_tree ? 3 + 2*(int64_t) (n_rs_seq + 1) : 3; }
+
+    // fills the base-state copy indices and the rec_idx rows of a ubatch (tree_parent: the parents of a tree verify
+    // ubatch, else null), then advances the record metadata. must run before s_copy() consumes the rollback indices.
+    void set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens,
+            const int32_t * tree_parent);
 
     // computed before each graph build
     uint32_t n = 0;
@@ -178,17 +196,17 @@ private:
     size_t size_p_bytes() const;
     size_t size_d_bytes() const;
 
-    // the base state of a cell brought up to date with its pending recorded rows (gdn_deferred)
-    std::vector<float> gdn_deferred_state(int32_t il, uint32_t cell_id, uint32_t pending) const;
+    // the base state of a cell brought up to date with its pending recorded rows (gdn_deferred, see gdn_replay_rows)
+    std::vector<float> gdn_deferred_state(int32_t il, uint32_t cell_id, const std::vector<int32_t> & rows) const;
 
     // conv state <-> conv input history of a cell (gdn_deferred), in the r row layout
-    std::vector<float> gdn_deferred_conv_state(int32_t il, uint32_t cell_id, uint32_t pending) const;
+    std::vector<float> gdn_deferred_conv_state(int32_t il, uint32_t cell_id, const std::vector<int32_t> & rows) const;
     void               gdn_deferred_set_conv_state(int32_t il, uint32_t cell_id, const float * conv_state);
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    // s_cells/s_pending: per written cell, the s row and the rows still to replay into it (gdn_deferred only)
+    // s_cells/s_rows: per written cell, the s row and the rows still to replay into it (gdn_deferred only)
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
-            const std::vector<uint32_t> & s_cells = {}, const std::vector<uint32_t> & s_pending = {}) const;
+            const std::vector<uint32_t> & s_cells = {}, const std::vector<std::vector<int32_t>> & s_rows = {}) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -238,6 +256,7 @@ public:
     ggml_tensor * get_h_l(int32_t il) const;
 
     bool    get_gdn_deferred() const;
+    int64_t get_gdn_n_idx() const; // the rec_idx row (see llama_memory_recurrent::gdn_n_idx)
     int64_t get_gdn_k() const; // record rows per slot (n_rs_seq + 1)
 
     int32_t s_copy(int i) const;
