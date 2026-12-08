@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -4171,8 +4172,30 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
 
+    // GGML_METAL_FUSION_SKIP: comma-separated ggml_metal_fusion_id values left unfused, to measure one fusion at a time
+    static const uint64_t skip = [] {
+        uint64_t mask = 0;
+        const char * env = getenv("GGML_METAL_FUSION_SKIP");
+        for (const char * p = env; p && *p; ) {
+            char * end = nullptr;
+            const long id = strtol(p, &end, 10);
+            if (end == p) {
+                break;
+            }
+            if (id > 0 && id < 64) {
+                mask |= 1ull << id;
+            }
+            p = *end == ',' ? end + 1 : end;
+        }
+        return mask;
+    }();
+
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
         const int n_ops = (int) fusion.ops.size();
+
+        if (skip && (skip >> fusion.id) & 1) {
+            continue;
+        }
 
         // only look for a longer match than the current best
         if (n_ops <= best) {
