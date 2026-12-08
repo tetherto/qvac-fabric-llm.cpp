@@ -2136,6 +2136,40 @@ static bool ggml_metal_fusion_check_mul_mv_glu(
     return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
 }
 
+// MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down): the MoE experts of several tokens on the sorted
+// matrix-unit kernels. The down projection reads the GLU output with the same ids, so it takes the tile list that the
+// gate/up pass sorted (after the GLU output) instead of sorting the pairs again
+static bool ggml_metal_fusion_check_moe_srt(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    static const ggml_metal_fusion glu_fusion(GGML_METAL_FUSION_MUL_MV_GLU,
+            { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, {}, true, ggml_metal_fusion_check_mul_mv_glu);
+
+    if (!ggml_metal_fusion_check_mul_mv_glu(&glu_fusion, nodes, gf, node_idxs, idx, mode)) {
+        return false;
+    }
+
+    const ggml_tensor * glu  = nodes[2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * down = nodes[3];
+
+    if (down->src[1] != glu || down->src[2] != gate->src[2] || gate->ne[2] <= 1 || down->ne[2] != gate->ne[2] ||
+        !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL && (ggml_metal_fusion_overlap(down, glu) || ggml_metal_fusion_overlap(down, down->src[2]))) {
+        return false;
+    }
+
+    const int outputs[1] = { node_idxs[idx + 3] };
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), outputs, 1);
+}
+
 // stacked ffn_gate_up_exps: MUL_MAT_ID -> VIEW (gate half) -> VIEW (up half) -> GLU
 static bool ggml_metal_fusion_check_mul_mv_glu_stacked(
         const ggml_metal_fusion      * fusion,
@@ -2630,6 +2664,7 @@ static const std::vector<ggml_op> ops_ssm_conv_state_norm = {
 static const std::vector<ggml_op> ops_mul_mv_glu         = { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
 static const std::vector<ggml_op> ops_mul_mv_id_glu      = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_mul_mv_id_glu_stkd = { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_moe_srt            = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
@@ -3505,6 +3540,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
+    { GGML_METAL_FUSION_MOE_SRT,       ops_moe_srt,            {}, true, ggml_metal_fusion_check_moe_srt },
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_glu,         {}, true, ggml_metal_fusion_check_mul_mv_glu },
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu,      {}, true, ggml_metal_fusion_check_mul_mv_glu },
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu_stkd, {}, true, ggml_metal_fusion_check_mul_mv_glu_stacked },
@@ -4049,8 +4085,9 @@ void ggml_metal_fusion_add_alloc_deps(
             }
             // the last node of a match can head another pattern, which fires when this one's check fails: the MUL of
             // MUL_MAT_ID + MUL, UNARY + MUL or RMS_NORM + MUL heads MOE_REDUCE or SNAKE (muse-spark's post-expert norm
-            // weighs the experts in the MUL of an RMS_NORM + MUL), the mat-mul of GLU + MUL_MAT heads MUL_MAT + ADD.
-            // rescan it so both get their deps
+            // weighs the experts in the MUL of an RMS_NORM + MUL), the mat-mul of GLU + MUL_MAT heads MUL_MAT + ADD, and
+            // the down projection of a MoE pair (whose deps cover MUL_MAT_ID + MUL_MAT_ID + GLU, which fires at the other
+            // token counts) heads MUL_MAT_ID + MUL: rescan it so both get their deps
             i += best_raw - 2;
         }
     }

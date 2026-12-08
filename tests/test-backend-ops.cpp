@@ -12628,6 +12628,7 @@ enum class mmid_repack_variant {
     glu_stacked, // gate_up MUL_MAT_ID, the gate and up halves as views, SWIGLU (Qwen4-35B-A3B's ffn_gate_up_exps)
     glu_split,   // gate and up MUL_MAT_IDs of two weights, SWIGLU
     mul,         // MUL_MAT_ID times the routing weights
+    glu_split_down, // glu_split, then the down MUL_MAT_ID of the same ids, routed by an argsort's top k (a MoE FFN)
 };
 
 static const char * mmid_repack_variant_name(mmid_repack_variant v) {
@@ -12636,6 +12637,7 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
         case mmid_repack_variant::glu_stacked: return "glu_stacked";
         case mmid_repack_variant::glu_split:   return "glu_split";
         case mmid_repack_variant::mul:         return "mul";
+        case mmid_repack_variant::glu_split_down: return "glu_split_down";
     }
     return "?";
 }
@@ -12677,6 +12679,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
             case mmid_repack_variant::glu_stacked: return { "MUL_MAT_ID+GLU", "MUL_MAT_ID+VIEW+VIEW+GLU" };
             case mmid_repack_variant::glu_split:   return { "MUL_MAT_ID+MUL_MAT_ID+GLU" };
             case mmid_repack_variant::mul:         return { "MUL_MAT_ID+MUL" };
+            case mmid_repack_variant::glu_split_down: return { "MUL_MAT_ID+MUL_MAT_ID+GLU", "MUL_MAT_ID+MUL_MAT_ID+GLU+MUL_MAT_ID" };
             default:                               return {};
         }
     }
@@ -12710,11 +12713,20 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         ggml_tensor * as = ggml_new_tensor_3d(ctx_weights, type_a, k, glu_stacked ? 2*m : m, n_mats);
         ggml_set_name(as, "as");
 
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
-        ggml_set_name(ids, "ids");
-        if (n_used != n_mats) {
-            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
-            ggml_set_name(ids, "view_of_ids");
+        ggml_tensor * ids = nullptr;
+        if (variant == mmid_repack_variant::glu_split_down) {
+            // the experts of a router: never -1, so the sorted kernels skip their zeroing
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_mats, n);
+            ggml_set_name(logits, "logits");
+            ids = ggml_argsort_top_k(ctx, logits, n_used);
+            ggml_set_name(ids, "ids_top_k");
+        } else {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            ggml_set_name(ids, "ids");
+            if (n_used != n_mats) {
+                ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+                ggml_set_name(ids, "view_of_ids");
+            }
         }
 
         ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
@@ -12742,6 +12754,15 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
                     ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
                     ggml_set_name(w, "w");
                     out = ggml_mul(ctx, out, w);
+                } break;
+            case mmid_repack_variant::glu_split_down:
+                {
+                    ggml_tensor * as_up = ggml_new_tensor_3d(ctx_weights, type_a, k, m, n_mats);
+                    ggml_set_name(as_up, "as_up");
+                    out = ggml_swiglu_split(ctx, out, ggml_mul_mat_id(ctx, as_up, b, ids));
+                    ggml_tensor * as_down = ggml_new_tensor_3d(ctx_weights, type_a, m, k, n_mats);
+                    ggml_set_name(as_down, "as_down");
+                    out = ggml_mul_mat_id(ctx, as_down, out, ids);
                 } break;
         }
         ggml_set_name(out, "out");
@@ -22808,6 +22829,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_split));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split));
+    // the whole expert FFN (gate, up, SWIGLU, down) with argsort-routed ids: from 12 tokens one sort of the pairs serves
+    // both sorted passes (Metal GGML_METAL_FUSION_MOE_SRT), below the mat-vec path
+    for (int64_t n : { 5, 12, 16, 33, 64 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split_down));
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
