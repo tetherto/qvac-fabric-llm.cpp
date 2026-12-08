@@ -702,6 +702,77 @@ static bool check_batched_injection() {
     return ok;
 }
 
+static constexpr int N_REUSE_STEPS = 6;
+
+// injects one or two rows, as a verify step accepts them, then drafts and drops the drafted cells
+static void inject_and_draft(llama_context * target, llama_context * draft, common_speculative * spec, llama_pos & pos, int step) {
+    common_batch batch(target);
+    const int n_rows = 1 + step % 2;
+    for (int i = 0; i < n_rows; ++i, ++pos) {
+        batch.add(1 + pos % (N_VOCAB - 1), pos, 0, false);
+    }
+    GGML_ASSERT(llama_process(target, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    GGML_ASSERT(common_speculative_process(spec, batch));
+
+    llama_tokens proposal;
+    auto & dp = common_speculative_get_draft_params(spec, 0);
+    dp.drafting = true;
+    dp.pos0 = pos;
+    dp.id_last = 1;
+    dp.result = &proposal;
+    common_speculative_draft(spec);
+    llama_memory_seq_rm(llama_get_memory(draft), 0, pos, -1);
+}
+
+// a draft that alternates injections of different sizes with drafts reuses its draft graph and never re-plans at the
+// same graph size
+static bool check_injection_reuse() {
+    if (!write_model(case_type::batched_injection, true)) {
+        return false;
+    }
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    auto target_model = make_injection_target(mp);
+    llama_model_ptr draft_model(llama_model_load_from_file(PATH, mp));
+    if (!target_model || !draft_model) {
+        return false;
+    }
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 2 * N_EMBD;
+    cp.n_batch = cp.n_ubatch = 2 * N_BLOCK;
+    cp.n_seq_max = 1;
+    cp.n_threads = cp.n_threads_batch = 1;
+    llama_context_ptr target(llama_init_from_model(target_model.get(), cp));
+    GGML_ASSERT(target);
+    cp.n_ubatch = N_BLOCK;
+    cp.ctx_other = target.get();
+    llama_context_ptr draft(llama_init_from_model(draft_model.get(), cp));
+    GGML_ASSERT(draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    params.draft.n_max = params.draft.n_min = 1;
+    params.draft.p_min = 0.0f;
+    common_speculative_ptr spec(common_speculative_init(params, 1));
+    GGML_ASSERT(spec && llama_supports_embd_row(draft.get()));
+
+    llama_pos pos = 0;
+    for (int step = 0; step < N_REUSE_STEPS; ++step) {
+        inject_and_draft(target.get(), draft.get(), spec.get(), pos, step);
+    }
+
+    const auto perf = llama_perf_context(draft.get());
+    const bool ok = perf.n_reused >= N_REUSE_STEPS - 1 && perf.n_reallocs_same == 0;
+    printf("DFlash2 injection reuse: %d steps, graphs reused %d, reallocs %d same / %d changed (%s)\n",
+            N_REUSE_STEPS, perf.n_reused, perf.n_reallocs_same, perf.n_reallocs_diff, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool extraction_enabled(const llama_context * ctx) {
     const auto & layers = ctx->get_cparams().embeddings_layer_inp;
     return std::any_of(layers.begin(), layers.end(), [](llama_layer_input l) { return l != LLAMA_LAYER_INPUT_NONE; });
@@ -848,6 +919,10 @@ int main() {
     }
     if (!check_batched_injection()) {
         fprintf(stderr, "FAIL: DFlash2 multi-sequence injection\n");
+        ++failures;
+    }
+    if (!check_injection_reuse()) {
+        fprintf(stderr, "FAIL: a DFlash2 draft that alternates injections and drafts did not reuse its draft graph\n");
         ++failures;
     }
     std::remove(PATH);
