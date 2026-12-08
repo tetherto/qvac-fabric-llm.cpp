@@ -322,6 +322,7 @@ llama_test(test-llama-archs NAME test-layer-inp-read-event ARGS --layer-inp-read
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
 llama_test(test-llama-archs NAME test-conv-slot-order ARGS --conv-slot-order)
+llama_test(test-llama-archs NAME test-qwen4-rs-inplace ARGS --qwen4-rs-inplace)
 set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
 if (NOT GGML_WEBGPU)
     llama_test(test-llama-archs NAME test-qsa-unified-multiseq ARGS --qsa-unified-multiseq --seed 1)

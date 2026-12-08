@@ -27,6 +27,8 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <regex>
@@ -214,6 +216,7 @@ static void usage(char ** argv) {
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --conv-slot-order        Run only the one-slot-order-per-graph rollback test (must be the sole argument)\n\n");
+    LOG("  --qwen4-rs-inplace [file]  Check qwen4exp recurrent gathers; optionally dump logits and state for A/B\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
     LOG("  %s -a qwen35moe\n", argv[0]);
@@ -3661,6 +3664,137 @@ static int test_conv_slot_order() {
     return 0;
 }
 
+struct qwen4_rs_trace {
+    int64_t ssm_rows  = 0;
+    int64_t conv_rows = 0;
+    int     layers    = 0;
+
+    static bool observe(ggml_tensor * t, bool ask, void * data) {
+        if (!ask || ggml_is_empty(t)) {
+            return false;
+        }
+        auto & trace = *static_cast<qwen4_rs_trace *>(data);
+        if (t->op == GGML_OP_GATED_DELTA_NET) {
+            ++trace.layers;
+        } else if (t->op == GGML_OP_GET_ROWS) {
+            const ggml_tensor * source = t->src[0]->view_src ? t->src[0]->view_src : t->src[0];
+            if (strncmp(source->name, "cache_s_l", sizeof("cache_s_l") - 1) == 0) {
+                trace.ssm_rows += t->ne[1];
+            } else if (strncmp(source->name, "cache_r_l", sizeof("cache_r_l") - 1) == 0) {
+                trace.conv_rows += t->ne[1];
+            }
+        }
+        return false;
+    }
+};
+
+static void dump_qwen4_rs_state(std::ostream & out, llama_context * ctx, llama_seq_id seq) {
+    constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx, seq, flags));
+    GGML_ASSERT(!state.empty());
+    GGML_ASSERT(llama_state_seq_get_data_ext(ctx, state.data(), state.size(), seq, flags) == state.size());
+    out.write(reinterpret_cast<const char *>(state.data()), state.size());
+}
+
+static int test_qwen4_rs_inplace(const char * dump_path) {
+    constexpr size_t seed = 4321;
+    constexpr float stdev = 0.1f;
+    init_normal_pool(seed, stdev);
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, false);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    mp.progress_callback = silent_model_load_progress;
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+
+    constexpr llama_pos prompt = 4;
+    constexpr llama_pos draft = 3;
+    constexpr uint32_t n_seqs = 3;
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(n_seqs * (prompt + draft + 3), n_vocab, seed);
+    std::ofstream dump;
+    if (dump_path) {
+        dump.exceptions(std::ios::failbit | std::ios::badbit);
+        dump.open(dump_path, std::ios::binary);
+    }
+    qwen4_rs_trace trace;
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 256;
+    cp.n_batch = cp.n_ubatch = 16;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.kv_unified = true;
+    cp.cb_eval = qwen4_rs_trace::observe;
+    cp.cb_eval_user_data = &trace;
+    bool ok = true;
+
+    const auto step = [&](llama_context * ctx, const char * phase, std::initializer_list<llama_seq_id> seqs,
+                          llama_pos first, llama_pos end, int64_t rows_per_layer) {
+        common_batch batch(ctx);
+        for (llama_seq_id seq : seqs) {
+            for (llama_pos pos = first; pos < end; ++pos) {
+                batch.add(tokens[n_seqs * pos + seq], pos, seq, true);
+            }
+        }
+        trace = {};
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        if (rows_per_layer >= 0) {
+            printf("%s: %d GDN layers, %" PRId64 " SSM and %" PRId64 " conv gathered rows (expected %" PRId64 " each)\n",
+                   phase, trace.layers, trace.ssm_rows, trace.conv_rows, rows_per_layer * trace.layers);
+            ok &= trace.layers > 0 && trace.ssm_rows == rows_per_layer * trace.layers &&
+                                      trace.conv_rows == rows_per_layer * trace.layers;
+        }
+        if (dump_path) {
+            for (size_t i = 0; i < seqs.size() * (end - first); ++i) {
+                const float * logits = llama_get_logits_ith(ctx, i);
+                GGML_ASSERT(logits);
+                dump.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
+            }
+            for (llama_seq_id seq : seqs) {
+                dump_qwen4_rs_state(dump, ctx, seq);
+            }
+        }
+    };
+
+    {
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+        step(ctx.get(), "single prompt", { 0 }, 0, prompt, -1);
+        step(ctx.get(), "single decode", { 0 }, prompt, prompt + 1, 0);
+    }
+    cp.n_seq_max = n_seqs;
+    {
+        // without partial rollback every sequence reads its state in place; a cell swap moves only the swapped rows
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+        step(ctx.get(), "multi prompt, no rollback", { 0, 1, 2 }, 0, prompt, -1);
+        step(ctx.get(), "multi decode, no rollback", { 0, 1, 2 }, prompt, prompt + 1, 0);
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, -1, -1));
+        step(ctx.get(), "swap, no rollback", { 0, 2 }, prompt + 1, prompt + 2, 2);
+    }
+    // with partial rollback the states are gathered, so a rollback leaves the graph reusable
+    cp.n_rs_seq = draft - 1;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx && llama_n_rs_seq(ctx.get()) == cp.n_rs_seq);
+    step(ctx.get(), "multi prompt", { 0, 1, 2 }, 0, prompt, -1);
+    step(ctx.get(), "multi decode", { 0, 1, 2 }, prompt, prompt + 1, n_seqs);
+    const llama_pos verify = prompt + 1;
+    step(ctx.get(), "verify middle sequence", { 1 }, verify, verify + draft, 1);
+    // Seq 2 takes seq 1's cell: the gather reads both sequences, seq 2's moved row and seq 1's rollback snapshots.
+    step(ctx.get(), "swap", { 0, 2 }, verify, verify + 1, -1);
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, verify + 1, -1));
+    if (dump_path) {
+        dump_qwen4_rs_state(dump, ctx.get(), 1);
+    }
+    step(ctx.get(), "rollback replay", { 1 }, verify + 1, verify + 2, 1);
+    if (dump_path) {
+        dump.close();
+    }
+    return ok ? 0 : 1;
+}
+
 // Zero block weights keep the residual equal to the token embedding. The attention gate is sigmoid(0).
 static constexpr uint32_t QWEN4_CAPTURE_ATTN_MIX_LAYERS = 40;
 static constexpr uint32_t QWEN4_CAPTURE_OTHER_LAYERS    = 48;
@@ -3795,6 +3929,10 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--conv-slot-order") == 0) {
         return test_conv_slot_order();
+    }
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--qwen4-rs-inplace") == 0) {
+        common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+        return test_qwen4_rs_inplace(argc == 3 ? argv[2] : nullptr);
     }
     std::random_device rd;
 
