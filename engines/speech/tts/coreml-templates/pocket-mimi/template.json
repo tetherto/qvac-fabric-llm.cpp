@@ -284,10 +284,10 @@
   "memory": {
     "runtime_weight_bytes": 20621824,
     "workspace_bytes": 0,
-    "compile_peak_bytes": 60817408,
-    "ane_compile_reserve_bytes": 1608515584,
+    "compile_peak_bytes": 69206016,
+    "ane_compile_reserve_bytes": 1610612736,
     "load_peak_bytes": {
-      "cpu_and_ane": 71303168,
+      "cpu_and_ane": 75497472,
       "all": null,
       "cpu_and_gpu": null,
       "cpu_only": null
@@ -308,9 +308,9 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 99,
+      "runs": 153,
       "resident_bytes": 28926848,
-      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts (99 run reports: 27 on an Apple M2, macOS 27.2.1; 72 on the CI runners' Apple M4 Max, macOS 26.7.2), rounded up to 1 MiB, so the envelope's own margin is 1.0. The schedule (test-pocket-coreml --generated BUNDLE --memory-schedule DIR) generates, compiles, loads and warms both Pocket sidecars in the background (one Core ML job at a time) while ggml FlowLM and Mimi keep working: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this stage's prepare over the footprint just before it began, and load_peak_bytes its load and warm-up over the footprint just before the load. The two templates' resident parts (weights, 2 x I/O, the step's KV state and the step's workspace_bytes) together cover 1.25 x the largest steady state with both sidecars running, over the footprint just before the first load (458.5 MiB, M4 Max): on the M4 Max the step on cpu_and_gpu holds GPU working memory the M2 does not (steady up to 4.4 x the M2's largest, 103.3 MiB), which the step's workspace_bytes carries; Mimi's workspace is 0. ane_compile_reserve_bytes is 1.25 x ANECompilerService's largest absolute size while the decoder loaded on any host: no run could start the service clean (it runs as root under aned and does not exit when idle), so its growth over a service that already held memory (at most 41.6 MiB on the M2 and 323.6 MiB on the M4 Max) understates a cold compile; the absolute size, which includes other processes' compiles on the same Mac (on the CI runners it ranged from 312.0 to 930.4 MiB with the same job), is the conservative basis."
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts (153 run reports: 27 on an Apple M2, macOS 27.2.1; 126 on the CI runners' Apple M4 Max, macOS 26.7.2), rounded up to 8 MiB, so the envelope's own margin is 1.0. The schedule (test-pocket-coreml --generated BUNDLE --memory-schedule DIR) generates, compiles, loads and warms both Pocket sidecars in the background (one Core ML job at a time) while ggml FlowLM and Mimi keep working: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers this stage's prepare over the footprint just before it began, and load_peak_bytes its load and warm-up over the footprint just before the load. The two templates' resident parts (weights, 2 x I/O, the step's KV state and the step's workspace_bytes) together cover 1.25 x the largest steady state with both sidecars running, over the footprint just before the first load (458.5 MiB, M4 Max): on the M4 Max the step on cpu_and_gpu holds GPU working memory the M2 does not (steady up to 4.4 x the M2's largest, 103.3 MiB), which the step's workspace_bytes carries; Mimi's workspace is 0. ane_compile_reserve_bytes is 1.25 x ANECompilerService's largest absolute size while the decoder loaded on any host: the service runs as root under aned and does not exit when idle, so only 6 M4 Max runs found it clean (it grew at most 51.5 MiB in them), and its growth over a service that already held memory (at most 41.6 MiB on the M2 and 460.9 MiB on the M4 Max, other jobs' compiles included) does not measure a cold compile; the absolute size, which includes other processes' compiles on the same Mac (on the CI runners it ranged from 41.2 to 1227.0 MiB with the same job), is the conservative basis."
     }
   },
   "prefer_ggml_on": [],

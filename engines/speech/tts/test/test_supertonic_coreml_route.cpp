@@ -139,7 +139,7 @@ tts_cpp::CoremlOptions at(const fs::path & cache) {
 // The templates' memory charges under `all` (the default), before the
 // margin. Each is 1.25 x the largest value measured over every overlapped
 // generated-schedule run on the validated hosts (an M2 and the M4 Max CI
-// runner), rounded up to 1 MiB, so the envelope's own margin is 1.0
+// runners), rounded up to 8 MiB, so the envelope's own margin is 1.0
 // (template.json memory.measured). Both templates compile the same program
 // with the same weights, so the load, resident and compiler-reserve charges
 // come from both templates' runs; the prepare is each template's own. A change
@@ -148,14 +148,14 @@ constexpr uint64_t MIB = 1ull << 20;
 constexpr uint64_t VOCODER_WEIGHTS = 50670336;                  // weight.bin
 constexpr uint64_t VOCODER_IO = 2 * (2 * (144 * 64 + 196608));  // latent and wav (fp16), twice
 constexpr uint64_t GENERATION_PEAK = 18 * MIB;                  // generation_peak_bytes
-constexpr uint64_t VOCODER_LOAD = 65 * MIB;      // 1.25 x 51.5 MiB (an M4 Max CI run with the weights in the process)
-constexpr uint64_t VOCODER_RESIDENT = 66 * MIB;  // 1.25 x 52.0 MiB of steady state, the same run
+constexpr uint64_t VOCODER_LOAD = 72 * MIB;      // 1.25 x 51.5 MiB (an M4 Max CI run with the weights in the process)
+constexpr uint64_t VOCODER_RESIDENT = 72 * MIB;  // 1.25 x 52.8 MiB of steady state (an M4 Max CI run)
 // 1.25 x 788.2 MiB, ANECompilerService's largest absolute size while loading
 // on any validated host (the M4 Max)
-constexpr uint64_t VOCODER_ANE_RESERVE = 986 * MIB;
+constexpr uint64_t VOCODER_ANE_RESERVE = 992 * MIB;
 const std::map<std::string, uint64_t> TEMPLATE_PREPARE = {
-    {SUPERTONIC_VOCODER_TEMPLATE_W64, 34 * MIB},       // 1.25 x 27.0 MiB (an M4 Max run)
-    {SUPERTONIC_VOCODER_TEMPLATE_PW2D_W64, 66 * MIB},  // 1.25 x 52.5 MiB (dequantising the pointwise weights, an M4 Max CI run)
+    {SUPERTONIC_VOCODER_TEMPLATE_W64, 40 * MIB},       // 1.25 x 28.6 MiB (an M4 Max CI run)
+    {SUPERTONIC_VOCODER_TEMPLATE_PW2D_W64, 72 * MIB},  // 1.25 x 52.5 MiB (dequantising the pointwise weights, an M4 Max CI run)
 };
 
 void template_charges(const supertonic_vocoder_route & r) {
