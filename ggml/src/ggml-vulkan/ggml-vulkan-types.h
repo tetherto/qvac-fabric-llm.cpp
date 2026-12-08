@@ -1004,6 +1004,8 @@ struct vk_device_struct {
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
     vk_pipeline pipeline_mmid_routed[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mmid_routed_pair[GGML_TYPE_COUNT][2]; // output f32, staged f16
+    vk_pipeline pipeline_count_experts_f16;
     matmul_tile_selector_t matmul_tile_selector;
     matmul_tile_selector_t matmul_id_tile_selector;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f16acc;
@@ -1956,6 +1958,7 @@ struct ggml_backend_vk_context {
     bool fused_fwht_signed {};
     // GLU whose result the next MUL_MAT writes as its B straight from the GLU inputs (GLU_MUL_MAT: q8_1, or f16 for XL)
     ggml_tensor * fused_glu_q8_1 {};
+    ggml_type routed_pair_output = GGML_TYPE_COUNT;
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
@@ -1976,6 +1979,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> mmid_prefetch_count {};
     std::atomic<uint64_t> mmid_routed_count {};
     std::atomic<uint64_t> mmid_routed_scale_count {};
+    std::atomic<uint64_t> mmid_routed_pair_count {};
+    std::atomic<uint64_t> mmid_routed_pair_f16_count {};
     std::atomic<uint64_t> mmid_prefetch_q4_k_wide_count {};  // Q4_K expert GEMMs on the 128x32 register-prefetch tile
     std::atomic<uint64_t> mmid_prefetch_k_gate_up_count {};
     std::atomic<uint64_t> mmid_prefetch_k_high_rows_count {};

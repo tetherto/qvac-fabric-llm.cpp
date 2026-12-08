@@ -857,6 +857,10 @@ void process_shaders() {
     for (const std::string t : {"q4_k", "q5_k", "q6_k"}) {
         string_to_spv("matmul_id_subgroup_" + t + "_f16_routed", "mul_mm_id_routed.comp",
                       {{"DATA_A_" + to_uppercase(t), "1"}}, true, true, false, false);
+        for (const std::string bits : {"16", "32"}) {
+            string_to_spv("matmul_id_subgroup_" + t + "_f16_routed_pair_f" + bits, "mul_mm_id_routed.comp",
+                          {{"DATA_A_" + to_uppercase(t), "1"}, {"ROUTED_PAIR_BITS", bits}}, true, true);
+        }
     }
 #endif
 
@@ -1541,6 +1545,7 @@ void process_shaders() {
 
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"USE_SUBGROUPS", "1"}}));
+    string_to_spv("count_experts_f16", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"DST_F16", "1"}}));
 
     for (std::string dim_str : {"", "_3d"}) {
         for (bool bda : {false, true}) {

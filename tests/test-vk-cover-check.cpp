@@ -130,10 +130,44 @@ bool check_pattern(const ggml_vk_cover_test_device & d, const planted_pattern & 
     return ok;
 }
 
+static bool check_routed_pair_order(const ggml_vk_cover_test_device & d, int tokens) {
+    planted_graph g;
+    constexpr int k = 256, m = 256, experts = 2, slots = 2;
+    auto * ids = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, slots, tokens);
+    auto * x = f32(g.ctx, k, 1, tokens);
+    auto projection = [&]() {
+        return ggml_mul_mat_id(g.ctx, ggml_new_tensor_3d(g.ctx, GGML_TYPE_Q4_K, k, m, experts), x, ids);
+    };
+    auto * up = projection(), * gate = projection();
+    auto * glu = ggml_swiglu_split(g.ctx, gate, up);
+    auto * down = ggml_mul_mat_id(g.ctx, ggml_new_tensor_3d(g.ctx, GGML_TYPE_Q4_K, m, k, experts), glu, ids);
+    auto * scale = ggml_scale(g.ctx, f32(g.ctx, 1, slots, tokens), 0.5f);
+    auto * out = ggml_mul(g.ctx, down, scale);
+    // The first node's lookahead can steal either projection; down's independent scale arrives late.
+    ggml_build_forward_expand(g.graph, ggml_sqr(g.ctx, f32(g.ctx, k)));
+    ggml_build_forward_expand(g.graph, up);
+    ggml_build_forward_expand(g.graph, out);
+    ggml_backend_graph_optimize_params params { ignore_dep, nullptr };
+    d.backend->iface.graph_optimize(d.backend, g.graph, &params);
+    for (int i = 0; i + 4 < ggml_graph_n_nodes(g.graph); ++i) {
+        if (ggml_graph_node(g.graph, i) == up && ggml_graph_node(g.graph, i+1) == gate &&
+            ggml_graph_node(g.graph, i+2) == glu && ggml_graph_node(g.graph, i+3) == down &&
+            ggml_graph_node(g.graph, i+4) == out) {
+            std::printf("  routed pair order at %d rows/expert: OK\n", tokens);
+            return true;
+        }
+    }
+    std::fprintf(stderr, "routed pair lost adjacency at %d rows/expert\n", tokens);
+    return false;
+}
+
 int test_cover(const ggml_vk_cover_test_device & d) {
     bool ok = true;
     for (const planted_pattern & p : planted_patterns) {
         ok &= check_pattern(d, p);
+    }
+    for (int n : {1, 63, 64, 128, 256}) {
+        ok &= check_routed_pair_order(d, n);
     }
     std::printf("%s\n", ok ? "every planted pattern was found and no cover bit hid a match" : "FAIL");
     return ok ? 0 : 1;

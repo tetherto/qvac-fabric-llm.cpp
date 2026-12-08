@@ -6,6 +6,7 @@
 #define MMID_ROUTED_WAVES 8u
 #define MMID_ROUTED_WG (MMID_ROUTED_WAVES * 32u)
 #define MMID_ROUTED_BM (MMID_ROUTED_WAVES * MMID_ROUTED_F)
+#define MMID_ROUTED_PAIR_BM (MMID_ROUTED_BM / 2u)
 #define MMID_ROUTED_BN 128u
 #define MMID_ROUTED_BK 64u
 // the row pad keeps B fragment loads bank-conflict free; its LDS caps occupancy at 4 workgroups per WGP, so ACO may use

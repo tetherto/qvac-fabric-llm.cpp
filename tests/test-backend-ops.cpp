@@ -1502,6 +1502,7 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+    virtual bool serial_test() { return false; } // temporarily changes process-wide backend options
     virtual bool repeat_perf_output() { return true; }
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
@@ -12553,6 +12554,217 @@ struct test_mmid_routed : public Base {
     bool expect_no_fusion() override { return has_counter && !Routed; }
 };
 
+// Split routed gate/up -> SwiGLU -> routed down. The CPU reference checks the graph, then Vulkan
+// replays the same inputs with the pair switch flipped and compares every output bit.
+struct test_mmid_routed_pair : public test_case {
+    const ggml_type type, down_type;
+    const int n, experts, used, k, m;
+    const bool ragged, extra;
+    ggml_tensor * ids, * input, * gate, * up, * product, * down, * tail, * router;
+    backend_dispatch_counter pair   {"ggml_backend_vk_mmid_routed_pair_count"};
+    backend_dispatch_counter staged {"ggml_backend_vk_mmid_routed_pair_f16_count"};
+    backend_dispatch_counter single {"ggml_backend_vk_mmid_routed_count"};
+
+    test_mmid_routed_pair(ggml_type type, ggml_type down_type, int n, int experts = 2, int used = 2,
+                         int k = 256, int m = 256, bool ragged = false, bool extra = false) :
+        type(type), down_type(down_type), n(n), experts(experts), used(used), k(k), m(m), ragged(ragged), extra(extra) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_ROUTED_PAIR"; }
+    std::string vars() override { return VARS_TO_STR9(type, down_type, n, experts, used, k, m, ragged, extra); }
+    bool run_whole_graph() override { return true; }
+    bool serial_test() override { return true; }
+    bool repeat_perf_output() override { return false; }
+    double max_nmse_err() override { return 5e-4; } // CPU reference uses Q8_K activations, Vulkan uses f16
+    uint64_t op_flops(ggml_tensor *) override { return 6ULL * k * m * used * n; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        return ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+               !mmid_routed_takes(backend, type, experts, int64_t(used) * n);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, n);
+        input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, ragged ? used : 1, n);
+        gate  = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, k, m, experts), input, ids);
+        up    = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, k, m, experts), input, ids);
+        if (ragged && gf) {
+            ggml_build_forward_expand(gf, up); // reversed graph order must not swap SwiGLU's operands
+        }
+        product = ggml_swiglu_split(ctx, gate, up);
+        down    = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, down_type, m, k, experts), product, ids);
+        router  = nullptr;
+        if (mode == MODE_PERF) {
+            router = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, used, n);
+            tail = ggml_mul(ctx, down, router);
+        } else {
+            tail = extra ? ggml_concat(ctx, down, product, 0) : ggml_scale(ctx, down, 0.5f);
+        }
+        return tail;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        // The F32 product is observable only if the down doesn't consume a staged half result.
+        return extra || down_type == GGML_TYPE_F32 ? std::vector<ggml_tensor *>{product, down, tail} :
+                                                    std::vector<ggml_tensor *>{down, tail};
+    }
+
+    void poison_outputs() {
+        for (auto * t : {gate, up, product, down, tail}) {
+            ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t)); // NaN, including skipped rows
+        }
+    }
+
+    void initialize_tensors(ggml_context *) override {
+        std::minstd_rand rng(349);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        const auto sample = [&]() { return dist(rng); };
+        for (auto * w : {gate->src[0], up->src[0], down->src[0]}) {
+            // Distinct expert windows in a small quantized bank: no GB-sized float temporary for perf.
+            const int64_t rows = w->ne[1] + experts - 1;
+            std::vector<float> row(w->ne[0]);
+            std::vector<uint8_t> bank(rows * w->nb[1]);
+            for (int64_t r = 0; r < rows; ++r) {
+                if (mode == MODE_TEST && w == down->src[0]) {
+                    // A permuted diagonal exposes individual staged channels instead of summing away a half-ULP error.
+                    row[(r + w->ne[0] - 1) % w->ne[0]] = 0;
+                    row[r % w->ne[0]] = 1;
+                } else {
+                    std::generate(row.begin(), row.end(), sample);
+                }
+                ggml_quantize_chunk(w->type, row.data(), bank.data() + r * w->nb[1], 0, 1, w->ne[0], nullptr);
+            }
+            for (int e = 0; e < experts; ++e) {
+                ggml_backend_tensor_set(w, bank.data() + e * w->nb[1], e * w->nb[2], w->nb[2]);
+            }
+        }
+        std::vector<int32_t> routes(size_t(n) * used);
+        std::vector<int32_t> order(experts);
+        std::iota(order.begin(), order.end(), 0);
+        for (int t = 0; t < n; ++t) {
+            auto * row = routes.data() + size_t(t) * used;
+            if (mode == MODE_PERF) {
+                // Reproducible top-k without replacement: both timed processes see the very same expert histogram.
+                std::shuffle(order.begin(), order.end(), rng);
+                std::copy_n(order.begin(), used, row);
+            } else if (ragged) {
+                // One hot expert spanning N128, one empty, partial tiles, individual skips and an all-skipped token.
+                row[t % 2] = t == n - 1 ? -1 : 0;
+                row[1 - t % 2] = t == n - 1 || t % 13 == 0 ? -1 : 1 + t % (experts - 2);
+            } else {
+                for (int s = 0; s < used; ++s) {
+                    row[s] = (t + s) % experts;
+                }
+            }
+        }
+        ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+        for (auto * t : {input, router}) {
+            if (t) {
+                std::vector<float> values(ggml_nelements(t));
+                std::generate(values.begin(), values.end(), sample);
+                ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+            }
+        }
+        if (mode == MODE_TEST) {
+            poison_outputs();
+            for (auto * s : sentinels) {
+                ggml_backend_tensor_memset(s, 0x3c, 0, ggml_nbytes(s));
+            }
+        }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        for (auto * c : {&pair, &staged, &single}) {
+            c->sample(backend);
+        }
+        return 0;
+    }
+
+    std::string check_dispatch(ggml_backend_t backend, bool enabled) const {
+        const bool fused = enabled && !extra;
+        const bool routed_down = down_type != GGML_TYPE_F32;
+        const auto delta = [&](const backend_dispatch_counter & c, unsigned want) -> std::string {
+            if (!c.read) {
+                return std::string("missing ") + c.name;
+            }
+            const uint64_t got = c.read(backend) - c.before;
+            return got == want ? "" : std::string(c.name) + ": delta " + std::to_string(got) +
+                                      ", expected " + std::to_string(want);
+        };
+        auto error = delta(pair, fused);
+        if (error.empty()) { error = delta(staged, fused && routed_down); }
+        if (error.empty()) { error = delta(single, 2 * !fused + routed_down); }
+        return error;
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!mmid_routed_takes(backend, type, experts, int64_t(used) * n)) {
+            return {}; // CPU/reference only
+        }
+        const char * key = "GGML_VK_MMID_ROUTED_PAIR";
+        const char * old = getenv(key);
+        const bool had_value = old != nullptr;
+        const std::string original = old ? old : "";
+        const bool enabled = original != "0";
+        auto error = check_dispatch(backend, enabled);
+        if (!error.empty()) { return error; }
+
+        const auto nodes = fusion_test_nodes();
+        const auto bytes = [](ggml_tensor * t) {
+            std::vector<uint32_t> words(ggml_nelements(t));
+            ggml_backend_tensor_get(t, words.data(), 0, ggml_nbytes(t));
+            return words;
+        };
+        std::vector<std::vector<uint32_t>> first;
+        for (auto * t : nodes) {
+            first.push_back(bytes(t));
+        }
+        poison_outputs(); // a missed write on replay cannot inherit correct data from the first graph
+        begin_fusion_check(backend);
+        const auto set_option = [&](const char * v) {
+#ifdef _WIN32
+            return _putenv_s(key, v ? v : "");
+#else
+            return v ? setenv(key, v, 1) : unsetenv(key);
+#endif
+        };
+        if (set_option(enabled ? "0" : "1") != 0) { return "cannot switch routed pair"; }
+        const auto status = ggml_backend_graph_compute(backend, gf);
+        if (set_option(had_value ? original.c_str() : nullptr) != 0) { return "cannot restore routed pair switch"; }
+        if (status != GGML_STATUS_SUCCESS) { return "routed pair replay failed"; }
+        error = check_dispatch(backend, !enabled);
+        if (!error.empty()) { return error; }
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const auto replay = bytes(nodes[i]);
+            const auto p = std::mismatch(first[i].begin(), first[i].end(), replay.begin()).first;
+            if (p != first[i].end()) {
+                return std::string(ggml_op_desc(nodes[i])) + " differs with pair on/off at element " +
+                       std::to_string(p - first[i].begin());
+            }
+        }
+        return {};
+    }
+};
+
+static void add_mmid_routed_pair_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        if (perf) {
+            // Qwen4-35B-A3B layer: gate and up 2048->512, routed down 512->2048, top-8 of 256.
+            for (int n : {2048, 4096}) {
+                for (ggml_type down : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+                    cases.emplace_back(new test_mmid_routed_pair(type, down, n, 256, 8, 2048, 512));
+                }
+            }
+        } else {
+            for (int rows : {64, 128, 256}) {
+                cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, rows));
+            }
+            cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, 137, 4, 2, 512, 256, true));
+            cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_F32,  137, 4, 2, 256,  67, true));
+            cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, 137, 4, 2, 256, 256, true, true));
+        }
+    }
+}
+
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
@@ -20130,6 +20342,7 @@ static test_mul_mat_id_fusion * with_vec_scale_check(test_mul_mat_id_fusion * tc
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    add_mmid_routed_pair_cases(test_cases, false);
     add_single_query_softmax_tests(test_cases, false);
     add_qsa_prefill_tests(test_cases, false);
     add_speech_htp_cases(test_cases);
@@ -25282,6 +25495,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    add_mmid_routed_pair_cases(test_cases, true);
     add_single_query_softmax_tests(test_cases, true);
     add_qsa_prefill_tests(test_cases, true);
     // the Qwen4 QSA indexer selection around the radix-select width threshold
@@ -26376,20 +26590,25 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
             my_end = std::min(my_begin + chunk, test_cases.size());
         };
 
+        const auto eval_one = [&](test_case & test, ggml_backend_t b, ggml_backend_t b_cpu) {
+            const auto status = test.eval(b, b_cpu, op_names_filter, output_printer);
+            if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) { return; }
+            tests_run++;
+            if (status == test_status_t::OK) {
+                n_ok++;
+            } else if (status == test_status_t::FAIL) {
+                std::lock_guard<std::mutex> guard(failed_tests_mutex);
+                failed_tests.push_back(test.current_op_name + "(" + test.vars() + ")");
+            }
+        };
+
         const auto & run_tests = [&](ggml_backend_t b, ggml_backend_t b_cpu) {
             size_t my_begin, my_end;
             next_chunk(my_begin, my_end);
             while (my_begin < test_cases.size()) {
                 for (size_t i = my_begin; i < my_end; ++i) {
-                    auto & test = test_cases[i];
-                    test_status_t status = test->eval(b, b_cpu, op_names_filter, output_printer);
-                    if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) { continue; }
-                    tests_run++;
-                    if (status == test_status_t::OK) {
-                        n_ok++;
-                    } else if (status == test_status_t::FAIL) {
-                        std::lock_guard<std::mutex> guard(failed_tests_mutex);
-                        failed_tests.push_back(test->current_op_name + "(" + test->vars() + ")");
+                    if (!test_cases[i]->serial_test()) {
+                        eval_one(*test_cases[i], b, b_cpu);
                     }
                 }
                 next_chunk(my_begin, my_end);
@@ -26432,6 +26651,12 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
 
             if (workers_started == 0 && !test_cases.empty()) {
                 return false;
+            }
+        }
+        // No worker may read process environment while these cases flip it for an on/off replay.
+        for (const auto & test : test_cases) {
+            if (test->serial_test()) {
+                eval_one(*test, backend, backend_cpu.get());
             }
         }
 
