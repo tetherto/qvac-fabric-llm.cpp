@@ -94,7 +94,12 @@ enum class case_type {
     quantized_head,
     sliding_window,
     full_attention_window,
+    full_attention_injection,
 };
+
+static bool is_injection_case(case_type kind) {
+    return kind == case_type::batched_injection || kind == case_type::full_attention_injection;
+}
 
 static bool in_draft_vocab(int64_t id) {
     for (int32_t r = 0; r < N_DRAFT_VOCAB_RANGES; ++r) {
@@ -198,11 +203,11 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
     gguf_set_val_f32(gguf, "dflash.attention.layer_norm_rms_epsilon", RMS_NORM_EPS);
     gguf_set_val_u32(gguf, "dflash.vocab_size", N_VOCAB);
     gguf_set_val_str(gguf, "tokenizer.ggml.model", "no_vocab");
-    if (kind == case_type::batched_injection) {
+    if (is_injection_case(kind)) {
         add_injection_test_vocab(gguf);
     }
     std::vector<int32_t> target_layers(n_target_layers);
-    std::iota(target_layers.begin(), target_layers.end(), kind == case_type::batched_injection ? 0 : 1);
+    std::iota(target_layers.begin(), target_layers.end(), is_injection_case(kind) ? 0 : 1);
     gguf_set_arr_data(gguf, "dflash.target_layers", GGUF_TYPE_INT32, target_layers.data(), n_target_layers);
 
     gguf_set_val_u32(gguf, "dflash.block_size", N_BLOCK);
@@ -240,7 +245,7 @@ static bool write_model(case_type kind, bool tensor_backed = false, int32_t n_ta
                 fill_identity_fc(data, ti.ne[0]);
             } else if (std::strcmp(ti.name, "output.weight") == 0 && ti.ne[1] == N_VOCAB) {
                 fill_output_head(t);
-            } else if (kind == case_type::batched_injection) {
+            } else if (is_injection_case(kind)) {
                 if (std::strcmp(ti.name, "blk.0.attn_k.weight") == 0 || std::strcmp(ti.name, "blk.0.attn_v.weight") == 0 ||
                         std::strcmp(ti.name, "blk.0.attn_output.weight") == 0) {
                     fill_identity_fc(data, N_EMBD);
@@ -703,11 +708,59 @@ static bool check_batched_injection() {
 }
 
 static constexpr int N_REUSE_STEPS = 6;
+static constexpr int N_GROWTH_STEPS = 12;
+static constexpr int N_GROWTH_ROWS = 32;
+static constexpr uint32_t N_GROWTH_CTX = 1024;
 
-// injects one or two rows, as a verify step accepts them, then drafts and drops the drafted cells
-static void inject_and_draft(llama_context * target, llama_context * draft, common_speculative * spec, llama_pos & pos, int step) {
+struct dflash2_pair {
+    llama_model_ptr        target_model;
+    llama_model_ptr        draft_model;
+    llama_context_ptr      target;
+    llama_context_ptr      draft;
+    common_speculative_ptr spec;
+};
+
+// a CPU-only DFlash2 pair that drafts one token per step; the target decodes up to n_rows rows per batch
+static bool make_dflash2_pair(dflash2_pair & pair, case_type kind, uint32_t n_ctx, uint32_t n_rows, uint32_t n_ubatch_draft) {
+    if (!write_model(kind, true)) {
+        return false;
+    }
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    pair.target_model = make_injection_target(mp);
+    pair.draft_model.reset(llama_model_load_from_file(PATH, mp));
+    if (!pair.target_model || !pair.draft_model) {
+        return false;
+    }
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = n_ctx;
+    cp.n_batch = cp.n_ubatch = n_rows;
+    cp.n_seq_max = 1;
+    cp.n_threads = cp.n_threads_batch = 1;
+    pair.target.reset(llama_init_from_model(pair.target_model.get(), cp));
+    GGML_ASSERT(pair.target);
+    cp.n_ubatch = n_ubatch_draft;
+    cp.ctx_other = pair.target.get();
+    pair.draft.reset(llama_init_from_model(pair.draft_model.get(), cp));
+    GGML_ASSERT(pair.draft);
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    params.draft.ctx_tgt = pair.target.get();
+    params.draft.ctx_dft = pair.draft.get();
+    params.draft.n_max = params.draft.n_min = 1;
+    params.draft.p_min = 0.0f;
+    pair.spec.reset(common_speculative_init(params, 1));
+    GGML_ASSERT(pair.spec && llama_supports_embd_row(pair.draft.get()));
+    return true;
+}
+
+// injects n_rows rows, as a verify step accepts them, then drafts and drops the drafted cells
+static void inject_and_draft(llama_context * target, llama_context * draft, common_speculative * spec, llama_pos & pos, int n_rows) {
     common_batch batch(target);
-    const int n_rows = 1 + step % 2;
     for (int i = 0; i < n_rows; ++i, ++pos) {
         batch.add(1 + pos % (N_VOCAB - 1), pos, 0, false);
     }
@@ -727,49 +780,39 @@ static void inject_and_draft(llama_context * target, llama_context * draft, comm
 // a draft that alternates injections of different sizes with drafts reuses its draft graph and never re-plans at the
 // same graph size
 static bool check_injection_reuse() {
-    if (!write_model(case_type::batched_injection, true)) {
+    dflash2_pair pair;
+    if (!make_dflash2_pair(pair, case_type::batched_injection, 2 * N_EMBD, 2 * N_BLOCK, N_BLOCK)) {
         return false;
     }
-    auto mp = llama_model_default_params();
-    ggml_backend_dev_t cpu_only[] = { nullptr };
-    mp.devices = cpu_only;
-    mp.n_gpu_layers = 0;
-    auto target_model = make_injection_target(mp);
-    llama_model_ptr draft_model(llama_model_load_from_file(PATH, mp));
-    if (!target_model || !draft_model) {
-        return false;
-    }
-
-    auto cp = llama_context_default_params();
-    cp.n_ctx = 2 * N_EMBD;
-    cp.n_batch = cp.n_ubatch = 2 * N_BLOCK;
-    cp.n_seq_max = 1;
-    cp.n_threads = cp.n_threads_batch = 1;
-    llama_context_ptr target(llama_init_from_model(target_model.get(), cp));
-    GGML_ASSERT(target);
-    cp.n_ubatch = N_BLOCK;
-    cp.ctx_other = target.get();
-    llama_context_ptr draft(llama_init_from_model(draft_model.get(), cp));
-    GGML_ASSERT(draft);
-
-    common_params_speculative params;
-    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
-    params.draft.ctx_tgt = target.get();
-    params.draft.ctx_dft = draft.get();
-    params.draft.n_max = params.draft.n_min = 1;
-    params.draft.p_min = 0.0f;
-    common_speculative_ptr spec(common_speculative_init(params, 1));
-    GGML_ASSERT(spec && llama_supports_embd_row(draft.get()));
 
     llama_pos pos = 0;
     for (int step = 0; step < N_REUSE_STEPS; ++step) {
-        inject_and_draft(target.get(), draft.get(), spec.get(), pos, step);
+        inject_and_draft(pair.target.get(), pair.draft.get(), pair.spec.get(), pos, 1 + step % 2);
     }
 
-    const auto perf = llama_perf_context(draft.get());
+    const auto perf = llama_perf_context(pair.draft.get());
     const bool ok = perf.n_reused >= N_REUSE_STEPS - 1 && perf.n_reallocs_same == 0;
     printf("DFlash2 injection reuse: %d steps, graphs reused %d, reallocs %d same / %d changed (%s)\n",
             N_REUSE_STEPS, perf.n_reused, perf.n_reallocs_same, perf.n_reallocs_diff, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+// a draft whose context grows past the padded KV size of its first draft graph never re-plans at the same graph size
+static bool check_draft_kv_growth() {
+    dflash2_pair pair;
+    if (!make_dflash2_pair(pair, case_type::full_attention_injection, N_GROWTH_CTX, N_GROWTH_ROWS, N_GROWTH_ROWS)) {
+        return false;
+    }
+
+    llama_pos pos = 0;
+    for (int step = 0; step < N_GROWTH_STEPS; ++step) {
+        inject_and_draft(pair.target.get(), pair.draft.get(), pair.spec.get(), pos, N_GROWTH_ROWS);
+    }
+
+    const auto perf = llama_perf_context(pair.draft.get());
+    const bool ok = perf.n_reallocs_same == 0;
+    printf("DFlash2 draft KV growth: %d positions, reallocs %d same / %d changed (%s)\n",
+            pos, perf.n_reallocs_same, perf.n_reallocs_diff, ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -923,6 +966,10 @@ int main() {
     }
     if (!check_injection_reuse()) {
         fprintf(stderr, "FAIL: a DFlash2 draft that alternates injections and drafts did not reuse its draft graph\n");
+        ++failures;
+    }
+    if (!check_draft_kv_growth()) {
+        fprintf(stderr, "FAIL: a DFlash2 draft re-planned its draft graph at the same size as its KV cache grew\n");
         ++failures;
     }
     std::remove(PATH);

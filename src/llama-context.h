@@ -374,6 +374,9 @@ private:
     // plan the injection scheduler for the worst case (n_ubatch rows) of the kind of ubatch, unless it is planned for it
     bool sched_plan_injection(const llama_ubatch & ubatch, llm_graph_type gtype, bool with_memory);
 
+    // plan the main scheduler with the full memory for a paired context's graph that differs from the planned one
+    bool sched_plan_graph(const llama_ubatch & ubatch, llm_graph_type gtype, ggml_cgraph * gf);
+
     void sched_drop_injection();
 
     llm_graph_params graph_params(
@@ -545,6 +548,9 @@ private:
 
     // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones)
     bool sched_ragged = false;
+
+    // the node count of the graph that the main scheduler was last planned for
+    int32_t sched_plan_nodes = -1;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

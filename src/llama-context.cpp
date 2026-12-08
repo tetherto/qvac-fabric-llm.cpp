@@ -2159,6 +2159,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (!sched_inj_front && !sched_plan_graph(ubatch, gtype, gf)) {
+            LLAMA_LOG_ERROR("%s: failed to plan the compute buffers\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -3586,6 +3592,7 @@ ggml_cgraph * llama_context::graph_reserve(
         return nullptr;
     } else {
         sched_qsa_select_all = qsa_select_all(mctx);
+        sched_plan_nodes     = ggml_graph_n_nodes(gf);
     }
 
     return gf;
@@ -3819,6 +3826,34 @@ bool llama_context::sched_plan_injection(const llama_ubatch & ubatch, llm_graph_
     sched_inj_planned = true;
 
     LLAMA_LOG_DEBUG("%s: %u rows, nodes = %d, took %.3f ms\n", __func__, ubatch_max.n_tokens, ggml_graph_n_nodes(gf),
+            (ggml_time_us() - t_start_us)/1000.0);
+    return true;
+}
+
+// the scheduler plans a graph that differs from the planned one at its current KV size, then again each time the cache
+// grows (a draft block without logits differs from the prompt graph): plan the shape of this ubatch with the full memory
+bool llama_context::sched_plan_graph(const llama_ubatch & ubatch, llm_graph_type gtype, ggml_cgraph * gf) {
+    const int32_t n_nodes = ggml_graph_n_nodes(gf);
+    if (cparams.ctx_other == nullptr || !ctx_compute.expired() || n_nodes == sched_plan_nodes) {
+        return true;
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+
+    const auto mctx = memory ? memory->init_full() : nullptr;
+
+    auto * res = gf_res_reserve.get();
+    res->reset();
+
+    auto * gf_full = model.build_graph(graph_params(res, ubatch, mctx.get(), gtype));
+    if (!gf_full || !ggml_backend_sched_reserve(sched.get(), gf_full)) {
+        return false;
+    }
+
+    // a full-memory graph of another shape cannot cover this one; keep this count so the next graph does not plan again
+    sched_plan_nodes = n_nodes;
+
+    LLAMA_LOG_DEBUG("%s: nodes = %d (full memory %d), took %.3f ms\n", __func__, n_nodes, ggml_graph_n_nodes(gf_full),
             (ggml_time_us() - t_start_us)/1000.0);
     return true;
 }
