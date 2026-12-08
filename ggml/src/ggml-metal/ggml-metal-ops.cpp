@@ -1904,7 +1904,23 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SWIGLU + MUL_MAT, defined with the mat-mul encoders
+static int ggml_metal_op_glu_mul_mat(ggml_metal_op_t ctx, int idx, int n_fuse);
+
 int ggml_metal_op_glu(ggml_metal_op_t ctx, int idx) {
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_GLU_MUL_MAT) {
+            const int n_glu = ggml_metal_op_glu_mul_mat(ctx, idx, n);
+            if (n_glu > 0) {
+                ctx->count_fusions(fusion);
+
+                return n_glu;
+            }
+        }
+    }
+
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -4024,15 +4040,20 @@ static int ggml_metal_op_try_fusion(ggml_metal_op_t ctx, int idx, ggml_metal_fus
 
 // a few-row MMA mat-mul of op into bid_dst, plus the residual in bid_res if the pipeline adds it; nsplit > 1: the partial
 // sums of the K slices one after the other from bid_dst (a split pipeline, see ggml_metal_op_mul_mat_mma_nsplit)
+// src1: another tensor of the same rows than op->src[1] (GGML_METAL_FUSION_GLU_MUL_MAT: the [gate | up] rows of its SWIGLU)
 static void ggml_metal_op_mul_mat_mma_encode(
         ggml_metal_op_t ctx, const ggml_tensor * op, const ggml_metal_pipeline_with_params & pipeline,
-        ggml_metal_buffer_id bid_dst, ggml_metal_buffer_id bid_res, int nsplit) {
+        ggml_metal_buffer_id bid_dst, ggml_metal_buffer_id bid_res, int nsplit, const ggml_tensor * src1 = nullptr) {
     ggml_metal_encoder_t enc = ctx->enc;
+
+    if (!src1) {
+        src1 = op->src[1];
+    }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
-    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, src1,       ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, src1,       nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
 
     ggml_metal_kargs_mul_mv_ext args = {
@@ -4062,7 +4083,7 @@ static void ggml_metal_op_mul_mat_mma_encode(
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src1),       2);
     ggml_metal_encoder_set_buffer  (enc, bid_dst,                              3);
     ggml_metal_encoder_set_buffer  (enc, bid_res,                              4);
 
@@ -4095,6 +4116,28 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(ctx->lib, op, fuse_add);
 
     ggml_metal_op_mul_mat_mma_encode(ctx, op, pipeline, ggml_metal_get_buffer_id(dst), ggml_metal_get_buffer_id(res), 1);
+
+    return n_fuse;
+}
+
+// SWIGLU + MUL_MAT, see GGML_METAL_FUSION_GLU_MUL_MAT: the mat-mul reads the [gate | up] rows and makes silu(gate)*up as it
+// loads them. 0 when the mat-mul does not run on the per-block few-row MMA kernel
+static int ggml_metal_op_glu_mul_mat(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    const ggml_tensor * glu = ctx->node(idx);
+    const ggml_tensor * mm  = ctx->node(idx + 1);
+
+    const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
+    if (!props->has_simdgroup_mm || !ggml_metal_op_mul_mat_use_mma(mm) || !ggml_metal_op_mul_mat_mma_glu_ok(mm, props->gpu_family)) {
+        return 0;
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_glu(ctx->lib, mm);
+
+    ggml_metal_op_mul_mat_mma_encode(ctx, mm, pipeline, ggml_metal_get_buffer_id(mm), ggml_metal_get_buffer_id(mm), 1, glu->src[0]);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: GLU + MUL_MAT\n", __func__);
+    }
 
     return n_fuse;
 }

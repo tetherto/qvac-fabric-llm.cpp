@@ -11,6 +11,9 @@ constant bool  FC_mul_mv_mma_id   [[function_constant(FC_MUL_MV_MMA + 6)]];
 // K slices over the grid z dimension (one batch only): slice z sums its share of the K steps into dst + z*ne0*ne1, see
 // ggml_metal_op_mul_mat_mma_nsplit (the kernel_mul_mv_mma_blk and kernel_mul_mv_mma_gen kernels)
 constant short FC_mul_mv_mma_nsplit [[function_constant(FC_MUL_MV_MMA + 7)]];
+// SWIGLU of src1 (GGML_METAL_FUSION_GLU_MUL_MAT, kernel_mul_mv_mma_blk): a src1 row holds the gate values, then the up
+// values ne00 on, and the kernel multiplies by silu(gate)*up, made as it loads them
+constant bool  FC_mul_mv_mma_glu  [[function_constant(FC_MUL_MV_MMA + 8)]];
 
 // the K steps [k0, k1) of the slice of this threadgroup out of nk, and its dst: the slices write their partial sums
 // one after the other
@@ -271,12 +274,24 @@ inline void load_mma_blk_a(device const ushort * const x[NT], int off, short fn,
     }
 }
 
+// silu(gate)*up of a float2 of src1 with FC_mul_mv_mma_glu, the up values up float2 on
+inline float2 mul_mv_mma_glu2(device const float2 * p, int up) {
+    const float2 g = p[0];
+    const float2 u = p[up];
+    return g/(1.0f + exp(-g))*u;
+}
+
 template<typename Q, short RT>
-inline void load_mma_blk_b(device const float2 * const y[RT][2], int ib, thread float2 (*b0)[2], thread float2 (*b1)[2]) {
+inline void load_mma_blk_b(device const float2 * const y[RT][2], int ib, thread float2 (*b0)[2], thread float2 (*b1)[2], int up) {
     FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
         FOR_UNROLL (short e = 0; e < 2; ++e) {
-            b0[rt][e] = y[rt][e][ib*(Q::qk/2)];
-            b1[rt][e] = y[rt][e][ib*(Q::qk/2) + Q::b1];
+            if (FC_mul_mv_mma_glu) {
+                b0[rt][e] = mul_mv_mma_glu2(y[rt][e] + ib*(Q::qk/2),         up);
+                b1[rt][e] = mul_mv_mma_glu2(y[rt][e] + ib*(Q::qk/2) + Q::b1, up);
+            } else {
+                b0[rt][e] = y[rt][e][ib*(Q::qk/2)];
+                b1[rt][e] = y[rt][e][ib*(Q::qk/2) + Q::b1];
+            }
         }
     }
 }
@@ -328,7 +343,7 @@ kernel void kernel_mul_mv_mma_blk(
 
     const int ib0 = min(kr.x + (int) sgitg, nb - 1);
     load_mma_blk_a<Q, NT>(x, ib0*us_blk, tile.fn, q, d);
-    load_mma_blk_b<Q, RT>(y, ib0, b0, b1);
+    load_mma_blk_b<Q, RT>(y, ib0, b0, b1, FC_mul_mv_mma_ne00/2);
 
     for (int ib = kr.x + sgitg; ib < nb; ib += NSG) {
         typename Q::quants qc[NT];
@@ -349,7 +364,7 @@ kernel void kernel_mul_mv_mma_blk(
 
         const int ibn = min(ib + NSG, nb - 1);
         load_mma_blk_a<Q, NT>(x, ibn*us_blk, tile.fn, q, d);
-        load_mma_blk_b<Q, RT>(y, ibn, b0, b1);
+        load_mma_blk_b<Q, RT>(y, ibn, b0, b1, FC_mul_mv_mma_ne00/2);
 
         simdgroup_float8x8 mp[RT][NT];
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
