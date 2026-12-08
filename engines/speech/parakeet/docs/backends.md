@@ -795,18 +795,19 @@ and on the M4 Max CI runners (macOS 26.7.2); other units report
 Each memory constant is 1.25 x the largest value of the overlapped schedule
 (`diarizer-coreml-memory --deadline-minutes 30` on the q8_0 GGUF: encoder
 passes over the 15 s capacity while the encoder is generated, compiled,
-loaded and warmed in the background), rounded up to 1 MiB. The resident part
+loaded and warmed in the background), rounded up to 8 MiB. The resident part
 is the palettized `weight.bin` (439 MiB); the settled footprint grew by at
-most 35.2 MiB, since the Neural Engine keeps the weights outside the process.
-The fit envelope is 714 MiB.
+most 42.9 MiB, since the Neural Engine keeps the weights outside the process.
+The fit envelope is 720 MiB.
 
-| Host | Runs | Prepare (MiB, charged 274) | Load + warm (MiB, charged 58) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 990) | Peak increment (MiB, fit 714) |
+| Host | Runs | Prepare (MiB, charged 280) | Load + warm (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit 720) |
 |---|---:|---:|---:|---:|---:|---:|
 | Apple M2, macOS 27.2.1 | 3 | 156.5 | 27.5 | 35.2 | 791.3 | 145.8 |
-| Apple M4 Max, macOS 26.7.2 (CI) | 2 | 219.1 | 45.7 | 33.2 | 772.8 | 207.7 |
+| Apple M4 Max, macOS 26.7.2 (CI) | 4 | 222.1 | 45.7 | 42.9 | 772.8 | 215.2 |
 
-The M2's compiler growth is from a clean start (its other two runs began on a
-dirty one and grew 472 and 495 MiB). The CI macOS runner runs the same
+The compiler growth is from a clean start on both hosts (the M2's other two
+runs began on a dirty one and grew 472 and 495 MiB, one M4 Max run 585
+MiB). The CI macOS runner runs the same
 schedule on every change and fails when a measurement times 1.25 exceeds a
 constant.
 

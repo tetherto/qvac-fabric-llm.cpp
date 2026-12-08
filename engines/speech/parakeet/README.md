@@ -360,8 +360,8 @@ its default units are `cpu_and_ane`, where the M2 places 1439 of its 1449
 operations on the Neural Engine and 10 on the CPU, and the k-means makes its
 generation take about 7 minutes on an M2 before the compile. Its memory
 envelope is validated for `cpu_and_ane` on an M2 and on the M4 Max CI
-runners: 714 MiB, the 440 MiB palettized weights as resident plus a 274 MiB
-preparation allowance (the settled footprint grew by at most 35 MiB). See
+runners: 720 MiB, the 440 MiB palettized weights as resident plus a 280 MiB
+preparation allowance (the settled footprint grew by at most 43 MiB). See
 [docs/backends.md](docs/backends.md#tdt-06b-v3-encoder-6-bit-palettized).
 
 The EOU encoder template's capacity is the window of a default EOU stream
