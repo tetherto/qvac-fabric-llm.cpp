@@ -36,7 +36,7 @@ bool check_dispatch() {
     q.ne[1] = 32;
     if (selected()) { return false; }
     q.ne[1] = 33;
-    if (!ggml_prec_set_acc(&out, GGML_PREC_DEFAULT)) { return false; }
+    if (!ggml_prec_set_acc(&out, GGML_PREC_UNDEFINED)) { return false; }
     if (selected()) { return false; }
     if (!ggml_prec_set_acc(&out, GGML_PREC_F32)) { return false; }
     out.src[3] = &other;
@@ -188,7 +188,7 @@ bool run_cases(ggml_backend_t backend) {
         {33, 4096, 2, 1, 0.0f, GGML_PREC_F32},
         {65, 4096, 2, 1, 0.0f, GGML_PREC_F32, true},
         {32, 256,  1, 1, 0.0f, GGML_PREC_F32},
-        {33, 256,  1, 1, 0.0f, GGML_PREC_DEFAULT},
+        {33, 256,  1, 1, 0.0f, GGML_PREC_UNDEFINED},
     };
     bool passed = true;
     for (const auto & shape : cases) {

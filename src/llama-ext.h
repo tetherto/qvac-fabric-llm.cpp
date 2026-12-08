@@ -114,24 +114,34 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// The weight ranges a load that maps the model file wraps in buffers of this type, one buffer per range,
+// as a load with no_alloc records them: it maps nothing itself. Weights such a load holds on the CPU are
+// recorded under the CPU's buffer type, whatever host buffer type the no_alloc load gave them.
+// max_tensor_size is the largest weight of the range's context. llama_model_mapped_range returns false for an
+// index out of range.
+LLAMA_API int32_t llama_model_n_mapped_ranges(const struct llama_model * model, ggml_backend_buffer_type_t buft);
+LLAMA_API bool    llama_model_mapped_range(
+        const struct llama_model * model, ggml_backend_buffer_type_t buft, int32_t i, size_t * size, size_t * max_tensor_size);
+
+// bytes of the weights mapped in buffers of this type that a buffer of another type wraps too, such as a
+// tied token embedding, recorded by a load with no_alloc
+LLAMA_API size_t  llama_model_mapped_shared_size(const struct llama_model * model, ggml_backend_buffer_type_t buft);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// whether the recurrent states run the deferred gated delta net commit; init turns a request off where a device lacks its ops
+LLAMA_API bool llama_memory_gdn_deferred(const llama_memory_t mem);
+
+// a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
+LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,
+        std::vector<uint8_t> & meta, std::vector<float> & values);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
-
-// Set whether the context outputs nextn embeddings or not
-// If masked == true,  output the embeddings only for the tokens with batch.logits != 0
-// If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
-LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
-
-// Select which appended NextN block the DECODER_MTP graph runs (offset past
-// the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
-// chain multiple trained NextN heads. Default 0 (first head).
-LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
@@ -150,46 +160,12 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
-// Restrict the tokens a DFlash2 drafter proposes to n_ranges ascending, disjoint [ranges[2*i], ranges[2*i + 1]) token id ranges.
-// n_ranges == 0 restores the full vocabulary and succeeds for any model. Otherwise returns false and leaves the context unchanged
-// for a model other than DFlash2, a DFlash2 drafter with a reduced (d2t) vocabulary, or invalid ranges, including ranges that
-// cover fewer ids than the drafter's selector top-k.
-LLAMA_API bool llama_set_draft_vocab(struct llama_context * ctx, const int32_t * ranges, int32_t n_ranges);
-
-// mirrors:
-// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
-LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
-
-// LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
-LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
-
-// Set whether the context outputs the input embeddings of a specific layer
-LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
-
-// Output the layer input rows of each ubatch only from its first row at a position >= pos_min of the row's sequence (-1 = all rows)
-// The skipped rows keep stale data and must not be read
-LLAMA_API void llama_set_embeddings_layer_inp_pos_min(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_min);
-
-// mirrors:
-// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
-LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
-
-LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
-
 //
 // model/context data extraction
 //
 
-// width of the candidate lattice in a DFlash draft's nextn output (DFlash2 selector, DSpine refinement), 0 if none
-LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
-
 // true for a DSpine draft, whose lattice the DFlash2 lattice walk consumes
 LLAMA_API bool llama_model_is_dspine(const struct llama_model * model);
-
-// returns pointer to the target-model layer indices
-LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
-// returns the number of extracted layers from target model
-LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
 
 // retrieves the whole token embedding matrix in F32 format (n_embd * n_vocab)
 // returns total number of elements or 0 on error
@@ -203,3 +179,6 @@ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * mode
 
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+
+// each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
+LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);

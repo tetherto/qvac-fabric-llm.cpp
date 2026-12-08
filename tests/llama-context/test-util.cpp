@@ -2,7 +2,7 @@
 
 #include "test-log.h"
 
-#include "../../src/llama-ext.h" // llama_memory_get_buffers, llama_arch_from_string
+#include "../../src/llama-ext.h" // llama_memory_get_buffers, llama_memory_seq_state_split, llama_arch_from_string
 
 #include "common.h"
 
@@ -238,6 +238,23 @@ bool set_seq_state(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, con
     return true;
 }
 
+bool get_seq_state_split(llama_context * ctx, llama_seq_id seq_id, uint32_t flags, seq_state & state) {
+    if (!llama_memory_seq_state_split(llama_get_memory(ctx), seq_id, flags, state.meta, state.values)) {
+        TLOG_ERR("%s: the state of seq %d could not be split\n", __func__, seq_id);
+        return false;
+    }
+
+    return true;
+}
+
+double seq_state_nmse(const seq_state & ref, const seq_state & got) {
+    if (ref.meta != got.meta || ref.values.size() != got.values.size()) {
+        return std::numeric_limits<double>::infinity();
+    }
+
+    return compare_logits(ref.values.data(), got.values.data(), ref.values.size()).nmse();
+}
+
 bool seq_rm(llama_context * ctx, llama_seq_id seq_id) {
     if (!llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1)) {
         TLOG_ERR("%s: failed to remove sequence %d\n", __func__, seq_id);
@@ -392,6 +409,10 @@ llama_context_ptr make_ctx(llama_model * model, const common_params & params, co
     }
     if (opts.type_v != GGML_TYPE_COUNT) {
         cparams.type_v = opts.type_v;
+    }
+    if (opts.cb_eval) {
+        cparams.cb_eval           = opts.cb_eval;
+        cparams.cb_eval_user_data = opts.cb_eval_user_data;
     }
 
     return init_ctx(model, cparams, opts.fill, opts.realloc_check);

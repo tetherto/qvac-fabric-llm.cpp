@@ -60,6 +60,9 @@
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 2
 
+#define N_R0_NVFP4 2
+#define N_SG_NVFP4 2
+
 #define N_R0_Q2_K 4
 #define N_SG_Q2_K 2
 
@@ -138,8 +141,9 @@
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
-#define FC_GATED_DELTA_NET_DEFERRED    2500
-#define FC_FLASH_ATTN_EXT_BACK_MMA     2600
+#define FC_GROUP_NORM                  2500
+#define FC_GATED_DELTA_NET_DEFERRED    2600
+#define FC_FLASH_ATTN_EXT_BACK_MMA     2700
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1030,6 +1034,8 @@ typedef struct {
     uint64_t nb01;
     uint64_t nb02;
     uint64_t nb03;
+    uint64_t nb1;
+    uint64_t nb2;
     uint64_t nb3;
     int32_t  ngrp;
     float    eps;
@@ -1656,12 +1662,6 @@ typedef struct {
 } ggml_metal_kargs_pad;
 
 typedef struct {
-    int32_t ncols;
-    int32_t rows_per_channel;
-    int32_t n_past;
-} ggml_metal_kargs_diag_mask_inf;
-
-typedef struct {
     int64_t  ne00;
     int64_t  ne01;
     int64_t  ne02;
@@ -1791,7 +1791,7 @@ typedef struct {
     uint64_t nb01;      // logits row stride
     uint64_t nb1_ids;   // ids row stride
     float    clamp;
-    float    bias;      // added to the weight sum after the clamp
+    float    bias;
     float    scale;
 } ggml_metal_kargs_topk_moe;
 
@@ -1972,6 +1972,13 @@ typedef struct {
     int64_t npart;
     int64_t ne01;
 } ggml_metal_kargs_argmax;
+
+typedef struct {
+    uint32_t points;
+    uint32_t samples;
+    uint32_t lanes;
+    float minimum;
+} ggml_metal_kargs_farthest_point_sample;
 
 typedef struct {
     int64_t  np;

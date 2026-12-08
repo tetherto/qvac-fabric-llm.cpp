@@ -1801,7 +1801,8 @@ static bool xdna_rope_table(const ggml_tensor *  rope,
     const int32_t * pos         = (const int32_t *) pos_t->data;
     const float     theta_scale = powf(freq_base, -2.0f / (float) n_dims);
     float           corr_dims[2];
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope),
+                             corr_dims);
     const auto yarn = [&](float theta_extrap, int i0, float * c, float * s) {
         const float theta_interp = freq_scale * theta_extrap;
         float       theta        = theta_interp;
@@ -4127,6 +4128,7 @@ static xdna_pfx_row_rope xdna_row_rope_of(const struct ggml_tensor * rope) {
     r.attn_factor = xdna_param_f32(rope, XDNA_ROPE_ATTN_FACTOR);
     r.beta_fast   = xdna_param_f32(rope, XDNA_ROPE_BETA_FAST);
     r.beta_slow   = xdna_param_f32(rope, XDNA_ROPE_BETA_SLOW);
+    r.truncate    = ggml_rope_get_truncate(rope);
     return r;
 }
 
