@@ -992,8 +992,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_
 
     GGML_ASSERT(S_v % 32 == 0);
 
-    // state rows per simdgroup: one load of k and q serves this many rows
-    const int rps = 8;
+    // state rows per simdgroup: one load of k and q serves this many rows. One sequence takes 4: the scan is bound by the
+    // chain of its reductions, and twice the simdgroups shorten it (M5 Ultra, Qwen4-35B-A3B, DFlash2 with 7-node trees:
+    // 16.25 -> 16.02 ms a step); more sequences keep 8 (8 requests: 46.55 -> 46.72). GGML_METAL_GDN_RPS (1, 2, 4, 8) sets it
+    static const int rps_env = getenv("GGML_METAL_GDN_RPS") ? atoi(getenv("GGML_METAL_GDN_RPS")) : 0;
+    const int rps = rps_env == 1 || rps_env == 2 || rps_env == 4 || rps_env == 8 ? rps_env : (op->src[2]->ne[3] == 1 ? 4 : 8);
 
     snprintf(base, 256, "kernel_gated_delta_net_deferred_f32_%d", nsg);
     snprintf(name, 256, "%s_S_v=%d_G=%d_K=%d_rps=%d", base, S_v, G, K, rps);
