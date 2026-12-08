@@ -1271,7 +1271,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * state        = nullptr;
 
     if (deferred) {
-        GGML_ASSERT(!ubatch.is_tree() && "tree verify needs rollback snapshots, not the deferred commit");
+        // a tree takes the tree layout of rec_idx: the conv op reads each token's window along its path
+        GGML_ASSERT((!ubatch.is_tree() || inp->rec_idx->ne[0] > 3) && "tree verify needs the tree layout of the deferred commit");
         GGML_ASSERT(head_k_dim == head_v_dim);
 
         conv_qkv_mix = build_conv_deferred(inp, qkv_mixed, conv_kernel, 2 * num_k_heads, head_k_dim, hparams.f_norm_rms_eps, il);

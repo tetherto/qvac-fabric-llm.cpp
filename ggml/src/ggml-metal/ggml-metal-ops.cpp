@@ -3307,6 +3307,7 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         /*.rec_b =*/ (int32_t) (K*S_v*k->ne[1] + K*S_v*H + K*G*H),
         /*.fused =*/ fused,
         /*.gates =*/ ggml_get_op_params_i32(op, 1),
+        /*.n_idx =*/ (int32_t) op->src[7]->ne[0],
     };
 
     int ida = 0;
@@ -3357,6 +3358,7 @@ int ggml_metal_op_gdn_conv_deferred(ggml_metal_op_t ctx, int idx) {
         /*.nb1      =*/ op->nb[1],
         /*.nb2      =*/ op->nb[2],
         /*.nb_h1    =*/ hist->nb[1],
+        /*.n_idx    =*/ (int32_t) op->src[3]->ne[0],
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_gdn_conv_deferred(lib, op);

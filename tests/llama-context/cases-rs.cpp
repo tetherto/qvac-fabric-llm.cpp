@@ -1250,6 +1250,155 @@ struct case_gdn_deferred_mode : ctx_test {
     }
 };
 
+// tree verify (llama_batch_ext_set_tree_parent): after a prompt, two trees whose accepted paths llama_memory_tree_accept()
+// keeps, each followed by the rollback of the other entries, then one token. a reference context decodes the prompt, the
+// two accepted paths and the token as a chain: the logits of the last accepted entry of each tree and the final logits
+// must match, with the rollback snapshots and with the deferred gdn commit, which replays the accepted path.
+// the seq state is not compared: after a tree its conv windows (the gdn conv and the PLE history rows) differ from the
+// chain's with the snapshots and the deferred commit alike, though the gdn states and the logits match (to be found)
+struct case_tree_accept : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "tree"; }
+
+    const char * description() const override {
+        return "keep the accepted paths of two tree verifies, against a context that decodes their tokens as a chain";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        if (arch != LLM_ARCH_QWEN4EXP) {
+            return "the graphs of this arch do not verify trees";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos    n_prompt = 12;
+        constexpr llama_seq_id seq      = 0;
+        constexpr double       nmse_eps = 1e-4; // see case_multi_seq_split_replay
+
+        const auto make_ctx = [&]() {
+            ctx_opts opts;
+            opts.n_seq_max = 1;
+            opts.n_rs_seq  = 8;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr ctx = make_ctx();
+        llama_context_ptr ref = make_ctx();
+        CTX_REQUIRE(ctx && ref, "failed to init the contexts");
+
+        if (gdn_deferred_requested(mr.model) && !llama_memory_gdn_tree(llama_get_memory(ctx.get()))) {
+            return case_result::skip("the deferred gdn commit of this device does not verify trees");
+        }
+
+        // node i follows parent[i] (-1: the last token before the tree), keep[i]: on the accepted path. the nodes come by
+        // depth (a batch keeps the positions of a sequence from decreasing); the paths branch at the root and below it,
+        // and end before the last node, so the other entries roll back
+        struct tree_spec {
+            std::vector<int32_t> parent;
+            std::vector<bool>    keep;
+        };
+        const std::vector<tree_spec> trees = {
+            { { -1, 0, 0, 1, 2, 2, 4 }, { true, false, true, false, true, false, false } },
+            { { -1, 0, 0, 1, 1, 3 },    { true, true,  false, true, false, false } },
+        };
+
+        const auto decode = [&](llama_context * c, common_batch & batch) {
+            return llama_process(c, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        };
+
+        // the prompt on both
+        {
+            common_batch b(ctx.get());
+            common_batch r(ref.get());
+            for (llama_pos p = 0; p < n_prompt; ++p) {
+                b.add(gen_token(n_vocab, seq, p), p, seq, p + 1 == n_prompt);
+                r.add(gen_token(n_vocab, seq, p), p, seq, p + 1 == n_prompt);
+            }
+            CTX_REQUIRE(decode(ctx.get(), b) && decode(ref.get(), r), "prompt decode failed");
+        }
+
+        llama_pos pos = n_prompt;
+        for (size_t it = 0; it < trees.size(); ++it) {
+            const tree_spec & tr = trees[it];
+            const int32_t n = (int32_t) tr.parent.size();
+
+            std::vector<int32_t> depth(n);
+            int32_t last = 0;
+            for (int32_t i = 0; i < n; ++i) {
+                depth[i] = tr.parent[i] < 0 ? 0 : depth[tr.parent[i]] + 1;
+                if (tr.keep[i]) {
+                    last = i;
+                }
+            }
+
+            const auto token_of = [&](int32_t i) { return gen_token(n_vocab, seq, 1000 + 16*(int32_t) it + i); };
+
+            common_batch b(ctx.get());
+            for (int32_t i = 0; i < n; ++i) {
+                b.add(token_of(i), pos + depth[i], seq, true);
+                b.tokens.back().tree_parent = tr.parent[i];
+            }
+            CTX_REQUIRE(decode(ctx.get(), b), "tree decode failed");
+
+            const float * l_tree = llama_get_logits_ith(ctx.get(), last);
+            CTX_REQUIRE(l_tree != nullptr, "missing tree logits");
+            const std::vector<float> logits_tree(l_tree, l_tree + n_vocab);
+
+            bool keep[16] = {};
+            for (int32_t i = 0; i < n; ++i) {
+                keep[i] = tr.keep[i];
+            }
+            const llama_pos pos_last = pos + depth[last];
+            CTX_REQUIRE(llama_memory_tree_accept(llama_get_memory(ctx.get()), seq, keep, n, pos_last), "tree accept failed");
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), seq, pos_last + 1, -1), "rollback after the tree failed");
+
+            // the accepted path as a chain
+            common_batch r(ref.get());
+            for (int32_t i = 0; i < n; ++i) {
+                if (tr.keep[i]) {
+                    r.add(token_of(i), pos + depth[i], seq, i == last);
+                }
+            }
+            CTX_REQUIRE(decode(ref.get(), r), "chain decode failed");
+
+            const double nmse = compare_logits(llama_get_logits_ith(ref.get(), -1), logits_tree.data(), n_vocab).nmse();
+            if (nmse > nmse_eps) {
+                TLOG_ERR("%s: tree %zu: last accepted entry mismatch (logits nmse %g)\n", __func__, it, nmse);
+                return case_result::fail("tree " + std::to_string(it) + ": logits of the accepted path differ");
+            }
+            TLOG_INF("%s: tree %zu: last accepted entry matched (logits nmse %g)\n", __func__, it, nmse);
+
+            pos = pos_last + 1;
+        }
+
+        // one token after the trees
+        {
+            common_batch b(ctx.get());
+            common_batch r(ref.get());
+            b.add(gen_token(n_vocab, seq, 999), pos, seq, true);
+            r.add(gen_token(n_vocab, seq, 999), pos, seq, true);
+            CTX_REQUIRE(decode(ctx.get(), b) && decode(ref.get(), r), "final decode failed");
+        }
+
+        const double nmse_logits = compare_logits(llama_get_logits_ith(ref.get(), -1), llama_get_logits_ith(ctx.get(), -1), n_vocab).nmse();
+        if (nmse_logits > nmse_eps) {
+            TLOG_ERR("%s: after the trees: mismatch (logits nmse %g)\n", __func__, nmse_logits);
+            return case_result::fail("the logits after the trees differ from the chain's");
+        }
+        TLOG_INF("%s: after the trees: matched (logits nmse %g)\n", __func__, nmse_logits);
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1263,6 +1412,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_multi_seq_swap_rollback>());
     cases.push_back(std::make_unique<case_multi_seq_ragged>());
     cases.push_back(std::make_unique<case_gdn_deferred_mode>());
+    cases.push_back(std::make_unique<case_tree_accept>());
 
     return cases;
 }

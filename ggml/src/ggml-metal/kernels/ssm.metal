@@ -880,19 +880,36 @@ kernel void kernel_gdn_conv_deferred_f32(
     const int C   = args.C;
     const int c   = ih*ntg + tiitg;
 
-    device const int * idx = (device const int *) rec_idx + 3*is;
-    const int pending = clamp(idx[0], 0, args.K);
+    // tree verify (args.n_idx > 3): {pending, read_row, write_row, path[K], parents[K]}
+    device const int * idx = (device const int *) rec_idx + args.n_idx*is;
+    const bool tree    = args.n_idx > 3;
+    const int  pending = clamp(idx[0], 0, args.K);
 
     device const float * h_in  = (device const float *) (hist + (uint64_t) idx[1]*args.nb_h1);
     device       float * h_out = (device       float *) (hist + (uint64_t) idx[2]*args.nb_h1);
 
     device const char * xs = x + is*args.nb_x2 + c*sizeof(float);
 
-    // conv input column i: the window for i < 3, then the new inputs
+    // conv input column i: the window for i < 3, then the new inputs. tap j of token t reads the input 3 - j steps
+    // back along its path (a chain: column t + j), past the root into the window from its last column down. window
+    // column i is history column pending + i, or in a tree the last 3 of the columns 0, 1, 2, 3 + path[0], ..
     float ci[4];
     for (int j = 0; j < 4; ++j) {
-        const int i = t + j;
-        ci[j] = i < 3 ? h_in[(pending + i)*C + c] : *(device const float *) (xs + (i - 3)*args.nb_x1);
+        int e = t;
+        if (tree) {
+            for (int s = 0; s < 3 - j; ++s) {
+                e = e >= 0 ? (e < args.K ? idx[3 + args.K + e] : e - 1) : e - 1;
+            }
+        } else {
+            e = t + j - 3;
+        }
+        const int i = e + 3;
+        if (i < 3) {
+            const int w = pending + i;
+            ci[j] = h_in[(tree && w >= 3 ? 3 + idx[3 + (w - 3)] : w)*C + c];
+        } else {
+            ci[j] = *(device const float *) (xs + (i - 3)*args.nb_x1);
+        }
     }
 
     device const float * wc = (device const float *) w + 4*c;

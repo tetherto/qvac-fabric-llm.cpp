@@ -3028,10 +3028,14 @@ extern "C" {
     // base state is brought up to date by replaying the kept rows at the start of the next call.
     //   state   : [S_v, S_v, H_v, n_seqs] committed base state
     //   rec     : [n_rec, n_rows] record storage, n_rec = ggml_gated_delta_net_rec_size(); updated in place
-    //   rec_idx : I32 [3, n_seqs] per seq: {pending, read_row, write_row}
+    //   rec_idx : I32 [3, n_seqs] per seq: {pending, read_row, write_row}, or I32 [3 + 2*K, n_seqs] for tree
+    //             speculative verify: {pending, read_row, write_row, path[K], parents[K]}
     // for each seq the base is first replayed by the first `pending` rows of rec row `read_row`, then
     // the block runs; the last R = min(n_tokens, K) rows are recorded into rec row `write_row` and the
     // new base is the state after the first n_tokens - R tokens. Rows read and rows written must not overlap.
+    // with the tree layout the replay applies the recorded rows path[0], .., path[pending - 1] (the accepted
+    // path of a recorded tree; 0, 1, .. for a chain) and token t < K of the block continues the state after
+    // token parents[t] (parents[t] < t, -1 for the base; t - 1 for a chain), as ggml_gated_delta_net_tree.
     // record layout (floats): k [S_k, H_k, K] | v [S_v, H_v, K] | g [G, H_v, K] | beta [H_v, K], G = g->ne[0];
     // recorded row r belongs to token n_tokens - R + r.
     // dt, a (optional, [H_v], G == 1 only): g and beta are then the raw gate inputs, activated as
@@ -3093,9 +3097,13 @@ extern "C" {
     //   x       : [C, n_tokens, n_seqs] new conv inputs
     //   w       : [d_conv, C] conv weights
     //   hist    : [(K + d_conv - 1) * C, n_rows] conv input history (time-major), updated in place
-    //   rec_idx : I32 [3, n_seqs] per seq {pending, read_row, write_row}, as for ggml_gated_delta_net_deferred
+    //   rec_idx : I32 [3, n_seqs] per seq {pending, read_row, write_row}, or the tree layout [3 + 2*K, n_seqs],
+    //             as for ggml_gated_delta_net_deferred
     // the conv window of a seq is history columns [pending, pending + d_conv - 1) of row read_row. the last
     // min(n_tokens, K) + d_conv - 1 conv input columns are stored in row write_row.
+    // with the tree layout the window is the last d_conv - 1 columns of the history columns 0 .. d_conv - 2
+    // followed by d_conv - 1 + path[0], .., d_conv - 1 + path[pending - 1], and a tap of token t that reaches
+    // back past it steps to token parents[t] (past the root into the window).
     // result: [C, n_tokens, n_seqs]
     GGML_API struct ggml_tensor * ggml_gdn_conv_deferred(
             struct ggml_context * ctx,
