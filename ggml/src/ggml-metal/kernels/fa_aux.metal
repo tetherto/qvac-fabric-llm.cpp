@@ -394,15 +394,17 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 
     const uint64_t rid = tgpig;
 
+    // one lane per workgroup: with fewer than 32 workgroups the other lanes hold nothing
     const short iwg = tiisg;
+    const bool  act = iwg < NWG;
 
     device const float  * ss    = (device const float  *) htmp + (uint64_t)args.nrows*DV*NWG;
 
-    float S = ss[rid*(2*NWG) + 2*iwg + 0];
-    float M = ss[rid*(2*NWG) + 2*iwg + 1];
+    float S = act ? ss[rid*(2*NWG) + 2*iwg + 0] : 0.0f;
+    float M = act ? ss[rid*(2*NWG) + 2*iwg + 1] : -FLT_MAX/2;
 
     const float m  = simd_max(M);
-    const float ms = exp(M - m);
+    const float ms = act ? exp(M - m) : 0.0f;
 
     S = simd_sum(S*ms);
     S = S == 0.0f ? 0.0f : 1.0f/S;
@@ -413,7 +415,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
     device       float4 * dst4  = (device       float4 *) dst  + rid*DV4;
 
     for (short i = sgitg; i < DV4; i += NWG) {
-        const float4 v = simd_sum(htmp4[i*NWG + iwg]*ms);
+        const float4 v = simd_sum(act ? htmp4[i*NWG + iwg]*ms : 0.0f);
 
         if (iwg == 0) {
             dst4[i] = v*S;
@@ -425,6 +427,8 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 }
 
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
+// k_rows (ggml_lightning_indexer_rows): score i reads K row k_rows[i], one K storage for all the slices of q
+constant bool  FC_lightning_indexer_rows [[function_constant(FC_LIGHTNING_INDEXER_ROWS + 0)]];
 
 template<
     typename kd4x4_t,
@@ -437,6 +441,7 @@ kernel void kernel_lightning_indexer(
         device const char * w,
         device const char * m,
         device       char * dst,
+        device const char * krows,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -469,7 +474,9 @@ kernel void kernel_lightning_indexer(
         half4x4 tmp;
 
         if (i_kv_0 + ik < args.n_kv) {
-            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
+            device const kd4x4_t * kr = FC_lightning_indexer_rows ?
+                (device const kd4x4_t *) (k + (uint64_t) ((device const int32_t *) krows)[i_kv_0 + ik]*args.nbk2) :
+                (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
 
             deq_k(kr + i16/nl_k, i16%nl_k, tmp);
         } else {

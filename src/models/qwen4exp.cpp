@@ -779,11 +779,15 @@ public:
     // the query tile of the flash attention kernels
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
+    // without fused_kv_rows_grp (Metal) the prompt-size ubatches take the dense mask
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        return cparams.fused_kv_rows_grp ? 8 : 0;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]

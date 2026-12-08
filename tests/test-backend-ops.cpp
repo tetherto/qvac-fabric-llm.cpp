@@ -25821,6 +25821,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1024, 1, 2));
+    // QSA attention of Qwen4-35B-A3B (16 q heads over 2 KV heads of 256): each verify token attends to its own list of
+    // selected cells (pools of 4 consecutive cells), 8 and 32 verify rows
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 512,  1, 8,  GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 1536, 1, 32, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2048, 1, 8,  GGML_TYPE_F16, 4));
+    // a list per sequence (the verify tokens of a sequence share it): 1 and 4 sequences of 8 tokens
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2560, 8, 1, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 768,  8, 4, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 768,  1, 32, GGML_TYPE_F16, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2560, 4, 2, GGML_TYPE_F16, 4));
+    // row-list decode of concurrent sequences (scattered cells)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 6, 16384, 4096, 1, 8, GGML_TYPE_F16, 0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 16384, 4096, 1, 8, GGML_TYPE_F16, 0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 4096, 1, 4, GGML_TYPE_F16, 0));
     // the deferred commit (Qwen4-35B-A3B: 16 k heads, 32 v heads of 128, raw gates, K = 8): DFlash2 verify blocks and
     // prompts, and ragged batches of a prompt with verify blocks or one-token seqs (the seq order of the grid)
     for (int64_t n : { 8, 64, 256, 512, 1024 }) {

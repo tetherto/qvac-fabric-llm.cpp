@@ -796,3 +796,210 @@ kernel void kernel_moe_reduce_f32(
     }
     dst[token * args.ne00 + col] = sum;
 }
+
+// ggml_top_k_rows: the cells that ggml_top_k_mask keeps, as one list per group of n_group rows (and with a mask
+// type, each row's mask over its group's list). one threadgroup per group: the picks of its rows are sorted in
+// threadgroup memory (bitonic), as the CPU sorts them
+//   n_group == 1: the row's picks in index order, n_blk cells each (-1 for a dead pick), then its extra cells
+//   n_group  > 1: the picks live in any row of the group in index order (each once, with the bits of the rows it is
+//                 live in), then the extra cells of each row of the group
+// then padding; cells out of [0, n_kv) are -1. a mask entry is 0 where the row sees the cell, else -inf
+// the key that pads the sort of kernel_top_k_rows
+constant int TKR_PAD = 0x7fffffff;
+
+kernel void kernel_top_k_rows(
+        constant ggml_metal_kargs_top_k_rows & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup  int  * keys [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const int g   = tgpig.x;
+    const int i2  = tgpig.y;
+    const int i3  = tgpig.z;
+    const int ntg = ntg3.x;
+
+    const int G      = args.n_group;
+    const int N      = args.n_sort;
+    const int n_top  = args.n_top;
+    const int n_blk  = args.n_blk;
+    const int n_pick = args.n_pick;
+
+    const bool has_score  = args.nbs1 != 0;
+    const bool has_blocks = args.nbb1 != 0;
+    const bool has_extra  = args.n_extra > 0;
+
+    auto live_of = [&](int p, int i1) -> bool {
+        if (p < 0 || p >= n_pick) {
+            return false;
+        }
+        if (has_score) {
+            const float s = *((device const float *) (score + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) + p);
+            return s > -INFINITY;
+        }
+        return true;
+    };
+
+    auto cell_of = [&](int p, int b) -> int {
+        const int c = has_blocks ? *((device const int *) (blocks + (uint64_t) p*args.nbb1) + b) : p;
+        return c >= 0 && c < args.n_kv ? c : -1;
+    };
+
+    // a list entry of group row r (I32: the group's list, masks: row g*G + r)
+    auto store = [&](int r, int e, int c, bool keep) {
+        const int i1 = args.out_type == 0 ? g : g*G + r;
+        device char * row = dst + (uint64_t) i1*args.nb1 + (uint64_t) i2*args.nb2 + (uint64_t) i3*args.nb3;
+        if (args.out_type == 0) {
+            ((device int *) row)[e] = c;
+        } else if (args.out_type == 1) {
+            ((device half *) row)[e] = keep ? half(0.0f) : half(-INFINITY);
+        } else {
+            ((device float *) row)[e] = keep ? 0.0f : -INFINITY;
+        }
+    };
+
+    // the keys: the raw picks of the row (G == 1, dead picks included, as the CPU sorts them), or pick*8 + row for
+    // the live picks of each row of the group; TKR_PAD pads to N
+    for (int idx = tiitg; idx < N; idx += ntg) {
+        int key = TKR_PAD;
+        const int j  = idx / n_top;
+        const int k  = idx % n_top;
+        const int i1 = g*G + j;
+        if (j < G && i1 < args.ne1) {
+            const int p = *((device const int *) (top_k + i1*args.nbt1 + i2*args.nbt2 + i3*args.nbt3) + k);
+            if (G == 1) {
+                key = p;
+            } else if (live_of(p, i1)) {
+                key = p*8 + j;
+            }
+        }
+        keys[idx] = key;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // bitonic sort, ascending
+    for (int k2 = 2; k2 <= N; k2 <<= 1) {
+        for (int jj = k2 >> 1; jj > 0; jj >>= 1) {
+            for (int i = tiitg; i < N; i += ntg) {
+                const int ixj = i ^ jj;
+                if (ixj > i) {
+                    const int a = keys[i];
+                    const int b = keys[ixj];
+                    if ((a > b) == ((i & k2) == 0)) {
+                        keys[i]   = b;
+                        keys[ixj] = a;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (G == 1) {
+        for (int e = tiitg; e < args.n_res; e += ntg) {
+            int c = -1;
+            if (e < n_top*n_blk) {
+                const int p = keys[e / n_blk];
+                if (live_of(p, g)) {
+                    c = cell_of(p, e % n_blk);
+                }
+            } else if (e < n_top*n_blk + args.n_extra) {
+                c = *((device const int *) (extra + g*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) + (e - n_top*n_blk));
+                c = c >= 0 && c < args.n_kv ? c : -1;
+            }
+            store(0, e, c, c >= 0);
+        }
+        return;
+    }
+
+    // the first key of each pick is its head: the list index of a head is the number of heads before it. each thread
+    // counts the heads of a run of consecutive keys, then the counts are scanned across the threadgroup
+    threadgroup int * tot = keys + N; // [32] simdgroup totals, then their exclusive prefix
+
+    const int per = (N + ntg - 1)/ntg;
+    const int s0  = tiitg*per;
+
+    auto is_head = [&](int s) -> bool {
+        const int key = keys[s];
+        return key != TKR_PAD && (s == 0 || keys[s - 1]/8 != key/8);
+    };
+
+    int cnt = 0;
+    for (int s = s0; s < min(s0 + per, N); ++s) {
+        cnt += is_head(s) ? 1 : 0;
+    }
+
+    const int pre_sg = simd_prefix_exclusive_sum(cnt);
+    if (tiisg == 31) {
+        tot[sgitg] = pre_sg + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int nsg = (ntg + 31)/32;
+    if (sgitg == 0) {
+        // each lane reads and then writes its own slot
+        const int t  = tiisg < nsg ? tot[tiisg] : 0;
+        const int pt = simd_prefix_exclusive_sum(t);
+        const int st = simd_sum(t);
+        if (tiisg < nsg) {
+            tot[tiisg] = pt;
+        }
+        if (tiisg == 0) {
+            tot[32] = st; // the live picks of the group
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the picks: n_blk cells each, seen by the rows whose bits are set
+    int o = tot[sgitg] + pre_sg;
+    for (int s = s0; s < min(s0 + per, N); ++s) {
+        if (!is_head(s)) {
+            continue;
+        }
+        const int p = keys[s]/8;
+        uint bits = 0;
+        // the run of the pick: a row that lists a pick twice adds a key of its own, so the run can pass G
+        for (int t = s; t < N && keys[t] != TKR_PAD && keys[t]/8 == p; ++t) {
+            bits |= 1u << (keys[t] % 8);
+        }
+        for (int b = 0; b < n_blk; ++b) {
+            const int c = cell_of(p, b);
+            if (args.out_type == 0) {
+                store(0, o*n_blk + b, c, false);
+            } else {
+                for (int r = 0; r < G; ++r) {
+                    store(r, o*n_blk + b, c, c >= 0 && ((bits >> r) & 1));
+                }
+            }
+        }
+        ++o;
+    }
+
+    // the extra cells of each row, seen by that row only, then the padding
+    const int e0 = tot[32]*n_blk;
+    for (int e = e0 + tiitg; e < args.n_res; e += ntg) {
+        int c = -1;
+        int j = -1;
+        if (has_extra && e < e0 + G*args.n_extra) {
+            j = (e - e0) / args.n_extra;
+            const int i1 = g*G + j;
+            if (i1 < args.ne1) {
+                c = *((device const int *) (extra + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) + (e - e0) % args.n_extra);
+                c = c >= 0 && c < args.n_kv ? c : -1;
+            }
+        }
+        if (args.out_type == 0) {
+            store(0, e, c, false);
+        } else {
+            for (int r = 0; r < G; ++r) {
+                store(r, e, c, c >= 0 && r == j);
+            }
+        }
+    }
+}
