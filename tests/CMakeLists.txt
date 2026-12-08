@@ -394,9 +394,10 @@ llama_test(
 # TIMEOUT is belt and braces for badly contended runners; the property also
 # overrides the CTest default and the ctest --timeout values passed by the
 # workflow jobs.
+# with the rollback snapshots: the deferred gdn commit (on by default for qwen4exp) has its own run below
 set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
-    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;TEST_ARG_HARDWARE_CONCURRENCY=8"
+    ENVIRONMENT "LLAMA_GDN_DEFERRED=0;GGML_SCHED_DEBUG_REALLOC=1;TEST_ARG_HARDWARE_CONCURRENCY=8"
     TIMEOUT 3600
 )
 
@@ -408,7 +409,7 @@ llama_test(
     NAME test-llama-context-gdn-deferred
     LABEL "main behavior backend"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred"
-    ARGS --models "${MODEL_DIR}" --test "rollback|replay|shared|swap|swap-rollback|deferred-mode"
+    ARGS --models "${MODEL_DIR}" --test "rollback|replay|shared|swap|swap-rollback|deferred-mode|tree"
 )
 set_tests_properties(test-llama-context-gdn-deferred PROPERTIES
     FIXTURES_REQUIRED generate-models
