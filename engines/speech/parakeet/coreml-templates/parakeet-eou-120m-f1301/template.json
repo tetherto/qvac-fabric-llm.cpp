@@ -307,12 +307,12 @@
   },
   "memory": {
     "runtime_weight_bytes": 239666048,
-    "workspace_bytes": 171422336,
-    "compile_peak_bytes": 56142792,
-    "ane_compile_reserve_bytes": 301989888,
+    "workspace_bytes": 178762368,
+    "compile_peak_bytes": 61385672,
+    "ane_compile_reserve_bytes": 562036736,
     "load_peak_bytes": {
       "cpu_and_ane": null,
-      "all": 434110464,
+      "all": 444596224,
       "cpu_and_gpu": null,
       "cpu_only": null
     },
@@ -332,9 +332,9 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 15,
-      "resident_bytes": 412090368,
-      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation to the end of its compile; load_peak_bytes.all the load and warm increment; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with runtime_weight_bytes the fp16 weight.bin) the step in the process's settled footprint when the encoder becomes ready, which grew by up to 313.7 MiB on the M4 Max (in most runs more than the fp16 weights) and by at most 63.0 MiB on the M2; and ane_compile_reserve_bytes ANECompilerService's growth during the load over its size before it, 5.4 to 229.9 MiB on the M4 Max and up to 215.6 MiB on the M2"
+      "runs": 23,
+      "resident_bytes": 419430400,
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 8 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation to the end of its compile; load_peak_bytes.all the load and warm increment, up to 337.5 MiB on the M4 Max; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with runtime_weight_bytes the fp16 weight.bin) the step in the process's settled footprint when the encoder becomes ready, which grew by up to 313.7 MiB on the M4 Max (in most runs more than the fp16 weights) and by at most 63.0 MiB on the M2; and ane_compile_reserve_bytes ANECompilerService's growth during the load over its size before it, 5.0 to 427.4 MiB on the M4 Max (427.4 MiB in a CI load that started with the service already holding 183.0 MiB, a dirty baseline) and up to 215.6 MiB on the M2"
     }
   },
   "prefer_ggml_on": [],
