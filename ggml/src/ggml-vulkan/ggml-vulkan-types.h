@@ -402,6 +402,10 @@ static constexpr uint32_t mul_mat_vec_max_cols = 8;
 static constexpr uint32_t mul_mat_vecq_max_cols = 16;
 static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
 static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
+// RADV RDNA3: a dense Q8_0 GEMM wider than this runs as column chunks of this width. Smaller weights than
+// dense_n_chunk_min_weights change their split_k per chunk and lose more to the extra dispatches than they gain.
+static constexpr int64_t dense_n_chunk_cols_radv_rdna3 = 512;
+static constexpr int64_t dense_n_chunk_min_weights = 2097152;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -1955,6 +1959,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_pw_wide_count {};  // short-K dense Q8_0 GEMMs on the wide producer-wave tile
+    std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<uint64_t> mmv_large_wg_count {};  // mat-vecs the RADV GFX11 rule puts on the four-subgroup workgroup
     std::atomic<uint64_t> mmv_k_rotate_count {};  // float mat-vecs with a rotated K start per workgroup

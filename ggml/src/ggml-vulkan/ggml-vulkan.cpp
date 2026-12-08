@@ -11568,6 +11568,56 @@ static void ggml_vk_situ(ggml_backend_vk_context * ctx, vk_context & subctx, con
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { gate_buf, up_buf, dst_buf }, pc, ggml_vk_elementwise_dispatch(pc.bin.ne));
 }
 
+// GGML_VK_DENSE_N_CHUNK=0 runs wide dense Q8_0 GEMMs whole
+static bool ggml_vk_dense_n_chunk_enabled() {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_DENSE_N_CHUNK");
+        return value == nullptr || atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_vk_dense_n_chunk_device(const vk_device & device) {
+    return ggml_vk_dense_n_chunk_enabled() && ggml_vk_is_radv_rdna3(device);
+}
+
+// The column chunk of a wide dense Q8_0 MUL_MAT, or 0 to run it whole.
+static int64_t ggml_vk_dense_n_chunk_cols(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * dst  = cgraph->nodes[node_idx];
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const bool wide = ggml_vk_dense_n_chunk_device(ctx->device) && ctx->num_additional_fused_ops == 0 &&
+                      src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                      src0->ne[0] * src0->ne[1] >= dense_n_chunk_min_weights && src1->ne[1] > dense_n_chunk_cols_radv_rdna3 &&
+                      src1->ne[2] * src1->ne[3] == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
+    // the HC_PRE epilogue writes the whole output, so its GEMM stays whole
+    return wide && ggml_vk_match_hc_pre(ctx, cgraph, node_idx).out == nullptr ? dense_n_chunk_cols_radv_rdna3 : 0;
+}
+
+// One GEMM per column chunk, each converting its own B. The chunk copies share one address, which the B cache would
+// take for the B it already holds, so the cache is dropped before every chunk.
+static void ggml_vk_mul_mat_n_chunked(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
+                                      ggml_tensor * src1, ggml_tensor * dst, int64_t chunk) {
+    ctx->dense_n_chunk_count.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<bool> logged {false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_INFO("ggml_vulkan: dense Q8_0 GEMM runs as %lld-column chunks (m=%lld n=%lld k=%lld)\n", (long long) chunk,
+                      (long long) src0->ne[1], (long long) src1->ne[1], (long long) src0->ne[0]);
+    }
+    for (int64_t n0 = 0; n0 < src1->ne[1]; n0 += chunk) {
+        ggml_tensor src1_chunk = *src1;
+        ggml_tensor dst_chunk  = *dst;
+        src1_chunk.view_src = src1->view_src ? src1->view_src : src1;
+        dst_chunk.view_src  = dst->view_src ? dst->view_src : dst;
+        src1_chunk.view_offs += n0 * src1->nb[1];
+        dst_chunk.view_offs  += n0 * dst->nb[1];
+        src1_chunk.ne[1] = dst_chunk.ne[1] = std::min(chunk, src1->ne[1] - n0);
+        ctx->prealloc_y_last_tensor_used = nullptr;
+        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, &src1_chunk, &dst_chunk, false);
+    }
+    ctx->prealloc_y_last_tensor_used = nullptr;
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -11653,6 +11703,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                !ggml_is_tbq_or_pq_64(src0->type) &&
                (!ggml_is_quantized(src0->type) || ggml_vk_dim01_contiguous(src0))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
+    } else if (const int64_t chunk = ggml_vk_dense_n_chunk_cols(ctx, cgraph, node_idx)) {
+        ggml_vk_mul_mat_n_chunked(ctx, subctx, src0, src1, dst, chunk);
     } else {
         ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false, cgraph, node_idx);
     }
@@ -27446,6 +27498,16 @@ static uint64_t ggml_backend_vk_dense_q8_0_wmma_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_wmma_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_dense_n_chunk_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->dense_n_chunk_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_dense_n_chunk_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_dense_n_chunk_device(((ggml_backend_vk_context *) backend->context)->device);
+}
+
 static uint64_t ggml_backend_vk_dense_q8_0_wmma_pw_wide_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->dense_q8_0_wmma_pw_wide_count.load(std::memory_order_relaxed);
@@ -27782,6 +27844,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_supported") == 0) {
         return (void *) ggml_backend_vk_dense_q8_0_wmma_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_n_chunk_count") == 0) {
+        return (void *) ggml_backend_vk_dense_n_chunk_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_dense_n_chunk_supported") == 0) {
+        return (void *) ggml_backend_vk_dense_n_chunk_supported;
     }
     if (strcmp(name, "ggml_backend_vk_dense_q8_0_wmma_pw_wide_count") == 0) {
         return (void *) ggml_backend_vk_dense_q8_0_wmma_pw_wide_count;
