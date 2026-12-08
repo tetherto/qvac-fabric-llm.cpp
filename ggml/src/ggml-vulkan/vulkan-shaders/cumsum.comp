@@ -25,10 +25,7 @@ void main() {
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationID.x;
 
-    // the dispatch is padded up to a multiple of 512 workgroups when nrows > 512
-    if (row >= p.nrows) {
-        return;
-    }
+    if (row >= p.ne01 * p.ne02 * p.ne03) { return; }
 
     const uint i03 = fastdiv(row, p.ne0_12mp, p.ne0_12L);
     const uint i03_offset = i03 * p.ne01*p.ne02;

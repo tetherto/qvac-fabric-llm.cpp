@@ -55,7 +55,7 @@ bool options_ok(const ggml_tensor * n, float * scale) {
     *scale          = params[0];
     const int prec  = (int) ggml_flash_attn_ext_get_prec(n);
     return !n->src[4] && !n->src[5] && params[1] == 0.0f && params[2] == 0.0f &&
-           (prec == GGML_PREC_DEFAULT || prec == GGML_PREC_F32);
+           (prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_F32);
 }
 
 bool layout_ok(const ggml_tensor * n, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v) {

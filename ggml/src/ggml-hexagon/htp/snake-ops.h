@@ -3,10 +3,10 @@
 
 #include <stdint.h>
 
-// The SNAKE kernel derives its split from octx->n_threads; the host solver only
+// The SNAKE kernel derives its split from octx->n_hvx; the host solver only
 // gates support, so the params blob carries nothing the kernel reads.
 struct htp_snake_kernel_params {
-    uint32_t n_threads;
+    uint32_t n_hvx;
 };
 
 #if defined(__cplusplus)

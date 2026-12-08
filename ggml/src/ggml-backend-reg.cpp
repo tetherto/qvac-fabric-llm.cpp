@@ -819,17 +819,18 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     bool silent = false;
 #endif
 
-    ggml_backend_load_best("blas", silent, dir_path);
-    ggml_backend_load_best("zendnn", silent, dir_path);
-    ggml_backend_load_best("cann", silent, dir_path);
-    ggml_backend_load_best("cuda", silent, dir_path);
-    ggml_backend_load_best("hip", silent, dir_path);
-    ggml_backend_load_best("metal", silent, dir_path);
-    ggml_backend_load_best("rpc", silent, dir_path);
-    ggml_backend_load_best("sycl", silent, dir_path);
-    ggml_backend_load_best("vulkan", silent, dir_path);
-    ggml_backend_load_best("virtgpu", silent, dir_path);
-    ggml_backend_load_best("xdna", silent, dir_path);
+    ggml_backend_load_best("blas",     silent, dir_path);
+    ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
+    ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
+    ggml_backend_load_best("cann",     silent, dir_path);
+    ggml_backend_load_best("cuda",     silent, dir_path);
+    ggml_backend_load_best("hip",      silent, dir_path);
+    ggml_backend_load_best("metal",    silent, dir_path);
+    ggml_backend_load_best("rpc",      silent, dir_path);
+    ggml_backend_load_best("sycl",     silent, dir_path);
+    ggml_backend_load_best("vulkan",   silent, dir_path);
+    ggml_backend_load_best("virtgpu",  silent, dir_path);
+    ggml_backend_load_best("xdna",     silent, dir_path);
 
     bool useOpencl = true;
     const char * webgpu_autoload = std::getenv("GGML_WEBGPU_AUTOLOAD");
@@ -870,7 +871,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     if (useWebgpu) {
         ggml_backend_load_best("webgpu", silent, dir_path);
     }
-    ggml_backend_load_best("cpu", silent, dir_path);
+    ggml_backend_load_best("cpu",      silent, dir_path);
     // check the environment variable GGML_BACKEND_PATH to load an out-of-tree backend
     const char * backend_path = std::getenv("GGML_BACKEND_PATH");
     if (backend_path) {

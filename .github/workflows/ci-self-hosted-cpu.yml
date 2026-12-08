@@ -56,37 +56,70 @@ jobs:
     permissions: {}
     uses: ./.github/workflows/reusable-authorize-self-hosted.yml
 
-  cpu-x64-high-perf:
+  cpu-x64-high-perf:    
     needs: authorize
     if: needs.authorize.outputs.allowed == 'true'
+    # runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
+
+    # upstream pins the test thread counts for its hf-jobs runner only:
+    # note: this runner has 8 CPUs, but std::thread::hardware_concurrency reports the cores of the
+    #   host (https://github.com/ggml-org/llama.cpp/pull/31439#issuecomment-6683386059)
+    # env:
+    #   TEST_ARG_HARDWARE_CONCURRENCY: 8
+    #   TEST_ARG_PARALLEL_WORKERS: 4
     runs-on: qvac-ubuntu2204-x64
     timeout-minutes: 180
     env:
-      RECLAIM_IMAGE: busybox:1.37
+      RECLAIM_IMAGE: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
 
     steps:
-      # a container job that ran as root on this runner (the MUSA build of a branch without its
-      # ownership restore) leaves files that the checkout cannot remove; a root container takes them back
-      - name: Reclaim workspace
+      - name: Reclaim workspace ownership
         shell: bash
         run: |
           foreign=$(find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print -quit 2>/dev/null || true)
           if [ -z "$foreign" ]; then
             exit 0
           fi
-          echo "::warning title=Workspace reclaimed::$foreign is not owned by the runner's user"
-          docker run --rm -v "$GITHUB_WORKSPACE:/workspace" "$RECLAIM_IMAGE" chown -R "$(id -u):$(id -g)" /workspace ||
-            echo "::warning title=Workspace not reclaimed::docker could not restore the ownership, the checkout may fail"
+          if ! docker run --rm -v "$GITHUB_WORKSPACE:/workspace" "$RECLAIM_IMAGE" chown -R "$(id -u):$(id -g)" /workspace; then
+            echo "::warning::Workspace ownership repair failed; checkout will attempt normal cleanup."
+          fi
 
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
+
+      # No `sudo apt install` step: the self-hosted runners are de-sudoed, and these
+      # packages are already provisioned fleet-wide on the runners.
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          restore: false
+          save: false
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        with:
+          key: self-hosted-cpu-x64-high-perf
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
 
       - name: Test
         id: ggml-ci
         run: |
           git lfs install
           LLAMA_ARG_THREADS=$(nproc) GG_BUILD_HIGH_PERF=1 GG_BUILD_EXTRA_TESTS_0=1 bash ./ci/run.sh ~/results/llama.cpp/$RUNNER_NAME ~/mnt/llama.cpp
+
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+        with:
+          key: self-hosted-cpu-x64-high-perf
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true
 
       - name: Diagnose k-pool with AMX disabled
         if: ${{ failure() && !cancelled() }}

@@ -5,17 +5,6 @@
 #include "htp-repack.h"
 
 #include <cstring>
-#include <utility>
-#include <vector>
-
-struct htp_tensor_extra {
-    std::vector<uint8_t>                   shadow_buf;
-    std::vector<std::pair<size_t, size_t>> shadow_coverage;
-    bool                                   repack_ready { false };
-    uint32_t                               flags { 0 };
-
-    explicit htp_tensor_extra(uint32_t flags = 0) : flags(flags) {}
-};
 
 static inline const ggml_tensor * htp_repack_owner(const ggml_tensor * tensor) {
     if (!htp_is_tiled_weight_type(tensor->type)) {
@@ -48,7 +37,9 @@ extern size_t opt_mbuf_total;
 extern int    opt_mm_select;
 extern int    opt_fa_select;
 extern int    opt_fa_split;
+extern int    opt_li_select;
 extern int    opt_gdn_select;
+extern int    opt_ssm_select;
 extern int    opt_ar_select;
 extern int    opt_ar_scatter;
 
@@ -64,10 +55,16 @@ extern int    opt_rt_repack;
     if (opt_verbose) GGML_LOG_DEBUG(__VA_ARGS__)
 #endif
 
-static inline bool htp_tensor_is_fuseable(const struct ggml_tensor * t) {
-    if (!t || !t->extra) return false;
-    const auto * extra = (const struct htp_tensor_extra *) t->extra;
-    return (extra->flags & HTP_TENSOR_FUSEABLE) != 0;
+static inline uint32_t ggml_hexagon_tensor_get_flags(const struct ggml_tensor * t) {
+    return (uint32_t) (uintptr_t) t->extra;
+}
+
+static inline void ggml_hexagon_tensor_set_flags(struct ggml_tensor * t, uint32_t flags) {
+    t->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) | flags);
+}
+
+static inline void ggml_hexagon_tensor_clear_flags(struct ggml_tensor * t, uint32_t flags) {
+    t->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) & ~flags);
 }
 
 bool ggml_backend_buffer_is_hexagon(const struct ggml_backend_buffer * b);
@@ -91,41 +88,40 @@ static inline bool htp_can_store_tiled(const struct ggml_tensor * tensor) {
            (tensor->op == GGML_OP_NONE || !htp_needs_canonical_tail(tensor->type));
 }
 
-static inline const struct htp_tensor_extra * htp_owned_extra(const struct ggml_tensor * tensor) {
+static inline uint32_t htp_owned_flags(const struct ggml_tensor * tensor) {
     const auto * owner = htp_repack_owner(tensor);
     if (!owner->buffer || !ggml_backend_buffer_is_hexagon(owner->buffer)) {
-        return nullptr;
+        return 0;
     }
-    return static_cast<const struct htp_tensor_extra *>(owner->extra);
+    return ggml_hexagon_tensor_get_flags(owner);
 }
 
-static inline bool htp_can_rt_repack(const struct ggml_tensor * t) {
+static inline bool ggml_hexagon_tensor_is_fuseable(const struct ggml_tensor * t) {
+    return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_FUSEABLE) != 0;
+}
+
+static inline bool ggml_hexagon_tensor_is_tiled(const struct ggml_tensor * t) {
+    return (htp_owned_flags(t) & HTP_TENSOR_TILED) != 0;
+}
+
+static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
     if (opt_rt_repack == 0 || !htp_can_store_tiled(t)) {
         return false;
     }
     if (t->buffer && !ggml_backend_buffer_is_hexagon(t->buffer)) {
         return false;
     }
-    if (t->buffer && ggml_backend_buft_is_host(t->buffer->buft)) {
-        return false;
+    if (t->buffer) {
+        if (ggml_backend_buft_is_host(t->buffer->buft) ||
+            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false;
+        }
     }
-    return opt_rt_repack > 1 || ggml_is_quantized(t->type);
+    return true;
 }
 
-static inline bool htp_tensor_is_tiled(const struct ggml_tensor * t) {
-    const auto * extra = htp_owned_extra(t);
-    if (extra && (extra->flags & HTP_TENSOR_TILED)) {
-        return true;
-    }
-    return htp_can_rt_repack(t);
-}
-
-static inline bool htp_needs_repack(const struct ggml_tensor * t) {
-    const auto * extra = htp_owned_extra(t);
-    if (extra && (extra->flags & HTP_TENSOR_TILED)) {
-        return false;
-    }
-    return htp_can_rt_repack(t);
+static inline bool ggml_hexagon_tensor_will_tile(const struct ggml_tensor * t) {
+    return ggml_hexagon_tensor_is_tiled(t) || ggml_hexagon_tensor_can_tile(t);
 }
 
 static inline bool htp_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
@@ -144,11 +140,28 @@ static inline bool htp_can_row_partition(const struct ggml_tensor * t) {
     return true;
 }
 
+static inline uint32_t htp_mdev_rows_per_chunk(const struct ggml_tensor * t) {
+    if ((t->data && ((uintptr_t) t->data & 127) != 0) || (t->view_offs & 127) != 0) return 0;
+    const size_t elem_size = ggml_type_size(t->type);
+    if (t->ne[0] != 1 && t->nb[0] != elem_size) return 0;
+    if (ggml_is_permuted(t)) return 0;
+    if (t->ne[2] > 1 && (t->nb[2] & 127) != 0) return 0;
+    if (t->ne[3] > 1 && (t->nb[3] & 127) != 0) return 0;
+    if (t->ne[1] > 1 && (t->nb[1] & 127) == 0) return 1;
+    const size_t row_size = (size_t) t->ne[0] * elem_size;
+    if (t->nb[1] == row_size &&
+        (t->ne[2] <= 1 || t->nb[2] == t->nb[1] * (size_t) t->ne[1]) &&
+        (t->ne[3] <= 1 || t->nb[3] == t->nb[2] * (size_t) t->ne[2])) {
+        return (row_size > 0) ? (HEX_L2_LINE_SIZE / hex_gcd_u32((uint32_t) row_size, HEX_L2_LINE_SIZE)) : 1;
+    }
+    return 0;
+}
+
 struct ggml_hexagon_session;
 
 const char * htp_session_name(const struct ggml_hexagon_session * sess);
 size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess);
-uint32_t     htp_session_n_threads(const struct ggml_hexagon_session * sess);
+uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * sess);
 uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess);
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess);
 

@@ -32,6 +32,22 @@ void ggml_print_backtrace(void);
 
 GGML_API uint64_t ggml_graph_next_uid(void);
 
+#define GGML_FPS_MAX_POINTS 1024
+
+static inline bool ggml_fps_valid_input(const struct ggml_tensor * points, int64_t samples) {
+    return points && points->type == GGML_TYPE_F32 && ggml_is_contiguous(points) &&
+        points->ne[0] == 3 && points->ne[1] > 0 && points->ne[1] <= GGML_FPS_MAX_POINTS &&
+        points->ne[2] > 0 && points->ne[2] <= 65535 && points->ne[3] == 1 &&
+        samples > 0 && samples <= points->ne[1];
+}
+
+static inline bool ggml_fps_supported(const struct ggml_tensor * op) {
+    const struct ggml_tensor * points = op->src[0];
+    return ggml_fps_valid_input(points, op->ne[0]) &&
+        op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        op->ne[1] == points->ne[2] && op->ne[2] == 1 && op->ne[3] == 1;
+}
+
 #ifndef MIN
 #    define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif
@@ -123,6 +139,13 @@ static inline bool ggml_impl_is_view(const struct ggml_tensor * t) {
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : logf(1 + expf(input));
 }
+
+// compute correction dims for YaRN RoPE scaling
+GGML_API void ggml_rope_yarn_corr_dims(
+    int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, bool truncate, float dims[2]);
+
+GGML_API bool ggml_rope_get_truncate(const struct ggml_tensor * a);
+
 //
 // logging
 //

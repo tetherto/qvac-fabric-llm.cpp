@@ -94,6 +94,16 @@ static std::string inferred_n_max(const std::string & draft) {
     return std::to_string(params.speculative.draft.n_max);
 }
 
+// the same with --spec-type draft-dflash, which runs a draft with a Markov head as DSpark
+static std::string dflash_n_max(const std::string & draft) {
+    common_params params;
+    params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+    params.speculative.draft.mparams.path = draft;
+    common_models_handler handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
+    common_models_handler_apply(handler, params);
+    return std::to_string(params.speculative.draft.n_max);
+}
+
 static int failures = 0;
 
 static void expect(const char * what, const std::string & got, const std::string & want) {
@@ -236,6 +246,10 @@ int main() {
     expect("an inferred draft-dflash drafts n_max_dflash", inferred_n_max(dflash),
             std::to_string(common_params_speculative_draft::n_max_dflash));
     expect("an inferred draft-dspark keeps the default", inferred_n_max(draft),
+            std::to_string(common_params_speculative_draft{}.n_max));
+    expect("draft-dflash on a DFlash draft drafts n_max_dflash", dflash_n_max(dflash),
+            std::to_string(common_params_speculative_draft::n_max_dflash));
+    expect("draft-dflash on a DSpark draft keeps the default", dflash_n_max(draft),
             std::to_string(common_params_speculative_draft{}.n_max));
 
     for (const auto & path : written) {
