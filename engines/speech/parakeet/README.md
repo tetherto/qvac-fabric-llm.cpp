@@ -359,7 +359,7 @@ example the 1101-frame one from the `jfk.wav` export example) to use the
 generated encoder. Its memory envelope is validated for the default `all`
 compute units on an M2 and an M4 Max; other units report
 `unsupported(unvalidated_units)` and keep the encoder on ggml. The measured
-envelope is 807 MiB: 393 MiB resident plus a 414 MiB load allowance, set by
+envelope is 824 MiB: 400 MiB resident plus a 424 MiB load allowance, set by
 the M4 Max, where the settled footprint grew by up to 314 MiB (in most runs
 more than the fp16 weights) against at most 63 MiB on the M2. The template
 matches only the EOU geometry it was traced from and refuses a GGUF that
