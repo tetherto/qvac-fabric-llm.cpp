@@ -3,7 +3,8 @@
 constant bool FC_topk_moe_with_norm [[function_constant(FC_TOPK_MOE + 0)]];
 constant int  FC_topk_moe_n_expert  [[function_constant(FC_TOPK_MOE + 1)]];
 constant int  FC_topk_moe_top_k     [[function_constant(FC_TOPK_MOE + 2)]];
-constant bool FC_topk_moe_sigmoid   [[function_constant(FC_TOPK_MOE + 3)]];
+constant int  FC_topk_moe_gating    [[function_constant(FC_TOPK_MOE + 3)]];
+constant bool FC_topk_moe_pbias     [[function_constant(FC_TOPK_MOE + 4)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
 
@@ -266,51 +267,15 @@ struct ggml_top_k_candidates {
     int32_t column(uint i) const { return cand[i]; }
 };
 
-constexpr constant static uint GGML_TOP_K_SCAN_LANES       = 32;
-constexpr constant static uint GGML_TOP_K_BUCKETS_PER_LANE = 256/GGML_TOP_K_SCAN_LANES;
-
-// the first simdgroup finds the bucket, counted from the top, that holds the desired-th largest key and the number of
-// keys above it: each lane sums 8 consecutive buckets and a prefix sum over the lanes picks the lane that holds it
-inline void ggml_top_k_find_bucket(
-        threadgroup atomic_uint * histo,
-        uint desired,
-        threadgroup uint * sh_bucket,
-        threadgroup uint * sh_above,
-        uint lane) {
-    uint cnt[GGML_TOP_K_BUCKETS_PER_LANE];
-    uint sum = 0;
-    for (uint j = 0; j < GGML_TOP_K_BUCKETS_PER_LANE; ++j) {
-        cnt[j] = atomic_load_explicit(&histo[255 - (lane*GGML_TOP_K_BUCKETS_PER_LANE + j)], memory_order_relaxed);
-        sum += cnt[j];
-    }
-
-    uint acc = simd_prefix_exclusive_sum(sum);
-    if (acc >= desired || acc + sum < desired) {
-        return;
-    }
-    for (uint j = 0; j < GGML_TOP_K_BUCKETS_PER_LANE; ++j) {
-        if (acc + cnt[j] >= desired) {
-            *sh_bucket = 255 - (lane*GGML_TOP_K_BUCKETS_PER_LANE + j);
-            *sh_above  = acc;
-            return;
-        }
-        acc += cnt[j];
-    }
-}
-
-// writes the columns of the top_k largest of n values to dst_row: finds the k-th largest key with 4 radix-8
-// histogram passes, then emits every key above it and fills the rest from its ties, both in src order
-// (deterministic). ntg_x must be a multiple of 32, at most 1024
-template<typename Src>
+template<typename Src, bool col_order>
 inline void ggml_top_k_radix_select(
         Src src,
-        uint n,
+        uint ncols,
         uint top_k,
         device int32_t * dst_row,
         threadgroup atomic_uint * histo,
         threadgroup        uint * sh_bucket,
         threadgroup        uint * sh_above,
-        threadgroup atomic_uint * out_count,
         uint tid,
         uint ntg_x) {
     uint prefix  = 0;     // fixed high bits of the threshold key
@@ -325,7 +290,7 @@ inline void ggml_top_k_radix_select(
         const uint hi_mask   = (shift + 8 >= 32) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
         const uint prefix_hi = prefix & hi_mask;
 
-        for (uint i = tid; i < n; i += ntg_x) {
+        for (uint i = tid; i < ncols; i += ntg_x) {
             const uint key = src.key(i);
             if ((key & hi_mask) == prefix_hi) {
                 atomic_fetch_add_explicit(&histo[(key >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
@@ -333,8 +298,32 @@ inline void ggml_top_k_radix_select(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid < GGML_TOP_K_SCAN_LANES) {
-            ggml_top_k_find_bucket(histo, desired, sh_bucket, sh_above, tid);
+        // top-down scan for the bucket holding the k-th value: each lane of the first
+        // simdgroup sums 8 bins, the lane whose range reaches desired scans its own bins
+        if (tid < 32) {
+            const uint top = 255 - 8*tid;
+
+            uint c[8];
+            uint sum = 0;
+            for (uint j = 0; j < 8; ++j) {
+                c[j] = atomic_load_explicit(&histo[top - j], memory_order_relaxed);
+                sum += c[j];
+            }
+            uint acc = simd_prefix_exclusive_sum(sum);
+
+            const simd_vote::vote_t hit = simd_vote::vote_t(simd_ballot(acc + sum >= desired));
+            if (tid == (uint) ctz(hit)) {
+                uint b = top;
+                for (uint j = 0; j < 8; ++j) {
+                    if (acc + c[j] >= desired) {
+                        b = top - j;
+                        break;
+                    }
+                    acc += c[j];
+                }
+                *sh_bucket = b;
+                *sh_above  = acc;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -345,19 +334,19 @@ inline void ggml_top_k_radix_select(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    (void) out_count; // the compaction ranks with simdgroup scans instead of an atomic counter
-
-    // deterministic compaction (ggml-org/llama.cpp#31084): rank the kept elements by their order in src, so the
-    // result does not depend on the thread scheduling. above the threshold first, then the ties
+    // deterministic compaction: rank the kept elements by column order, so the
+    // result does not depend on the thread scheduling
     const uint threshold = prefix;
 
-    // each simdgroup scans a contiguous range, its lanes interleave with stride 32 to keep the reads coalesced
+    // each warp scans a contiguous chunk of the row, and the lanes of the warp
+    // interleave within the chunk with stride 32 to keep the accesses coalesced
     const uint lane  = tid & 31u;
     const uint wg    = tid >> 5u;
     const uint nw    = ntg_x >> 5u;
-    const uint wlo   = wg*((n + nw - 1) / nw);
-    const uint whi   = min(wlo + (n + nw - 1) / nw, n);
-    const uint nstep = wlo < whi ? (whi - wlo + 31) >> 5 : 0;
+    const uint wlo   = wg*((ncols + nw - 1) / nw);
+    const uint whi   = MIN(wlo + (ncols + nw - 1) / nw, ncols);
+    const uint wlen  = wlo < whi ? whi - wlo : 0;
+    const uint nstep = (wlen + 31) >> 5;
 
     uint ca = 0; // elements above the threshold in this lane's substream
     uint ct = 0; // elements tied with the threshold in this lane's substream
@@ -367,7 +356,8 @@ inline void ggml_top_k_radix_select(
         ct += (key == threshold) ? 1u : 0u;
     }
 
-    // per-simdgroup totals into the now unused histogram, the first simdgroup turns them into exclusive bases
+    // per-warp totals into the now unused histogram, so that the first warp can
+    // compute the exclusive base of each warp with a scan across its lanes
     const uint wca = simd_sum(ca);
     const uint wct = simd_sum(ct);
     if (lane == 0) {
@@ -400,13 +390,36 @@ inline void ggml_top_k_radix_select(
     const uint base_wa = atomic_load_explicit(&histo[wg],      memory_order_relaxed);
     const uint base_wt = above_total + atomic_load_explicit(&histo[32 + wg], memory_order_relaxed);
 
-    // the lanes write their kept elements at lane-major ranks, which does not depend on the scheduling. with more ties
-    // than remaining slots, the ties are ranked in src order with a per-step cross-lane scan instead, so the lowest
-    // tied indices are the ones kept
+    // the lanes write their kept elements at lane-major ranks, which does not
+    // depend on the thread scheduling. with more tied candidates than remaining
+    // slots, the ties are instead ranked in column order with a per-step
+    // cross-lane scan, so that the lowest tied indices are the ones kept
     const uint excl_a = simd_prefix_exclusive_sum(ca);
     const uint excl_t = simd_prefix_exclusive_sum(ct);
 
-    if (tie_total <= top_k - above_total) {
+    if (col_order) {
+        const uint n_free  = top_k - above_total;
+        const uint prior_t = base_wt - above_total;
+        const uint base_wk = base_wa + MIN(prior_t, n_free);
+
+        uint tt = 0;
+        uint nk = 0;
+        for (uint s = 0; s < nstep; ++s) {
+            const uint i    = wlo + 32u*s + lane;
+            const bool ok   = i < whi;
+            const uint key  = ok ? src.key(i) : 0u;
+            const bool a    = ok && key >  threshold;
+            const bool t    = ok && key == threshold;
+            const uint post = prior_t + tt + simd_prefix_exclusive_sum((uint) t);
+            const bool keep = a || (t && post < n_free);
+            const uint pos  = base_wk + nk + simd_prefix_exclusive_sum((uint) keep);
+            if (keep) {
+                dst_row[pos] = src.column(i);
+            }
+            tt += simd_sum((uint) t);
+            nk += simd_sum((uint) keep);
+        }
+    } else if (tie_total <= top_k - above_total) {
         uint na = 0;
         uint nt = 0;
         for (uint i = wlo + lane; i < whi; i += 32u) {
@@ -428,9 +441,9 @@ inline void ggml_top_k_radix_select(
             }
         }
 
-        uint tt = 0; // tied elements in the earlier steps of this simdgroup
-        for (uint step = 0; step < nstep; ++step) {
-            const uint i   = wlo + 32u*step + lane;
+        uint tt = 0; // tied elements in the earlier steps of this warp
+        for (uint s = 0; s < nstep; ++s) {
+            const uint i   = wlo + 32u*s + lane;
             const bool ok  = i < whi;
             const bool t   = ok && src.key(i) == threshold;
             const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
@@ -457,7 +470,6 @@ kernel void kernel_top_k_f32_i32(
         threadgroup atomic_uint * histo     [[threadgroup(0)]],
         threadgroup        uint * sh_bucket [[threadgroup(1)]],
         threadgroup        uint * sh_above  [[threadgroup(2)]],
-        threadgroup atomic_uint * out_count [[threadgroup(3)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -465,7 +477,7 @@ kernel void kernel_top_k_f32_i32(
 
     device int32_t * dst_row = dst + args.top_k*ggml_top_k_row_index(args, tgpig[0], tgpig[1], tgpig[2]);
 
-    ggml_top_k_radix_select(src, args.ne00, args.top_k, dst_row, histo, sh_bucket, sh_above, out_count, tpitg.x, ntg.x);
+    ggml_top_k_radix_select<ggml_top_k_row, false>(src, args.ne00, args.top_k, dst_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
 }
 
 // chunked top-k, pass 1: the top_k columns of each chunk of a row (the last chunk also takes the remainder)
@@ -476,7 +488,6 @@ kernel void kernel_top_k_chunk_f32_i32(
         threadgroup atomic_uint * histo     [[threadgroup(0)]],
         threadgroup        uint * sh_bucket [[threadgroup(1)]],
         threadgroup        uint * sh_above  [[threadgroup(2)]],
-        threadgroup atomic_uint * out_count [[threadgroup(3)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -490,7 +501,7 @@ kernel void kernel_top_k_chunk_f32_i32(
 
     device int32_t * cand_row = cand + args.top_k*(chunk + args.n_chunks*ggml_top_k_row_index(args, i01, tgpig[1], tgpig[2]));
 
-    ggml_top_k_radix_select(src, n, args.top_k, cand_row, histo, sh_bucket, sh_above, out_count, tpitg.x, ntg.x);
+    ggml_top_k_radix_select<ggml_top_k_row, true>(src, n, args.top_k, cand_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
 }
 
 // chunked top-k, pass 2: the top_k columns of a row among the n_chunks*top_k candidates of pass 1
@@ -502,7 +513,6 @@ kernel void kernel_top_k_merge_chunks_f32_i32(
         threadgroup atomic_uint * histo     [[threadgroup(0)]],
         threadgroup        uint * sh_bucket [[threadgroup(1)]],
         threadgroup        uint * sh_above  [[threadgroup(2)]],
-        threadgroup atomic_uint * out_count [[threadgroup(3)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -511,10 +521,10 @@ kernel void kernel_top_k_merge_chunks_f32_i32(
 
     const ggml_top_k_candidates src = { ggml_top_k_src_row(args, src0, tgpig[0], tgpig[1], tgpig[2]), cand + n*row };
 
-    ggml_top_k_radix_select(src, n, args.top_k, dst + args.top_k*row, histo, sh_bucket, sh_above, out_count, tpitg.x, ntg.x);
+    ggml_top_k_radix_select<ggml_top_k_candidates, false>(src, n, args.top_k, dst + args.top_k*row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
 }
 
-// fused SOFT_MAX or biased SIGMOID + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
+// fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
 kernel void kernel_topk_moe_f32(
         constant   ggml_metal_kargs_topk_moe & args,
@@ -550,13 +560,14 @@ kernel void kernel_topk_moe_f32(
         wt[i / 32] = isnan(v) ? -FLT_MAX : v;
     }
 
-    // the ranking keys add the selection bias to the sigmoid scores, the output weights stay unbiased
-    float sel[32];
-    if (FC_topk_moe_sigmoid) {
+    if (FC_topk_moe_gating == 1) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-            const int expert = lane + i * 32;
-            wt[i]  = 1.0f / (1.0f + exp(-wt[i]));
-            sel[i] = expert < n_expert ? wt[i] + probs_bias[expert] : -INFINITY;
+            const float v = wt[i];
+            wt[i] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
+        }
+    } else if (FC_topk_moe_gating == 2) {
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            wt[i] = 1.0f / (1.0f + exp(-wt[i]));
         }
     } else {
         // softmax over the expert logits
@@ -579,16 +590,25 @@ kernel void kernel_topk_moe_f32(
         }
     }
 
+    // the ranking keys add the selection bias, the output weights stay unbiased
+    float sel[32];
+    if (FC_topk_moe_pbias) {
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            const int expert = lane + i * 32;
+            sel[i] = expert < n_expert ? wt[i] + probs_bias[expert] : -INFINITY;
+        }
+    }
+
     float wt_sum = 0.0f;
 
     for (int k = 0; k < top_k; ++k) {
-        float best_val    = -INFINITY;
-        float best_key    = -INFINITY;
+        float best_val  = -INFINITY;
+        float best_key  = -INFINITY;
         int   best_expert = -1;
 
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
             const int   expert = lane + i * 32;
-            const float key    = FC_topk_moe_sigmoid ? sel[i] : wt[i];
+            const float key    = FC_topk_moe_pbias ? sel[i] : wt[i];
             if (expert < n_expert && (key > best_key || (key == best_key && expert < best_expert))) {
                 best_val    = wt[i];
                 best_key    = key;
@@ -609,7 +629,7 @@ kernel void kernel_topk_moe_f32(
 
         if ((best_expert & 31) == lane) {
             wt[best_expert / 32] = -INFINITY;
-            if (FC_topk_moe_sigmoid) {
+            if (FC_topk_moe_pbias) {
                 sel[best_expert / 32] = -INFINITY;
             }
         }

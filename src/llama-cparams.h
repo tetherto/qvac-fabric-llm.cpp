@@ -41,9 +41,6 @@ struct llama_cparams {
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
-    bool fused_gdn_ar;       // use fused gated delta net (autoregressive)
-    bool fused_gdn_ch;       // use fused gated delta net (chunked)
-    bool auto_fgdn;
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;
     bool fused_dsv4_hc_pre;
@@ -57,7 +54,6 @@ struct llama_cparams {
     bool fused_fa_idx_bias;  // relative-position bias as an indexed bias of flash attention (ggml_flash_attn_ext_add_indexed_bias)
     bool auto_ffib;
     bool no_perf;
-    bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;
     bool kv_unified;
     bool pipeline_parallel;
@@ -65,10 +61,13 @@ struct llama_cparams {
     bool training_ctx;       // from llama_context_params: the context is built for training
 
     size_t moe_cache_size;
-    bool prefetch_weights;
-    bool moe_cache_auto;
+    float  moe_cache_cpu_share;
+    bool   prefetch_weights;
+    bool   moe_cache_auto;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+    bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
@@ -78,6 +77,9 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+
+    // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
+    llama_context * ctx_state_src;
 };
 
 // true if ranges is empty, or holds non-empty, ascending, disjoint [begin, end) token id pairs within [0, n_vocab)

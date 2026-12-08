@@ -171,6 +171,11 @@ void ggml_cuda_fp8_quantize(
     CUDA_CHECK(cudaGetLastError());
 }
 
+static void fp8_set_batch(cublasLtMatrixLayout_t desc, int32_t count, int64_t stride) {
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &count, sizeof(count)));
+    CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+}
+
 // cuBLASLt descriptors and the heuristic's algorithm, cached per shape; the scale pointers are set per call
 struct fp8_matmul_plan {
     cublasLtMatmulDesc_t   op = nullptr;
@@ -185,10 +190,11 @@ struct fp8_matmul_plan {
 static constexpr size_t FP8_MATMUL_MAX_WORKSPACE = 32*1024*1024;
 
 static std::mutex fp8_plan_mutex;
-static std::map<std::tuple<int, int64_t, int64_t, int64_t>, fp8_matmul_plan> fp8_plans;
+static std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t, int64_t>, fp8_matmul_plan> fp8_plans;
 
-static fp8_matmul_plan & fp8_get_plan(ggml_backend_cuda_context & ctx, int64_t k, int64_t n, int64_t m) {
-    auto [it, inserted] = fp8_plans.try_emplace(std::make_tuple(ctx.device, k, n, m));
+static fp8_matmul_plan & fp8_get_plan(
+        ggml_backend_cuda_context & ctx, int64_t k, int64_t n, int64_t m, int64_t batch_count, int64_t stride_a) {
+    auto [it, inserted] = fp8_plans.try_emplace(std::make_tuple(ctx.device, k, n, m, batch_count, stride_a));
     fp8_matmul_plan & plan = it->second;
     if (!inserted) {
         return plan;
@@ -200,6 +206,11 @@ static fp8_matmul_plan & fp8_get_plan(ggml_backend_cuda_context & ctx, int64_t k
     CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_8F_E4M3, k, n, k));
     CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_8F_E4M3, k, m, k));
     CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.d, CUDA_R_32F, n, m, n));
+    if (batch_count > 1) {
+        fp8_set_batch(plan.a, batch_count, stride_a);
+        fp8_set_batch(plan.b, batch_count, k*m);
+        fp8_set_batch(plan.d, batch_count, n*m);
+    }
 
     cublasLtMatmulPreference_t preference;
     CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
@@ -233,8 +244,27 @@ bool ggml_cuda_mul_mat_fp8(
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
+    const int64_t r2 = ne12 / ne02;
+    const int64_t r3 = ne13 / ne03;
+
+    // src1 batches that share a src0 matrix are adjacent in the compact src1 copy and in dst, fold them into N
+    const int64_t n = ne11*(ne02 == 1 ? r2*r3 : r2);
+
+    // batch the remaining matmuls with a fixed src0 stride, or issue one batched call per i3 if there is none
+    int64_t batch_count = ne02;
+    int64_t stride_a    = nb02;
+    int64_t n_calls     = ne13;
+    if (ne02 == 1) {
+        batch_count = ne03;
+        stride_a    = nb03;
+        n_calls     = 1;
+    } else if (r3 == 1 && (ne03 == 1 || nb03 == ne02*nb02)) {
+        batch_count = ne02*ne03;
+        n_calls     = 1;
+    }
+
     std::lock_guard<std::mutex> lock(fp8_plan_mutex);
-    fp8_matmul_plan & plan = fp8_get_plan(ctx, ne00, ne01, ne11);
+    fp8_matmul_plan & plan = fp8_get_plan(ctx, ne00, ne01, n, batch_count, batch_count > 1 ? stride_a : 0);
     if (!plan.ok) {
         return false;
     }
@@ -264,17 +294,14 @@ bool ggml_cuda_mul_mat_fp8(
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    const int64_t r2 = ne12 / ne02;
-    const int64_t r3 = ne13 / ne03;
-    for (int64_t i3 = 0; i3 < ne13; ++i3) {
-        for (int64_t i2 = 0; i2 < ne12; ++i2) {
-            const char * a = (const char *) src0->data + (i2/r2)*nb02 + (i3/r3)*nb03;
-            const uint8_t * b = act_values + (i3*ne12 + i2)*ne11*ne10;
-            float * d = (float *) ((char *) dst->data + i2*dst->nb[2] + i3*dst->nb[3]);
-            CUBLAS_CHECK(cublasLtMatmul(ctx.cublaslt_handle(), plan.op, &alpha, a, plan.a, b, plan.b,
-                &beta, d, plan.d, d, plan.d, &plan.algo, workspace_ptr, plan.workspace, stream));
-        }
+    for (int64_t i3 = 0; i3 < n_calls; ++i3) {
+        const char * a = (const char *) src0->data + (i3/r3)*nb03;
+        const uint8_t * b = act_values + i3*ne12*ne11*ne10;
+        float * d = (float *) ((char *) dst->data + i3*dst->nb[3]);
+        CUBLAS_CHECK(cublasLtMatmul(ctx.cublaslt_handle(), plan.op, &alpha, a, plan.a, b, plan.b,
+            &beta, d, plan.d, d, plan.d, &plan.algo, workspace_ptr, plan.workspace, stream));
     }
+
     return true;
 }
 
@@ -325,7 +352,7 @@ bool ggml_cuda_mul_mat_fp8_bf16(
     const int64_t m = src1->ne[1];
 
     std::lock_guard<std::mutex> lock(fp8_plan_mutex);
-    fp8_matmul_plan & plan = fp8_get_plan(ctx, k, n, m);
+    fp8_matmul_plan & plan = fp8_get_plan(ctx, k, n, m, 1, 0);
     if (!plan.ok) {
         return false;
     }

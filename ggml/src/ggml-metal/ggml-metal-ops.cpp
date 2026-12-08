@@ -614,10 +614,6 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_pad_reflect_1d(ctx, idx);
             } break;
-        case GGML_OP_DIAG_MASK_INF:
-            {
-                n_fuse = ggml_metal_op_diag_mask_inf(ctx, idx);
-            } break;
         case GGML_OP_ROLL:
             {
                 n_fuse = ggml_metal_op_roll(ctx, idx);
@@ -667,6 +663,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_POOL_2D:
             {
                 n_fuse = ggml_metal_op_pool_2d(ctx, idx);
+            } break;
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
+            {
+                n_fuse = ggml_metal_op_farthest_point_sample(ctx, idx);
             } break;
         case GGML_OP_ARGMAX:
             {
@@ -1491,6 +1491,16 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     }
 
     ggml_tensor * op = ctx->node(idx);
+
+    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
+    if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
+        (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
+            return ggml_metal_op_topk_moe(ctx, idx);
+        }
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -4684,14 +4694,17 @@ int ggml_metal_op_add_id(ggml_metal_op_t ctx, int idx) {
 // the non-vec kernel reads the K/V once per tile of 8 query rows, the vec kernel once per 1-2 rows; with the KV split,
 // the few threadgroups of a small batch still fill the GPU. the two kernels sum in different orders, so a batch that
 // crosses these bounds as the KV grows changes kernel and its results in the last bits
+// with kv_rows lists the small batches stay on the vec kernel, which reads the listed rows in place instead of
+// gathering them first (as upstream), and the KV thresholds below count the whole cache, not the listed rows
 static bool ggml_metal_op_flash_attn_ext_use_kv_split(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
-    const int64_t ne11 = op->src[5] ? op->src[5]->ne[0] : op->src[1]->ne[1]; // KV size (the row lists with kv_rows)
+    const int64_t ne11 = op->src[1]->ne[1]; // KV size
 
-    return ne01 >= GGML_METAL_FA_KV_SPLIT_MIN_ROWS &&
+    return op->src[5] == nullptr &&
+           ne01 >= GGML_METAL_FA_KV_SPLIT_MIN_ROWS &&
            ne01 <= GGML_METAL_FA_KV_SPLIT_MAX_ROWS &&
            ne11 >= GGML_METAL_FA_KV_SPLIT_MIN_KV &&
            ne01*ne00 >= GGML_METAL_FA_KV_SPLIT_MIN_Q_ELEMS &&
@@ -4798,12 +4811,12 @@ static int32_t ggml_metal_op_flash_attn_ext_n_kv_max_hint(const ggml_tensor * op
 static bool ggml_metal_op_flash_attn_ext_sparse_eligible(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    if (ggml_metal_op_flash_attn_ext_n_kv_max_hint(op) <= 0) {
+    // K/V row lists and the indexed bias are handled by the dense kernels, not by the sparse path
+    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_indexed_bias(op)) {
         return false;
     }
 
-    // K/V row lists and the indexed bias are handled by the dense kernels, not by the sparse path
-    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_indexed_bias(op)) {
+    if (ggml_metal_op_flash_attn_ext_n_kv_max_hint(op) <= 0) {
         return false;
     }
 
@@ -5084,9 +5097,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 }
 
 // grouping the heads pays off when the K/V reads dominate: a single tile of query rows over an F16 cache
+// the sparse index lists live past a head's shared memory, so they rule it out
 // with kv_rows, only for a single slice: concurrent sequences decode into interleaved cells, and scattered row lists run faster without grouping
-static bool ggml_metal_op_flash_attn_ext_vec_can_group_heads(const ggml_tensor * op, bool use_sparse, int nqptg) {
-    return !use_sparse && (op->src[5] == nullptr || op->src[0]->ne[3] == 1) &&
+static bool ggml_metal_op_flash_attn_ext_vec_can_group_heads(const ggml_tensor * op, bool use_sparse, bool has_rows, int nqptg) {
+    return !use_sparse && (!has_rows || op->src[0]->ne[3] == 1) &&
         op->src[0]->ne[1] <= nqptg &&
         op->src[1]->type == GGML_TYPE_F16 &&
         op->src[2]->type == GGML_TYPE_F16;
@@ -5438,11 +5452,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     // prefill with F16 K/V and head size 256: mul_mm-like layout, 30% faster than the half8x8 kernel at long KV
     // (GGML_METAL_FA_TB=0 falls back to the half8x8 kernel; devices that use the tensor API kernel keep it)
+    // not with kv_rows lists: the kernel takes ne11 as the KV length and the K/V layout from before the gather
     static const bool fa_tb_env = !getenv("GGML_METAL_FA_TB") || atoi(getenv("GGML_METAL_FA_TB")) != 0;
-    const bool use_tb = fa_tb_env && !use_sparse && !ggml_metal_op_flash_attn_ext_use_vec(op) &&
+    const bool use_tb = fa_tb_env && !use_sparse && !has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op) &&
         !ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor) &&
         (use_kv_f16 || op->src[1]->type == GGML_TYPE_F16) &&
-        ne00 == 256 && ne20 == 256 && ne11_attn % 64 == 0 && ne01 >= 32 && ne02 % ne12 == 0 && ne03 % ne13 == 0 &&
+        ne00 == 256 && ne20 == 256 && ne11 % 64 == 0 && ne01 >= 32 && ne02 % ne12 == 0 && ne03 % ne13 == 0 &&
         nb10_attn == sizeof(ggml_fp16_t) && nb20_attn == sizeof(ggml_fp16_t) &&
         has_mask && !has_sinks && !has_bias && !has_scap && !has_indexed_bias;
 
@@ -5463,9 +5478,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb01          =*/ nb01,
             /*.nb02          =*/ nb02,
             /*.nb03          =*/ nb03,
-            /*.ne11          =*/ (int32_t) ne11_attn,
+            /*.ne11          =*/ ne11,
             /*.ne_12_2       =*/ ne12,
-            /*.ne_12_3       =*/ has_rows ? ne03 : ne13, // the gathered K/V holds one copy per stream
+            /*.ne_12_3       =*/ ne13,
             /*.ns10          =*/ (int32_t) (nb11_attn/nb10_attn),
             /*.nb11          =*/ nb11_attn,
             /*.nb12          =*/ nb12_attn,
@@ -5791,7 +5806,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                           props_dev->gpu_family,
                           (int) op->src[1]->type,
                           (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
-                          ne11_attn, ne01);
+                          ne11, ne01);
 
         int nqptg = cfg.Q; // queries per threadgroup
 
@@ -5937,7 +5952,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // GQA: the query heads that share a KV head run in one threadgroup, one simdgroup each, so each K/V chunk
         // is fetched once per KV head while it is cached; the per-head math is unchanged
         int nhptg = 1; // heads per threadgroup
-        if (ggml_metal_op_flash_attn_ext_vec_can_group_heads(op, use_sparse, nqptg)) {
+        if (ggml_metal_op_flash_attn_ext_vec_can_group_heads(op, use_sparse, has_rows, nqptg)) {
             const int64_t nhptg_max = std::min<int64_t>(OP_FLASH_ATTN_EXT_VEC_NHPTG_MAX, props_dev->max_theadgroup_memory_size/fa_vec_smem(1, nqptg));
 
             nhptg = ggml_metal_op_flash_attn_ext_vec_nhptg(ne02/ne12, nhptg_max);
@@ -6603,6 +6618,8 @@ int ggml_metal_op_group_norm(ggml_metal_op_t ctx, int idx) {
         /*.nb01 =*/ nb01,
         /*.nb02 =*/ nb02,
         /*.nb03 =*/ nb03,
+        /*.nb1  =*/ nb1,
+        /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
         /*.ngrp =*/ ngrp,
         /*.eps  =*/ eps,
@@ -6627,7 +6644,7 @@ int ggml_metal_op_group_norm(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, ngrp*ne03, 1, 1, nth, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, ngrp, 1, ne03, nth, 1, 1);
 
     return 1;
 }
@@ -8027,6 +8044,31 @@ size_t ggml_metal_op_argmax_extra(const ggml_tensor * op) {
     return (sizeof(float) + sizeof(int32_t)) * npart * ne01;
 }
 
+int ggml_metal_op_farthest_point_sample(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * op = ctx->node(idx);
+    GGML_ASSERT(ggml_fps_supported(op));
+    uint32_t points = uint32_t(op->src[0]->ne[1]);
+    uint32_t lanes = 1;
+    while (lanes < 512 && lanes * 2 <= points) {
+        lanes *= 2;
+    }
+    ggml_metal_kargs_farthest_point_sample args = {
+        points, uint32_t(op->ne[0]), lanes, ggml_get_op_params_f32(op, 0)
+    };
+
+    const char * name = "kernel_farthest_point_sample";
+    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    }
+    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+    ggml_metal_encoder_set_bytes(ctx->enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(op), 2);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, op->src[0]->ne[2], 1, 1, 128, 1, 1);
+    return 1;
+}
+
 int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -8324,7 +8366,7 @@ static void ggml_metal_op_top_k_bitonic(ggml_metal_op_t ctx, int idx) {
     }
 }
 
-// threadgroup memory of the radix-select kernels: 256-entry histogram + bucket/above scalars + output counter
+// threadgroup memory of the radix-select kernels: 256-entry histogram + bucket/above scalars
 static void ggml_metal_op_top_k_radix_smem(ggml_metal_encoder_t enc) {
     const size_t smem_histo  = GGML_PAD(256*sizeof(uint32_t), 16);
     const size_t smem_scalar = GGML_PAD(    sizeof(uint32_t), 16);
@@ -8332,7 +8374,6 @@ static void ggml_metal_op_top_k_radix_smem(ggml_metal_encoder_t enc) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_histo,  0);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_scalar, 1);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_scalar, 2);
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem_scalar, 3);
 }
 
 // radix-select: one workgroup per row. Maps each float to an order-preserving unsigned
@@ -8434,24 +8475,6 @@ static void ggml_metal_op_top_k_chunked(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth_merge, 1, 1);
 }
 
-// the fused routing nodes the encoder reads its operands from
-struct ggml_metal_topk_moe_nodes {
-    ggml_tensor * get_rows     = nullptr;
-    ggml_tensor * prob_bias    = nullptr; // the selection bias of the sigmoid chain
-    int           sum_rows_pos = -1;      // the weight sum, followed by its clamp or unit scale
-};
-
-static ggml_metal_topk_moe_nodes ggml_metal_op_topk_moe_find_nodes(ggml_metal_op_t ctx, int idx, int n_fuse) {
-    ggml_metal_topk_moe_nodes res;
-    for (int j = 0; j < n_fuse; ++j) {
-        ggml_tensor * node = ctx->node(idx + j);
-        if (node->op == GGML_OP_GET_ROWS) { res.get_rows = node; }
-        if (node->op == GGML_OP_ADD)      { res.prob_bias = node->src[1]; }
-        if (node->op == GGML_OP_SUM_ROWS) { res.sum_rows_pos = j; }
-    }
-    return res;
-}
-
 int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -8465,25 +8488,31 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * first  = ctx->node(idx);
     ggml_tensor * logits = first->src[0];
 
-    // the sigmoid chain ranks the scores plus a selection bias (the ADD), the softmax chain ranks the probs
-    const bool sigmoid = first->op == GGML_OP_UNARY;
+    // the unary chains score with sigmoid or sqrt(softplus) and rank biased scores
+    const bool with_unary = first->op == GGML_OP_UNARY;
+    const int  gating     = !with_unary ? 0 : ggml_get_unary_op(first) == GGML_UNARY_OP_SOFTPLUS ? 1 : 2;
 
-    const ggml_metal_topk_moe_nodes found = ggml_metal_op_topk_moe_find_nodes(ctx, idx, n_fuse);
+    ggml_tensor * get_rows  = nullptr;
+    ggml_tensor * sum_rows  = nullptr;
+    ggml_tensor * prob_bias = nullptr;
+    int sum_rows_pos = -1;
+    for (int j = 0; j < n_fuse; ++j) {
+        ggml_tensor * node = ctx->node(idx + j);
+        if (node->op == GGML_OP_GET_ROWS) { get_rows = node; }
+        if (node->op == GGML_OP_ADD)      { prob_bias = node->src[1]; }
+        if (node->op == GGML_OP_SUM_ROWS) { sum_rows = node; sum_rows_pos = j; }
+    }
 
-    ggml_tensor * prob_bias    = found.prob_bias;
-    const int     sum_rows_pos = found.sum_rows_pos;
-
-    ggml_tensor * ids     = found.get_rows->src[1];
+    ggml_tensor * ids     = get_rows->src[1];
     ggml_tensor * weights = ctx->node(idx + n_fuse - 1);
+
+    const bool with_norm  = sum_rows != nullptr;
+    const bool with_scale = weights->op == GGML_OP_SCALE;
 
     const int64_t n_expert      = logits->ne[0];
     const int64_t n_tokens      = logits->ne[1];
     const int64_t n_expert_used = ids->ne[0];
 
-    const bool with_norm  = sum_rows_pos >= 0;
-    const bool with_scale = weights->op == GGML_OP_SCALE;
-
-    // the weight sum is adjusted by a lower clamp or by the bias of a unit scale
     float clamp = -INFINITY;
     float bias  = 0.0f;
     if (with_norm) {
@@ -8509,7 +8538,8 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         /*.scale =*/ scale,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_topk_moe(lib, (int32_t) n_expert, (int32_t) n_expert_used, with_norm, sigmoid);
+    auto pipeline = ggml_metal_library_get_pipeline_topk_moe(lib, (int32_t) n_expert, (int32_t) n_expert_used,
+            with_norm, gating, prob_bias != nullptr);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -8523,7 +8553,8 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     ctx->count_fusions(fusion);
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
-        GGML_LOG_DEBUG("%s: fuse: %s + ARGSORT + GET_ROWS\n", __func__, sigmoid ? "SIGMOID" : "SOFT_MAX");
+        GGML_LOG_DEBUG("%s: fuse: %s + ARGSORT + GET_ROWS\n", __func__,
+                gating == 1 ? "SOFTPLUS + SQRT" : gating == 2 ? "SIGMOID" : "SOFT_MAX");
     }
 
     return n_fuse;
@@ -9830,38 +9861,6 @@ int ggml_metal_op_pad_replicate_1d(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2); // y
 
     ggml_metal_encoder_dispatch_threadgroups(enc, C, 1, 1, nth, 1, 1);
-
-    return 1;
-}
-
-int ggml_metal_op_diag_mask_inf(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
-
-    ggml_metal_library_t lib = ctx->lib;
-    ggml_metal_encoder_t enc = ctx->enc;
-
-    const int32_t ncols = (int32_t) op->src[0]->ne[0];
-    const int32_t nrows = (int32_t) ggml_nrows(op->src[0]);
-    const int32_t rows_per_channel = (int32_t) op->src[0]->ne[1];
-    const int32_t n_past = ((const int32_t *) op->op_params)[0];
-
-    ggml_metal_kargs_diag_mask_inf args = {
-        /*.ncols            =*/ ncols,
-        /*.rows_per_channel =*/ rows_per_channel,
-        /*.n_past           =*/ n_past,
-    };
-
-    auto pipeline = ggml_metal_library_get_pipeline_diag_mask_inf(lib, op);
-
-    const int nth = std::min<int>(ncols, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-    const int n_tiles = 1 + (ncols - 1) / nth;
-
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
-
-    ggml_metal_encoder_dispatch_threadgroups(enc, nrows, n_tiles, 1, nth, 1, 1);
 
     return 1;
 }
