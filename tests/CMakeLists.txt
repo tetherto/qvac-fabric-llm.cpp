@@ -991,6 +991,13 @@ if (TARGET ggml-cuda)
 endif()
 
 if (TARGET ggml-cuda AND "GGML_CUDA_H3_FLASH_ATTN" IN_LIST ggml_cuda_definitions)
+    if (GGML_CUDA_CUTLASS AND NOT GGML_CUDA_FORCE_MMQ AND NOT GGML_CUDA_FORCE_CUBLAS)
+        add_test(NAME test-cuda-h3-cutlass
+            COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_H3_FLASH_ATTN
+                $<TARGET_FILE:test-backend-ops> -b CUDA0 -o MUL_MAT_CUTLASS -p "m=260,n=256,k=576")
+        set_tests_properties(test-cuda-h3-cutlass PROPERTIES
+            FAIL_REGULAR_EXPRESSION "not supported;can_implement failed;initialize failed")
+    endif()
     add_executable(test-cuda-h3-attention test-cuda-h3-attention.cpp)
     target_link_libraries(test-cuda-h3-attention PRIVATE ggml)
     if (GGML_BACKEND_DL)
@@ -1062,12 +1069,26 @@ if (TARGET ggml-cuda AND NOT GGML_CUDA_FORCE_MMQ AND NOT GGML_CUDA_FORCE_CUBLAS)
         target_include_directories(test-cuda-h3-projection-oom PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
         target_link_libraries(test-cuda-h3-projection-oom PRIVATE ${CMAKE_DL_LIBS})
         add_dependencies(test-cuda-h3-projection test-cuda-h3-projection-oom)
-        foreach(reservation RANGE 1 4)
+        set(h3_oom_reservations 1 2)
+        if (NOT GGML_STATIC)
+            list(APPEND h3_oom_reservations 3 4)
+        endif()
+        foreach(reservation IN LISTS h3_oom_reservations)
             add_test(NAME test-cuda-h3-projection-oom-${reservation}
                 COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE --unset=GGML_CUDA_TEST_VMM_RESERVE_FAIL
                     GGML_CUDA_H3_BF16_PROJECTIONS=1 GGML_CUDA_DISABLE_GRAPHS=1 GGML_TEST_H3_SCRATCH_RESERVATION=${reservation}
                     LD_PRELOAD=$<TARGET_FILE:test-cuda-h3-projection-oom> $<TARGET_FILE:test-cuda-h3-projection> 3 fallback)
             set_tests_properties(test-cuda-h3-projection-oom-${reservation} PROPERTIES SKIP_RETURN_CODE 77)
+            if (GGML_CUDA_GRAPHS AND reservation GREATER_EQUAL 3)
+                add_test(NAME test-cuda-h3-projection-oom-${reservation}-graphs
+                    COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE
+                        --unset=GGML_CUDA_TEST_VMM_RESERVE_FAIL --unset=GGML_CUDA_DISABLE_GRAPHS
+                        GGML_CUDA_H3_BF16_PROJECTIONS=1 GGML_CUDA_GRAPH_DEBUG=1
+                        GGML_TEST_H3_SCRATCH_RESERVATION=${reservation}
+                        LD_PRELOAD=$<TARGET_FILE:test-cuda-h3-projection-oom>
+                        $<TARGET_FILE:test-cuda-h3-projection> 3 fallback-graphs)
+                set_tests_properties(test-cuda-h3-projection-oom-${reservation}-graphs PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
         endforeach()
     endif()
 endif()

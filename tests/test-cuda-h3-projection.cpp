@@ -24,11 +24,13 @@ constexpr projection projections[] = {
 };
 
 bool dispatched = false;
-bool scratch_fallback = false;
+int scratch_fallbacks = 0;
+int graph_captures = 0;
 
 void log_message(ggml_log_level, const char * message, void *) {
     dispatched |= std::strstr(message, "H3 BF16 cuBLAS projections active on Spark") != nullptr;
-    scratch_fallback |= std::strstr(message, "H3 BF16 cuBLAS scratch unavailable") != nullptr;
+    scratch_fallbacks += std::strstr(message, "H3 BF16 cuBLAS scratch unavailable") != nullptr;
+    graph_captures += std::strstr(message, "CUDA graph warmup complete") != nullptr;
     std::fputs(message, stderr);
 }
 
@@ -36,11 +38,34 @@ float bfloat16_round(float x) {
     return ggml_bf16_to_fp32(ggml_fp32_to_bf16(x));
 }
 
+bool repeat_fallback_graph(ggml_backend_t backend, ggml_cgraph * graph, ggml_tensor * output) {
+    constexpr int repetitions = 3;
+    std::vector<float> expected(ggml_nelements(output));
+    std::vector<float> actual(expected.size());
+    ggml_backend_tensor_get(output, expected.data(), 0, ggml_nbytes(output));
+    for (int iteration = 0; iteration < repetitions; ++iteration) {
+        const int previous_fallbacks = scratch_fallbacks;
+        std::fill(actual.begin(), actual.end(), NAN);
+        ggml_backend_tensor_set(output, actual.data(), 0, ggml_nbytes(output));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get(output, actual.data(), 0, ggml_nbytes(output));
+        if (graph_captures != 1 || scratch_fallbacks != previous_fallbacks + (iteration == 0 ? 1 : 0) ||
+            std::memcmp(actual.data(), expected.data(), ggml_nbytes(output)) != 0) {
+            std::fprintf(stderr, "MMQ fallback capture/replay failed at iteration %d\n", iteration);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool run(ggml_backend_t backend, const projection & proj, const char * mode) {
     constexpr int tokens = 1024;
     constexpr int patterns = 7;
     const bool expect_bf16 = std::strcmp(mode, "bf16") == 0;
-    const bool expect_fallback = std::strcmp(mode, "fallback") == 0;
+    const bool graphs = std::strcmp(mode, "fallback-graphs") == 0;
+    const bool expect_fallback = graphs || std::strcmp(mode, "fallback") == 0;
     const bool padded = std::strcmp(mode, "padded") == 0;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
         ggml_init({8 * ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true}), ggml_free);
@@ -91,9 +116,13 @@ bool run(ggml_backend_t backend, const projection & proj, const char * mode) {
     }
     ggml_backend_tensor_set(input, activations.data(), 0, ggml_nbytes(input));
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS ||
-        dispatched != expect_bf16 || scratch_fallback != expect_fallback) {
+        dispatched != expect_bf16 || (scratch_fallbacks > 0) != expect_fallback) {
         std::fprintf(stderr, "%s: incorrect dispatch for %s (BF16=%d fallback=%d)\n",
-                     proj.name, mode, dispatched, scratch_fallback);
+                     proj.name, mode, dispatched, scratch_fallbacks);
+        return false;
+    }
+
+    if (graphs && !repeat_fallback_graph(backend, graph, output)) {
         return false;
     }
 
