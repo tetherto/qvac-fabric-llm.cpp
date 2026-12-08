@@ -1525,6 +1525,8 @@ struct test_case {
     virtual bool needs_graph_optimizer(ggml_backend_t backend) { GGML_UNUSED(backend); return false; }
     virtual uint64_t fusion_count(ggml_backend_t backend) { GGML_UNUSED(backend); return 0; }
     virtual uint64_t begin_fusion_check(ggml_backend_t backend) { return fusion_count(backend); }
+    // check_outputs supplies an independent host reference for every output, without copying/recomputing a large graph.
+    virtual bool use_host_reference() { return false; }
     virtual std::string check_outputs(ggml_backend_t backend) { GGML_UNUSED(backend); return {}; }
     virtual bool expect_fusion() { return false; }
     virtual bool expect_no_fusion() { return false; }
@@ -1674,7 +1676,7 @@ struct test_case {
         bool supported = true;
         std::string unsupported_str;
         ggml_backend_t backends[] = {backend1, backend2};
-        const int n_backends = self_compare_nodes.first != nullptr ? 1 : 2;
+        const int n_backends = self_compare_nodes.first != nullptr || use_host_reference() ? 1 : 2;
         for (int i_backend = 0; i_backend < n_backends; ++i_backend) {
             ggml_backend_t backend = backends[i_backend];
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
@@ -1839,9 +1841,9 @@ struct test_case {
         }
         bool cmp_ok = true;
         const uint64_t initial_fusion_count = begin_fusion_check(backend1);
-        if (self_compare_nodes.first != nullptr) {
+        if (use_host_reference() || self_compare_nodes.first != nullptr) {
             cmp_ok = ggml_backend_graph_compute(backend1, gf) == GGML_STATUS_SUCCESS;
-            if (cmp_ok) {
+            if (cmp_ok && self_compare_nodes.first != nullptr) {
                 callback(0, self_compare_nodes.first, self_compare_nodes.second, &ud);
             }
         } else {
@@ -2843,6 +2845,14 @@ struct backend_dispatch_counter {
         before = read ? read(backend) : 0;
     }
 };
+
+static int set_test_env(const char * key, const char * value) {
+#ifdef _WIN32
+    return _putenv_s(key, value ? value : "");
+#else
+    return value ? setenv(key, value, 1) : unsetenv(key);
+#endif
+}
 
 // Adds producer to the test graph, then a CPY of new values into target, so target is written between the producer and
 // the reader the harness adds after it
@@ -13107,16 +13117,9 @@ struct test_mmid_routed_pair : public test_case {
         }
         poison_outputs(); // a missed write on replay cannot inherit correct data from the first graph
         begin_fusion_check(backend);
-        const auto set_option = [&](const char * v) {
-#ifdef _WIN32
-            return _putenv_s(key, v ? v : "");
-#else
-            return v ? setenv(key, v, 1) : unsetenv(key);
-#endif
-        };
-        if (set_option(enabled ? "0" : "1") != 0) { return "cannot switch routed pair"; }
+        if (set_test_env(key, enabled ? "0" : "1") != 0) { return "cannot switch routed pair"; }
         const auto status = ggml_backend_graph_compute(backend, gf);
-        if (set_option(had_value ? original.c_str() : nullptr) != 0) { return "cannot restore routed pair switch"; }
+        if (set_test_env(key, had_value ? original.c_str() : nullptr) != 0) { return "cannot restore routed pair switch"; }
         if (status != GGML_STATUS_SUCCESS) { return "routed pair replay failed"; }
         error = check_dispatch(backend, !enabled);
         if (!error.empty()) { return error; }
@@ -13151,6 +13154,326 @@ static void add_mmid_routed_pair_cases(std::vector<std::unique_ptr<test_case>> &
         }
     }
 }
+
+// Routed down -> weighted slot views -> ordered ADDs (+ shared expert) -> four-stream HC -> optional next norm.
+// Exercise the real dense dot graph at every shape. A single nonzero per K row makes its independent scalar CPU
+// reference inexpensive and removes CPU Q8_K versus Vulkan F16 activation quantization as an error source.
+struct test_moe_hc_combine : public test_case {
+    enum { k = 512, used = 8, streams = 4, period = 67 };
+    enum extra_use { none, raw_down, weighted_slots, slot_view, partial_sum, combined };
+
+    ggml_type type;
+    int m, experts, tokens;
+    bool norm, last, weighted;
+    extra_use extra;
+    bool misaligned; // the activations, router, shared term, residual and gate start one value into their allocations
+    bool fill_between; // a FILL of an unrelated tensor runs between the routed down and the HC post
+    ggml_tensor * w, * a, * ids, * router, * shared, * residual, * gate, * gamma, * crop;
+    ggml_tensor * down, * slots, * hc, * normalized, * reader;
+    backend_dispatch_counter counter {"ggml_backend_vk_moe_hc_combine_count"};
+
+    test_moe_hc_combine(ggml_type type, int m, int experts, int tokens, bool norm, bool last = false,
+                        extra_use extra = none, bool weighted = true, bool misaligned = false, bool fill_between = false) :
+        type(type), m(m), experts(experts), tokens(tokens), norm(norm), last(last), weighted(weighted), extra(extra),
+        misaligned(misaligned), fill_between(fill_between) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MOE_HC_COMBINE"; }
+    std::string vars() override {
+        static const char * const names[] = {"none", "raw_down", "weighted_slots", "slot_view", "partial_sum", "combined"};
+        return VARS_TO_STR7(type, m, experts, tokens, norm, last, weighted) + ",reader=" + names[extra] +
+               (misaligned ? ",misaligned=1" : "") + (fill_between ? ",fill=1" : "");
+    }
+
+    ggml_tensor * new_input(ggml_context * ctx, int64_t ne0, int64_t ne1, int64_t ne2 = 1) {
+        if (!misaligned) {
+            return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        }
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0 * ne1 * ne2 + 1);
+        ggml_tensor * view = ggml_view_3d(ctx, base, ne0, ne1, ne2, ne0 * sizeof(float), ne0 * ne1 * sizeof(float), sizeof(float));
+        if (gf) { ggml_build_forward_expand(gf, view); } // keep the view nodes out of the fused sequence
+        return view;
+    }
+    bool run_whole_graph() override { return true; }
+    bool serial_test() override { return true; } // switch replay; also bound peak memory of the model graphs
+    bool use_host_reference() override { return experts == 256; }
+
+    using supported_fn = bool (*)(ggml_backend_t, ggml_type);
+    bool skip_backend(ggml_backend_t backend) override {
+        const auto dev = ggml_backend_get_device(backend);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { return false; }
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") != 0) { return true; }
+        const auto support = backend_proc<supported_fn>(backend, "ggml_backend_vk_moe_hc_combine_supported");
+        return support && !support(backend, type); // missing procs are test failures, not unsupported hardware
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w        = ggml_new_tensor_3d(ctx, type, k, m, experts);
+        a        = new_input(ctx, k, used, tokens);
+        ids      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens);
+        router   = weighted ? new_input(ctx, 1, used, tokens) : nullptr;
+        shared   = new_input(ctx, m, tokens); // already gated, as at the model's final ADD
+        residual = new_input(ctx, m, streams, tokens);
+        gate     = new_input(ctx, streams, tokens);
+        down     = ggml_mul_mat_id(ctx, w, a, ids);
+        slots    = router ? ggml_mul(ctx, down, router) : down;
+        ggml_tensor * views[used];
+        for (int s = 0; s < used; ++s) {
+            views[s] = ggml_view_2d(ctx, slots, m, tokens, slots->nb[2], s * slots->nb[1]);
+            if (gf) { ggml_build_forward_expand(gf, views[s]); } // all views precede the ordered ADD chain
+        }
+        if (fill_between && gf) {
+            ggml_build_forward_expand(gf, ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F16, k), 0.0f));
+        }
+        ggml_tensor * sum = views[0];
+        ggml_tensor * partial = nullptr;
+        for (int s = 1; s < used; ++s) {
+            sum = ggml_add(ctx, sum, views[s]);
+            if (s == 3) { partial = sum; }
+        }
+        sum = ggml_add(ctx, sum, shared);
+        ggml_tensor * post = norm ? ggml_scale(ctx, ggml_sigmoid(ctx, gate), 2.0f) : gate;
+        hc = ggml_dsv4_hc_post(ctx, sum, residual, post, nullptr);
+        ggml_set_output(hc); // the residual is still observable when the next grouped norm is fused
+        normalized = gamma = crop = reader = nullptr;
+        if (norm) {
+            ggml_tensor * next = hc;
+            if (last) {
+                // The MTP tap sees all four streams before the final mix crops to selected output tokens.
+                crop = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+                next = ggml_get_rows(ctx, ggml_reshape_2d(ctx, hc, m*streams, tokens), crop);
+                next = ggml_reshape_3d(ctx, next, m, streams, 2);
+            }
+            gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, streams);
+            normalized = ggml_mul(ctx, ggml_rms_norm(ctx, next, 1e-6f), gamma);
+        }
+        ggml_tensor * out = norm ? normalized : hc;
+        if (extra != none) {
+            ggml_tensor * taps[] = {nullptr, down, slots, views[5], partial, sum};
+            reader = ggml_scale(ctx, taps[extra], 0.5f);
+            if (gf) {
+                ggml_build_forward_expand(gf, out);
+                ggml_build_forward_expand(gf, reader); // extra reader after, not interrupting the pattern
+            }
+        }
+        return out;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        std::vector<ggml_tensor *> outputs {hc};
+        if (normalized) { outputs.push_back(normalized); }
+        if (reader)     { outputs.push_back(reader); }
+        return outputs;
+    }
+
+    static int phase(int e) { return (29*e + e/7) % period; }
+    static float block_scale(int r, int b) {
+        r %= period;
+        return float(1 << ((r + r/4 + r/13 + 3*b) % 4)) / 2048;
+    }
+    int expert(int t, int s) const {
+        // Two compact boundary rows also exercise skipped-slot zeroing, including a completely skipped token.
+        if (tokens == 67 && (t == 65 || (t == 66 && s % 3))) { return -1; }
+        return (13*t + 3*s) % experts;
+    }
+    static int probe(int t, int s) { return (131*t + 97*s) % k; }
+    float activation(int t, int s) const { return ((t + 3*s) % 5 ? 127.f : -127.f) / (weighted ? 1024 : 8192); }
+    static float route(int t, int s) { return (2*((t + 3*s) % used) + 1) / 64.f; } // positive; sum = 1
+    static float shared_value(int t, int r) { return ((r % period + 3*t) % 31 - 15) / 64.f; }
+    static float residual_value(int t, int h, int r) { return 3.f + ((r % period + 3*t + 7*h) % 32) / 64.f; }
+    static float gamma_value(int h, int r) { return 0.5f + ((3*(r % period) + 5*h) % 32) / 64.f; }
+    float gate_value(int t, int h) const {
+        const float logit = ((7*t + 5*h) % 17 - 8) / 16.f;
+        return norm ? logit : 1.f + logit / 2;
+    }
+
+    // Both blocks dequantize exactly to 31*63*d, representable in F16. Vary d by channel, K block and expert.
+    static void fill(block_q5_K & q, float d) {
+        memset(&q, 0xff, sizeof(q));
+        q.data.data.d = ggml_fp32_to_fp16(d);
+        q.data.data.dmin = 0;
+    }
+    static void fill(block_q6_K & q, float d) {
+        memset(&q, 0xff, sizeof(q));
+        memset(q.scales, 63, sizeof(q.scales));
+        q.d = ggml_fp32_to_fp16(d);
+    }
+    template <typename Block> void init_weights() {
+        const int blocks = k/QK_K;
+        std::vector<Block> bank((m + period - 1)*blocks);
+        for (int r = 0; r < m + period - 1; ++r) {
+            for (int b = 0; b < blocks; ++b) { fill(bank[r*blocks + b], block_scale(r, b)); }
+        }
+        for (int e = 0; e < experts; ++e) {
+            ggml_backend_tensor_set(w, bank.data() + phase(e)*blocks, e*w->nb[2], w->nb[2]);
+        }
+    }
+    template <typename Fill> static void fill_rows(ggml_tensor * dst, Fill row) {
+        const int rows = (int) ggml_nrows(dst), width = (int) dst->ne[0];
+        const int batch = std::min(rows, 256);
+        std::vector<float> data(batch * width);
+        for (int i = 0; i < rows; i += batch) {
+            const int n = std::min(rows - i, batch);
+            for (int j = 0; j < n; ++j) { row(data.data() + j*width, i+j); }
+            ggml_backend_tensor_set(dst, data.data(), i*dst->nb[1], n*dst->nb[1]);
+        }
+    }
+    void poison_outputs() {
+        for (auto * t : {down, weighted ? slots : nullptr, hc, normalized, reader}) {
+            if (t) { ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t)); }
+        }
+    }
+    void initialize_tensors(ggml_context *) override {
+        if (type == GGML_TYPE_Q5_K) { init_weights<block_q5_K>(); } else { init_weights<block_q6_K>(); }
+        std::vector<int32_t> routes(tokens * used);
+        for (int i = 0; i < tokens*used; ++i) { routes[i] = expert(i/used, i%used); }
+        ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+        fill_rows(a, [&](float * p, int i) {
+            std::fill_n(p, k, 0.f);
+            p[probe(i/used, i%used)] = activation(i/used, i%used);
+        });
+        if (router) { fill_rows(router, [](float * p, int i) { p[0] = route(i/used, i%used); }); }
+        fill_rows(shared, [&](float * p, int t) {
+            for (int r = 0; r < m; ++r) { p[r] = shared_value(t, r); }
+        });
+        fill_rows(residual, [&](float * p, int i) {
+            for (int r = 0; r < m; ++r) { p[r] = residual_value(i/streams, i%streams, r); }
+        });
+        fill_rows(gate, [&](float * p, int t) {
+            for (int h = 0; h < streams; ++h) { p[h] = gate_value(t, h); }
+        });
+        if (gamma) {
+            fill_rows(gamma, [&](float * p, int h) {
+                for (int r = 0; r < m; ++r) { p[r] = gamma_value(h, r); }
+            });
+        }
+        if (crop) {
+            const int32_t chosen[] = {tokens-1, 1};
+            ggml_backend_tensor_set(crop, chosen, 0, sizeof(chosen));
+        }
+        poison_outputs();
+        for (auto * s : sentinels) { ggml_backend_tensor_memset(s, 0x3c, 0, ggml_nbytes(s)); }
+    }
+
+    // |dot| < 1, half error <= 2^-12, sum(router)=1, |post| <= 1.25: residual delta < 3.1e-4.
+    // Without a router the activations are eight times smaller, so the eight half errors obey the same bound.
+    // Each stream stays in [1.5,5], |gamma| <= 1; x/rms(x) amplifies that by at most (1+5/1.5)/1.5.
+    double max_nmse_err() override { return 1e-3; }
+    double err(const float * a, const float * b, size_t n) override {
+        double worst = 0;
+        for (size_t i = 0; i < n; ++i) { worst = std::max(worst, std::fabs(double(a[i]) - b[i])); }
+        return worst;
+    }
+    float block_value(int t, int r, bool packed) const {
+        float sum = 0;
+        for (int s = 0; s < used; ++s) {
+            const int e = expert(t, s);
+            if (e < 0) { continue; }
+            float dot = 1953 * block_scale(r + phase(e), probe(t, s)/QK_K) * activation(t, s);
+            if (packed) { dot = ggml_fp16_to_fp32(ggml_fp32_to_fp16(dot)); }
+            sum = std::fma(dot, weighted ? route(t, s) : 1.f, sum);
+        }
+        return sum + shared_value(t, r);
+    }
+
+    // Compare every element, not a sample. Only the 67 distinct channel values per token need a reference dot.
+    std::string check_tensor(ggml_tensor * out, bool packed) const {
+        const bool xn = out == normalized;
+        const int nt = (int) out->ne[2], batch = std::min(nt, 32);
+        std::vector<float> values(batch * streams * m);
+        for (int base = 0; base < nt; base += batch) {
+            const int n = std::min(batch, nt-base);
+            ggml_backend_tensor_get(out, values.data(), base*out->nb[2], n*out->nb[2]);
+            for (int i = 0; i < n; ++i) {
+                const int t = xn && last ? (base+i == 0 ? tokens-1 : 1) : base+i;
+                // Always compare to unrounded CPU semantics; additionally pin which side of the router got rounded.
+                for (int half = 0; half <= int(packed); ++half) {
+                    float block[period];
+                    for (int p = 0; p < period; ++p) { block[p] = block_value(t, p, half != 0); }
+                    for (int h = 0; h < streams; ++h) {
+                        const float g = gate_value(t, h);
+                        const float post = norm ? 2.f/(1.f + std::exp(-g)) : g;
+                        float want[period];
+                        double ss = 0;
+                        for (int p = 0; p < period; ++p) {
+                            want[p] = std::fma(block[p], post, residual_value(t, h, p));
+                            if (xn) { ss += double(want[p])*want[p]*(m/period + (p < m%period)); }
+                        }
+                        if (xn) {
+                            const float inv = float(1.0 / std::sqrt(ss/m + 1e-6));
+                            for (int p = 0; p < period; ++p) { want[p] *= inv * gamma_value(h, p); }
+                        }
+                        const float tol = packed && !half ? 1e-3f : 1e-5f;
+                        for (int r = 0; r < m; ++r) {
+                            const float got = values[(i*streams+h)*m+r];
+                            if (!(std::fabs(got-want[r%period]) <= tol)) {
+                                return std::string(xn ? "norm" : "HC") + (half ? " half" : " F32") +
+                                       " reference at token " + std::to_string(t) + ", stream " + std::to_string(h) +
+                                       ", channel " + std::to_string(r) + ": got " + std::to_string(got) +
+                                       ", expected " + std::to_string(want[r%period]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return {};
+    }
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        counter.sample(backend);
+        return 0;
+    }
+    std::string check_run(ggml_backend_t backend, bool vulkan, bool packed) const {
+        if (vulkan) {
+            if (!counter.read) { return std::string("missing ") + counter.name; }
+            const uint64_t delta = counter.read(backend) - counter.before;
+            if (delta != unsigned(packed)) {
+                return std::string(counter.name) + ": delta " + std::to_string(delta) +
+                       ", expected " + std::to_string(unsigned(packed));
+            }
+        }
+        auto error = check_tensor(hc, packed);
+        return error.empty() && normalized ? check_tensor(normalized, packed) : error;
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        const bool vulkan = ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        const char * key = "GGML_VK_MOE_HC_COMBINE";
+        const char * old = getenv(key);
+        const bool had_value = old != nullptr;
+        const std::string original = old ? old : "";
+        const bool enabled = original != "0";
+        if (vulkan && !backend_proc<supported_fn>(backend, "ggml_backend_vk_moe_hc_combine_supported")) {
+            return "missing ggml_backend_vk_moe_hc_combine_supported";
+        }
+        const bool eligible = vulkan && !extra && tokens > mmid_vec_max_tokens(backend) &&
+                              mmid_routed_takes(backend, type, experts, int64_t(tokens)*used);
+        auto error = check_run(backend, vulkan, enabled && eligible);
+        if (!error.empty() || !vulkan || use_host_reference()) { return error; }
+
+        // Replay the compact cases in both modes. A declined fusion must leave ALL observable F32 bits unchanged.
+        const auto outputs = fusion_test_nodes();
+        std::vector<std::vector<uint8_t>> first;
+        if (!eligible) {
+            for (auto * t : outputs) {
+                first.emplace_back(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, first.back().data(), 0, first.back().size());
+            }
+        }
+        poison_outputs();
+        counter.sample(backend);
+        if (set_test_env(key, enabled ? "0" : "1") != 0) { return "cannot change MoE HC switch"; }
+        const auto status = ggml_backend_graph_compute(backend, gf);
+        if (set_test_env(key, had_value ? original.c_str() : nullptr) != 0) { return "cannot restore MoE HC switch"; }
+        if (status != GGML_STATUS_SUCCESS) { return "MoE HC replay failed"; }
+        error = check_run(backend, true, !enabled && eligible);
+        if (!error.empty()) { return error; }
+        for (size_t i = 0; i < first.size(); ++i) {
+            std::vector<uint8_t> replay(first[i].size());
+            ggml_backend_tensor_get(outputs[i], replay.data(), 0, replay.size());
+            if (replay != first[i]) { return std::string(ggml_op_desc(outputs[i])) + " fallback changed across switch"; }
+        }
+        return {};
+    }
+};
 
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
@@ -20826,6 +21149,26 @@ static test_mul_mat_id_fusion * with_vec_scale_check(test_mul_mat_id_fusion * tc
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_mmid_routed_pair_cases(test_cases, false);
+    for (ggml_type type : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        using test = test_moe_hc_combine;
+        test_cases.emplace_back(new test(type, 2048, 256, 2048, true));        // next grouped norm
+        test_cases.emplace_back(new test(type, 2048, 256, 4096, false));       // residual only
+        test_cases.emplace_back(new test(type, 2048, 256, 2053, true, true));  // ragged prefill; final mixer crop
+        test_cases.emplace_back(new test(type, 512, 8, 67, true));
+        test_cases.emplace_back(new test(type, 512, 8, 67, false));
+        test_cases.emplace_back(new test(type, 512, 8, 67, false, false, test::none, false)); // bare MUL_MAT_ID
+        test_cases.emplace_back(new test(type, 512, 8, 67, true, true));
+        // in-model tensors sit at the 4-byte buffer alignment of RADV, not at 16
+        test_cases.emplace_back(new test(type, 512, 8, 67, true, false, test::none, true, true));
+        // the attention layers fill their QSA keep mask between a routed down and its HC post
+        test_cases.emplace_back(new test(type, 512, 8, 67, true, false, test::none, true, false, true));
+        for (auto extra : {test::raw_down, test::weighted_slots, test::slot_view, test::partial_sum, test::combined}) {
+            test_cases.emplace_back(new test(type, 512, 8, 67, true, false, extra));
+        }
+        for (int tokens : {1, 16}) { // decode and verify keep the F32 route
+            test_cases.emplace_back(new test(type, 512, 8, tokens, false));
+        }
+    }
     add_single_query_softmax_tests(test_cases, false);
     add_qsa_prefill_tests(test_cases, false);
     add_speech_htp_cases(test_cases);

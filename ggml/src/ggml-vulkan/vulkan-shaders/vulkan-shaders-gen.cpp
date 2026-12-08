@@ -859,6 +859,8 @@ void process_shaders() {
     for (const std::string t : {"q4_k", "q5_k", "q6_k"}) {
         string_to_spv("matmul_id_subgroup_" + t + "_f16_routed", "mul_mm_id_routed.comp",
                       {{"DATA_A_" + to_uppercase(t), "1"}}, true, true, false, false);
+        string_to_spv("matmul_id_subgroup_" + t + "_f16_routed_slots", "mul_mm_id_routed.comp",
+                      {{"DATA_A_" + to_uppercase(t), "1"}, {"ROUTED_SLOTS_F16", "1"}}, true, true);
         for (const std::string bits : {"16", "32"}) {
             string_to_spv("matmul_id_subgroup_" + t + "_f16_routed_pair_f" + bits, "mul_mm_id_routed.comp",
                           {{"DATA_A_" + to_uppercase(t), "1"}, {"ROUTED_PAIR_BITS", bits}}, true, true);
@@ -1540,6 +1542,8 @@ void process_shaders() {
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("hc_act_f32", "hc_act.comp", {});
+    string_to_spv("moe_hc_combine",      "moe_hc_combine.comp", {{"NORMALIZE", "0"}});
+    string_to_spv("moe_hc_combine_norm", "moe_hc_combine.comp", {{"NORMALIZE", "1"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
     string_to_spv("situ_f32", "situ.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"SITU_FUSION", "1"}});

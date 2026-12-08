@@ -21,7 +21,7 @@ layout(binding = 0) readonly buffer A16 { uint16_t data_a16[]; };
 layout(binding = 0) readonly buffer A4 { uvec4 data_a4[]; };
 #endif
 layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
-#if defined(ROUTED_PAIR_BITS) && ROUTED_PAIR_BITS == 16
+#if (defined(ROUTED_PAIR_BITS) && ROUTED_PAIR_BITS == 16) || defined(ROUTED_SLOTS_F16)
 #define OUT_SCALAR float16_t
 #define OUT_VEC4 f16vec4
 #else
@@ -38,7 +38,7 @@ layout(binding = 5) readonly buffer Up16 { uint16_t data_up16[]; };
 #else
 layout(binding = 5) readonly buffer Up4 { uvec4 data_up4[]; };
 #endif
-#else
+#elif !defined(ROUTED_SLOTS_F16)
 layout(binding = 5) readonly buffer Scale { float data_scale[]; };
 layout(binding = 6) readonly buffer Scale2 { float data_scale2[]; };
 #endif
@@ -239,6 +239,10 @@ void scatter_fragment(ACC_FRAG sum, uint wave, uint m0, uint n0, uint live_rows)
             const uint packed = row_ids[n0 + c];
             const uint token = packed >> 16, slot = packed & 0xffffu;
             const uint d = token * p.batch_stride_d + slot * p.stride_d + m;
+#ifdef ROUTED_SLOTS_F16
+            // Store the unweighted F32 dot in half precision; the HC consumer applies the router weight.
+            const f16vec4 v = f16vec4(uintBitsToFloat(lds_b[scratch + c * OUT_VECS + lane % OUT_VECS]));
+#else
             const uint s = token * p.nei0 + slot;
             precise vec4 v = uintBitsToFloat(lds_b[scratch + c * OUT_VECS + lane % OUT_VECS]);
             if ((p.fusion_flags & 1u) != 0) {
@@ -247,6 +251,7 @@ void scatter_fragment(ACC_FRAG sum, uint wave, uint m0, uint n0, uint live_rows)
             if ((p.fusion_flags & 2u) != 0) {
                 v *= data_scale2[s];
             }
+#endif
             if (p.M % 4 == 0) {
                 data_d4[d / 4] = v;
             } else {

@@ -1008,6 +1008,7 @@ struct vk_device_struct {
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
     vk_pipeline pipeline_mmid_routed[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mmid_routed_slots[GGML_TYPE_COUNT]; // unweighted packed f16 for HC combine
     vk_pipeline pipeline_mmid_routed_pair[GGML_TYPE_COUNT][2]; // output f32, staged f16
     vk_pipeline pipeline_count_experts_f16;
     matmul_tile_selector_t matmul_tile_selector;
@@ -1232,6 +1233,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_moe_hc_combine[2]; // HC only / HC + weighted RMS norm
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_hc_act_f32;
@@ -1973,6 +1975,16 @@ struct ggml_backend_vk_context {
     ggml_tensor * fused_glu_q8_1 {};
     ggml_type routed_pair_output = GGML_TYPE_COUNT;
     std::atomic<uint64_t> ssm_conv_silu_state_fusion_count {};
+    bool moe_hc_write_slots {};
+    struct moe_hc_match {
+        ggml_tensor * slots {};
+        ggml_tensor * router {};
+        ggml_tensor * shared {};
+        int add = -1;
+        int hc = -1;
+        bool norm {};
+    } moe_hc;
+    std::atomic<uint64_t> moe_hc_combine_count {};
     std::atomic<uint64_t> fwht_fusion_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
