@@ -877,6 +877,11 @@ static void ggml_cuda_flash_attn_ext_dispatch(ggml_backend_cuda_context & ctx, g
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+#ifdef GGML_CUDA_H3_FLASH_ATTN
+    if (ggml_cuda_try_h3_flash_attn(ctx, dst)) {
+        return;
+    }
+#endif
 
     if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
         const ggml_tensor * Q       = dst->src[0];
