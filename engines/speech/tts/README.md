@@ -214,7 +214,7 @@ CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
 CosyVoice3 or prebuilt Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
 A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory envelope,
-984 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
+992 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
 runners, where `all` runs on the GPU, rounded up to 8 MiB, with no further margin). Phones are not affected today, since sidecars are generated
 on macOS only; see [Parler-TTS memory validation](docs/parler.md#generated-sidecar-and-background-loading).
 A generated Supertonic vocoder is projected the same way: 144 MiB under `all` (the requantised

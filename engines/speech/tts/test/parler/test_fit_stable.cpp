@@ -86,19 +86,19 @@ using qvac_coreml_fit_stable::write_hints;
 // copy. Each charge is 1.25 x the largest value measured over every
 // overlapped generated-schedule run on the validated hosts, rounded up to
 // 8 MiB, so the envelope's own margin is 1.0 (template.json memory.measured).
-// The M4 Max CI maxima were 447.8 MiB for prepare, 331.8 MiB for load and
+// The M4 Max CI maxima were 451.0 MiB for prepare, 331.8 MiB for load and
 // warm-up, 333.0 MiB for the resident part and 1148.1 MiB for the compiler's
 // absolute size during loading. The compiler reserve gates admission
 // separately from the fit envelope.
 constexpr uint64_t MIB = 1ull << 20;
 constexpr uint64_t DAC_WEIGHTS = 108316032;                    // weight.bin
 constexpr uint64_t DAC_IO = 2 * 393472;                        // latent, valid and pcm, twice
-constexpr uint64_t DAC_PREPARE = 560 * MIB;                    // generation_peak 216 + 8 + compile_peak 336
+constexpr uint64_t DAC_PREPARE = 568 * MIB;                    // generation_peak 216 + 8 + compile_peak 344
 constexpr uint64_t DAC_LOAD = 416 * MIB;                       // load_peak_bytes.all
 constexpr uint64_t DAC_RESIDENT = 424 * MIB;                   // runtime weights + 2 x I/O + workspace
 constexpr uint64_t DAC_WORKSPACE = DAC_RESIDENT - DAC_WEIGHTS - DAC_IO;
 constexpr uint64_t DAC_ANE_RESERVE = 1440 * MIB;               // ane_compile_reserve_bytes
-constexpr uint64_t DAC_ENVELOPE = DAC_RESIDENT + DAC_PREPARE;  // margin 1.0: 984 MiB
+constexpr uint64_t DAC_ENVELOPE = DAC_RESIDENT + DAC_PREPARE;  // margin 1.0: 992 MiB
 
 void template_charges(const parler_dac_route & r) {
 #if defined(TTS_CPP_USE_COREML) && defined(__APPLE__) && TARGET_OS_OSX
