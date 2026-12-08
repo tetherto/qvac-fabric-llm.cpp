@@ -301,9 +301,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             return;
         }
 
+        // an expert slot for the shared expert where the routed weights are copied in at load (see load_shexp_slots)
+        const int pad = n_ff_shexp == n_ff_exp ? TENSOR_PAD_EXPERT : 0;
+
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags | pad);
+        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags | pad);
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -1426,6 +1429,29 @@ static ggml_tensor * qwen4exp_shexp_gate_up(const llm_graph_context & g, const l
     return gate_up;
 }
 
+// an I32 input whose elements all hold one value
+class llm_graph_input_qwen4exp_const_i32 : public llm_graph_input_i {
+public:
+    llm_graph_input_qwen4exp_const_i32(int32_t value) : value(value) {}
+    virtual ~llm_graph_input_qwen4exp_const_i32() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        data.assign(ggml_nelements(t), value);
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return t->ne[1] == params.ubatch.n_tokens;
+    }
+
+    ggml_tensor * t = nullptr; // I32 [1, n_tokens]
+
+    const int32_t value;
+
+    std::vector<int32_t> data;
+};
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
@@ -1438,18 +1464,48 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    const auto & layer = model.layers[il];
+
+    // the shared expert as one more selected expert of every token (Splash runs it the same way): it is the last expert
+    // slot of the routed weights (load_shexp_slots), so the routed passes compute it and no shared expert mat-muls run.
+    // LLAMA_SHEXP_SLOT=0 keeps the separate mat-muls
+    static const bool shexp_slot_env = getenv("LLAMA_SHEXP_SLOT") == nullptr || atoi(getenv("LLAMA_SHEXP_SLOT")) != 0;
+    const bool shexp_slot = shexp_slot_env && layer.ffn_shexp_slot && layer.ffn_up_shexp && moe_cache == nullptr &&
+        (!loras || loras->empty()) && !layer.ffn_up_exps_s && !layer.ffn_gate_exps_s && !layer.ffn_down_exps_s &&
+        !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s &&
+        hparams.swiglu_clamp_shexp[il] <= 1e-6f && hparams.swiglu_clamp_exp[il] <= 1e-6f;
+
+    if (shexp_slot && shexp_ids == nullptr) {
+        auto inp = std::make_unique<llm_graph_input_qwen4exp_const_i32>((int32_t) n_expert);
+        inp->t = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
+        ggml_set_input(inp->t);
+        shexp_ids = inp->t;
+        res->add_input(std::move(inp));
+    }
+
+    // the last layer may run on the output tokens only: the first ids, all equal. in the graph before the routing, so that
+    // the concat of build_moe_ffn follows the routing nodes directly
+    ggml_tensor * extra_ids = shexp_slot ?
+        ggml_view_2d(ctx0, shexp_ids, 1, cur->ne[1], shexp_ids->nb[1], 0) : nullptr;
+    if (extra_ids) {
+        ggml_build_forward_expand(gf, extra_ids);
+    }
+
+    // set by build_moe_ffn when the routed passes compute the shared expert (shexp_slot)
+    ggml_tensor * shexp_out = nullptr;
+
     // shared experts, as in the Qwen3Next reference
     auto build_shared = [&]() {
-        const auto & layer = model.layers[il];
-
         // scales, a clamp and LoRA deltas apply per weight, and an eval callback names the weights a matmul reads (imatrix
         // collects per weight): these keep the two weights
-        ggml_tensor * gate_up = !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && (!loras || loras->empty()) &&
+        ggml_tensor * gate_up = !shexp_out && !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && (!loras || loras->empty()) &&
             cparams.cb_eval == nullptr && hparams.swiglu_clamp_shexp[il] <= 1e-6f ?
             qwen4exp_shexp_gate_up(*this, model, ctx0, layer.ffn_gate_shexp, layer.ffn_up_shexp) : nullptr;
 
-        ggml_tensor * ffn_shexp = nullptr;
-        if (gate_up) {
+        ggml_tensor * ffn_shexp = shexp_out;
+        if (ffn_shexp) {
+            // computed by the routed passes
+        } else if (gate_up) {
             ffn_shexp = build_lora_mm(gate_up, cur);
             cb(ffn_shexp, "ffn_gate_up_shexp", il);
             ffn_shexp = ggml_swiglu(ctx0, ffn_shexp);
@@ -1466,7 +1522,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        ggml_tensor * shared_gate = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
         cb(shared_gate, "shared_expert_gate", il);
 
         shared_gate = ggml_sigmoid(ctx0, shared_gate);
@@ -1477,25 +1533,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return ffn_shexp;
     };
 
-    const bool has_shared = model.layers[il].ffn_up_shexp != nullptr;
+    // the MoE cache (Hexagon) may overlap the shared expert with the routed experts' uploads; it excludes shexp_slot
+    const bool has_shared = layer.ffn_up_shexp != nullptr;
     ggml_tensor * shared = has_shared && cur->ne[1] == 1 && moe_cache && moe_cache->can_overlap(il) ? build_shared() : nullptr;
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
-            model.layers[il].ffn_up_exps,
-            model.layers[il].ffn_gate_exps,
-            model.layers[il].ffn_down_exps,
+            layer.ffn_gate_inp,
+            layer.ffn_up_exps,
+            layer.ffn_gate_exps,
+            layer.ffn_down_exps,
             nullptr,
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps,
-            model.layers[il].ffn_up_exps_s,
-            model.layers[il].ffn_gate_exps_s,
-            model.layers[il].ffn_down_exps_s,
-            nullptr, nullptr, 1e-5f, shared);
+            nullptr, layer.ffn_gate_up_exps,
+            layer.ffn_up_exps_s,
+            layer.ffn_gate_exps_s,
+            layer.ffn_down_exps_s,
+            nullptr, nullptr, 1e-5f, shared,
+            extra_ids,
+            shexp_slot ? &shexp_out : nullptr);
     cb(moe_out, "ffn_moe_out", il);
 
     if (has_shared) {

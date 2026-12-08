@@ -2104,6 +2104,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (!ml.no_alloc) {
             load_tensors_hadamard();
             load_fp8_input_scales();
+            load_shexp_slots();
         }
         print_backend_buffers_info(n_gpu_layers);
         return true;
@@ -2118,6 +2119,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (!ml.no_alloc) {
         load_tensors_hadamard();
         load_fp8_input_scales();
+        load_shexp_slots();
     }
     return true;
 }
@@ -2624,6 +2626,71 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         hdmd.weight_blocks.emplace("token_embd.weight", it->second);
     } else if (hdmd.inverse_blocks.count("token_embd.weight") && weights_known && !has_output) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
+    }
+}
+
+// TENSOR_PAD_EXPERT gave the routed expert weights of a layer one more expert slot where their buffer copies them in at
+// load (the Metal repack buffer): the shared expert goes there, so the routed passes run it as one more selected expert
+// (see the extra ids of build_moe_ffn). A layer whose shared expert does not fit the slot (type, shape) keeps it separate
+void llama_model_base::load_shexp_slots() {
+    const int64_t n_expert = hparams.n_expert;
+
+    std::vector<uint8_t> buf;
+
+    int n_folded = 0;
+    for (auto & layer : layers) {
+        layer.ffn_shexp_slot = false;
+
+        ggml_tensor * down = layer.ffn_down_exps;
+        if (n_expert <= 0 || down == nullptr || down->ne[2] != n_expert + 1) {
+            continue;
+        }
+
+        // (expert weights, shared expert weights, offset in the slot)
+        struct slot_copy {
+            ggml_tensor * exps;
+            ggml_tensor * sh;
+            size_t        offs;
+        };
+        std::vector<slot_copy> copies = { { down, layer.ffn_down_shexp, 0 } };
+        if (layer.ffn_gate_up_exps) {
+            // the merged slot holds the gate rows, then the up rows
+            copies.push_back({ layer.ffn_gate_up_exps, layer.ffn_gate_shexp, 0 });
+            copies.push_back({ layer.ffn_gate_up_exps, layer.ffn_up_shexp, layer.ffn_gate_shexp ? ggml_nbytes(layer.ffn_gate_shexp) : 0 });
+        } else {
+            copies.push_back({ layer.ffn_gate_exps, layer.ffn_gate_shexp, 0 });
+            copies.push_back({ layer.ffn_up_exps,   layer.ffn_up_shexp,   0 });
+        }
+
+        bool ok = true;
+        std::map<ggml_tensor *, size_t> filled;
+        for (const auto & c : copies) {
+            ok = ok && c.exps && c.sh && c.exps->ne[2] == n_expert + 1 && c.exps->buffer && c.sh->buffer &&
+                c.sh->type == c.exps->type && c.sh->ne[0] == c.exps->ne[0] && c.sh->ne[2] == 1 && c.sh->ne[3] == 1 &&
+                ggml_is_contiguous(c.sh) && ggml_is_contiguous(c.exps) && c.offs + ggml_nbytes(c.sh) <= c.exps->nb[2];
+            if (ok) {
+                filled[c.exps] += ggml_nbytes(c.sh);
+            }
+        }
+        for (const auto & [exps, n] : filled) {
+            ok = ok && n == exps->nb[2];
+        }
+        if (!ok) {
+            continue;
+        }
+
+        for (const auto & c : copies) {
+            buf.resize(ggml_nbytes(c.sh));
+            ggml_backend_tensor_get(c.sh, buf.data(), 0, buf.size());
+            ggml_backend_tensor_set(c.exps, buf.data(), n_expert*c.exps->nb[2] + c.offs, buf.size());
+        }
+
+        layer.ffn_shexp_slot = true;
+        n_folded++;
+    }
+
+    if (n_folded > 0) {
+        LLAMA_LOG_INFO("%s: the shared expert is the last routed expert slot in %d layers\n", __func__, n_folded);
     }
 }
 
@@ -4436,7 +4503,8 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
     TENSOR_SKIP           (llama_model_loader::TENSOR_SKIP),
     TENSOR_SKIP_IF_VIRTUAL(llama_model_loader::TENSOR_SKIP_IF_VIRTUAL),
     TENSOR_ALLOW_RESHAPE  (llama_model_loader::TENSOR_ALLOW_RESHAPE),
-    TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY) {}
+    TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
+    TENSOR_PAD_EXPERT     (llama_model_loader::TENSOR_PAD_EXPERT) {}
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
@@ -4453,7 +4521,8 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
         return;
     }
 
-    layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", bid), {n_embd_, n_ff_ * 2, n_expert_}, TENSOR_NOT_REQUIRED);
+    layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", bid), {n_embd_, n_ff_ * 2, n_expert_},
+            TENSOR_NOT_REQUIRED | (flags & TENSOR_PAD_EXPERT));
     if (layer.ffn_gate_up_exps == nullptr) {
         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
