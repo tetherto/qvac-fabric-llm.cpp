@@ -2011,6 +2011,8 @@ typedef struct {
     uint64_t nb_x2;
     uint64_t nb_d1;   // hc_pre output token stride
     int32_t  nt;      // tokens (kernel_hc_pre_mm_mma; the scalar kernel takes them as a function constant)
+    int32_t  nsplit;  // kernel_hc_pre_mm_mma: the SCALE input is the sum of nsplit K slices of the down projection,
+    uint64_t nb_rs;   // nb_rs bytes apart (GGML_METAL_FUSION_HC_MIX)
 } ggml_metal_kargs_hc_pre_mm;
 
 typedef struct {

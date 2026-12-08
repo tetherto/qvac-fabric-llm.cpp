@@ -1311,7 +1311,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
 }
 
 static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_impl(
-        ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool id) {
+        ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool id, int nsplit = 1) {
     char base[256];
     char name[256];
 
@@ -1332,7 +1332,7 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
     const int ne00 = kind != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
 
     snprintf(base, 256, "kernel_mul_mv_mma_%s%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), gen, ggml_type_name(tsrc1), nt, rt);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_id=%d", base, nsg, ne12, r2, r3, ne00, add, id);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_id=%d_ns=%d", base, nsg, ne12, r2, r3, ne00, add, id, nsplit);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1345,6 +1345,7 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
         ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV_MMA + 3);
         ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_MMA + 5);
         ggml_metal_cv_set_bool (cv, id,             FC_MUL_MV_MMA + 6);
+        ggml_metal_cv_set_int16(cv, (int16_t) nsplit, FC_MUL_MV_MMA + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1366,6 +1367,80 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
     return ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, nsg, nt, rt, add, false);
+}
+
+// few-row MMA mat-muls whose row tiles make too few threadgroups for the GPU split K over the grid z dimension, nsplit
+// slices writing partial sums: qwen4exp's hyper-connection mixer down projections [8192 -> 260] run 33 threadgroups.
+// the per-block q8_0 kernel and the generic kernel (bf16, f16, f32) take the split, a batch of one, no fused residual.
+// a slice keeps at least two K steps a simdgroup
+static constexpr int64_t GGML_METAL_MMA_SPLITK_TG  = 128; // the threadgroups a split aims for
+static constexpr int     GGML_METAL_MMA_SPLITK_MAX = 8;
+
+int ggml_metal_op_mul_mat_mma_nsplit(const ggml_tensor * op, int gpu_family) {
+    static const int     force   = getenv("GGML_METAL_MMA_SPLITK")    ? atoi(getenv("GGML_METAL_MMA_SPLITK"))    : -1;
+    static const int64_t tg_want = getenv("GGML_METAL_MMA_SPLITK_TG") ? atoi(getenv("GGML_METAL_MMA_SPLITK_TG")) : GGML_METAL_MMA_SPLITK_TG;
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    if (force == 0 || src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        !ggml_is_contiguous(op)) {
+        return 1;
+    }
+
+    const ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op, gpu_family);
+    const ggml_metal_mma_kind   kind   = ggml_metal_mul_mv_mma_kind_on(gpu_family, op, tiling.rt);
+
+    const bool blk = kind == GGML_METAL_MMA_KIND_BLK && src0->type == GGML_TYPE_Q8_0;
+    const bool gen = kind == GGML_METAL_MMA_KIND_GEN &&
+        (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F32);
+    if (!blk && !gen) {
+        return 1;
+    }
+
+    // the K steps of the kernel's loop: 32-weight blocks or 64-weight chunks
+    const int64_t nk  = src0->ne[0]/(blk ? 32 : 64);
+    const int64_t tgs = ((src0->ne[1] + 8*tiling.nt - 1)/(8*tiling.nt)) * ((src1->ne[1] + 8*tiling.rt - 1)/(8*tiling.rt));
+
+    int64_t nsplit = force > 0 ? force : (tg_want + tgs - 1)/tgs;
+    nsplit = std::min<int64_t>(nsplit, GGML_METAL_MMA_SPLITK_MAX);
+    nsplit = std::min<int64_t>(nsplit, nk/(2*tiling.nsg));
+
+    return nsplit >= 2 && 2*tgs <= tg_want ? (int) nsplit : 1;
+}
+
+// the pipeline of a K-split mat-mul, see ggml_metal_op_mul_mat_mma_nsplit
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_split(ggml_metal_library_t lib, const ggml_tensor * op, int nsplit) {
+    ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op, ggml_metal_library_gpu_family(lib));
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, tiling.nsg, tiling.nt, tiling.rt, false, false, nsplit);
+    while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
+        tiling.nsg /= 2;
+        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, tiling.nsg, tiling.nt, tiling.rt, false, false, nsplit);
+    }
+
+    return pipeline;
+}
+
+// the bytes of the partial sums after dst, for the most slices at any src1 row count (2 rows: the fewest threadgroups)
+size_t ggml_metal_op_mul_mat_extra_splitk_mma(const ggml_tensor * op, int gpu_family) {
+    if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
+        return 0;
+    }
+
+    ggml_tensor src1 = *op->src[1];
+    ggml_tensor tmp  = *op;
+    src1.ne[1] = 2;
+    tmp.ne[1]  = 2;
+    tmp.src[1] = &src1;
+
+    if (!ggml_metal_op_mul_mat_use_mma(&tmp)) {
+        return 0;
+    }
+
+    const int nsplit = ggml_metal_op_mul_mat_mma_nsplit(&tmp, gpu_family);
+
+    return nsplit > 1 ? (size_t) nsplit*ggml_nbytes(op) : 0;
 }
 
 // MUL_MAT_ID: each threadgroup computes 8*nt rows of one selected expert for a group of up to 8*rt (token, slot) pairs

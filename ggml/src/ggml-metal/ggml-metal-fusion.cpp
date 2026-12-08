@@ -610,6 +610,49 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
     return true;
 }
 
+// MUL_MAT + SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE: the whole Qwen4 hyper-connection mixer after its norm. The
+// down projection [hc*n_embd -> 256 + hc] runs few threadgroups (one per 8 output rows), so it splits K over the grid
+// and the tail (kernel_hc_pre_mm_mma) adds the partial sums up as it reads them. The down projection must feed only the
+// SCALE; the encoder falls back to the mat-mul alone when it does not split (ggml_metal_op_mul_mat_mma_nsplit)
+static bool ggml_metal_fusion_check_hc_mix(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    const ggml_tensor * down = nodes[0];
+    const ggml_tensor * sc   = nodes[1];
+    const ggml_tensor * pre  = nodes[4];
+    const ggml_tensor * x    = pre->src[0];
+
+    const ggml_tensor * w  = down->src[0];
+    const ggml_tensor * xd = down->src[1];
+
+    if (sc->src[0] != down || down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
+        (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) || w->ne[2] != 1 || w->ne[3] != 1 ||
+        xd->type != GGML_TYPE_F32 || xd->ne[2] != 1 || xd->ne[3] != 1 || !ggml_metal_op_mul_mat_use_mma(down) ||
+        x->ne[1] != 4 || pre->ne[0] % 8 != 0 || node_idxs[idx + 1] != node_idxs[idx] + 1) {
+        return false;
+    }
+
+    if (!ggml_metal_fusion_check_hc_pre_mm(fusion, nodes + 1, gf, node_idxs, idx + 1, mode)) {
+        return false;
+    }
+
+    // the down projection is read only by the SCALE
+    const int i0 = node_idxs[idx];
+    static const ggml_op ops[7] = {
+        GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+    const int raw_idxs[7] = { i0, i0 + 1, i0 + 2, i0 + 3, i0 + 4, i0 + 5, i0 + 6 };
+    const int outputs[2]  = { i0 + 1, i0 + 6 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, 7, ops, outputs, 2)) {
+        return false;
+    }
+
+    return mode != GGML_METAL_FUSION_FULL || (!ggml_metal_fusion_overlap(down, xd) && !ggml_metal_fusion_overlap(down, w));
+}
+
 // CONCAT + CPY + SSM_CONV + ADD + SCALE: the decode conv step of the Inkling short convs, scale*(x + conv(window)) with x
 // the new column; the ADD operand must be the tensor x is read from, so the kernel loads x once
 static bool ggml_metal_fusion_same_root_data(const ggml_tensor * a, const ggml_tensor * b) {
@@ -2516,6 +2559,9 @@ static const std::vector<ggml_op> ops_ssm_conv_verify_nv = {
 // the view is the silu input (the down rows of the scaled output), the reshape the gates as [n_embd, hc, n_t]
 static const std::vector<ggml_op> ops_hc_pre_mm = {
     GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+// the down projection of the mixer, then ops_hc_pre_mm
+static const std::vector<ggml_op> ops_hc_mix = {
+    GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
 // a tree verify gathers the windows: the reshapes view the concat as single columns and the gather as windows
 static const std::vector<ggml_op> ops_ssm_conv_verify_tree = {
     GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS, GGML_OP_SSM_CONV, GGML_OP_UNARY };
@@ -3388,6 +3434,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify,    {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify_nv, {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
     { GGML_METAL_FUSION_HC_PRE_MM,       ops_hc_pre_mm,          {0}, true, ggml_metal_fusion_check_hc_pre_mm },
+    { GGML_METAL_FUSION_HC_MIX,          ops_hc_mix,             {1}, true, ggml_metal_fusion_check_hc_mix },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, ops_ssm_conv_verify_tree,    {2}, true, ggml_metal_fusion_check_ssm_conv_verify_tree },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, ops_ssm_conv_verify_tree_nv, {2}, true, ggml_metal_fusion_check_ssm_conv_verify_tree },
 
@@ -3915,6 +3962,11 @@ void ggml_metal_fusion_add_alloc_deps(
             ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, best, i);
             if (best->id == GGML_METAL_FUSION_LOOP_CTRL) {
                 add_alloc_dep(user_data, gf->nodes[i + GGML_METAL_LOOP_CTRL_GATE_RAW], gf->nodes[i + best_raw - 1]);
+            }
+            // the mixer tail reads the down projection (or its K slices, in its allocation) until it writes the mixer
+            // output, as GGML_METAL_FUSION_HC_PRE_MM keeps its input alive
+            if (best->id == GGML_METAL_FUSION_HC_MIX) {
+                add_alloc_dep(user_data, gf->nodes[i], gf->nodes[i + best_raw - 1]);
             }
             // the mat-vecs of RMS_NORM + MUL + MUL_MAT x N can head their own patterns (MUL_MAT + MUL_MAT + GLU),
             // which also fire when this one does not: rescan from the first mat-vec so they get their deps
