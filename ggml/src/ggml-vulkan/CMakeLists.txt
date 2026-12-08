@@ -20,6 +20,11 @@ else()
     find_package(SPIRV-Headers CONFIG REQUIRED)
 endif()
 
+if (GGML_VULKAN_SPIRV_INCLUDE_DIR)
+    set_property(TARGET SPIRV-Headers::SPIRV-Headers PROPERTY
+        INTERFACE_INCLUDE_DIRECTORIES "${GGML_VULKAN_SPIRV_INCLUDE_DIR}")
+endif()
+
 if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     # Parallel build object files
     add_definitions(/MP)
@@ -98,6 +103,7 @@ if (Vulkan_FOUND)
                              ggml-vulkan-push-constants.h
                              ggml-vulkan-common.h
                              ggml-vulkan-buffers.cpp
+                             ggml-vulkan-comm.cpp
                              ggml-vulkan-debug.cpp
                             )
 
@@ -174,6 +180,13 @@ if (Vulkan_FOUND)
     )
 
     target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
+    if (TARGET SPIRV-Headers::SPIRV-Headers)
+        # SPIRV-Headers is only needed to compile ggml-vulkan.cpp. As a static
+        # lib, a plain PRIVATE link would leak into the installed ggml-targets
+        # export and break downstream find_package(ggml); BUILD_INTERFACE keeps
+        # it out. Android fetches the headers as a plain include dir below.
+        target_link_libraries(ggml-vulkan PRIVATE $<BUILD_INTERFACE:SPIRV-Headers::SPIRV-Headers>)
+    endif()
     target_include_directories(ggml-vulkan
         PRIVATE
             ${CMAKE_CURRENT_BINARY_DIR}

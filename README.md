@@ -170,6 +170,18 @@ Run VisionPsy Nano and Flash vision-language models through the multimodal subsy
 - **Image sizing**: `--image-no-upscale on` enables the Flash preprocessing rule, rounding image sizes to the slice grid without always stretching smaller images to the maximum size. Use it for Flash projectors that do not declare this rule in GGUF metadata.
 - **Memory-aware vision attention**: automatic flash-attention selection accounts for image size and device memory on backends without efficient cooperative-matrix flash attention.
 
+### Diffusion Engine
+
+The engine in `engines/diffusion/` comes from `tetherto/qvac-ext-stable-diffusion.cpp` at `08a5801475eb6d6adf08c5f214027492b394ffd1` (branch `2026-11-01`). Build the library and its model-free tests with the in-tree GGML:
+
+```bash
+cmake -S . -B build -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build/engines/diffusion -C Release --output-on-failure
+```
+
+Diffusion requires at least 160 bytes for GGML tensor names. When enabling diffusion, build GGML and all of its consumers together with the same `GGML_MAX_NAME` setting. For a standalone engine build against an installed compatible GGML, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`.
+
 ### Speech and Audio Engines
 
 The [`engines/speech/`](engines/speech/README.md) tree holds the speech and audio engines formerly developed in `qvac-fabric-speech.cpp`: Whisper, Parakeet, TTS and audio generation. They build against the in-tree `ggml/`:
