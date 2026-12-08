@@ -4737,8 +4737,9 @@ static int ggml_metal_op_mul_mv_id_mul(ggml_metal_op_t ctx, int idx, int n_fuse)
     const int nsg = pipeline.nsg;
     const size_t smem = pipeline.smem;
 
+    // the K-split kernels write nr0 rows per simdgroup (the tile mat-vec 32/nsg of its tile), the others nr0 per threadgroup
     const enum ggml_type t = src0->type;
-    const int32_t scale_grouped =
+    const int32_t scale_grouped = ggml_metal_tensor_is_r32(src0) ||
         !(t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || (t == GGML_TYPE_Q8_0 && !ggml_metal_mul_mv_id_q8_0_rows(mm)));
 
     ggml_metal_kargs_mul_mv_id args = {
@@ -5098,7 +5099,10 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_mul_mat_id_grp(ctx, idx);
     }
 
-    if (!use_mm && props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_id_use_mma(op)) {
+    // repacked weights (tiles) are read by the sorted matrix-unit kernel above, mul_mm_id and the tile mat-vec below
+    const bool r32 = ggml_metal_tensor_is_r32(op->src[0]);
+
+    if (!use_mm && !r32 && props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_id_use_mma(op)) {
         return ggml_metal_op_mul_mat_id_mma(ctx, idx);
     }
 
@@ -5270,7 +5274,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         if (op->src[0]->type == GGML_TYPE_F32 ||
             op->src[0]->type == GGML_TYPE_F16 ||
             op->src[0]->type == GGML_TYPE_BF16 ||
-            (op->src[0]->type == GGML_TYPE_Q8_0 && !ggml_metal_mul_mv_id_q8_0_rows(op))) {
+            (op->src[0]->type == GGML_TYPE_Q8_0 && !ggml_metal_mul_mv_id_q8_0_rows(op) && !r32)) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne123, (_ne1 + nr1 - 1)/nr1, (ne01 + nr0 - 1)/(nr0), 32, nsg, 1);
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne123, (_ne1 + nr1 - 1)/nr1, (ne01 + nr0*nsg - 1)/(nr0*nsg), 32, nsg, 1);

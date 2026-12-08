@@ -1375,7 +1375,8 @@ static constexpr int GGML_METAL_MM_ID_GRP_LONG_K     = 2048;
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool sorted) {
     char name[256];
 
-    snprintf(name, 256, "kernel_mul_mm_id_%s_%s_%s", sorted ? "srt" : "grp", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type));
+    snprintf(name, 256, "kernel_mul_mm_id_%s_%s%s_%s", sorted ? "srt" : "grp", ggml_type_name(op->src[0]->type),
+            ggml_metal_tensor_is_r32(op->src[0]) ? "_r32" : "", ggml_type_name(op->src[1]->type));
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1818,14 +1819,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
+    const bool r32 = ggml_metal_tensor_is_r32(op->src[0]);
+
     snprintf(base, 256, "kernel_mul_mm_id_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_bci=%d", base, bc_inp);
+    snprintf(name, 256, "%s_bci=%d_r32=%d", base, bc_inp, r32);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
         ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
+        ggml_metal_cv_set_bool(cv, r32,    FC_MUL_MM + 9);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1910,7 +1914,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_Q5_1;
             } break;
         case GGML_TYPE_Q8_0:
-            if (ggml_metal_mul_mv_id_q8_0_rows(op)) {
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows (kernel_mul_mv_q8_0_r32_f32_impl), its simdgroups split K and each
+                // writes (and its caller scales) 32/nsg rows
+                suffix = "";
+                nsg = N_SG_Q8_0_R32;
+                nr0 = GGML_METAL_R32_ROWS/nsg;
+                smem = nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else if (ggml_metal_mul_mv_id_q8_0_rows(op)) {
                 // nr0 rows for each of the nsg simdgroups, as the K-split kernels of the other block types
                 suffix = "_rows";
                 nsg = N_SG_Q8_0_ROWS;
@@ -2061,7 +2072,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             }
     };
 
-    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    snprintf(base, 256, "kernel_mul_mv_id_%s%s_%s%s", ggml_type_name(tsrc0), ggml_metal_tensor_is_r32(op->src[0]) ? "_r32" : "",
+            ggml_type_name(tsrc1), suffix);
     if (has_scale) {
         snprintf(name, 256, "%s_nsg=%d_split=%d_scale=1", base, nsg, split);
     } else {
@@ -2236,7 +2248,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu(gg
                 suffix = ne00 % 4 == 0 ? "_4" : "";
             } break;
         case GGML_TYPE_Q8_0:
-            {
+            if (ggml_metal_tensor_is_r32(op->src[0])) {
+                // a threadgroup per tile of 32 rows of the up and the gate weights, its simdgroups split K
+                nsg = N_SG_Q8_0_R32_GLU;
+                nr0 = GGML_METAL_R32_ROWS;
+                smem = 2*nsg*GGML_METAL_R32_ROWS*sizeof(float);
+            } else {
                 nsg = N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0*2;
@@ -2265,7 +2282,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu(gg
             GGML_ABORT("not implemented");
     }
 
-    snprintf(base, 256, "kernel_mul_mv_id_glu_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+    snprintf(base, 256, "kernel_mul_mv_id_glu_%s%s_%s%s", ggml_type_name(tsrc0), ggml_metal_tensor_is_r32(op->src[0]) ? "_r32" : "",
+            ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
