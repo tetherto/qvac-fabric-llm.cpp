@@ -62,6 +62,13 @@ bool ggml_metal_has_tensor_mmid(void);
 // true if kernel_mul_mm_id_map0 is instantiated for ne20 experts per token
 bool ggml_metal_mmid_map0_ok(int64_t ne20);
 
+// the chunked SIMD-group GDN prefill (kernel_gated_delta_net_mlx_c8p): 128-wide heads, scalar gates,
+// one final-state snapshot and at least 16 tokens
+bool ggml_metal_gdn_c8_ok(const struct ggml_tensor * op);
+
+// scratch of the c8 prepass: the state-independent part of every (seq, v head, 8-token chunk)
+size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op);
+
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_mma (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_grp (const struct ggml_tensor * op);
