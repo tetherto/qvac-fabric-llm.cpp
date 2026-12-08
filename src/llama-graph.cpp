@@ -2407,7 +2407,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * extra_ids,
+         ggml_tensor ** extra_out) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2430,7 +2432,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         down_exps_s,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        extra_ids,
+        extra_out
     );
 }
 
@@ -2460,7 +2464,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * extra_ids,
+         ggml_tensor ** extra_out) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2626,6 +2632,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
+
+    // the extra expert (see extra_ids) runs as one more selected slot of every token
+    ggml_tensor * mm_ids = selected_experts;
+    if (extra_ids) {
+        GGML_ASSERT(extra_out != nullptr && moe_cache == nullptr && !weight_before_ffn && post_exp_norm == nullptr);
+        GGML_ASSERT(!up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b);
+        mm_ids = ggml_concat(ctx0, selected_experts, extra_ids, 0); // [n_expert_used + 1, n_tokens]
+        cb(mm_ids, "ffn_moe_topk_extra", il);
+
+        // right after the routing nodes (the caller expands extra_ids before them), so a backend can fuse the concat
+        // into the routing
+        ggml_build_forward_expand(gf, mm_ids);
+    }
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
@@ -2803,7 +2822,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+        build_experts(cur, mm_ids, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
@@ -2816,6 +2835,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
         cb(experts, "ffn_moe_down_biased", il);
+    }
+
+    if (extra_ids) {
+        // the extra slot is the last one: returned as is, and the routed slots are weighted and summed below
+        *extra_out = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], n_expert_used*experts->nb[1]);
+        experts    = ggml_view_3d(ctx0, experts, n_embd, n_expert_used, n_tokens, experts->nb[1], experts->nb[2], 0);
     }
 
     // an expert output can be scaled by a norm weight, then normalized, before the router weights apply

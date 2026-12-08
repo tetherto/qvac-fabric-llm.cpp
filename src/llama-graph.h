@@ -1322,6 +1322,8 @@ struct llm_graph_context {
                      int   il) const;
 
     // build MoE FFN without bias tensors
+    // extra_ids ([1, n_tokens] I32): one more expert per token after the routed ones (a shared expert stored as the last
+    // expert of the weights, see TENSOR_PAD_EXPERT); its output is left out of the sum and returned unweighted in *extra_out
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
              ggml_tensor * gate_inp,
@@ -1343,7 +1345,9 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             ggml_tensor * extra_ids = nullptr,
+             ggml_tensor ** extra_out = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1371,7 +1375,9 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             ggml_tensor * extra_ids = nullptr,
+             ggml_tensor ** extra_out = nullptr) const;
 
     //
     // inputs

@@ -3064,6 +3064,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * qsa_idx_weights = nullptr;
         ggml_tensor * qsa_keep        = nullptr;
 
+        // the expert slot of the shared expert (n_expert, see load_shexp_slots) for every token, I32 [1, n_tokens]
+        ggml_tensor * shexp_ids = nullptr;
+
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,

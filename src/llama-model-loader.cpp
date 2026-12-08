@@ -1562,6 +1562,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     ggml_context * ctx = split_idx.has_value() ? get_ctx_for_split_buft(buft) : ctx_for_buft(buft);
 
+    // TENSOR_PAD_EXPERT: one more expert slot when the buffer type copies the weight in at load (it never maps the file)
+    // and keeps it in its own layout; load_all_data reads the file's bytes into the first experts, the model fills the slot
+    if ((flags & TENSOR_PAD_EXPERT) && !is_lazy && t_meta.ne[2] > 1 && t_meta.ne[3] == 1 && ggml_is_contiguous(&t_meta)) {
+        ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(buft);
+        if (buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            buft != ggml_backend_dev_buffer_type(buft_dev) && !ggml_backend_buft_is_host(buft)) {
+            t_meta.ne[2] += 1;
+            t_meta.nb[3]  = t_meta.nb[2]*t_meta.ne[2];
+        }
+    }
+
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
         ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
@@ -1697,7 +1708,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             continue;
         }
         own.insert(weight);
-        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) }); // the file range (a padded tensor is longer)
     }
 
     for (const auto & it : ctx_map) {
@@ -1710,7 +1721,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             if (!weight || weight->idx != idx || own.count(weight)) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
         }
     }
 
@@ -1941,7 +1952,8 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_t n_size = ggml_nbytes(cur);
+        // a padded expert weight (TENSOR_PAD_EXPERT) is longer than its data in the file
+        size_t n_size = std::min(ggml_nbytes(cur), ggml_nbytes(weight->tensor));
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
