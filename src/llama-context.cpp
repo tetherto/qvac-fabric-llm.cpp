@@ -12,6 +12,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -380,8 +381,9 @@ llama_context::llama_context(
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
-    cparams.fused_top_k_mask = true;
-    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+    cparams.fused_top_k_mask = !getenv("LLAMA_TOP_K_MASK_DISABLE");
+    cparams.auto_ftkm        = cparams.fused_top_k_mask && hparams.indexer_top_k > 0;
+    cparams.qsa_skip_indexer = !getenv("LLAMA_QSA_FORCE_INDEXER");
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -1047,6 +1049,21 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+    }
+
+    // Fit both QSA variants before runtime switches can change the active allocation plan.
+    if (memory && model.arch == LLM_ARCH_QWEN4EXP && cparams.qsa_skip_indexer && !qsa_select_all(mctx.get())) {
+        const auto mctx_select_all = static_cast<llama_memory_hybrid_idx *>(memory.get())->init_full_select_all();
+        if (mctx_select_all) {
+            std::vector<size_t> sizes(model.no_alloc() ? backend_ptrs.size() : 0);
+            if (!graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx_select_all.get(),
+                    model.no_alloc(), sizes.empty() ? nullptr : sizes.data())) {
+                throw std::runtime_error("failed to reserve select-all QSA compute buffers");
+            }
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+            }
+        }
     }
 
     // ragged ubatches build other graphs: size the compute buffers for their worst case too, so that switching the plan
@@ -2099,6 +2116,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // worst case of the kind of this ubatch instead
         if (ubatch.is_ragged() != sched_ragged && !sched_plan_ragged(ubatch.is_ragged())) {
             LLAMA_LOG_ERROR("%s: failed to plan the compute buffers\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+
+        const bool select_all = qsa_select_all(mctx);
+        if (select_all != sched_qsa_select_all && !sched_plan_qsa(select_all)) {
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -3536,9 +3559,46 @@ ggml_cgraph * llama_context::graph_reserve(
         GGML_ASSERT(!sizes);
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
         return nullptr;
+    } else {
+        sched_qsa_select_all = qsa_select_all(mctx);
     }
 
     return gf;
+}
+
+bool llama_context::qsa_select_all(const llama_memory_context_i * mctx) const {
+    return model.arch == LLM_ARCH_QWEN4EXP && cparams.qsa_skip_indexer && mctx &&
+        static_cast<const llama_memory_hybrid_idx_context *>(mctx)->can_skip_kpool_indexer();
+}
+
+bool llama_context::sched_plan_qsa(bool select_all) {
+    const int64_t t_start_us = ggml_time_us();
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_outputs = std::min(n_tokens, cparams.n_outputs_max);
+    const auto mctx = select_all
+        ? static_cast<llama_memory_hybrid_idx *>(memory.get())->init_full_select_all()
+        : memory->init_full();
+    auto * gf = graph_reserve(n_tokens, cparams.n_seq_max, n_outputs, mctx.get());
+    if (!gf) {
+        LLAMA_LOG_ERROR("%s: failed to plan the QSA compute buffers\n", __func__);
+        return false;
+    }
+
+    bool grew = false;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const auto size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        if (size > backend_buf_exp_size[i]) {
+            backend_buf_exp_size[i] = size;
+            grew = true;
+        }
+    }
+    if (grew) {
+        ++compute_state->generation;
+    }
+
+    LLAMA_LOG_DEBUG("%s: %s, nodes = %d, took %.3f ms\n", __func__,
+            select_all ? "select-all" : "scoring", ggml_graph_n_nodes(gf), (ggml_time_us() - t_start_us)/1000.0);
+    return true;
 }
 
 bool llama_context::sched_plan_ragged(bool ragged) {

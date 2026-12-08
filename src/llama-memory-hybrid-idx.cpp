@@ -18,6 +18,8 @@
 
 namespace {
 
+constexpr uint32_t kpool_alignment = 64;
+
 // Private rows (see kpool_layout_update): kv_size/kpool for each sequence but the
 // lowest, and only in a unified cache, since that's the only one that shares cells.
 uint32_t kpool_n_priv(const llama_hparams & hparams, uint32_t kv_size, uint32_t n_seq_max, bool unified) {
@@ -171,6 +173,13 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
     return std::make_unique<llama_memory_hybrid_idx_context>(this);
+}
+
+llama_memory_context_ptr llama_memory_hybrid_idx::init_full_select_all() {
+    if (!mem_idx || get_kpool() == 0 || get_kpool_budget() < kpool_alignment) {
+        return nullptr;
+    }
+    return std::make_unique<llama_memory_hybrid_idx_context>(this, true);
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
@@ -407,7 +416,7 @@ namespace {
 
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+    return std::max(kpool_alignment, GGML_PAD(n_pool + 1, kpool_alignment));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -563,7 +572,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
-llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem) :
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool select_all) :
     llama_memory_hybrid_context(mem),
     mem(mem),
     // graph reservation walks a full context, and qwen4exp builds the sparse attention only when this is set
@@ -577,11 +586,17 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
         const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+        GGML_ASSERT(n_pool_max <= UINT32_MAX - kpool_alignment);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
+        if (select_all) {
+            const uint32_t padded_budget = mem->get_kpool_budget() / kpool_alignment * kpool_alignment;
+            GGML_ASSERT(padded_budget >= kpool_alignment);
+            // Cap only the scored pool dimension: edits can re-pool keys from other sequences.
+            st.n_pool_ub = std::min(st.n_pool_ub, padded_budget - 1);
+        }
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -839,6 +854,10 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
+}
+
+bool llama_memory_hybrid_idx_context::can_skip_kpool_indexer() const {
+    return kpool_track() && get_n_kpool() <= mem->get_kpool_budget();
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

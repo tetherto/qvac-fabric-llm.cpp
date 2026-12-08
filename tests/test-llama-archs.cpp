@@ -210,6 +210,7 @@ static void usage(char ** argv) {
     LOG("  --glm5-invalid-metadata  Run only the GLM5 invalid-metadata rejection test\n");
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
+    LOG("  --qsa-indexer-skip       Run only the QSA indexer skip and budget crossing test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --conv-slot-order        Run only the one-slot-order-per-graph rollback test (must be the sole argument)\n\n");
@@ -1535,6 +1536,126 @@ static int test_qsa_one_seq_rows(size_t seed, float stdev) {
     GGML_ASSERT(obs_dense.fattn && !obs_dense.rows);
 
     printf("QSA one-sequence row-list test passed\n");
+    return 0;
+}
+
+struct qsa_indexer_nodes {
+    bool query = false;
+    bool score = false;
+    bool top_k = false;
+    bool grouped = false;
+    ggml_op selection = GGML_OP_NONE;
+};
+
+static bool observe_qsa_indexer(ggml_tensor * tensor, bool ask, void * data) {
+    if (ask) {
+        auto & nodes = *static_cast<qsa_indexer_nodes *>(data);
+        nodes.query |= std::strncmp(tensor->name, "indexer_q-", 10) == 0;
+        nodes.score |= tensor->op == GGML_OP_LIGHTNING_INDEXER;
+        nodes.top_k |= tensor->op == GGML_OP_TOP_K;
+        if (std::strncmp(tensor->name, "indexer_sel-", 12) == 0) {
+            nodes.selection = tensor->op;
+        }
+        if (tensor->op == GGML_OP_TOP_K_ROWS && tensor->type == GGML_TYPE_I32) {
+            nodes.grouped |= tensor->ne[1] < tensor->src[0]->ne[1];
+        }
+    }
+    return false;
+}
+
+static void assert_qsa_indexer(const qsa_indexer_nodes & nodes, ggml_op selection, bool grouped, bool scored) {
+    GGML_ASSERT(nodes.selection == selection && nodes.grouped == grouped);
+    GGML_ASSERT(nodes.query == scored && nodes.score == scored && nodes.top_k == scored);
+}
+
+static void decode_qsa_indexer_step(llama_context * ctx, common_batch & batch,
+        const std::vector<llama_token> & tokens, uint32_t begin, uint32_t end) {
+    batch.clear();
+    for (uint32_t i = begin; i < end; ++i) {
+        batch.add(tokens[i], i, 0, true);
+    }
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+}
+
+static void assert_qsa_indexer_logits(llama_context * fast, llama_context * scored, uint32_t n_tokens, size_t logits_bytes) {
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const float * actual = llama_get_logits_ith(fast, i);
+        const float * expected = llama_get_logits_ith(scored, i);
+        GGML_ASSERT(actual && expected && std::memcmp(actual, expected, logits_bytes) == 0);
+    }
+}
+
+static int test_qsa_indexer_skip(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    constexpr uint32_t pool_size = 2;
+    constexpr uint32_t token_budget = 256; // exercise a padding step before crossing the budget
+    kv_writer writer(LLM_ARCH_QWEN4EXP, gguf.get());
+    writer.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>{ pool_size, pool_size });
+    writer.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, token_budget);
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+    const uint32_t vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const size_t logits_bytes = vocab_size * sizeof(float);
+    const auto tokens = get_tokens(token_budget + pool_size + 1, vocab_size, seed);
+    const uint32_t n_prompt = token_budget - 4;
+
+    for (ggml_op selection : { GGML_OP_TOP_K_ROWS, GGML_OP_TOP_K_MASK, GGML_OP_CONT }) {
+        set_env_var("LLAMA_KV_ROWS_DISABLE", selection == GGML_OP_TOP_K_ROWS ? nullptr : "1");
+        set_env_var("LLAMA_TOP_K_MASK_DISABLE", selection == GGML_OP_CONT ? "1" : nullptr);
+
+        llama_context_params params = llama_context_default_params();
+        params.n_ctx = 2*token_budget;
+        params.n_ubatch = 64;
+        params.n_threads = params.n_threads_batch = 2;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.cb_eval = observe_qsa_indexer;
+        qsa_indexer_nodes fast_nodes, scored_nodes;
+        params.cb_eval_user_data = &fast_nodes;
+        llama_context_ptr fast(llama_init_from_model(model.get(), params));
+        set_env_var("LLAMA_QSA_FORCE_INDEXER", "1");
+        params.cb_eval_user_data = &scored_nodes;
+        llama_context_ptr scored(llama_init_from_model(model.get(), params));
+        set_env_var("LLAMA_QSA_FORCE_INDEXER", nullptr);
+        set_env_var("LLAMA_KV_ROWS_DISABLE", nullptr);
+        set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+        GGML_ASSERT(fast && scored);
+
+        common_batch fast_batch(fast.get()), scored_batch(scored.get());
+        auto compare_step = [&](uint32_t begin, uint32_t end) {
+            decode_qsa_indexer_step(fast.get(), fast_batch, tokens, begin, end);
+            decode_qsa_indexer_step(scored.get(), scored_batch, tokens, begin, end);
+            assert_qsa_indexer_logits(fast.get(), scored.get(), end - begin, logits_bytes);
+        };
+        compare_step(0, n_prompt);
+        assert_qsa_indexer(fast_nodes, selection, selection == GGML_OP_TOP_K_ROWS, false);
+        assert_qsa_indexer(scored_nodes, selection, selection == GGML_OP_TOP_K_ROWS, true);
+
+        const int32_t reused_before = llama_perf_context(fast.get()).n_reused;
+        for (uint32_t i = n_prompt; i < tokens.size(); ++i) {
+            const bool past_budget = i + 1 >= token_budget;
+            const int32_t reused_prev = llama_perf_context(fast.get()).n_reused;
+            fast_nodes = scored_nodes = {};
+            compare_step(i, i + 1);
+            assert_qsa_indexer(fast_nodes, selection, false, past_budget);
+            assert_qsa_indexer(scored_nodes, selection, false, true);
+            if (i + 1 == token_budget) {
+                GGML_ASSERT(reused_prev > reused_before);
+                GGML_ASSERT(llama_perf_context(fast.get()).n_reused == reused_prev);
+            }
+        }
+
+        const int32_t reused_prev = llama_perf_context(fast.get()).n_reused;
+        llama_memory_clear(llama_get_memory(fast.get()), true);
+        llama_memory_clear(llama_get_memory(scored.get()), true);
+        fast_nodes = scored_nodes = {};
+        compare_step(0, 1);
+        assert_qsa_indexer(fast_nodes, selection, false, false);
+        assert_qsa_indexer(scored_nodes, selection, false, true);
+        GGML_ASSERT(llama_perf_context(fast.get()).n_reused == reused_prev);
+    }
+    printf("QSA indexer skip test passed\n");
     return 0;
 }
 
@@ -3685,6 +3806,7 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
     bool qsa_unified_multiseq = false;
     bool qsa_one_seq_rows     = false;
+    bool qsa_indexer_skip     = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3696,6 +3818,8 @@ int main(int argc, char ** argv) {
             qsa_unified_multiseq = true;
         } else if (strcmp(argv[i], "--qsa-one-seq-rows") == 0) {
             qsa_one_seq_rows = true;
+        } else if (strcmp(argv[i], "--qsa-indexer-skip") == 0) {
+            qsa_indexer_skip = true;
         } else if (strcmp(argv[i], "--qwen4-capture") == 0) {
             common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
             return test_qwen4_capture(QWEN4_CAPTURE_ATTN_MIX_LAYERS) || test_qwen4_capture(QWEN4_CAPTURE_OTHER_LAYERS);
@@ -3781,6 +3905,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_one_seq_rows) {
             return test_qsa_one_seq_rows(seed, stdev);
+        }
+        if (qsa_indexer_skip) {
+            return test_qsa_indexer_skip(seed, stdev);
         }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);

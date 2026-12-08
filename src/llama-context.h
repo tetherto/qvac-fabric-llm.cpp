@@ -330,6 +330,9 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    bool qsa_select_all(const llama_memory_context_i * mctx) const;
+    bool sched_plan_qsa(bool select_all);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -465,6 +468,7 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool sched_qsa_select_all = false;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
