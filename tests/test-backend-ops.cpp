@@ -8587,6 +8587,64 @@ struct test_ssm_conv_state : public test_case {
 // row k*cells + c. the graph has the order the Metal graph optimize gives the model graphs (the concat and the SET_ROWS
 // next to the conv, see test-metal-graph-optimize), which the compare here does not run
 // the tail of the qwen4exp hyper-connection mixer: SCALE of the down rows, SILU of the first 256, the up projection to
+// GGML_OP_GLU (swiglu of one [gate | up] tensor) + GGML_OP_MUL_MAT, as qwen4exp's shared expert: the merged gate/up
+// projection's rows, then the down projection [k -> m] (GGML_METAL_FUSION_GLU_MUL_MAT). glu_out: the GLU output is a
+// graph output too, so it must stay unfused
+struct test_swiglu_merged_mul_mat : public test_case {
+    const ggml_type type;
+    const int64_t m, n, k;
+    const bool glu_out;
+
+    static constexpr const char * fusion_label = "GLU+MUL_MAT";
+
+    mutable bool has_fusion_label = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SWIGLU_MERGED_MUL_MAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, m, n, k, glu_out);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    // Metal: q8_0 on the per-block few-row MMA kernel, which takes 2-8 src1 rows on every GPU family
+    bool expect_fusion()    override { return has_fusion_label && type == GGML_TYPE_Q8_0 && !glu_out && n >= 2 && n <= 8; }
+    bool expect_no_fusion() override { return has_fusion_label && (glu_out || n < 2 || type != GGML_TYPE_Q8_0); }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_swiglu_merged_mul_mat(ggml_type type = GGML_TYPE_Q8_0, int64_t m = 2048, int64_t n = 8, int64_t k = 512, bool glu_out = false)
+        : type(type), m(m), n(n), k(k), glu_out(glu_out) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*k, n);
+        ggml_set_name(gu, "gate_up");
+
+        ggml_tensor * g = ggml_swiglu(ctx, gu);
+        ggml_set_name(g, "glu");
+        if (glu_out) {
+            ggml_set_output(g);
+        }
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_set_name(w, "w_down");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, w, g);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // hc*n_embd gates and the gated stream mean (GGML_METAL_FUSION_HC_PRE_MM). with down, r is the down projection of the
 // mixer [hc*n_embd -> 256 + hc] of a normed input, as qwen4exp builds it (GGML_METAL_FUSION_HC_MIX: in K slices)
 struct test_hc_pre_mm : public test_case {
@@ -24403,6 +24461,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 4, 8, true));
     }
+
+    // qwen4exp's shared expert: SWIGLU of the merged gate/up rows into the q8_0 down projection, 1 to 64 tokens
+    for (int64_t n : {1, 2, 5, 8, 13, 16, 24, 32, 48, 64}) {
+        test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 2048, n, 512));
+    }
+    test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 2048, 8, 512, true));
+    test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_Q8_0, 96, 3, 256));
+    test_cases.emplace_back(new test_swiglu_merged_mul_mat(GGML_TYPE_BF16, 2048, 8, 512));
 
     // the qwen4exp shared expert gate (2048 inputs and outputs), decode to 32-token verify batches
     for (int64_t T : {1, 3, 8, 16, 32}) {

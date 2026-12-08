@@ -70,6 +70,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, // CONCAT + GET_ROWS + SET_ROWS + SSM_CONV(tree) + UNARY(silu) (the same for a tree verify)
     GGML_METAL_FUSION_SHEXP_GATE,      // MUL_MAT(f32 [K, 1]) + UNARY(sigmoid) + MUL + ADD (a gated shared expert added to the MoE output)
     GGML_METAL_FUSION_HC_MIX,          // MUL_MAT + HC_PRE_MM (the mixer down projection in K slices, added up by the tail)
+    GGML_METAL_FUSION_GLU_MUL_MAT,     // GLU(swiglu, one [gate | up] tensor) + MUL_MAT (silu(gate)*up made in the mat-mul's loads)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

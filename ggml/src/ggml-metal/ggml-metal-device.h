@@ -154,6 +154,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_split  (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsplit);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_glu    (ggml_metal_library_t lib, const struct ggml_tensor * op);
+
+// whether a few-row MMA mat-mul can take SWIGLU of its src1 in its loads (GGML_METAL_FUSION_GLU_MUL_MAT)
+bool ggml_metal_op_mul_mat_mma_glu_ok(const struct ggml_tensor * op, int gpu_family);
 
 // K slices of a few-row MMA mat-mul (1: none) and the bytes of their partial sums after dst
 int    ggml_metal_op_mul_mat_mma_nsplit      (const struct ggml_tensor * op, int gpu_family);

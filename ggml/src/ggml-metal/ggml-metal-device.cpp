@@ -1311,7 +1311,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
 }
 
 static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_impl(
-        ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool id, int nsplit = 1) {
+        ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool id, int nsplit = 1, bool glu = false) {
     char base[256];
     char name[256];
 
@@ -1332,7 +1332,7 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
     const int ne00 = kind != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
 
     snprintf(base, 256, "kernel_mul_mv_mma_%s%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), gen, ggml_type_name(tsrc1), nt, rt);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_id=%d_ns=%d", base, nsg, ne12, r2, r3, ne00, add, id, nsplit);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_id=%d_ns=%d_glu=%d", base, nsg, ne12, r2, r3, ne00, add, id, nsplit, glu);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1346,6 +1346,7 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
         ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_MMA + 5);
         ggml_metal_cv_set_bool (cv, id,             FC_MUL_MV_MMA + 6);
         ggml_metal_cv_set_int16(cv, (int16_t) nsplit, FC_MUL_MV_MMA + 7);
+        ggml_metal_cv_set_bool (cv, glu,            FC_MUL_MV_MMA + 8);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1417,6 +1418,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_split
     while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
         tiling.nsg /= 2;
         pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, tiling.nsg, tiling.nt, tiling.rt, false, false, nsplit);
+    }
+
+    return pipeline;
+}
+
+// SWIGLU + few-row MMA mat-mul in one kernel: the per-block q8_0 kernel makes silu(gate)*up of src1 as it loads it
+bool ggml_metal_op_mul_mat_mma_glu_ok(const ggml_tensor * op, int gpu_family) {
+    const ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op, gpu_family);
+
+    return op->src[0]->type == GGML_TYPE_Q8_0 && ggml_metal_mul_mv_mma_kind_on(gpu_family, op, tiling.rt) == GGML_METAL_MMA_KIND_BLK;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_glu(ggml_metal_library_t lib, const ggml_tensor * op) {
+    ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op, ggml_metal_library_gpu_family(lib));
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, tiling.nsg, tiling.nt, tiling.rt, false, false, 1, true);
+    while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
+        tiling.nsg /= 2;
+        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_impl(lib, op, tiling.nsg, tiling.nt, tiling.rt, false, false, 1, true);
     }
 
     return pipeline;

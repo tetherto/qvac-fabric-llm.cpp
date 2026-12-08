@@ -653,6 +653,41 @@ static bool ggml_metal_fusion_check_hc_mix(
     return mode != GGML_METAL_FUSION_FULL || (!ggml_metal_fusion_overlap(down, xd) && !ggml_metal_fusion_overlap(down, w));
 }
 
+// GLU(swiglu) + MUL_MAT: a mat-mul of silu(gate)*up of one [gate | up] tensor (qwen4exp's shared expert: its merged
+// gate/up projection, then the down projection). The few-row MMA kernel reads the [gate | up] rows and makes the
+// product in its loads; the GLU must have no other reader. The encoder falls back to the GLU alone when the mat-mul
+// does not run on the per-block q8_0 kernel (ggml_metal_op_mul_mat_mma_glu_ok)
+static bool ggml_metal_fusion_check_glu_mul_mat(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    const ggml_tensor * glu = nodes[0];
+    const ggml_tensor * mm  = nodes[1];
+    const ggml_tensor * x   = glu->src[0];
+
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] != nullptr || ggml_get_op_params_i32(glu, 1) != 0 ||
+        x->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != 2*glu->ne[0] ||
+        x->ne[2] != 1 || x->ne[3] != 1 || x->nb[1] % 16 != 0 || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
+    if (mm->src[1] != glu || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->type != GGML_TYPE_F32 || mm->src[0]->ne[0] != glu->ne[0]) {
+        return false;
+    }
+
+    const int outputs[1] = { node_idxs[idx + 1] };
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), outputs, 1)) {
+        return false;
+    }
+
+    // the row count picks the kernel, so the graph optimizer packs the pattern at any ubatch size and only the fusion
+    // itself needs the few-row mat-mul
+    return mode != GGML_METAL_FUSION_FULL || (ggml_metal_op_mul_mat_use_mma(mm) && !ggml_metal_fusion_overlap(mm, x));
+}
+
 // CONCAT + CPY + SSM_CONV + ADD + SCALE: the decode conv step of the Inkling short convs, scale*(x + conv(window)) with x
 // the new column; the ADD operand must be the tensor x is read from, so the kernel loads x once
 static bool ggml_metal_fusion_same_root_data(const ggml_tensor * a, const ggml_tensor * b) {
@@ -2559,6 +2594,7 @@ static const std::vector<ggml_op> ops_ssm_conv_verify_nv = {
 // the view is the silu input (the down rows of the scaled output), the reshape the gates as [n_embd, hc, n_t]
 static const std::vector<ggml_op> ops_hc_pre_mm = {
     GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+static const std::vector<ggml_op> ops_glu_mul_mat = { GGML_OP_GLU, GGML_OP_MUL_MAT };
 // the down projection of the mixer, then ops_hc_pre_mm
 static const std::vector<ggml_op> ops_hc_mix = {
     GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
@@ -3435,6 +3471,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_VERIFY, ops_ssm_conv_verify_nv, {1}, true, ggml_metal_fusion_check_ssm_conv_verify },
     { GGML_METAL_FUSION_HC_PRE_MM,       ops_hc_pre_mm,          {0}, true, ggml_metal_fusion_check_hc_pre_mm },
     { GGML_METAL_FUSION_HC_MIX,          ops_hc_mix,             {1}, true, ggml_metal_fusion_check_hc_mix },
+    { GGML_METAL_FUSION_GLU_MUL_MAT,     ops_glu_mul_mat,        {},  true, ggml_metal_fusion_check_glu_mul_mat },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, ops_ssm_conv_verify_tree,    {2}, true, ggml_metal_fusion_check_ssm_conv_verify_tree },
     { GGML_METAL_FUSION_SSM_CONV_VERIFY_TREE, ops_ssm_conv_verify_tree_nv, {2}, true, ggml_metal_fusion_check_ssm_conv_verify_tree },
 
@@ -3982,12 +4019,11 @@ void ggml_metal_fusion_add_alloc_deps(
             if (best->id == GGML_METAL_FUSION_GDN_GATES) {
                 continue;
             }
-            i += best_raw - 1;
-            // the MUL that ends MUL_MAT_ID + MUL or UNARY + MUL can also head MOE_REDUCE or SNAKE:
+            // the last node of a match can head another pattern, which fires when this one's check fails: the MUL of
+            // MUL_MAT_ID + MUL, UNARY + MUL or RMS_NORM + MUL heads MOE_REDUCE or SNAKE (muse-spark's post-expert norm
+            // weighs the experts in the MUL of an RMS_NORM + MUL), the mat-mul of GLU + MUL_MAT heads MUL_MAT + ADD.
             // rescan it so both get their deps
-            if (best->id == GGML_METAL_FUSION_MUL_MV_ID_MUL || best->id == GGML_METAL_FUSION_UNARY_MUL) {
-                i--;
-            }
+            i += best_raw - 2;
         }
     }
 }
