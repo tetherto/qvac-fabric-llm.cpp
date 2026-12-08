@@ -63,6 +63,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_DEPTH_MIX,       // [RMS_NORM] [CONCAT] [REPEAT] MUL_MAT + SOFT_MAX + CONT + MUL_MAT [+ CONT] (Inkling 2's depth mix)
     GGML_METAL_FUSION_LOOP_CTRL,       // CONCAT + RMS_NORM + MUL_MAT x 3 + UNARY(tanh) x 2 + MUL x 2 + SUB + ADD (Inkling 2 loop controller)
     GGML_METAL_FUSION_HC_POST_GATE,    // UNARY(sigmoid) + SCALE + DSV4_HC_POST (the scatter weights activated in the combine)
+    GGML_METAL_FUSION_HC_POST_NORM,    // HC_POST_GATE + RMS_NORM + MUL: the combine and the next mixer's norm in one kernel
     GGML_METAL_FUSION_SSM_CONV_VERIFY, // CONCAT + SET_ROWS + SSM_CONV + UNARY(silu) (the conv of a verify batch with its rollback slot writes)
     GGML_METAL_FUSION_HC_PRE_MM,       // SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (the up projection of a hyper-connection mixer)
     GGML_METAL_FUSION_DFLASH2_CONV,    // REPEAT + ADD + (MUL, PAD + MUL) + ADD (the DFlash2 drafter's dynamic short conv, kernel 2)

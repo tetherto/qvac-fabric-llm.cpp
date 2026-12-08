@@ -6217,9 +6217,13 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    identity;
     const bool    gated;
     const bool    strided;
+    const bool    norm; // the next mixer's grouped norm reads the combine (qwen4exp): rms_norm(out)*w, added to out
 
-    // the Metal fusion of the sigmoid and the scale into the combine (GGML_METAL_FUSION_HC_POST_GATE)
-    static constexpr const char * fusion_label = "UNARY+SCALE+DSV4_HC_POST";
+    // the Metal fusion of the sigmoid and the scale into the combine (GGML_METAL_FUSION_HC_POST_GATE), and with norm of
+    // the next mixer's norm too (GGML_METAL_FUSION_HC_POST_NORM)
+    const char * fusion_label() const {
+        return norm ? "UNARY+SCALE+DSV4_HC_POST+RMS_NORM+MUL" : "UNARY+SCALE+DSV4_HC_POST";
+    }
 
     mutable bool has_fusion_label = false;
 
@@ -6229,7 +6233,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, strided);
+        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, strided) + (norm ? ",norm=1" : "");
     }
 
     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain; strided: the raw post
@@ -6237,15 +6241,16 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     bool run_whole_graph() override { return gated; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        const int64_t count = backend_fusion_label_count(backend, fusion_label());
         has_fusion_label = count >= 0;
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion() override { return has_fusion_label && gated; }
+    bool expect_fusion() override { return has_fusion_label && gated && (!norm || identity); }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool strided = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), strided(strided) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool strided = false,
+            bool norm = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), strided(strided), norm(norm) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -6273,6 +6278,14 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 
         out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
         ggml_set_name(out, "out");
+
+        if (norm) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_set_name(w, "w_norm");
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), w);
+            out = ggml_add(ctx, out, xn);
+            ggml_set_name(out, "out_norm");
+        }
         return out;
     }
 };
@@ -19605,6 +19618,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
+    // the combine and the next mixer's norm (GGML_METAL_FUSION_HC_POST_NORM): qwen4exp's 2048-wide streams at verify sizes
+    for (int64_t nt : { 1, 8, 32 }) {
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, true, true, true));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 3, true, true, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
@@ -22088,7 +22107,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1152, 256, 1024, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  512, 384, 1024, {2, 3}, {1, 1}));
     }
-
     // MMQ quantizes a shared src1 once per Q8_1 layout (Q8_0, Q6_K: D4; Q4_K: DS4); 96 rows take the bounds-checked kernel
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {256, 96, 512}));
     test_cases.emplace_back(new test_mul_mat_shared_src1({GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}, {256, 128, 512}, 200));

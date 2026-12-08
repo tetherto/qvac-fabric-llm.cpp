@@ -1119,6 +1119,69 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     }
 }
 
+// DSV4_HC_POST with identity comb and activated post weights, followed by the RMS_NORM + MUL of the next mixer (see
+// GGML_METAL_FUSION_HC_POST_NORM): threadgroup (stream ih, token it) writes its combine row d = x*post + residual and the
+// normed row d*rsqrt(mean(d^2) + eps)*w, each thread keeping 8 values of the row
+kernel void kernel_dsv4_hc_post_norm_f32(
+        constant ggml_metal_kargs_dsv4_hc_post & args,
+        constant ggml_metal_kargs_hc_post_norm & nargs,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        device const char * w,
+        device       char * xn,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr short NV = 8;
+
+    const int ih  = tgpig.x;
+    const int it  = tgpig.y;
+    const int nth = ntg.x;
+
+    const float pw = dsv4_hc_post_weight(args, *(device const float *) (post + ih*args.nb_p0 + it*args.nb_p1));
+
+    float v[NV];
+    float sumsq = 0.0f;
+    FOR_UNROLL (short j = 0; j < NV; ++j) {
+        const int i0 = tiitg + j*nth;
+        v[j] = 0.0f;
+        if (i0 < args.n_embd) {
+            const float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+            const float rv = *(device const float *) (residual + i0*args.nb_r0 + ih*args.nb_r1 + it*args.nb_r2);
+            const float d  = xv*pw + rv;
+            *(device float *) (dst + i0*args.nb_d0 + ih*args.nb_d1 + it*args.nb_d2) = d;
+            v[j]   = d;
+            sumsq += d*d;
+        }
+    }
+
+    sumsq = simd_sum(sumsq);
+    if (tiisg == 0) {
+        shmem[sgitg] = sumsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot = 0.0f;
+    for (short i = 0; i < nth/32; ++i) {
+        tot += shmem[i];
+    }
+
+    const float scale = 1.0f/sqrt(tot/args.n_embd + nargs.eps);
+
+    FOR_UNROLL (short j = 0; j < NV; ++j) {
+        const int i0 = tiitg + j*nth;
+        if (i0 < args.n_embd) {
+            const float g = *(device const float *) (w + i0*sizeof(float) + ih*nargs.nb_w1);
+            *(device float *) (xn + i0*nargs.nb_n0 + ih*nargs.nb_n1 + it*nargs.nb_n2) = v[j]*scale*g;
+        }
+    }
+}
+
 kernel void kernel_dsv4_hc_post_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
