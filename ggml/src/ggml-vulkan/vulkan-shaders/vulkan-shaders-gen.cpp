@@ -751,7 +751,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
     if (coopmat && fp16 && !f16acc && (matmul_id_type == MatMulIdType::NONE || matmul_id_type == MatMulIdType::SUBGROUP)) {
         // type, LOAD_VEC_A
         const std::vector<std::pair<std::string, std::string>> dense_types = {{"q4_k", "4"}, {"q5_k", "4"}, {"q6_k", "8"}, {"iq4_xs", "8"}};
-        const std::vector<std::pair<std::string, std::string>> mmid_types = {{"nvfp4", "16"}, {"q8_0", "8"}, {"q4_k", "4"}};
+        const std::vector<std::pair<std::string, std::string>> mmid_types = {{"nvfp4", "16"}, {"q8_0", "8"}, {"q4_k", "4"}, {"q5_k", "4"}, {"q6_k", "8"}};
         for (const auto & [t, lva] : matmul_id_type == MatMulIdType::NONE ? dense_types : mmid_types) {
             const std::map<std::string, std::string> float_type_dict = {
                 {"FLOAT_TYPE",   FLOAT_TYPE(1, t)},

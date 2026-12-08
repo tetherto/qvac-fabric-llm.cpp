@@ -19,6 +19,9 @@
 #include "ggml-cpp.h"
 #include "ggml.h"
 
+#define GGML_COMMON_DECL_CPP
+#include "../ggml/src/ggml-common.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -11768,6 +11771,171 @@ struct test_mmid_q4_k_wide : public Base {
     bool expect_no_fusion() override { return has_counter && supported && !takes_wide(); }
 };
 
+template <typename Base, bool GateUp>
+struct test_mmid_k_gate_up : public Base {
+    backend_dispatch_counter gate_up {"ggml_backend_vk_mmid_prefetch_k_gate_up_count"};
+
+    using Base::Base;
+
+    std::string vars() override { return Base::vars() + ",k_gate_up=" + (GateUp ? "1" : "0"); }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        gate_up.sample(backend);
+        return Base::begin_fusion_check(backend);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        const auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmid_prefetch_supported");
+        const bool supported = support != nullptr && support(backend);
+        if (supported && gate_up.read == nullptr) {
+            return "missing K-quant gate/up tile counter";
+        }
+        const bool ran = gate_up.read != nullptr && gate_up.read(backend) > gate_up.before;
+        if (ran != (GateUp && supported)) {
+            return ran ? "K-quant gate/up override ran unexpectedly" : "K-quant gate/up override did not run";
+        }
+        return Base::check_outputs(backend);
+    }
+};
+
+struct test_mmid_k_high_rows : public test_mul_mat_id {
+    const bool high_slot;
+    backend_dispatch_counter high_rows {"ggml_backend_vk_mmid_prefetch_k_high_rows_count"};
+
+    test_mmid_k_high_rows(ggml_type type, int experts, int used, bool broadcast, int64_t m, int64_t n, int64_t k,
+                         mmid_prefetch_check route, bool high_slot)
+        : test_mul_mat_id(type, GGML_TYPE_F32, experts, used, broadcast, m, n, k), high_slot(high_slot) {
+        prefetch_check = route;
+    }
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",k_high_slot1=" + (high_slot ? "1" : "0"); }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        high_rows.sample(backend);
+        return test_mul_mat_id::begin_fusion_check(backend);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (prefetch_supported && !high_rows.read) {
+            return "missing K-quant high-row tile counter";
+        }
+        const bool ran = high_rows.read && high_rows.read(backend) > high_rows.before;
+        if (ran != (high_slot && prefetch_supported)) {
+            return ran ? "K-quant high-row override ran unexpectedly" : "K-quant high-row override did not run";
+        }
+        return test_mul_mat_id::check_outputs(backend);
+    }
+};
+
+struct test_mul_mat_id_k_decode : public test_mul_mat_id {
+    static constexpr int64_t weight_rows = 128, experts = 2, blocks_per_row = 2, probes_per_group = 2;
+    static constexpr float activation = 127.0f; // exact in f16 and in the CPU's Q8_K dot-product input
+
+    static int64_t group_size(ggml_type type) { return type == GGML_TYPE_Q5_K ? 32 : 16; }
+
+    explicit test_mul_mat_id_k_decode(ggml_type type)
+        : test_mul_mat_id(type, GGML_TYPE_F32, experts, 1, false, weight_rows,
+                experts * blocks_per_row * QK_K / group_size(type) * probes_per_group, blocks_per_row * QK_K) {
+        prefetch_check = mmid_prefetch_check::taken;
+    }
+
+    // the routes round f32 a few ulp apart from the CPU dot product; a one-group scale error moves an output by >= 1
+    static constexpr double max_rel_err = 4.0 * FLT_EPSILON;
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",exact_decode=1"; }
+    double max_nmse_err() override { return max_rel_err; }
+    double err(const float * a, const float * b, size_t n) override {
+        double worst = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double rel = std::fabs((double) a[i] - b[i]) / std::max(1.0, std::fabs((double) b[i]));
+            if (!(rel <= worst)) {
+                worst = std::isnan(rel) ? INFINITY : rel;
+            }
+        }
+        return worst;
+    }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return false;
+        }
+        const auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmid_prefetch_supported");
+        return support == nullptr || !support(backend);
+    }
+
+    template <size_t N>
+    static void fill_codes(uint8_t (&codes)[N], size_t seed) {
+        for (size_t i = 0; i < N; ++i) {
+            codes[i] = uint8_t(29 * i + 7 * seed);
+        }
+    }
+
+    static void fill_block(block_q5_K & block, size_t seed) {
+        constexpr std::array<uint8_t, 8> scales = {17, 26, 35, 44, 54, 31, 45, 62};
+        constexpr std::array<uint8_t, 8> mins   = {63, 56, 49, 42, 35, 28, 21, 14};
+        block.data.data.d    = ggml_fp32_to_fp16(1.0f / 64);
+        block.data.data.dmin = ggml_fp32_to_fp16(1.0f / 32);
+        for (size_t i = 0; i < scales.size() / 2; ++i) {
+            const size_t lo = (i + seed) % scales.size();
+            const size_t hi = (i + scales.size() / 2 + seed) % scales.size();
+            block.scales[i]     = scales[lo] | ((scales[hi] >> 4) << 6);
+            block.scales[i + 4] = mins[lo]   | ((mins[hi]   >> 4) << 6);
+            block.scales[i + 8] = (scales[hi] & 0xf) | ((mins[hi] & 0xf) << 4);
+        }
+        fill_codes(block.qs, seed);
+        fill_codes(block.qh, seed + 1);
+    }
+
+    static void fill_block(block_q6_K & block, size_t seed) {
+        block.d = ggml_fp32_to_fp16(1.0f / 64);
+        constexpr size_t groups = QK_K / 16;
+        for (size_t i = 0; i < groups; ++i) {
+            const int group = (i + seed) % groups;
+            block.scales[i] = (group % 2 == 0 ? 1 : -1) * (48 + group);
+        }
+        fill_codes(block.ql, seed);
+        fill_codes(block.qh, seed + 1);
+    }
+
+    template <typename Block>
+    static void init_weights(ggml_tensor * a) {
+        std::vector<Block> blocks(ggml_nelements(a) / QK_K);
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            fill_block(blocks[i], i + i / (blocks_per_row * weight_rows));
+        }
+        ggml_backend_tensor_set(a, blocks.data(), 0, blocks.size() * sizeof(Block));
+    }
+
+    void init_probes(ggml_tensor * ids, ggml_tensor * b) const {
+        const int64_t group_k = group_size(type_a);
+        const int64_t probes_per_expert = k / group_k * probes_per_group;
+        std::vector<int32_t> expert_ids(ggml_nelements(ids));
+        std::vector<float> columns(n * k);
+        for (int64_t t = 0; t < n; ++t) {
+            const int64_t probe = t % probes_per_expert;
+            const int64_t group = probe / probes_per_group;
+            const int64_t offset = probe % probes_per_group == 0 ? 0 : group_k - 1;
+            expert_ids[t * ids->ne[0]] = t / probes_per_expert;
+            columns[t * k + group * group_k + offset] = activation;
+        }
+        ggml_backend_tensor_set(ids, expert_ids.data(), 0, ggml_nbytes(ids));
+        ggml_backend_tensor_set(b, columns.data(), 0, ggml_nbytes(b));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_get_tensor(ctx, "as");
+        if (type_a == GGML_TYPE_Q5_K) {
+            init_weights<block_q5_K>(a);
+        } else {
+            init_weights<block_q6_K>(a);
+        }
+        init_probes(ggml_get_tensor(ctx, "ids"), ggml_get_tensor(ctx, "b"));
+        for (ggml_tensor * sentinel : sentinels) {
+            init_tensor_uniform(sentinel);
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -22295,16 +22463,54 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 1000, 2240), taken));
         test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 4, false, 2304, 512, 1152, 2432), taken));
     }
-    // Q4_K register prefetch up to 64 rows per expert: Qwen4-35B-A3B gate/up (broadcast B) and router-weighted down at a
-    // prompt tail and a full ubatch, a skewed load, the 64-row tile; 65 rows and experts of 960 rows stay on int8 MMQ
+    // Qwen4-35B-A3B Q4_K gate/up (broadcast B), router-weighted down, a skewed load and the slot-1 crossover.
     for (int n : {100, 512}) {
         test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, true, 512, n, 2048), taken));
         test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id_fusion(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512, 1, true), taken));
     }
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id_skewed(GGML_TYPE_Q4_K, 16, 512, 64, 2048), taken));
     test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 512, 2048), taken));
-    test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 520, 2048),
-                                                mmid_prefetch_check::not_taken));
+    test_cases.emplace_back(with_prefetch_check(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, false, 1792, 520, 2048), taken));
+    // Qwen4 gate/up (broadcast B), router-weighted down, and a ragged expert count.
+    constexpr int qwen4_experts = 256, qwen4_top_k = 8;
+    constexpr int qwen4_expert_width = 512, qwen4_hidden_width = 2048;
+    for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int n : {100, 512}) {
+            test_cases.emplace_back(with_prefetch_check(new test_mmid_k_gate_up<test_mul_mat_id, true>(type_a, GGML_TYPE_F32,
+                    qwen4_experts, qwen4_top_k, true, qwen4_expert_width, n, qwen4_hidden_width), taken));
+            test_cases.emplace_back(with_prefetch_check(new test_mmid_k_gate_up<test_mul_mat_id_fusion, false>(type_a, GGML_TYPE_F32,
+                    qwen4_experts, qwen4_top_k, false, qwen4_hidden_width, n, qwen4_expert_width, 1, true), taken));
+        }
+        test_cases.emplace_back(with_prefetch_check(new test_mmid_k_gate_up<test_mul_mat_id, true>(type_a, GGML_TYPE_F32,
+                qwen4_experts - 1, qwen4_top_k, true, qwen4_expert_width, 512, qwen4_hidden_width), taken));
+
+        // The 64-row tile with strided experts and an odd number of quant blocks per K row.
+        constexpr int experts = 17, m = 128, k = 768;
+        test_cases.emplace_back(with_prefetch_check(new test_mmid_k_gate_up<test_mul_mat_id, true>(type_a, GGML_TYPE_F32,
+                experts, qwen4_top_k, false, m, 100, k, m + 1), taken));
+        test_cases.emplace_back(with_prefetch_check(new test_mmid_k_gate_up<test_mul_mat_id, false>(type_a, GGML_TYPE_F32,
+                experts, qwen4_top_k, false, m + 1, 100, k), mmid_prefetch_check::not_taken));
+        test_cases.emplace_back(with_prefetch_check(new test_mmid_k_gate_up<test_mul_mat_id, false>(type_a, GGML_TYPE_F32,
+                experts, qwen4_top_k, false, m, 137, k), taken));
+        test_cases.emplace_back(new test_mmid_k_gate_up<test_mul_mat_id_k_decode, true>(type_a));
+    }
+    {
+        constexpr int experts = 16, used = 4, tokens_per_mean_row = experts / used;
+        constexpr int64_t gate_m = 128, k = 256, down_m = 384;
+        constexpr int legacy_rows = 64, first_high_rows = 65, last_high_rows = 128, fallback_rows = 129;
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mmid_k_high_rows(type_a, experts, used, true, gate_m,
+                    legacy_rows * tokens_per_mean_row, k, taken, false));
+            for (int rows : {first_high_rows, last_high_rows}) {
+                test_cases.emplace_back(new test_mmid_k_high_rows(type_a, experts, used, true, gate_m,
+                        rows * tokens_per_mean_row, k, taken, true));
+            }
+            test_cases.emplace_back(new test_mmid_k_high_rows(type_a, experts, used, false, down_m,
+                    last_high_rows * tokens_per_mean_row, k, taken, true));
+            test_cases.emplace_back(new test_mmid_k_high_rows(type_a, experts, used, true, gate_m,
+                    fallback_rows * tokens_per_mean_row, k, mmid_prefetch_check::not_taken, false));
+        }
+    }
     // the 128x32 Q4_K tile: Qwen4-35B-A3B gate/up from 4 to 33 rows per expert with a ragged tail, its down (K < M), a
     // skewed load and other expert heights
     for (int n : {100, 352, 384, 512, 1000, 1024, 1032}) {

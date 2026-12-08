@@ -2574,8 +2574,12 @@ static bool ggml_vk_mmid_prefetch_enabled(const vk_device & device) {
     return on && ggml_vk_is_radv_gfx11(device) && device->coopmat_support && !device->coopmat2;
 }
 
+static bool ggml_vk_mmid_prefetch_k_quant(ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+}
+
 static bool ggml_vk_mmid_prefetch_type(ggml_type type) {
-    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K;
+    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0 || ggml_vk_mmid_prefetch_k_quant(type);
 }
 
 // The GFX11 wave and workgroup layout of the dense Q8_0 register-B tile (mul_mm_q8_0_wmma.comp).
@@ -4291,6 +4295,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const std::vector<vk_tile_config> tc_mmid_pf_q4_k = { tile_q4_k, tile_64, tile_q4_k_wide };
             create_mm_pipelines({GGML_TYPE_Q4_K, GGML_TYPE_F16, true, false, false, true}, tc_mmid_pf_q4_k, "matmul_id_subgroup_q4_k_f16_pf",
                                 matmul_id_subgroup_q4_k_f16_pf_cm1_len, matmul_id_subgroup_q4_k_f16_pf_cm1_data,
+                                sizeof(vk_mat_mat_id_push_constants), mul_mat_id_mmq_cm1_param_count, cm1_spec, false, true, 0, true, true);
+            create_mm_pipelines({GGML_TYPE_Q5_K, GGML_TYPE_F16, true, false, false, true}, tc_mmid_pf_q4_k, "matmul_id_subgroup_q5_k_f16_pf",
+                                matmul_id_subgroup_q5_k_f16_pf_cm1_len, matmul_id_subgroup_q5_k_f16_pf_cm1_data,
+                                sizeof(vk_mat_mat_id_push_constants), mul_mat_id_mmq_cm1_param_count, cm1_spec, false, true, 0, true, true);
+            create_mm_pipelines({GGML_TYPE_Q6_K, GGML_TYPE_F16, true, false, false, true}, tc_mmid_pf_q4_k, "matmul_id_subgroup_q6_k_f16_pf",
+                                matmul_id_subgroup_q6_k_f16_pf_cm1_len, matmul_id_subgroup_q6_k_f16_pf_cm1_data,
                                 sizeof(vk_mat_mat_id_push_constants), mul_mat_id_mmq_cm1_param_count, cm1_spec, false, true, 0, true, true);
         }
     } else
@@ -8885,14 +8895,19 @@ static constexpr uint64_t mmid_prefetch_min_k = 1152;
 static constexpr uint64_t mmid_prefetch_max_k = 2304;
 static constexpr uint32_t mmid_prefetch_min_rows_per_expert = 32;
 static constexpr uint32_t mmid_prefetch_max_rows_per_expert = 128;
-// Q4_K beat int8 MMQ at every measured mean width from 1 to 64 rows per expert (gfx1151, 0.72-0.93x at m 512-2048, k 512-2048)
-static constexpr uint32_t mmid_prefetch_q4_k_max_rows_per_expert = 64;
-// the Q4_K tiles decode scales for whole tile rows without an M bound, so experts need whole rows of the 128-row tile
-static constexpr uint32_t mmid_prefetch_q4_k_row_align = 128;
+// K-quant prefetch beat int8 MMQ at every measured width up to 128 rows per expert on gfx1151.
+static constexpr uint32_t mmid_prefetch_k_max_rows_per_expert = 128;
+static constexpr uint64_t mmid_prefetch_max_weight_offset = std::numeric_limits<uint32_t>::max();
+// The K-quant scale caches read entire M tiles without a bounds check.
+static constexpr uint32_t mmid_prefetch_k_row_align = 128;
 // gate/up-shaped Q4_K experts (K > M) averaging 12-32 rows run the 128x32 tile; 8 rows gained nothing, 4 rows and the
 // K < M down GEMMs ran slower on it (gfx1151 Qwen4-35B-A3B in-model)
 static constexpr size_t mmid_prefetch_q4_k_wide_slot = 2;
 static constexpr uint32_t mmid_prefetch_q4_k_wide_min_rows = 12, mmid_prefetch_q4_k_wide_max_rows = 32;
+// Q5_K/Q6_K gate/up: slot 1 took 0.73-0.95x the int8 MMQ time at 4-64 rows/expert on gfx1151; the wide tile lost to slot 1.
+static constexpr size_t mmid_prefetch_k_64_row_slot = 1;
+// At 128 rows/expert on gfx1151, slot 1 took 0.80-0.96x int8 MMQ time for Q4_K/Q5_K/Q6_K gate/up and down.
+static constexpr uint32_t mmid_prefetch_k_high_rows_threshold = 64;
 
 static bool ggml_vk_mmid_prefetch_shape(const ggml_tensor * src0, const ggml_tensor * ids) {
     const uint32_t rows = ggml_vk_mul_mat_id_rows_per_expert(src0->ne[2], ids->ne[0], ids->ne[1]);
@@ -8911,6 +8926,24 @@ static bool ggml_vk_mmid_prefetch_q4_k_wide(const ggml_tensor * src0, uint32_t r
            rows >= mmid_prefetch_q4_k_wide_min_rows && rows <= mmid_prefetch_q4_k_wide_max_rows;
 }
 
+static bool ggml_vk_mmid_prefetch_k_gate_up(const ggml_tensor * src0) {
+    return (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) && src0->ne[1] < src0->ne[0];
+}
+
+static bool ggml_vk_mmid_prefetch_k_high_rows(ggml_type type, uint32_t rows) {
+    return rows > mmid_prefetch_k_high_rows_threshold && ggml_vk_mmid_prefetch_k_quant(type);
+}
+
+static constexpr bool ggml_vk_mmid_prefetch_weights_fit(uint64_t bytes, uint64_t expert_elements) {
+    return bytes <= mmid_prefetch_max_weight_offset && expert_elements <= mmid_prefetch_max_weight_offset;
+}
+
+// Q6_K [8192, 4096, experts]: 156 experts fit; the next expert crosses 4 GiB.
+static_assert(ggml_vk_mmid_prefetch_weights_fit(156 * (8192ull * 4096 / 256) * 210, 8192ull * 4096));
+static_assert(!ggml_vk_mmid_prefetch_weights_fit(157 * (8192ull * 4096 / 256) * 210, 8192ull * 4096));
+// Q4_K [8192, 524288, 1]: the packed bytes fit, but the expert element stride does not.
+static_assert(!ggml_vk_mmid_prefetch_weights_fit((8192ull * 524288 / 256) * 144, 8192ull * 524288));
+
 // MoE expert GEMMs that run on the register-prefetch f16 coopmat matmul instead of int8 MMQ. Only GEMMs that would quantize
 // B to q8_1 move, so GGML_VK_MMID_PREFETCH=0 restores int8 MMQ. The dispatch and the MUL epilogue fusion both ask here.
 static bool ggml_vk_mmid_prefetch_route(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -8920,9 +8953,14 @@ static bool ggml_vk_mmid_prefetch_route(const ggml_backend_vk_context * ctx, con
         !ggml_vk_get_mmid_prefetch_pipeline_map(ctx->device, src0->type)) {
         return false;
     }
-    if (src0->type == GGML_TYPE_Q4_K) {
+    // Shader offsets are uint, including the per-expert stride and in-expert row offset before division by LOAD_VEC_A.
+    const uint64_t expert_elements = src0->nb[2] / ggml_type_size(src0->type) * uint64_t(ggml_blck_size(src0->type));
+    if (!ggml_vk_mmid_prefetch_weights_fit(ggml_nbytes(src0), std::max(expert_elements, uint64_t(src0->ne[0]) * src0->ne[1]))) {
+        return false;
+    }
+    if (ggml_vk_mmid_prefetch_k_quant(src0->type)) {
         const uint32_t rows = ggml_vk_mul_mat_id_rows_per_expert(src0->ne[2], ids->ne[0], ids->ne[1]);
-        return src0->ne[1] % mmid_prefetch_q4_k_row_align == 0 && rows <= mmid_prefetch_q4_k_max_rows_per_expert;
+        return src0->ne[1] % mmid_prefetch_k_row_align == 0 && rows <= mmid_prefetch_k_max_rows_per_expert;
     }
     return ggml_vk_mmid_prefetch_shape(src0, ids);
 }
@@ -11682,11 +11720,21 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n, true));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n, aligned, true);
-    if (mmid_prefetch && ggml_vk_mmid_prefetch_q4_k_wide(src0, tile_n)) {
+    vk_pipeline pipeline;
+    if (mmid_prefetch && ggml_vk_mmid_prefetch_k_high_rows(src0->type, tile_n)) {
+        const vk_matmul_pipeline_pair & high_rows = (*mmp_map)[mmid_prefetch_k_64_row_slot];
+        pipeline = aligned && high_rows.aligned ? high_rows.aligned : high_rows.unaligned;
+        ctx->mmid_prefetch_k_high_rows_count.fetch_add(1, std::memory_order_relaxed);
+    } else if (mmid_prefetch && ggml_vk_mmid_prefetch_q4_k_wide(src0, tile_n)) {
         const vk_matmul_pipeline_pair & wide = (*mmp_map)[mmid_prefetch_q4_k_wide_slot];
         pipeline = aligned && wide.aligned ? wide.aligned : wide.unaligned;
         ctx->mmid_prefetch_q4_k_wide_count.fetch_add(1, std::memory_order_relaxed);
+    } else if (mmid_prefetch && ggml_vk_mmid_prefetch_k_gate_up(src0)) {
+        const vk_matmul_pipeline_pair & gate_up = (*mmp_map)[mmid_prefetch_k_64_row_slot];
+        pipeline = aligned && gate_up.aligned ? gate_up.aligned : gate_up.unaligned;
+        ctx->mmid_prefetch_k_gate_up_count.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n, aligned, true);
     }
     ggml_vk_log_mmid_pipeline(pipeline, ne01, ne10, tile_n, scale != nullptr);
     if (mmid_prefetch) {
@@ -27439,7 +27487,17 @@ static uint64_t ggml_backend_vk_mmid_prefetch_q4_k_wide_count(ggml_backend_t bac
     return ((ggml_backend_vk_context *) backend->context)->mmid_prefetch_q4_k_wide_count.load(std::memory_order_relaxed);
 }
 
-// the device has the register-prefetch MUL_MAT_ID pipelines of every type the route takes
+static uint64_t ggml_backend_vk_mmid_prefetch_k_gate_up_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmid_prefetch_k_gate_up_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_mmid_prefetch_k_high_rows_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmid_prefetch_k_high_rows_count.load(std::memory_order_relaxed);
+}
+
+// Support follows the NVFP4 and Q8_0 pipelines; a missing K-quant pipeline fails the route tests instead.
 static bool ggml_backend_vk_mmid_prefetch_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
@@ -27684,6 +27742,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmid_prefetch_q4_k_wide_count") == 0) {
         return (void *) ggml_backend_vk_mmid_prefetch_q4_k_wide_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_prefetch_k_gate_up_count") == 0) {
+        return (void *) ggml_backend_vk_mmid_prefetch_k_gate_up_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmid_prefetch_k_high_rows_count") == 0) {
+        return (void *) ggml_backend_vk_mmid_prefetch_k_high_rows_count;
     }
     if (strcmp(name, "ggml_backend_vk_mmid_prefetch_supported") == 0) {
         return (void *) ggml_backend_vk_mmid_prefetch_supported;

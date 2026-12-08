@@ -257,7 +257,18 @@ shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
 
-#if defined(MM_PREFETCH) && (defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K))
+#if defined(MM_PREFETCH) && defined(MUL_MAT_ID) && (defined(DATA_A_Q5_K) || defined(DATA_A_Q6_K))
+// Cache half a superblock to retain fp32 scale products within the Q4_K LDS budget.
+#define SCACHE_K (QUANT_K / 2)
+#if defined(DATA_A_Q5_K)
+#define SCACHE_GROUPS (SCACHE_K / 32)
+#define SCACHE_T vec2
+shared SCACHE_T scache_dm[BM * SCACHE_GROUPS];
+#else
+#define SCACHE_GROUPS (SCACHE_K / 16)
+shared float scache_dscale[BM * SCACHE_GROUPS];
+#endif
+#elif defined(MM_PREFETCH) && (defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K))
 // (d * scale, -dmin * min) of the 8 sub-blocks of the current superblock for every tile row. f16 pairs keep the 128x128
 // tile at 2 workgroups per CU.
 #define SCACHE_T f16vec2
