@@ -150,6 +150,11 @@ if (CUDAToolkit_FOUND)
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
                             )
+    if (GGML_CUDA_FA AND GGML_CUDA_H3_FLASH_ATTN AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+            AND CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)121[af]?(-real|-virtual)?(;|$)")
+        include(spark-flash/sources.cmake)
+    endif()
+
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 

@@ -210,6 +210,7 @@ option(GGML_CUDA_CUTLASS                    "ggml: build CUTLASS kernels"       
 option(GGML_CUDA_NVRTC_FUSION               "ggml: fuse elementwise ops with NVRTC kernels"   OFF)
 option(GGML_CUDA_NO_PEER_COPY               "ggml: do not use peer to peer copies"            OFF)
 option(GGML_CUDA_NO_VMM                     "ggml: do not try to use CUDA VMM"                OFF)
+option(GGML_CUDA_H3_FLASH_ATTN "ggml: compile MiniMax-H3 FlashAttention for DGX Spark" OFF)
 option(GGML_CUDA_FA                         "ggml: compile ggml FlashAttention CUDA kernels"  ON)
 option(GGML_CUDA_FA_ALL_QUANTS              "ggml: compile all quants for FlashAttention"     OFF)
 set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3" CACHE STRING
