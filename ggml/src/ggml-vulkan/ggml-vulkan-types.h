@@ -908,6 +908,7 @@ struct vk_device_struct {
     bool add_rms_fusion;
     uint32_t partials_binding_alignment;
     uint32_t max_nodes_per_submit;
+    uint32_t first_nodes_per_submit;
 
     bool shader_64b_indexing;
 
@@ -1971,6 +1972,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> loop_ctrl_fusion_count {};
     std::atomic<uint64_t> mmid_mul_mul_fusion_count {};
     std::atomic<uint64_t> mmid_vec_scale_fusion_count {};  // MUL_MAT_ID mat-vecs with their MUL fused
+    std::atomic<uint64_t> ramp_submit_count {};  // submits at a ramped node limit below max_nodes_per_submit
     std::atomic<uint64_t> mmid_prefetch_count {};
     std::atomic<uint64_t> mmid_routed_count {};
     std::atomic<uint64_t> mmid_routed_scale_count {};

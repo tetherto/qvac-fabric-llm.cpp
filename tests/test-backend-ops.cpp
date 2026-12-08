@@ -2914,6 +2914,43 @@ struct test_get_rows_repeat_overwrite : public test_get_rows_repeat {
     }
 };
 
+// a chain of cheap ops longer than a first submit: the Vulkan backend submits its first batches at a ramped node limit
+struct test_submit_ramp : public test_case {
+    const int64_t n_ops;
+    mutable bool has_ramp_counter = false;
+    mutable bool ramp_supported = false;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SUBMIT_RAMP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR1(n_ops);
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        return backend_fusion_count(backend, "ggml_backend_vk_ramp_submit_count", "ggml_backend_vk_ramp_submit_supported",
+                                    has_ramp_counter, ramp_supported);
+    }
+
+    bool expect_fusion() override { return ramp_supported; }
+
+    test_submit_ramp(int64_t n_ops = 96) : n_ops(n_ops) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_set_name(cur, "in");
+        for (int64_t i = 0; i < n_ops; ++i) {
+            cur = ggml_scale(ctx, cur, 1.0f);
+        }
+        ggml_set_name(cur, "out");
+        return cur;
+    }
+};
+
 struct test_get_rows : public test_case {
     const ggml_type type;
     const int n; // cols
@@ -20452,6 +20489,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_get_rows_repeat(67, 16, 4, 33));
     test_cases.emplace_back(new test_get_rows_repeat_overwrite());
+    test_cases.emplace_back(new test_submit_ramp());
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));

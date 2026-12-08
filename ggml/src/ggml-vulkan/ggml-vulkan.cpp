@@ -2396,6 +2396,12 @@ static bool ggml_vk_mmq_packstore_enabled() {
     return on;
 }
 
+// RADV RDNA3: the first submit of a graph goes out after this many nodes, and the limit doubles for the next submits up
+// to max_nodes_per_submit, so the GPU starts before a full batch is recorded
+static constexpr uint32_t VK_FIRST_NODES_PER_SUBMIT = 16;
+// the submits of a graph whose flop and node limits double
+static constexpr uint32_t VK_SUBMIT_RAMP_STEPS = 3;
+
 static constexpr char     kMesaDriverInfoPrefix[]    = "Mesa ";
 static constexpr uint32_t kMesaSharedAvailFixVersion = VK_MAKE_API_VERSION(0, 25, 3, 0);
 
@@ -2481,6 +2487,10 @@ static bool ggml_vk_is_radv_rdna3(const vk_device & device) {
 }
 
 // RDNA4 without VK_EXT_shader_float8 is classified as RDNA3; the device name tells GFX11 apart.
+static bool ggml_vk_submit_ramp_device(const vk_device & device) {
+    return ggml_vk_is_radv_rdna3(device);
+}
+
 static bool ggml_vk_is_radv_gfx11(const vk_device & device) {
     return ggml_vk_is_radv_rdna3(device) && strstr(device->properties.deviceName.data(), "GFX11") != nullptr;
 }
@@ -6507,6 +6517,13 @@ vk_device ggml_vk_get_device(size_t idx) {
         if (GGML_VK_MAX_NODES_PER_SUBMIT != nullptr) {
             uint32_t max_nodes_per_submit = std::stoul(GGML_VK_MAX_NODES_PER_SUBMIT);
             device->max_nodes_per_submit = std::max(max_nodes_per_submit, 1u);
+        }
+        device->first_nodes_per_submit = ggml_vk_submit_ramp_device(device) ?
+            std::min(VK_FIRST_NODES_PER_SUBMIT, device->max_nodes_per_submit) : device->max_nodes_per_submit;
+        const char* GGML_VK_FIRST_NODES_PER_SUBMIT = getenv("GGML_VK_FIRST_NODES_PER_SUBMIT");
+        if (GGML_VK_FIRST_NODES_PER_SUBMIT != nullptr) {
+            const uint32_t first_nodes_per_submit = std::stoul(GGML_VK_FIRST_NODES_PER_SUBMIT);
+            device->first_nodes_per_submit = std::clamp(first_nodes_per_submit, 1u, device->max_nodes_per_submit);
         }
 
         const bool force_disable_f16 = getenv("GGML_VK_DISABLE_F16") != nullptr;
@@ -24040,8 +24057,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // Submit after enough work has accumulated, to overlap CPU cmdbuffer generation with GPU execution.
     // Estimate the amount of compute work using flops, and submit every 200 GFLOP
     // (and scaled down based on total graph flops, so smaller models submit earlier).
-    // Also submit at least every 100 nodes, in case there are workloads without heavy compute.
+    // Also submit at least every 100 nodes, in case there are workloads without heavy compute; the first submits ramp
+    // up to that limit from first_nodes_per_submit.
     uint32_t submitted_nodes = 0;
+    uint32_t nodes_per_submit = ctx->device->first_nodes_per_submit;
     uint32_t submit_count = 0;
     uint64_t batch_flops = 0;
     uint64_t total_flops = 0;
@@ -24083,8 +24102,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         first_node_in_batch = true;
         submitted_nodes = 0;
         batch_flops = 0;
-        if (submit_count < 3) {
+        if (submit_count < VK_SUBMIT_RAMP_STEPS) {
             flops_per_submit *= 2;
+            nodes_per_submit = std::min(nodes_per_submit * 2, ctx->device->max_nodes_per_submit);
         }
         submit_count++;
     };
@@ -24530,7 +24550,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+        const bool ramp_submit = submitted_nodes >= nodes_per_submit && nodes_per_submit < ctx->device->max_nodes_per_submit;
+        bool submit = (submitted_nodes >= nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
@@ -24575,6 +24596,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         if (submit && enqueued) {
+            if (ramp_submit) {
+                ctx->ramp_submit_count.fetch_add(1, std::memory_order_relaxed);
+            }
             submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
         }
         i += ctx->num_additional_fused_ops;
@@ -27629,6 +27653,17 @@ static bool ggml_backend_vk_mmid_routed_takes(ggml_backend_t backend, ggml_type 
     return ggml_vk_mmid_routed_width(ctx->device, type, (uint64_t) n_experts, (uint64_t) slots);
 }
 
+static uint64_t ggml_backend_vk_ramp_submit_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->ramp_submit_count.load(std::memory_order_relaxed);
+}
+
+// whether the device ramps its first submits by default; GGML_VK_FIRST_NODES_PER_SUBMIT may still override the limit
+static bool ggml_backend_vk_ramp_submit_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_submit_ramp_device(((ggml_backend_vk_context *) backend->context)->device);
+}
+
 static uint64_t ggml_backend_vk_mmid_prefetch_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -27904,6 +27939,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmid_routed_takes") == 0) {
         return (void *) ggml_backend_vk_mmid_routed_takes;
+    }
+    if (strcmp(name, "ggml_backend_vk_ramp_submit_count") == 0) {
+        return (void *) ggml_backend_vk_ramp_submit_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_ramp_submit_supported") == 0) {
+        return (void *) ggml_backend_vk_ramp_submit_supported;
     }
     if (strcmp(name, "ggml_backend_vk_mmid_prefetch_count") == 0) {
         return (void *) ggml_backend_vk_mmid_prefetch_count;
