@@ -1667,10 +1667,12 @@ namespace sd::pipeline {
         auto& cache                               = params.cache;
         cache.mode                                = SD_CACHE_DISABLED;
         if (!has_minimax_h3_references(params) && use_spark_h3_cache_default(version, backends)) {
-            cache.mode            = SD_CACHE_EASYCACHE;
-            cache.reuse_threshold = spark_easycache_threshold;
-            cache.start_percent   = spark_easycache_start;
-            cache.end_percent     = spark_easycache_end;
+            cache.mode = SD_CACHE_EASYCACHE;
+            if (cache.reuse_threshold == INFINITY) {
+                cache.reuse_threshold = spark_easycache_threshold;
+            }
+            cache.start_percent = spark_easycache_start;
+            cache.end_percent   = spark_easycache_end;
         }
     }
 

@@ -494,7 +494,7 @@ ArgOptions SDContextParams::get_options() {
          &taesd_path},
         {"",
          "--coreml-diffusion",
-         "path to the diffusion model as a CoreML model (.mlmodelc) or a folder of chunks, run on the Apple Neural Engine (SD 1.x/2.x and SDXL UNets, FLUX.2-klein; SD_COREML builds)",
+         "path to the diffusion model as a CoreML model (.mlmodelc) or a folder of chunks, run on the Apple Neural Engine (SD 1.x/2.x and SDXL UNets, FLUX.2-klein) or on Core ML's GPU (Qwen-Image-2.1: every step, or the steps after the first for a --no-prefix export; SD_COREML builds)",
          0,
          &coreml_diffusion_path},
         {"",
@@ -556,7 +556,8 @@ ArgOptions SDContextParams::get_options() {
          "--model-args",
          "extra model args, key=value list. Supports chroma_use_dit_mask, chroma_use_t5_mask, "
          "chroma_t5_mask_pad, qwen_image_zero_cond_t, qwen_image_2_1_prefix_cache, "
-         "qwen_image_2_1_prefix_cache_type (auto or a type name from --type)",
+         "qwen_image_2_1_prefix_cache_type (auto or a type name from --type), "
+         "qwen_image_2_1_coreml_decoder (Core ML decoder sidecar path)",
          (int)',',
          &model_args},
         {"",
