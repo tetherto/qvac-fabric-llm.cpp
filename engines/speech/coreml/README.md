@@ -178,8 +178,10 @@ route `generate`:
 
 1. `generation::probe(ids, gguf, resolved)` looks the templates up (embedded,
    or under the development override) and matches each against the GGUF:
-   `general.architecture`, `match.metadata` and every recipe `source` (name,
-   allowed type, shape). It reads the GGUF's header only, never the cache. A
+   `general.architecture`, `match.metadata`, every recipe `source` (name,
+   allowed type, shape) and `match.absent_tensors`, the optional weights the
+   traced graph folded to a constant (a bias the exported model never had),
+   none of which the GGUF may hold. It reads the GGUF's header only, never the cache. A
    `Candidate` carries the template, its match result and its `memory` section.
 2. `plan()` gets `generation_built`, `template_available`,
    `template_matched` and the template's `validated_for` units in its
@@ -417,7 +419,9 @@ script).
 3. Complete `recipe.txt` by hand (the recipe language: `include/qvac_coreml/recipe.h`
    and the vocabulary below).
 4. Write `template.json` with the fields only the author knows (`family`,
-   `stage`, `export_kind`, `match.metadata`, `exporter` with `{gguf}` and
+   `stage`, `export_kind`, `match.metadata`, `match.absent_tensors` for the
+   optional tensors the engine would use but the export folded away (a name the
+   recipe reads is refused), `exporter` with `{gguf}` and
    `{out}` in its `args`, `default_compute_units`, `memory`), then extract:
 
    ```sh

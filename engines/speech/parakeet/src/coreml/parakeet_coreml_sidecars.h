@@ -185,8 +185,7 @@ private:
 // ---- Encoder templates ---------------------------------------------------
 
 // The encoder templates this library may embed, one per exported encoder
-// graph. A family whose graphs are byte-identical (the same exporter
-// arguments over the same geometry) shares one template; each template's
+// graph (today the EOU 120M encoder at its stream window). Each template's
 // `match` accepts exactly the GGUFs it was made for.
 const std::vector<std::string> & encoder_template_ids();
 

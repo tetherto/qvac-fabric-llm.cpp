@@ -98,10 +98,10 @@
  "memory": {
   "runtime_weight_bytes": 460234368,
   "workspace_bytes": 0,
-  "compile_peak_bytes": 79204352,
+  "compile_peak_bytes": 160993280,
   "ane_compile_reserve_bytes": 1038090240,
   "load_peak_bytes": {
-   "cpu_and_ane": 36700160,
+   "cpu_and_ane": 60817408,
    "all": null,
    "cpu_and_gpu": null,
    "cpu_only": null
@@ -113,11 +113,16 @@
     "units": "cpu_and_ane",
     "os": "27.2.1",
     "chip": "M2"
+   },
+   {
+    "units": "cpu_and_ane",
+    "os": "26.7.2",
+    "chip": "M4 Max"
    }
   ],
   "measured": {
    "margin": 1.25,
-   "runs": 3,
+   "runs": 5,
    "resident_bytes": 461778932,
    "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation (the 6-bit k-means included) to the end of its compile; load_peak_bytes.cpu_and_ane the load and warm increment; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with runtime_weight_bytes the palettized weight.bin and workspace_bytes 0) the step in the process's settled footprint when the encoder becomes ready, which on cpu_and_ane holds no copy of the weights (the Neural Engine keeps them outside the process); and ane_compile_reserve_bytes ANECompilerService's growth during the load over its size before it, from a clean start"
   }

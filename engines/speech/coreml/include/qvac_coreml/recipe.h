@@ -450,6 +450,9 @@ struct TemplateInfo {
     bool shareable = true;
     std::string match_architecture;
     std::string match_metadata_json;  // the `match.metadata` object as JSON text
+    // `match.absent_tensors`: optional tensors the traced graph folded to a
+    // constant (e.g. a bias it never had); a GGUF holding one does not match.
+    std::vector<std::string> match_absent_tensors;
     NameSpec names;                   // template.json `names`; empty: the recipe uses the GGUF's own names
 };
 

@@ -423,20 +423,23 @@ jobs:
             build-coreml/coreml-runtime-results.xml \
             --require test-coreml-scheduler --require test-parakeet-coreml-route \
             --require test-coreml-encoder-owner-stub-tdt \
-            --require test-sortformer-diarizer-template-match
+            --require test-sortformer-diarizer-template-match \
+            --require test-parakeet-eou-encoder-template-match
 
       # The generated diarizers on the device (Nemotron 3 Diarization and
       # Sortformer v2.1): an empty cache, the staged GGUF alone, and the
       # Core ML / ggml parity gate on every capacity the sample covers. The
-      # generated EOU encoder: an empty cache, the staged GGUF alone, and a
-      # live stream over 160 s whose every full window runs on Core ML with
-      # the tokens of a ggml stream. The generated TDT 0.6B encoder (6-bit
-      # palettized weights): transcript parity with ggml on a short clip, and
-      # a 60 s input that stays on ggml with the ggml tokens. Each test fails
-      # (never skips) unless every sidecar was generated. The fit
-      # tests check the generated charge is the same with an empty and a full
-      # cache, the memory-degrade near the budget, and the status of compute
-      # units the templates were not validated for.
+      # generated EOU encoder: an empty cache, the staged GGUF alone, and live
+      # streams (160 s, and the pinned WER clip played three times) whose
+      # every full window runs on Core ML with the tokens of a ggml stream,
+      # its end-of-utterance chunks and a WER within 0.1 of ggml's. The
+      # generated TDT 0.6B encoder (6-bit palettized weights): transcript
+      # parity with ggml on a short clip, and a 60 s input that stays on ggml
+      # with the ggml tokens. Each test fails (never skips) unless every
+      # sidecar was generated. The fit tests check the generated charge is the
+      # same with an empty and a full cache and with fresh and stale hints, the
+      # memory-degrade near the budget, and the status of compute units the
+      # templates were not validated for.
       - name: Test (generated diarizers on the device, no skips)
         run: |
           ctest --test-dir build-coreml -L coreml-generated --no-tests=error \
@@ -451,6 +454,8 @@ jobs:
             --require test-sortformer-diarizer-coreml-source \
             --require test-sortformer-diarizer-coreml-require \
             --require test-parakeet-coreml-stream-window-gate-generated-eou \
+            --require test-parakeet-coreml-stream-wer-generated-eou \
+            --require test-fit-coreml-generated-eou-encoder \
             --require test-transcribe-coreml-parity-generated-tdt \
             --require test-parakeet-coreml-long-form-gate-generated-tdt
 

@@ -447,9 +447,8 @@ CoremlCharge coreml_encoder_fit_charge(const ParakeetCtcModel & model, const Fit
 CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model, const FitOptions & opts,
                                                  bool enabled) {
 #ifdef PARAKEET_USE_COREML
-    if (!enabled) return {};
-    if (model.model_type != ParakeetModelType::CTC && model.model_type != ParakeetModelType::RNNT &&
-        model.model_type != ParakeetModelType::TDT && model.model_type != ParakeetModelType::EOU) {
+    // The engine probes the encoder templates for EOU and TDT only (encoder_template_family).
+    if (!enabled || (model.model_type != ParakeetModelType::EOU && model.model_type != ParakeetModelType::TDT)) {
         return {};
     }
     if (model.model_variant == "transcribepsy-250m-eu") return {};

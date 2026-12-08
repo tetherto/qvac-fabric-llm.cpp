@@ -77,6 +77,11 @@
 //                         window of an EOU stream with the default options
 //                         (left context + chunk + lookahead, as stream_start
 //                         sizes it: 1 + samples / hop mel frames)
+//   eou-full-window       a stream window whose last mel frame is zero is a
+//                         full Core ML call only for an EOU model with
+//                         causal downsampling whose valid prefix gives the
+//                         same first subsampling stage (1300 of 1301 frames,
+//                         not 1299)
 //   diarizer-capacities   fit and discovery choose the same generated
 //                         capacities; a capacity that is not generated keeps
 //                         a status-only slot that never serves a pass, is
@@ -96,8 +101,8 @@
 #include "encoder_route.h"
 #include "long_form.h"
 #include "parakeet/streaming.h"
-#include "streaming_defaults.h"
 #include "qvac_coreml/generation.h"
+#include "streaming_defaults.h"
 
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "ggml.h"
@@ -1684,6 +1689,24 @@ void case_offline_encoder_templates() {
           "the TDT 0.6B template is traced at 15 s with 6-bit weights");
 }
 
+// A stream window whose last mel frame is zero is a full Core ML call only
+// where both backends give the same encoder output: an EOU model with causal
+// downsampling, and a valid prefix with the same first-stage length as the
+// whole window (1300 of 1301 frames). 1299 of 1301 gives the same final frame
+// count (164) but a different first stage (650 outputs against 651), so it
+// stays a padded call.
+void case_eou_full_window() {
+    CHECK(coreml_full_window(true, true, 1301, 1301), "every frame valid: full");
+    CHECK(coreml_full_window(false, false, 1501, 1501), "every frame valid, any model: full");
+    CHECK(coreml_full_window(true, true, 1300, 1301), "EOU window, the last frame zeroed: full");
+    CHECK(!coreml_full_window(true, true, 1299, 1301), "two frames short: not full");
+    CHECK(!coreml_full_window(true, true, 1290, 1301), "eleven frames short: not full");
+    CHECK(!coreml_full_window(true, true, 1301, 1302) && !coreml_full_window(true, true, 1299, 1300),
+          "an even window one frame short: not full");
+    CHECK(!coreml_full_window(false, true, 1300, 1301), "not EOU: not full");
+    CHECK(!coreml_full_window(true, false, 1300, 1301), "EOU without causal downsampling: not full");
+}
+
 // The diarizer capacities of a model: fit and discovery choose the same ones
 // (diarizer_capacities + plan); a template capacity that is not generated
 // keeps a status-only slot, which the construction group lists (every one of
@@ -2113,6 +2136,7 @@ int main() {
     case_generated_diarizer_envelope();
     case_sortformer_aosc_diarizer_charge();
     case_coreml_verdicts_validated();
+    case_eou_full_window();
 #if defined(QVAC_COREML_HAVE_GGML)
     case_generated_sidecar();
     case_generated_encoder();

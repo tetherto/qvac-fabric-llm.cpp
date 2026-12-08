@@ -17,7 +17,11 @@
 // footprint (the median sample) from the moment the capacity is ready to the
 // moment the next one is (or the run ends), less the same level for the
 // capacity ready before it, or less the ggml-only run's peak for the first.
-// The steps add up to the run's steady growth over ggml. It also records
+// The steps add up to the run's steady growth over ggml. A generated
+// encoder has no warm-up prediction at load (its slot reaches ready when the
+// model is open), so for an encoder the load phase is the load alone, and the
+// first Core ML pass, the encoder's first prediction, is reported on its own
+// (first_coreml_pass: its peak over the footprint when it started). It also records
 // ANECompilerService's growth during the loads (its peak less its size when
 // the first load starts, that baseline labelled clean, dirty or unknown), and compares the run's peak footprint with the
 // Core ML bytes fit charges for the same options, as an increment over a
@@ -588,6 +592,20 @@ int main(int argc, char ** argv) {
     }
     const uint64_t steady_increment = baseline > 0 && !ready.empty() && level > baseline ? level - baseline : 0;
 
+    // An encoder's first prediction: the first pass that ran on Core ML.
+    double first_t0 = -1, first_t1 = -1;
+    for (const PassInterval & p : intervals) {
+        if (p.coreml) {
+            first_t0 = p.t0;
+            first_t1 = p.t1;
+            break;
+        }
+    }
+    const bool measure_first = encoder.load() && first_t0 >= 0;
+    const uint64_t first_before = measure_first ? at(first_t0) : 0;
+    const uint64_t first_peak = measure_first ? std::max(first_before, peak_in(first_t0, first_t1 + 0.004)) : 0;
+    const uint64_t first_inc = first_peak - first_before;
+
     std::string json = "{";
     char buf[1024];
     std::snprintf(buf, sizeof(buf),
@@ -668,13 +686,24 @@ int main(int argc, char ** argv) {
                   "\"ane_compiler_peak_during_load\":%llu,\"ane_compiler_before_loads\":%llu,"
                   "\"ane_compiler_baseline\":\"%s\",\"ane_compiler_growth\":%llu,"
                   "\"ane_compiler_max_load_growth\":%llu,"
-                  "\"peak_increment_over_baseline\":%llu,\"coreml_passes_by_capacity\":{%s},\"trace\":[",
+                  "\"peak_increment_over_baseline\":%llu,\"coreml_passes_by_capacity\":{%s},"
+                  "\"load_phase\":\"%s\",",
                   (unsigned long long) generate_inc, (unsigned long long) compile_inc,
                   (unsigned long long) load_inc, (unsigned long long) resident_max,
                   (unsigned long long) steady_increment, (unsigned long long) ane_load_peak,
                   (unsigned long long) ane_before_loads, ane_baseline, (unsigned long long) ane_growth,
-                  (unsigned long long) ane_load_growth, (unsigned long long) increment, by_capacity.c_str());
+                  (unsigned long long) ane_load_growth, (unsigned long long) increment, by_capacity.c_str(),
+                  encoder.load() ? "load" : "load+warm");
     json += buf;
+    if (measure_first) {
+        std::snprintf(buf, sizeof(buf),
+                      "\"first_coreml_pass\":{\"t0\":%.4f,\"t1\":%.4f,\"before\":%llu,\"peak\":%llu,"
+                      "\"increment\":%llu},",
+                      first_t0, first_t1, (unsigned long long) first_before, (unsigned long long) first_peak,
+                      (unsigned long long) first_inc);
+        json += buf;
+    }
+    json += "\"trace\":[";
     // The footprint in kTraceSeconds buckets: [start, min, max].
     first = true;
     for (size_t i = 0; i < samples.size();) {
@@ -703,12 +732,18 @@ int main(int argc, char ** argv) {
                 ggml_only ? "ggml-only" : "coreml", passes, coreml_passes, t_end, t_all_ready, peak / kMiB,
                 first_pass / kMiB, fr.coreml.bytes / kMiB, fr.coreml.validated ? 1 : 0);
     if (!ggml_only) {
-        std::printf("increments: generate %.1f MiB, compile %.1f MiB, load+warm %.1f MiB, largest resident step "
+        std::printf("increments: generate %.1f MiB, compile %.1f MiB, %s %.1f MiB, largest resident step "
                     "%.1f MiB (steady %.1f MiB over ggml); ANECompilerService peak %.1f MiB (min %.1f), %.1f MiB "
                     "before the loads (%s baseline), growth %.1f MiB\n",
-                    generate_inc / kMiB, compile_inc / kMiB, load_inc / kMiB, resident_max / kMiB,
+                    generate_inc / kMiB, compile_inc / kMiB, encoder.load() ? "load" : "load+warm",
+                    load_inc / kMiB, resident_max / kMiB,
                     steady_increment / kMiB, ane_peak / kMiB, ane_min / kMiB, ane_before_loads / kMiB,
                     ane_baseline, ane_growth / kMiB);
+        if (measure_first) {
+            std::printf("first Core ML pass (the encoder's first prediction): +%.1f MiB over the footprint "
+                        "before it\n",
+                        first_inc / kMiB);
+        }
         std::printf("peak increment over the ggml-only baseline %.1f MiB, envelope %.1f MiB: %s\n",
                     increment / kMiB, fr.coreml.bytes / kMiB,
                     baseline == 0 ? "no baseline" : (increment <= fr.coreml.bytes ? "WITHIN" : "OVER"));
