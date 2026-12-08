@@ -5294,11 +5294,16 @@ static int ggml_metal_op_mul_mat_id_grp(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// MUL_MAT_ID of tens of tokens on the matrix units: kernel_mul_mm_id_map0 sorts the (token, slot) pairs by expert into
-// tiles of up to 16, then the sorted grouped kernel runs a threadgroup per 32 rows and tile
-static int ggml_metal_op_mul_mat_id_srt(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+// the ids of an argsort's top k (the MoE routing) are never -1: no row of a skipped slot needs zeroing
+static bool ggml_metal_op_mmid_ids_all_valid(const ggml_tensor * ids) {
+    const ggml_tensor * base = ids->view_src ? ids->view_src : ids;
+    return base->op == GGML_OP_ARGSORT || base->op == GGML_OP_TOP_K;
+}
 
+// MUL_MAT_ID of tens of tokens on the matrix units: kernel_mul_mm_id_map0 sorts the (token, slot) pairs by expert into
+// tiles of up to 16, then the sorted grouped kernel runs a threadgroup per 32 rows and tile. With tiles, the pairs were
+// sorted already for the same ids (GGML_METAL_FUSION_MOE_SRT: the gate/up pass), and *tiles holds their tile list
+static void ggml_metal_op_mul_mat_id_srt_encode(ggml_metal_op_t ctx, const ggml_tensor * op, const ggml_metal_buffer_id * tiles) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -5324,7 +5329,10 @@ static int ggml_metal_op_mul_mat_id_srt(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_ids = bid_tpe;
     bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
 
-    {
+    if (tiles) {
+        bid_tpe = tiles[0];
+        bid_ids = tiles[1];
+    } else {
         ggml_metal_kargs_mul_mm_id_map0 args = {
             ne10,
             ne11, // n_expert_used (bcast)
@@ -5352,7 +5360,7 @@ static int ggml_metal_op_mul_mat_id_srt(ggml_metal_op_t ctx, int idx) {
     }
 
     // the rows of the skipped slots (ids -1) are in no tile
-    {
+    if (!ggml_metal_op_mmid_ids_all_valid(op->src[2])) {
         ggml_metal_kargs_mul_mm_id_zero args = {
             /*.ne0  =*/ ne0,
             /*.nb1  =*/ nb1,
@@ -5414,6 +5422,10 @@ static int ggml_metal_op_mul_mat_id_srt(ggml_metal_op_t ctx, int idx) {
     const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op, GGML_METAL_MMID_SRT_NTILE);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 - 1)/pipeline.nr0, 1, max_tiles, 32, pipeline.nsg, 1);
+}
+
+static int ggml_metal_op_mul_mat_id_srt(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_op_mul_mat_id_srt_encode(ctx, ctx->node(idx), nullptr);
 
     return 1;
 }
@@ -5421,7 +5433,7 @@ static int ggml_metal_op_mul_mat_id_srt(ggml_metal_op_t ctx, int idx) {
 // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU on the sorted kernel (GGML_METAL_FUSION_MUL_MV_GLU from the sorted path's
 // token counts): one sort of the pairs, one zeroing of the skipped slots, and kernel_mul_mm_id_srt_glu, which runs the
 // gate and up rows of each tile and writes silu(gate)*up. The tile list sits after the GLU output (get_alloc_size)
-static int ggml_metal_op_mul_mat_id_srt_glu(ggml_metal_op_t ctx, int idx, int n_fuse) {
+static int ggml_metal_op_mul_mat_id_srt_glu(ggml_metal_op_t ctx, int idx, int n_fuse, ggml_metal_buffer_id * tiles_out = nullptr) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -5455,6 +5467,11 @@ static int ggml_metal_op_mul_mat_id_srt_glu(ggml_metal_op_t ctx, int idx, int n_
     ggml_metal_buffer_id bid_ids = bid_tpe;
     bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(gate);
 
+    if (tiles_out) {
+        tiles_out[0] = bid_tpe;
+        tiles_out[1] = bid_ids;
+    }
+
     {
         ggml_metal_kargs_mul_mm_id_map0 args = {
             ne10,
@@ -5483,7 +5500,7 @@ static int ggml_metal_op_mul_mat_id_srt_glu(ggml_metal_op_t ctx, int idx, int n_
     }
 
     // the rows of the skipped slots (ids -1) are in no tile
-    {
+    if (!ggml_metal_op_mmid_ids_all_valid(gate->src[2])) {
         ggml_metal_kargs_mul_mm_id_zero args = {
             /*.ne0  =*/ ne0,
             /*.nb1  =*/ nb1,
@@ -5552,10 +5569,34 @@ static int ggml_metal_op_mul_mat_id_srt_glu(ggml_metal_op_t ctx, int idx, int n_
     return n_fuse;
 }
 
+// MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), see GGML_METAL_FUSION_MOE_SRT: the gate/up pass sorts the
+// pairs and leaves the tile list after the GLU output, and the down pass reads it instead of sorting them again
+static int ggml_metal_op_moe_srt(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_buffer_id tiles[2];
+    ggml_metal_op_mul_mat_id_srt_glu(ctx, idx, n_fuse - 1, tiles);
+
+    // the down pass reads the GLU output and the tile list
+    ggml_metal_op_concurrency_reset(ctx);
+
+    ggml_metal_op_mul_mat_id_srt_encode(ctx, ctx->node(idx + n_fuse - 1), tiles);
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: MUL_MAT_ID + MUL_MAT_ID + GLU + MUL_MAT_ID (one sort)\n", __func__);
+    }
+
+    return n_fuse;
+}
+
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_SRT &&
+            ggml_metal_device_get_props(ctx->dev)->has_tensor_mmid) {
+            ctx->count_fusions(fusion);
+
+            return ggml_metal_op_moe_srt(ctx, idx, n);
+        }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MV_GLU) {
             const ggml_tensor * op = ctx->node(idx);
             // from the sorted path's token counts the pair runs on the sorted kernel, on the devices that have it
