@@ -23,13 +23,13 @@
   "state_bytes": 0,
   "memory": {
     "runtime_weight_bytes": 648814144,
-    "workspace_bytes": 367001600,
-    "compile_peak_bytes": 83361792,
+    "workspace_bytes": 371140032,
+    "compile_peak_bytes": 86507520,
     "ane_compile_reserve_bytes": null,
     "load_peak_bytes": {
       "cpu_and_ane": null,
       "all": null,
-      "cpu_and_gpu": 1016070144,
+      "cpu_and_gpu": 1023410176,
       "cpu_only": null
     },
     "margin": 1.0,
@@ -48,8 +48,8 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 75,
-      "basis": "Each charge covers 1.25 x the largest observed phase, rounded up to 1 MiB, with no additional envelope margin. The source measurements are twelve Apple M2 runs on macOS 27.2.1 and sixty-three Apple M4 Max CI runs on macOS 26.7.2, all in cpu_and_gpu. Largest increments: prepare 99.9 MiB, load and warm-up 774.6 MiB, steady state over the footprint before load 777.5 MiB, and whole run over the warm ggml baseline 863.6 MiB. Resident charge counts the fp16 weights, twice the function I/O, and measured workspace. The GPU route needs no compiler reserve. CI rechecks these charges with the synchronized sampler."
+      "runs": 84,
+      "basis": "Each charge covers 1.25 x the largest observed phase, rounded up to 8 MiB, with no additional envelope margin. The source measurements are twelve Apple M2 runs on macOS 27.2.1 and seventy-two Apple M4 Max CI runs on macOS 26.7.2, all in cpu_and_gpu. Largest increments: prepare 99.9 MiB, load and warm-up 776.3 MiB, steady state over the footprint before load 777.5 MiB, and whole run over the warm ggml baseline 865.5 MiB. Resident charge counts the fp16 weights, twice the function I/O, and measured workspace. The GPU route needs no compiler reserve. CI rechecks these charges with the synchronized sampler."
     }
   },
   "prefer_ggml_on": [],
