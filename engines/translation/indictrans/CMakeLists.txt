@@ -1,6 +1,15 @@
 find_package(sentencepiece CONFIG QUIET)
 if (TARGET sentencepiece::sentencepiece)
     set(indictrans_sentencepiece sentencepiece::sentencepiece)
+elseif (WIN32)
+    find_path(INDICTRANS_SENTENCEPIECE_INCLUDE_DIR NAMES sentencepiece_processor.h REQUIRED)
+    find_library(INDICTRANS_SENTENCEPIECE_LIBRARY NAMES sentencepiece REQUIRED)
+    add_library(fabric-indictrans-sentencepiece UNKNOWN IMPORTED)
+    set_target_properties(fabric-indictrans-sentencepiece PROPERTIES
+        IMPORTED_LOCATION "${INDICTRANS_SENTENCEPIECE_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${INDICTRANS_SENTENCEPIECE_INCLUDE_DIR}"
+    )
+    set(indictrans_sentencepiece fabric-indictrans-sentencepiece)
 else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(INDICTRANS_SENTENCEPIECE REQUIRED IMPORTED_TARGET sentencepiece)
@@ -20,6 +29,7 @@ add_library(fabric-indictrans STATIC
 )
 target_include_directories(fabric-indictrans PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(fabric-indictrans PUBLIC cxx_std_20)
+target_compile_definitions(fabric-indictrans PRIVATE $<$<PLATFORM_ID:Windows>:NOMINMAX>)
 target_link_libraries(fabric-indictrans PUBLIC ggml ${indictrans_sentencepiece})
 set_target_properties(fabric-indictrans PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
