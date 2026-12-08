@@ -8628,8 +8628,11 @@ struct test_hc_pre_mm : public test_case {
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion()    override { return has_fusion_label && n_t <= 8; }
-    bool expect_no_fusion() override { return has_fusion_label && n_t >  8; }
+    // 4 streams fuse to 32 tokens (Metal: on the matrix units), others to 8
+    int64_t max_fused() const { return hc == 4 && n_embd % 8 == 0 ? 32 : 8; }
+
+    bool expect_fusion()    override { return has_fusion_label && n_t <= max_fused(); }
+    bool expect_no_fusion() override { return has_fusion_label && n_t >  max_fused(); }
 
     // the CPU rounds the activations of the bf16/q8_0 projection to the weight type, as for MUL_MAT
     double max_nmse_err() override { return 5e-4; }
@@ -24580,10 +24583,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Qwen4-35B-A3B hyper-connection mixer tail, decode to 32-token verify batches, and past the fused range
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 24, 32, 40}) {
+        for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 17, 24, 31, 32, 33, 40}) {
             test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t));
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
+        test_cases.emplace_back(new test_hc_pre_mm(t, 80, 4, 11));
     }
 
     // the qwen4exp shared expert gate (2048 inputs and outputs), decode to 32-token verify batches
@@ -25713,6 +25717,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_tdt_step(1024, 2, 3, 0, 8));
     test_cases.emplace_back(new test_glu(GGML_GLU_OP_SIGLU, GGML_TYPE_F32, { 2048, 139, 1, 1 }, 0, false));
 
+    // Qwen4-35B-A3B hyper-connection mixer: the down projection (8192 -> 260: few rows, long K), the up projection and the
+    // fused up + gated stream mean, decode to 32-token verify batches
+    for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {1, 8, 16, 32}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1}));
+        }
+        for (int64_t n_t : {1, 8}) {
+            test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t));
+        }
+    }
     return test_cases;
 }
 

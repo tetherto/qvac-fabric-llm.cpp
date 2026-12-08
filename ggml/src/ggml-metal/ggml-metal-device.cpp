@@ -739,6 +739,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm(ggml_m
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm_mma(ggml_metal_library_t lib, ggml_type type, int rt) {
+    GGML_ASSERT(type == GGML_TYPE_BF16 || type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(rt == 1 || rt == 2 || rt == 4);
+
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_hc_pre_mm_mma_%s_rt%d", ggml_type_name(type), rt);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_verify(ggml_metal_library_t lib, bool tree) {
     const char * name = tree ? "kernel_ssm_conv_verify_tree_f32" : "kernel_ssm_conv_verify_f32";
 
