@@ -2732,6 +2732,66 @@ static bool ggml_metal_fusion_check_hc_post_gate(
     return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 3, ops_hc_post_gate.data(), outputs, 1);
 }
 
+// HC_POST_GATE followed by the RMS_NORM + MUL of the mixer that reads the combine (qwen4exp: every hyper-connection
+// combine but the PLE layer's feeds the next mixer's grouped norm, a norm per stream of n_embd scaled by w [n_embd, hc]).
+// one kernel per (stream, token) writes the combine and the normed rows, so the norm does not read the combine back.
+// the combine stays an output (the next combine reads it as its residual); the norm is elided
+static const std::vector<ggml_op> ops_hc_post_norm = {
+    GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+// the n_embd of a row a threadgroup of the fused kernel keeps in registers, 8 values a thread
+static constexpr int64_t GGML_METAL_HC_POST_NORM_MAX = 8*1024;
+
+static bool ggml_metal_fusion_check_hc_post_norm(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * sig   = nodes[0];
+    const ggml_tensor * scale = nodes[1];
+    const ggml_tensor * post  = nodes[2];
+    const ggml_tensor * norm  = nodes[3];
+    const ggml_tensor * mul   = nodes[4];
+    const ggml_tensor * w     = sig->src[0];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || scale->src[0] != sig || post->src[2] != scale ||
+        post->op != GGML_OP_DSV4_HC_POST || post->src[3] != nullptr) {
+        return false;
+    }
+    for (int i : { 0, 1 }) {
+        if (post->src[i] == sig || post->src[i] == scale) {
+            return false;
+        }
+    }
+    if (!w || w->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(w, sig) || !ggml_are_same_shape(w, scale) || w->ne[2] != 1 || w->ne[3] != 1 ||
+        w->nb[0] % sizeof(float) != 0 || w->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+
+    // the norm of each stream row of the combine, scaled by an [n_embd, hc] weight
+    const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    if (norm->src[0] != post || (mul->src[0] != norm && mul->src[1] != norm) || gamma == norm ||
+        post->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(post) || !ggml_is_contiguous(mul) ||
+        post->ne[0] > GGML_METAL_HC_POST_NORM_MAX || post->ne[3] != 1 ||
+        !ggml_are_same_shape(post, mul) || gamma->ne[0] != post->ne[0] || gamma->ne[1] != post->ne[1] ||
+        gamma->ne[2] != 1 || gamma->ne[3] != 1 || gamma->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    // the sigmoid, the scale and the norm are elided: the combine and the scaled norm may be read outside the group
+    const int raw_idxs[5] = { node_idxs[idx], node_idxs[idx + 1], node_idxs[idx + 2], node_idxs[idx + 3], node_idxs[idx + 4] };
+    const int outputs[2]  = { raw_idxs[4], raw_idxs[2] };
+
+    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, 5, ops_hc_post_norm.data(), outputs, 2);
+}
+
 // MUL_MAT(f32 [K, 1]) + UNARY(sigmoid) + MUL + ADD: a shared expert gated per token and added to the MoE output (qwen4exp,
 // the Qwen3Next reference): dst = moe + sh*sigmoid(dot(w, x)). One kernel computes the gate of its token and applies it,
 // four kernels and three barriers less a layer. The gate, its sigmoid and the product are elided
@@ -3339,6 +3399,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MV_GLU,    ops_mul_mv_id_glu_stkd, {}, true, ggml_metal_fusion_check_mul_mv_glu_stacked },
     { GGML_METAL_FUSION_MUL_MV_ID_MUL, ops_mul_mv_id_mul,      {}, true, ggml_metal_fusion_check_mul_mv_id_mul },
     { GGML_METAL_FUSION_UNARY_MUL,     ops_unary_mul,          {}, false, ggml_metal_fusion_check_unary_mul },
+    { GGML_METAL_FUSION_HC_POST_NORM,  ops_hc_post_norm,       {}, true,  ggml_metal_fusion_check_hc_post_norm },
     { GGML_METAL_FUSION_HC_POST_GATE,  ops_hc_post_gate,       {}, true,  ggml_metal_fusion_check_hc_post_gate },
     { GGML_METAL_FUSION_SHEXP_GATE,    ops_shexp_gate,         {}, true,  ggml_metal_fusion_check_shexp_gate },
     { GGML_METAL_FUSION_FWHT_SIGNED,   ops_fwht_signed,        {}, true,  ggml_metal_fusion_check_fwht_signed },
@@ -3747,6 +3808,48 @@ void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
+    // the combine + norm (GGML_METAL_FUSION_HC_POST_NORM) reads the combine's inputs until it writes the normed rows, and
+    // the encoder matches it past views. qwen4exp's last combine is also read through a view placed between it and the
+    // norm (h_nextn, the drafters' hidden state), which breaks the raw run the walk below matches: a plan could put the
+    // normed rows over the mixer output, and whether the last combine fused then depended on the plan. these runs get the
+    // walk's deps here
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (gf->nodes[i]->op != GGML_OP_UNARY || ggml_get_unary_op(gf->nodes[i]) != GGML_UNARY_OP_SIGMOID) {
+            continue;
+        }
+        int idxs[5];
+        int n_idxs = 0;
+        for (int j = i; j < gf->n_nodes && n_idxs < 5; ++j) {
+            if (!ggml_op_is_empty(gf->nodes[j]->op)) {
+                idxs[n_idxs++] = j;
+            }
+        }
+        // a run without views is matched by the walk below
+        if (n_idxs < 5 || idxs[4] - i == 4) {
+            continue;
+        }
+        ggml_tensor * nodes[5];
+        bool ok = true;
+        for (int j = 0; j < 5 && ok; ++j) {
+            nodes[j] = gf->nodes[idxs[j]];
+            ok = nodes[j]->op == ops_hc_post_norm[j];
+        }
+        if (!ok || nodes[1]->src[0] != nodes[0] || nodes[2]->src[2] != nodes[1] || nodes[3]->src[0] != nodes[2] ||
+            (nodes[4]->src[0] != nodes[3] && nodes[4]->src[1] != nodes[3])) {
+            continue;
+        }
+        std::set<ggml_tensor *> seen;
+        for (ggml_tensor * node : nodes) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                ggml_tensor * src = node->src[s];
+                if (src && seen.insert(src).second) {
+                    add_alloc_dep(user_data, src, nodes[4]);
+                }
+            }
+            seen.insert(node);
+        }
+    }
+
     // the fused convs (GGML_METAL_FUSION_SSM_CONV_STATE*, _VERIFY) read the conv state and the new input that their elided
     // CONCAT reads until they write the silu output. the raw patterns below only match a consecutive run, and the reorder can
     // interleave views and other nodes into it (seen with 4 sequences of one token on Qwen4-35B-A3B: 16 of 30 decode convs

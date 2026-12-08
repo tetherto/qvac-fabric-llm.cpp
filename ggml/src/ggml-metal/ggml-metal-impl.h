@@ -2197,6 +2197,15 @@ typedef struct {
 } ggml_metal_kargs_pad_replicate_1d;
 
 
+// GGML_METAL_FUSION_HC_POST_NORM: the norm of the combine rows, xn = d*rsqrt(mean(d^2) + eps)*w, besides the combine args
+typedef struct {
+    float    eps;
+    uint64_t nb_w1; // stream stride of the [n_embd, hc] weight
+    uint64_t nb_n0; // xn strides
+    uint64_t nb_n1;
+    uint64_t nb_n2;
+} ggml_metal_kargs_hc_post_norm;
+
 // GGML_METAL_FUSION_SHEXP_GATE: dst = moe + sh*sigmoid(dot(w, x)) per token
 typedef struct {
     int32_t  K;    // inputs of the gate
