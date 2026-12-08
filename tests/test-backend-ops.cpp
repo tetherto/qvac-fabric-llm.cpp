@@ -11606,6 +11606,34 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// HMX stores routed dot products in FP16 tiles before widening them to FP32.
+struct test_mul_mat_id_hmx_large_sums : public test_mul_mat_id {
+    explicit test_mul_mat_id_hmx_large_sums(ggml_type type)
+        : test_mul_mat_id(type, GGML_TYPE_F32, 2, 2, true, 32, 9, 1024) {}
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",hmx_large_sums=1"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return std::strcmp(ggml_backend_reg_name(reg), "HTP") != 0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        auto * weights = ggml_get_tensor(ctx, "as");
+        auto * activation = ggml_get_tensor(ctx, "b");
+        init_tensor_uniform(weights, -1.0f, -1.0f);
+        init_mul_mat_id_ids(ctx, n_mats);
+
+        // Mix in-range and out-of-range results within the same tile, including its last row.
+        const std::array<float, 9> values = {128, -2048, 0x1p-10f, 16, 0, 32, 1024, 0x1p-11f, -128};
+        std::vector<float> row(k);
+        for (size_t i = 0; i < values.size(); ++i) {
+            std::fill(row.begin(), row.end(), values[i]);
+            ggml_backend_tensor_set(activation, row.data(), i * activation->nb[2], row.size() * sizeof(float));
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -21571,6 +21599,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32, 1024, 10, false, 256, n, 128));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
+    test_cases.emplace_back(new test_mul_mat_id_hmx_large_sums(GGML_TYPE_Q2_0));
+    test_cases.emplace_back(new test_mul_mat_id_hmx_large_sums(GGML_TYPE_NVFP4));
 
     // multiple blocks per row: exercises the block-stride loop and the
     // per-expert base offset, which k == 256 alone leaves untested
