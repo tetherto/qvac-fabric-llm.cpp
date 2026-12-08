@@ -2244,12 +2244,15 @@ static SidecarRequest encoder_sidecar_request(const char * stage, const std::str
 }
 
 // The model types whose encoder this library has a generation template
-// for: EOU, at its streaming window, and TDT (the 0.6B v3 encoder at 15 s;
-// another TDT GGUF matches no template and reports no_template). Every other
-// model's encoder slot stays prebuilt-only, as before generation, and its
-// GGUF is never probed.
+// for: EOU, at its streaming window, and the offline 0.6B encoders at 15 s:
+// TDT (v3), CTC (the English model) and Unified RNN-T. Another GGUF of these
+// types (TDT 1.1B, IndicConformer, ...) matches no template and reports
+// no_template. Every other model's encoder slot stays prebuilt-only, as
+// before generation, and its GGUF is never probed. TranscribePsy EU never
+// gets here (maybe_init_coreml_encoder returns first).
 static bool encoder_template_family(const ParakeetCtcModel & model) {
-    return model.model_type == ParakeetModelType::EOU || model.model_type == ParakeetModelType::TDT;
+    return model.model_type == ParakeetModelType::EOU || model.model_type == ParakeetModelType::TDT ||
+           model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT;
 }
 
 // Registers the encoder sidecar slots. Presence-driven and additive, as

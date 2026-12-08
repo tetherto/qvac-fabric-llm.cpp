@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "id": "parakeet-ctc-600m-f1501-p6",
+  "family": "parakeet-ctc",
+  "stage": "encoder",
+  "exporter": {
+    "path": "parakeet/scripts/export-encoder-coreml.py",
+    "sha256": "98f973547f3189476daa4cf5cb45eb25239b89c4b3fdbe8b875058f0854e42d5",
+    "args": [
+      "--gguf",
+      "{gguf}",
+      "--n-mel-frames",
+      "1501",
+      "--precision",
+      "fp16",
+      "--palettize-bits",
+      "6",
+      "--palettize-group-size",
+      "16",
+      "--out",
+      "{out}/encoder.mlpackage"
+    ]
+  },
+  "min_os": {
+    "macos": "15.0"
+  },
+  "multifunction_ane": false,
+  "default_compute_units": "cpu_and_ane",
+  "export_kind": "parakeet-encoder-capacity",
+  "pad_safe": false,
+  "match": {
+    "architecture": "parakeet-ctc",
+    "metadata": {
+      "parakeet.model.type": "ctc",
+      "parakeet.encoder.d_model": 1024,
+      "parakeet.encoder.n_layers": 24,
+      "parakeet.encoder.n_heads": 8,
+      "parakeet.encoder.ff_dim": 4096,
+      "parakeet.encoder.conv_kernel": 9,
+      "parakeet.encoder.subsampling_factor": 8,
+      "parakeet.encoder.subsampling_conv_channels": 256,
+      "parakeet.encoder.xscaling": true,
+      "parakeet.encoder.use_bias": true,
+      "parakeet.encoder.pos_emb_max_len": 5000,
+      "parakeet.encoder.conv_norm_type": "batch_norm",
+      "parakeet.encoder.causal_downsampling": false,
+      "parakeet.encoder.att_context_style": "regular",
+      "parakeet.encoder.att_context_size_left": -1,
+      "parakeet.encoder.att_context_size_right": -1,
+      "parakeet.preproc.n_mels": 80,
+      "parakeet.ctc.vocab_size": 1025
+    }
+  },
+  "memory": {
+    "runtime_weight_bytes": 459886336,
+    "workspace_bytes": 0,
+    "compile_peak_bytes": 160993280,
+    "ane_compile_reserve_bytes": 1038090240,
+    "load_peak_bytes": {
+      "cpu_and_ane": 60817408,
+      "all": null,
+      "cpu_and_gpu": null,
+      "cpu_only": null
+    },
+    "margin": 1.0,
+    "coreml_bound": "measured",
+    "validated_for": [
+      {
+        "units": "cpu_and_ane",
+        "os": "27.2.1",
+        "chip": "M2"
+      }
+    ],
+    "measured": {
+      "margin": 1.25,
+      "runs": 5,
+      "resident_bytes": 461778932,
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 1 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation (the 6-bit k-means included) to the end of its compile; load_peak_bytes.cpu_and_ane the load and warm increment; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with runtime_weight_bytes the palettized weight.bin and workspace_bytes 0) the step in the process's settled footprint when the encoder becomes ready, which on cpu_and_ane holds no copy of the weights (the Neural Engine keeps them outside the process); and ane_compile_reserve_bytes ANECompilerService's growth during the load over its size before it, from a clean start"
+    }
+  },
+  "prefer_ggml_on": [],
+  "literals": [],
+  "provided": [],
+  "toolchain": {
+    "coremltools": "9.0",
+    "torch": "2.7.0",
+    "numpy": "1.26.4"
+  },
+  "functions": [
+    {
+      "name": "main",
+      "inputs": [
+        {
+          "name": "mel",
+          "dtype": "fp16",
+          "shape": [
+            80,
+            1501
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "encoder_out",
+          "dtype": "fp16",
+          "shape": [
+            188,
+            1024
+          ]
+        }
+      ]
+    }
+  ],
+  "stateful": false,
+  "weight_bin_size": 459886336,
+  "patches": [],
+  "shareable": true,
+  "state_bytes": 0,
+  "expected_warm_load_ms": {
+    "main": 0
+  },
+  "generation_peak_bytes": 117927936
+}

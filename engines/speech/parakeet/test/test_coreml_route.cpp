@@ -1680,13 +1680,19 @@ void case_eou_window() {
 }
 
 // The offline encoder templates are traced at 15 s, the capacity the TDT
-// route serves in one pass (1 + 240000 / 160 mel frames).
+// route serves in one pass and the CTC and Unified RNN-T routes tile
+// (1 + 240000 / 160 mel frames).
 void case_offline_encoder_templates() {
     const int window_mel = 1 + 16000 * 15 / 160;
     CHECK(window_mel == 1501, "15 s is 1501 mel frames");
     const std::vector<std::string> & ids = encoder_template_ids();
-    CHECK(std::find(ids.begin(), ids.end(), "parakeet-tdt-600m-f" + std::to_string(window_mel) + "-p6") != ids.end(),
+    const std::string suffix = "-600m-f" + std::to_string(window_mel) + "-p6";
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-tdt" + suffix) != ids.end(),
           "the TDT 0.6B template is traced at 15 s with 6-bit weights");
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-ctc" + suffix) != ids.end(),
+          "the CTC 0.6B template is traced at 15 s with 6-bit weights");
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-unified" + suffix) != ids.end(),
+          "the Unified RNN-T 0.6B template is traced at 15 s with 6-bit weights");
 }
 
 // A stream window whose last mel frame is zero is a full Core ML call only
