@@ -46,12 +46,8 @@ struct NmtBackendInterface {
   ggml_backend_buffer_type_t (*deviceBufferType)(ggml_backend_dev_t device);
 };
 
-// Shared GPU device selection used by both nmt_backend_init_gpu (for backend
-// init) and make_buft_list (for buffer-type assignment). Returning the same
-// dev pointer from one helper guarantees compute and tensor-buffer placement
-// agree — repeated drift between the two functions has been a maintenance
-// hazard (see QVAC-17790 round-8 R8-D1). gpuDevice is an ordinal within the
-// eligible family inventory, which lists dedicated GPUs before integrated ones.
+// Select the same GPU for compute and weight buffers. gpuDevice is an ordinal
+// within the eligible family inventory, which lists dedicated GPUs first.
 // mainGpu overrides legacy selectors and addresses a raw registry index or GPU
 // class. legacyGpuSelection preserves backend-first ordering for explicitly
 // supplied legacy ordinals; automatic selection prefers dedicated GPUs

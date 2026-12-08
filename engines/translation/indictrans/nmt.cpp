@@ -193,23 +193,30 @@ int nmt_full(struct nmt_context* ctx, const char* input_text) {
     return -1;
   }
 
-  for (size_t i = 0; i < state->text_tokens.size() -
-                             (state->text_tokens.back() == 0 ? 1 : 0);) {
+  const int chunk_size = ctx->model.hparams.n_encoder_ctx;
+  if (chunk_size <= static_cast<int>(state->source_language_prefix_size)) {
+    nmt_log(GGML_LOG_LEVEL_ERROR, "Encoder context is too small for the language prefix");
+    return -1;
+  }
+
+  const auto& tokens = state->text_tokens;
+  const size_t end = tokens.size() - (tokens.back() == 0 ? 1 : 0);
+  for (size_t i = 0; i < end;) {
     state->text_tokens_begin = i;
-    const size_t remaining_tokens = state->text_tokens.size() - i;
-    state->tokens_to_process = static_cast<int32_t>(std::min(
-        remaining_tokens,
-        static_cast<size_t>(ctx->model.hparams.n_encoder_ctx)));
+    const size_t prefix_size = i == 0 ? 0 : state->source_language_prefix_size;
+    const size_t new_tokens = std::min(tokens.size() - i, chunk_size - prefix_size);
+    state->tokens_to_process = static_cast<int32_t>(prefix_size + new_tokens);
 
     int result = nmt_process_chunk(ctx);
     if (result != 0) {
+      nmtResetState(ctx);
       nmt_log(
           GGML_LOG_LEVEL_ERROR,
           "Failed to process chunk");
       return result;
     }
 
-    i += state->tokens_to_process;
+    i += new_tokens;
   }
 
   return 0;

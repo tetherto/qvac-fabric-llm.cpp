@@ -218,8 +218,8 @@ int nmtDecodeBeamSearch(
     if (!nmtDecodeGraph(*ctx, batch, state)) {
       nmt_log(
           GGML_LOG_LEVEL_ERROR,
-          "Beam search decode step failed; keeping the beams so far");
-      break;
+          "Beam search decode step failed");
+      return -1;
     }
 
     all_logits.resize(static_cast<size_t>(batch.n_tokens) * vocab_size);

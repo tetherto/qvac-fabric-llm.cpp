@@ -136,11 +136,7 @@ static buft_list_t make_buft_list(const nmt_context_params& params) {
   oss2 << "Total backends available: " << ggml_backend_dev_count();
   nmt_log(GGML_LOG_LEVEL_DEBUG, oss2.str());
 
-  // GPU buft selection — delegate to the shared selector in nmt_utils so
-  // tensor buffers live on the same device nmt_backend_init_gpu picks.
-  // Repeated drift between this path and nmt_backend_init_gpu has been a
-  // recurring source of scheduler crashes (R2-C1, R4-C2); the shared helper
-  // is the structural fix per QVAC-17790 round-8 R8-D1.
+  // Use the same device selector for weight buffers and runtime compute.
   ggml_backend_dev_t selected_dev = nmtSelectGpuDevice(
       params.use_gpu,
       params.gpu_backend,
@@ -881,8 +877,11 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
 
   // load weights
   {
-    size_t total_size = 0;
     model.n_loaded = 0;
+    auto pending_tensors = model.tensors;
+    if (!hparams.has_lm_head) {
+      pending_tensors.erase("lm_head.weight");
+    }
 
     std::vector<char> read_buf;
 
@@ -891,13 +890,15 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
       int32_t length;
       int32_t ttype;
 
-      read_safe(loader, n_dims);
-      read_safe(loader, length);
-      read_safe(loader, ttype);
-
-      if (loader->eof(loader->context)) {
+      const size_t dims_bytes = loader->read(loader->context, &n_dims, sizeof(n_dims));
+      if (dims_bytes == 0 && loader->eof(loader->context)) {
         break;
       }
+      if (dims_bytes != sizeof(n_dims) || !read_safe(loader, length) ||
+          !read_safe(loader, ttype)) {
+        return false;
+      }
+      BYTESWAP_VALUE(n_dims);
 
       int32_t nelements = 1;
       int32_t ne[NMT_MAX_TENSOR_DIMS] = {1, 1, 1, 1};
@@ -910,11 +911,13 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
         return false;
       }
 
-      if (model.tensors.find(name) == model.tensors.end()) {
+      const auto pending = pending_tensors.find(name);
+      if (pending == pending_tensors.end()) {
+        nmt_log(GGML_LOG_LEVEL_ERROR, "Unexpected or duplicate checkpoint tensor");
         return false;
       }
 
-      auto tensor = model.tensors[name.data()];
+      auto tensor = pending->second;
 
       if (ggml_nelements(tensor) != nelements) {
         // __func__, ne[0], ne[1], ne[2], (int) tensor->ne[0], (int)
@@ -957,20 +960,13 @@ static bool nmt_model_load(struct nmt_model_loader* loader, nmt_context& ctx) {
         ggml_backend_tensor_set(tensor, read_buf.data(), 0, tensor_size);
       }
 
-      total_size += tensor_size;
+      pending_tensors.erase(pending);
       model.n_loaded++;
     }
 
-    if (model.n_loaded == 0) {
-    } else {
-      size_t expected = model.tensors.size();
-      if (model.type == MODEL_INDICTRANS && !hparams.has_lm_head &&
-          model.m_lm_head_w != nullptr) {
-        expected -= 1;
-      }
-      if ((size_t)model.n_loaded != expected) {
-        return false;
-      }
+    if (!pending_tensors.empty()) {
+      nmt_log(GGML_LOG_LEVEL_ERROR, "Checkpoint is missing required tensors");
+      return false;
     }
   }
 
