@@ -975,51 +975,26 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_c8_prep(ggml_metal_library_t lib) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_c8_prep");
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, "kernel_gated_delta_net_c8_prep", "kernel_gated_delta_net_c8_prep", nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op, bool raw_gates) {
-    // The MLX-style SIMD-group path currently handles scalar-gate prefill
+    // The MLX-style SIMD-group path (two passes, see kernel_gated_delta_net_c8_prep) handles scalar-gate prefill
     // with one final-state snapshot. Other layouts and modes use the sequential kernel.
     // The chunked solve requires L2-normalized keys for stable results.
     const bool use_mlx_c8 = !raw_gates &&
         ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_simdgroup_mm &&
-        op->src[0]->type == GGML_TYPE_F32 &&
-        op->src[1]->type == GGML_TYPE_F32 &&
-        op->src[2]->type == GGML_TYPE_F32 &&
-        op->src[3]->type == GGML_TYPE_F32 &&
-        op->src[4]->type == GGML_TYPE_F32 &&
-        op->src[5]->type == GGML_TYPE_F32 &&
-        op->src[0]->ne[0] == 128 &&
-        op->src[1]->ne[0] == 128 &&
-        op->src[2]->ne[0] == 128 &&
-        op->src[3]->ne[0] == 1 &&
-        op->src[0]->ne[1] == op->src[1]->ne[1] &&
-        op->src[0]->ne[2] == op->src[2]->ne[2] &&
-        op->src[1]->ne[2] == op->src[2]->ne[2] &&
-        op->src[0]->ne[3] == op->src[2]->ne[3] &&
-        op->src[1]->ne[3] == op->src[2]->ne[3] &&
-        op->src[3]->ne[1] == op->src[2]->ne[1] &&
-        op->src[4]->ne[1] == op->src[2]->ne[1] &&
-        op->src[3]->ne[2] == op->src[2]->ne[2] &&
-        op->src[4]->ne[2] == op->src[2]->ne[2] &&
-        op->src[3]->ne[3] == op->src[2]->ne[3] &&
-        op->src[4]->ne[3] == op->src[2]->ne[3] &&
-        op->src[2]->ne[1] * op->src[2]->ne[3] >= 8 &&
-        op->src[2]->ne[2] >= 16 &&
-        ggml_get_op_params_i32(op, 0) == 1 &&
-        ggml_is_contiguous(op->src[0]) &&
-        ggml_is_contiguous(op->src[1]) &&
-        op->src[2]->nb[0] == sizeof(float) &&
-        op->src[2]->nb[1] == 128*sizeof(float) &&
-        op->src[2]->nb[2] >= op->src[2]->ne[1]*op->src[2]->nb[1] &&
-        op->src[2]->nb[3] >= op->src[2]->ne[2]*op->src[2]->nb[2] &&
-        op->src[2]->nb[2] % sizeof(float) == 0 &&
-        op->src[2]->nb[3] % sizeof(float) == 0 &&
-        ggml_is_contiguous(op->src[3]) &&
-        ggml_is_contiguous(op->src[4]) &&
-        ggml_is_contiguous(op->src[5]);
+        ggml_metal_gdn_c8_ok(op);
     if (use_mlx_c8) {
-        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_mlx_c8");
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_mlx_c8p");
         if (!res.pipeline) {
-            res = ggml_metal_library_compile_pipeline(lib, "kernel_gated_delta_net_mlx_c8", "kernel_gated_delta_net_mlx_c8", nullptr);
+            res = ggml_metal_library_compile_pipeline(lib, "kernel_gated_delta_net_mlx_c8p", "kernel_gated_delta_net_mlx_c8p", nullptr);
         }
         if (res.pipeline) {
             res.nsg = 4;

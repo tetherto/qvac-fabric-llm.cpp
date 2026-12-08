@@ -50,6 +50,58 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+bool ggml_metal_gdn_c8_ok(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_GATED_DELTA_NET &&
+        op->src[0]->type == GGML_TYPE_F32 &&
+        op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[2]->type == GGML_TYPE_F32 &&
+        op->src[3]->type == GGML_TYPE_F32 &&
+        op->src[4]->type == GGML_TYPE_F32 &&
+        op->src[5]->type == GGML_TYPE_F32 &&
+        op->src[0]->ne[0] == 128 &&
+        op->src[1]->ne[0] == 128 &&
+        op->src[2]->ne[0] == 128 &&
+        op->src[3]->ne[0] == 1 &&
+        op->src[0]->ne[1] == op->src[1]->ne[1] &&
+        op->src[0]->ne[2] == op->src[2]->ne[2] &&
+        op->src[1]->ne[2] == op->src[2]->ne[2] &&
+        op->src[0]->ne[3] == op->src[2]->ne[3] &&
+        op->src[1]->ne[3] == op->src[2]->ne[3] &&
+        op->src[3]->ne[1] == op->src[2]->ne[1] &&
+        op->src[4]->ne[1] == op->src[2]->ne[1] &&
+        op->src[3]->ne[2] == op->src[2]->ne[2] &&
+        op->src[4]->ne[2] == op->src[2]->ne[2] &&
+        op->src[3]->ne[3] == op->src[2]->ne[3] &&
+        op->src[4]->ne[3] == op->src[2]->ne[3] &&
+        op->src[2]->ne[1] * op->src[2]->ne[3] >= 8 &&
+        op->src[2]->ne[2] >= 16 &&
+        ggml_get_op_params_i32(op, 0) == 1 &&
+        ggml_is_contiguous(op->src[0]) &&
+        ggml_is_contiguous(op->src[1]) &&
+        op->src[2]->nb[0] == sizeof(float) &&
+        op->src[2]->nb[1] == 128*sizeof(float) &&
+        op->src[2]->nb[2] >= op->src[2]->ne[1]*op->src[2]->nb[1] &&
+        op->src[2]->nb[3] >= op->src[2]->ne[2]*op->src[2]->nb[2] &&
+        op->src[2]->nb[2] % sizeof(float) == 0 &&
+        op->src[2]->nb[3] % sizeof(float) == 0 &&
+        ggml_is_contiguous(op->src[3]) &&
+        ggml_is_contiguous(op->src[4]) &&
+        ggml_is_contiguous(op->src[5]);
+}
+
+size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op) {
+    if (!ggml_metal_gdn_c8_ok(op)) {
+        return 0;
+    }
+
+    const int64_t Hv = op->src[2]->ne[1];
+    const int64_t T  = op->src[2]->ne[2];
+    const int64_t B  = op->src[2]->ne[3];
+
+    // per chunk: W (8 x 128), T (8 x 8), masked Q K^T (8 x 8)
+    return (size_t) B*Hv*((T + 7)/8)*(128*8 + 8*8 + 8*8)*sizeof(float);
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];

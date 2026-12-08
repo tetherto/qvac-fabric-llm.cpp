@@ -443,13 +443,117 @@ SOFTWARE.
     AT(M, 1) = static_cast<float>((SRC)[(fn + 1) * (LD) + fm]);                \
   }
 
-#define PROCESS_CHUNK_SG(B, S_tile, VALID)                                     \
+// chunked prefill in two passes (MLX's 8-token WY chunk form): the parts of a chunk that do not depend on
+// the state (W = diag(e^gamma) T diag(beta) K, T and the masked Q K^T) are computed once per (chunk, v head)
+// by kernel_gated_delta_net_c8_prep, fully in parallel, so the sequential pass only does the state products.
+// beta is applied to V in the sequential pass, as in the single-pass form (folding it into T changes the
+// rounding). layout per (seq, v head, chunk): [W: C x Dk][T: C x C][QK: C x C]
+
+constant constexpr int GDN_C8_PREP = 128*8 + 8*8 + 8*8;
+
+kernel void kernel_gated_delta_net_c8_prep(
+    constant ggml_metal_kargs_gated_delta_net & args [[buffer(0)]],
+    const device float* q [[buffer(1)]],
+    const device float* k [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    device float* prep [[buffer(5)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+  constexpr int Dk = 128, C = 8;
+  const int Hk = args.ne01;
+  const int Hv = args.ne21;
+  const int T = args.ne22;
+  const int nc = (T + C - 1) / C;
+  const int c = tgpig.x;
+  const int hv_idx = tgpig.y;
+  const int b_idx = tgpig.z;
+  const int hk_idx = hv_idx % Hk;
+  const int t0 = c * C;
+  const short valid_rows = short(min(C, T - t0));
+
+  const short qid = thread_index_in_simdgroup / 4;
+  const short fm = (qid & 4) + ((thread_index_in_simdgroup / 2) % 4);
+  const short fn = (qid & 2) * 2 + (thread_index_in_simdgroup % 2) * 2;
+
+  auto g_ = g + ulong(b_idx) * ulong(T) * ulong(Hv) + ulong(t0) * ulong(Hv);
+  auto beta_ = beta + ulong(b_idx) * ulong(T) * ulong(Hv) + ulong(t0) * ulong(Hv);
+  auto q_ = q + ulong(b_idx) * (args.nb03 / sizeof(float)) + ulong(hk_idx) * (args.nb01 / sizeof(float)) + ulong(t0) * ulong(Hk * Dk);
+  auto k_ = k + ulong(b_idx) * (args.nb13 / sizeof(float)) + ulong(hk_idx) * (args.nb11 / sizeof(float)) + ulong(t0) * ulong(Hk * Dk);
+
+  device float* W_out = prep + ((ulong(b_idx) * ulong(Hv) + ulong(hv_idx)) * ulong(nc) + ulong(c)) * ulong(GDN_C8_PREP);
+  device float* T_out = W_out + C * Dk;
+  device float* Q_out = T_out + C * C;
+
+  threadgroup float gamma[C];
+
+  float g_val = (thread_index_in_simdgroup < (uint)valid_rows) ? g_[thread_index_in_simdgroup * Hv + hv_idx] : 0.0f;
+  float gamma_val = simd_prefix_inclusive_sum(g_val);
+  if (thread_index_in_simdgroup < C) {
+    gamma[thread_index_in_simdgroup] = gamma_val;
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float gamma_fm = metal::fast::exp(gamma[fm]);
+  const float gamma_fmdfn = metal::fast::exp(gamma[fm] - gamma[fn]);
+  const float gamma_fmdfn1 = metal::fast::exp(gamma[fm] - gamma[fn + 1]);
+
+  const float beta_fm  = (fm     < valid_rows) ? beta_[fm * Hv + hv_idx] : 0.0f;
+
+  simdgroup_float8x8 K_tile, KT_tile, Q_tile, W_tile, KKt_tile, KKtK_tile, QKt_tile;
+
+  simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.f);
+  AT(I_tile, 0) = (fm == fn) ? 1.0f : 0.0f;
+  AT(I_tile, 1) = (fm == fn + 1) ? 1.0f : 0.0f;
+
+  KKt_tile = make_filled_simdgroup_matrix<float, 8>(0.f);
+  QKt_tile = make_filled_simdgroup_matrix<float, 8>(0.f);
+  _Pragma("clang loop unroll(full)")
+  for (int kk = 0; kk < Dk; kk += 8) {
+    LOAD_M(K_tile, k_ + kk, Dk * Hk, true)
+    LOAD_MT(KT_tile, k_ + kk, Dk * Hk, true)
+    LOAD_M(Q_tile, q_ + kk, Dk * Hk, true)
+    simdgroup_multiply_accumulate(KKt_tile, K_tile, KT_tile, KKt_tile);
+    simdgroup_multiply_accumulate(QKt_tile, Q_tile, KT_tile, QKt_tile);
+  }
+
+  KKtK_tile = KKt_tile;
+  SCALE_TRIEQ(KKtK_tile, beta_fm, beta_fm)
+
+  simdgroup_float8x8 Tinv, P;
+  AT(P, 0) = AT(KKtK_tile, 0);
+  AT(P, 1) = AT(KKtK_tile, 1);
+  SUB(Tinv, I_tile, KKtK_tile)
+
+  _Pragma("clang loop unroll(full)")
+  for (int step = 1; (1 << step) < C; step++) {
+    simdgroup_multiply(P, P, P);
+    simdgroup_multiply_accumulate(Tinv, Tinv, P, Tinv);
+  }
+
+  _Pragma("clang loop unroll(full)")
+  for (int kk = 0; kk < Dk; kk += 8) {
+    LOAD_M(K_tile, k_ + kk, Dk * Hk, true)
+    SCALE(K_tile, beta_fm)
+    simdgroup_multiply(W_tile, Tinv, K_tile);
+    SCALE(W_tile, gamma_fm)
+    simdgroup_store(W_tile, W_out + kk, Dk, ulong2(0, 0), false);
+  }
+
+  SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)
+  simdgroup_store(Tinv, T_out, C, ulong2(0, 0), false);
+
+  SCALE_TRI(QKt_tile, gamma_fmdfn, gamma_fmdfn1)
+  simdgroup_store(QKt_tile, Q_out, C, ulong2(0, 0), false);
+}
+
+#define PROCESS_CHUNK_SGP(B, S_tile, VALID)                                    \
   {                                                                            \
     const short valid_rows = (VALID);                                          \
     simdgroup_barrier(mem_flags::mem_threadgroup);                             \
                                                                                \
     float g_val = (thread_index_in_simdgroup < (uint)valid_rows)               \
-        ? g_[thread_index_in_simdgroup * Hv + hv_idx]                                                      \
+        ? g_[thread_index_in_simdgroup * Hv + hv_idx]                          \
         : 0.0f;                                                                \
                                                                                \
     float gamma_val = simd_prefix_inclusive_sum(g_val);                        \
@@ -460,67 +564,36 @@ SOFTWARE.
     simdgroup_barrier(mem_flags::mem_threadgroup);                             \
                                                                                \
     float gamma_fm = metal::fast::exp(gamma[fm]);                              \
-    float gamma_fmdfn = metal::fast::exp(gamma[fm] - gamma[fn]);               \
-    float gamma_fmdfn1 = metal::fast::exp(gamma[fm] - gamma[fn + 1]);          \
     float gamma_Cdfn = metal::fast::exp(gamma[C - 1] - gamma[fn]);             \
     float gamma_Cdfn1 = metal::fast::exp(gamma[C - 1] - gamma[fn + 1]);        \
     float gamma_C = metal::fast::exp(gamma[C - 1]);                            \
                                                                                \
-    float beta_fm = (fm < valid_rows) ? beta_[fm * Hv + hv_idx] : 0.0f;        \
-                                                                               \
-    KKt_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                    \
-    _Pragma("clang loop unroll(full)")                                                      \
-    for (int kk = 0; kk < Dk; kk += 8) {                                       \
-      LOAD_M(K_tile, k_ + kk, Dk * Hk, B)                                      \
-      LOAD_MT(KT_tile, k_ + kk, Dk * Hk, B)                                    \
-      simdgroup_multiply_accumulate(KKt_tile, K_tile, KT_tile, KKt_tile);      \
-    }                                                                          \
-                                                                               \
-    KKtK_tile = KKt_tile;                                                      \
-    SCALE_TRIEQ(KKtK_tile, beta_fm, beta_fm)                                   \
-                                                                               \
-    simdgroup_float8x8 Tinv, P;                                                \
-    AT(P, 0) = AT(KKtK_tile, 0);                                               \
-    AT(P, 1) = AT(KKtK_tile, 1);                                               \
-    SUB(Tinv, I_tile, KKtK_tile)                                               \
-                                                                               \
-    _Pragma("clang loop unroll(full)")                                                      \
-    for (int step = 1; (1 << step) < C; step++) {                              \
-      simdgroup_multiply(P, P, P);                                             \
-      simdgroup_multiply_accumulate(Tinv, Tinv, P, Tinv);                      \
-    }                                                                          \
-                                                                               \
     WS_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                     \
-    _Pragma("clang loop unroll(full)")                                                      \
+    _Pragma("clang loop unroll(full)")                                         \
     for (int kk = 0; kk < Dk; kk += 8) {                                       \
-      LOAD_M(K_tile, k_ + kk, Dk * Hk, B)                                      \
-      SCALE(K_tile, beta_fm)                                                   \
-      simdgroup_multiply(W_tile, Tinv, K_tile);                                \
-      SCALE(W_tile, gamma_fm)                                                  \
+      simdgroup_load(W_tile, p_ + kk, Dk, ulong2(0, 0), false);                \
       simdgroup_multiply_accumulate(WS_tile, W_tile, S_tile[kk / 8], WS_tile); \
     }                                                                          \
                                                                                \
-    SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)                                 \
-                                                                               \
+    simdgroup_load(Tinv, p_ + C * Dk, C, ulong2(0, 0), false);                 \
     LOAD_M(V_tile, v_ + dv_idx, args.ns22, B)                                  \
-    SCALE(V_tile, beta_fm)                                                     \
+    {                                                                          \
+      const float beta_fm = (fm < valid_rows) ? beta_[fm * Hv + hv_idx] : 0.0f; \
+      SCALE(V_tile, beta_fm)                                                   \
+    }                                                                          \
     simdgroup_multiply(U_tile, Tinv, V_tile);                                  \
     SUB(delta_tile, U_tile, WS_tile)                                           \
                                                                                \
     tmp_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                    \
-    QKt_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                    \
-    _Pragma("clang loop unroll(full)")                                                      \
+    _Pragma("clang loop unroll(full)")                                         \
     for (int kk = 0; kk < Dk; kk += 8) {                                       \
       LOAD_M(Q_tile, q_ + kk, Hk * Dk, B)                                      \
-      LOAD_MT(K_tile, k_ + kk, Hk * Dk, B)                                     \
-      simdgroup_multiply_accumulate(QKt_tile, Q_tile, K_tile, QKt_tile);       \
       SCALE(Q_tile, gamma_fm)                                                  \
       simdgroup_multiply_accumulate(                                           \
           tmp_tile, Q_tile, S_tile[kk / 8], tmp_tile);                         \
     }                                                                          \
                                                                                \
-    SCALE_TRI(QKt_tile, gamma_fmdfn, gamma_fmdfn1)                             \
-                                                                               \
+    simdgroup_load(QKt_tile, p_ + C * Dk + C * C, C, ulong2(0, 0), false);     \
     simdgroup_multiply_accumulate(out_tile, QKt_tile, delta_tile, tmp_tile);   \
                                                                                \
     if (fm < valid_rows) {                                                     \
@@ -528,7 +601,7 @@ SOFTWARE.
       y[ulong(fm) * ulong(Hv) * ulong(Dv) + ulong(dv_idx) + ulong(fn + 1)] = AT(out_tile, 1) * (1.0f / sqrt(128.0f));   \
     }                                                                          \
                                                                                \
-    _Pragma("clang loop unroll(full)")                                                      \
+    _Pragma("clang loop unroll(full)")                                         \
     for (int kk = 0; kk < Dk; kk += 8) {                                       \
       LOAD_MT(K_tile, k_ + kk, Hk * Dk, B)                                     \
       SCALE2(K_tile, gamma_Cdfn, gamma_Cdfn1)                                  \
@@ -537,7 +610,7 @@ SOFTWARE.
     }                                                                          \
   }
 
-kernel void kernel_gated_delta_net_mlx_c8(
+kernel void kernel_gated_delta_net_mlx_c8p(
     constant ggml_metal_kargs_gated_delta_net & args [[buffer(0)]],
     const device float* q [[buffer(1)]],
     const device float* k [[buffer(2)]],
@@ -547,6 +620,7 @@ kernel void kernel_gated_delta_net_mlx_c8(
     const device float* state_in [[buffer(6)]],
     device float* y [[buffer(7)]],
     device float* dst_fuse [[buffer(8)]],
+    const device float* prep [[buffer(11)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
@@ -554,6 +628,7 @@ kernel void kernel_gated_delta_net_mlx_c8(
   const int Hk = args.ne01;
   const int Hv = args.ne21;
   const int T = args.ne22;
+  const int nc = (T + C - 1) / C;
   const ulong n = ulong(tgpig.z) * ulong(Hv) + ulong(tgpig.y);
   const int b_idx = tgpig.z;
   const int hv_idx = tgpig.y;
@@ -568,30 +643,27 @@ kernel void kernel_gated_delta_net_mlx_c8(
   auto dv_idx = tgpig.x * 32 + thread_position_in_threadgroup.y * 8;
   const short sg_id = thread_position_in_threadgroup.y; // 0..3
 
-  // set up pointers
-  // g: [B, T, Hv] (log gate)
   auto g_ = g + ulong(b_idx) * ulong(T) * ulong(Hv);
 
-  // q, k: [B, T, Hk, Dk]
   auto q_ = q + ulong(b_idx) * (args.nb03 / sizeof(float)) + ulong(hk_idx) * (args.nb01 / sizeof(float));
   auto k_ = k + ulong(b_idx) * (args.nb13 / sizeof(float)) + ulong(hk_idx) * (args.nb11 / sizeof(float));
 
-  // v, y: [B, T, Hv, Dv]
   device float* out_base = y;
   y += ulong(b_idx) * ulong(T) * ulong(Hv) * ulong(Dv) + ulong(hv_idx) * ulong(Dv);
   auto v_ = v + ulong(b_idx) * (args.nb23 / sizeof(float)) + ulong(hv_idx) * (args.nb21 / sizeof(float));
   auto beta_ = beta + ulong(b_idx) * ulong(T) * ulong(Hv);
 
-  // state_in, state_out: [B, Hv, Dv, Dk]
+  // the precomputed chunks of this (seq, v head)
+  auto p_ = prep + n * ulong(nc) * ulong(GDN_C8_PREP);
+
   auto i_state = state_in + (n * ulong(Dv) + ulong(dv_idx)) * ulong(Dk);
   const ulong attn_size = ulong(T) * ulong(Hv) * ulong(Dv) * ulong(args.ne23);
   auto o_state = (args.nb_out > 0 ? dst_fuse : out_base + attn_size) + (n * ulong(Dv) + ulong(dv_idx)) * ulong(Dk);
 
   simdgroup_float8x8 S_tile[Dk / 8];
 
-  // simdgroup matrices
-  simdgroup_float8x8 V_tile, K_tile, KT_tile, Q_tile;
-  simdgroup_float8x8 W_tile, U_tile;
+  simdgroup_float8x8 V_tile, K_tile, Q_tile;
+  simdgroup_float8x8 W_tile, U_tile, Tinv;
   simdgroup_float8x8 WS_tile;
   simdgroup_float8x8 delta_tile;
   simdgroup_float8x8 tmp_tile;
@@ -599,33 +671,26 @@ kernel void kernel_gated_delta_net_mlx_c8(
   simdgroup_float8x8 out_tile;
   simdgroup_float8x8 KD_tile;
 
-  // tiles for WY form computation
-  simdgroup_float8x8 KKtK_tile, KKt_tile;
-
   threadgroup float gamma_all[C * 4];
   threadgroup float* gamma = gamma_all + sg_id * C;
 
-  simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.f);
-  AT(I_tile, 0) = (fm == fn) ? 1.0f : 0.0f;
-  AT(I_tile, 1) = (fm == fn + 1) ? 1.0f : 0.0f;
-
-  // load initial state into registers
   for (int kk = 0; kk < Dk; kk += 8) {
     simdgroup_load(S_tile[kk / 8], i_state + kk, Dk, ulong2(0, 0), true);
   }
 
   int t = 0;
   for (; t + C <= T; t += C) {
-    PROCESS_CHUNK_SG(false, S_tile, C);
+    PROCESS_CHUNK_SGP(false, S_tile, C);
     q_ += C * Hk * Dk;
     k_ += C * Hk * Dk;
     v_ += C * args.ns22;
-    beta_ += C * Hv;
     y += C * Hv * Dv;
     g_ += C * Hv;
+    beta_ += C * Hv;
+    p_ += GDN_C8_PREP;
   }
   if (t < T) {
-    PROCESS_CHUNK_SG(true, S_tile, short(T - t));
+    PROCESS_CHUNK_SGP(true, S_tile, short(T - t));
   }
 
   _Pragma("clang loop unroll(full)")
@@ -633,6 +698,8 @@ kernel void kernel_gated_delta_net_mlx_c8(
     simdgroup_store(S_tile[kk / 8], o_state + kk, Dk, ulong2(0, 0), true);
   }
 }
+
+#undef PROCESS_CHUNK_SGP
 
 #undef AT
 #undef SUB
@@ -644,7 +711,6 @@ kernel void kernel_gated_delta_net_mlx_c8(
 #undef SCALE_TRIEQ
 #undef LOAD_M
 #undef LOAD_MT
-#undef PROCESS_CHUNK_SG
 
 // Backward of gated_delta_net.
 constant short FC_gdn_back_S_v [[function_constant(FC_GATED_DELTA_NET + 10)]];

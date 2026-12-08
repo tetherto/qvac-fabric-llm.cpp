@@ -2979,6 +2979,39 @@ static void ggml_metal_op_gated_delta_net_encode(
     const int nsg = pipeline.nsg;
 
     if (pipeline.gdn_c8) {
+        // the state-independent part of every chunk, then the sequential pass over the chunks
+        ggml_metal_buffer_id bid_prep = ggml_metal_get_buffer_id(op);
+        bid_prep.offs += GGML_PAD(ggml_nbytes(op), 256);
+
+        ggml_metal_encoder_set_buffer(enc, bid_prep, 11);
+
+        auto pipeline_prep = ggml_metal_library_get_pipeline_gated_delta_net_c8_prep(lib);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline_prep);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1); // q
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2); // k
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 3); // gate
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), 4); // beta
+        ggml_metal_encoder_set_buffer  (enc, bid_prep,                             5);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne22 + 7)/8, ne21, ne23, 32, 1, 1);
+
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ida = 0;
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++); // args
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++); // k
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++); // v
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst (attn)
+        ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
+        ggml_metal_encoder_set_buffer  (enc, bid_prep,                             11);
+
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne20 + 31)/32, ne21, ne23, 32, nsg, 1);
     } else {
         ggml_metal_encoder_dispatch_threadgroups(enc, (op->src[2]->ne[0] + nsg - 1)/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);

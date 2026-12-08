@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-metal-device.h"
+#include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
@@ -316,6 +317,13 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                 res += ggml_metal_op_flash_attn_ext_extra_kv_f16(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_idx(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_rows(tensor);
+            } break;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                const size_t extra = ggml_metal_gdn_c8_prep_size(tensor);
+                if (extra > 0) {
+                    res = GGML_PAD(res, 256) + extra;
+                }
             } break;
         case GGML_OP_FLASH_ATTN_EXT_BACK:
             {

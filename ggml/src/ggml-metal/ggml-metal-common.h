@@ -55,6 +55,13 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+// the chunked SIMD-group GDN prefill (kernel_gated_delta_net_mlx_c8p): 128-wide heads, scalar gates,
+// one final-state snapshot and at least 16 tokens
+bool ggml_metal_gdn_c8_ok(const struct ggml_tensor * op);
+
+// scratch of the c8 prepass: the state-independent part of every (seq, v head, 8-token chunk)
+size_t ggml_metal_gdn_c8_prep_size(const struct ggml_tensor * op);
+
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 
