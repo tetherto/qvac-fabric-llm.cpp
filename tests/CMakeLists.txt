@@ -414,7 +414,7 @@ set_tests_properties(test-llama-context PROPERTIES
     TIMEOUT 3600
 )
 
-# the recurrent-state cases with the deferred gated delta net commit (qwen35, qwen35moe)
+# the recurrent-state cases with the deferred gated delta net commit (qwen35, qwen35moe, qwen4exp)
 # its own working directory: the per-model logs would collide with test-llama-context under ctest -j
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-llama-context-gdn-deferred")
 llama_test(

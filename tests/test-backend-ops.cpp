@@ -25649,6 +25649,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 4, 2, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(10240, 128, 32, 8, 1, 8));
     test_cases.emplace_back(new test_gdn_conv_deferred(10240, 128, 32, 20, 1, 8));
+    // the qwen4exp 35B-A3B shapes (16 k heads, 32 v heads, 8192 conv channels) at the n_max 7 verify widths
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 8, 1, 2, false, 8, true, true, GDN_STATE_IN_PLACE));
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 1, 4, 2, false, 8, true, true, GDN_STATE_IN_PLACE));
+    test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 2, 8, 2, false, 8, true, true, GDN_STATE_IN_PLACE));
+    test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 8, 1, 8));
+    test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 1, 4, 8));
+    test_cases.emplace_back(new test_gdn_conv_deferred(8192, 128, 32, 2, 8, 8));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1, 4));

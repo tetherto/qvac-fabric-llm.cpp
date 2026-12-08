@@ -25,12 +25,19 @@ static bool gdn_deferred_requested(const llama_model * model) {
     llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
     const llm_arch arch = llama_arch_from_string(arch_name);
     const char * env = getenv("LLAMA_GDN_DEFERRED");
-    return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) && env && atoi(env) != 0;
+    return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) && env && atoi(env) != 0;
 }
 
 // the mode the context runs, after init may have turned a request off
 static bool gdn_deferred_active(llama_context * ctx) {
     return llama_memory_gdn_deferred(llama_get_memory(ctx));
+}
+
+// qwen4exp keeps a PLE conv history next to the gated delta net rows, which rolls back by snapshots in every mode
+static bool arch_keeps_ple_snapshots(const llama_model * model) {
+    char arch_name[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
+    return llama_arch_from_string(arch_name) == LLM_ARCH_QWEN4EXP;
 }
 
 // roll back multiple sequences, then replay them in a single batch whose per-seq token count exceeds n_ubatch: each
@@ -864,9 +871,11 @@ struct case_multi_seq_swap_rollback : ctx_test {
                 return res;
             }
 
-            // only left moved, so each copy holds its snapshots 1..rs_max: none of the neighbour, none in deferred mode
+            // only left moved, so each copy holds its snapshots 1..rs_max: none of the neighbour, and in deferred mode
+            // none but the PLE conv rows'
             const size_t n_left_copies = std::count(rows.rows.begin(), rows.rows.end(), (int64_t) n_draft - 1);
-            const bool   rows_ok = gdn_deferred_active(ctx.get()) ? rows.rows.empty() : n_left_copies == rows.rows.size();
+            const bool   snapshots     = !gdn_deferred_active(ctx.get()) || arch_keeps_ple_snapshots(mr.model);
+            const bool   rows_ok       = snapshots ? n_left_copies == rows.rows.size() : rows.rows.empty();
             TLOG_INF("%s: %s: %zu snapshot copies\n", __func__, c.name, rows.rows.size());
             CTX_REQUIRE(rows_ok, std::string(c.name) + ": a snapshot copy holds other rows than the moved seq's");
 
