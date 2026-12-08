@@ -363,6 +363,7 @@ set(TTS_CPP_LIB_SOURCES
     src/parler/dac_coreml.cpp
     src/parler/dac_source.cpp
     src/coreml_exit.cpp
+    src/coreml_cache.cpp
     src/parler/engine.cpp
     # Audio8 engine (DualAR semantic LM + DAC-style codec with in-process cloning).
     src/audio8/unicode.cpp
@@ -3674,6 +3675,13 @@ if (TTS_CPP_BUILD_TESTS)
         LABEL    "fixture"
         ARGS     "${TTS_CPP_TEST_REF_DIR}/lavasr-enhancer"
         REQUIRES "${TTS_CPP_TEST_REF_DIR}/lavasr-enhancer/real.npy")
+
+    # The Core ML host API (tts-cpp/coreml_cache.h) through the library, with
+    # Core ML on or off.
+    qvac_coreml_add_host_test(test-tts-coreml-cache tts-cpp test/test_coreml_cache.cpp)
+    if (TARGET test-tts-coreml-cache)
+        tts_cpp_apply_ccache(test-tts-coreml-cache)
+    endif()
 
     # LavaSR enhancer GGUF round-trip: load the converted GGUF via
     # load_enhancer_gguf() + the public tts_cpp::lavasr::Enhancer API, compare
