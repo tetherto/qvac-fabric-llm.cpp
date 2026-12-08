@@ -235,18 +235,18 @@ sampled a phase fails. Each constant is 1.25 times the largest value over
 every run on every validated host (`template.json` `memory`), rounded up to
 1 MiB, so a run that sets a new maximum fails until the constants are
 recomputed. Validated on `cpu_and_ane` on an Apple M2 (macOS 27.2.1, 7 runs)
-and the CI runners' Apple M4 Max (macOS 26.7.2, 42 runs), MiB:
+and the CI runners' Apple M4 Max (macOS 26.7.2, 48 runs), MiB:
 
 | Phase | M2 | M4 Max | Charged |
 |---|---|---|---|
-| encoder prepare (generate + compile) | 65.5–144.7 | 58.7–152.8 | 192 |
+| encoder prepare (generate + compile) | 65.5–144.7 | 58.7–158.3 | 198 |
 | encoder load + warm-up | 9.7–31.8 | 9.1–164.4 | 206 |
 | CFM prepare, Turbo / Multilingual | 256.7–284.0 / 152.0–288.0 | 258.4–300.6 / 253.4–319.0 | 376 / 399 |
-| CFM load + warm-up, Turbo / Multilingual | 121.7–203.3 / 129.3–305.0 | 131.8–339.0 / 108.2–343.3 | 424 / 430 |
+| CFM load + warm-up, Turbo / Multilingual | 121.7–203.3 / 129.3–305.0 | 114.5–339.0 / 108.2–343.3 | 424 / 430 |
 | HiFT prepare | 39.1–78.5 | 31.6–70.8 | 99 |
 | HiFT load + warm-up | 1.0–87.9 | 0.1–185.3 | 232 |
 | steady, every needed function ready | 0.0–211.4 | 0.0–404.4 | 630 / 646 (Turbo / Multilingual resident parts, CFM three weight copies) |
-| whole run | 282.4–488.6 | 284.8–551.4 | envelope 1054 / 1077 (1588 / 1610 with `prewarm: all`; CFM includes its rollback copy) |
+| whole run | 282.4–488.6 | 280.3–551.4 | envelope 1054 / 1077 (1588 / 1610 with `prewarm: all`; CFM includes its rollback copy) |
 | ANECompilerService while the encoder loads (absolute) | 625.5–848.9 | 154.2–858.8 | reserve 1074 |
 | ANECompilerService while CFM loads, Turbo / Multilingual | 702.0–867.9 / 633.4–1038.1 | 361.6–995.9 / 436.2–924.3 | reserve 1245 / 1298 |
 | ANECompilerService while HiFT loads | 303.8–796.9 | 188.8–885.2 | reserve 1107 |
