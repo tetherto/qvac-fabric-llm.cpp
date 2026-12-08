@@ -1233,17 +1233,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
-    beta = ggml_sigmoid(ctx0, beta);
-    cb(beta, "beta_sigmoid", il);
+    // the deferred commit (LLAMA_GDN_DEFERRED=1) replays the accepted rows of a speculative verify instead of keeping a
+    // state snapshot per row: the gdn op then activates the gates itself, and the conv op reads its window from the cell's
+    // input history and applies the q/k l2 norms (see build_conv_deferred and build_recurrent_attn)
+    const bool deferred = inp->rec_idx != nullptr;
 
-    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
-    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
-    cb(alpha_softplus, "a_softplus", il);
+    ggml_tensor * gate = alpha;
+    if (!deferred) {
+        beta = ggml_sigmoid(ctx0, beta);
+        cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
-    cb(gate, "gate", il);
+        ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
+        ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+        cb(alpha_softplus, "a_softplus", il);
 
-    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+        gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
+        cb(gate, "gate", il);
+    }
+
+    // a raw alpha from ssm_beta_alpha_cat is a strided view, which the deferred op reads as is
+    gate = ggml_is_contiguous(gate)
+        ? ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs)
+        : ggml_view_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs,
+                ggml_element_size(gate), gate->nb[1], gate->nb[2], 0);
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
@@ -1254,30 +1266,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
+    ggml_tensor * conv_qkv_mix = nullptr;
+    ggml_tensor * state        = nullptr;
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    cb(state, "state_predelta", il);
+    if (deferred) {
+        GGML_ASSERT(!ubatch.is_tree() && "tree verify needs rollback snapshots, not the deferred commit");
+        GGML_ASSERT(head_k_dim == head_v_dim);
 
-    // a tree (speculative verify) reads each token's window along its path, see ggml_ssm_conv_tree
-    ggml_tensor * conv_output_proper = nullptr;
-    if (ubatch.is_tree()) {
-        std::vector<int32_t> steps(conv_kernel_size - 1);
-        for (int64_t l = 0; l < conv_kernel_size - 1; ++l) {
-            steps[l] = (int32_t) (conv_kernel_size - 1 - l);
-        }
-        conv_output_proper = ggml_ssm_conv_tree(ctx0, conv_input, conv_kernel, build_tree_cols(conv_kernel_size - 1, steps));
+        conv_qkv_mix = build_conv_deferred(inp, qkv_mixed, conv_kernel, 2 * num_k_heads, head_k_dim, hparams.f_norm_rms_eps, il);
     } else {
-        conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+        ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size - 1, conv_channels, il);
+
+        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+
+        // a tree (speculative verify) reads each token's window along its path, see ggml_ssm_conv_tree
+        ggml_tensor * conv_output_proper = nullptr;
+        if (ubatch.is_tree()) {
+            std::vector<int32_t> steps(conv_kernel_size - 1);
+            for (int64_t l = 0; l < conv_kernel_size - 1; ++l) {
+                steps[l] = (int32_t) (conv_kernel_size - 1 - l);
+            }
+            conv_output_proper = ggml_ssm_conv_tree(ctx0, conv_input, conv_kernel, build_tree_cols(conv_kernel_size - 1, steps));
+        } else {
+            conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+        }
+        cb(conv_output_proper, "conv_output_raw", il);
+
+        conv_qkv_mix = ggml_silu(ctx0, conv_output_proper);
+        cb(conv_qkv_mix, "conv_output_silu", il);
     }
-    cb(conv_output_proper, "conv_output_raw", il);
-
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-    cb(conv_output_silu, "conv_output_silu", il);
-
-    ggml_tensor * conv_qkv_mix = conv_output_silu;
 
     int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
 
@@ -1307,14 +1325,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
-    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+    if (!deferred) {
+        q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+        k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+    } else {
+        // the base states of the cells, brought up to date by the op with their pending rows
+        state = build_rs_ssm(inp, ssm_states_all, n_seqs);
+    }
+
+    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    cb(state, "state_predelta", il);
 
     cb(q_conv, "q_conv_predelta", il);
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+    ggml_tensor * output = deferred
+        ? build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il, model.layers[il].ssm_dt, model.layers[il].ssm_a)
+        : build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
 
     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);

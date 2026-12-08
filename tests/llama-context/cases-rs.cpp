@@ -25,12 +25,19 @@ static bool gdn_deferred_requested(const llama_model * model) {
     llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
     const llm_arch arch = llama_arch_from_string(arch_name);
     const char * env = getenv("LLAMA_GDN_DEFERRED");
-    return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) && env && atoi(env) != 0;
+    return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) && env && atoi(env) != 0;
 }
 
 // the mode the context runs, after init may have turned a request off
 static bool gdn_deferred_active(llama_context * ctx) {
     return llama_memory_gdn_deferred(llama_get_memory(ctx));
+}
+
+// with the deferred gdn commit the gdn states keep no rollback snapshots, but qwen4exp's PLE conv history still does
+static bool deferred_keeps_snapshots(const llama_model * model) {
+    char arch_name[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
+    return llama_arch_from_string(arch_name) == LLM_ARCH_QWEN4EXP;
 }
 
 // roll back multiple sequences, then replay them in a single batch whose per-seq token count exceeds n_ubatch: each
@@ -276,8 +283,9 @@ struct case_rollback : ctx_test {
 
         // exact match - the same context configuration replaying the same tokens.
         // the deferred gdn commit saves the state through a host replay that sums in another order
-        // than the op, so the restored state matches the source only to rounding
-        const float nmse_eps = gdn_deferred_requested(mr.model) ? 1e-10f : 0.0f;
+        // than the op, so the restored state matches the source only to rounding: up to 4e-10 on
+        // Qwen4-35B-A3B Q8_0 (30 gdn layers), where a wrong replay row or conv window gives 1e-3 and more
+        const float nmse_eps = gdn_deferred_requested(mr.model) ? 1e-8f : 0.0f;
 
         std::vector<std::vector<float>> logits_src_replay(n_rollback);
         for (uint32_t i = 0; i < n_rollback; ++i) {
@@ -865,8 +873,10 @@ struct case_multi_seq_swap_rollback : ctx_test {
             }
 
             // only left moved, so each copy holds its snapshots 1..rs_max: none of the neighbour, none in deferred mode
+            // unless a state other than the gdn ones keeps snapshots there (see deferred_keeps_snapshots)
             const size_t n_left_copies = std::count(rows.rows.begin(), rows.rows.end(), (int64_t) n_draft - 1);
-            const bool   rows_ok = gdn_deferred_active(ctx.get()) ? rows.rows.empty() : n_left_copies == rows.rows.size();
+            const bool   rows_ok = gdn_deferred_active(ctx.get()) && !deferred_keeps_snapshots(mr.model) ?
+                rows.rows.empty() : n_left_copies == rows.rows.size();
             TLOG_INF("%s: %s: %zu snapshot copies\n", __func__, c.name, rows.rows.size());
             CTX_REQUIRE(rows_ok, std::string(c.name) + ": a snapshot copy holds other rows than the moved seq's");
 

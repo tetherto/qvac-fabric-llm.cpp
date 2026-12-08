@@ -4451,8 +4451,11 @@ ggml_tensor * llm_graph_context::build_rs(
     const auto * kv_state = inp->mctx;
 
     GGML_ASSERT(!in_place || !get_state_rows);
-    // the snapshot rows of s_copy and s_snap_dst address the planes of the cache states
-    GGML_ASSERT(s->ne[1] == (int64_t) kv_state->get_size() * kv_state->get_n_planes());
+    // the snapshot rows of s_copy and s_snap_dst address the planes of the cache states. with the deferred gdn commit the
+    // gdn states have one plane while the PLE conv history (qwen4exp) keeps its rollback planes: s_copy applies the pending
+    // rollback to every cell, extra cells included, so the gather rolls them back and no snapshot rows have to move
+    GGML_ASSERT(s->ne[1] == (int64_t) kv_state->get_size() * kv_state->get_n_planes() ||
+                (kv_state->get_gdn_deferred() && s->ne[1] == (int64_t) kv_state->get_size() * (1 + cparams.n_rs_seq)));
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch

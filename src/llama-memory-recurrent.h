@@ -93,6 +93,9 @@ public:
     bool    gdn_deferred = false;
     bool    gdn_inplace  = false; // update the base states in place (single cell only)
 
+    // a PLE conv history row (qwen4exp) with its rollback planes: it keeps them with the deferred gdn commit too
+    bool    ple_planes   = false;
+
     // the graph takes ragged ubatches (llama_batch_allocr::split_ragged): the conv and gated delta net ops
     // get per-sequence token ranges, so one ubatch can mix sequences of different lengths
     bool    rs_ragged    = false;
@@ -241,6 +244,10 @@ public:
 
     // planes of size rows in the r and s states: 1 + n_rs_seq with rollback snapshots, else 1
     uint32_t get_n_planes() const;
+
+    // planes of the states that keep rollback snapshots: as get_n_planes(), and with the deferred gdn commit 1 + n_rs_seq
+    // for the PLE conv history (the only state then read through s_copy)
+    uint32_t get_n_snap_planes() const;
 
     // the rollback snapshot rows that the extra states moved out by the ubatch take along (see build_rs); the full
     // (reserve) context reports every snapshot of every extra state
