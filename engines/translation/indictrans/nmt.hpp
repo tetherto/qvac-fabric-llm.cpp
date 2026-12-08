@@ -413,7 +413,8 @@ struct nmt_state {
 
   std::vector<nmt_token> text_tokens;
 
-  int text_tokens_begin = 0;
+  size_t source_language_prefix_size = 0;
+  size_t text_tokens_begin = 0;
   int tokens_to_process = 512;
 
   std::vector<int32_t> decoder_inputs;
@@ -432,11 +433,8 @@ struct nmt_context_params {
   std::string gpu_backend;
   NmtMainGpu main_gpu;
   bool legacy_gpu_selection = false;
-  // Minimum ne[1] (batch size) for Vulkan op offloading. Vulkan's default
-  // is 32, which means single-token decoder steps (ne[1]=1) stay on CPU.
-  // Set to 1 to force all ops to GPU; set to 0 to offload everything.
-  // Negative values are ignored (uses default). Propagated via the
-  // GGML_VK_OFFLOAD_MIN_BATCH env var.
+  // Retained for addon compatibility. Set GGML_OP_OFFLOAD_MIN_BATCH before
+  // backend registration to configure Fabric's process-wide threshold.
   int op_offload_min_batch;
 };
 
@@ -506,7 +504,7 @@ struct nmt_context {
   }
 
   void setTopK(int64_t top_k) {
-    if (top_k < 0 || top_k > vocab.src_token_to_id.size()) {
+    if (top_k < 0 || top_k > model.hparams.n_tgt_vocab) {
       throw std::runtime_error("Invalid top_k");
     }
     model.config.top_k = top_k;

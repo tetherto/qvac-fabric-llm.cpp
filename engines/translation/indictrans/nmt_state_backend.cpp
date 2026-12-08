@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
-#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -378,15 +377,7 @@ static ggml_backend_t nmt_backend_init_gpu(const nmt_context_params& params) {
       GGML_LOG_LEVEL_DEBUG,
       oss_gpu_init.str());
 
-  // Compute-device selection when use_gpu=true: GPU/IGPU Vulkan, Metal,
-  // OpenCL and CUDA are eligible; RPC is excluded. Without an explicit
-  // gpu_backend, OpenCL is only picked when QVAC_NMTCPP_USE_OPENCL is defined
-  // because Bergamot/IndicTrans on Adreno 830 hit a q4_0 transpose crash
-  // (QVAC-17790).
-  // Delegate to the shared selector so make_buft_list (in nmt_loader.cpp)
-  // and this function agree on the same physical device — historical
-  // drift between the two has caused scheduler crashes (R2-C1, R4-C2).
-  // See nmt_utils.hpp for the contract.
+  // Use the same device selector as weight allocation.
   dev = nmtSelectGpuDevice(
       params.use_gpu,
       params.gpu_backend,
@@ -432,36 +423,6 @@ nmt_backend_init(const nmt_context_params& params) {
       GGML_LOG_LEVEL_DEBUG,
       oss_backend_init.str());
 
-  if (params.op_offload_min_batch >= 0) {
-    static std::mutex s_offloadMtx;
-    static int s_offloadFirstVal = -1;
-
-    std::lock_guard<std::mutex> lk(s_offloadMtx);
-    if (s_offloadFirstVal < 0) {
-      s_offloadFirstVal = params.op_offload_min_batch;
-      std::string val = std::to_string(params.op_offload_min_batch);
-#ifdef _WIN32
-      _putenv_s("GGML_VK_OFFLOAD_MIN_BATCH", val.c_str());
-#else
-      setenv("GGML_VK_OFFLOAD_MIN_BATCH", val.c_str(), 1);
-#endif
-      std::ostringstream oss_offload;
-      oss_offload << "Set GGML_VK_OFFLOAD_MIN_BATCH="
-                  << params.op_offload_min_batch;
-      nmt_log(
-          GGML_LOG_LEVEL_DEBUG,
-          oss_offload.str());
-    } else if (s_offloadFirstVal != params.op_offload_min_batch) {
-      std::ostringstream oss_offload;
-      oss_offload << "op_offload_min_batch=" << params.op_offload_min_batch
-                  << " requested but process-wide value already set to "
-                  << s_offloadFirstVal << " by first instance — ignoring";
-      nmt_log(
-          GGML_LOG_LEVEL_WARN,
-          oss_offload.str());
-    }
-  }
-
   std::vector<ggml_backend_t> result;
 
   // Translation runs on one selected compute device plus CPU.
@@ -493,6 +454,8 @@ void nmtResetState(struct nmt_context* ctx) {
   state->encoder_result.clear();
   state->logits.clear();
   state->text_tokens.clear();
+  state->text_tokens_begin = 0;
+  state->source_language_prefix_size = 0;
   state->decoder_inputs.clear();
   state->result_all.clear();
   state->prompt_past.clear();
@@ -616,7 +579,7 @@ struct nmt_state* nmtInitState(nmt_context* ctx) {
   state->decoders[0].logits.reserve(ctx->model.hparams.n_vocab);
   state->decoders[0].logprobs.reserve(ctx->model.hparams.n_vocab);
   state->decoders[0].sorted_probs.reserve(ctx->model.hparams.n_vocab);
-  state->decoders[0].logits_id.resize(ctx->model.hparams.n_vocab);
+  state->decoders[0].logits_id.resize(ctx->model.hparams.n_tgt_vocab);
 
   state->decoders[0].rng = std::mt19937(0);
   state->tokens_to_process = ctx->model.hparams.n_decoder_ctx;

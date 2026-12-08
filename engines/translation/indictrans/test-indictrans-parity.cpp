@@ -87,6 +87,20 @@ bool check_translations(nmt_context & ctx) {
     return true;
 }
 
+bool check_single_beam_top_k(nmt_context & ctx) {
+    nmtResetState(&ctx);
+    ctx.setBeamSize(1);
+    ctx.setTopK(ctx.model.hparams.n_tgt_vocab);
+    ctx.setTopK(1);
+    const auto & sample = cases.front();
+    const bool success = nmt_full(&ctx, sample.input) == 0 && sample.expected == nmt_get_output(&ctx);
+    ctx.setTopK(0);
+    if (!success) {
+        std::fprintf(stderr, "IndicTrans single-beam top-k output did not match greedy decoding\n");
+    }
+    return success;
+}
+
 bool check_log_capture(const log_capture & capture) {
     if (!capture.saw_token_count || capture.saw_request_content) {
         std::fprintf(stderr, "IndicTrans logs must include token counts without request content\n");
@@ -106,24 +120,72 @@ bool rejects_empty_tokenization(nmt_context & ctx) {
 
 bool check_source_chunks(nmt_context & ctx) {
     const int chunk_size = ctx.model.hparams.n_encoder_ctx;
-    std::string input = "eng_Latn hin_Deva";
-    for (int i = 0; i < chunk_size + 8; ++i) {
-        input += " world";
-    }
+    const std::string_view text = " The children are playing in the park.";
+    const std::array languages = {"eng_Latn hin_Deva", "eng_Latn tam_Taml"};
+    std::array<std::string, languages.size()> expected_tails;
+    ctx.setBeamSize(1);
+    ctx.setMaxLength(24);
 
-    const int token_count = nmtTokenCount(&ctx, input.c_str());
-    if (token_count <= chunk_size + 1 || token_count > 2 * chunk_size) {
-        std::fprintf(stderr, "IndicTrans source fixture must span two chunks\n");
+    for (size_t lang = 0; lang < languages.size(); ++lang) {
+        std::string sentence = languages[lang];
+        sentence += text;
+        nmtResetState(&ctx);
+        if (nmt_full(&ctx, sentence.c_str()) != 0) {
+            return false;
+        }
+        expected_tails[lang] = nmt_get_output(&ctx);
+
+        std::string input = languages[lang];
+        for (int i = 0; i < chunk_size - 2; ++i) {
+            input += " world";
+        }
+        input += text;
+        const int sentence_tokens = nmtTokenCount(&ctx, sentence.c_str());
+        if (nmtTokenCount(&ctx, input.c_str()) != chunk_size + sentence_tokens - 2) {
+            std::fprintf(stderr, "IndicTrans source fixture must place the sentence in the second chunk\n");
+            return false;
+        }
+
+        nmtResetState(&ctx);
+        nmtResetRuntimeStats(&ctx);
+        if (nmt_full(&ctx, input.c_str()) != 0 || ctx.state->n_encode != 2 ||
+                ctx.state->text_tokens_begin != static_cast<size_t>(chunk_size) ||
+                ctx.state->tokens_to_process != sentence_tokens || expected_tails[lang].empty() ||
+                !std::string_view(nmt_get_output(&ctx)).ends_with(expected_tails[lang])) {
+            std::fprintf(stderr, "IndicTrans second chunk did not translate in the requested language for %s\n", languages[lang]);
+            return false;
+        }
+    }
+    if (expected_tails[0] == expected_tails[1]) {
+        std::fprintf(stderr, "IndicTrans returned the same output for both target languages\n");
+        return false;
+    }
+    return true;
+}
+
+bool check_decoder_graph_failure(nmt_context & ctx) {
+    nmtResetState(&ctx);
+    nmtResetRuntimeStats(&ctx);
+    ctx.setBeamSize(4);
+    const auto backend = ctx.state->backends.front();
+    const auto registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const auto set_abort = reinterpret_cast<ggml_backend_set_abort_callback_t>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_set_abort_callback"));
+    if (!set_abort) {
+        std::fprintf(stderr, "IndicTrans CPU backend has no graph abort callback\n");
         return false;
     }
 
-    nmtResetState(&ctx);
-    nmtResetRuntimeStats(&ctx);
-    ctx.setBeamSize(1);
-    ctx.setMaxLength(2);
-    if (nmt_full(&ctx, input.c_str()) != 0 || ctx.state->n_encode != 2 ||
-            ctx.state->text_tokens_begin != chunk_size || ctx.state->tokens_to_process != token_count - chunk_size) {
-        std::fprintf(stderr, "IndicTrans did not consume all source tokens across two chunks\n");
+    set_abort(backend, [](void * data) { return static_cast<const nmt_state *>(data)->n_encode != 0; }, ctx.state);
+    const auto & sample = cases[1];
+    const int status = nmt_full(&ctx, sample.input);
+    set_abort(backend, nullptr, nullptr);
+    if (status == 0 || ctx.state->n_encode != 1 || !std::string_view(nmt_get_output(&ctx)).empty()) {
+        std::fprintf(stderr, "IndicTrans did not propagate a decoder graph failure\n");
+        return false;
+    }
+    if (nmt_full(&ctx, sample.input) != 0 || sample.expected != nmt_get_output(&ctx)) {
+        std::fprintf(stderr, "IndicTrans did not recover after the decoder graph failure\n");
         return false;
     }
     return true;
@@ -251,8 +313,8 @@ int main(int argc, char ** argv) {
     }
 
     const bool success = check_cpu_context(*ctx, capture) && check_translations(*ctx) &&
-            check_log_capture(capture) && rejects_empty_tokenization(*ctx) && check_source_chunks(*ctx) &&
-            check_filtered_beams(*ctx);
+            check_single_beam_top_k(*ctx) && check_log_capture(capture) && rejects_empty_tokenization(*ctx) &&
+            check_source_chunks(*ctx) && check_decoder_graph_failure(*ctx) && check_filtered_beams(*ctx);
     ggml_log_set(nullptr, nullptr);
     return success ? 0 : 1;
 }

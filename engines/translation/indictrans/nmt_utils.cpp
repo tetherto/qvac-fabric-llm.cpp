@@ -423,14 +423,12 @@ nmtSelectGpuDevice( // NOLINT(readability-function-cognitive-complexity)
       nmt_log(GGML_LOG_LEVEL_WARN, oss.str());
     }
 #ifndef QVAC_NMTCPP_USE_OPENCL
-    // An explicit selector may opt into OpenCL past the build guard, which
-    // exists to avoid the Adreno 830 q4_0 transpose abort (QVAC-17790).
+    // Keep OpenCL opt-in because Q4_0 transposes can fail on Adreno 830.
     if (dev != nullptr && deviceFamily(backend, dev) == NmtGpuFamily::OpenCl) {
       std::ostringstream oss;
       oss << "[" << logPrefix << "] Explicit gpu_backend='" << gpuBackend
-          << "' selected OpenCL while QVAC_NMTCPP_USE_OPENCL=OFF — Adreno 830 "
-             "devices may still abort with GGML_ASSERT(M % 4 == 0). Caller "
-             "assumes risk.";
+          << "' selected OpenCL with automatic OpenCL selection disabled. "
+             "Q4_0 transposes can fail on Adreno 830.";
       nmt_log(GGML_LOG_LEVEL_WARN, oss.str());
     }
 #endif

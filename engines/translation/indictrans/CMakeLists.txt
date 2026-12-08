@@ -1,3 +1,5 @@
+option(TRANSLATION_INDICTRANS_USE_OPENCL "translation: allow IndicTrans to select registered OpenCL devices by default" OFF)
+
 find_package(sentencepiece CONFIG QUIET)
 if (TARGET sentencepiece::sentencepiece)
     set(indictrans_sentencepiece sentencepiece::sentencepiece)
@@ -30,6 +32,9 @@ add_library(fabric-indictrans STATIC
 target_include_directories(fabric-indictrans PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(fabric-indictrans PUBLIC cxx_std_20)
 target_compile_definitions(fabric-indictrans PRIVATE $<$<PLATFORM_ID:Windows>:NOMINMAX>)
+if (TRANSLATION_INDICTRANS_USE_OPENCL)
+    target_compile_definitions(fabric-indictrans PRIVATE QVAC_NMTCPP_USE_OPENCL)
+endif()
 target_link_libraries(fabric-indictrans PUBLIC ggml ${indictrans_sentencepiece})
 set_target_properties(fabric-indictrans PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
