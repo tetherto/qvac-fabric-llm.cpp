@@ -122,16 +122,27 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(n_seq_max, 0);
 
-    // the deferred gated delta net commit replaces the per-position ssm state snapshots.
-    // opt-in with LLAMA_GDN_DEFERRED=1 for the archs whose graphs implement it
+    // the deferred gated delta net commit replaces the per-position ssm state snapshots: the accepted rows of a
+    // speculative verify are replayed instead. on by default for qwen4exp where all its layers run on Metal (the backend
+    // it was measured on), opt-in with LLAMA_GDN_DEFERRED=1 elsewhere and for the other archs whose graphs implement it;
+    // LLAMA_GDN_DEFERRED=0 keeps the snapshots
     {
         const char * env = getenv("LLAMA_GDN_DEFERRED");
-        const bool arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+        const bool arch_ok  = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+        bool all_mtl = offload;
+        for (int32_t il = 0; all_mtl && il < n_layer; ++il) {
+            if (filter && !filter(il)) {
+                continue;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
+            all_mtl = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+        }
+        const int  mode     = env ? atoi(env) : (model.arch == LLM_ARCH_QWEN4EXP && all_mtl ? 1 : 0);
         // without offload the records live in host memory, so the deferred ops would run on the CPU
-        if (!offload && env && atoi(env) != 0) {
+        if (!offload && env && mode != 0) {
             LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored when the recurrent states are not offloaded\n", __func__);
         }
-        gdn_deferred = offload && n_rs_seq > 0 && arch_ok && env && atoi(env) != 0;
+        gdn_deferred = offload && n_rs_seq > 0 && arch_ok && mode != 0;
         // the device of each layer has to run the deferred ops: the cpu cannot update records in device memory
         for (int32_t il = 0; gdn_deferred && il < n_layer; ++il) {
             if (filter && !filter(il)) {
@@ -139,13 +150,18 @@ llama_memory_recurrent::llama_memory_recurrent(
             }
             ggml_backend_dev_t dev = model.dev_layer(il);
             if (!llama_gdn_deferred_supported(dev, hparams, n_rs_seq)) {
-                LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored, %s does not support the deferred gated delta net ops\n",
-                        __func__, ggml_backend_dev_name(dev));
+                if (env) {
+                    LLAMA_LOG_WARN("%s: LLAMA_GDN_DEFERRED is ignored, %s does not support the deferred gated delta net ops\n",
+                            __func__, ggml_backend_dev_name(dev));
+                } else {
+                    LLAMA_LOG_INFO("%s: rollback snapshots: %s does not support the deferred gated delta net ops\n",
+                            __func__, ggml_backend_dev_name(dev));
+                }
                 gdn_deferred = false;
             }
         }
         // LLAMA_GDN_DEFERRED=2 keeps gathering the base states (for A/B runs)
-        gdn_inplace  = gdn_deferred && atoi(env) != 2;
+        gdn_inplace  = gdn_deferred && mode != 2;
 
         // tree verify on the replay, for the graphs that verify trees, where every layer's device runs the tree layout
         gdn_tree = gdn_deferred && model.arch == LLM_ARCH_QWEN4EXP;
