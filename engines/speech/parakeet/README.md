@@ -296,6 +296,8 @@ these templates in the library:
 | `sortformer-diar-f410` | Sortformer v2.1 (`sortformer-streaming-v2.1-aosc`) diarizer | 410 |
 | `parakeet-eou-120m-f1301` | Parakeet Realtime EOU 120M encoder | 1301 |
 | `parakeet-tdt-600m-f1501-p6` | Parakeet TDT 0.6B v3 encoder, 6-bit palettized weights | 1501 |
+| `parakeet-ctc-600m-f1501-p6` | Parakeet CTC 0.6B (English) encoder, 6-bit palettized weights | 1501 |
+| `parakeet-unified-600m-f1501-p6` | Parakeet Unified RNN-T 0.6B encoder, 6-bit palettized weights | 1501 |
 
 When a capacity has no adjacent bundle, the engine generates it from the GGUF
 alone: it writes the package's weights from the GGUF's tensors (dequantised by
@@ -345,24 +347,39 @@ The generated Sortformer v2.1 capacity's measured envelope is 259 MiB: 137 MiB
 resident plus a 122 MiB preparation allowance. Its stage constants retain the
 25% measurement margin, including the latest M4 Max CI runs.
 
-The EOU and TDT 0.6B v3 encoders are generated. Another TDT GGUF (TDT 1.1B)
-with no adjacent bundle reports `no_template` for its encoder and runs it on
-ggml. The encoder of an offline CTC or RNN-T GGUF is not probed for a
-template and, with no adjacent bundle, runs on ggml as before. A full fp16
-0.6B or 1.1B encoder does not place on the Neural Engine, so the TDT 0.6B
-template writes 6-bit grouped-channel palettized weights, as
+The EOU, TDT 0.6B v3, CTC 0.6B (English) and Unified RNN-T 0.6B encoders
+are generated. Another GGUF of those families (TDT 1.1B, IndicConformer) with
+no adjacent bundle reports `no_template` for its encoder and runs it on ggml.
+A full fp16 0.6B or 1.1B encoder does not place on the Neural Engine, so the
+0.6B templates write 6-bit grouped-channel palettized weights, as
 `export-encoder-coreml.py --palettize-bits 6` does: the generator clusters
 each group of 16 output channels with the same k-means as coremltools, so the
 bundle has the exporter's weights (or, for the small convolution groups
 coremltools clusters with scikit-learn, weights that reconstruct the GGUF's no
-worse). Its capacity is 15 s (1501 mel frames; longer inputs stay on ggml),
-its default units are `cpu_and_ane`, where the M2 places 1439 of its 1449
-operations on the Neural Engine and 10 on the CPU, and the k-means makes its
-generation take about 7 minutes on an M2 before the compile. Its memory
-envelope is validated for `cpu_and_ane` on an M2 and on the M4 Max CI
-runners: 714 MiB, the 440 MiB palettized weights as resident plus a 274 MiB
-preparation allowance (the settled footprint grew by at most 35 MiB). See
+worse). The TDT template's capacity is 15 s (1501 mel frames; longer inputs
+stay on ggml), its default units are `cpu_and_ane`, where the M2 places 1439
+of its 1449 operations on the Neural Engine and 10 on the CPU, and the
+k-means makes its generation take about 7 minutes on an M2 before the
+compile. Its memory envelope is validated for `cpu_and_ane` on an M2 and on
+the M4 Max CI runners: 714 MiB, the 440 MiB palettized weights as resident
+plus a 274 MiB preparation allowance (the settled footprint grew by at most
+35 MiB). See
 [docs/backends.md](docs/backends.md#tdt-06b-v3-encoder-6-bit-palettized).
+
+The CTC 0.6B and Unified RNN-T 0.6B templates have the same 15 s capacity and
+default units, but follow their families' fixed-capacity contract: a shorter
+input is zero-padded and a longer offline input is split into overlapping 15
+s windows, each run on the generated encoder (Unified RNN-T's cache-aware
+streaming stays on ggml). The M2 places all 1264 operations of each on the
+Neural Engine. Their transcripts match the exporter's 6-bit bundles' on whole
+files, which differ from ggml's single pass in 4 (CTC) and 3 (Unified) of 948
+words on 15 s windows. On 14 s clips, the generated CTC encoder differs from
+the exporter's bundle in 1 of 976 words; the generated Unified encoder gives
+no text on one clip where the exporter's bundle gives 29 words, and the same
+text on the other 33 (the RNN-T decode of that zero-padded window is fragile
+for both bundles). The CTC template records the English 1025-token
+vocabulary, so IndicConformer keeps its encoder on ggml. See
+[docs/backends.md](docs/backends.md#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized).
 
 The EOU encoder template's capacity is the window of a default EOU stream
 (10 s left context, 1 s chunk, 2 s lookahead: 1301 mel frames), so every

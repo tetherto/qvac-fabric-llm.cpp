@@ -145,11 +145,13 @@ the full GGUF.
 On a Core ML build, `PARAKEET_TEST_GENERATED_ENCODER_GGUFS` names GGUFs whose
 encoder the device tests generate from the GGUF alone: semicolon-separated
 `<family>=<path>` entries, each GGUF in a directory with no
-`-encoder.mlmodelc` beside it. The only family this library has an encoder
-template for is `eou` (the EOU 120M GGUF; CI stages the registry's f16 one).
-Configure fails on an entry that is not `<family>=<path>` with a lower-case
-identifier as the family, or that names another family. The `eou` entry
-registers (label `coreml-generated`, never skipped):
+`-encoder.mlmodelc` beside it. The families this library has an encoder
+template for are `eou` (the EOU 120M GGUF; CI stages the registry's f16 one),
+`tdt` (TDT 0.6B v3), `ctc` (CTC 0.6B, English) and `unified` (Unified RNN-T
+0.6B); CI stages the registry's q8_0 GGUF of the last three. Configure fails
+on an entry that is not `<family>=<path>` with a lower-case identifier as the
+family, or that names another family. The `eou` entry registers (label
+`coreml-generated`, never skipped):
 
 - `test-parakeet-coreml-stream-window-gate-generated-eou`: a default
   StreamSession over the 160 s `abcba.wav` runs every full window on the
@@ -168,8 +170,28 @@ registers (label `coreml-generated`, never skipped):
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
   charge nothing.
 
-Each gate removes and recreates its own cache directory under the build tree
-(`coreml-generated-encoder-cache/`) before it runs.
+The `tdt`, `ctc` and `unified` entries each register two gates (label
+`coreml-generated`; a skip fails them). The first generates the encoder from
+an empty cache; the second runs after it on the same cache:
+
+- `test-transcribe-coreml-parity-generated-tdt` and `-ctc`: `jfk.wav` on the
+  encoder generated from the family's 15 s template, with the batch tokens
+  and segments and the streaming result equal to ggml's;
+- `test-parakeet-coreml-long-form-generated-unified-16s`: `jfk.wav` tiled to
+  16 s runs both of its 15 s windows on the generated Unified RNN-T encoder,
+  with a token similarity to ggml's single pass of at least 0.95, the floor
+  of the published sidecar's gate. Exact parity on the zero-padded 11 s clip
+  does not hold for this family: the exporter's bundle, like the generated
+  one, drops ggml's final period;
+- `test-parakeet-coreml-long-form-gate-generated-tdt`: a 60 s input, over the
+  TDT template's capacity, stays on ggml with the ggml tokens;
+- `test-parakeet-coreml-long-form-generated-ctc` and `-unified`: `jfk.wav`
+  tiled to 60 s runs every encoder window on the generated encoder (CTC and
+  RNN-T split a longer input into 15 s windows), with a token similarity to
+  ggml's single pass of at least 0.95 (CTC) or 0.90 (Unified).
+
+Each first gate removes and recreates its family's cache directory under the
+build tree (`coreml-generated-encoder-cache/`) before it runs.
 `test-parakeet-eou-encoder-template-match` (`-L coreml-runtime`, model-free)
 checks the template's match on twins of its reference GGUF: the reference
 geometry, mixed q8_0 / q4_0 matrices and the registry's recorded
@@ -177,6 +199,16 @@ geometry, mixed q8_0 / q4_0 matrices and the registry's recorded
 0.6B-shaped GGUF, or an EOU GGUF holding an optional encoder bias get
 `no_template`; every matrix source accepts each block type ggml reads. With
 the `eou` entry set, the staged GGUF itself must match too.
+`test-parakeet-ctc-encoder-template-match` and
+`test-parakeet-unified-encoder-template-match` (`-L coreml-runtime`,
+model-free) check the same for the CTC 0.6B and Unified RNN-T 0.6B templates:
+the reference geometry and mixed q8_0 / q4_0 matrices match; another model
+type, layer count, mel-bin count, bias, x-scaling or attention setting, and
+for CTC IndicConformer's 5633-token vocabulary, get `no_template`, and so does
+a GGUF without one of the biases the traced graph adds; every matrix source
+accepts each block type ggml reads; the template is traced at 1501 mel frames
+with no `mel_valid_mask` input. With the `ctc` or `unified` entry set, the
+staged GGUF must match too.
 
 ### Hexagon NPU tests
 
