@@ -6528,8 +6528,69 @@ static int ggml_metal_op_flash_attn_ext_vec_nhptg(int64_t n_rep, int64_t nhptg_m
     return 1;
 }
 
-// combine the unnormalized results that nwg workgroups wrote to the temp buffer into dst
-static void ggml_metal_op_flash_attn_ext_reduce(ggml_metal_op_t ctx, const ggml_tensor * op, ggml_metal_buffer_id bid_tmp, ggml_metal_buffer_id bid_dst, int32_t nwg) {
+// the attention gate right after the attention (GGML_METAL_FUSION_UNARY_MUL: sigmoid(gate) times the attention output,
+// as qwen4exp's QSA gates each head), made by the reduce of a KV split: the nodes it takes after the attention (0 or 2),
+// the [DV, heads, tokens] gate view and the MUL. its output must be apart from the gate and the temp buffer, and dst itself
+// or apart from it. GGML_METAL_FA_GATE=0 keeps the gate kernel
+static int ggml_metal_op_flash_attn_ext_gate(ggml_metal_op_t ctx, int idx, const ggml_tensor * op,
+        const ggml_tensor ** gate_out, const ggml_tensor ** mul_out) {
+    static const bool enabled = getenv("GGML_METAL_FA_GATE") == nullptr || atoi(getenv("GGML_METAL_FA_GATE")) != 0;
+
+    if (!enabled || !ctx->use_fusion() || idx + 2 >= ctx->n_nodes()) {
+        return 0;
+    }
+
+    int n = 1;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx + 1, GGML_METAL_FUSION_FULL, &n);
+    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_UNARY_MUL || n != 2) {
+        return 0;
+    }
+
+    const ggml_tensor * un  = ctx->node(idx + 1);
+    const ggml_tensor * mul = ctx->node(idx + 2);
+    if (ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID || (mul->src[0] == un) == (mul->src[1] == un)) {
+        return 0;
+    }
+
+    const ggml_tensor * x    = mul->src[0] == un ? mul->src[1] : mul->src[0];
+    const ggml_tensor * gate = un->src[0];
+
+    const int64_t DV = op->ne[0];
+    const int64_t H  = op->ne[1];
+    const int64_t T  = op->ne[2]*op->ne[3];
+
+    // x is the attention output as is, the gate [DV, H, T] f32 rows of float4s with equally spaced tokens
+    if ((x != op && !(x->view_src == op && x->view_offs == 0 && ggml_is_contiguous(x))) || ggml_nelements(x) != ggml_nelements(op) ||
+        x->ne[0] != DV || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
+        gate->type != GGML_TYPE_F32 || gate->ne[0] != DV || gate->ne[1] != H || gate->ne[2]*gate->ne[3] != T ||
+        gate->nb[0] != sizeof(float) || gate->nb[1] % 16 != 0 || gate->nb[2] % 16 != 0 ||
+        (gate->ne[3] > 1 && gate->nb[3] != gate->nb[2]*gate->ne[2]) || ((uintptr_t) gate->data) % 16 != 0 ||
+        mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || ggml_nelements(mul) != ggml_nelements(op) || DV % 4 != 0) {
+        return 0;
+    }
+
+    // the reduce writes the gated rows while it still reads the gate and the temp buffer past dst
+    const char * m0 = (const char *) mul->data;
+    const char * m1 = m0 + ggml_nbytes(mul);
+    const char * d0 = (const char *) op->data;
+    const char * t0 = d0 + ggml_nbytes(op); // the pad and block areas, then the temp buffer
+    const char * t1 = t0 + ggml_metal_op_flash_attn_ext_extra_pad(op) + ggml_metal_op_flash_attn_ext_extra_blk(op) +
+        ggml_metal_op_flash_attn_ext_extra_tmp(op);
+    const bool same_as_dst = m0 == d0;
+    if (ggml_metal_op_tensors_overlap(mul, gate) || (m0 < t1 && t0 < m1) || (!same_as_dst && ggml_metal_op_tensors_overlap(mul, op))) {
+        return 0;
+    }
+
+    *gate_out = gate;
+    *mul_out  = mul;
+
+    return 2;
+}
+
+// combine the unnormalized results that nwg workgroups wrote to the temp buffer into dst, and with a gate the gated
+// rows into out (see ggml_metal_op_flash_attn_ext_gate)
+static void ggml_metal_op_flash_attn_ext_reduce(ggml_metal_op_t ctx, const ggml_tensor * op, ggml_metal_buffer_id bid_tmp, ggml_metal_buffer_id bid_dst, int32_t nwg,
+        const ggml_tensor * gate = nullptr, const ggml_tensor * out = nullptr) {
     GGML_TENSOR_LOCALS(int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(int32_t, ne,  op,         ne);
 
@@ -6545,21 +6606,29 @@ static void ggml_metal_op_flash_attn_ext_reduce(ggml_metal_op_t ctx, const ggml_
     const int32_t nrows = ne1*ne2*ne3;
 
     ggml_metal_kargs_flash_attn_ext_vec_reduce args = {
-        nrows,
+        /*.nrows =*/ nrows,
+        /*.ne1   =*/ (int32_t) ne1,
+        /*.nbg1  =*/ gate ? gate->nb[1] : 0,
+        /*.nbg2  =*/ gate ? gate->nb[2] : 0,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(ctx->lib, op, op->src[2]->ne[0], nwg);
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(ctx->lib, op, op->src[2]->ne[0], nwg, gate != nullptr);
 
     ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
     ggml_metal_encoder_set_bytes   (ctx->enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (ctx->enc, bid_tmp, 1);
     ggml_metal_encoder_set_buffer  (ctx->enc, bid_dst, 2);
+    ggml_metal_encoder_set_buffer  (ctx->enc, gate ? ggml_metal_get_buffer_id(gate) : bid_dst, 3);
+    ggml_metal_encoder_set_buffer  (ctx->enc, out  ? ggml_metal_get_buffer_id(out)  : bid_dst, 4);
 
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, nrows, 1, 1, 32*nwg, 1, 1);
 }
 
 int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    // the nodes of an attention gate made by the reduce (see ggml_metal_op_flash_attn_ext_gate)
+    int n_gate = 0;
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -7206,7 +7275,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03*nwg, 32, nsg, 1);
 
         if (nwg > 1) {
-            ggml_metal_op_flash_attn_ext_reduce(ctx, op, bid_tmp, bid_dst, nwg);
+            const ggml_tensor * gate = nullptr;
+            const ggml_tensor * gout = nullptr;
+            n_gate = ggml_metal_op_flash_attn_ext_gate(ctx, idx, op, &gate, &gout);
+            ggml_metal_op_flash_attn_ext_reduce(ctx, op, bid_tmp, bid_dst, nwg, gate, gout);
         }
     } else {
         // half4x4 kernel
@@ -7470,11 +7542,25 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02/nhptg, ne03*nwg, 32, nsg*nhptg, 1);
 
-            ggml_metal_op_flash_attn_ext_reduce(ctx, op, bid_tmp, bid_dst, nwg);
+            const ggml_tensor * gate = nullptr;
+            const ggml_tensor * gout = nullptr;
+            n_gate = ggml_metal_op_flash_attn_ext_gate(ctx, idx, op, &gate, &gout);
+            ggml_metal_op_flash_attn_ext_reduce(ctx, op, bid_tmp, bid_dst, nwg, gate, gout);
         }
     }
 
-    return 1;
+    if (n_gate > 0) {
+        int n2 = 1;
+        const ggml_metal_fusion * f2 = ctx->can_fuse(idx + 1, GGML_METAL_FUSION_FULL, &n2);
+        if (f2) {
+            ctx->count_fusions(f2);
+        }
+        if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+            GGML_LOG_DEBUG("%s: fuse: FLASH_ATTN_EXT + UNARY_MUL (gate in the reduce)\n", __func__);
+        }
+    }
+
+    return 1 + n_gate;
 }
 
 // head sizes of the simdgroup matrix kernels (fa_back_mma.metal)

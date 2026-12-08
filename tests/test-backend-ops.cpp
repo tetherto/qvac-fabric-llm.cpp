@@ -6221,6 +6221,54 @@ struct test_shexp_gate : public test_case {
     }
 };
 
+// an attention gate after the attention, as qwen4exp's QSA: sigmoid(gate)*o per head, the gate the second half of each
+// head's [q|gate] row. Metal makes it in the reduce of a KV split (FC_flash_attn_ext_vec_reduce_gate)
+struct test_flash_attn_ext_gate : public test_case {
+    const int64_t hs;    // head size
+    const int64_t nh;    // q heads
+    const int64_t nh_kv; // kv heads
+    const int64_t nb;    // tokens
+    const int64_t kv;    // kv cells
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT_GATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(hs, nh, nh_kv, nb, kv);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_flash_attn_ext_gate(int64_t hs = 256, int64_t nh = 16, int64_t nh_kv = 2, int64_t nb = 8, int64_t kv = 512)
+        : hs(hs), nh(nh), nh_kv(nh_kv), nb(nb), kv(kv) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh_kv, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh_kv, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) hs), 0.0f, 0.0f);
+        ggml_set_name(out, "attn");
+
+        ggml_tensor * qg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*hs, nh, nb);
+        ggml_set_name(qg, "qg");
+        ggml_tensor * gate = ggml_view_3d(ctx, qg, hs, nh, nb, qg->nb[1], qg->nb[2], hs*sizeof(float));
+
+        ggml_tensor * y = ggml_mul(ctx, ggml_reshape_3d(ctx, out, hs, nh, nb), ggml_sigmoid(ctx, gate));
+        ggml_set_name(y, "attn_gated");
+        return y;
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -24659,6 +24707,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_shexp_gate(2048, 2048, T, true));
     }
     test_cases.emplace_back(new test_shexp_gate(256, 64, 5, false));
+    // qwen4exp's QSA: the attention gate in the reduce of the KV split
+    for (int64_t nb : { 1, 4, 8, 16 }) {
+        for (int64_t kv : { 64, 512, 2048 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_gate(256, 16, 2, nb, kv));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_gate(128, 8, 2, 4, 1024));
 
     // tree verify: Qwen4-35B-A3B GDN conv (8192 channels, d_conv 4) and PLE conv (d_conv 4 dilated by 3), a chain, a star
     for (const std::vector<int32_t> & par : std::vector<std::vector<int32_t>>{
