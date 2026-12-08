@@ -400,6 +400,8 @@ struct vk_queue {
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
 // Integer-dot mat-vec column limit where ggml_vk_mmvq_wide() allows it past mul_mat_vec_max_cols.
 static constexpr uint32_t mul_mat_vecq_max_cols = 16;
+static constexpr uint32_t mul_mat_vec_id_max_tokens = 8;
+static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 

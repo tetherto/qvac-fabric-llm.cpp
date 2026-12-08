@@ -11618,8 +11618,13 @@ static std::string var_to_str(mmid_prefetch_check check) {
     return "?";
 }
 
-// widest MUL_MAT_ID that the Vulkan backend runs as per-token mat-vecs
+// widest MUL_MAT_ID that the Vulkan backend runs as per-token mat-vecs, unless the backend reports its own
 static constexpr int64_t MMID_VEC_MAX_TOKENS = 8;
+
+static int64_t mmid_vec_max_tokens(ggml_backend_t backend) {
+    auto read = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_mmid_vec_max_tokens");
+    return read != nullptr ? (int64_t) read(backend) : MMID_VEC_MAX_TOKENS;
+}
 
 // the prefetch counter of backend, and whether the backend runs the route
 static uint64_t mmid_prefetch_count(ggml_backend_t backend, bool & supported) {
@@ -12357,6 +12362,7 @@ struct test_mul_mat_id_fusion : public test_case {
     mmid_prefetch_check prefetch_check = mmid_prefetch_check::none;
     bool vec_scale_check = false; // assert that the mat-vec widths fuse the MUL, with one row of scales per token
     mutable bool counter_supported = false;
+    int64_t vec_max_tokens = MMID_VEC_MAX_TOKENS;
 
     std::string vars() override {
         std::string v = VARS_TO_STR12(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip, mul2);
@@ -12372,6 +12378,7 @@ struct test_mul_mat_id_fusion : public test_case {
             return mmid_prefetch_count(backend, counter_supported);
         }
         const char * name = mul2 ? "ggml_backend_vk_mmid_mul_mul_fusion_count" : "ggml_backend_vk_mmid_vec_scale_fusion_count";
+        vec_max_tokens = mmid_vec_max_tokens(backend);
         auto counter = backend_proc<backend_counter_fn>(backend, name);
         counter_supported = counter != nullptr;
         return counter != nullptr ? counter(backend) : 0;
@@ -12379,12 +12386,12 @@ struct test_mul_mat_id_fusion : public test_case {
 
     bool expect_fusion() override {
         const bool counted = mul2 || vec_scale_check;
-        return counter_supported && (counted ? n <= MMID_VEC_MAX_TOKENS : prefetch_check == mmid_prefetch_check::taken);
+        return counter_supported && (counted ? n <= vec_max_tokens : prefetch_check == mmid_prefetch_check::taken);
     }
 
     bool expect_no_fusion() override {
         const bool counted = mul2 || vec_scale_check;
-        return counter_supported && (counted ? n > MMID_VEC_MAX_TOKENS : prefetch_check == mmid_prefetch_check::not_taken);
+        return counter_supported && (counted ? n > vec_max_tokens : prefetch_check == mmid_prefetch_check::not_taken);
     }
 
     double max_nmse_err() override {
@@ -23056,10 +23063,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // MUL_MAT_ID+MUL with one row of router weights per token: fused into the Vulkan mat-vec up to its widest batch
-    // (Qwen4-35B-A3B down at a speculative verify of 8 tokens), the GEMM beyond it
-    for (int bs : {1, 2, 8, 9}) {
-        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+    // (Qwen4-35B-A3B down at a speculative verify: 8 tokens, 16 on RADV RDNA3), the GEMM beyond it
+    for (int bs : {1, 2, 8, 9, 16, 17}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
             test_cases.emplace_back(with_vec_scale_check(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512, 1, true)));
+        }
+    }
+    // Qwen4-35B-A3B expert gate/up (broadcast B) on both sides of the RADV RDNA3 mat-vec width
+    for (int bs : {9, 12, 16, 17}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true, 512, bs, 2048));
         }
     }
 
