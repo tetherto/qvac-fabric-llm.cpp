@@ -694,11 +694,15 @@ if (PARAKEET_BUILD_TESTS)
             message(FATAL_ERROR "PARAKEET_TEST_GENERATED_ENCODER_GGUFS: '${_qvp_gen_entry}' is not "
                                 "<family>=<gguf> with a lower-case identifier as the family")
         endif()
-        if (NOT CMAKE_MATCH_1 MATCHES "^(eou|tdt)$")
+        # Keep the groups: the family check below is a second match, which
+        # resets CMAKE_MATCH_<n>.
+        set(_qvp_gen_entry_family "${CMAKE_MATCH_1}")
+        set(_qvp_gen_entry_path "${CMAKE_MATCH_2}")
+        if (NOT _qvp_gen_entry_family MATCHES "^(eou|tdt)$")
             message(FATAL_ERROR "PARAKEET_TEST_GENERATED_ENCODER_GGUFS: no encoder template for family "
-                                "'${CMAKE_MATCH_1}' (this library has them for: eou, tdt)")
+                                "'${_qvp_gen_entry_family}' (this library has them for: eou, tdt)")
         endif()
-        set(_qvp_gen_${CMAKE_MATCH_1}_gguf "${CMAKE_MATCH_2}")
+        set(_qvp_gen_${_qvp_gen_entry_family}_gguf "${_qvp_gen_entry_path}")
     endforeach()
 
     # The EOU encoder template matches the GGUFs its traced graph computes
