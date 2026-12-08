@@ -49,6 +49,29 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+static bool server_configure_prompt_copy(common_params & params, const llama_model * draft = nullptr) {
+    auto & types = params.speculative.types;
+    const auto copy = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
+    if (copy == types.end()) {
+        return false;
+    }
+    if (params.n_parallel == 1 && common_speculative_supports_prompt_copy(params.speculative, draft)) {
+        return true;
+    }
+    SRV_WRN("%s", "ngram-copy requires one slot and is incompatible with EAGLE3, MTP, DSpark or LiliCorr; using other speculators\n");
+    types.erase(std::remove(copy, types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY), types.end());
+    return false;
+}
+
+static bool server_prompt_copy_is_greedy(const common_params_sampling & sampling) {
+    const auto has = [&](common_sampler_type type) {
+        return std::find(sampling.samplers.begin(), sampling.samplers.end(), type) != sampling.samplers.end();
+    };
+    return sampling.temp == 0.0f && sampling.dynatemp_range <= 0.0f && sampling.mirostat == 0 &&
+           has(COMMON_SAMPLER_TYPE_TEMPERATURE) && !has(COMMON_SAMPLER_TYPE_ADAPTIVE_P) &&
+           !(has(COMMON_SAMPLER_TYPE_XTC) && sampling.xtc_probability > 0.0f && sampling.xtc_threshold <= 0.5f);
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -66,7 +89,7 @@ static common_speculative_output_limits server_output_limits(const common_params
     // a tree draft (LLAMA_SPEC_TREE_N nodes) can be longer than the chain drafts: need_n_rs_seq() is the longest draft
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel,
-            std::max<int32_t>(common_speculative_n_max(&params.speculative), (int32_t) params.speculative.need_n_rs_seq()));
+            std::max<int32_t>(common_speculative_n_max(&params.speculative, false), (int32_t) params.speculative.need_n_rs_seq()));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -320,6 +343,7 @@ struct server_slot {
 
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    int32_t n_max_prompt_copy = 0;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -592,10 +616,24 @@ struct server_slot {
         return !!spec;
     }
 
+    bool has_prompt_copy() const {
+        return n_max_prompt_copy > 0 && !spec_draft.empty() &&
+            common_speculative_last_type(spec, id) == COMMON_SPECULATIVE_TYPE_NGRAM_COPY;
+    }
+
+    bool match_prompt_copy(int32_t cap) {
+        GGML_ASSERT(spec_draft.empty());
+        if (prompt.tokens.has_mtmd) {
+            spec_prompt = prompt.tokens.get_text_tokens();
+        }
+        const auto & history = prompt.tokens.has_mtmd ? spec_prompt : prompt.tokens.get_tokens();
+        return common_speculative_match_prompt(spec, id, history, sampled, cap, task->params.sampling.temp);
+    }
+
     // back to the paused argmax chain, or no backend sampler without automatic backend sampling
-    void reset_backend_sampler() {
+    bool reset_backend_sampler() {
         llama_set_sampler(ctx_tgt, id, smpl_argmax);
-        llama_set_sampler_active(ctx_tgt, id, false);
+        return llama_set_sampler_active(ctx_tgt, id, false);
     }
 
     bool resume_backend_argmax() {
@@ -1114,7 +1152,7 @@ public:
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
-    server_context_impl() {
+    explicit server_context_impl(server_spec_clock clock) : spec_clock(std::move(clock)) {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
 
@@ -1157,6 +1195,7 @@ private:
     uint32_t spec_rollback_limit = 0;
 
     common_speculative_ptr spec;
+    int32_t prompt_copy_cap = 0;
 
     // the target verifies trees (llama_tree_verify_supported), and those of several slots in one batch
     // (llama_tree_verify_multi_seq), set in init()
@@ -1166,6 +1205,11 @@ private:
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_width spec_width;
     int32_t spec_n_auto_rows = 0;
+    server_spec_clock spec_clock;
+
+    int64_t spec_time_us(server_spec_time_point point, int32_t rows = 0) const {
+        return spec_clock ? spec_clock(point, rows) : ggml_time_us();
+    }
 
     // tree drafts with --spec-draft-n-auto: per count of tree slots, the last tree size picked (-1: none yet) and the steps
     // taken, for the probes; per tree size, the tokens that a tree of that many nodes is expected to verify, a slot's
@@ -1346,7 +1390,10 @@ private:
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
+        int32_t copy_rows = server_configure_prompt_copy(params_base) ?
+            common_speculative_get_output_limits(params_base.n_batch, 1, common_speculative_n_max(&params_base.speculative)).total : 0;
+        // Reserve the copy's logits, not extra backend sampler chains.
+        params_base.n_outputs_max = std::max(output_limits.total, copy_rows);
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
@@ -1360,7 +1407,7 @@ private:
         const bool is_embedding = params_base.embedding ||
             (params_base.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params_base.pooling_type != LLAMA_POOLING_TYPE_NONE);
         params_base.sampling.backend_sampling_auto = params_base.sampling.backend_sampling_auto && !has_spec &&
-            output_limits.per_seq == 1 && !is_embedding && params_base.coreml_model.empty();
+            std::max(output_limits.per_seq, copy_rows) == 1 && !is_embedding && params_base.coreml_model.empty();
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1643,6 +1690,10 @@ private:
             slots.emplace_back();
         }
 
+        if (copy_rows > 0 && model_dft && !server_configure_prompt_copy(params_base, model_dft)) {
+            copy_rows = 0;
+        }
+
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
@@ -1686,6 +1737,14 @@ private:
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
+        }
+
+        prompt_copy_cap = 0;
+        if (spec && copy_rows > 0) {
+            // A copy verification and the draft model's injection must each fit in one ubatch.
+            const int32_t target_rows = std::min(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt));
+            const int32_t draft_rows = ctx_dft ? (int32_t) llama_n_ubatch(ctx_dft) : target_rows;
+            prompt_copy_cap = std::min({copy_rows, target_rows, draft_rows}) - 1;
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -2156,6 +2215,7 @@ private:
         }
 
         // initialize samplers
+        slot.n_max_prompt_copy = 0;
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
@@ -2177,13 +2237,18 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             // a greedy request, backend sampling asked or not, takes the argmax chain: no new chain, no reserve
+            bool sampler_attached;
             if (can_sample_argmax_on_backend(slot, task)) {
                 task.params.sampling.backend_sampling = slot.resume_backend_argmax();
+                sampler_attached = task.params.sampling.backend_sampling;
             } else if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                sampler_attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                slot.reset_backend_sampler();
+                sampler_attached = slot.reset_backend_sampler();
                 task.params.sampling.backend_sampling = false;
+            }
+            if (prompt_copy_cap > 0 && !sampler_attached && server_prompt_copy_is_greedy(task.params.sampling)) {
+                slot.n_max_prompt_copy = prompt_copy_cap;
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -3724,11 +3789,11 @@ private:
             }
         }
 
-        const int64_t t_step_start = ggml_time_us();
+        int64_t t_step_start = params_base.speculative.draft.n_auto ? spec_time_us(server_spec_time_point::step_begin) : 0;
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
-            pre_decode();
+            pre_decode(t_step_start);
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -3822,7 +3887,8 @@ private:
 
         // the whole step (draft, verify, sampling) is the cost of its rows
         if (n_step_rows > 0 && !step_failed) {
-            spec_width.history.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start), spec_n_auto_gen);
+            const int64_t elapsed_us = spec_time_us(server_spec_time_point::step_end, n_step_rows) - t_step_start;
+            spec_width.history.observe_step(n_step_rows, 1e-6 * (double) elapsed_us, spec_n_auto_gen);
         }
     }
 
@@ -3916,7 +3982,7 @@ private:
         });
     }
 
-    void pre_decode() {
+    void pre_decode(int64_t & t_step_start) {
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4097,17 +4163,36 @@ private:
                 // batch into one ubatch per length (split_equal), a full pass over the weights each. Inkling 2 Mini at 16
                 // requests on an M5 Ultra: a 61-row step with one short draft took 140-260 ms, a 64-row one 68 ms
                 int n_draft_max = slot.get_n_draft_max(/*cap_remaining =*/ n_draft_cap < 0);
+                int n_copy_max = 0;
+                if (slot.n_max_prompt_copy > 0) {
+                    // a copy ends with the request: only the model drafts of --spec-draft-n-auto ignore the tokens left
+                    n_copy_max = std::min(slot.n_max_prompt_copy, slot.get_n_draft_max());
+                    if (!params_base.ctx_shift) {
+                        // Leave the last context row to a single-token step: process_token sees the whole verified prefix.
+                        n_copy_max = std::min(n_copy_max, slot.n_ctx - slot.prompt.n_tokens() - 3);
+                    }
+                }
                 if (!model_only && n_draft_cap >= 0) {
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
 
-                if (n_draft_max > 0) {
+                const bool reuse = !slot.spec_draft.empty();
+                bool copied = false;
+                if (!reuse && n_copy_max > 0) {
+                    const bool timed = spec_n_auto_rows > 0;
+                    const int64_t before = timed ? spec_time_us(server_spec_time_point::lookup_begin, spec_n_auto_rows) : 0;
+                    copied = slot.match_prompt_copy(n_copy_max);
+                    if (timed) {
+                        t_step_start += spec_time_us(server_spec_time_point::lookup_end, spec_n_auto_rows) - before;
+                    }
+                }
+                if (reuse || copied || n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
 
-                    if (!slot.spec_draft.empty()) {
+                    if (reuse) {
                         // we have a previous (partial) draft to reuse
                         if (use_ckpt_tgt) {
                             GGML_ASSERT(!slot.spec_ckpt.empty());
@@ -4115,6 +4200,10 @@ private:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        if (copied) {
+                            // A fresh copy may require different rollback payloads than its predecessor.
+                            slot.spec_ckpt.clear();
+                        }
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
@@ -4143,6 +4232,7 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                             /* .rate_policy = */ rate,
+                            /* .prompt_copy = */ copied,
                         };
 
                         // greedy only: the tree accept walk below takes the target's argmax at each node
@@ -4497,12 +4587,14 @@ private:
         });
 
         // update the batch with the sampled/drafted tokens
+        // Copy verifies and replays do not measure the ordinary draft length.
         iterate(generating, [&](server_slot & slot) {
             const int32_t rows_before = batch.size();
             slot.handle_last_sampled_token(batch);
-            if (n_max_model >= 0 && spec_n_auto_rows > 0 &&
+            const bool unplanned = n_max_model >= 0 &&
                     (batch.size() - rows_before != n_max_model + 1 ||
-                     !history->planned_draft(spec.get(), slot.id, n_max_model, (int32_t) slot.spec_draft.size(), slot.spec_is_replay))) {
+                     !history->planned_draft(spec.get(), slot.id, n_max_model, (int32_t) slot.spec_draft.size(), slot.spec_is_replay));
+            if (spec_n_auto_rows > 0 && (slot.has_prompt_copy() || unplanned)) {
                 spec_n_auto_rows = 0;
             }
         });
@@ -5297,7 +5389,8 @@ private:
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                // Splitting a copy verification would invalidate its rollback and output rows.
+                if (ret == 1 && (n_batch == 1 || (batch.slot_batched && batch.slot_batched->has_prompt_copy()))) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -5638,9 +5731,10 @@ private:
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             // verify and try to accept the draft
+            const bool copy_draft = slot.has_prompt_copy();
             {
                 // the sampler is only restored together with a checkpoint below, and n_rollback <= n_draft
-                const bool may_load_ckpt_tgt = n_draft > spec_rollback_limit;
+                const bool may_load_ckpt_tgt = !(copy_draft && slot.spec_is_replay) && n_draft > spec_rollback_limit;
 
                 common_sampler_ptr smpl_save(may_load_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
@@ -5747,7 +5841,7 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
+                } else if (slot.spec_is_replay && (copy_draft || slot.use_spec_rejection())) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -5758,7 +5852,7 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 // a replay is not a new draft
-                if (!slot.spec_is_replay) {
+                if (!slot.spec_is_replay && !copy_draft) {
                     if (spec_width.rate && !spec_width.rate->probs.empty()) {
                         GGML_ASSERT(spec_width.rate->probs.size() == n_draft);
                         SLT_DBG(slot, "DFlash2 rate width %zu, accepted %zu\n", n_draft, accepted.size() - 1);
@@ -5807,7 +5901,12 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                // A copy replay also contains the target's correction, not a proposed token.
+                const size_t n_copy_correction = copy_draft && slot.spec_is_replay ? 1 : 0;
+                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1 - n_copy_correction);
+                if (copy_draft) {
+                    slot.spec_ckpt.clear(); // including after the last replay; never restore a copy's payload on a miss
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5827,8 +5926,8 @@ private:
             slot.stats.n_draft_verif_steps += 1;
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
-            if (n_accepted_per_pos.empty()) {
-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+            if (n_accepted_per_pos.empty() || copy_draft) {
+                n_accepted_per_pos.resize(common_speculative_n_max(spec.get(), copy_draft), 0);
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
@@ -6019,7 +6118,7 @@ private:
 // server_context (public API)
 //
 
-server_context::server_context() : impl(new server_context_impl()) {}
+server_context::server_context(server_spec_clock clock) : impl(new server_context_impl(std::move(clock))) {}
 server_context::~server_context() = default;
 
 bool server_context::load_model(common_params & params) {

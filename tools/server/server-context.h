@@ -63,10 +63,14 @@ struct server_context_meta {
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
 
+enum class server_spec_time_point { step_begin, lookup_begin, lookup_end, step_end };
+using server_spec_clock = std::function<int64_t(server_spec_time_point, int32_t /* rows */)>;
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 
-    server_context();
+    // Monotonic microseconds for adaptive draft timing; defaults to the device host clock.
+    explicit server_context(server_spec_clock clock = {});
     ~server_context();
 
     // load the model and initialize llama_context

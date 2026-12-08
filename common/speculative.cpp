@@ -6,6 +6,7 @@
 #include "llama.h"
 #include "log.h"
 #include "ngram-cache.h"
+#include "ngram-copy.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
@@ -87,7 +88,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-copy",     COMMON_SPECULATIVE_TYPE_NGRAM_COPY},
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -3180,6 +3182,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+struct common_speculative_impl_ngram_copy final : common_speculative_impl {
+    std::vector<common_ngram_copy> lookups;
+
+    explicit common_speculative_impl_ngram_copy(uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_COPY, n_seq, common_ngram_copy::max_rows - 1)
+        , lookups(n_seq) {
+        n_acc_tokens_per_pos.reserve(n_max);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        lookups[seq_id].begin(prompt);
+    }
+
+    bool process(const common_batch &) override { return true; }
+
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            auto & dp = dparams[i];
+            if (dp.drafting && dp.prompt_copy) {
+                lookups[i].draft(*dp.result);
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other) {
+            lookups[seq_id].accept(n_accepted);
+        }
+    }
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -3673,6 +3706,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:     return "ngram-copy";
         default:                                     return "unknown";
     }
 }
@@ -3973,9 +4007,19 @@ static bool is_model_drafter(common_speculative_type type) {
     }
 }
 
+bool common_speculative_supports_prompt_copy(const common_params_speculative & spec, const llama_model * draft) {
+    const auto variant = draft ? llama_model_dflash_variant(draft) : LLAMA_DFLASH_VARIANT_NONE;
+    return variant != LLAMA_DFLASH_VARIANT_DSPARK && variant != LLAMA_DFLASH_VARIANT_LILICORR &&
+        std::none_of(spec.types.begin(), spec.types.end(), [](common_speculative_type type) {
+            return type == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                   type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+        });
+}
+
 struct configured_draft_limits {
     int32_t model = -1; // no model drafter configured; an explicit n_max of zero is distinct
     int32_t ngram = 0;
+    int32_t copy  = 0; // verified in one pass, so it never sizes the recurrent snapshots
 };
 
 static configured_draft_limits get_configured_draft_limits(const common_params_speculative & spec) {
@@ -4007,6 +4051,9 @@ static configured_draft_limits get_configured_draft_limits(const common_params_s
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 limits.ngram = std::max(limits.ngram, NGRAM_CACHE_DRAFT_SIZE);
                 break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:
+                limits.copy = common_ngram_copy::max_rows - 1;
+                break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
                 break;
@@ -4029,9 +4076,9 @@ uint32_t common_params_speculative::need_n_rs_seq() const {
     return (uint32_t) std::max({ limits.model, std::min(limits.ngram, ngram_rs_max), n_tree });
 }
 
-int32_t common_speculative_n_max(const common_params_speculative * spec) {
+int32_t common_speculative_n_max(const common_params_speculative * spec, bool include_prompt_copy) {
     const auto limits = get_configured_draft_limits(*spec);
-    return std::max(limits.model, limits.ngram);
+    return std::max({limits.model, limits.ngram, include_prompt_copy ? limits.copy : 0});
 }
 
 bool common_speculative_drafts_trees(const common_speculative * spec) {
@@ -4049,7 +4096,7 @@ bool common_speculative_drafts_trees(const common_speculative * spec) {
     return true;
 }
 
-int32_t common_speculative_n_max(const common_speculative * spec) {
+int32_t common_speculative_n_max(const common_speculative * spec, bool include_prompt_copy) {
     int32_t n_max = 0;
 
     if (spec == nullptr) {
@@ -4057,6 +4104,9 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     }
 
     for (const auto & impl : spec->impls) {
+        if (!include_prompt_copy && impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_COPY) {
+            continue;
+        }
         n_max = std::max(n_max, std::max(0, impl->n_max));
     }
 
@@ -4440,10 +4490,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -4561,6 +4612,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY: {
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_copy>(n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -4580,6 +4635,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:
                 return false;
             default:
                 return true;
@@ -4704,6 +4760,19 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+bool common_speculative_match_prompt(common_speculative * spec, llama_seq_id seq_id,
+        const llama_tokens & history, llama_token anchor, int32_t cap, float temp) {
+    auto & first = *spec->impls.front(); // copy has highest priority when configured
+    GGML_ASSERT(first.type == COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
+    auto & copy = static_cast<common_speculative_impl_ngram_copy &>(first);
+    common_time_meas tm(copy.t_draft_us, !copy.gen_perf);
+    const bool matched = copy.lookups[seq_id].match(history, anchor, cap, temp);
+    if (!matched) {
+        ++copy.n_call_draft; // successful probes are counted by normal producer dispatch
+    }
+    return matched;
+}
+
 void common_speculative_draft(common_speculative * spec, int32_t n_max_model) {
     if (spec == nullptr) {
         return;
@@ -4711,6 +4780,7 @@ void common_speculative_draft(common_speculative * spec, int32_t n_max_model) {
 
     auto & dparams = spec->dparams;
 
+    bool visit_copy = false;
     {
         int n_drafting = 0;
 
@@ -4719,6 +4789,7 @@ void common_speculative_draft(common_speculative * spec, int32_t n_max_model) {
 
             if (dp.drafting) {
                 n_drafting++;
+                visit_copy |= dp.prompt_copy;
             }
         }
 
@@ -4728,6 +4799,10 @@ void common_speculative_draft(common_speculative * spec, int32_t n_max_model) {
     }
 
     for (auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_COPY && !visit_copy) {
+            continue;
+        }
+
         const bool cap_model = n_max_model >= 0 && is_model_drafter(impl->type);
         const int32_t n_draft_max = cap_model ? std::min(impl->n_max, n_max_model) : impl->n_max;
         if (cap_model && n_draft_max <= 0) {
@@ -4759,7 +4834,7 @@ void common_speculative_draft(common_speculative * spec, int32_t n_max_model) {
                 if (cap_model) {
                     n_max = n_max > 0 ? std::min(n_max, n_draft_max) : n_draft_max;
                 }
-                if (n_max > 0) {
+                if (n_max > 0 && impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_COPY) {
                     if (!result.empty() && (int) result.size() > n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", n_max);
                         result.resize(n_max);
@@ -4819,6 +4894,11 @@ bool common_speculative_drafted_by_model(const common_speculative * spec, llama_
     }
     const auto * impl = spec->impl_last.at(seq_id);
     return impl != nullptr && is_model_drafter(impl->type);
+}
+
+common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id) {
+    const auto * impl = spec->impl_last[seq_id];
+    return impl ? impl->type : COMMON_SPECULATIVE_TYPE_NONE;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {

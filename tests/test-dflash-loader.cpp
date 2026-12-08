@@ -1380,6 +1380,14 @@ int main(int argc, char ** argv) {
                     test.expected ? "load" : "reject", loaded ? "load" : "reject");
             ++failures;
         }
+        if (loaded) {
+            common_params_speculative spec;
+            spec.types = {COMMON_SPECULATIVE_TYPE_NGRAM_COPY, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH};
+            if (common_speculative_supports_prompt_copy(spec, model) != (test.kind != case_type::dspark)) {
+                fprintf(stderr, "FAIL: prompt-copy eligibility for draft-dflash with %s\n", test.name);
+                ++failures;
+            }
+        }
         llama_model_free(model);
     }
     if (!check_draft_vocab_graph()) {
