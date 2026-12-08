@@ -4345,7 +4345,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// upper bound on the number of entry tiles emitted by kernel_mul_mm_id_map0: the full tiles
+// upper bound on the number of entry tiles emitted by kernel_mul_mm_id_map_tiles: the full tiles
 // over all entries plus at most one partial tile per expert
 static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
@@ -4375,9 +4375,9 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
-    // one entry per (expert used, token) pair of ids plus one padding slot per expert
-    // (see kernel_mul_mm_id_map0)
-    return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
+    // one entry per (expert used, token) pair of ids plus one padding slot per expert, then the scratch of
+    // the map passes: a counter per expert and the rank of every entry (see kernel_mul_mm_id_map_count)
+    return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02) + ggml_type_size(GGML_TYPE_I32)*(ne02 + ne20*ne21);
 }
 
 // MUL_MAT_ID with the routing-weight MUL applied in the mat-vec epilogue (see GGML_METAL_FUSION_MUL_MV_ID_MUL)
@@ -4530,34 +4530,63 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         ggml_metal_buffer_id bid_ids = bid_tpe;
         bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
 
+        // the entry map, built by the whole GPU: a single-threadgroup scan of all the ids cost ~0.5 ms per call
         {
-            ggml_metal_kargs_mul_mm_id_map0 args = {
-                ne10,
-                ne11, // n_expert_used (bcast)
-                nb11,
-                nb12,
-                ne21, // n_tokens
-                ne20, // n_expert_used
-                nb21,
+            ggml_metal_kargs_mul_mm_id_map args = {
+                /*.ne20 =*/ ne20, // n_expert_used
+                /*.ne21 =*/ ne21, // n_tokens
+                /*.nb21 =*/ nb21,
             };
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
+            ggml_metal_buffer_id bid_cnt = bid_ids;
+            bid_cnt.offs += ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
 
-            const size_t smem = pipeline.smem;
+            ggml_metal_buffer_id bid_rank = bid_cnt;
+            bid_rank.offs += ggml_type_size(GGML_TYPE_I32)*ne02;
 
-            GGML_ASSERT(ne02 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+            const int n_ent = ne20*ne21;
+            const int nth   = 256;
+            const int ntg   = (n_ent + nth - 1)/nth;
 
-            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map(lib, "zero");
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_cnt, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
 
+            ggml_metal_op_concurrency_reset(ctx);
+
+            pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map(lib, "count");
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
-            ggml_metal_encoder_set_buffer  (enc, bid_tpe,  2);
-            ggml_metal_encoder_set_buffer  (enc, bid_ids,  3);
+            ggml_metal_encoder_set_buffer  (enc, bid_cnt,  2);
+            ggml_metal_encoder_set_buffer  (enc, bid_rank, 3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
 
-            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+            ggml_metal_op_concurrency_reset(ctx);
 
+            pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map(lib, "tiles");
+
+            GGML_ASSERT(ne02 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_cnt, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_tpe, 2);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(2*ne02*sizeof(uint32_t), 16), 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map(lib, "scatter");
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_cnt,  2);
+            ggml_metal_encoder_set_buffer  (enc, bid_rank, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids,  4);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ntg, 1, 1, nth, 1, 1);
         }
 
         // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes
