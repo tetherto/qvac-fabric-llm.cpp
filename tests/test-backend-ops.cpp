@@ -15292,7 +15292,9 @@ struct test_rms_norm_mul_mv_glu : public test_case {
 
 // RMS_NORM + MUL (weight) + ROPE over the full row width, as the per-head Q/K norms of Qwen3, optionally followed by
 // SET_ROWS of the rotated rows into a cache through a 2D view, as the K-cache write. a backend may fuse the chain;
-// n_dims < ne0 (partial rotation) and extra_use (the normalized rows have another consumer) must keep it unfused
+// n_dims < ne0 (partial rotation) and extra_use (the normalized rows have another consumer) must keep it unfused.
+// MROPE/IMROPE modes take four positions per token and rotate the first n_dims (qwen4exp: IMROPE, 64 of 256 dims);
+// strided reads the rows as the first half of rows twice as long, as qwen4exp's Q interleaved with its gate
 struct test_rms_norm_rope : public test_case {
     const int64_t ne0;      // row width (head dim)
     const int64_t n_head;
@@ -15305,12 +15307,41 @@ struct test_rms_norm_rope : public test_case {
     const float ext_factor;
     const int n_dims;
     const bool extra_use;
+    const bool strided;
 
     static constexpr int64_t n_rows_dst = 64;
     static constexpr int     n_ctx      = 4096;
 
+    bool multi() const {
+        return mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+    }
+
+    // the multi-section chains a backend that reports fusion labels must fuse (Metal: rows a multiple of 32 up to 256
+    // wide, n_dims a multiple of 64) or keep unfused; the other modes are not checked
+    static constexpr const char * fusion_label = "RMS_NORM+MUL+ROPE";
+
+    mutable bool has_fusion_label = false;
+
+    bool multi_fusable() const {
+        return ne0 % 32 == 0 && ne0 <= 256 && n_dims % 64 == 0 && !extra_use && !set_rows;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        const int64_t count = backend_fusion_label_count(backend, fusion_label);
+        has_fusion_label = count >= 0;
+        return has_fusion_label ? (uint64_t) count : 0;
+    }
+
+    bool expect_fusion() override {
+        return has_fusion_label && multi() && multi_fusable();
+    }
+
+    bool expect_no_fusion() override {
+        return has_fusion_label && multi() && !multi_fusable();
+    }
+
     std::string vars() override {
-        return VARS_TO_STR11(ne0, n_head, n_tok, mode, set_rows, type_dst, type_idx, freq, ext_factor, n_dims, extra_use);
+        return VARS_TO_STR12(ne0, n_head, n_tok, mode, set_rows, type_dst, type_idx, freq, ext_factor, n_dims, extra_use, strided);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -15326,16 +15357,23 @@ struct test_rms_norm_rope : public test_case {
 
     test_rms_norm_rope(int64_t ne0 = 128, int64_t n_head = 8, int64_t n_tok = 1, int mode = GGML_ROPE_TYPE_NEOX,
             bool set_rows = false, ggml_type type_dst = GGML_TYPE_F16, ggml_type type_idx = GGML_TYPE_I64,
-            bool freq = false, float ext_factor = 0.0f, int n_dims = -1, bool extra_use = false)
+            bool freq = false, float ext_factor = 0.0f, int n_dims = -1, bool extra_use = false, bool strided = false)
         : ne0(ne0), n_head(n_head), n_tok(n_tok), mode(mode), set_rows(set_rows), type_dst(type_dst), type_idx(type_idx),
-          freq(freq), ext_factor(ext_factor), n_dims(n_dims < 0 ? (int) ne0 : n_dims), extra_use(extra_use) {}
+          freq(freq), ext_factor(ext_factor), n_dims(n_dims < 0 ? (int) ne0 : n_dims), extra_use(extra_use), strided(strided) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, n_head, n_tok);
+        ggml_tensor * x = nullptr;
+        if (strided) {
+            ggml_tensor * xg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*ne0*n_head, n_tok);
+            ggml_set_name(xg, "x_gate");
+            x = ggml_view_3d(ctx, xg, ne0, n_head, n_tok, 2*ne0*sizeof(float), xg->nb[1], 0);
+        } else {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, n_head, n_tok);
+        }
         ggml_set_name(x, "x");
         ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
         ggml_set_name(w, "w");
-        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tok);
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (multi() ? 4 : 1)*n_tok);
         ggml_set_name(pos, "pos");
         ggml_tensor * ff = nullptr;
         if (freq) {
@@ -15344,7 +15382,15 @@ struct test_rms_norm_rope : public test_case {
         }
 
         ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
-        ggml_tensor * out = ggml_rope_ext(ctx, cur, pos, ff, n_dims, mode, n_ctx, 10000.0f, 1.0f, ext_factor, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * out = nullptr;
+        if (multi()) {
+            // uneven sections over the n_dims/2 rotation pairs, as qwen4exp's [11, 11, 10, 0] over 32
+            const int np = n_dims/2;
+            int sections[GGML_MROPE_SECTIONS] = { np - 2*(np/3), np/3, np/3, 0 };
+            out = ggml_rope_multi(ctx, cur, pos, ff, n_dims, sections, mode, n_ctx, 10000.0f, 1.0f, ext_factor, 1.0f, 32.0f, 1.0f);
+        } else {
+            out = ggml_rope_ext(ctx, cur, pos, ff, n_dims, mode, n_ctx, 10000.0f, 1.0f, ext_factor, 1.0f, 32.0f, 1.0f);
+        }
 
         if (set_rows) {
             ggml_tensor * dst = ggml_new_tensor_2d(ctx, type_dst, ne0*n_head, n_rows_dst);
@@ -21814,6 +21860,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_rope(128,  3, 2, mode, true,  GGML_TYPE_F32, GGML_TYPE_I32, true));
         test_cases.emplace_back(new test_rms_norm_rope(128,  8, 1, mode, false, GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, 64));  // partial rotation: keep
         test_cases.emplace_back(new test_rms_norm_rope(128,  8, 1, mode, false, GGML_TYPE_F16, GGML_TYPE_I64, false, 0.0f, -1, true)); // other use: keep
+    }
+    // multi-section modes over the first n_dims: qwen4exp's Q (16 heads, read from rows interleaved with the gate), K (2) and
+    // indexer q (4 x 128), 64 of the dims rotated; full-width and 128-wide rotations, frequency factors, YaRN, and the
+    // shapes that stay unfused (n_dims 32, a row not a multiple of 32, another consumer)
+    for (int mode : {GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE}) {
+        for (int64_t nt : { 1, 8, 32 }) {
+            test_cases.emplace_back(new test_rms_norm_rope(256, 16, nt, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64, false, true));
+        }
+        test_cases.emplace_back(new test_rms_norm_rope(256,  2, 8, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(128,  4, 8, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(128,  3, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 128));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  3, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 256));
+        test_cases.emplace_back(new test_rms_norm_rope(192,  5, 3, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 128, false, true));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, true,  0.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 1.0f, 64));
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 32));        // keep
+        test_cases.emplace_back(new test_rms_norm_rope(144,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64));        // keep
+        test_cases.emplace_back(new test_rms_norm_rope(256,  4, 2, mode, false, GGML_TYPE_F32, GGML_TYPE_I64, false, 0.0f, 64, true));  // keep
     }
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches

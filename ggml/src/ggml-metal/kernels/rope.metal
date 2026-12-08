@@ -415,7 +415,118 @@ kernel void kernel_rms_norm_rope(
     }
 }
 
+// fused RMS_NORM + MUL + multi-section ROPE (MROPE, IMROPE; NEOX ordering) over the first n_dims of each row, as the
+// per-head Q/K norms of qwen4exp's attention (64 of 256 dims rotated). one simdgroup per row (head) of a token: lane t
+// holds the elements t + 32*p of a row up to 256 wide (a multiple of 32), so the rotation pairs (ic, ic + n_dims/2) of
+// NQ = n_dims/64 lanes sit in one thread, and the elements past n_dims are written as normalized and weighted
+template<typename T, bool IMROPE, short NQ>
+kernel void kernel_rms_norm_rope_multi(
+        constant ggml_metal_kargs_norm_rope & args,
+        device const char * src0,
+        device const char * srcw,
+        device const char * src1,
+        device const char * src2,
+        device const char * srci,
+        device       char * dst,
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]],
+        uint3   tgpig[[threadgroup_position_in_grid]]) {
+    constexpr short NE = 8; // elements per thread: rows up to 32*NE = 256 wide
+
+    const int i1 = tgpig.x*ntg.y + sgitg;
+    const int i2 = tgpig.y;
+
+    if (i1 >= args.ne01) {
+        return;
+    }
+
+    const short ne = args.ne00/N_SIMDWIDTH;
+
+    device const float * x = (device const float *) (src0 + i2*args.nb02 + i1*args.nb01);
+    device const float * w = (device const float *) srcw;
+
+    float v[NE];
+
+    float sumsq = 0.0f;
+
+    FOR_UNROLL (short p = 0; p < NE; ++p) {
+        v[p] = p < ne ? x[tiisg + N_SIMDWIDTH*p] : 0.0f;
+
+        sumsq += v[p]*v[p];
+    }
+
+    const float scale = 1.0f/sqrt(simd_sum(sumsq)/args.ne00 + args.eps);
+
+    // same order of operations as the unfused norm and mul
+    FOR_UNROLL (short p = 0; p < NE; ++p) {
+        if (p < ne) {
+            v[p] = (v[p]*scale)*w[tiisg + N_SIMDWIDTH*p];
+        }
+    }
+
+    float corr_dims[2];
+    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+
+    device const int32_t * pos = (device const int32_t *) src1;
+
+    const float inv_ndims = -1.f/args.n_dims;
+    const int   sect_dims = args.sect_0 + args.sect_1 + args.sect_2 + args.sect_3;
+
+    device T * y = (device T *) (dst + i2*args.nb2 + i1*args.nb1);
+
+    FOR_UNROLL (short q = 0; q < NQ; ++q) {
+        const int ic     = tiisg + N_SIMDWIDTH*q;
+        const int sector = ic % sect_dims;
+
+        // the position component of this pair, as kernel_rope_multi picks it
+        int k;
+        if (IMROPE) {
+            if (sector % 3 == 1 && sector < 3*args.sect_1) {
+                k = 1;
+            } else if (sector % 3 == 2 && sector < 3*args.sect_2) {
+                k = 2;
+            } else if (sector % 3 == 0 && sector < 3*args.sect_0) {
+                k = 0;
+            } else {
+                k = 3;
+            }
+        } else {
+            k = sector < args.sect_0 ? 0 : sector < args.sect_0 + args.sect_1 ? 1 : sector < args.sect_0 + args.sect_1 + args.sect_2 ? 2 : 3;
+        }
+
+        const int   iw    = 2*ic;
+        const float theta = (float) pos[i2 + args.ne02*k] * pow(args.freq_base, inv_ndims*iw);
+
+        const float freq_factor = args.src2 ? ((device const float *) src2)[ic] : 1.0f;
+
+        float cos_theta;
+        float sin_theta;
+        rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+        const float x0 = v[q];
+        const float x1 = v[q + NQ];
+
+        y[ic]                  = (T) (x0*cos_theta - x1*sin_theta);
+        y[ic + N_SIMDWIDTH*NQ] = (T) (x0*sin_theta + x1*cos_theta);
+    }
+
+    FOR_UNROLL (short p = 2*NQ; p < NE; ++p) {
+        if (p < ne) {
+            y[tiisg + N_SIMDWIDTH*p] = (T) v[p];
+        }
+    }
+}
+
 typedef decltype(kernel_rms_norm_rope<float, true>) kernel_rms_norm_rope_t;
+typedef decltype(kernel_rms_norm_rope_multi<float, true, 1>) kernel_rms_norm_rope_multi_t;
+
+template [[host_name("kernel_rms_norm_rope_imrope_q1_f32")]] kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, true,  1>;
+template [[host_name("kernel_rms_norm_rope_imrope_q2_f32")]] kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, true,  2>;
+template [[host_name("kernel_rms_norm_rope_imrope_q4_f32")]] kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, true,  4>;
+template [[host_name("kernel_rms_norm_rope_mrope_q1_f32")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, false, 1>;
+template [[host_name("kernel_rms_norm_rope_mrope_q2_f32")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, false, 2>;
+template [[host_name("kernel_rms_norm_rope_mrope_q4_f32")]]  kernel kernel_rms_norm_rope_multi_t kernel_rms_norm_rope_multi<float, false, 4>;
 
 template [[host_name("kernel_rms_norm_rope_neox_f32")]] kernel kernel_rms_norm_rope_t kernel_rms_norm_rope<float, true>;
 template [[host_name("kernel_rms_norm_rope_neox_f16")]] kernel kernel_rms_norm_rope_t kernel_rms_norm_rope<half,  true>;

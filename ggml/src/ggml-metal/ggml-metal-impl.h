@@ -510,7 +510,8 @@ typedef struct {
     uint64_t pe_nb3;
 } ggml_metal_kargs_rope_flux;
 
-// fused RMS_NORM + MUL + ROPE (+ SET_ROWS): the rows are normalized, weighted and rotated over their full width
+// fused RMS_NORM + MUL + ROPE (+ SET_ROWS): the rows are normalized, weighted and rotated over their full width, or for
+// the multi-section modes (kernel_rms_norm_rope_multi) over their first n_dims
 typedef struct {
     int32_t  ne00;     // row width: the norm width and the RoPE dims
     int32_t  ne01;     // rows per token (heads)
@@ -531,6 +532,11 @@ typedef struct {
     bool     src2;     // RoPE frequency factors
     bool     set_rows; // write each token to the dst row given by the indices instead of its own row
     bool     idx_i32;  // the indices are i32, else i64
+    int32_t  n_dims;   // the rotated width (multi-section modes)
+    int32_t  sect_0;   // the multi-section sections
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
 } ggml_metal_kargs_norm_rope;
 
 typedef struct {

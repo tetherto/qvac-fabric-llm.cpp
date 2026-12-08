@@ -2309,20 +2309,28 @@ static bool ggml_metal_fusion_check_rms_norm_rope(
         return false;
     }
 
-    // NEOX or normal rotation over the full row
+    // NEOX or normal rotation over the full row, or the multi-section modes over the first n_dims (kernel_rms_norm_rope_multi:
+    // rows a multiple of 32 wide, n_dims a multiple of 64 so each rotation pair is in one lane, no offset, no cache write)
     const int32_t * rp = (const int32_t *) rope->op_params;
     const int rmode  = rp[2];
     const int n_dims = rp[1];
-    if ((rmode != GGML_ROPE_TYPE_NEOX && rmode != GGML_ROPE_TYPE_NORMAL) || n_dims != ne0) {
+    const bool multi = rmode == GGML_ROPE_TYPE_MROPE || rmode == GGML_ROPE_TYPE_IMROPE;
+    if (multi) {
+        if (n_ops != 3 || ne0 % 32 != 0 || n_dims % 64 != 0 || n_dims > ne0 || rp[15] != 0 ||
+            rp[11] + rp[12] + rp[13] + rp[14] <= 0) {
+            return false;
+        }
+    } else if ((rmode != GGML_ROPE_TYPE_NEOX && rmode != GGML_ROPE_TYPE_NORMAL) || n_dims != ne0) {
         return false;
     }
 
+    // one position per token, four for the multi-section modes
     const ggml_tensor * pos = rope->src[1];
     const ggml_tensor * ff  = rope->src[2];
-    if (pos->type != GGML_TYPE_I32 || pos->ne[0] != rope->ne[2] || !ggml_is_contiguous(pos)) {
+    if (pos->type != GGML_TYPE_I32 || pos->ne[0] != (multi ? 4 : 1)*rope->ne[2] || !ggml_is_contiguous(pos)) {
         return false;
     }
-    if (ff && (ff->type != GGML_TYPE_F32 || ff->ne[0] < ne0/2 || !ggml_is_contiguous(ff))) {
+    if (ff && (ff->type != GGML_TYPE_F32 || ff->ne[0] < n_dims/2 || !ggml_is_contiguous(ff))) {
         return false;
     }
 
