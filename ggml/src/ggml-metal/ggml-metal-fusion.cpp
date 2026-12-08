@@ -534,8 +534,10 @@ static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
 // to GGML_METAL_HC_PRE_MM_MAX_TOKENS tokens: the scaled down rows (an output: the injection reads their last rows), silu
 // of the first 256, the up projection to hc*n_embd gates and the gated mean of the streams, in one kernel
 // (kernel_hc_pre_mm). M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench steps: 1 token 9.44 -> 9.18 ms, 4 tokens 14.11 -> 13.93,
-// 8 tokens tie; at 16 and 32 tokens the scalar kernel loses 2% and 5% against the few-row MMA up projection
-static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS = 8;
+// 8 tokens tie; at 16 and 32 tokens the scalar kernel loses 2% and 5% against the few-row MMA up projection.
+// 4 streams take kernel_hc_pre_mm_mma, on the matrix units, to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens
+static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS     = 8;
+static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA = 32;
 
 static bool ggml_metal_fusion_check_hc_pre_mm(
         const ggml_metal_fusion      * fusion,
@@ -560,8 +562,10 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
     const int64_t n_embd = pre->ne[0];
     const int64_t hc     = x->ne[1];
 
+    const int64_t max_nt = hc == 4 && n_embd % 8 == 0 ? GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA : GGML_METAL_HC_PRE_MM_MAX_TOKENS;
+
     if (sc->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[2] != 1 || r->ne[3] != 1 ||
-        !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1 || nt > GGML_METAL_HC_PRE_MM_MAX_TOKENS) {
+        !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1 || nt > max_nt) {
         return false;
     }
 

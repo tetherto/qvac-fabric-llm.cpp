@@ -1682,25 +1682,64 @@ static int ggml_metal_op_hc_pre_mm(ggml_metal_op_t ctx, int idx, int n_fuse) {
         /*.nb_x1   =*/ x->nb[1],
         /*.nb_x2   =*/ x->nb[2],
         /*.nb_d1   =*/ pre->nb[1],
+        /*.nt      =*/ nt,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_hc_pre_mm(lib, w->type, nt);
+    // 4 streams on the matrix units (kernel_hc_pre_mm_mma), up to 32 tokens; else the scalar kernel, 8 tokens at a time
+    static const bool mma_env = getenv("GGML_METAL_HC_PRE_MMA") == nullptr || atoi(getenv("GGML_METAL_HC_PRE_MMA")) != 0;
 
-    const int E   = 16; // HC_PRE_MM_E
-    const int nsg = 8;  // HC_PRE_MM_NSG
-    const int tc  = 8;  // HC_PRE_MM_TC
+    const bool mma = mma_env && ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm && hc == 4 && pre->ne[0] % 8 == 0;
 
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),   1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   3);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),  4);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pre), 5);
-    // the activated gates [hc*E][nt], then the silu inputs of a token chunk [tc][256]
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((size_t) (hc*E*nt + tc*256)*sizeof(float), 16), 0);
+    if (mma) {
+        const int rt  = nt <= 8 ? 1 : nt <= 16 ? 2 : 4;
+        const int nsg = 4; // HC_PRE_MMA_NSG
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/E, 1, 1, 32, nsg, 1);
+        auto pipeline = ggml_metal_library_get_pipeline_hc_pre_mm_mma(lib, w->type, rt);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),   1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),   3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),  4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pre), 5);
+        // the K slices of the simdgroups [nsg][rt][hc][64], then the activated gates [hc][8][8*rt]
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, (size_t) (nsg*rt*hc*64 + hc*64*rt)*sizeof(float), 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/8, (nt + 8*rt - 1)/(8*rt), 1, 32, nsg, 1);
+    } else {
+        const int E   = 16; // HC_PRE_MM_E
+        const int nsg = 8;  // HC_PRE_MM_NSG
+        const int tc  = 8;  // HC_PRE_MM_TC
+
+        for (int t0 = 0; t0 < nt; t0 += tc) {
+            const int n = std::min(tc, nt - t0);
+
+            auto pipeline = ggml_metal_library_get_pipeline_hc_pre_mm(lib, w->type, n);
+
+            ggml_metal_buffer_id bid_r   = ggml_metal_get_buffer_id(r);
+            ggml_metal_buffer_id bid_x   = ggml_metal_get_buffer_id(x);
+            ggml_metal_buffer_id bid_sc  = ggml_metal_get_buffer_id(sc);
+            ggml_metal_buffer_id bid_pre = ggml_metal_get_buffer_id(pre);
+
+            bid_r.offs   += t0*r->nb[1];
+            bid_x.offs   += t0*x->nb[2];
+            bid_sc.offs  += t0*sc->nb[1];
+            bid_pre.offs += t0*pre->nb[1];
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_r,                      1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w), 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_x,                      3);
+            ggml_metal_encoder_set_buffer  (enc, bid_sc,                     4);
+            ggml_metal_encoder_set_buffer  (enc, bid_pre,                    5);
+            // the activated gates [hc*E][n], then the silu inputs of a token chunk [tc][256]
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((size_t) (hc*E*n + tc*256)*sizeof(float), 16), 0);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/E, 1, 1, 32, nsg, 1);
+        }
+    }
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
         GGML_LOG_DEBUG("%s: fuse: SCALE + UNARY + MUL_MAT + DSV4_HC_PRE\n", __func__);

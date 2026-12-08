@@ -2010,6 +2010,7 @@ typedef struct {
     uint64_t nb_x1;   // hc_pre x [n_embd, hc, n_t] strides
     uint64_t nb_x2;
     uint64_t nb_d1;   // hc_pre output token stride
+    int32_t  nt;      // tokens (kernel_hc_pre_mm_mma; the scalar kernel takes them as a function constant)
 } ggml_metal_kargs_hc_pre_mm;
 
 typedef struct {

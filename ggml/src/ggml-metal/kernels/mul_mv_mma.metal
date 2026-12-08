@@ -1188,3 +1188,164 @@ template [[host_name("kernel_mul_mv_mma_iq4_xs_gen_f32_nt4_rt1")]] kernel mul_mv
 MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
 
 #undef MUL_MV_MMA_GEN
+
+// SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE (gated) of kernel_hc_pre_mm on 8x8 simdgroup matrices, for 1 to 32 tokens:
+// a threadgroup computes the gates of the 8 columns e0 .. e0 + 7 of the NT streams (the W rows c*n_embd + e0 + m, one
+// 8-row tile a stream) for 8*RT tokens, its HC_PRE_MMA_NSG simdgroups taking one 64-weight chunk of K = 256 each, laid out
+// as kernel_mul_mv_mma_gen (MMA step s of a chunk reads weight 16*(j/2) + 8*(j%2) + s at MMA-k index j). the B values are
+// the silu of the scaled down rows, made in registers. the K slices meet in threadgroup memory, where the gates are
+// activated and the streams added up
+#define HC_PRE_MMA_NSG 4
+
+template<short NT, short RT, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_hc_pre_mm_mma(
+        constant ggml_metal_kargs_hc_pre_mm & args,
+        device const char * src_r,
+        device const char * src_w,
+        device const char * src_x,
+        device       char * dst_s,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        uint3  tgpg[[threadgroups_per_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NSG = HC_PRE_MMA_NSG;
+    constexpr short nth = 32*NSG;
+    // outputs (column, token) of a thread in the epilogue
+    constexpr short NO  = (64*RT + nth - 1)/nth;
+
+    const int nt = args.nt;
+    const int e0 = tgpig.x*8;
+    const int t0 = tgpig.y*(8*RT);
+
+    // the SCALE output, a slice a threadgroup
+    {
+        const int tg = tgpig.y*tgpg.x + tgpig.x;
+        const int ng = tgpg.x*tgpg.y;
+        for (int i = tg*nth + tiitg; i < args.n_li*nt; i += ng*nth) {
+            const int t = i / args.n_li;
+            const int k = i % args.n_li;
+            const float r = *(device const float *) (src_r + k*sizeof(float) + t*args.nb_r1);
+            *(device float *) (dst_s + k*sizeof(float) + t*args.nb_s1) = args.s_scale * r + args.s_bias;
+        }
+    }
+
+    // the epilogue inputs, loaded before the products
+    float xv[NO][NT];
+    FOR_UNROLL (short o = 0; o < NO; ++o) {
+        const short i  = tiitg + o*nth;
+        const int   el = i % 8;
+        const int   t  = t0 + i/8;
+        FOR_UNROLL (short c = 0; c < NT; ++c) {
+            xv[o][c] = i < 64*RT && t < nt ? *(device const float *) (src_x + (e0 + el)*sizeof(float) + c*args.nb_x1 + t*args.nb_x2) : 0.0f;
+        }
+    }
+
+    const short fm = mul_mv_mma_lane_fm(tiisg);
+    const short fn = mul_mv_mma_lane_fn(tiisg);
+
+    const short g  = sgitg; // the 64-weight chunk of this simdgroup
+    const int   ci = 4*g + fn/2;
+
+    // A: 16 weights of row fm of each stream tile
+    float4x4 w[NT];
+    FOR_UNROLL (short c = 0; c < NT; ++c) {
+        device const block_q * x = (device const block_q *) (src_w + (uint64_t) (c*args.n_embd + e0 + fm)*args.nb_w1);
+        dequantize_func(x + ci/nl, ci%nl, w[c]);
+    }
+
+    // B: chunk values 16*(fm/2) + 8*(fm%2) .. +7 of tokens fn and fn + 1 of each 8-token tile, scaled and through silu
+    simdgroup_float8x8 mb[RT][8];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            const int t = min(t0 + 8*rt + fn + e, nt - 1);
+            device const float4 * y = (device const float4 *) (src_r + t*args.nb_r1) + 16*g + 4*(fm/2) + 2*(fm%2);
+            const float4 a0 = y[0];
+            const float4 a1 = y[1];
+            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                const float u0 = args.s_scale*a0[s] + args.s_bias;
+                const float u1 = args.s_scale*a1[s] + args.s_bias;
+                mb[rt][s    ].thread_elements()[e] = u0/(1 + exp(-u0));
+                mb[rt][s + 4].thread_elements()[e] = u1/(1 + exp(-u1));
+            }
+        }
+    }
+
+    simdgroup_float8x8 mc[RT][NT];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short c = 0; c < NT; ++c) {
+            mc[rt][c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+
+    FOR_UNROLL (short c = 0; c < NT; ++c) {
+        FOR_UNROLL (short s = 0; s < 8; ++s) {
+            simdgroup_float8x8 ma;
+            ma.thread_elements()[0] = w[c][s/4    ][s%4];
+            ma.thread_elements()[1] = w[c][s/4 + 2][s%4];
+
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                simdgroup_multiply_accumulate(mc[rt][c], ma, mb[rt][s], mc[rt][c]);
+            }
+        }
+    }
+
+    // the K slices of the simdgroups: red[sg][rt][c][64], then the activated gates gs[c][m][8*RT tokens]
+    threadgroup float * red = (threadgroup float *) shmem;
+    threadgroup float * gs  = red + NSG*RT*NT*64;
+
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short c = 0; c < NT; ++c) {
+            red[((sgitg*RT + rt)*NT + c)*64 + 2*tiisg + 0] = mc[rt][c].thread_elements()[0];
+            red[((sgitg*RT + rt)*NT + c)*64 + 2*tiisg + 1] = mc[rt][c].thread_elements()[1];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short idx = tiitg; idx < RT*NT*64; idx += nth) {
+        float sum = 0.0f;
+        FOR_UNROLL (short sg = 0; sg < NSG; ++sg) {
+            sum += red[sg*(RT*NT*64) + idx];
+        }
+
+        const short rt = idx/(NT*64);
+        const short c  = (idx/64) % NT;
+        const short l  = (idx % 64)/2;
+        const short m  = mul_mv_mma_lane_fm(l);
+        const short j  = 8*rt + mul_mv_mma_lane_fn(l) + idx % 2;
+
+        gs[(c*8 + m)*(8*RT) + j] = 1.0f/(1.0f + exp(-sum));
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short o = 0; o < NO; ++o) {
+        const short i  = tiitg + o*nth;
+        const int   el = i % 8;
+        const short j  = i / 8;
+        const int   t  = t0 + j;
+
+        if (i < 64*RT && t < nt) {
+            float result = 0.0f;
+            FOR_UNROLL (short c = 0; c < NT; ++c) {
+                result = fma(xv[o][c], gs[(c*8 + el)*(8*RT) + j], result);
+            }
+
+            *(device float *) (dst + (e0 + el)*sizeof(float) + t*args.nb_d1) = args.p_scale*result;
+        }
+    }
+}
+
+typedef decltype(kernel_hc_pre_mm_mma<4, 1, block_q8_0, 2, dequantize_q8_0>) kernel_hc_pre_mm_mma_t;
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_hc_pre_mm_mma_bf16_rt1")]] kernel kernel_hc_pre_mm_mma_t kernel_hc_pre_mm_mma<4, 1, bfloat4x4,  1, dequantize_bf16>;
+template [[host_name("kernel_hc_pre_mm_mma_bf16_rt2")]] kernel kernel_hc_pre_mm_mma_t kernel_hc_pre_mm_mma<4, 2, bfloat4x4,  1, dequantize_bf16>;
+template [[host_name("kernel_hc_pre_mm_mma_bf16_rt4")]] kernel kernel_hc_pre_mm_mma_t kernel_hc_pre_mm_mma<4, 4, bfloat4x4,  1, dequantize_bf16>;
+#endif
+template [[host_name("kernel_hc_pre_mm_mma_q8_0_rt1")]] kernel kernel_hc_pre_mm_mma_t kernel_hc_pre_mm_mma<4, 1, block_q8_0, 2, dequantize_q8_0>;
+template [[host_name("kernel_hc_pre_mm_mma_q8_0_rt2")]] kernel kernel_hc_pre_mm_mma_t kernel_hc_pre_mm_mma<4, 2, block_q8_0, 2, dequantize_q8_0>;
+template [[host_name("kernel_hc_pre_mm_mma_q8_0_rt4")]] kernel kernel_hc_pre_mm_mma_t kernel_hc_pre_mm_mma<4, 4, block_q8_0, 2, dequantize_q8_0>;
