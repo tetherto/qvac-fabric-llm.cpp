@@ -212,6 +212,11 @@ otf_template builtin_template(int hidden, int count) {
 
 llama_coreml_ffn * llama_coreml_ffn_load(const llama_model & model, const llama_coreml_ffn_params & params) {
     @autoreleasepool {
+        // the bundled programs are Core ML specification 9 (macOS 15, iOS 18); an older OS rejects them only at
+        // compile, after layer 0 is exported
+        if (@available(macOS 15.0, iOS 18.0, *)) {} else {
+            throw std::runtime_error("Core ML FFN requires macOS 15 or iOS 18");
+        }
         require(params.cache_dir && params.cache_dir[0], "cache_dir is required");
         require(!model.source_path.empty(), "Core ML FFN requires a model loaded from a single-file GGUF on disk");
         const auto & model_path = model.source_path;

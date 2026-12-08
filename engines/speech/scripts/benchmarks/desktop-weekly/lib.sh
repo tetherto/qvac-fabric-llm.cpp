@@ -18,9 +18,9 @@ readonly GPU_SAMPLE_MS=250
 readonly HOST_LOAD_WINDOW_SECONDS=1
 readonly GPU_LEASE_TOOL="gpu-run"
 readonly LEASED_GPU_INDEX=0
-readonly ENGINE_GGML_PIN_FILE="tts/scripts/setup-ggml.sh"
 readonly DEFAULT_ENGINE_REPO="https://github.com/tetherto/qvac-fabric-llm.cpp.git"
-readonly DEFAULT_ENGINE_BRANCH="temp-12032"
+readonly DEFAULT_ENGINE_BRANCH="temp-12429"
+readonly IN_TREE_GGML_SUBDIR="ggml"
 readonly DEFAULT_ENGINE_SUBDIR="engines/speech"
 readonly HOST_LOAD_SUFFIX=".load.json"
 readonly MEMORY_SAMPLE_SECONDS=0.25
@@ -49,7 +49,7 @@ load_config() {
   ENGINE_REPO="${ENGINE_REPO:-$DEFAULT_ENGINE_REPO}"
   ENGINE_BRANCH="${ENGINE_BRANCH:-$DEFAULT_ENGINE_BRANCH}"
   ENGINE_SUBDIR="${ENGINE_SUBDIR-$DEFAULT_ENGINE_SUBDIR}"
-  GGML_REPO="${GGML_REPO:-https://github.com/tetherto/qvac-fabric-llm.cpp.git}"
+  GGML_REPO="${GGML_REPO:-$DEFAULT_ENGINE_REPO}"
   GGML_BRANCH="${GGML_BRANCH:-}"
   BACKENDS="${BACKENDS:-auto}"
   CUDA_ARCH="${CUDA_ARCH:-120a-real}"
@@ -68,7 +68,7 @@ load_config() {
   RUNS_DIR="$BENCH_HOME/runs"
   ENGINE_CHECKOUT="$SRC_DIR/speech"
   ENGINE_SRC="$ENGINE_CHECKOUT${ENGINE_SUBDIR:+/$ENGINE_SUBDIR}"
-  GGML_SRC="$SRC_DIR/ggml"
+  GGML_SRC="$(ggml_source_dir)"
   REGISTRY_CLIENT_DIR="$BENCH_HOME/registry-client"
   MODELS_VENV="$BENCH_HOME/venv"
   adopt_gpu_lease
@@ -299,31 +299,40 @@ engine_source_present() {
   return 1
 }
 
-engine_ggml_pin() {
-  sed -n 's/^GGML_REF="\([0-9a-f]\{40\}\)".*/\1/p' "$ENGINE_SRC/$ENGINE_GGML_PIN_FILE" 2>/dev/null | head -n 1
+ggml_is_overridden() { [ -n "${GGML_PIN:-}" ] || [ -n "${GGML_BRANCH:-}" ]; }
+
+ggml_source_dir() {
+  if ggml_is_overridden; then echo "$SRC_DIR/ggml"; else echo "$ENGINE_CHECKOUT"; fi
 }
 
-ggml_ref() {
-  if [ -n "${GGML_PIN:-}" ]; then echo "$GGML_PIN"
-  elif [ -n "$GGML_BRANCH" ]; then echo "$GGML_BRANCH"
-  else engine_ggml_pin; fi
-}
+ggml_ref() { echo "${GGML_PIN:-${GGML_BRANCH:-}}"; }
 
 ggml_ref_source() {
   if [ -n "${GGML_PIN:-}" ]; then echo "GGML_PIN"
-  elif [ -n "$GGML_BRANCH" ]; then echo "branch $GGML_BRANCH"
-  else echo "the engine's pin in $ENGINE_GGML_PIN_FILE"; fi
+  elif [ -n "${GGML_BRANCH:-}" ]; then echo "branch $GGML_BRANCH"
+  else echo "the engine checkout's own $IN_TREE_GGML_SUBDIR/"; fi
+}
+
+ggml_pin_repo() { if ggml_is_overridden; then echo "$GGML_REPO"; else echo "$ENGINE_REPO"; fi; }
+
+ggml_pin_branch() { if ggml_is_overridden; then echo "${GGML_BRANCH:-}"; else echo "$ENGINE_BRANCH"; fi; }
+
+ggml_pin_ref() { if ggml_is_overridden; then echo "${GGML_PIN:-}"; else echo "${ENGINE_PIN:-}"; fi; }
+
+in_tree_ggml_present() {
+  if [ -f "$ENGINE_CHECKOUT/$IN_TREE_GGML_SUBDIR/CMakeLists.txt" ]; then return 0; fi
+  log "no ggml at $ENGINE_CHECKOUT/$IN_TREE_GGML_SUBDIR: $ENGINE_REPO carries no $IN_TREE_GGML_SUBDIR/ tree at ${ENGINE_PIN:-$ENGINE_BRANCH}; set GGML_PIN or GGML_BRANCH to build another one"
+  return 1
 }
 
 update_ggml() {
-  local ref
-  ref="$(ggml_ref)"
-  if [ -z "$ref" ]; then log "no ggml commit: $ENGINE_GGML_PIN_FILE of the engine has no GGML_REF and neither GGML_PIN nor GGML_BRANCH is set"; return 1; fi
-  update_repo "$GGML_REPO" "" "$GGML_SRC" "$ref"
+  if ggml_is_overridden; then update_repo "$GGML_REPO" "" "$GGML_SRC" "$(ggml_ref)"; return; fi
+  in_tree_ggml_present
 }
 
 ggml_cmake_source() {
-  if [ -f "$GGML_SRC/ggml/CMakeLists.txt" ]; then echo "$GGML_SRC/ggml"; else echo "$GGML_SRC"; fi
+  local nested="$GGML_SRC/$IN_TREE_GGML_SUBDIR"
+  if ! ggml_is_overridden || [ -f "$nested/CMakeLists.txt" ]; then echo "$nested"; else echo "$GGML_SRC"; fi
 }
 
 date_has_nanoseconds() { [[ "$(/bin/date +%N 2>/dev/null)" =~ ^[0-9]+$ ]]; }
@@ -360,7 +369,10 @@ ggml_backend_options() {
 }
 
 build_signature() {
-  echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC") backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME") prefix=$CMAKE_PREFIX_PATH targets=$(cmake_targets)"
+  echo "engine=$(repo_sha "$ENGINE_SRC") ggml=$(repo_sha "$GGML_SRC")" \
+    "engine_source=$ENGINE_SRC ggml_source=$(ggml_cmake_source)" \
+    "backend=$1 options=$(ggml_backend_options "$1") engine_options=$(engine_platform_options "$OS_NAME")" \
+    "prefix=$CMAKE_PREFIX_PATH targets=$(cmake_targets)"
 }
 
 build_marker() { echo "${BUILDS_DIR:?}/${1:?}/BUILT"; }
@@ -378,10 +390,18 @@ cmake_prefix_path() {
 
 cached_cmake_source() { sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$1/CMakeCache.txt" 2>/dev/null; }
 
-discard_ggml_build_of_another_source() {
-  local build="${BUILDS_DIR:?}/${1:?}/ggml" cached
+discard_build_of_another_source() {
+  local build="${1:?}" source="$2" cached
   cached="$(cached_cmake_source "$build")"
-  if [ -n "$cached" ] && [ "$cached" != "$(ggml_cmake_source)" ]; then rm -rf "$build"; fi
+  if [ -n "$cached" ] && [ "$cached" != "$source" ]; then rm -rf "$build"; fi
+}
+
+discard_ggml_build_of_another_source() {
+  discard_build_of_another_source "${BUILDS_DIR:?}/${1:?}/ggml" "$(ggml_cmake_source)"
+}
+
+discard_engine_build_of_another_source() {
+  discard_build_of_another_source "${BUILDS_DIR:?}/${1:?}/speech" "$ENGINE_SRC"
 }
 
 configure_ggml() {
@@ -409,6 +429,7 @@ engine_platform_options() {
 
 configure_engine() {
   local dir="$BUILDS_DIR/$1" log_dir="$2"
+  discard_engine_build_of_another_source "$1"
   cmake -S "$ENGINE_SRC" -B "$dir/speech" -G "$(cmake_generator)" -DCMAKE_BUILD_TYPE=Release -DSPEECH_BUILD_TESTS=OFF \
     -DCMAKE_PREFIX_PATH="$(cmake_prefix_path "$dir/ggml-install")" $(engine_platform_options "$OS_NAME") > "$log_dir/speech-configure.log" 2>&1
 }
@@ -503,7 +524,8 @@ write_failed_result() {
   jq -n --arg family "$family" --arg runner "$(hostname -s)-$backend" --arg os "$OS_NAME" --arg status "$status" \
     --arg notes "the weekly driver wrote this row: $status" \
     '{family:$family, model:$family, runner:$runner, os:$os, backend:"unknown", wall_ms_median:null, wall_ms_min:null,
-      wall_ms_max:null, rtf_median:null, peak_rss_mib:null, runs:0, status:$status, notes:$notes}' > "$out"
+      wall_ms_max:null, rtf_median:null, peak_rss_mib:null, peak_phys_footprint_mib:null,
+      runs:0, status:$status, notes:$notes}' > "$out"
 }
 
 run_family_driver() {

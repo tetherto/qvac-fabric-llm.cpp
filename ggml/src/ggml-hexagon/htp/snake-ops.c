@@ -45,7 +45,7 @@ static inline bool snake_channel_params_valid(const struct htp_tensor * p, uint3
     return p->nb[0] == sizeof(float) && p->ne[0] * p->ne[1] * p->ne[2] * p->ne[3] == channels;
 }
 
-static void snake_thread(unsigned int nth, unsigned int ith, void * data) {
+static void snake_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     const struct htp_snake_context * sctx = (const struct htp_snake_context *) data;
     const struct htp_ops_context *   octx = sctx->octx;
 
@@ -82,7 +82,7 @@ int op_snake(struct htp_ops_context * octx) {
     }
 
     const uint32_t channels = x->ne[1];
-    const uint32_t threads  = MIN(octx->n_threads, channels);
+    const uint32_t threads  = MIN(octx->n_hvx, channels);
     if (threads == 0) {
         return HTP_STATUS_OK;
     }
@@ -91,6 +91,6 @@ int op_snake(struct htp_ops_context * octx) {
         .octx                = octx,
         .channels_per_thread = (channels + threads - 1) / threads,
     };
-    work_queue_run(octx->ctx->work_queue, snake_thread, &sctx, threads);
+    work_queue_run(octx->ctx->hvx_queue, snake_thread, &sctx, threads);
     return HTP_STATUS_OK;
 }

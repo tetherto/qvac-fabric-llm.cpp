@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
 // enum to identify part of a layer for distributing its tensors:
 enum common_layer_fraction_t {
@@ -55,9 +59,52 @@ private:
     ggml_log_level previous;
 };
 
+static bool common_fit_devices_support_mmap(const std::vector<ggml_backend_dev_t> & devs) {
+    if (!llama_supports_mmap()) {
+        return false;
+    }
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.mmap_support) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool common_fit_load_maps_file(enum llama_load_mode load_mode, bool mmap_supported) {
+    return load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
+        (load_mode == LLAMA_LOAD_MODE_AUTO && mmap_supported);
+}
+
+static size_t common_fit_page_size() {
+#ifdef _WIN32
+    return 4096;
+#else
+    return (size_t) sysconf(_SC_PAGESIZE);
+#endif
+}
+
+// what a probe finds beyond its per-device rows
+struct common_fit_probe_detail {
+    size_t host_model_copied  = 0;    // host weights the CPU holds in its own layout, such as CPU_REPACK
+    size_t host_model_wrapped = 0;    // mapped host weights a device wraps too, already in that device's row
+    std::vector<size_t> view_overlap; // per device: bytes it counts twice for the views it maps weights in
+
+    void add(const common_fit_probe_detail & other) {
+        host_model_copied  += other.host_model_copied;
+        host_model_wrapped += other.host_model_wrapped;
+        view_overlap.resize(std::max(view_overlap.size(), other.view_overlap.size()), 0);
+        for (size_t id = 0; id < other.view_overlap.size(); id++) {
+            view_overlap[id] += other.view_overlap[id];
+        }
+    }
+};
+
 // a model probed next to the measured one, its context passed as the measured context's ctx_other
 struct common_fit_probe_other {
-    const char * path_model;
+    const std::vector<std::string> & paths_model;
     const llama_model_params * mparams;
     const llama_context_params * cparams;
 };
@@ -69,15 +116,17 @@ struct common_fit_extra_state {
 };
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
-        const common_fit_probe_other * other = nullptr) {
+        const common_fit_probe_other * other = nullptr,
+        common_fit_probe_detail * detail = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     // declared first so that it outlives the measured context that borrows from it
@@ -89,7 +138,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         mparams_other.no_alloc  = true;
         mparams_other.load_mode = LLAMA_LOAD_MODE_NONE;
 
-        model_other_owner.reset(llama_model_load_from_file(other->path_model, mparams_other));
+        model_other_owner.reset(common_model_load(other->paths_model, mparams_other));
         if (!model_other_owner) {
             throw std::runtime_error("failed to load the model to borrow from");
         }
@@ -106,7 +155,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model_ptr model_owner(llama_model_load_from_file(path_model, mparams_copy));
+    llama_model_ptr model_owner(common_model_load(paths_model, mparams_copy));
     llama_model * model = model_owner.get();
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
@@ -120,18 +169,25 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
+    common_fit_probe_detail found;
+    found.view_overlap.assign(nd, 0);
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
     for (const auto & [buft, mb] : memory_breakdown) {
-        if (ggml_backend_buft_is_host(buft)) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const bool host_memory = ggml_backend_buft_is_host(buft);
+        const bool cpu_layout  = !host_memory && dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        if (host_memory || cpu_layout) {
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
+            if (cpu_layout) {
+                found.host_model_copied += mb.model;
+            }
             continue;
         }
 
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
             continue;
         }
@@ -143,6 +199,33 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 break;
             }
         }
+    }
+
+    // the probe never maps the file, so what a mapping load wraps comes from the ranges the probe recorded
+    std::vector<ggml_backend_dev_t> model_devs(nd);
+    for (size_t i = 0; i < nd; i++) {
+        model_devs[i] = llama_model_get_device(model, i);
+    }
+    if (common_fit_load_maps_file(mparams->load_mode, common_fit_devices_support_mmap(model_devs))) {
+        const size_t page_size = common_fit_page_size();
+        for (size_t i = 0; i < nd; i++) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(model_devs[i]);
+            const size_t max_buffer_size = ggml_backend_buft_get_max_size(buft);
+            for (int32_t r = 0; r < llama_model_n_mapped_ranges(model, buft); r++) {
+                size_t range_size      = 0;
+                size_t max_tensor_size = 0;
+                llama_model_mapped_range(model, buft, r, &range_size, &max_tensor_size);
+                found.view_overlap[i] += common_fit_mapped_views_overlap(range_size, max_buffer_size, max_tensor_size, page_size);
+            }
+            ret[i].mb.model += found.view_overlap[i];
+        }
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_dev != nullptr) {
+            found.host_model_wrapped = llama_model_mapped_shared_size(model, ggml_backend_dev_buffer_type(cpu_dev));
+        }
+    }
+    if (detail != nullptr) {
+        *detail = std::move(found);
     }
 
     {
@@ -189,6 +272,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     if (mparams->load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model);
     }
+    // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
+    hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
 
@@ -198,7 +283,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 }
 
 std::vector<common_memory_breakdown_row> common_fit_measure(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
         uint32_t * n_ctx_train,
@@ -210,7 +295,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model_ptr model(llama_model_load_from_file(path_model, mparams_copy));
+    llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (!model) {
         throw std::runtime_error("failed to load model");
     }
@@ -232,7 +317,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
 
 common_memory_reports common_measure_memory(common_params & params) {
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
-    const char * path_model = params.model.path.c_str();
+    const std::vector<std::string> paths_model = params.model.get_paths();
 
     common_memory_reports res;
 
@@ -244,7 +329,7 @@ common_memory_reports common_measure_memory(common_params & params) {
         auto mparams_fit = mparams;
         auto cparams_fit = cparams;
         common_fit_apply(params, mparams_fit, cparams_fit);
-        res.info_max = common_fit_measure(path_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
+        res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
     }
 
     // min: the smallest context --fit may pick (--fit only changes n_ctx when it is 0)
@@ -262,13 +347,14 @@ common_memory_reports common_measure_memory(common_params & params) {
         res.info_min  = res.info_max;
     } else {
         cparams.n_ctx = n_ctx_min;
-        res.info_min  = common_fit_measure(path_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
+        res.info_min  = common_fit_measure(paths_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
     }
 
     return res;
 }
 
-static common_device_memory_data_vec common_device_memory_data_from(const std::vector<llama_device_memory_data> & impl) {
+static common_device_memory_data_vec common_device_memory_data_from(
+        const std::vector<llama_device_memory_data> & impl, const common_fit_probe_detail & detail) {
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {
         ret[i].total   = impl[i].total;
@@ -277,39 +363,49 @@ static common_device_memory_data_vec common_device_memory_data_from(const std::v
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
     }
+    if (!ret.empty()) {
+        ret.back().model_copied  = detail.host_model_copied;
+        ret.back().model_wrapped = detail.host_model_wrapped;
+    }
     return ret;
 }
 
 common_device_memory_data_vec common_get_device_memory_data(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level) {
-    return common_device_memory_data_from(common_get_device_memory_data_impl(
-        path_model, mparams, cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level));
+    common_fit_probe_detail detail;
+    auto rows = common_get_device_memory_data_impl(
+        paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, nullptr, &detail);
+    return common_device_memory_data_from(rows, detail);
 }
 
 // a draft that cannot create its context alone is measured again next to a probe of the main model, as the load creates it
 static std::vector<llama_device_memory_data> common_get_extra_device_memory_data_impl(
         const common_fit_extra_model & extra,
-        const char * path_main,
+        const std::vector<std::string> & paths_main,
         const llama_model_params * mparams_main,
         const llama_context_params * cparams_main,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
-        common_fit_extra_state & state) {
+        common_fit_extra_state & state,
+        common_fit_probe_detail * detail = nullptr) {
     std::string error_alone;
     if (!state.borrows) {
         try {
             return common_get_device_memory_data_impl(
-                extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level);
+                extra.paths_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level,
+                nullptr, detail);
         } catch (const common_params_fit_exception & e) {
             // an MTP context on the main model's weights never borrows through ctx_other
             if (extra.shares_model || state.borrow_fails) {
@@ -318,10 +414,11 @@ static std::vector<llama_device_memory_data> common_get_extra_device_memory_data
             error_alone = e.what();
         }
     }
-    const common_fit_probe_other main = { path_main, mparams_main, cparams_main };
+    const common_fit_probe_other main = { paths_main, mparams_main, cparams_main };
     try {
         auto ret = common_get_device_memory_data_impl(
-            extra.path_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, &main);
+            extra.paths_model, extra.mparams, extra.cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, &main,
+            detail);
         state.borrows = true;
         return ret;
     } catch (const std::runtime_error & e) {
@@ -335,11 +432,12 @@ static std::vector<llama_device_memory_data> common_get_extra_device_memory_data
 
 common_device_memory_data_vec common_get_extra_device_memory_data(
         const common_fit_extra_model * extra,
-        const char * path_main,
+        const std::vector<std::string> & paths_main,
         const llama_model_params * mparams_main,
         const llama_context_params * cparams_main,
         std::vector<ggml_backend_dev_t> & devs,
         uint32_t & hp_ngl,
+        uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level) {
@@ -347,14 +445,19 @@ common_device_memory_data_vec common_get_extra_device_memory_data(
     // as the fit: the extra model follows the context of the main model
     llama_context_params cparams_extra = *extra->cparams;
     cparams_extra.n_ctx = cparams_main->n_ctx;
-    const common_fit_extra_model extra_copy = { extra->path_model, extra->mparams, &cparams_extra, extra->shares_model };
+    const common_fit_extra_model extra_copy = { extra->paths_model, extra->mparams, &cparams_extra, extra->shares_model };
 
     common_fit_extra_state state;
-    common_device_memory_data_vec ret = common_device_memory_data_from(common_get_extra_device_memory_data_impl(
-        extra_copy, path_main, mparams_main, cparams_main, devs, hp_ngl, hp_n_ctx_train, hp_n_expert, log_level, state));
+    common_fit_probe_detail detail;
+    auto rows = common_get_extra_device_memory_data_impl(
+        extra_copy, paths_main, mparams_main, cparams_main, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, state,
+        &detail);
+    common_device_memory_data_vec ret = common_device_memory_data_from(rows, detail);
     if (extra->shares_model) {
         for (common_device_memory_data & row : ret) {
-            row.model = 0;
+            row.model         = 0;
+            row.model_copied  = 0;
+            row.model_wrapped = 0;
         }
     }
     return ret;
@@ -432,6 +535,37 @@ static bool ggml_dev_shares_host_memory(ggml_backend_dev_t dev) {
     return props.memory_unified;
 }
 
+bool common_fit_host_weights_evictable(
+        enum llama_load_mode load_mode, bool mmap_supported, bool any_device_shares_host) {
+    const bool locked = load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+    return common_fit_load_maps_file(load_mode, mmap_supported) && !locked && !any_device_shares_host;
+}
+
+size_t common_fit_mapped_views_overlap(
+        size_t mapped_size, size_t max_buffer_size, size_t max_tensor_size, size_t page_size) {
+    const size_t mapped_aligned = GGML_PAD(mapped_size, page_size);
+    const size_t view_overlap   = GGML_PAD(max_tensor_size, page_size) + page_size;
+    if (mapped_aligned <= max_buffer_size || view_overlap >= max_buffer_size) {
+        return 0;
+    }
+    const size_t view_step = max_buffer_size - view_overlap;
+    size_t wrapped = 0;
+    for (size_t offset = 0; offset < mapped_size; offset += view_step) {
+        wrapped += offset + max_buffer_size <= mapped_size ? max_buffer_size : mapped_aligned - offset;
+    }
+    return wrapped - mapped_aligned;
+}
+
+size_t common_fit_host_model_resident(
+           const llama_model_params & mparams,
+    const std::vector<ggml_backend_dev_t> & devs,
+    const common_device_memory_data & host_row) {
+    const bool any_device_shares_host = std::any_of(devs.begin(), devs.end(), ggml_dev_shares_host_memory);
+    const bool evictable = common_fit_host_weights_evictable(
+        mparams.load_mode, common_fit_devices_support_mmap(devs), any_device_shares_host);
+    return evictable ? host_row.model_copied : host_row.model - host_row.model_wrapped;
+}
+
 bool common_fit_auto_moe_cache_backend(const char * backend_name, bool explicit_auto) {
     if (backend_name && std::string(backend_name) == "OpenCL") {
         return false;
@@ -461,7 +595,7 @@ bool common_fit_auto_prefetch_weights(
 }
 
 static void common_params_fit_impl(
-        const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
+        const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, bool prefetch_weights_auto, enum ggml_log_level log_level, bool moe_cache_auto_explicit,
         common_fit_measurement * measurement, common_fit_extra_state & extra_state) {
@@ -474,6 +608,7 @@ static void common_params_fit_impl(
 
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
+    uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
 
@@ -482,13 +617,14 @@ static void common_params_fit_impl(
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
     const bool     n_ctx_auto = cparams->n_ctx == 0;
 
-    dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
-    uint32_t n_ctx_extra = 0;  // context that memory was measured at
+    dmds_t                  dmds_extra;   // memory of the extra model, laid out on the devices of the main model
+    common_fit_probe_detail detail_extra; // its probe detail, laid out the same way
+    uint32_t                n_ctx_extra = 0; // context that memory was measured at
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
     // a borrowing draft keeps the main model placement of its measurement, later placement changes do not move it
-    auto add_extra_memory = [&](dmds_t & dmds) {
+    auto add_extra_memory = [&](dmds_t & dmds, common_fit_probe_detail * detail = nullptr) {
         if (extra == nullptr) {
             return;
         }
@@ -496,6 +632,7 @@ static void common_params_fit_impl(
         if (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx) {
             std::vector<ggml_backend_dev_t> devs_extra;
             uint32_t ngl_extra = 0;
+            uint32_t nsk_extra = 0;
             uint32_t nct_extra = 0;
             uint32_t nex_extra = 0;
 
@@ -504,11 +641,14 @@ static void common_params_fit_impl(
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);
 
-            dmds_t measured;
+            dmds_t                  measured;
+            common_fit_probe_detail measured_detail;
+            detail_extra = {};
+            detail_extra.view_overlap.assign(devs.size(), 0);
             try {
                 measured = common_get_extra_device_memory_data_impl(
-                    *extra, path_model, mparams, cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level,
-                    extra_state);
+                    *extra, paths_model, mparams, cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
+                    extra_state, &measured_detail);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
@@ -519,12 +659,15 @@ static void common_params_fit_impl(
 
             dmds_extra = dmds_t(devs.size() + 1);
             dmds_extra.back().mb = measured.back().mb;
+            detail_extra.host_model_copied  = measured_detail.host_model_copied;
+            detail_extra.host_model_wrapped = measured_detail.host_model_wrapped;
             for (size_t je = 0; je < devs_extra.size(); je++) {
                 for (size_t id = 0; id < devs.size(); id++) {
                     if (devs_extra[je] == devs[id]) {
                         dmds_extra[id].mb.model   += measured[je].mb.model;
                         dmds_extra[id].mb.context += measured[je].mb.context;
                         dmds_extra[id].mb.compute += measured[je].mb.compute;
+                        detail_extra.view_overlap[id] += measured_detail.view_overlap[je];
                         break;
                     }
                 }
@@ -533,6 +676,8 @@ static void common_params_fit_impl(
                 for (llama_device_memory_data & dmd : dmds_extra) {
                     dmd.mb.model = 0;
                 }
+                detail_extra = {};
+                detail_extra.view_overlap.assign(devs.size(), 0);
             }
 
             n_ctx_extra = cparams->n_ctx;
@@ -543,12 +688,17 @@ static void common_params_fit_impl(
             dmds[id].mb.context += dmds_extra[id].mb.context;
             dmds[id].mb.compute += dmds_extra[id].mb.compute;
         }
+        if (detail != nullptr) {
+            detail->add(detail_extra);
+        }
     };
 
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
-    dmds_t dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+    common_fit_probe_detail detail_full;
+    dmds_t dmds_full = common_get_device_memory_data_impl(
+        paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_full);
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -561,23 +711,26 @@ static void common_params_fit_impl(
         if (n_streams > 1 || cparams->rope_freq_scale != 0.0f) {
             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                 __func__, n_ctx_max, n_streams);
-            dmds_full = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            dmds_full = common_get_device_memory_data_impl(
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_full);
         }
     }
-    const dmds_t dmds_main = dmds_full;
-    add_extra_memory(dmds_full);
+    const dmds_t                  dmds_main   = dmds_full;
+    const common_fit_probe_detail detail_main = detail_full;
+    add_extra_memory(dmds_full, &detail_full);
 
     // valid only while the parameters are still those of the first probe
     auto record_first_probe = [&]() {
         if (measurement == nullptr) {
             return;
         }
-        measurement->measured    = true;
-        measurement->memory      = common_device_memory_data_from(dmds_main);
-        measurement->devs        = devs;
-        measurement->n_layer     = hp_ngl;
-        measurement->n_ctx_train = hp_nct;
-        measurement->n_expert    = hp_nex;
+        measurement->measured     = true;
+        measurement->memory       = common_device_memory_data_from(dmds_main, detail_main);
+        measurement->devs         = devs;
+        measurement->n_layer      = hp_ngl;
+        measurement->n_layer_skip = hp_nsk;
+        measurement->n_ctx_train  = hp_nct;
+        measurement->n_expert     = hp_nex;
     };
 
     const size_t nd = devs.size(); // number of devices
@@ -635,6 +788,37 @@ static void common_params_fit_impl(
         }
     }
 
+    // Host demand must be measured in the same currency as host availability.
+    // The probe loads with LLAMA_LOAD_MODE_NONE, so mb.model counts the full
+    // weight bytes as resident buffers — but when the real load maps the file
+    // those pages are file-backed and evictable, i.e. exactly the pages the
+    // availability metric deliberately leaves in the pool. Next to a device
+    // that shares host memory the host's mapped weights count as resident,
+    // except the ranges a device's mapping wraps too, which its row already
+    // counts (common_fit_host_weights_evictable).
+    const bool any_device_shares_host = std::find(shares_host.begin(), shares_host.end(), true) != shares_host.end();
+    const bool host_model_evictable = common_fit_host_weights_evictable(
+        mparams->load_mode, common_fit_devices_support_mmap(devs), any_device_shares_host);
+    auto host_resident = [&](const llama_device_memory_data & host_row, const common_fit_probe_detail & detail) -> int64_t {
+        int64_t projected = host_row.mb.total();
+        if (host_model_evictable) {
+            projected -= host_row.mb.model - detail.host_model_copied;
+        } else {
+            projected -= detail.host_model_wrapped;
+        }
+        return projected;
+    };
+    // the views a device maps weights in wrap the same physical pages twice, so the pool counts them once
+    auto shared_pool_used = [&](const dmds_t & dmds, const common_fit_probe_detail & detail) -> int64_t {
+        int64_t used = host_resident(dmds.back(), detail);
+        for (size_t id = 0; id < nd; id++) {
+            if (shares_host[id]) {
+                used += dmds[id].mb.total() - (id < detail.view_overlap.size() ? detail.view_overlap[id] : 0);
+            }
+        }
+        return used;
+    };
+
     int64_t sum_free            = 0;
     int64_t sum_projected_free  = 0;
     int64_t sum_projected_used  = 0;
@@ -643,15 +827,7 @@ static void common_params_fit_impl(
     projected_free_per_device.reserve(nd);
 
     if (nd == 0) {
-        // Budget against what the host can actually still hand out, in
-        // resident terms: with the caller on mmap the weight pages are
-        // file-backed and evictable, so they are not demand against an
-        // availability metric that counts them as free (see host_resident
-        // below — duplicated here because this branch runs before it).
-        sum_projected_used = dmds_full.back().mb.total();
-        if (mparams->load_mode == LLAMA_LOAD_MODE_MMAP) {
-            sum_projected_used -= dmds_full.back().mb.model;
-        }
+        sum_projected_used = host_resident(dmds_full.back(), detail_full);
         sum_free           = dmds_full.back().free;
         sum_projected_free = sum_free - sum_projected_used;
         LOG_TRC("%s: projected to use %" PRId64 " MiB of host memory vs. %" PRId64 " MiB of available host memory\n",
@@ -688,22 +864,6 @@ static void common_params_fit_impl(
             __func__, sum_projected_used/MiB, sum_free/MiB);
     }
 
-    // Host demand must be measured in the same currency as host availability.
-    // The probe loads with LLAMA_LOAD_MODE_NONE, so mb.model counts the full
-    // weight bytes as resident buffers — but under the caller's real
-    // LLAMA_LOAD_MODE_MMAP those pages are file-backed and evictable, i.e.
-    // exactly the pages the availability metric deliberately leaves in the
-    // pool. Charging them as resident would inflate demand by the size of
-    // pages supply has already declared available.
-    const bool host_model_evictable = mparams->load_mode == LLAMA_LOAD_MODE_MMAP;
-    auto host_resident = [&](const llama_device_memory_data & host_row) -> int64_t {
-        int64_t projected = host_row.mb.total();
-        if (host_model_evictable) {
-            projected -= host_row.mb.model;
-        }
-        return projected;
-    };
-
     // Combined budget for the host row plus every device that shares physical
     // memory with the host. The per-device rows cannot see this sum: on
     // Apple silicon, a model with most layers on the GPU and the rest on the
@@ -717,13 +877,14 @@ static void common_params_fit_impl(
     if (nd > 0) {
         std::vector<int64_t> dev_projected(nd);
         for (size_t id = 0; id < nd; id++) {
-            dev_projected[id] = dmds_full[id].mb.total();
+            // the pool holds each page once, the views a device maps weights in wrap some twice
+            dev_projected[id] = dmds_full[id].mb.total() - detail_full.view_overlap[id];
             if (projected_free_per_device[id] < margins[id]) {
                 device_rows_ok = false;
             }
         }
         host_shared_deficit = common_fit_shared_pool_deficit(
-            dev_projected, shares_host, dmds_full.back().free, host_resident(dmds_full.back()), margins[0]);
+            dev_projected, shares_host, dmds_full.back().free, host_resident(dmds_full.back(), detail_full), margins[0]);
         if (host_shared_deficit > 0) {
             LOG_TRC("%s: host + shared-memory devices projected to overshoot available host memory by %" PRId64 " MiB\n",
                 __func__, host_shared_deficit/MiB);
@@ -754,8 +915,12 @@ static void common_params_fit_impl(
 
     if (auto_prefetch) {
         cparams->prefetch_weights = true;
+        // step 1 set an unset context to its full size; the fit with prefetch on may still reduce it
+        if (n_ctx_auto) {
+            cparams->n_ctx = 0;
+        }
         common_params_fit_impl(
-            path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, false, log_level, moe_cache_auto_explicit,
+            paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, false, log_level, moe_cache_auto_explicit,
             measurement, extra_state);
         if (mparams->n_gpu_layers == default_mparams.n_gpu_layers) {
             cparams->prefetch_weights = false;
@@ -771,6 +936,7 @@ static void common_params_fit_impl(
 
     // step 2: try reducing memory use by reducing the context size
 
+    bool pool_short = host_shared_deficit > 0; // the host pool stays short at the context step 2 settles on
     {
         int64_t global_surplus = sum_projected_free;
         if (nd == 0) {
@@ -779,9 +945,10 @@ static void common_params_fit_impl(
             for (size_t id = 0; id < nd; id++) {
                 global_surplus -= margins[id];
             }
-            // A host-side deficit must force a reduction even when the device
-            // rows individually have surplus.
-            global_surplus -= host_shared_deficit;
+            // the free memory of a shared device is the host pool itself, so its surplus cannot cover the pool's deficit
+            if (host_shared_deficit > 0) {
+                global_surplus = std::min(global_surplus, -host_shared_deficit);
+            }
         }
         if (global_surplus < 0 && !auto_moe_cache) {
             if (nd <= 1) {
@@ -801,11 +968,6 @@ static void common_params_fit_impl(
                         for (size_t id = 0; id < nd; id++) {
                             sum_used_target -= margins[id];
                         }
-                        // The deficit forced entry into this reduction; both
-                        // sides of the comparison below must be measured against
-                        // the same budget or the interpolation ratio exceeds 1
-                        // and inflates the context instead of reducing it.
-                        sum_used_target -= host_shared_deficit;
                     }
                     if (nd > 1) {
                         // for multiple devices we need to be more conservative in terms of how much context we think can fit:
@@ -822,20 +984,32 @@ static void common_params_fit_impl(
 
                     int64_t sum_projected_used_min_ctx = 0;
                     cparams->n_ctx = n_ctx_min_total;
-                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
-                    add_extra_memory(dmds_min_ctx);
+                    common_fit_probe_detail detail_min_ctx;
+                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(
+                        paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_min_ctx);
+                    add_extra_memory(dmds_min_ctx, &detail_min_ctx);
                     if (nd == 0) {
-                        sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
-                        if (mparams->load_mode == LLAMA_LOAD_MODE_MMAP) {
-                            sum_projected_used_min_ctx -= dmds_min_ctx.back().mb.model;
-                        }
+                        sum_projected_used_min_ctx = host_resident(dmds_min_ctx.back(), detail_min_ctx);
                     } else {
                         for (size_t id = 0; id < nd; id++) {
                             sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total();
                         }
                     }
-                    const uint32_t n_ctx_reduced = common_fit_reduced_n_ctx(
-                        sum_used_target, sum_projected_used, sum_projected_used_min_ctx, n_ctx_max, n_ctx_min_total, n_streams);
+                    auto reduced_n_ctx = [&](int64_t used_target, int64_t used, int64_t used_min_ctx) -> uint32_t {
+                        if (used <= used_target) {
+                            return n_ctx_max;
+                        }
+                        return common_fit_reduced_n_ctx(used_target, used, used_min_ctx, n_ctx_max, n_ctx_min_total, n_streams);
+                    };
+                    uint32_t n_ctx_reduced = reduced_n_ctx(sum_used_target, sum_projected_used, sum_projected_used_min_ctx);
+                    if (nd > 0) {
+                        // the host and the devices that share its memory draw on one pool, the host row alone next to
+                        // discrete devices
+                        const uint32_t n_ctx_pool = reduced_n_ctx(dmds_full.back().free - margins[0],
+                            shared_pool_used(dmds_full, detail_full), shared_pool_used(dmds_min_ctx, detail_min_ctx));
+                        pool_short    = n_ctx_pool == 0;
+                        n_ctx_reduced = std::min(n_ctx_reduced, n_ctx_pool);
+                    }
                     if (n_ctx_reduced > 0) {
                         cparams->n_ctx = n_ctx_reduced;
 
@@ -868,6 +1042,13 @@ static void common_params_fit_impl(
     }
     if (nd == 0) {
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
+    }
+
+    // when every device shares host memory, moving layers between them and the host frees none of that memory
+    if (pool_short && std::all_of(shares_host.begin(), shares_host.end(), [](bool shares) { return shares; })) {
+        throw common_params_fit_exception(
+            "the memory shared by the host and unified devices stays short by reducing context, and moving layers "
+            "frees none of it, abort");
     }
 
     // When only the combined host+shared budget was short (every device row
@@ -980,6 +1161,20 @@ static void common_params_fit_impl(
         assert(uint32_t(mparams.n_gpu_layers) <= hp_ngl + 1);
         uint32_t il0 = hp_ngl + 1 - mparams.n_gpu_layers; // start index for tensor buft overrides
 
+        // the skipped NextN layers come right before the output layer, put them on the same device as the output layer
+        // so that the layers assigned by the model loader match the layers above
+        if (hp_nsk > 0 && mparams.n_gpu_layers > 0) {
+            mparams.n_gpu_layers += hp_nsk;
+            if (nd > 1) {
+                // the last devices have no layers if not even the output layer fits
+                size_t id_last = nd - 1;
+                while (ngl_per_device[id_last].n_layer == 0) {
+                    id_last--;
+                }
+                tensor_split[id_last] += hp_nsk;
+            }
+        }
+
         mparams.tensor_split = tensor_split;
 
         size_t itbo = 0;
@@ -1006,6 +1201,28 @@ static void common_params_fit_impl(
         mparams.tensor_buft_overrides = tensor_buft_overrides;
     };
 
+    // the placement get_memory_for_layers measured last, kept for the check of the final placement
+    struct measured_placement {
+        std::vector<ngl_t>                      ngl_per_device;
+        std::vector<ggml_backend_buffer_type_t> overflow_bufts;
+        dmds_t                                  dmds;
+        common_fit_probe_detail                 detail;
+
+        bool same_as(const std::vector<ngl_t> & ngl, const std::vector<ggml_backend_buffer_type_t> & bufts) const {
+            if (ngl.size() != ngl_per_device.size() || bufts != overflow_bufts) {
+                return false;
+            }
+            for (size_t id = 0; id < ngl.size(); id++) {
+                if (ngl[id].n_layer != ngl_per_device[id].n_layer || ngl[id].n_part != ngl_per_device[id].n_part ||
+                        ngl[id].overflow_type != ngl_per_device[id].overflow_type) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    measured_placement last_measured;
+
     // utility function that returns the memory use per device for given numbers of layers per device
     auto get_memory_for_layers = [&](
             const char * func_name,
@@ -1014,9 +1231,11 @@ static void common_params_fit_impl(
         llama_model_params mparams_copy = *mparams;
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
+        common_fit_probe_detail detail_nl;
         dmds_t dmd_nl = common_get_device_memory_data_impl(
-            path_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmd_nl);
+            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_nl);
+        add_extra_memory(dmd_nl, &detail_nl);
+        last_measured = { ngl_per_device, overflow_bufts, dmd_nl, detail_nl };
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -1045,7 +1264,7 @@ static void common_params_fit_impl(
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         add_extra_memory(dmds_cpu_moe);
 
         if (auto_moe_cache) {
@@ -1079,20 +1298,17 @@ static void common_params_fit_impl(
     if (auto_moe_cache_size > 0) {
         cparams->moe_cache_size = auto_moe_cache_size;
         common_params_fit_impl(
-            path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+            paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins_s, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
             measurement, extra_state);
         return;
     }
 
     std::vector<int64_t> targets; // maximum acceptable memory use per device
     targets.reserve(nd);
-    // Resident host demand at the full-parameter probe, used to cap the
-    // budget of devices that draw from the host pool. Static across the
-    // descent: with mmap the host-side weights are excluded above, so
-    // moving layers between a unified device and the host barely moves the
-    // resident host demand (context/compute shifts remain a known
-    // imprecision).
-    const int64_t host_resident_full = host_resident(dmds_full.back());
+    // Resident host demand at the full-parameter probe caps the budget of
+    // devices that draw from the host pool. Layers moved to the host add to
+    // that demand, so the final placement is checked against the pool again.
+    const int64_t host_resident_full = host_resident(dmds_full.back(), detail_full);
     size_t n_shares_host = 0;
     for (size_t id = 0; id < nd; id++) {
         n_shares_host += shares_host[id] ? 1 : 0;
@@ -1111,6 +1327,28 @@ static void common_params_fit_impl(
         targets.push_back(target);
         LOG_TRC("%s: id=%zu, target=%" PRId64 " MiB\n", __func__, id, targets[id]/MiB);
     }
+
+    auto set_placement_within_shared_pool = [&](
+            const std::vector<ngl_t> & ngl_per_device,
+            const std::vector<ggml_backend_buffer_type_t> & overflow_bufts) {
+        set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        if (!any_device_shares_host) {
+            return;
+        }
+        if (!last_measured.same_as(ngl_per_device, overflow_bufts)) {
+            common_fit_probe_detail detail_placed;
+            dmds_t dmds_placed = common_get_device_memory_data_impl(
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, &detail_placed);
+            add_extra_memory(dmds_placed, &detail_placed);
+            last_measured = { ngl_per_device, overflow_bufts, dmds_placed, detail_placed };
+        }
+        const int64_t pool_free_after = dmds_full.back().free - shared_pool_used(last_measured.dmds, last_measured.detail);
+        if (pool_free_after < margins[0]) {
+            throw common_params_fit_exception("the placement leaves " + std::to_string(pool_free_after/MiB) +
+                " MiB of the memory shared by the host and unified devices, short of the " +
+                std::to_string(margins[0]/MiB) + " MiB target, abort");
+        }
+    };
 
     std::vector<ggml_backend_buffer_type_t> overflow_bufts; // which bufts the first partial layer of a device overflows to:
     overflow_bufts.reserve(nd);
@@ -1189,7 +1427,7 @@ static void common_params_fit_impl(
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
-        set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        set_placement_within_shared_pool(ngl_per_device, overflow_bufts);
         return;
     }
 
@@ -1334,11 +1572,11 @@ static void common_params_fit_impl(
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
     }
 
-    set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+    set_placement_within_shared_pool(ngl_per_device, overflow_bufts);
 }
 
 static enum common_params_fit_status common_fit_params_with_measurement(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
         float * tensor_split,
@@ -1377,7 +1615,7 @@ static enum common_params_fit_status common_fit_params_with_measurement(
     try {
         common_fit_extra_state extra_state;
         common_params_fit_impl(
-            path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+            paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
             measurement, extra_state);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
@@ -1403,7 +1641,7 @@ static enum common_params_fit_status common_fit_params_with_measurement(
 }
 
 enum common_params_fit_status common_fit_params(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
         float * tensor_split,
@@ -1415,12 +1653,12 @@ enum common_params_fit_status common_fit_params(
         ggml_log_level log_level,
         bool moe_cache_auto_explicit) {
     return common_fit_params_with_measurement(
-        path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+        paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
         nullptr);
 }
 
 enum common_params_fit_status common_fit_params_measured(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
         float * tensor_split,
@@ -1435,7 +1673,7 @@ enum common_params_fit_status common_fit_params_measured(
     GGML_ASSERT(measurement != nullptr);
     *measurement = {};
     const common_params_fit_status status = common_fit_params_with_measurement(
-        path_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
+        paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, prefetch_weights_auto, log_level, moe_cache_auto_explicit,
         measurement);
     // a failed fit restores the caller's parameters, so the fit's own probes do not describe them
     if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
@@ -1445,8 +1683,9 @@ enum common_params_fit_status common_fit_params_measured(
         return status;
     }
     try {
-        measurement->memory = common_device_memory_data_from(common_get_device_memory_data_impl(
-            path_model, mparams, cparams, measurement->devs, measurement->n_layer, measurement->n_ctx_train, measurement->n_expert, log_level));
+        measurement->memory = common_get_device_memory_data(
+            paths_model, mparams, cparams, measurement->devs, measurement->n_layer, measurement->n_layer_skip,
+            measurement->n_ctx_train, measurement->n_expert, log_level);
         measurement->measured = true;
     } catch (const std::exception & e) {
         LOG_WRN("%s: failed to measure the fitted params: %s\n", __func__, e.what());
@@ -1651,15 +1890,16 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
 }
 
 void common_fit_print(
-        const char * path_model,
+        const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams) {
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
+    uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
 
-    auto dmd = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+    auto dmd = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
     GGML_ASSERT(dmd.size() == devs.size() + 1);
 
     for (size_t id = 0; id < devs.size(); id++) {

@@ -20,6 +20,7 @@ exclude =
     scripts/tune
     # The speech engines keep the Python conventions of their former repository
     engines/speech
+    engines/diffusion
 # max-complexity = 10
 
 # The XDNA NPU kernel generators are standalone build scripts: they are run by
