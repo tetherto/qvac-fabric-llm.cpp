@@ -15,6 +15,8 @@
 #include "mmvq.cuh"
 #include "unary.cuh"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 
@@ -99,8 +101,10 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
 }
 
 // returns true if the GEMM applied the weight scale of dst
+// no_scratch: optional. If the scratch memory does not fit, it is set to true and nothing is computed
 template<ggml_type compute_type>
-static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                          bool * no_scratch = nullptr) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -115,7 +119,6 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 
     const int64_t ldc = nb1 / ggml_type_size(dst->type);
     cudaStream_t main_stream = ctx.stream();
-    cublasHandle_t cublas_h = ctx.cublas_handle();
 
     const size_t src0_ts = ggml_type_size(src0->type);
     GGML_ASSERT(nb00 == src0_ts);
@@ -135,13 +138,29 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
     ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
 
+    if (no_scratch != nullptr) {
+        *no_scratch = (src0->type != compute_type && !src0_alloc.try_alloc(ggml_nelements(src0))) ||
+                      (src1->type != compute_type && !src1_alloc.try_alloc(ggml_nelements(src1)));
+        if (*no_scratch) {
+            return false;
+        }
+    }
+
+    cublasHandle_t cublas_h = ctx.cublas_handle(/*allow_oom =*/ no_scratch != nullptr);
+    if (cublas_h == nullptr) {
+        *no_scratch = true;
+        return false;
+    }
+
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
-        src0_alloc.alloc(ggml_nelements(src0));
+        if (no_scratch == nullptr) {
+            src0_alloc.alloc(ggml_nelements(src0));
+        }
 
         if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
@@ -166,7 +185,9 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
     } else {
-        src1_alloc.alloc(ggml_nelements(src1));
+        if (no_scratch == nullptr) {
+            src1_alloc.alloc(ggml_nelements(src1));
+        }
 
         if (ggml_is_contiguously_allocated(src1)) {
             const auto convert_func = traits::convert(src1->type);
@@ -460,6 +481,31 @@ static bool ggml_cuda_mul_mat_cublas_full_f32(ggml_backend_cuda_context & ctx, c
     return scale_applied;
 }
 
+enum class cublas_compute_override { automatic, f32, f16, bf16, invalid };
+
+static cublas_compute_override get_cublas_compute_override(const char * value) {
+    if (!value) {
+        return cublas_compute_override::automatic;
+    }
+    std::string normalized = value;
+    for (char & c : normalized) {
+        c = std::tolower(static_cast<unsigned char>(c));
+    }
+    if (normalized == "auto") {
+        return cublas_compute_override::automatic;
+    }
+    if (normalized == "f32" || normalized == "fp32") {
+        return cublas_compute_override::f32;
+    }
+    if (normalized == "f16" || normalized == "fp16") {
+        return cublas_compute_override::f16;
+    }
+    if (normalized == "bf16") {
+        return cublas_compute_override::bf16;
+    }
+    return cublas_compute_override::invalid;
+}
+
 // the type cuBLAS multiplies in, dst is the MUL_MAT node
 static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -488,20 +534,14 @@ static ggml_type ggml_cuda_mul_mat_cublas_compute_type(const ggml_tensor * src0,
     }
 
     const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
-    if (env_c != nullptr) {
-        std::string env_cpp = env_c;
-        for (char & c : env_cpp) {
-            c = std::tolower(c);
-        }
-        if (env_cpp == "f32" || env_cpp == "fp32") {
-            compute_type = GGML_TYPE_F32;
-        } else if (env_cpp == "f16" || env_cpp == "fp16") {
-            compute_type = GGML_TYPE_F16;
-        } else if (env_cpp == "bf16") {
-            compute_type = GGML_TYPE_BF16;
-        } else if (env_cpp != "auto") {
-            GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
-        }
+    switch (get_cublas_compute_override(env_c)) {
+        case cublas_compute_override::f32: compute_type = GGML_TYPE_F32; break;
+        case cublas_compute_override::f16: compute_type = GGML_TYPE_F16; break;
+        case cublas_compute_override::bf16: compute_type = GGML_TYPE_BF16; break;
+        case cublas_compute_override::invalid:
+            GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s\n", __func__, env_c);
+            break;
+        case cublas_compute_override::automatic: break;
     }
 
     return compute_type;
@@ -632,6 +672,47 @@ bool ggml_cuda_repacked_mmvq_supported(
     return true;
 }
 
+#ifndef GGML_CUDA_FORCE_MMQ
+static bool ggml_cuda_h3_bf16_projection_enabled(
+        const ggml_backend_cuda_context & ctx, const ggml_tensor * weights, const ggml_tensor * input) {
+    constexpr int64_t min_tokens = 1024;
+    if (weights->type != GGML_TYPE_Q4_K || !ggml_is_contiguously_allocated(weights) ||
+        input->ne[1] < min_tokens || input->ne[2] != 1 || input->ne[3] != 1 ||
+        weights->ne[2] != 1 || weights->ne[3] != 1 || ctx.curr_stream_no != 0 ||
+        ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_GB10) {
+        return false;
+    }
+    constexpr char prefix[] = "model.diffusion_model.blocks.";
+    const char * name = ggml_get_name(weights);
+    if (std::strncmp(name, prefix, sizeof(prefix) - 1) != 0) {
+        return false;
+    }
+    const char * layer = name + sizeof(prefix) - 1;
+    const size_t digits = std::strspn(layer, "0123456789");
+    if (digits == 0) {
+        return false;
+    }
+    const char * projection = layer + digits;
+    static constexpr struct {
+        const char * suffix;
+        int64_t width;
+        int64_t rows;
+    } projections[] = {
+        { ".attn.qkv_proj.weight", 5376, 21504 },
+        { ".attn.out_proj.weight", 7168, 5376 },
+        { ".mlp.fc1.weight", 5376, 28672 },
+        { ".mlp.fc2.weight", 14336, 5376 },
+    };
+    const bool qualified = std::any_of(std::begin(projections), std::end(projections), [&](const auto & candidate) {
+        return weights->ne[0] == candidate.width && weights->ne[1] == candidate.rows &&
+               std::strcmp(projection, candidate.suffix) == 0;
+    });
+    const char * enable = std::getenv("GGML_CUDA_H3_BF16_PROJECTIONS");
+    return qualified && enable && std::strcmp(enable, "1") == 0 &&
+        get_cublas_compute_override(std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) == cublas_compute_override::automatic;
+}
+#endif
+
 static bool ggml_cuda_mm_small_disabled() {
     static const bool disabled = [] {
         const char * env = getenv("GGML_CUDA_DISABLE_MM_SMALL");
@@ -723,7 +804,22 @@ static bool ggml_cuda_mul_mat_canonical(
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+    const bool use_mmq = ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
+#ifndef GGML_CUDA_FORCE_MMQ
+    if (use_mmq && ggml_prec_get_acc(dst) != GGML_PREC_F32 && ggml_cuda_h3_bf16_projection_enabled(ctx, src0, src1)) {
+        bool no_scratch = false;
+        const bool scale_applied = ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst, &no_scratch);
+        if (!no_scratch) {
+            static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+            if (!logged.test_and_set(std::memory_order_relaxed)) {
+                GGML_LOG_INFO("H3 BF16 cuBLAS projections active on Spark\n");
+            }
+            return scale_applied;
+        }
+        GGML_LOG_DEBUG("H3 BF16 cuBLAS scratch unavailable for %s. Falling back to MMQ.\n", ggml_get_name(src0));
+    }
+#endif
+    if (use_mmq) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr, shared_src1);
         return scale_fold;
     }

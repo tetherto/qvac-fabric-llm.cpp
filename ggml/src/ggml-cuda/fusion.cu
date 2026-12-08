@@ -4,6 +4,7 @@
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
+#include "fattn.cuh"
 #include "fp8.cuh"
 #include "fwht.cuh"
 #include "gated_delta_net.cuh"
@@ -2232,6 +2233,14 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#ifdef GGML_CUDA_H3_FLASH_ATTN
+    if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT || cgraph->nodes[i]->op == GGML_OP_SCALE) {
+        const int skipped = ggml_cuda_try_h3_flash_attn_fusion(*cuda_ctx, cgraph, i);
+        if (skipped) {
+            return skipped;
+        }
+    }
+#endif
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

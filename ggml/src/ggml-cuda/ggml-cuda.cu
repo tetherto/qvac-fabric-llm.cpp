@@ -112,6 +112,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cctype>
 #include <string>
 #include <vector>
 
@@ -846,6 +848,14 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
+        return alloc_impl(size, actual_size, false);
+    }
+
+    void * try_alloc(size_t size, size_t * actual_size) override {
+        return alloc_impl(size, actual_size, true);
+    }
+
+    void * alloc_impl(size_t size, size_t * actual_size, bool allow_oom) {
 #ifdef DEBUG_CUDA_MALLOC
         int nnz = 0;
         size_t max_size = 0;
@@ -889,7 +899,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
-            (void)cudaGetLastError();
+            const cudaError_t pending = cudaGetLastError();
+            if (allow_oom) {
+                if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation) {
+                    CUDA_CHECK(pending);
+                }
+                return nullptr;
+            }
             const size_t cached_bytes = pool_size;
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
                            device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
@@ -983,6 +999,24 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
+        return alloc_impl(size, actual_size, false);
+    }
+
+    void * try_alloc(size_t size, size_t * actual_size) override {
+        return alloc_impl(size, actual_size, true);
+    }
+
+    static bool recoverable_oom(CUresult status, bool allow_oom) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        return allow_oom && status == CUDA_ERROR_OUT_OF_MEMORY;
+#else
+        GGML_UNUSED(status);
+        GGML_UNUSED(allow_oom);
+        return false;
+#endif
+    }
+
+    void * alloc_impl(size_t size, size_t * actual_size, bool allow_oom) {
         // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
         const size_t alignment = 128;
         size = alignment * ((size + alignment - 1) / alignment);
@@ -1001,6 +1035,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     max_size >>= 1;
                     err = cuMemAddressReserve(&pool_addr, max_size, 0, 0, 0);
                 }
+                if (recoverable_oom(err, allow_oom)) {
+                    return nullptr;
+                }
                 CU_CHECK(err);
                 if (max_size < CUDA_POOL_VMM_MAX_SIZE) {
                     GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: reserved %.2f GiB of virtual memory instead of %.2f GiB\n",
@@ -1008,6 +1045,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                 }
             }
 
+            if (allow_oom && reserve_size > max_size - pool_size) {
+                return nullptr;
+            }
             GGML_ASSERT(pool_size + reserve_size <= max_size);
 
             // allocate more physical memory
@@ -1016,18 +1056,21 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id = physical_device;
             CUmemGenericAllocationHandle handle;
-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
+            const CUresult created = cuMemCreate(&handle, reserve_size, &prop, 0);
+            if (recoverable_oom(created, allow_oom)) {
+                return nullptr;
+            }
+            CU_CHECK(created);
 
             // map at the end of the pool
             GGML_ASSERT(pool_addr != 0);
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
-            CU_CHECK(cuMemMap(start_ptr, reserve_size, 0, handle, 0));
-#if defined(GGML_USE_HIP)
-            mappings.push_back({start_ptr, reserve_size});
-#endif
-
-            // the memory allocation handle is no longer needed after mapping
+            const CUresult mapped = cuMemMap(start_ptr, reserve_size, 0, handle, 0);
             CU_CHECK(cuMemRelease(handle));
+            if (recoverable_oom(mapped, allow_oom)) {
+                return nullptr;
+            }
+            CU_CHECK(mapped);
 
             // VMM Bug fix for P2P access if GGML_CUDA_P2P is set, or if NCCL build
             bool use_peer_access = ggml_cuda_p2p_enabled();
@@ -1035,6 +1078,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             use_peer_access = true;
 #endif // defined(GGML_USE_NCCL)
 
+            CUresult access_status;
             if (use_peer_access) {
                 // NCCL implicitly enables peer access (cudaDeviceEnablePeerAccess), and
                 // GGML_CUDA_P2P enables it explicitly. Unlike cudaMalloc buffers, VMM
@@ -1064,15 +1108,24 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     access_descs.push_back(access);
                 }
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
+                access_status = cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size());
             } else {
                 // set access for non P2P
                 CUmemAccessDesc access = {};
                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
                 access.location.id = physical_device;
                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
+                access_status = cuMemSetAccess(start_ptr, reserve_size, &access, 1);
             }
+
+            if (recoverable_oom(access_status, allow_oom)) {
+                CU_CHECK(cuMemUnmap(start_ptr, reserve_size));
+                return nullptr;
+            }
+            CU_CHECK(access_status);
+#if defined(GGML_USE_HIP)
+            mappings.push_back({start_ptr, reserve_size});
+#endif
 
             // add to the pool
             pool_size += reserve_size;
@@ -1120,7 +1173,7 @@ struct ggml_cuda_pool_vmm_fallback : public ggml_cuda_pool {
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)) {}
 
-    void * alloc(size_t size, size_t * actual_size) override {
+    void ensure_pool() {
         if (!pool) {
             if (!ggml_cuda_vmm_failed[physical_device].load(std::memory_order_relaxed)) {
                 std::unique_ptr<ggml_cuda_pool_vmm> vmm_pool(new ggml_cuda_pool_vmm(device));
@@ -1134,7 +1187,16 @@ struct ggml_cuda_pool_vmm_fallback : public ggml_cuda_pool {
                 pool.reset(new ggml_cuda_pool_leg(ctx, device));
             }
         }
+    }
+
+    void * alloc(size_t size, size_t * actual_size) override {
+        ensure_pool();
         return pool->alloc(size, actual_size);
+    }
+
+    void * try_alloc(size_t size, size_t * actual_size) override {
+        ensure_pool();
+        return pool->try_alloc(size, actual_size);
     }
 
     void free(void * ptr, size_t size) override {
@@ -1163,6 +1225,22 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
     void * alloc(size_t size, size_t * actual_size) override {
         void * ptr;
         CUDA_CHECK(ggml_cuda_device_malloc(&ptr, size, device));
+        *actual_size = size;
+        pool_size += size;
+        return ptr;
+    }
+
+    void * try_alloc(size_t size, size_t * actual_size) override {
+        void * ptr = nullptr;
+        const cudaError_t status = ggml_cuda_device_malloc(&ptr, size, device);
+        if (status == cudaErrorMemoryAllocation) {
+            const cudaError_t pending = cudaGetLastError();
+            if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation) {
+                CUDA_CHECK(pending);
+            }
+            return nullptr;
+        }
+        CUDA_CHECK(status);
         *actual_size = size;
         pool_size += size;
         return ptr;
@@ -1320,6 +1398,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
     ggml_cuda_set_device(device);
+#ifdef GGML_CUDA_H3_FLASH_ATTN
+    ggml_cuda_release_h3_flash_workspace(*this);
+#endif
     for (auto & upload : uploads) {
         upload.release();
     }
@@ -3286,6 +3367,9 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+#ifdef GGML_CUDA_H3_FLASH_ATTN
+    ggml_cuda_release_h3_flash_workspace(*cuda_ctx);
+#endif
 
     GGML_UNUSED(backend);
 }
@@ -4392,7 +4476,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context *    
 }
 
 #ifdef USE_CUDA_GRAPH
-static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key, const ggml_cgraph * cgraph) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->instances.empty()) {
@@ -4404,7 +4488,12 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
         }
     }
 
+#ifdef GGML_CUDA_H3_FLASH_ATTN
+    return graph->is_enabled() && !ggml_cuda_graph_uses_h3_flash_attn(*cuda_ctx, cgraph);
+#else
+    GGML_UNUSED(cgraph);
     return graph->is_enabled();
+#endif
 }
 #endif // USE_CUDA_GRAPH
 
@@ -4421,10 +4510,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    const bool graph_enabled = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key, cgraph);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph_enabled) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -4583,7 +4672,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key, cgraph);
 #else
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);

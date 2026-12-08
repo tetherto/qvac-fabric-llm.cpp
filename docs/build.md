@@ -325,6 +325,32 @@ NVFP4 and MXFP4 layers marked as W4A16 request 8-bit activations, so on Blackwel
 
 For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with compute capability 12.x (RTX 50xx, RTX PRO Blackwell, DGX Spark), the few-row MMQ path uses W4A8 at every batch size, so that the precision of a decode batch does not depend on how many sequences or draft tokens it holds. With `q4` it uses W4A4 from 6 tokens (DGX Spark: 8 tokens). MoE experts and the dense layers that the few-row MMQ path does not support keep MMVQ (W4A8) up to 8 tokens and MMQ above.
 
+#### MiniMax-H3 on DGX Spark
+
+The optional Spark path targets GB10 only. Build on ARM64 with CUDA 13,
+`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121a-real -DGGML_CUDA_H3_FLASH_ATTN=ON`,
+leaving `GGML_CUDA_FA` enabled. Its pinned FlashAttention and CUTLASS sources
+are downloaded at configure time.
+
+At runtime, `GGML_CUDA_H3_FLASH_ATTN=1` enables the specialized 56-head,
+128-channel attention kernel and matching scale/cast fusions. Unsupported
+layouts, masked or indexed attention, other GPUs and unavailable workspace
+use the existing CUDA path. Graphs containing supported Spark attention
+execute without CUDA graph capture.
+
+`GGML_CUDA_H3_BF16_PROJECTIONS=1` separately enables BF16 cuBLAS computation
+for the four supported MiniMax-H3 Q4_K projection shapes with at least 1024
+input columns. It changes numerical precision and remains opt-in. Explicit
+FP32 accumulation, a nonautomatic `GGML_CUDA_CUBLAS_COMPUTE_TYPE`, forced MMQ,
+and unsupported shapes keep the existing dispatch. Allocation failure falls
+back to MMQ before any conversion kernels run.
+
+Build `test-cuda-h3-attention` and `test-cuda-h3-projection`, then run
+`ctest --test-dir build -R '^test-cuda-h3-' --output-on-failure` on Spark.
+These checks cover numerical results, fused layouts, repeated inputs, graph
+capture and projection allocation failures. Tests skip when GB10 is absent;
+a skip is not device validation.
+
 ### Unified Memory
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.
