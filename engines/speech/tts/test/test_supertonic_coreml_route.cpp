@@ -150,9 +150,9 @@ constexpr uint64_t VOCODER_IO = 2 * (2 * (144 * 64 + 196608));  // latent and wa
 constexpr uint64_t GENERATION_PEAK = 18 * MIB;                  // generation_peak_bytes
 constexpr uint64_t VOCODER_LOAD = 72 * MIB;      // 1.25 x 51.5 MiB (an M4 Max CI run with the weights in the process)
 constexpr uint64_t VOCODER_RESIDENT = 72 * MIB;  // 1.25 x 52.8 MiB of steady state (an M4 Max CI run)
-// 1.25 x 788.2 MiB, ANECompilerService's largest absolute size while loading
+// 1.25 x 1107.9 MiB, ANECompilerService's largest absolute size while loading
 // on any validated host (the M4 Max)
-constexpr uint64_t VOCODER_ANE_RESERVE = 992 * MIB;
+constexpr uint64_t VOCODER_ANE_RESERVE = 1392 * MIB;
 const std::map<std::string, uint64_t> TEMPLATE_PREPARE = {
     {SUPERTONIC_VOCODER_TEMPLATE_W64, 40 * MIB},       // 1.25 x 28.6 MiB (an M4 Max CI run)
     {SUPERTONIC_VOCODER_TEMPLATE_PW2D_W64, 72 * MIB},  // 1.25 x 52.5 MiB (dequantising the pointwise weights, an M4 Max CI run)
