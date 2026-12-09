@@ -19637,7 +19637,10 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     const bool holes;
     const bool lists; // false runs the Vulkan multi-row kernel over 16-key tiles, its fallback without lists
     const bool vstage; // false makes the Vulkan list kernel read the V^T scratch instead of staging V rows in LDS
-    const bool misaligned; // V starts 4 bytes into its cache row; the route gates on strides and reads it in place
+    enum class v_layout { cache, shifted, padded };
+    const v_layout layout;
+    static constexpr size_t  shifted_v_bytes = 4; // the shifted layout starts V this far into its cache row
+    static constexpr int64_t padded_v_elems  = 4; // the padded layout widens each V head row by this many elements
 
     bool has_route_counter = false;
     bool route_expected    = false;
@@ -19654,13 +19657,12 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     ggml_tensor * out_node = nullptr;
 
     test_flash_attn_ext_qsa_prefill(int64_t kv, int64_t nb, int64_t n_kv_max, ggml_type type_KV = GGML_TYPE_F16,
-                                    bool holes = false, bool lists = true, bool vstage = true, bool misaligned = false)
-        : kv(kv), nb(nb), n_kv_max(n_kv_max), type_KV(type_KV), holes(holes), lists(lists), vstage(vstage),
-          misaligned(misaligned) {}
+                                    bool holes = false, bool lists = true, bool vstage = true, v_layout layout = v_layout::cache)
+        : kv(kv), nb(nb), n_kv_max(n_kv_max), type_KV(type_KV), holes(holes), lists(lists), vstage(vstage), layout(layout) {}
 
     std::string vars() override {
         return VARS_TO_STR6(kv, nb, n_kv_max, type_KV, holes, lists) + (vstage ? "" : ",vstage=0") +
-               (misaligned ? ",misaligned=1" : "");
+               (layout == v_layout::shifted ? ",misaligned=1" : layout == v_layout::padded ? ",v_head_pad=4" : "");
     }
 
     double max_nmse_err() override { return 5e-4; }
@@ -19671,9 +19673,9 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
         return holes && strcmp(name, "Vulkan") != 0;
     }
 
-    // [hs, kv, n_head_kv] view of a [hs, n_head_kv, cache_offset + kv + 1] cache from row cache_offset (plus shift bytes)
-    ggml_tensor * cache_view(ggml_context * ctx, const char * name, size_t shift = 0) {
-        ggml_tensor * cache = ggml_new_tensor_3d(ctx, type_KV, hs, n_head_kv, cache_offset + kv + 1);
+    // Permute a head-interleaved cache view; shifting its base and padding its head stride are independent.
+    ggml_tensor * cache_view(ggml_context * ctx, const char * name, size_t shift = 0, int64_t head_pad = 0) {
+        ggml_tensor * cache = ggml_new_tensor_3d(ctx, type_KV, hs + head_pad, n_head_kv, cache_offset + kv + 1);
         ggml_tensor * view = ggml_view_3d(ctx, cache, hs, n_head_kv, kv, cache->nb[1], cache->nb[2],
                                           cache_offset*cache->nb[2] + shift);
         view = ggml_permute(ctx, view, 0, 2, 1, 3);
@@ -19685,7 +19687,8 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
         ggml_tensor * q = ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, n_head_kv*gqa, nb), 0, 2, 1, 3);
         ggml_set_name(q, "q");
         ggml_tensor * k = cache_view(ctx, "k");
-        ggml_tensor * v = cache_view(ctx, "v", misaligned ? 4 : 0);
+        ggml_tensor * v = cache_view(ctx, "v", layout == v_layout::shifted ? shifted_v_bytes : 0,
+                                     layout == v_layout::padded ? padded_v_elems : 0);
         ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
         ggml_set_name(m, "m");
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) hs), 0.0f, 0.0f);
@@ -19761,7 +19764,7 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     // assert the list route on Vulkan devices that take it, for the f16 cache it reads in place
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_mr_groups_supported");
-        route_expected = supported && supported(backend) && type_KV == GGML_TYPE_F16;
+        route_expected = supported && supported(backend) && type_KV == GGML_TYPE_F16 && nb >= 64;
         using switch_fn = bool (*)(ggml_backend_t, bool);
         auto set_lists = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_groups");
         lists_switched = set_lists != nullptr && !lists;
@@ -19802,6 +19805,15 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     // The list kernel stages V rows unless the case switches that off. A replay on the other V route over the same
     // inputs must give the same output bytes.
     std::string check_outputs(ggml_backend_t backend) override {
+        // Query from an aligned case so a too-strict rejection cannot silently skip the shifted cases on capable devices.
+        const auto vk_alignment = backend_proc<size_t (*)(ggml_backend_t)>(backend, "ggml_backend_vk_binding_alignment");
+        if (vk_alignment && type_KV == GGML_TYPE_F16 && layout == v_layout::cache && !holes && lists && vstage) {
+            for (int src : {1, 2}) {
+                if (!supports_shifted_src(backend, src, vk_alignment(backend))) {
+                    return std::string("incorrect support for a shifted ") + (src == 1 ? "K" : "V") + " cache view";
+                }
+            }
+        }
         if (!lists || !route_expected || !has_vstage_hooks) {
             return {};
         }
@@ -19831,6 +19843,19 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
             return "the V^T and staged V routes differ in output bytes";
         }
         return vstage ? check_lb_replay(backend, first) : std::string();
+    }
+
+    // copies of the node and of its K or V view, the view moved by shifted_v_bytes: supported exactly when bindable
+    bool supports_shifted_src(ggml_backend_t backend, int src, size_t alignment) const {
+        ggml_tensor shifted = *out_node->src[src];
+        shifted.view_offs += shifted_v_bytes;
+        if (shifted.data != nullptr) {
+            shifted.data = (char *) shifted.data + shifted_v_bytes;
+        }
+        ggml_tensor probe = *out_node;
+        probe.src[src] = &shifted;
+        const bool bindable = shifted.view_offs % alignment == 0;
+        return ggml_backend_supports_op(backend, &probe) == bindable;
     }
 
     // The staged-V route runs from its own module (MR_LB); a replay from the shared module must give the same bytes.
@@ -19888,7 +19913,10 @@ static void add_qsa_prefill_tests(std::vector<std::unique_ptr<test_case>> & case
     cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
                                                            GGML_TYPE_F16, true, true, false));
     cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
-                                                           GGML_TYPE_F16, false, true, true, true));
+                                                           GGML_TYPE_F16, false, true, true, test_flash_attn_ext_qsa_prefill::v_layout::shifted));
+    // The V base is aligned, but head 1 starts (256 + 4) * 2 = 520 bytes later, not on a 16-byte boundary.
+    cases.emplace_back(new test_flash_attn_ext_qsa_prefill(512, 8, 131, GGML_TYPE_F16, false, true, true,
+                                                           test_flash_attn_ext_qsa_prefill::v_layout::padded));
     cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
                                                            GGML_TYPE_F16, true));
     cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,

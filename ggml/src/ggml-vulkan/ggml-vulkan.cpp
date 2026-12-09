@@ -29583,16 +29583,19 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_FLASH_ATTN_EXT:
             {
+                // FA binds each operand directly; no shader-side offset repairs a misaligned descriptor.
+                if (!ggml_vk_op_views_aligned(device, op)) {
+                    return false;
+                }
                 // K/V row lists (ggml_flash_attn_ext_rows) and the indexed bias: the TBQ/PQ modules read K/V only densely
-                // and have no bias. The bias takes no row lists, 32-bit index offsets and aligned table and index views.
+                // and have no bias. The bias takes no row lists and uses 32-bit index offsets.
                 const bool tbq_kv = ggml_is_tbq_or_pq(op->src[1]->type) || ggml_is_tbq_or_pq(op->src[2]->type);
                 if (op->src[5] != nullptr && tbq_kv) {
                     return false;
                 }
                 if (ggml_flash_attn_ext_has_indexed_bias(op) &&
                     (op->src[5] != nullptr || tbq_kv ||
-                     (uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX ||
-                     !ggml_vk_view_offset_aligned(device, op->src[6]) || !ggml_vk_view_offset_aligned(device, op->src[7]))) {
+                     (uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
                     return false;
                 }
                 bool coopmat2 = device->coopmat2;
