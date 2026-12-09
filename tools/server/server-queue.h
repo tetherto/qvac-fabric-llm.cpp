@@ -194,6 +194,9 @@ public:
     // Send a new result to a waiting id_task
     void send(server_task_result_ptr && result);
 
+    // send several results under one lock and one wake-up of the waiting threads, in order
+    void send(std::vector<server_task_result_ptr> && results);
+
     // broadcast a new result to all waiting tasks
     // (used by router mode)
     void broadcast(server_task_result_ptr && result);
