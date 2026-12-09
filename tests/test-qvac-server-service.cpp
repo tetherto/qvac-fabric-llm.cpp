@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -56,7 +57,17 @@ int main(int argc, char ** argv) try {
     require(error[0] != '\0', "missing error");
     require(argc == 3, "usage: test-qvac-server-service model.gguf backends-dir");
     ggml_backend_load_all_from_path(argv[2]);
-    const auto config = json({{"path", argv[1]}, {"config", {{"device", "cpu"}, {"ctx_size", "2048"}, {"parallel", "2"}, {"threads", "2"}, {"chat-template", "chatml"}}}}).dump();
+    const auto config = json({
+                                 { "path",   argv[1]                 },
+                                 { "config",
+                                  { { "device", "cpu" },
+                                     { "ctx_size", "2048" },
+                                     { "parallel", "2" },
+                                     { "batch-size", "8" },
+                                     { "threads", "2" },
+                                     { "chat-template", "chatml" } } }
+    })
+                            .dump();
     std::unique_ptr<qvac_fabric_server, decltype(&qvac_fabric_server_destroy)> server(
         qvac_fabric_server_create(config.data(), config.size(), error, sizeof(error)), qvac_fabric_server_destroy);
     require(bool(server), error);
@@ -71,6 +82,8 @@ int main(int argc, char ** argv) try {
     require(first.status == 0, first.error);
     require(!first.text.empty() && first.stats.generated_tokens > 0, "empty generation or missing usage");
     require(first.stats.tokens_per_second > 0 && first.stats.prompt_tokens_per_second > 0, "missing server timing metrics");
+    const double prefill_ms = 1000.0 * first.stats.prompt_tokens / first.stats.prompt_tokens_per_second;
+    require(std::abs(first.stats.ttft_ms - prefill_ms) < 1e-6, "TTFT and prefill TPS use different work clocks");
     result repeat{server.get(), 2, false};
     require(qvac_fabric_server_job_begin(server.get(), repeat.id, error, sizeof(error)) == 0, error);
     run(repeat, 24);
