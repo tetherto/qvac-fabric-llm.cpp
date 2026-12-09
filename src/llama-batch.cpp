@@ -335,6 +335,8 @@ bool llama_batch_allocr::init(
         }
     }
 
+    whole_blocks = batch_inp.whole_seq_blocks;
+
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: input batch info:\n", __func__);
 
@@ -635,7 +637,55 @@ void llama_batch_allocr::split_reset() {
     used.resize(get_n_tokens(), false);
 }
 
+llama_ubatch llama_batch_allocr::split_blocks(uint32_t n_ubatch, bool sequential) {
+    if (n_used == get_n_tokens()) {
+        return {};
+    }
+
+    const idx_vec_t * first = nullptr;
+    idx_vec_t joined;
+    uint32_t n_blocks = 0;
+    llama_seq_id last = -1;
+    for (llama_seq_id seq : seq_id_unq) {
+        const auto & rows = seq_set_map.at(seq_set_t().set(seq));
+        if (used[rows.front()]) {
+            continue;
+        }
+        if (!first) {
+            first = &rows;
+        } else {
+            if (rows.size() != first->size() || (sequential && seq != last + 1)) {
+                if (sequential) {
+                    break;
+                }
+                continue;
+            }
+            if (joined.empty()) {
+                joined.reserve(std::min(n_ubatch, get_n_tokens() - n_used));
+                joined.insert(joined.end(), first->begin(), first->end());
+            }
+            joined.insert(joined.end(), rows.begin(), rows.end());
+        }
+        last = seq;
+        if ((++n_blocks + 1)*rows.size() > n_ubatch) {
+            break;
+        }
+    }
+
+    const auto & idxs = joined.empty() ? *first : joined;
+    for (int32_t idx : idxs) {
+        used[idx] = true;
+    }
+    n_used += idxs.size();
+    // Keep the flat unified-KV layout so graphs can be reused across changes in participating seq ids.
+    return ubatch_add(idxs, sequential ? n_blocks : idxs.size(), sequential);
+}
+
 llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+    if (whole_blocks) {
+        return split_blocks(n_ubatch, false);
+    }
+
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {
@@ -670,6 +720,10 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
 }
 
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+    if (whole_blocks) {
+        return split_blocks(n_ubatch, sequential);
+    }
+
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -1350,6 +1404,7 @@ void llama_batch_ext::clear() {
     embd  .clear();
     state .clear();
     n_embd = 0;
+    whole_seq_blocks = false;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1546,6 +1601,10 @@ void llama_batch_ext_free(llama_batch_ext * batch) {
 
 void llama_batch_ext_clear(llama_batch_ext * batch) {
     batch->clear();
+}
+
+void llama_batch_ext_set_seq_blocks(llama_batch_ext * batch) {
+    batch->whole_seq_blocks = true;
 }
 
 int32_t llama_batch_ext_add(llama_batch_ext * batch, llama_seq_id seq_id) {

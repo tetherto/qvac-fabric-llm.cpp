@@ -1017,7 +1017,11 @@ size_t common_speculative_lattice_keep(const float * path_p, size_t n, int32_t n
     return tokens_long >= long_cost * tokens_short ? n : (size_t) n_short;
 }
 
-void common_speculative_lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k,
+static double lattice_draw(std::mt19937 & rng) {
+    return std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+}
+
+static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_min,
         const common_params_speculative_draft & params, std::mt19937 * rng, float temp_sample, llama_tokens & result,
         std::vector<std::vector<llama_token_data>> * result_q) {
     const bool sample = rng && result_q;
@@ -1077,7 +1081,7 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
             std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
 
             // a round-off overshoot keeps the argmax, which has q > 0
-            double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng);
+            double u = lattice_draw(*rng);
             for (const int32_t k : sorted_idx) {
                 u -= probs[k];
                 if (u < 0.0) {
@@ -1100,9 +1104,15 @@ void common_speculative_lattice_walk(const float * rows, size_t row_stride, int3
 
     // where p_min stops a sampled walk depends on the tokens it sampled, so dropping a short sampled draft would hand
     // the verifier drafts whose tokens no longer follow their q; it keeps the sampled prefix instead
-    if (!sample && result.size() < (size_t) params.n_min) {
+    if (!sample && result.size() < (size_t) n_min) {
         result.clear();
     }
+}
+
+void common_speculative_lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k,
+        const common_params_speculative_draft & params, std::mt19937 * rng, float temp_sample, llama_tokens & result,
+        std::vector<std::vector<llama_token_data>> * result_q) {
+    lattice_walk(rows, row_stride, n_rows, top_k, params.n_min, params, rng, temp_sample, result, result_q);
 }
 
 static constexpr const char * LATTICE_N_SHORT_ERROR =
@@ -1514,7 +1524,7 @@ public:
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
-        // n_auto: shrink the noise blocks to the longest draft of the step (the dflash2 graph needs equal blocks)
+        // n_auto: shrink the noise blocks to the longest draft of the step
         int32_t n_draft = n_draft_max;
         if (params.n_auto) {
             n_draft = 0;
@@ -1883,6 +1893,7 @@ public:
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    bool cap_block = false;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1907,6 +1918,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .nextn_masked     = */ false,
         });
         check_block_fits(this->params.n_max + 1);
+        // A block larger than one ubatch already follows a split decode; preserve its legacy layout.
+        cap_block = causal_attn && !this->params.block_full && !llama_model_is_dspine(llama_get_model(this->params.ctx_dft)) &&
+                this->params.n_max + 1 <= (int32_t) llama_n_ubatch(this->params.ctx_dft);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1918,7 +1932,23 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
-    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
+    int32_t draft_width(const common_speculative_draft_params & dp, int32_t n_draft_max) const {
+        const int32_t k = dp.n_max > 0 ? std::min(dp.n_max, n_draft_max) : n_draft_max;
+        if (!cap_block || k == params.n_max) {
+            return params.n_max;
+        }
+        if (params.probabilistic && dp.result_q) {
+            // With a confidence cutoff, the suffix determines how far the RNG advances.
+            return params.p_min > 0.0f ? params.n_max : k;
+        }
+        if (params.n_short > 0 && params.long_cost > 1.0f && std::max(k, params.n_min) > params.n_short) {
+            return params.n_max; // the greedy keep rule compares the entire path against its short prefix
+        }
+        // With a cutoff, look far enough to decide whether the uncapped draft would pass n_min.
+        return params.p_min > 0.0f ? std::min(params.n_max, std::max(k, params.n_min)) : k;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -1933,7 +1963,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (batch.size() == 0) {
                 return true;
             }
-            const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            auto * noise = batch.get();
+            if (cap_block) {
+                llama_batch_ext_set_seq_blocks(noise);
+            }
+            const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, noise);
             if (ret != 0) {
                 LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
                 return false;
@@ -1962,8 +1996,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
                 }
 
-                common_speculative_lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
+                const int32_t width = n_block_tokens - 1;
+                const int32_t n_min = params.n_min <= params.n_max ? std::min(params.n_min, width) : params.n_min;
+                lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k, n_min,
                         params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr);
+                if (sample) {
+                    // The legacy walk drew once per omitted token before the dispatcher truncated it.
+                    for (int32_t i = width; i < params.n_max; ++i) {
+                        lattice_draw(dflash2_rng[seq_id]);
+                    }
+                }
             }
 
             std::fill(i_block_beg.begin(), i_block_beg.end(), -1);
@@ -1981,7 +2023,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_block_tokens = params.n_max + 1;
+            const int32_t n_block_tokens = draft_width(dp, n_draft_max) + 1;
             if (batch.size() + n_block_tokens > n_decode_max && !decode_blocks()) {
                 return;
             }

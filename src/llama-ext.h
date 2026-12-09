@@ -160,6 +160,9 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Pack whole, equal-width sequence blocks per ubatch. Each row has one owner; each block must fit n_ubatch.
+LLAMA_API void llama_batch_ext_set_seq_blocks(struct llama_batch_ext * batch);
+
 //
 // model/context data extraction
 //

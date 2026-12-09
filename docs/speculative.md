@@ -137,7 +137,7 @@ It decides from transitions past the drafts it keeps, so a sampled draft would n
 The expected accepted tokens come from the lattice's own transition probabilities, and `--spec-draft-long-cost R` is the time of a step with more than N drafts relative to a step with N drafts.
 The rule uses the same R for every path longer than N, including one that `--spec-draft-p-min` stops before `--spec-draft-n-max`, so set N where the verify cost jumps, for example 7 on Metal.
 Take R from two runs, one with `--spec-draft-n-max` at each value.
-Every step still decodes the full draft block, so compare the result with `--spec-draft-n-max N` alone.
+When the keep decision needs the full path it still decodes the full block. Otherwise a causal DFlash2 drafter can skip rows past the slot or model cap. Use `--spec-draft-block-full` to compare with full-block decoding at the same proposal width.
 
 See:
 
