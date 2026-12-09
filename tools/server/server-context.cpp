@@ -1167,7 +1167,9 @@ private:
     std::vector<double>  spec_tree_e;
     static constexpr double spec_tree_e_decay = 0.95;
 
-    // the tree size of n_gen tree slots: the last one picked, else that of the nearest count of tree slots, else 3 nodes
+    // the tree size of n_gen tree slots: the last one picked, else 3 nodes. Not the size of another count of slots: one
+    // request takes 5-7 nodes on an M5 Ultra, two of them 3, and with the step cost flat from 10 to 16 rows the search
+    // stayed on those
     int32_t spec_tree_plan(int32_t n_gen) {
         if (spec_tree_k_last.size() < slots.size() + 1) {
             spec_tree_k_last    .assign(slots.size() + 1, -1);
@@ -1176,13 +1178,6 @@ private:
             spec_tree_probe_left.assign(slots.size() + 1, 0);
         }
         int32_t & k = spec_tree_k_last[n_gen];
-        for (int32_t d = 1; k < 0 && d <= (int32_t) slots.size(); ++d) {
-            for (const int32_t g : { n_gen - d, n_gen + d }) {
-                if (k < 0 && g >= 1 && g <= (int32_t) slots.size() && spec_tree_k_last[g] >= 0) {
-                    k = spec_tree_k_last[g];
-                }
-            }
-        }
         if (k < 0) {
             k = 3;
         }
@@ -4095,12 +4090,11 @@ private:
         // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at
         // most its parent's) with the most expected tokens per second, (1 + their estimates) / T(k + 1 rows), from the
         // step times of n-auto. A k not yet timed is tried first, as n-auto does
-        // the trees of the slots verify in one ubatch as a tree per seq of one size (the equal split, which never cuts a tree
-        // then): every tree keeps its k nodes of the largest estimates (a tree, since a node's estimate is at most its
-        // parent's), one k for all, at most the smallest tree, 0 when a slot drafted nothing this step (the end of its
-        // budget: every slot then verifies its sampled token alone). With --spec-draft-n-auto, the k with the most expected
-        // tokens per second, sum over the trees of (1 + their estimates) / T(n trees, k + 1 rows each), from the step times
-        // of n-auto; a k not yet timed is tried first, as n-auto does
+        // the trees of the slots verify in one ubatch, a tree per seq (the ragged split keeps each tree whole): every tree
+        // keeps nodes of the largest estimates (a tree, since a node's estimate is at most its parent's), k a tree on
+        // average, best first over the trees, k at most the smallest tree, 0 when a slot drafted nothing this step (the end
+        // of its budget: every slot then verifies its sampled token alone). With --spec-draft-n-auto, k from the expected
+        // tokens and the step times of n-auto, see below
         if (!tree_slots.empty()) {
             const int32_t n_gen = (int32_t) tree_slots.size();
 
@@ -4127,6 +4121,32 @@ private:
                 std::stable_sort(order[g].begin(), order[g].end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
             }
 
+            // the nodes of all the trees by estimate, largest first, each slot's in its own order (stable): a step of B
+            // nodes keeps the first B, a prefix of every slot's nodes, so a tree each. Best first over the slots gives
+            // the rows to the trees the drafter is surest of: +1-4% tokens a step over equal trees at 2-8 slots (offline,
+            // the trees drafted one node deeper than their mean size); LLAMA_SPEC_TREE_EVEN=1 keeps equal trees
+            static const bool spec_tree_even = getenv("LLAMA_SPEC_TREE_EVEN") && atoi(getenv("LLAMA_SPEC_TREE_EVEN")) != 0;
+            // every tree keeps its first node: a slot with none would verify its sampled token as a tree of one, which the
+            // memory takes for a tree verify, and the slot, with no draft, would never accept it. So the first nodes come
+            // first, then the others best first
+            std::vector<std::pair<float, int32_t>> all_nodes; // (estimate, slot)
+            std::vector<double>                    all_sum(1, 0.0);
+            if (!spec_tree_even && n_min > 0) {
+                for (int32_t g = 0; g < n_gen; ++g) {
+                    all_nodes.emplace_back(tree_slots[g]->spec_draft_est[order[g][0]], g);
+                }
+                const size_t n_first = all_nodes.size();
+                for (int32_t g = 0; g < n_gen; ++g) {
+                    for (size_t j = 1; j < order[g].size(); ++j) {
+                        all_nodes.emplace_back(tree_slots[g]->spec_draft_est[order[g][j]], g);
+                    }
+                }
+                std::stable_sort(all_nodes.begin() + n_first, all_nodes.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                for (const auto & nd : all_nodes) {
+                    all_sum.push_back(all_sum.back() + nd.first);
+                }
+            }
+
             int32_t k_best = n_min;
             const bool auto_k = params_base.speculative.draft.n_auto && spec_n_auto.ready() && n_min > 0;
             if (auto_k) {
@@ -4146,12 +4166,16 @@ private:
                 }
                 double e_step = 1.0;
                 for (int32_t k = 0; k <= n_min; ++k) {
-                    if (k > 0) {
-                        double sum = 0.0;
-                        for (int32_t g = 0; g < n_gen; ++g) {
-                            sum += tree_slots[g]->spec_draft_est[order[g][k - 1]];
+                    if (spec_tree_even) {
+                        if (k > 0) {
+                            double sum = 0.0;
+                            for (int32_t g = 0; g < n_gen; ++g) {
+                                sum += tree_slots[g]->spec_draft_est[order[g][k - 1]];
+                            }
+                            e_step += sum / n_gen;
                         }
-                        e_step += sum / n_gen;
+                    } else {
+                        e_step = 1.0 + all_sum[std::min((size_t) k*n_gen, all_nodes.size())] / n_gen;
                     }
                     spec_tree_e[k] = spec_tree_e[k] > 0.0 ? spec_tree_e_decay*spec_tree_e[k] + (1.0 - spec_tree_e_decay)*e_step : e_step;
                 }
@@ -4164,16 +4188,16 @@ private:
                     return spec_n_auto.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
                 };
 
-                // a slot at the end of its budget can make all the trees smaller for a step (n_min): that does not move the size
+                // the best of the sizes with two timed steps, if 2% better than the last one. The step cost runs in steps of
+                // the row tiles, flat over several sizes: moving a node at a time stayed on such flats. A slot at the end
+                // of its budget can make all the trees smaller for a step (n_min): that does not move the size
                 const int32_t k0 = k_prev;
                 k_best = k0;
-                double r_best = rate(k0);
-                for (const int32_t k : { k0 - 1, k0 + 1 }) {
-                    if (k < 0 || k > n_min) {
-                        continue;
-                    }
+                const double r0 = rate(k0);
+                double r_best = r0;
+                for (int32_t k = 0; k <= n_min; ++k) {
                     const double r = rate(k);
-                    if (r > 0.0 && r_best > 0.0 && r_best < server_spec_n_auto::r_keep * r) {
+                    if (k != k0 && r > 0.0 && r > r_best && (r0 <= 0.0 || r0 < server_spec_n_auto::r_keep * r)) {
                         r_best = r;
                         k_best = k;
                     }
@@ -4213,14 +4237,27 @@ private:
                 }
             }
 
+            // the nodes each tree keeps: k_best each, or best first over the trees, k_best*n_gen in all
+            std::vector<int32_t> n_keep(n_gen, 0);
+            if (spec_tree_even || all_nodes.empty()) {
+                for (int32_t g = 0; g < n_gen; ++g) {
+                    n_keep[g] = std::min<int32_t>(k_best, (int32_t) order[g].size());
+                }
+            } else {
+                const size_t n_all = std::min((size_t) k_best*n_gen, all_nodes.size());
+                for (size_t j = 0; j < n_all; ++j) {
+                    n_keep[all_nodes[j].second]++;
+                }
+            }
+
             for (int32_t g = 0; g < n_gen; ++g) {
                 auto &        slot = *tree_slots[g];
                 const int32_t n    = (int32_t) slot.spec_draft.size();
-                if (k_best >= n) {
+                if (n_keep[g] >= n) {
                     continue;
                 }
                 std::vector<char> keep(n, 0);
-                for (int32_t i = 0; i < k_best; ++i) {
+                for (int32_t i = 0; i < n_keep[g]; ++i) {
                     keep[order[g][i]] = 1;
                 }
                 std::vector<int32_t> new_idx(n, -1);
