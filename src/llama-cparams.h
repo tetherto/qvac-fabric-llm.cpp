@@ -56,6 +56,7 @@ struct llama_cparams {
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
     bool qsa_skip_indexer;  // skip scoring when every QSA pool fits the budget
+    bool qsa_output_rows;   // a QSA last layer attends for the output rows only
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool fused_fa_idx_bias;  // relative-position bias as an indexed bias of flash attention (ggml_flash_attn_ext_add_indexed_bias)

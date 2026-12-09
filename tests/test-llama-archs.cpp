@@ -19,7 +19,7 @@
 #ifdef LLAMA_TEST_VK_QWEN4_ORDER
 #include "../src/llama-memory-hybrid-idx.h"
 int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module);
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, const char * module);
 int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module);
 int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module);
 int test_vk_alloc_dep_nodes(ggml_cgraph * graph, const char * label, const char * module, std::vector<ggml_op> & order);
@@ -218,6 +218,7 @@ static void usage(char ** argv) {
     LOG("  --vk-qwen4-indexer <module>  Check Vulkan indexer and selection-mask eligibility at depth (no GPU)\n");
     LOG("  --vk-qwen4-hc-gemm <module>  Check HC GEMMs and count allocated NORM_F16 plans by producer (no GPU)\n");
     LOG("  --vk-qwen4-output-deps <module>  Check that prompt graphs with and without outputs order and keep alike (no GPU)\n");
+    LOG("  --vk-qwen4-width-order <module>  Check that short and full prompt ubatches get the same Vulkan op order (no GPU)\n");
 #endif
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n");
@@ -228,6 +229,7 @@ static void usage(char ** argv) {
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
     LOG("  --qsa-indexer-skip       Run only the QSA indexer skip and budget crossing test (CPU only)\n");
+    LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --conv-slot-order        Run only the one-slot-order-per-graph rollback test (must be the sole argument)\n\n");
@@ -1674,6 +1676,170 @@ static int test_qsa_indexer_skip(size_t seed, float stdev) {
         GGML_ASSERT(llama_perf_context(fast.get()).n_reused == reused_prev);
     }
     printf("QSA indexer skip test passed\n");
+    return 0;
+}
+
+// rows of the last layer's attention output, recorded by its "attn_pregate" name
+struct qsa_output_rows {
+    std::string name;
+    int64_t     rows = -1;
+};
+
+static bool observe_qsa_output_rows(ggml_tensor * tensor, bool ask, void * data) {
+    auto & seen = *static_cast<qsa_output_rows *>(data);
+    if (ask && seen.name == tensor->name) {
+        seen.rows = tensor->ne[1];
+    }
+    return false;
+}
+
+static std::vector<uint8_t> qsa_seq_state(llama_context * ctx) {
+    std::vector<uint8_t> state(llama_state_seq_get_size(ctx, 0));
+    GGML_ASSERT(llama_state_seq_get_data(ctx, state.data(), state.size(), 0) == state.size());
+    return state;
+}
+
+struct qsa_rows_step {
+    uint32_t begin, end;
+    std::vector<uint32_t> outputs;
+};
+
+static void decode_qsa_rows_step(llama_context * ctx, common_batch & batch, const std::vector<llama_token> & tokens,
+        const qsa_rows_step & st) {
+    batch.clear();
+    for (uint32_t i = st.begin; i < st.end; ++i) {
+        batch.add(tokens[i], i, 0, std::find(st.outputs.begin(), st.outputs.end(), i) != st.outputs.end());
+    }
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+}
+
+// a ubatch size and the bound on its pruned output rows, relative to the row's largest logit: 0 for byte-equal
+struct qsa_rows_case {
+    uint32_t n_ubatch;
+    float    max_rel_diff;
+};
+
+static float max_abs(const float * x, uint32_t n) {
+    float m = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        m = std::max(m, std::fabs(x[i]));
+    }
+    return m;
+}
+
+static float max_abs_diff(const float * a, const float * b, uint32_t n) {
+    float m = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
+    return m;
+}
+
+// every QSA kernel computes a query row from that row alone, so a pruned output row equals its full-graph row when both
+// graphs take the same kernels
+static void assert_qsa_rows_logits(llama_context * pruned, llama_context * full, const qsa_rows_step & st, uint32_t n_vocab,
+        float max_rel_diff) {
+    for (const uint32_t i : st.outputs) {
+        const float * actual   = llama_get_logits_ith(pruned, i - st.begin);
+        const float * expected = llama_get_logits_ith(full,   i - st.begin);
+        GGML_ASSERT(actual && expected);
+        if (max_rel_diff == 0.0f) {
+            GGML_ASSERT(std::memcmp(actual, expected, n_vocab*sizeof(float)) == 0);
+        } else {
+            GGML_ASSERT(max_abs_diff(actual, expected, n_vocab) <= max_rel_diff*max_abs(expected, n_vocab));
+        }
+    }
+}
+
+struct qsa_rows_pair {
+    llama_context * pruned;
+    llama_context * full;
+    qsa_output_rows * pruned_rows;
+    qsa_output_rows * full_rows;
+};
+
+static void run_qsa_rows_steps(const qsa_rows_pair & ctx, const std::vector<llama_token> & tokens,
+        const std::vector<qsa_rows_step> & steps, uint32_t n_vocab, float max_rel_diff) {
+    common_batch pruned_batch(ctx.pruned), full_batch(ctx.full);
+    for (const qsa_rows_step & st : steps) {
+        ctx.pruned_rows->rows = ctx.full_rows->rows = -1;
+        decode_qsa_rows_step(ctx.pruned, pruned_batch, tokens, st);
+        decode_qsa_rows_step(ctx.full,   full_batch,   tokens, st);
+
+        const int64_t n_tokens  = st.end - st.begin;
+        const int64_t n_outputs = st.outputs.size();
+        // the full graph attends for every token; the pruned one for the outputs, or for one row when there are none
+        GGML_ASSERT(ctx.full_rows->rows == n_tokens);
+        GGML_ASSERT(ctx.pruned_rows->rows == std::max<int64_t>(n_outputs, 1));
+        GGML_ASSERT(qsa_seq_state(ctx.pruned) == qsa_seq_state(ctx.full));
+        assert_qsa_rows_logits(ctx.pruned, ctx.full, st, n_vocab, max_rel_diff);
+    }
+}
+
+// within the budget with two outputs, scored without outputs, scored with three, then one token that is all output
+static std::vector<qsa_rows_step> qsa_rows_steps(uint32_t n_ubatch) {
+    const uint32_t b = 16 + n_ubatch;
+    const uint32_t e = 16 + 2*n_ubatch;
+    return {
+        {  0, 16,    { 3, 15 } },
+        { 16, b,     {} },
+        {  b, e,     { b + 5, b + n_ubatch/2 + 6, e - 1 } },
+        {  e, e + 1, { e } },
+    };
+}
+
+static void test_qsa_rows_selection(llama_model * model, const qsa_rows_case & tc, ggml_op selection,
+        const std::vector<llama_token> & tokens, const std::string & last_attn, uint32_t n_vocab) {
+    set_env_var("LLAMA_KV_ROWS_DISABLE", selection == GGML_OP_TOP_K_ROWS ? nullptr : "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", selection == GGML_OP_CONT ? "1" : nullptr);
+
+    llama_context_params params = llama_context_default_params();
+    params.n_ctx = 4*tc.n_ubatch;
+    params.n_batch = params.n_ubatch = tc.n_ubatch;
+    params.n_threads = params.n_threads_batch = 2;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.cb_eval = observe_qsa_output_rows;
+    qsa_output_rows pruned_rows { last_attn }, full_rows { last_attn };
+    params.cb_eval_user_data = &pruned_rows;
+    llama_context_ptr pruned(llama_init_from_model(model, params));
+    set_env_var("LLAMA_QSA_OUTPUT_ROWS_DISABLE", "1");
+    params.cb_eval_user_data = &full_rows;
+    llama_context_ptr full(llama_init_from_model(model, params));
+    set_env_var("LLAMA_QSA_OUTPUT_ROWS_DISABLE", nullptr);
+    set_env_var("LLAMA_KV_ROWS_DISABLE", nullptr);
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    GGML_ASSERT(pruned && full);
+
+    run_qsa_rows_steps({ pruned.get(), full.get(), &pruned_rows, &full_rows }, tokens, qsa_rows_steps(tc.n_ubatch), n_vocab,
+            tc.max_rel_diff);
+}
+
+// The last QSA layer attends for the output rows only: a ubatch without outputs leaves the same state, and the output
+// rows keep their logits. LLAMA_QSA_OUTPUT_ROWS_DISABLE builds the full graph for reference.
+static int test_qsa_output_rows(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    constexpr uint32_t pool_size    = 2;
+    constexpr uint32_t token_budget = 32; // the first ubatch fits the budget (select all), the later ones score
+    kv_writer writer(LLM_ARCH_QWEN4EXP, gguf.get());
+    writer.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>{ pool_size, pool_size });
+    writer.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, token_budget);
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::string last_attn = "attn_pregate-" + std::to_string(llama_model_n_layer(model.get()) - 1);
+
+    // under GGML_FA_TILE_Q (64) query rows both graphs take the same CPU flash attention kernel; from there the full
+    // graph takes the tiled one, which keeps Q in F32 where the pruned rows round it to F16 (3.7e-9 at most on x86)
+    const qsa_rows_case cases[] = { { 32, 0.0f }, { 64, 1e-6f } };
+    const auto tokens = get_tokens(3*cases[1].n_ubatch, n_vocab, seed);
+    for (const qsa_rows_case & tc : cases) {
+        for (ggml_op selection : { GGML_OP_TOP_K_ROWS, GGML_OP_TOP_K_MASK, GGML_OP_CONT }) {
+            test_qsa_rows_selection(model.get(), tc, selection, tokens, last_attn, n_vocab);
+        }
+    }
+    printf("QSA output rows test passed\n");
     return 0;
 }
 
@@ -4252,7 +4418,8 @@ static int test_qwen4_vk_graphs(const char * module, bool prefill, bool check_id
         // capability model. No model weights, cache payloads or device pipelines are allocated.
         const auto mctx = mem->init_full();
         int status = 0;
-        for (const int n : {1033, 2048}) {
+        for (const int n : {1, 8, 64, 257, 1033, 2048}) {
+            if (!check_identity && n < 1033) { continue; }
             auto * graph = ctx->graph_reserve(n, 1, 1, mctx.get(), true);
             GGML_ASSERT(graph);
             status |= check_identity ? test_vk_order_identity(graph, "prefill", n, true, module)
@@ -4325,6 +4492,48 @@ static int test_qwen4_vk_output_deps(const char * module) {
     return ok ? 0 : 1;
 }
 
+static constexpr uint32_t WIDTH_ORDER_N_TOKENS = 2048;
+static constexpr uint32_t WIDTH_ORDER_SHORT[]    = { 1, 8, 64, 255 };
+
+static int prompt_order(llama_context * ctx, const llama_memory_context_i * mctx, uint32_t n_tokens, const char * module,
+                        std::vector<ggml_op> & ops) {
+    ggml_cgraph * graph = ctx->graph_reserve(n_tokens, 1, 1, mctx, true);
+    GGML_ASSERT(graph);
+    return test_vk_alloc_dep_nodes(graph, "width order", module, ops) < 0 ? 1 : 0;
+}
+
+static int compare_short_orders(llama_context * ctx, const llama_memory_context_i * mctx, const char * kind, const char * module) {
+    std::vector<ggml_op> full, part;
+    int status = prompt_order(ctx, mctx, WIDTH_ORDER_N_TOKENS, module, full);
+    for (uint32_t n : WIDTH_ORDER_SHORT) {
+        status |= prompt_order(ctx, mctx, n, module, part);
+        const bool same = part == full;
+        printf("%s prompt graph of %u tokens: same op order as %u tokens: %s\n", kind, n, WIDTH_ORDER_N_TOKENS, same ? "PASS" : "FAIL");
+        status |= same ? 0 : 1;
+    }
+    return status;
+}
+
+// The allocator plans the full-width graph and reuses it by node position, so a short ubatch must not get another order
+static int test_qwen4_vk_width_order(const char * module) {
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    set_env_var("LLAMA_QSA_FORCE_INDEXER", nullptr);
+    auto model = qwen4_vk_model(40, GGML_TYPE_Q8_0);
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = WIDTH_ORDER_N_TOKENS;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    auto * mem = static_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
+    const auto scoring    = mem->init_full();
+    const auto select_all = mem->init_full_select_all();
+    return compare_short_orders(ctx.get(), scoring.get(), "scoring", module) |
+           compare_short_orders(ctx.get(), select_all.get(), "select-all", module);
+}
+
 static int test_qwen4_indexer_graphs(const char * module) {
     // Match Vulkan's mask route; leave the normal skip-when-all-pools-fit optimization enabled.
     set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
@@ -4354,6 +4563,7 @@ static int test_qwen4_indexer_graphs(const char * module) {
         GGML_ASSERT(!mctx->next());
     }
     constexpr std::pair<int, bool> cases[] = {{512, true}, {2048, true}, {1033, true}, {65, true}, {1, false}, {8, false}, {63, false}};
+    constexpr int n_out = 1; // one requested logit
     for (auto [n, expect_fast] : cases) {
         auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, n);
         const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
@@ -4361,9 +4571,9 @@ static int test_qwen4_indexer_graphs(const char * module) {
         printf("QSA live cells=%d padded KV=%u padded pools=%u N=%d\n", next_pos,
                 hyb->get_attn()->get_n_kv(), hyb->get_n_kpool(), n);
         // Split only: the optimizer and both shape predicates need tensor headers, not activations.
-        auto * graph = ctx->graph_reserve(n, 1, 1, mctx.get(), true);
+        auto * graph = ctx->graph_reserve(n, 1, n_out, mctx.get(), true);
         GGML_ASSERT(graph);
-        status |= test_vk_qwen4_indexer_shape(graph, n, expect_fast, module);
+        status |= test_vk_qwen4_indexer_shape(graph, n, expect_fast, n_out, module);
         GGML_ASSERT(!mctx->next());
     }
     return status;
@@ -4379,7 +4589,8 @@ int main(int argc, char ** argv) {
     const bool indexer = argc == 3 && strcmp(argv[1], "--vk-qwen4-indexer") == 0;
     const bool identity = argc == 3 && strcmp(argv[1], "--vk-qwen4-order-identity") == 0;
     const bool output_deps = argc == 3 && strcmp(argv[1], "--vk-qwen4-output-deps") == 0;
-    if (identity || hc_gemm || indexer || output_deps || (argc == 3 && strcmp(argv[1], "--vk-qwen4-order") == 0)) {
+    const bool width_order = argc == 3 && strcmp(argv[1], "--vk-qwen4-width-order") == 0;
+    if (identity || hc_gemm || indexer || output_deps || width_order || (argc == 3 && strcmp(argv[1], "--vk-qwen4-order") == 0)) {
         common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
         set_env_var("GGML_DISABLE_VULKAN", "1");
         set_env_var("GGML_DISABLE_CUDA", "1");
@@ -4389,6 +4600,9 @@ int main(int argc, char ** argv) {
         llama_backend_init();
         if (output_deps) {
             return test_qwen4_vk_output_deps(argv[2]);
+        }
+        if (width_order) {
+            return test_qwen4_vk_width_order(argv[2]);
         }
         if (identity) {
             int status = test_qwen4_vk_graphs(argv[2], false, true);
@@ -4452,6 +4666,7 @@ int main(int argc, char ** argv) {
     bool qsa_unified_multiseq = false;
     bool qsa_one_seq_rows     = false;
     bool qsa_indexer_skip     = false;
+    bool qsa_output_rows      = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -4465,6 +4680,8 @@ int main(int argc, char ** argv) {
             qsa_one_seq_rows = true;
         } else if (strcmp(argv[i], "--qsa-indexer-skip") == 0) {
             qsa_indexer_skip = true;
+        } else if (strcmp(argv[i], "--qsa-output-rows") == 0) {
+            qsa_output_rows = true;
         } else if (strcmp(argv[i], "--qwen4-capture") == 0) {
             common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
             return test_qwen4_capture(QWEN4_CAPTURE_ATTN_MIX_LAYERS) || test_qwen4_capture(QWEN4_CAPTURE_OTHER_LAYERS);
@@ -4550,6 +4767,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_one_seq_rows) {
             return test_qsa_one_seq_rows(seed, stdev);
+        }
+        if (qsa_output_rows) {
+            return test_qsa_output_rows(seed, stdev);
         }
         if (qsa_indexer_skip) {
             return test_qsa_indexer_skip(seed, stdev);

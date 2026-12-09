@@ -384,6 +384,7 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = !getenv("LLAMA_TOP_K_MASK_DISABLE");
     cparams.auto_ftkm        = cparams.fused_top_k_mask && hparams.indexer_top_k > 0;
     cparams.qsa_skip_indexer = !getenv("LLAMA_QSA_FORCE_INDEXER");
+    cparams.qsa_output_rows  = !getenv("LLAMA_QSA_OUTPUT_ROWS_DISABLE");
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;

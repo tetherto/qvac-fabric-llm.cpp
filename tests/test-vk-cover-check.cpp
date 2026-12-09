@@ -201,6 +201,68 @@ bool check_hc_act_order(const ggml_vk_cover_test_device & d, bool competing_mul)
     return false;
 }
 
+// One overlap with the omitted sigmoid store per case: whether the HC pair analysis may still omit that store.
+struct store_case {
+    const char * name;
+    ggml_tensor * over;
+    size_t offset;
+    bool omit;
+};
+
+// The scheduler binds a node to an input copy that is not in the graph's hash set; such a copy, a graph input and an
+// output written later never read the omitted bytes. A tensor read after the store, or an output written before it, may.
+bool check_private_store(decltype(&ggml_vk_test_hc_private_store) private_store) {
+    planted_graph g;
+    constexpr int64_t n = 64;
+    constexpr size_t bytes = n * sizeof(float);
+    auto * input = f32(g.ctx, n);
+    ggml_set_input(input);
+    auto * a = ggml_add(g.ctx, input, f32(g.ctx, n));
+    auto * early = ggml_scale(g.ctx, a, 2.0f);
+    ggml_set_output(early);
+    auto * sig = ggml_sigmoid(g.ctx, a);
+    auto * late = ggml_scale(g.ctx, ggml_mul(g.ctx, sig, a), 0.5f);
+    ggml_set_output(late);
+    ggml_build_forward_expand(g.graph, early);
+    ggml_build_forward_expand(g.graph, late);
+    GGML_ASSERT(ggml_graph_node(g.graph, 0) == a && ggml_graph_node(g.graph, 1) == early &&
+                ggml_graph_node(g.graph, 2) == sig && ggml_graph_n_nodes(g.graph) == 5);
+    auto * copy = f32(g.ctx, n);
+    a->src[1] = copy;
+    const store_case cases[] = {
+        { "an input copy last read before it", copy, 0, true },
+        { "a graph input last read before it", input, 0, true },
+        { "an output written after it", late, 0, true },
+        { "nothing (the copy placed beside it)", copy, bytes, true },
+        { "a tensor read after it", a, 0, false },
+        { "an output written before it", early, 0, false },
+    };
+    bool ok = true;
+    for (const store_case & c : cases) {
+        ggml_tensor * placed[] = { sig, c.over };
+        const size_t offsets[] = { 0, c.offset };
+        const bool omit = private_store(g.graph, 2, sig, placed, offsets, 2);
+        std::printf("  sigmoid store over %s: %s (want %s): %s\n", c.name, omit ? "omitted" : "kept",
+                    c.omit ? "omitted" : "kept", omit == c.omit ? "OK" : "FAIL");
+        ok &= omit == c.omit;
+    }
+    return ok;
+}
+
+// ggml_cast lists its own result as a source: the HC pair analysis must still see the cast define it before its reader
+bool check_cast_lifetime(decltype(&ggml_vk_test_hc_pair_lifetime) lifetime) {
+    planted_graph g;
+    auto * cast = ggml_cast(g.ctx, ggml_new_tensor_1d(g.ctx, GGML_TYPE_F16, 64), GGML_TYPE_F32);
+    auto * reader = ggml_scale(g.ctx, cast, 2.0f);
+    ggml_build_forward_expand(g.graph, reader);
+    GGML_ASSERT(ggml_graph_node(g.graph, 0) == cast && ggml_graph_node(g.graph, 1) == reader);
+    int defined = -2, first_read = -2;
+    lifetime(g.graph, cast, &defined, &first_read);
+    const bool ok = defined == 0 && first_read == 1;
+    std::printf("  cast defined at %d, first read at %d (want 0, 1): %s\n", defined, first_read, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int test_cover(const ggml_vk_cover_test_device & d) {
     bool ok = check_hc_act_order(d, false);
     ok &= check_hc_act_order(d, true);
@@ -221,14 +283,23 @@ int main(int argc, char ** argv) {
     dl_handle_ptr module { dl_load_library(argv[1]) };
     auto with_device = module ? reinterpret_cast<decltype(&ggml_vk_with_cover_test_device)>(
                                     dl_get_sym(module.get(), "ggml_vk_with_cover_test_device")) : nullptr;
-    if (!with_device) {
-        std::fprintf(stderr, "cannot load cover-check entry point from %s: %s\n", argv[1], dl_error());
+    auto private_store = module ? reinterpret_cast<decltype(&ggml_vk_test_hc_private_store)>(
+                                      dl_get_sym(module.get(), "ggml_vk_test_hc_private_store")) : nullptr;
+    auto lifetime = module ? reinterpret_cast<decltype(&ggml_vk_test_hc_pair_lifetime)>(
+                                 dl_get_sym(module.get(), "ggml_vk_test_hc_pair_lifetime")) : nullptr;
+    if (!with_device || !private_store || !lifetime) {
+        std::fprintf(stderr, "cannot load cover-check entry points from %s: %s\n", argv[1], dl_error());
         return 1;
     }
-    return with_device(test_cover);
+    const int status = with_device(test_cover);
 #else
     GGML_UNUSED(argc);
     GGML_UNUSED(argv);
-    return ggml_vk_with_cover_test_device(test_cover);
+    const int status = ggml_vk_with_cover_test_device(test_cover);
+    auto private_store = ggml_vk_test_hc_private_store;
+    auto lifetime = ggml_vk_test_hc_pair_lifetime;
 #endif
+    const bool stores = check_private_store(private_store);
+    const bool cast = check_cast_lifetime(lifetime);
+    return stores && cast ? status : 1;
 }

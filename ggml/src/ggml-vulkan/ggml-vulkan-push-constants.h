@@ -231,6 +231,16 @@ struct vk_op_fps_push_constants {
     uint32_t dst_offset;
 };
 
+static constexpr uint32_t ple_tap_tile = 32;
+struct vk_ple_tap_pc {
+    uint32_t channels;
+    uint32_t tokens;
+    uint32_t channel_stride;
+    uint32_t sequence_stride;
+    uint32_t input_offset;
+    uint32_t add_sum;
+};
+
 struct vk_op_fwht_push_constants {
     uint32_t n_rows;
     uint32_t n_blk;
@@ -936,6 +946,15 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t K;
     uint32_t state_slot_stride;
 };
+
+struct vk_op_gdn_gated_norm_push_constants {
+    vk_op_gated_delta_net_push_constants gdn;
+    uint32_t z1, z2, z3;
+    uint32_t z_off, gamma_off, dst_off;
+    float eps;
+};
+
+static_assert(sizeof(vk_op_gdn_gated_norm_push_constants) <= 128);
 
 struct vk_op_gated_delta_net_deferred_push_constants {
     uint32_t H, H_k, n_tokens, K;

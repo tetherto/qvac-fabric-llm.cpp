@@ -51,4 +51,10 @@ GGML_BACKEND_API const ggml_tensor * ggml_vk_test_hc_producer_down(const ggml_cg
 // Run the scheduler/allocator and planner on metadata only. Leaves the graph in Vulkan order;
 // restores its original tensor bindings. No Vulkan instance, compute dispatch, or tensor I/O.
 GGML_BACKEND_API bool ggml_vk_test_hc_norm_census(ggml_cgraph * graph, ggml_vk_hc_norm_census * counts);
+// The HC pair alias analysis on a chosen layout: placed[k] at offsets[k] bytes of one compute buffer. True when the
+// store at node `store` may omit writing `omitted` (one of the placed tensors).
+GGML_BACKEND_API bool ggml_vk_test_hc_private_store(const ggml_cgraph * graph, int store, const ggml_tensor * omitted,
+                                                    ggml_tensor * const * placed, const size_t * offsets, int n_placed);
+// The HC pair alias analysis's view of t: the node that defines it before any read (-1 if none), and its first read.
+GGML_BACKEND_API void ggml_vk_test_hc_pair_lifetime(const ggml_cgraph * graph, const ggml_tensor * t, int * defined, int * first_read);
 }

@@ -477,6 +477,7 @@ static constexpr uint32_t FA_FLAG_BIAS_COOP    = 65536; // coopmat1: the tile's 
 static constexpr uint32_t FA_FLAG_BIAS_FOLD    = 131072; // with BIAS_COOP: the tiles compute the table from its MUL_MAT inputs (bindings 8, 11)
 static constexpr uint32_t FA_FLAG_MR_GROUPS    = FA_SHARED_FLAG_MR_GROUPS; // multi-row: binding 7 lists the kept 4-key groups
 static constexpr uint32_t FA_FLAG_MR_VSTAGE    = FA_SHARED_FLAG_MR_VSTAGE; // multi-row groups: V rows staged per tile in LDS
+static constexpr uint32_t FA_FLAG_MR_LB        = 524288; // host only: the staged-V group-list route from its own module (MR_LB)
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -927,6 +928,7 @@ struct vk_device_struct {
     bool subgroup_size_control;
     uint32_t subgroup_min_size;
     uint32_t subgroup_max_size;
+    uint32_t max_compute_workgroup_subgroups {};
     bool subgroup_require_full_support;
 
     // TurboQuant / PolarQuant cooperative copy_to_quant pipelines run at
@@ -1214,6 +1216,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_masked_f32, pipeline_cross_entropy_loss_masked_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+    vk_pipeline pipeline_ple_tap;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     vk_pipeline pipeline_mul_mat_convrot_f32, pipeline_mul_mat_convrot_f16;
@@ -1280,6 +1283,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_cm1;
     // [size_idx][kda] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2];
+    vk_pipeline pipeline_gdn_gated_norm;
     // [size_idx][kda], as pipeline_gated_delta_net
     vk_pipeline pipeline_gated_delta_net_deferred[4][2];
     vk_pipeline pipeline_gdn_conv_deferred_f32;
@@ -1886,6 +1890,7 @@ struct ggml_backend_vk_context {
     bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     bool select_mask_enabled = true;
     bool fa_mr_vstage_enabled = true; // test switch: off makes the group-list kernel read the V^T scratch
+    bool fa_mr_lb_enabled = true;     // test switch: off runs the staged-V group-list route from the shared module
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     // weight buffers written asynchronously since the last synchronize; no BF16 copy is read from them before it
@@ -1954,6 +1959,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     vk_pipeline fused_select_mask;
+    bool fused_attn_gate_pack {};
     bool fused_hc_act {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
@@ -1968,6 +1974,10 @@ struct ggml_backend_vk_context {
     bool fused_l2_clip {};
     // GATED_DELTA_NET (or _DEFERRED) + CPY: the recurrent cache view the gdn writes its state to
     const ggml_tensor * fused_gdn_cache {};
+    const ggml_tensor * fused_gdn_z {};
+    const ggml_tensor * fused_gdn_gamma {};
+    const ggml_tensor * fused_gdn_output {};
+    float fused_gdn_eps {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     // direct GDN conv: concats matched in this graph (decided at the concat, consumed at its SSM_CONV)
     struct ssm_conv_direct_match {
@@ -2013,6 +2023,7 @@ struct ggml_backend_vk_context {
     std::vector<short_conv_dyn_match> short_conv_dyn_matches;
     int fused_short_conv_dyn {-1};  // current SCALE runs a dynamic-tap conv (index into short_conv_dyn_matches)
     bool fused_fwht_signed {};
+    bool fused_ple_tap {};
     // GLU whose result the next MUL_MAT writes as its B straight from the GLU inputs (GLU_MUL_MAT: q8_1, or f16 for XL)
     ggml_tensor * fused_glu_q8_1 {};
     bool fused_glu_matvec {};
@@ -2041,6 +2052,8 @@ struct ggml_backend_vk_context {
     } moe_gate_add;
     std::atomic<uint64_t> moe_gate_add_count {};
     std::atomic<uint64_t> fwht_fusion_count {};
+    std::atomic<uint64_t> ple_tap_count {};
+    std::atomic<uint64_t> ple_tap_add_count {};
     std::atomic<uint64_t> glu_mul_mat_fusion_count {};
     std::atomic<uint64_t> glu_matvec_fusion_count {};
     std::atomic<uint64_t> dense_q8_0_wmma_count {};
@@ -2055,6 +2068,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> hc_producer_q8_count {};
     std::atomic<uint64_t> hc_norm_f16_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
+    std::atomic<uint64_t> gdn_gated_norm_count {};
     std::atomic<uint64_t> gdn_wide_count {};
     std::atomic<uint64_t> control_mix_fusion_count {};
     std::atomic<uint64_t> depth_mix_fusion_count {};
@@ -2080,8 +2094,10 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_mr_bias_count {};
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> fa_mr_vstage_count {}; // group-list FA dispatches that stage V rows in LDS
+    std::atomic<uint64_t> fa_mr_lb_count {};     // staged-V group-list FA dispatches from the MR_LB module
     std::atomic<uint64_t> indexer_fast_count {};
     std::atomic<uint64_t> select_mask_count {};
+    std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> merged_gates_fusion_count {};

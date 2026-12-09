@@ -325,6 +325,34 @@ int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
 int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module);
 int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module);
 
+static bool check_gdn_norm_groups(ggml_tensor ** nodes, int n,
+        const std::vector<std::pair<ggml_tensor *, ggml_tensor *>> & deps, int width) {
+    constexpr int expected_layers = 30;
+    int groups = 0;
+    for (int i = 0; i < n; ++i) {
+        auto * core = nodes[i];
+        if (core->op != GGML_OP_GATED_DELTA_NET) { continue; }
+        if (i + 7 >= n || nodes[i + 2]->op != GGML_OP_CPY || nodes[i + 2]->src[0] != nodes[i + 1] ||
+            nodes[i + 1]->view_src != core || nodes[i + 3]->view_src != core || !unary(nodes[i + 4], GGML_UNARY_OP_SIGMOID) ||
+            nodes[i + 5]->op != GGML_OP_RMS_NORM || nodes[i + 5]->src[0] != nodes[i + 3] ||
+            nodes[i + 6]->src[0] != nodes[i + 5] || nodes[i + 7]->src[0] != nodes[i + 6] || nodes[i + 7]->src[1] != nodes[i + 4]) {
+            print_range("GDN not packed", nodes, i, std::min(i + 15, n - 1));
+            return false;
+        }
+        for (auto * t : { core->src[0], core->src[1], core->src[2], core->src[3], core->src[4], core->src[5],
+                          nodes[i + 2]->src[1], nodes[i + 4]->src[0], nodes[i + 6]->src[1] }) {
+            auto pin = std::make_pair(t->view_src ? t->view_src : t, nodes[i + 7]);
+            if (std::find(deps.begin(), deps.end(), pin) == deps.end()) {
+                std::fprintf(stderr, "GDN: '%s' not pinned until gated output\n", t->name);
+                return false;
+            }
+        }
+        ++groups;
+    }
+    std::fprintf(stderr, "N=%d packed GDN groups with allocation dependencies: %d/%d\n", width, groups, expected_layers);
+    return groups == expected_layers;
+}
+
 int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module) {
 #ifdef GGML_BACKEND_DL
     dl_handle_ptr handle { dl_load_library(module) };
@@ -357,6 +385,9 @@ int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width,
         params.user_data = &actual;
         current(graph, hc_act, &params);
         GGML_ASSERT(n == ggml_graph_n_nodes(graph));
+        if (strcmp(fixture, "prefill") == 0) {
+            ok &= check_gdn_norm_groups(nodes, n, actual, width);
+        }
         const auto permutation = std::mismatch(ref.begin(), ref.end(), nodes);
         const auto callbacks = std::mismatch(expected.begin(), expected.end(), actual.begin(), actual.end());
         const bool same_order = permutation.first == ref.end();
@@ -430,9 +461,10 @@ static bool check_indexer_shape(const ggml_tensor * score, int n, bool expect_fa
     return pass;
 }
 
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module);
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, const char * module);
 
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module) {
+// the last QSA layer attends for the n_out output rows only, the other layers for all n; one row is never on the fast shape
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, const char * module) {
 #ifdef GGML_BACKEND_DL
     dl_handle_ptr handle { dl_load_library(module) };
     if (!handle) {
@@ -476,7 +508,8 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, co
             std::fprintf(stderr, "N=%d %s: expected plain LIGHTNING_INDEXER -> TOP_K -> TOP_K_MASK\n", n, ggml_get_name(node));
             return 1;
         }
-        shapes_ok &= check_indexer_shape(score, n, expect_fast, masks == 0, shape);
+        const bool last = masks == layers - 1;
+        shapes_ok &= check_indexer_shape(score, last ? n_out : n, expect_fast && !last, masks == 0 || last, shape);
         ++masks;
         bool profitable = false;
         if (i > 0 && select_mask(graph, i - 1, &profitable)) {
@@ -486,7 +519,7 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, co
             print_range("unmatched TOP_K_MASK after Vulkan ordering", ggml_graph_nodes(graph), std::max(0, i - 2), i);
         }
     }
-    const int expected_by_size = n >= 512 ? layers : 0;
+    const int expected_by_size = (n >= 512 ? layers - 1 : 0) + (n_out >= 512 ? 1 : 0);
     const bool pass = shapes_ok && indexers == layers && masks == layers && matched == layers && enabled_by_size == expected_by_size;
     std::printf("N=%d indexers=%d masks=%d select-mask pairs=%d/%d enabled by size=%d/%d: %s\n",
                 n, indexers, masks, matched, layers, enabled_by_size, expected_by_size, pass ? "PASS" : "FAIL");

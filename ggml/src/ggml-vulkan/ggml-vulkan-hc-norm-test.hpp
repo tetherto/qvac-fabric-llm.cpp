@@ -11,6 +11,23 @@ static ggml_backend_buffer_t ggml_vk_hc_layout_buffer(ggml_backend_buffer_type_t
     return ggml_backend_buffer_init(buft, iface, storage, bytes);
 }
 
+// A buffer type over the layout-only buffers: the device's sizing and alignment rules, no memory.
+struct vk_hc_layout_buft {
+    ggml_backend_vk_buffer_type_context type;
+    ggml_backend_buffer_type buft {};
+
+    explicit vk_hc_layout_buft(const vk_device & device) : type{ "HC layout only", device } {
+        buft.context = &type;
+        buft.iface.get_name = ggml_backend_vk_buffer_type_name;
+        buft.iface.alloc_buffer = ggml_vk_hc_layout_buffer;
+        buft.iface.get_alignment = ggml_backend_vk_buffer_type_get_alignment;
+        buft.iface.get_max_size = ggml_backend_vk_buffer_type_get_max_size;
+        buft.iface.get_alloc_size = ggml_backend_vk_buffer_type_get_alloc_size;
+    }
+    vk_hc_layout_buft(const vk_hc_layout_buft &) = delete;
+    vk_hc_layout_buft & operator=(const vk_hc_layout_buft &) = delete;
+};
+
 static void ggml_vk_configure_hc_layout_device(vk_device_struct & dev) {
     const auto pipe = dev.pipeline_q8_0_wmma_hc_pre; // capability marker from the cover device
     dev.driver_id = vk::DriverId::eMesaRadv;
@@ -348,6 +365,45 @@ static void ggml_vk_hc_count_plans(ggml_backend_vk_context * ctx, ggml_cgraph * 
     }
 }
 
+static size_t ggml_vk_hc_layout_bytes(ggml_tensor * const * placed, const size_t * offsets, int n_placed) {
+    size_t bytes = 0;
+    for (int k = 0; k < n_placed; ++k) { bytes = std::max(bytes, offsets[k] + ggml_nbytes(placed[k])); }
+    return bytes;
+}
+
+static void ggml_vk_hc_layout_bind(ggml_tensor * const * placed, const size_t * offsets, int n_placed, ggml_backend_buffer_t buffer) {
+    auto * base = buffer ? static_cast<char *>(ggml_backend_buffer_get_base(buffer)) : nullptr;
+    for (int k = 0; k < n_placed; ++k) {
+        placed[k]->buffer = buffer;
+        placed[k]->data = base ? base + offsets[k] : nullptr;
+    }
+}
+
+bool ggml_vk_test_hc_private_store(const ggml_cgraph * graph, int store, const ggml_tensor * omitted,
+        ggml_tensor * const * placed, const size_t * offsets, int n_placed) {
+    return with_cover_test_device([&](const ggml_vk_cover_test_device & d) {
+        auto * ctx = static_cast<ggml_backend_vk_context *>(d.backend->context);
+        vk_hc_layout_buft layout(ctx->device);
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> arena(
+                ggml_vk_hc_layout_buffer(&layout.buft, ggml_vk_hc_layout_bytes(placed, offsets, n_placed)), ggml_backend_buffer_free);
+        ggml_backend_buffer_set_usage(arena.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        ggml_vk_hc_layout_bind(placed, offsets, n_placed, arena.get());
+        GGML_ASSERT(omitted->buffer == arena.get());
+        vk_hc_pair_alias_index aliases;
+        const bool ok = aliases.private_store(ctx, graph, store, omitted, ggml_vk_tensor_range(ctx, omitted));
+        ggml_vk_hc_layout_bind(placed, offsets, n_placed, nullptr);
+        return ok;
+    });
+}
+
+void ggml_vk_test_hc_pair_lifetime(const ggml_cgraph * graph, const ggml_tensor * t, int * defined, int * first_read) {
+    const auto life = ggml_vk_hc_pair_lifetimes(graph);
+    const auto it = life.find(t);
+    const auto use = it == life.end() ? vk_hc_pair_lifetime{} : it->second;
+    *defined = use.first_read < 0 || use.defined < use.first_read ? use.defined : -1;
+    *first_read = use.first_read;
+}
+
 bool ggml_vk_test_hc_norm_census(ggml_cgraph * graph, ggml_vk_hc_norm_census * counts) {
     *counts = {};
     if (!ggml_vk_hc_norm_enabled() || !ggml_vk_hc_producer_enabled()) {
@@ -358,14 +414,8 @@ bool ggml_vk_test_hc_norm_census(ggml_cgraph * graph, ggml_vk_hc_norm_census * c
         auto * ctx = static_cast<ggml_backend_vk_context *>(d.backend->context);
         ggml_vk_configure_hc_layout_device(*ctx->device);
         ggml_vk_hc_layout_bindings(ctx->device, 13);
-        ggml_backend_vk_buffer_type_context type { "HC layout only", ctx->device };
-        ggml_backend_buffer_type buft {};
-        buft.context = &type;
-        buft.iface.get_name = ggml_backend_vk_buffer_type_name;
-        buft.iface.alloc_buffer = ggml_vk_hc_layout_buffer;
-        buft.iface.get_alignment = ggml_backend_vk_buffer_type_get_alignment;
-        buft.iface.get_max_size = ggml_backend_vk_buffer_type_get_max_size;
-        buft.iface.get_alloc_size = ggml_backend_vk_buffer_type_get_alloc_size;
+        vk_hc_layout_buft layout(ctx->device);
+        auto & buft = layout.buft;
 
         // Exactly one placement domain (the last device in a scheduler must report CPU).
         // Only graph_optimize is implemented: there is no graph_compute or memory transfer.

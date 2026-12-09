@@ -448,9 +448,18 @@ void main() {
         uvec4 vrow[VPT / 8];
         if (MR_VSTAGE) {
             const uint32_t vg = tile_g[st_key / GK];
+#ifdef MR_LB
+            // a padding key reads row 0 and is zeroed where it is staged: zeroing the loaded registers here waits for the
+            // loads before the K loads issue
+            const uint32_t vkey = vg == MR_NO_KEY ? 0u : vg + st_key % GK;
+            [[unroll]] for (uint32_t u = 0; u < VPT / 8; ++u) {
+                vrow[u] = data_vu4[(v_offset + vkey * v_stride + st_dim0) / 8 + u];
+            }
+#else
             [[unroll]] for (uint32_t u = 0; u < VPT / 8; ++u) {
                 vrow[u] = vg == MR_NO_KEY ? uvec4(0) : data_vu4[(v_offset + (vg + st_key % GK) * v_stride + st_dim0) / 8 + u];
             }
+#endif
         }
         // MR_BIAS: the next tile's bins and mask, posted as bounds at the end of this tile's softmax
         ivec4 nsm_bv = ivec4(0);
@@ -512,9 +521,16 @@ void main() {
             // pair of one dim as a dword (the even lane the even dims, the odd lane the odd dims).
             if (MR_VSTAGE) {
                 const bool odd = (st_key & 1u) != 0u;
+#ifdef MR_LB
+                const bool v_pad = tile_g[st_key / GK] == MR_NO_KEY;
+#endif
                 [[unroll]] for (uint32_t u = 0; u < VPT / 8; ++u) {
                     [[unroll]] for (uint32_t w = 0; w < 4; ++w) {
+#ifdef MR_LB
+                        const uint32_t own = v_pad ? 0u : vrow[u][w];
+#else
                         const uint32_t own = vrow[u][w];
+#endif
                         const uint32_t partner = subgroupShuffleXor(own, 1);
                         const uint32_t pair = odd ? (partner >> 16) | (own & 0xFFFF0000u) : (own & 0xFFFFu) | (partner << 16);
                         const uint32_t dim = st_dim0 + u * 8 + 2 * w + (odd ? 1u : 0u);
@@ -532,6 +548,10 @@ void main() {
                 if (LOGIT_SOFTCAP) {
                     s = p.logit_softcap * tanh(s);
                 }
+#ifdef MR_LB
+                // the score path's mask values, which the visibility bits reuse instead of reading them again
+                vec4 m_vis = vec4(0.0);
+#endif
                 if (MR_BIAS) {
                     // padding rows past N take no bias, as in the cm1 kernel
                     vec4 m = vec4(sm_mv);
@@ -544,6 +564,9 @@ void main() {
                 } else if (read_mask && m_row_ok) {
                     const uint32_t mo = MR_GROUPS ? m_row_off + tile_g[sm_seg] : m_row_off + key0 + sm_seg * 4;
                     const vec4 m = sm_pad ? vec4(MR_NEG_INF) : vec4(data_m[mo], data_m[mo + 1], data_m[mo + 2], data_m[mo + 3]);
+#ifdef MR_LB
+                    m_vis = m;
+#endif
                     // a masked key scores -inf outright, so non-finite K data cannot turn it into NaN
                     s = mix(s + slope * m, vec4(uintBitsToFloat(0xFF800000)), lessThanEqual(m, vec4(FA_MASK_DEAD)));
                 }
@@ -553,8 +576,13 @@ void main() {
                     uint32_t bits = 0u;
                     if (sm_tok < N) {
                         [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+#ifdef MR_LB
+                            // only read when m_row_ok, where the score path loaded it
+                            const float mk = MR_BIAS ? float(sm_mv[k]) : m_vis[k];
+#else
                             const float mk = MR_BIAS ? float(sm_mv[k]) : sm_pad ? MR_NEG_INF :
                                              float(data_m[(MR_GROUPS ? m_row_off + tile_g[sm_seg] : m_row_off + key0 + sm_seg * 4) + k]);
+#endif
                             const bool vis = !m_row_ok || mk > FA_MASK_DEAD;
                             bits |= vis ? 1u << (sm_seg * 4 + k) : 0u;
                         }

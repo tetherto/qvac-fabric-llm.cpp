@@ -90,8 +90,7 @@ static vk_subbuffer ggml_vk_hc_pair_range(const ggml_backend_vk_context * ctx, c
 }
 
 struct vk_hc_pair_lifetime {
-    int defined = -1, first_read = -1, last_read = -1, outside_uses = 0;
-    bool leaf = false;
+    int defined = -1, first_read = -1, last_read = -1;
 };
 using vk_hc_pair_lifetimes = std::unordered_map<const ggml_tensor *, vk_hc_pair_lifetime>;
 
@@ -100,9 +99,8 @@ static vk_hc_pair_lifetimes ggml_vk_hc_pair_lifetimes(const ggml_cgraph * g) {
     const auto & parent = g->visited_hash_set;
     life.reserve(g->n_nodes + g->n_leafs);
     for (size_t k = 0; k < parent.size; ++k) {
-        if (ggml_bitset_get(parent.used, k)) { life[parent.keys[k]].outside_uses = g->use_counts[k]; }
+        if (ggml_bitset_get(parent.used, k)) { life.try_emplace(parent.keys[k]); }
     }
-    for (int k = 0; k < g->n_leafs; ++k) { life[g->leafs[k]].leaf = true; }
     for (int j = 0; j < g->n_nodes; ++j) {
         auto * t = g->nodes[j];
         auto & dst = life[t];
@@ -112,9 +110,10 @@ static vk_hc_pair_lifetimes ggml_vk_hc_pair_lifetimes(const ggml_cgraph * g) {
         for (const auto * src : t->src) {
             if (!src) { continue; }
             auto & use = life[src];
+            // ggml_cast lists its own result as a source: that is the node's write, not a read before it
+            if (src == t) { continue; }
             if (use.first_read < 0) { use.first_read = j; }
             use.last_read = j;
-            --use.outside_uses;
         }
     }
     return life;
@@ -126,7 +125,6 @@ struct vk_hc_pair_alias_index {
         const ggml_tensor * tensor;
         uint64_t begin, end, max_end;
         int owner_defined, last_read;
-        bool outside, input;
     };
     std::unordered_map<const vk_buffer_struct *, std::vector<observer>> buffers;
 
@@ -139,9 +137,8 @@ struct vk_hc_pair_alias_index {
             const auto & use = entry.second;
             const auto owner = t->view_src ? life.find(t->view_src) : life.end();
             const int produced = !t->view_src ? use.defined : owner != life.end() ? owner->second.defined : -1;
-            const int defined = produced < use.first_read ? produced : -1;
-            buffers[r.buffer.get()].push_back({t, r.offset, r.offset + r.size, 0, defined, use.last_read,
-                    use.outside_uses != 0, use.leaf || t->op == GGML_OP_NONE || bool(t->flags & GGML_TENSOR_FLAG_INPUT)});
+            const int defined = use.first_read < 0 || produced < use.first_read ? produced : -1;
+            buffers[r.buffer.get()].push_back({t, r.offset, r.offset + r.size, 0, defined, use.last_read});
         }
         for (auto & bucket : buffers) {
             auto & ranges = bucket.second;
@@ -151,8 +148,10 @@ struct vk_hc_pair_alias_index {
         }
     }
 
+    // gallocr gives overlapping arena tensors disjoint lifetimes. The store may go when each tensor over its range is
+    // last read before it and never by the host, or is defined after it before any read.
     bool private_store(const ggml_backend_vk_context * ctx, const ggml_cgraph * g, int store,
-            const ggml_tensor * omitted, const vk_subbuffer & range, bool baseline_elided = false) {
+            const ggml_tensor * omitted, const vk_subbuffer & range) {
         if (omitted->view_src || (omitted->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT))) { return false; }
         if (buffers.empty()) { build(ctx, g); }
         const auto bucket = buffers.find(range.buffer.get());
@@ -164,12 +163,12 @@ struct vk_hc_pair_alias_index {
         for (; it != ranges.end() && it->begin < range.offset + range.size; ++it) {
             const auto * t = it->tensor;
             if (it->end <= range.offset || t == omitted) { continue; }
-            if (!arena || it->outside || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) { return false; }
-            if (it->input && !(baseline_elided && it->last_read >= 0 && it->last_read < store)) { return false; }
-            // Allocator reuse credits reads of their own newly defined root, never a presumed full physical overwrite.
             const auto * root = t->view_src ? t->view_src : t;
-            if (it->last_read >= store &&
-                    (root == omitted || it->owner_defined <= store || root->buffer != omitted->buffer)) { return false; }
+            const bool host_reads = ((t->flags | root->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0;
+            const bool retired = it->last_read < store && !host_reads;
+            // Allocator reuse credits reads of their own newly defined root, never a presumed full physical overwrite.
+            const bool redefined = it->owner_defined > store && root != omitted && root->buffer == omitted->buffer;
+            if (!arena || !(retired || redefined)) { return false; }
         }
         return true;
     }
@@ -290,12 +289,7 @@ static bool ggml_vk_can_fold_shared(const ggml_backend_vk_context * ctx, const g
     const auto * sig = g->nodes[i], * row = m.shared->src[0];
     if (!ggml_vk_hc_pair_binding_ok(ctx, sig) || !row->buffer || !sig->src[0]->buffer ||
         ggml_vk_fusion_reads_overlap(ctx, sig, {row, sig->src[0], m.shared})) { return false; }
-    // A retired arena input can share sigmoid scratch: SIGMOID_MUL already omits this store in the off arm.
-    const bool elementwise[] = {true, true};
-    const bool baseline_elided = ggml_backend_buffer_is_vk(sig->buffer) && ggml_backend_buffer_is_vk(m.shared->buffer) &&
-            ggml_backend_buffer_is_vk(row->buffer) && ggml_backend_buffer_is_vk(sig->src[0]->buffer) &&
-            ggml_vk_can_fuse_unary_mul_pair(g, i) && !ggml_vk_fusion_overwrites(g->nodes + i, 2, elementwise, m.shared);
-    if (!aliases.private_store(ctx, g, i, sig, ggml_vk_tensor_range(ctx, sig), baseline_elided)) { return false; }
+    if (!aliases.private_store(ctx, g, i, sig, ggml_vk_tensor_range(ctx, sig))) { return false; }
     return ggml_vk_hc_pair_allocated(ctx, g, i, i + 2, writer, m,
         std::array<const ggml_tensor *, 2>{row, sig->src[0]}, m.shared, false, aliases);
 }

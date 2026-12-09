@@ -322,6 +322,8 @@ llama_test(test-llama-archs NAME test-glm5-invalid-metadata ARGS --glm5-invalid-
 llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
 llama_test(test-llama-archs NAME test-qsa-indexer-skip ARGS --qsa-indexer-skip --seed 1)
 set_tests_properties(test-qsa-indexer-skip PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
+llama_test(test-llama-archs NAME test-qsa-output-rows ARGS --qsa-output-rows --seed 1)
+set_tests_properties(test-qsa-output-rows PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1")
 llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
 llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min)
 llama_test(test-llama-archs NAME test-layer-inp-read-event ARGS --layer-inp-read-event)
@@ -666,6 +668,9 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_VULKAN)
+    llama_test(test-backend-ops NAME test-vk-glue-fusions LABEL vulkan-strix
+        ARGS -b Vulkan0 -o ATTN_GATE_PACK,PLE_TAP)
+    set_tests_properties(test-vk-glue-fusions PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     # the loop controller cases with every BF16 weight copy failing to allocate: the F32 weights must still serve.
     # No -b: test-backend-ops fails on a missing device, and a runner without a Vulkan device only skips the CPU
     llama_test(test-backend-ops NAME test-vk-bf16-copy-fail ARGS -o LOOP_CTRL)
@@ -770,11 +775,12 @@ if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
         llama_test(test-llama-archs NAME test-vk-qwen4-hc-gemm ARGS --vk-qwen4-hc-gemm $<TARGET_FILE:ggml-vulkan>)
         llama_test(test-llama-archs NAME test-vk-qwen4-order-identity ARGS --vk-qwen4-order-identity $<TARGET_FILE:ggml-vulkan>)
         llama_test(test-llama-archs NAME test-vk-qwen4-output-deps ARGS --vk-qwen4-output-deps $<TARGET_FILE:ggml-vulkan>)
+        llama_test(test-llama-archs NAME test-vk-qwen4-width-order ARGS --vk-qwen4-width-order $<TARGET_FILE:ggml-vulkan>)
         llama_test(test-dflash-loader NAME test-vk-dflash2-order-identity ARGS --vk-dflash2-order-identity $<TARGET_FILE:ggml-vulkan>)
         # Both DFlash2 cases use the loader fixture's temporary GGUF in the working directory.
         set_property(TEST test-dflash-loader test-vk-dflash2-order-identity PROPERTY RESOURCE_LOCK dflash_loader_gguf)
         set_property(TEST test-vk-qwen4-order test-vk-qwen4-indexer test-vk-qwen4-hc-gemm
-            test-vk-qwen4-order-identity test-vk-qwen4-output-deps test-vk-dflash2-order-identity
+            test-vk-qwen4-order-identity test-vk-qwen4-output-deps test-vk-qwen4-width-order test-vk-dflash2-order-identity
             PROPERTY ENVIRONMENT GGML_DISABLE_VULKAN=1 GGML_DISABLE_CUDA=1)
     endif()
 endif()
