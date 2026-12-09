@@ -19939,6 +19939,9 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     // The list kernel stages V rows unless the case switches that off. A replay on the other V route over the same
     // inputs must give the same output bytes.
     std::string check_outputs(ggml_backend_t backend) override {
+        if (layout == v_layout::cache && !supports_with_placeholder_data(backend)) {
+            return "support changed when K/V carry placeholder data pointers";
+        }
         // Query from an aligned case so a too-strict rejection cannot silently skip the shifted cases on capable devices.
         const auto vk_alignment = backend_proc<size_t (*)(ggml_backend_t)>(backend, "ggml_backend_vk_binding_alignment");
         if (vk_alignment && type_KV == GGML_TYPE_F16 && layout == v_layout::cache && !holes && lists && vstage) {
@@ -19977,6 +19980,24 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
             return "the V^T and staged V routes differ in output bytes";
         }
         return vstage ? check_lb_replay(backend, first) : std::string();
+    }
+
+    // a size-only measurement marks preallocated tensors with a placeholder data pointer; support must not change
+    bool supports_with_placeholder_data(ggml_backend_t backend) const {
+        char * const placeholder = (char *) (uintptr_t) 1;
+        ggml_tensor bases[2];
+        ggml_tensor views[2];
+        ggml_tensor probe = *out_node;
+        for (int i = 0; i < 2; ++i) {
+            const ggml_tensor * view = out_node->src[1 + i];
+            bases[i] = *view->view_src;
+            bases[i].data = placeholder;
+            views[i] = *view;
+            views[i].view_src = &bases[i];
+            views[i].data = placeholder + view->view_offs;
+            probe.src[1 + i] = &views[i];
+        }
+        return ggml_backend_supports_op(backend, &probe) == ggml_backend_supports_op(backend, out_node);
     }
 
     // copies of the node and of its K or V view, the view moved by shifted_v_bytes: supported exactly when bindable

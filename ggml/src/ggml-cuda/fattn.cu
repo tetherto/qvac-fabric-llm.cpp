@@ -811,16 +811,16 @@ static best_fattn_kernel ggml_cuda_choose_fattn_kernel(const int device, const g
     return BEST_FATTN_KERNEL_TILE;
 }
 
+// Buffers and their tensors start aligned to more than a vector load, so only a view's offset and the strides can
+// misalign a row. Data pointers are not read: a size-only measurement may hold placeholders there.
 static bool ggml_cuda_fattn_rows_aligned(const ggml_tensor * t, size_t alignment) {
-    // Before allocation the view offset is relative to the aligned CUDA buffer.
-    uintptr_t address = t->data ? (uintptr_t) t->data :
-        (t->view_src ? (uintptr_t) t->view_src->data : 0) + t->view_offs;
+    size_t bits = t->view_offs;
     for (int i = 1; i < GGML_MAX_DIMS; ++i) {
         if (t->ne[i] > 1) {
-            address |= t->nb[i];
+            bits |= t->nb[i];
         }
     }
-    return (address & (alignment - 1)) == 0;
+    return (bits & (alignment - 1)) == 0;
 }
 
 // true if the kernel's in-place loads of K and V rows are aligned; f16 rows are read with kv_bytes loads
