@@ -587,11 +587,12 @@ qwen35              ,0   ,decode  ,CONCAT+CPY+SSM_CONV+UNARY+RMS_NORM+SCALE+RMS_
 qwen35              ,0   ,prefill ,GATED_DELTA_NET+CPY         ,      1
 qwen35              ,0   ,prefill ,MUL_MAT+ADD                 ,      3
 qwen35              ,0   ,decode  ,MUL_MAT+MUL_MAT+GLU         ,      2
-qwen35              ,0   ,any     ,RMS_NORM+MUL                ,      8
+qwen35              ,0   ,any     ,RMS_NORM+MUL                ,      7
+qwen35              ,0   ,any     ,RMS_NORM+MUL+UNARY+MUL      ,      1
 qwen35              ,0   ,prefill ,RMS_NORM+SCALE              ,      2
 qwen35              ,0   ,prefill ,SSM_CONV+UNARY              ,      1
-qwen35              ,0   ,prefill ,UNARY+MUL                   ,      3
-qwen35              ,0   ,decode  ,UNARY+MUL                   ,      2
+qwen35              ,0   ,prefill ,UNARY+MUL                   ,      2
+qwen35              ,0   ,decode  ,UNARY+MUL                   ,      1
 qwen35moe           ,1   ,any     ,ADD+ADD                     ,      2
 qwen35moe           ,1   ,decode  ,ADD+UNARY+MUL+UNARY+GATED_DELTA_NET+CPY,      1
 qwen35moe           ,1   ,decode  ,CONCAT+CPY+SSM_CONV+UNARY+RMS_NORM+SCALE+RMS_NORM+SCALE,      1

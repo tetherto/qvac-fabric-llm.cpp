@@ -8947,6 +8947,17 @@ struct test_qwen35_elementwise : public test_case {
                     out = ggml_add(ctx, out, ggml_view_2d(ctx, h, m, n_t, h->nb[1], 0));
                 }
             } break;
+            case 9: {
+                // gated output norm with the gate viewed out of a merged qkvz projection (upstream #32102): the gate
+                // rows are strided by the projection row and start past the qkv columns
+                const int64_t hd = 64, nh = ne0 / hd, n_qkv = 3 * ne0;
+                ggml_tensor * o    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, n_t);
+                ggml_tensor * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_qkv + ne0, n_t);
+                ggml_tensor * w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd);
+                ggml_tensor * z    = ggml_view_4d(ctx, qkvz, hd, nh, n_t, 1, ggml_row_size(qkvz->type, hd), qkvz->nb[1],
+                        qkvz->nb[1] * n_t, ggml_row_size(qkvz->type, n_qkv));
+                out = ggml_reshape_2d(ctx, ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, o, 1e-6f), w), ggml_silu(ctx, z)), ne0, n_t);
+            } break;
             case 8: {
                 // a copy to F16/BF16 read back in the same kernel: out is exactly the rounding error of x
                 ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, n_t);
@@ -24654,6 +24665,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen35_elementwise(1, 512, n_t, 2));
         test_cases.emplace_back(new test_qwen35_elementwise(2, 48, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(3, 384, n_t));
+        test_cases.emplace_back(new test_qwen35_elementwise(9, 384, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(4, 384, n_t));
         test_cases.emplace_back(new test_qwen35_elementwise(5, 200, n_t, 3, GGML_TYPE_F16));
         test_cases.emplace_back(new test_qwen35_elementwise(5, 200, n_t, 3, GGML_TYPE_BF16));

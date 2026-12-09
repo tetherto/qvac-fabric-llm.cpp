@@ -1026,7 +1026,7 @@ static bool ggml_metal_fusion_check_rms_norm_gate(
         return false;
     }
 
-    // a RESHAPE of the gate is a view of an outside tensor, so only the non-empty nodes are checked for consumers
+    // a RESHAPE or VIEW of the gate views an outside tensor, so only the non-empty nodes are checked for consumers
     const int outputs[1] = { node_idxs[idx + 3] };
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), outputs, 1)) {
         return false;
@@ -2092,6 +2092,8 @@ static const std::vector<ggml_op> ops_rms_norm_scale   = { GGML_OP_RMS_NORM, GGM
 static const std::vector<ggml_op> ops_rms_norm_gate    = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
 // the UNARY reads the gate through a RESHAPE that the graph places right before it
 static const std::vector<ggml_op> ops_rms_norm_rs_gate = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+// or through a VIEW: Qwen3.5 views the gate out of its projection (strided when the projection is the merged qkvz)
+static const std::vector<ggml_op> ops_rms_norm_vw_gate = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 
 static const std::vector<ggml_op> ops_l2_clip       = { GGML_OP_L2_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_l2_clip_f     = { GGML_OP_L2_NORM, GGML_OP_SCALE, GGML_OP_MUL };
@@ -2721,6 +2723,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_L2_CLIP,      ops_mul_l2_clip_f,    {}, false, ggml_metal_fusion_check_l2_clip },
     { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_gate,    {}, true,  ggml_metal_fusion_check_rms_norm_gate },
     { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_rs_gate, {}, true,  ggml_metal_fusion_check_rms_norm_gate },
+    { GGML_METAL_FUSION_RMS_NORM_GATE, ops_rms_norm_vw_gate, {}, true,  ggml_metal_fusion_check_rms_norm_gate },
 
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_2, {}, false, ggml_metal_fusion_check_add_chain },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_3, {}, false, ggml_metal_fusion_check_add_chain },
