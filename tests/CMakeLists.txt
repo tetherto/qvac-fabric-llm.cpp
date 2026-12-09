@@ -706,6 +706,13 @@ endif()
 
 # graph_optimize's pattern cover, checked on a test device; the entry point exists only in GGML_VULKAN_TEST_HOOKS builds
 if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
+    foreach(backend IN ITEMS CPU Vulkan0)
+        llama_test_cmd(${CMAKE_COMMAND} NAME test-vk-hc-defer-arms-${backend} LABEL vulkan-strix
+            ARGS -DTEST_EXE=$<TARGET_FILE:test-backend-ops> -DBACKEND=${backend}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/test-hc-defer-arms.cmake)
+        set_tests_properties(test-vk-hc-defer-arms-${backend} PROPERTIES RUN_SERIAL TRUE)
+    endforeach()
+    set_tests_properties(test-vk-hc-defer-arms-Vulkan0 PROPERTIES SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
     if (TARGET ggml-cpu) # the scheduler requires a CPU backend last
         llama_build_and_test(test-vk-submit-sizing.cpp LINK ggml LABEL vulkan)
         if (GGML_BACKEND_DL)
@@ -762,11 +769,13 @@ if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
         llama_test(test-llama-archs NAME test-vk-qwen4-indexer ARGS --vk-qwen4-indexer $<TARGET_FILE:ggml-vulkan>)
         llama_test(test-llama-archs NAME test-vk-qwen4-hc-gemm ARGS --vk-qwen4-hc-gemm $<TARGET_FILE:ggml-vulkan>)
         llama_test(test-llama-archs NAME test-vk-qwen4-order-identity ARGS --vk-qwen4-order-identity $<TARGET_FILE:ggml-vulkan>)
+        llama_test(test-llama-archs NAME test-vk-qwen4-output-deps ARGS --vk-qwen4-output-deps $<TARGET_FILE:ggml-vulkan>)
         llama_test(test-dflash-loader NAME test-vk-dflash2-order-identity ARGS --vk-dflash2-order-identity $<TARGET_FILE:ggml-vulkan>)
         # Both DFlash2 cases use the loader fixture's temporary GGUF in the working directory.
         set_property(TEST test-dflash-loader test-vk-dflash2-order-identity PROPERTY RESOURCE_LOCK dflash_loader_gguf)
         set_property(TEST test-vk-qwen4-order test-vk-qwen4-indexer test-vk-qwen4-hc-gemm
-            test-vk-qwen4-order-identity test-vk-dflash2-order-identity PROPERTY ENVIRONMENT GGML_DISABLE_VULKAN=1 GGML_DISABLE_CUDA=1)
+            test-vk-qwen4-order-identity test-vk-qwen4-output-deps test-vk-dflash2-order-identity
+            PROPERTY ENVIRONMENT GGML_DISABLE_VULKAN=1 GGML_DISABLE_CUDA=1)
     endif()
 endif()
 
@@ -786,6 +795,8 @@ target_include_directories(test-backend-buffer-size PRIVATE ${PROJECT_SOURCE_DIR
 
 llama_build_and_test(test-vulkan-buffer-capacity.cpp LINK ggml)
 target_include_directories(test-vulkan-buffer-capacity PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build_and_test(test-vulkan-tensor-alignment.cpp LINK ggml)
+set_tests_properties(test-vulkan-tensor-alignment PROPERTIES SKIP_RETURN_CODE 77)
 llama_build_and_test(test-vulkan-irq-keeper.cpp LINK ggml)
 target_include_directories(test-vulkan-irq-keeper PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)

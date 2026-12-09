@@ -823,6 +823,19 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
     }
 }
 
+// The unfused modules retain their original defines and their binding layouts.
+static void moe_hc_shaders(const std::string & name, const std::map<std::string, std::string> & defs) {
+    string_to_spv(name, "moe_hc_combine.comp", defs);
+    for (bool defer : {false, true}) {
+        for (bool gate : {false, true}) {
+            if (defer || gate) {
+                string_to_spv(name + (defer ? "_defer" : "") + (gate ? "_gate" : ""), "moe_hc_combine.comp",
+                              merge_maps(defs, {{"DEFER_POST", defer ? "1" : "0"}, {"SHARED_GATE", gate ? "1" : "0"}}));
+            }
+        }
+    }
+}
+
 void process_shaders() {
     // matmul
     for (const MatMulIdType& matmul_id_type : {MatMulIdType::NONE, MatMulIdType::DEFAULT, MatMulIdType::SUBGROUP}) {
@@ -863,9 +876,13 @@ void process_shaders() {
         string_to_spv("hc_producer_post" + suffix, "hc_producer.comp", {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "1"}});
         string_to_spv("hc_producer_rms" + suffix + "_norm_f16",  "hc_producer.comp", {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "0"}, {"NORM_F16", "1"}});
         string_to_spv("hc_producer_post" + suffix + "_norm_f16", "hc_producer.comp", {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "1"}, {"NORM_F16", "1"}});
+        for (bool half : {false, true}) {
+            string_to_spv("hc_producer_post_defer" + suffix + (half ? "_norm_f16" : ""), "hc_producer.comp",
+                          {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "1"}, {"DEFER_POST", "1"}, {"NORM_F16", half ? "1" : "0"}});
+        }
     }
-    string_to_spv("moe_hc_combine_norm_q8", "moe_hc_combine.comp", {{"NORMALIZE", "1"}, {"HC_PRODUCER_Q8", "1"}});
-    string_to_spv("moe_hc_combine_norm_q8_norm_f16", "moe_hc_combine.comp", {{"NORMALIZE", "1"}, {"HC_PRODUCER_Q8", "1"}, {"NORM_F16", "1"}});
+    moe_hc_shaders("moe_hc_combine_norm_q8", {{"NORMALIZE", "1"}, {"HC_PRODUCER_Q8", "1"}});
+    moe_hc_shaders("moe_hc_combine_norm_q8_norm_f16", {{"NORMALIZE", "1"}, {"HC_PRODUCER_Q8", "1"}, {"NORM_F16", "1"}});
     string_to_spv("hc_down32",     "hc_down.comp", {{"HC_DOWN_BM", "32"}}, true, true);
     string_to_spv("hc_down64",     "hc_down.comp", {{"HC_DOWN_BM", "64"}}, true, true);
     string_to_spv("hc_down_edge",  "hc_down_edge.comp", {});
@@ -1093,7 +1110,7 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
-        if (tname == "q8_0" || tname == "q5_k" || tname == "q6_k") {
+        if (tname == "q8_0" || tname == "q5_k") {
             const bool id = tname != "q8_0";
             const std::string name = (id ? "mul_mat_vec_id_" : "mul_mat_vec_") + tname + "_f32_f32_swiglu";
             auto defs = merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"},
@@ -1217,6 +1234,8 @@ void process_shaders() {
         string_to_spv("rms_norm_f32" + suffix, "rms_norm.comp", rms_dict);
         string_to_spv("rms_norm_mul_add_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
         string_to_spv("rms_norm_hc_post_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_HC_POST_FUSION", "1"}}));
+        string_to_spv("rms_norm_hc_post_defer_f32" + suffix, "rms_norm.comp",
+                      merge_maps(rms_dict, {{"RMS_NORM_HC_POST_FUSION", "1"}, {"DEFER_POST", "1"}}));
         string_to_spv("rms_norm_set_rows_f32_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_SET_ROWS_FUSION", "1"}}));
         string_to_spv("rms_norm_set_rows_f32_f16" + suffix, "rms_norm.comp", merge_maps({{"D_TYPE", "float16_t"}, {"RMS_NORM_SET_ROWS_FUSION", "1"}}, rms_dict)); // keep rms_dict last so 'merge_maps' overwrites the value for key 'D_TYPE'
         string_to_spv("rms_norm_mul_rope_f32_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"ROPE_D_TYPE", "float"}, {"RMS_NORM_ROPE_FUSION", "1"}}));
@@ -1574,8 +1593,8 @@ void process_shaders() {
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("hc_act_f32", "hc_act.comp", {});
-    string_to_spv("moe_hc_combine",      "moe_hc_combine.comp", {{"NORMALIZE", "0"}});
-    string_to_spv("moe_hc_combine_norm", "moe_hc_combine.comp", {{"NORMALIZE", "1"}});
+    moe_hc_shaders("moe_hc_combine",      {{"NORMALIZE", "0"}});
+    moe_hc_shaders("moe_hc_combine_norm", {{"NORMALIZE", "1"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
     string_to_spv("select_mask_f16", "select_mask.comp", {{"MASK_TYPE", "uint16_t"}});
@@ -2006,7 +2025,6 @@ void write_output_files() {
     }
     dmmv_reductions("q8_0_f32_f32_swiglu");
     dmmv_reductions("id_q5_k_f32_f32_swiglu");
-    dmmv_reductions("id_q6_k_f32_f32_swiglu");
 
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     for (const std::string& btype : {"f16", "f32"}) {

@@ -3534,7 +3534,8 @@ ggml_cgraph * llama_context::graph_reserve(
         bool ragged) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for %subatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__,
             ragged ? "ragged " : "", n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    // a graph without outputs is only planned for inspection: the buffers are reserved for one output per sequence
+    GGML_ASSERT(n_outputs >= 1 || split_only);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs

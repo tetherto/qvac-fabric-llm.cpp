@@ -22,6 +22,7 @@ int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
 int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, const char * module);
 int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module);
 int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module);
+int test_vk_alloc_dep_nodes(ggml_cgraph * graph, const char * label, const char * module, std::vector<ggml_op> & order);
 #endif
 
 #include <algorithm>
@@ -216,6 +217,7 @@ static void usage(char ** argv) {
     LOG("  --vk-qwen4-order-identity <module>  Compare Vulkan order and allocator calls to the reference on decode/prefill; GGML_VK_ORDER_BENCH=1 times both\n");
     LOG("  --vk-qwen4-indexer <module>  Check Vulkan indexer and selection-mask eligibility at depth (no GPU)\n");
     LOG("  --vk-qwen4-hc-gemm <module>  Check HC GEMMs and count allocated NORM_F16 plans by producer (no GPU)\n");
+    LOG("  --vk-qwen4-output-deps <module>  Check that prompt graphs with and without outputs order and keep alike (no GPU)\n");
 #endif
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n");
@@ -4287,6 +4289,42 @@ static int test_qwen4_vk_graphs(const char * module, bool prefill, bool check_id
     return status;
 }
 
+static constexpr uint32_t OUTPUT_DEPS_N_TOKENS = 2048;
+
+static int count_prompt_dep_nodes(llama_context * ctx, const llama_memory_context_i * mctx, uint32_t n_outputs,
+                                  const char * module, std::vector<ggml_op> & order) {
+    ggml_cgraph * graph = ctx->graph_reserve(OUTPUT_DEPS_N_TOKENS, 1, n_outputs, mctx, true);
+    GGML_ASSERT(graph);
+    return test_vk_alloc_dep_nodes(graph, n_outputs == 0 ? "no output" : "one output", module, order);
+}
+
+// A prompt ubatch without outputs runs the cropped last layer on zero rows. Vulkan must add the same allocation
+// dependencies as for a ubatch with an output: otherwise the scheduler graph changes size at the first and the last
+// ubatch of every prompt, and the re-plan at the current cache size makes every later ubatch re-plan again.
+static int test_qwen4_vk_output_deps(const char * module) {
+    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
+    set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
+    set_env_var("LLAMA_QSA_FORCE_INDEXER", nullptr);
+    auto model = qwen4_vk_model(40, GGML_TYPE_Q8_0);
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = cp.n_batch = cp.n_ubatch = OUTPUT_DEPS_N_TOKENS;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx);
+    const auto mctx = llama_get_memory(ctx.get())->init_full();
+    std::vector<ggml_op> order_none, order_one;
+    const int none = count_prompt_dep_nodes(ctx.get(), mctx.get(), 0, module, order_none);
+    const int one  = count_prompt_dep_nodes(ctx.get(), mctx.get(), 1, module, order_one);
+    // the allocator plans by node index, so the ordered ops must match too
+    const bool same_order = order_none == order_one;
+    const bool ok = none >= 0 && none == one && same_order;
+    printf("prompt dependency nodes without / with an output: %d / %d, same op order %d: %s\n", none, one, int(same_order),
+            ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static int test_qwen4_indexer_graphs(const char * module) {
     // Match Vulkan's mask route; leave the normal skip-when-all-pools-fit optimization enabled.
     set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
@@ -4340,7 +4378,8 @@ int main(int argc, char ** argv) {
     const bool hc_gemm = argc == 3 && strcmp(argv[1], "--vk-qwen4-hc-gemm") == 0;
     const bool indexer = argc == 3 && strcmp(argv[1], "--vk-qwen4-indexer") == 0;
     const bool identity = argc == 3 && strcmp(argv[1], "--vk-qwen4-order-identity") == 0;
-    if (identity || hc_gemm || indexer || (argc == 3 && strcmp(argv[1], "--vk-qwen4-order") == 0)) {
+    const bool output_deps = argc == 3 && strcmp(argv[1], "--vk-qwen4-output-deps") == 0;
+    if (identity || hc_gemm || indexer || output_deps || (argc == 3 && strcmp(argv[1], "--vk-qwen4-order") == 0)) {
         common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
         set_env_var("GGML_DISABLE_VULKAN", "1");
         set_env_var("GGML_DISABLE_CUDA", "1");
@@ -4348,6 +4387,9 @@ int main(int argc, char ** argv) {
         GGML_ASSERT(ggml_backend_load(LLAMA_TEST_CPU_MODULE));
 #endif
         llama_backend_init();
+        if (output_deps) {
+            return test_qwen4_vk_output_deps(argv[2]);
+        }
         if (identity) {
             int status = test_qwen4_vk_graphs(argv[2], false, true);
             return status | test_qwen4_vk_graphs(argv[2], true, true);

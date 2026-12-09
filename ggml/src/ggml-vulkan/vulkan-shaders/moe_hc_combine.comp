@@ -42,6 +42,32 @@ layout(binding = 7, std430) writeonly buffer Norm    { vec4 norm[]; };
 shared vec4 wave_sums[8]; // 256 lanes / wave32, one sum per stream
 #endif
 
+#if DEFER_POST || SHARED_GATE
+// Append only the physical inputs this variant uses, after the optional outputs.
+#if HC_PRODUCER_Q8
+#define EXTRA_BINDING 10
+#elif NORMALIZE
+#define EXTRA_BINDING 8
+#else
+#define EXTRA_BINDING 6
+#endif
+#if DEFER_POST
+layout(binding = EXTRA_BINDING,     std430) readonly buffer AttnBlock { vec4 attn_block[]; };
+layout(binding = EXTRA_BINDING + 1, std430) readonly buffer AttnPost  { vec4 attn_post[]; };
+
+// The attention producer (both hc_post_x and hc_producer) permits contraction;
+// unlike the MoE update, it does not force fma. Keep that scalar expression.
+float replay_post(float block, float weight, float base) {
+    float x = block * weight;
+    x += base;
+    return x;
+}
+#endif
+#if SHARED_GATE
+layout(binding = EXTRA_BINDING + 2 * DEFER_POST, std430) readonly buffer SharedLogit { float shared_logit[]; };
+#endif
+#endif
+
 vec4 sum_experts(uint first, uint col, uint count) {
     precise vec4 sum = vec4(0.0);
     [[unroll]] for (uint k = 0; k < count; ++k) {
@@ -58,6 +84,13 @@ void main() {
     const uint lane = gl_LocalInvocationID.x;
     const uint first = t * p.used;
     const vec4 post_w = post[t];
+#if DEFER_POST
+    const vec4 attn_w = attn_post[t];
+#endif
+#if SHARED_GATE
+    // Same sigmoid as multi_add.comp (MOE_GATE_ADD).
+    const float gate = 1.0f / (1.0f + exp(-shared_logit[t]));
+#endif
     // As in the routed down, the graph owns the buffer but only its packed prefix is used.
     // Keep the block output in registers; in particular do not round the weighted sum to half.
     vec4 block_out[HC_CHUNKS];
@@ -65,7 +98,13 @@ void main() {
         const uint col = 256 * c + lane;
         if (col < p.width4) {
             const vec4 sum = p.used == 8 ? sum_experts(first, col, 8) : sum_experts(first, col, p.used);
+#if SHARED_GATE
+            // The standalone MUL rounds to F32 before ADD reads its output.
+            precise vec4 product = gate * shared_ff[t * p.width4 + col];
+            block_out[c] = sum + product;
+#else
             block_out[c] = sum + shared_ff[t * p.width4 + col]; // already gated by the graph
+#endif
         }
     }
     if (p.reuse_slots != 0) {
@@ -81,9 +120,19 @@ void main() {
     [[unroll]] for (uint c = 0; c < HC_CHUNKS; ++c) {
         const uint col = 256 * c + lane;
         if (col < p.width4) {
+#if DEFER_POST
+            const vec4 attn = attn_block[t * p.width4 + col];
+#endif
             [[unroll]] for (uint s = 0; s < 4; ++s) {
                 const uint idx = (t * 4 + s) * p.width4 + col;
+#if DEFER_POST
+                const vec4 r = residual[idx];
+                const vec4 prior = vec4(replay_post(attn.x, attn_w[s], r.x), replay_post(attn.y, attn_w[s], r.y),
+                                        replay_post(attn.z, attn_w[s], r.z), replay_post(attn.w, attn_w[s], r.w));
+                const vec4 x = fma(block_out[c], vec4(post_w[s]), prior);
+#else
                 const vec4 x = fma(block_out[c], vec4(post_w[s]), residual[idx]);
+#endif
                 hc[idx] = x; // the next HC and any other residual readers need this F32 output
 #if NORMALIZE
                 values[c][s] = x;

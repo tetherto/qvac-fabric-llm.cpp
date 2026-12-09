@@ -5,7 +5,9 @@
 #endif
 
 #define HC_PRODUCER_Q8 1
-#if HC_POST
+#if DEFER_POST
+#define HC_SCRATCH_BINDING 5
+#elif HC_POST
 #define HC_SCRATCH_BINDING 6
 #else
 #define HC_SCRATCH_BINDING 3
@@ -27,7 +29,9 @@ layout(std430, binding = 2) writeonly buffer Norm { vec4 norm[]; };
 #if HC_POST
 layout(std430, binding = 3) readonly buffer Block { float block_out[]; };
 layout(std430, binding = 4) readonly buffer Post { vec4 post[]; };
+#if !DEFER_POST
 layout(std430, binding = 5) writeonly buffer Hc { float hc[]; };
+#endif
 #endif
 
 #if USE_SUBGROUP_ADD
@@ -84,7 +88,9 @@ void main() {
             // Match hc_post_x: allow the same multiply/add contraction.
             float xi = block[i] * post_w[s];
             xi += x[base + col];
+#if !DEFER_POST
             hc[base + col] = xi;
+#endif
 #else
             const float xi = x[base + col];
 #endif

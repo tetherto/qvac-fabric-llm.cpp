@@ -52,7 +52,9 @@ layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 // block_out [ncols, nchannels, nsamples], post [nrows, nchannels, nsamples] and x are contiguous.
 layout (binding = 3) readonly buffer C {float data_c[];};
 layout (binding = 4) readonly buffer E {float data_e[];};
+#if !DEFER_POST
 layout (binding = 5) writeonly buffer H {float data_h[];};
+#endif
 
 // the mul-then-add of dsv4_hc_post.comp, so the driver contracts both the same way
 FLOAT_TYPE hc_post_x(uint a_idx, uint c_idx, FLOAT_TYPE post) {
@@ -122,7 +124,7 @@ void rms_norm(uint num_iters, bool cached) {
                 FLOAT_TYPE xi = FLOAT_TYPE(0);
                 if (col < ncols) {
                     xi = LOAD_X(col);
-#if RMS_NORM_HC_POST_FUSION
+#if RMS_NORM_HC_POST_FUSION && !DEFER_POST
                     data_h[h_offset + col] = xi;
 #endif
                     if (cache_w) {

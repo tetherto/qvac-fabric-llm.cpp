@@ -243,6 +243,9 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 #endif // GGML_VULKAN_DEBUG
 
 #define MAX_PARAMETER_COUNT 12
+// Multi-add's 12-entry ABI stays fixed. A normalized Q8 G2 with both optional
+// inputs needs one more storage descriptor on devices whose layout supports it.
+static constexpr uint32_t vk_max_storage_bindings = 13;
 
 #define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
 
@@ -1009,6 +1012,7 @@ struct vk_device_struct {
     bool mul_mat_id_rows_tile[GGML_TYPE_COUNT];
 
     vk::DescriptorSetLayout dsl;
+    uint32_t storage_bindings = MAX_PARAMETER_COUNT;
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
     vk_pipeline pipeline_mmid_routed[GGML_TYPE_COUNT];
@@ -1027,6 +1031,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_hc_producer_rms, pipeline_hc_producer_post, pipeline_hc_producer_moe;
     vk_pipeline pipeline_hc_up_norm_f16, pipeline_hc_producer_rms_norm_f16, pipeline_hc_producer_post_norm_f16,
                 pipeline_hc_producer_moe_norm_f16;
+    vk_pipeline pipeline_hc_producer_post_defer[2]; // F32/F16 normalized side output
     vk_pipeline pipeline_bf16_wmma_hc_pre;
     vk_pipeline pipeline_bf16_exp_scan;  // the largest exponent of a BF16 weight, for the f16 route's scale
 
@@ -1048,7 +1053,6 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_pipeline pipeline_swiglu_matvec_q8_0[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_swiglu_matvec_id_q5_k[DMMV_WG_SIZE_COUNT];
-    vk_pipeline pipeline_swiglu_matvec_id_q6_k[DMMV_WG_SIZE_COUNT];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vecq_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -1113,6 +1117,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_hc_post_f32;
+    vk_pipeline pipeline_rms_norm_hc_post_defer_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_mul_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
@@ -1247,6 +1252,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_moe_hc_combine[2]; // HC only / HC + weighted RMS norm
+    // [mask - 1: defer=1, gate=2][bare / norm / norm+Q8 / norm+Q8+F16]
+    vk_pipeline pipeline_moe_hc_extended[3][4];
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
@@ -1982,7 +1989,7 @@ struct ggml_backend_vk_context {
     int fused_ssm_conv_direct {-1};  // current SSM_CONV (+SILU) runs direct (index into ssm_conv_direct_matches)
     // set while the current node reads or writes tensors outside node->src and node (direct conv: x, state; a skipped
     // producer's inputs; the dynamic-tap conv: past, cur, w, taps and the state it writes) for the sync tracking
-    const ggml_tensor * fused_extra_srcs[4] {};
+    const ggml_tensor * fused_extra_srcs[7] {};
     const ggml_tensor * fused_extra_dst {};
     // Skipped producers (a bias-table SUB or its MUL_MAT, a REPEAT) are not dispatched: their only reader reads their
     // inputs. The matchers refuse a skip when a node before the reader writes an input (alloc deps keep the bias inputs).
@@ -2019,7 +2026,12 @@ struct ggml_backend_vk_context {
         int add = -1;
         int hc = -1;
         bool norm {};
+        const ggml_tensor * deferred_post = nullptr;
+        const ggml_tensor * shared_logit = nullptr;
     } moe_hc;
+    const ggml_tensor * hc_deferred_post = nullptr;
+    std::atomic<uint64_t> hc_defer_post_count {};
+    std::atomic<uint64_t> hc_shared_gate_count {};
     std::atomic<uint64_t> moe_hc_combine_count {};
     struct moe_gate_add_match {
         ggml_tensor * shared {};

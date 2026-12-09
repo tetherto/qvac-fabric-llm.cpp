@@ -18,10 +18,21 @@ struct ggml_vk_cover_test_device {
     void (*cover_check)(bool enable, ggml_vk_cover_counts * counts);
 };
 
+struct ggml_vk_hc_pair_census {
+    int wide_pairs, cropped_pairs;          // logical attention-post -> FFN-post edges in the model
+    int split_add_chains;                   // intervening compute prevents baseline G2 before either fold applies
+    int defer_post, shared_gate, both;      // committed reservations, in production order
+    int gate_adjacent;                     // wide shared expert SIGMOID/MUL pairs adjacent after ordering
+    int bare_both;                         // paired G2 without the following grouped norm (e.g. before PLE)
+    int gate_fallback;                     // independently viable gate declined on an existing replay
+    int q8;                                // selected G2 actually feeds a Q8 down on this allocation
+};
+
 struct ggml_vk_hc_norm_census {
     int plain, post, moe;                   // accepted by the joint planner, by selected producer
     int producer_veto, side_veto, up_veto, joint_veto;
     bool overlap_control;                   // an otherwise accepted PRE placed on x must be rejected
+    ggml_vk_hc_pair_census bindings13, bindings12;
 };
 
 extern "C" {

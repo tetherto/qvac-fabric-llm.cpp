@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -526,5 +527,90 @@ int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module
             "4-byte binding alignment, 1 GiB chunks; no GPU execution: %s\n",
             n_tokens, c.plain, c.post, c.moe, qualified, c.producer_veto, c.side_veto, c.up_veto,
             c.joint_veto, int(c.overlap_control), pass ? "PASS" : "FAIL");
-    return structural || !pass;
+    // Of 39 full-width pairs, layer 0's shared ADD is separated from its routed
+    // sum by next-layer PLE work: its matrix writer is eligible but baseline G2 isn't.
+    const auto enabled = [](const char * name) {
+        const char * value = std::getenv(name);
+        return !value || std::atoi(value) != 0;
+    };
+    const bool defer = enabled("GGML_VK_HC_DEFER_POST"), gate = enabled("GGML_VK_HC_SHARED_GATE");
+    bool pairs_ok = true;
+    for (const int bindings : {13, 12}) {
+        const auto & p = bindings == 13 ? c.bindings13 : c.bindings12;
+        const bool commit_gate = gate && (!defer || bindings == 13);
+        const bool ok = p.wide_pairs == 39 && p.cropped_pairs == 1 && p.gate_adjacent == 39 && p.split_add_chains == 1 &&
+                        p.defer_post == (defer ? 38 : 0) && p.shared_gate == (commit_gate ? 38 : 0) &&
+                        p.both == (defer && commit_gate ? 38 : 0) && p.bare_both == 0 &&
+                        p.gate_fallback == (defer && gate && !commit_gate ? 38 : 0) &&
+                        ((defer || gate) ? p.q8 > 0 : p.q8 == 0) && p.q8 == c.bindings13.q8;
+        std::fprintf(stderr, "N=%d layout=%d DEFER_POST=%d SHARED_GATE=%d joint=%d (bare=%d), declined gates=%d "
+                "Q8 G2=%d; wide pairs=%d adjacent gates=%d interrupted ADD chains=%d cropped=%d: %s\n",
+                n_tokens, bindings, p.defer_post, p.shared_gate, p.both, p.bare_both, p.gate_fallback, p.q8,
+                p.wide_pairs, p.gate_adjacent, p.split_add_chains, p.cropped_pairs, ok ? "PASS" : "FAIL");
+        pairs_ok &= ok;
+    }
+    return structural || !pass || !pairs_ok;
+}
+
+int test_vk_alloc_dep_nodes(ggml_cgraph * graph, const char * label, const char * module, std::vector<ggml_op> & order);
+
+namespace {
+
+using dep_map = std::map<const ggml_tensor *, std::vector<const ggml_tensor *>>;
+
+// the scheduler adds one dependency node per GGML_MAX_SRC tensors kept until the same node
+int count_dep_nodes(const dep_map & deps) {
+    int n = 0;
+    for (const auto & [until, keep] : deps) {
+        n += int((keep.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC);
+    }
+    return n;
+}
+
+void print_deps(const char * label, const dep_map & deps) {
+    for (const auto & [until, keep] : deps) {
+        for (const ggml_tensor * t : keep) {
+            std::fprintf(stderr, "  %s: keep '%s' until %s '%s' (rows %" PRId64 ")\n", label, ggml_get_name(t),
+                         ggml_op_desc(until), ggml_get_name(until), until->ne[1]);
+        }
+    }
+}
+
+}
+
+// Order the graph with the Vulkan graph_optimize, return the ordered ops and count the dependency nodes its allocator
+// callbacks make the scheduler add. The node order is restored afterwards.
+int test_vk_alloc_dep_nodes(ggml_cgraph * graph, const char * label, const char * module, std::vector<ggml_op> & order) {
+#ifdef GGML_BACKEND_DL
+    dl_handle_ptr handle { dl_load_library(module) };
+    auto optimize = handle ? reinterpret_cast<order_fn>(dl_get_sym(handle.get(), "ggml_vk_test_order_graph")) : nullptr;
+    if (!optimize) {
+        std::fprintf(stderr, "cannot load test ordering entry point from %s: %s\n", module, dl_error());
+        return -1;
+    }
+#else
+    GGML_UNUSED(module);
+    auto optimize = ggml_vk_test_order_graph;
+#endif
+    const int n = ggml_graph_n_nodes(graph);
+    auto * nodes = ggml_graph_nodes(graph);
+    const std::vector<ggml_tensor *> original(nodes, nodes + n);
+    dep_map deps;
+    auto capture = [](void * log, ggml_tensor * t, ggml_tensor * until) {
+        auto & keep = (*static_cast<dep_map *>(log))[until];
+        if (std::find(keep.begin(), keep.end(), t) == keep.end()) {
+            keep.push_back(t);
+        }
+    };
+    ggml_backend_graph_optimize_params params { capture, &deps };
+    optimize(graph, true, &params);
+    order.clear();
+    for (int i = 0; i < n; ++i) {
+        order.push_back(nodes[i]->op);
+    }
+    std::copy(original.begin(), original.end(), nodes);
+    const int dep_nodes = count_dep_nodes(deps);
+    std::fprintf(stderr, "%s: nodes=%d kept tensors until %zu nodes, dependency nodes=%d\n", label, n, deps.size(), dep_nodes);
+    print_deps(label, deps);
+    return dep_nodes;
 }

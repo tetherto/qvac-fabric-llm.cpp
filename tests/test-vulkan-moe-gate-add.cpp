@@ -117,7 +117,9 @@ bool run(ggml_backend_t vk, count_fn count, bool enabled, const inputs & data, c
         std::fprintf(stderr, "T=%d %s: Vulkan compute failed\n", tokens, tc.name);
         return false;
     }
-    const bool aligned_slots = tc.inputs != pad::slots || ggml_backend_get_alignment(vk) <= sizeof(float);
+    const auto binding = (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(ggml_backend_get_device(vk)), "ggml_backend_vk_binding_alignment");
+    const bool aligned_slots = tc.inputs != pad::slots || (binding ? binding(vk) : ggml_backend_get_alignment(vk)) <= sizeof(float);
     const uint64_t expected = enabled && tc.blocker == block::none && aligned_slots;
     const uint64_t delta = count(vk) - before;
     if (delta != expected) {
