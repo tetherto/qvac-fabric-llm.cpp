@@ -1225,6 +1225,118 @@ static void test_device_alloc_deps_replayed_for_new_graphs() {
     expect_same_fused_run(replayed, planned);
 }
 
+static constexpr int64_t fork_join_cols   = 4;
+static constexpr int64_t fork_join_narrow = 1;
+static constexpr int64_t fork_join_wide   = 2;
+
+// x feeds a chain u -> w and a branch v that is joined last; both orders are valid schedules of one graph
+static void build_fork_join(ggml_context * ctx, ggml_cgraph * graph, int64_t rows, bool branch_first) {
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fork_join_cols, rows);
+    ggml_set_input(x);
+    ggml_tensor * u   = ggml_sin(ctx, x);
+    ggml_tensor * w   = ggml_cos(ctx, u);
+    ggml_tensor * v   = ggml_sin(ctx, x);
+    ggml_tensor * out = ggml_add(ctx, v, w);
+    assign_names(ctx);
+    if (!branch_first) {
+        ggml_build_forward_expand(graph, w);
+    }
+    ggml_set_output(out);
+    ggml_build_forward_expand(graph, out);
+}
+
+// same node count and sizes in another order: the planned offsets belong to other lifetimes
+static void test_reordered_graph_same_sizes() {
+    dummy_backend    backend = dummy_backend_init(64);
+    ggml_gallocr_ptr galloc  = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build_fork_join(ctx, graph, fork_join_narrow, false);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), graph));
+        GGML_ASSERT(strcmp(ggml_graph_node(graph, 0)->name, "x1") == 0);
+    }
+    auto [ctx, graph, ctx_ptr] = make_context();
+    build_fork_join(ctx, graph, fork_join_narrow, true);
+    GGML_ASSERT(strcmp(ggml_graph_node(graph, 0)->name, "x3") == 0);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+}
+
+static constexpr int64_t view_kind_elements = 8;
+
+// x -> a -> a viewed or reshaped -> out: the two graphs differ only in the kind of the view node
+static void build_view_kind(ggml_context * ctx, ggml_cgraph * graph, bool reshape) {
+    ggml_tensor * x = make_input_1d(ctx, view_kind_elements);
+    ggml_tensor * a = ggml_sin(ctx, x);
+    ggml_tensor * v = reshape ? ggml_reshape_1d(ctx, a, view_kind_elements) : ggml_view_1d(ctx, a, view_kind_elements, 0);
+    ggml_tensor * out = ggml_cos(ctx, v);
+    ggml_set_output(out);
+    ggml_build_forward_expand(graph, out);
+}
+
+// a view owns no memory, so another view kind of the same source keeps the plan; two buffers make a re-plan visible
+static void test_view_kind_keeps_plan() {
+    dummy_backend              backend  = dummy_backend_init(64);
+    ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &backend.buffer_type };
+    ggml_gallocr_ptr           galloc   = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build_view_kind(ctx, graph, false);
+        GGML_ASSERT(ggml_graph_node(graph, 1)->op == GGML_OP_VIEW);
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, nullptr, nullptr));
+    }
+    auto [ctx, graph, ctx_ptr] = make_context();
+    build_view_kind(ctx, graph, true);
+    GGML_ASSERT(ggml_graph_node(graph, 1)->op == GGML_OP_RESHAPE);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    check_all_allocated(graph);
+}
+
+// the sqr plan runs x2 in place on x1; sin may not, so a sin graph of the same sizes re-plans
+static void test_inplace_class_change_replans() {
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    test_context_with_graph sqr_chain = make_context();
+    test_context_with_graph sin_chain = make_context();
+    ggml_tensor *           sqr_x[4];
+    ggml_tensor *           sin_x[4];
+    build_chain(sqr_chain.ctx, sqr_chain.graph, sqr_x, ggml_sqr);
+    build_chain(sin_chain.ctx, sin_chain.graph, sin_x, ggml_sin);
+
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), sqr_chain.graph));
+    GGML_ASSERT(sqr_x[1]->data == sqr_x[2]->data);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), sin_chain.graph));
+    GGML_ASSERT(sin_x[1]->data != sin_x[2]->data);
+}
+
+// moves the branch behind the chain for wide graphs only, like a fusion pass gated on the token count
+static void order_fork_join_by_width(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * /*params*/) {
+    GGML_ASSERT(graph->n_nodes == 4);
+    if (graph->nodes[0]->ne[1] >= fork_join_wide) {
+        std::rotate(graph->nodes, graph->nodes + 1, graph->nodes + 3);
+    }
+}
+
+// a narrow graph that fits the wide plan must not run on the offsets of the wide order
+static void test_sched_width_dependent_order() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->backend.iface.graph_optimize = order_fork_join_by_width;
+    ggml_backend_sched_ptr sched = dummy_backend_sched_new(backend);
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build_fork_join(ctx, graph, fork_join_wide, true);
+        GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+        GGML_ASSERT(strcmp(ggml_graph_node(graph, 0)->name, "x1") == 0);
+    }
+    auto [ctx, graph, ctx_ptr] = make_context();
+    build_fork_join(ctx, graph, fork_join_narrow, true);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(strcmp(ggml_graph_node(graph, 0)->name, "x3") == 0);
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+}
+
 // Check that the size reported by ggml_backend_alloc_ctx_tensors_from_buft_size
 // matches the actual size of the buffer allocated for the ctx tensors
 static ggml_backend_buffer_ptr check_size_matches(ggml_backend_buffer_type_t buft, ggml_context * ctx) {
@@ -1806,6 +1918,10 @@ int main() {
     run("test_device_alloc_deps_called_once_per_reg", test_device_alloc_deps_called_once_per_reg);
     run("test_device_alloc_deps_skip_device_rejecting_buft", test_device_alloc_deps_skip_device_rejecting_buft);
     run("test_device_alloc_deps_not_used_by_sched", test_device_alloc_deps_not_used_by_sched);
+    run("test_reordered_graph_same_sizes", test_reordered_graph_same_sizes);
+    run("test_sched_width_dependent_order", test_sched_width_dependent_order);
+    run("test_view_kind_keeps_plan", test_view_kind_keeps_plan);
+    run("test_inplace_class_change_replans", test_inplace_class_change_replans);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
