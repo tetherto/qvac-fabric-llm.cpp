@@ -1310,6 +1310,7 @@ private:
 
         std::string & mmproj_path = params_base.mmproj.path;
         const std::string media_marker = get_media_marker();
+        const std::string coreml_ffn_cache = has_mmproj && params_base.coreml_ffn_vision ? common_coreml_ffn_cache(params_base) : "";
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
             mparams.use_gpu          = params_base.mmproj_use_gpu;
@@ -1326,6 +1327,7 @@ private:
             mparams.image_max_tiles  = params_base.image_max_tiles;
             mparams.image_no_upscale = params_base.image_no_upscale;
             mparams.skip_audio       = params_base.mmproj_no_audio;
+            mparams.coreml_ffn_cache = coreml_ffn_cache.empty() ? nullptr : coreml_ffn_cache.c_str();
             // progress callback
             mparams.progress_callback           = load_progress_callback;
             mparams.progress_callback_user_data = &load_progress_mmproj;

@@ -638,6 +638,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* image_max_tiles   */ -1,
         /* image_no_upscale  */ -1, // -1=model default, 0=off, 1=on
         /* skip_audio        */ false,
+        /* coreml_ffn_cache  */ nullptr,
     };
     return params;
 }
@@ -1028,10 +1029,13 @@ struct mtmd_context {
                                                        ctx_params.cb_eval, ctx_params.cb_eval_user_data);
 
             // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
-            mtmd_subctx_params sctx_params {
-                /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
-                /* warmup            */ ctx_params.warmup,
-            };
+            mtmd_subctx_params sctx_params;
+            sctx_params.flash_attn_type = mtmd_to_flash_attn_type(ctx_params.flash_attn_type);
+            sctx_params.warmup          = ctx_params.warmup;
+            if (ctx_params.coreml_ffn_cache && ctx_params.coreml_ffn_cache[0] && !no_alloc) {
+                sctx_params.coreml_ffn_cache = ctx_params.coreml_ffn_cache;
+                sctx_params.mmproj_path      = mmproj_fname;
+            }
             if (models.v) {
                 ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
             }

@@ -137,7 +137,8 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
         n_mmproj_embd(ctx->model.n_mmproj_embd()),
         eps(hparams.eps),
         kq_scale(d_head > 0 ? 1.0f / sqrtf((float)d_head) : 0.0f),
-        flash_attn_type(mtmd_resolve_flash_attn_type(ctx, n_patches)) {
+        flash_attn_type(mtmd_resolve_flash_attn_type(ctx, n_patches)),
+        coreml_ffn(ctx->coreml_ffn.get()) {
     struct ggml_init_params params = {
         /*.mem_size   =*/ ctx->buf_compute_meta.size(),
         /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
@@ -165,7 +166,8 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
         n_mmproj_embd(parent.n_mmproj_embd),
         eps(parent.eps),
         kq_scale(parent.kq_scale),
-        flash_attn_type(parent.flash_attn_type) {
+        flash_attn_type(parent.flash_attn_type),
+        coreml_ffn(parent.coreml_ffn) {
     // reuse from parent
     ctx0 = parent.ctx0;
     gf   = parent.gf;

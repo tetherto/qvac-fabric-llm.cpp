@@ -13,6 +13,8 @@
 
 #include "llama-coreml-ffn-templates.inc"
 
+// tools/mtmd/mtmd-coreml-ffn.mm follows this runtime (events, start/finish ops, failure drain): change both together
+
 namespace {
 constexpr int rows = 512;
 std::mutex registry_mutex;
