@@ -68,8 +68,9 @@ std::optional<capture_detail::EchoSearchWindow> capture_detail::find_echo_search
     return EchoSearchWindow{first_start, last_start};
 }
 
-DuplexCaptureProcessor::DuplexCaptureProcessor(CaptureOptions options)
-    : options_(options), detector_(options), effective_threshold_(options.threshold) {
+DuplexCaptureProcessor::DuplexCaptureProcessor(CaptureOptions options, bool playback_echo_cancelled)
+    : options_(options), detector_(options), effective_threshold_(options.threshold),
+      playback_echo_cancelled_(playback_echo_cancelled) {
     if (options.priming_ms < 0 || options.priming_ms > milliseconds_per_second * 5 ||
         options.preroll_ms < 0 || options.preroll_ms > milliseconds_per_second * 5) {
         throw std::invalid_argument("Microphone priming and preroll must be between zero and five seconds");
@@ -80,7 +81,7 @@ DuplexCaptureProcessor::DuplexCaptureProcessor(CaptureOptions options)
         throw std::invalid_argument("Interjection guard requires a positive quiet interval within a bounded duration");
     }
     priming_.reserve(sample_count(options.priming_ms) + analysis_frame_samples);
-    reference_.reserve(reference_capacity);
+    if (!playback_echo_cancelled_) reference_.reserve(reference_capacity);
 }
 
 void DuplexCaptureProcessor::set_responding(bool responding) {
@@ -103,6 +104,7 @@ void DuplexCaptureProcessor::record_playback(const float * samples, std::size_t 
     if (std::any_of(samples, samples + count, [](float sample) { return sample != 0.0f; })) {
         audible_playback_sequence_.fetch_add(1, std::memory_order_relaxed);
     }
+    if (playback_echo_cancelled_) return;
     std::lock_guard<std::mutex> lock(reference_mutex_);
     if (rate != reference_rate_) { reference_fraction_ = 0; reference_rate_ = rate; }
     const double ratio = static_cast<double>(rate) / capture_sample_rate;
@@ -187,6 +189,7 @@ bool DuplexCaptureProcessor::suppress_continuation(const float * samples, std::s
 
 std::vector<float> DuplexCaptureProcessor::remove_echo(const float * samples, std::size_t count) {
     std::vector<float> result(samples, samples + count);
+    if (playback_echo_cancelled_) return result;
     std::vector<float> reference;
     {
         std::lock_guard<std::mutex> lock(reference_mutex_);

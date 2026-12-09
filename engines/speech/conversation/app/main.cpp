@@ -411,13 +411,12 @@ private:
     }
 };
 
-void run_interactive_turns(const Options & options, Pipeline & pipeline, AudioOutput & output,
+void run_interactive_turns(const Options & options, Pipeline & pipeline, int playback_rate,
                             SessionControl & controls, Cancellation & session, EventWriter & events,
                             Recognizer & recognizer, LanguageModel & language_model) {
     MicrophoneEventLifetime microphone_events(events);
     report_state(events, "warming", "Calibrating microphone sensitivity...");
     PlaybackFeedback playback_feedback;
-    output.enable_word_feedback(options.play && options.playback_feedback == "word");
     AssistantInterjections interjections(language_model, options);
     const auto publish_partial = partial_transcripts(events);
     LiveInputTranscription transcription(recognizer, session,
@@ -425,6 +424,16 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, AudioOu
             publish_partial(turn, text);
             interjections.observe(turn, text);
         }, live_recognition_options(options));
+    std::shared_ptr<DuplexAudioDevice> duplex;
+    if (options.interruption && options.play && !controls.stop().load()) {
+        duplex = open_voice_processing_audio(options.capture.device, options.playback_device, playback_rate,
+            [&events](const std::string & message) {
+                events.notice(message);
+                if (!events.enabled()) std::cerr << message << '\n';
+            });
+    }
+    AudioOutput output(options.play, options.playback_device, options.output_wav, controls.stop(), duplex);
+    output.enable_word_feedback(options.play && options.playback_feedback == "word");
     PersistentAudioInput input(options.capture, controls.stop(),
         [&events] { events.set_microphone_active(true); },
         [&events] {
@@ -441,7 +450,7 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, AudioOu
             const auto accepted = transcription.observe(update);
             if (accepted) interjections.observe_capture(update);
             return accepted;
-        });
+        }, duplex);
     PlaybackCaptureBinding binding(input, output);
     input.wait_ready();
     for (int turn = 1; !controls.stop().load() && (!options.turns || turn <= options.turns); ++turn) {
@@ -507,15 +516,17 @@ int run_session(Options options, EventWriter & events) {
     if (controls.stop().load()) { events.state("stopped"); return 130; }
     auto synthesizer = make_synthesizer(options.synthesizer);
     Pipeline pipeline(*recognizer, *language_model, *synthesizer, options.pipeline);
-    AudioOutput output(options.play, options.playback_device, options.output_wav, controls.stop());
     configure_speech_detection(options, events);
+    int playback_rate = 0;
     if (options.text.empty() && options.input_wav.empty()) {
-        warm_up_models(*recognizer, *language_model, *synthesizer, cancellation,
+        playback_rate = warm_up_models(*recognizer, *language_model, *synthesizer, cancellation,
             [&events](const std::string & status) { report_state(events, "warming", status); });
     }
+    if (controls.stop().load()) { events.state("stopped"); return 130; }
     if ((options.interruption || options.assistant_interruption) && options.text.empty() && options.input_wav.empty()) {
-        run_interactive_turns(options, pipeline, output, controls, cancellation, events, *recognizer, *language_model);
+        run_interactive_turns(options, pipeline, playback_rate, controls, cancellation, events, *recognizer, *language_model);
     } else {
+        AudioOutput output(options.play, options.playback_device, options.output_wav, controls.stop());
         run_turns(options, pipeline, output, controls, cancellation, events, *recognizer);
     }
     events.state("stopped");

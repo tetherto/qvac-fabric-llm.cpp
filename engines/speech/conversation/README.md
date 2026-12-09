@@ -419,12 +419,14 @@ Increasing confidence or duration trades responsiveness for noise rejection.
 Silero is a speech detector, not a dedicated cough recognizer: speech-like
 coughs or other vocal sounds can still cause false interruptions.
 
-Playback-reference correlation reduces self-triggering from the bot's audio.
-This is bounded-delay linear echo suppression, with no room-level acoustic echo
-canceller. Complex reverberation or loud speakers can still cause false
-interruptions; headphones provide stronger isolation. `--no-interruption`
-restores turn-by-turn capture while keeping startup calibration and sensitivity
-fixes. File and text input modes continue to work without a microphone.
+On macOS, microphone conversations with interruption enabled use Core Audio
+voice processing for the default input and output devices. It cancels speaker
+echo before speech detection while keeping the microphone open during replies.
+Explicit device selection, unavailable voice processing, and other platforms
+use playback-reference correlation to reduce self-triggering. Complex
+reverberation or loud speakers can still cause false interruptions.
+`--no-interruption` restores turn-by-turn capture while keeping startup
+calibration. File and text input modes work without a microphone.
 
 The JSON event interface reports microphone activity during responses and
 identifies interrupted turns. Configure interruption with `--no-interruption`
