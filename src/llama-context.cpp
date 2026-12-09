@@ -154,6 +154,12 @@ static const llm_fused_op_probe llm_fused_op_lid_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_lid_rows_probe = {
+    /*.op               =*/ LLM_FUSED_OP_LIGHTNING_INDEXER_ROWS,
+    /*.name             =*/ "Lightning Indexer over K rows",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -374,6 +380,10 @@ llama_context::llama_context(
 
     cparams.fused_lid = true;
     cparams.auto_flid = false;
+
+    // only the k-pool indexer models build the rows variant, skip the probe for the others
+    cparams.fused_lid_rows = !getenv("LLAMA_INDEXER_ROWS_DISABLE");
+    cparams.auto_flidr     = cparams.fused_lid_rows && hparams.indexer_kpool > 0;
 
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
@@ -825,6 +835,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+    }
+
+    // before the plain indexer probe: a graph that builds the rows variant must not decide whether the indexer is fused
+    if (cparams.auto_flidr) {
+        LLAMA_LOG_INFO("%s: resolving Lightning Indexer over K rows support:\n", func);
+        resolve(llm_fused_op_lid_rows_probe, cparams.fused_lid_rows);
+        cparams.auto_flidr = false;
     }
 
     if (cparams.auto_flid) {

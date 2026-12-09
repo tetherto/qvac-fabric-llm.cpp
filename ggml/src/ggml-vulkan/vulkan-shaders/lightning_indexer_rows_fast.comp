@@ -1,0 +1,83 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer QBuf { vec4 q[]; };
+layout(binding = 1) readonly buffer KBuf { uvec4 k[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DBuf { float dst[]; };
+layout(binding = 5) readonly buffer RowsBuf { uint rows[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv, n_heads, n_tokens, n_masks;
+    uint q_nb1, q_nb2, q_nb3, k_nb2, k_nb3;
+    uint w_nb1, w_nb3, m_nb1, m_nb3, d_nb1, d_nb3;
+};
+
+const uint BK = 32, BT = 4, HEADS = 4, C4 = 32;
+shared f16vec4 k_tile[BK][C4 + 1];
+shared f16vec4 q_tile[BT][HEADS][C4];
+shared float w_tile[BT][HEADS];
+shared float dots[BT][HEADS][BK];
+
+void stage_key(uint tid, uint k0) {
+    // Four neighboring lanes share one row ID and fetch a contiguous 64 B per issue.
+    const uint row = tid / 4;
+    if (k0 + row < n_kv) {
+        const uint base = rows[k0 + row] * (k_nb2 / 16);
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint col = 4 * i + tid % 4;
+            const uvec4 v = k[base + col];
+            // Keep the reference's half -> float -> half staging, including its conversion semantics.
+            k_tile[row][2 * col]     = f16vec4(vec4(unpackFloat2x16(v.x), unpackFloat2x16(v.y)));
+            k_tile[row][2 * col + 1] = f16vec4(vec4(unpackFloat2x16(v.z), unpackFloat2x16(v.w)));
+        }
+    }
+}
+
+void stage_queries(uint tid, uint s, uint t0, uint nt) {
+    const uint h = tid / C4;
+    for (uint t = 0; t < nt; ++t) {
+        const uint base = s * (q_nb3 / 4) + (t0 + t) * (q_nb2 / 4) + h * (q_nb1 / 4);
+        q_tile[t][h][tid % C4] = f16vec4(q[base + tid % C4]);
+    }
+    if (tid < nt * HEADS) {
+        w_tile[tid / HEADS][tid % HEADS] = weights[s * w_nb3 + (t0 + tid / HEADS) * w_nb1 + tid % HEADS];
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint k0 = gl_WorkGroupID.x * BK, t0 = gl_WorkGroupID.y * BT, s = gl_WorkGroupID.z;
+    const uint nt = min(BT, n_tokens - t0);
+    stage_key(tid, k0);
+    stage_queries(tid, s, t0, nt);
+    barrier();
+
+    const uint h = tid / BK, row = tid % BK;
+    if (k0 + row < n_kv) {
+        for (uint t = 0; t < nt; ++t) {
+            float qk = 0.0;
+            [[unroll]] for (uint c4 = 0; c4 < C4; ++c4) {
+                qk += float(dot(k_tile[row][c4], q_tile[t][h][c4]));
+            }
+            dots[t][h][row] = qk;
+        }
+    }
+    barrier();
+
+    // Heads own independent dots; the final writer folds them in the original order.
+    const uint t = tid / BK, ik = k0 + row;
+    if (t < nt && ik < n_kv) {
+        float score = 0.0;
+        for (uint head = 0; head < HEADS; ++head) {
+            score += max(dots[t][head][row], 0.0) * w_tile[t][head];
+        }
+        const uint mi = (s % n_masks) * m_nb3 + (t0 + t) * m_nb1 + ik;
+        dst[s * d_nb3 + (t0 + t) * d_nb1 + ik] = score + float(mask[mi]);
+    }
+}

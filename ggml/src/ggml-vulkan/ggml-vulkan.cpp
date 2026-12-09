@@ -2858,6 +2858,17 @@ static bool ggml_vk_gfx11_wmma_f16_device(const vk_device & device) {
 
 static constexpr uint32_t indexer_keys = 64;
 static constexpr uint32_t indexer_cm1_queries = 32;
+static constexpr uint32_t indexer_rows_keys = 32, indexer_rows_queries = 4;
+
+static bool ggml_vk_indexer_rows_fast_shape(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    constexpr size_t alignment = 16;
+    return dst->src[4] && k->type == GGML_TYPE_F16 && q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] <= 63 &&
+           dst->ne[0] <= int64_t(indexer_rows_keys) * ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+           (q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2]) % alignment == 0 &&
+           ggml_vk_tensor_buffer_offset(ctx, q) % alignment == 0 && ggml_vk_tensor_buffer_offset(ctx, k) % alignment == 0;
+}
 
 static bool ggml_vk_indexer_fast_shape(const ggml_tensor * dst) {
     if (dst->op != GGML_OP_LIGHTNING_INDEXER || dst->src[4]) {
@@ -6193,7 +6204,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        const std::string rows_name = "lightning_indexer_rows_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_f32[k_type], rows_name.c_str(), lightning_indexer_rows_f32_len, lightning_indexer_rows_f32_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
+    ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_rows_fast, "lightning_indexer_rows_fast",
+                            lightning_indexer_rows_fast_len, lightning_indexer_rows_fast_data, "main", 6,
+                            sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {}, 1, true);
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     {
         static const bool enabled = [] {
@@ -15624,11 +15640,15 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_LIGHTNING_INDEXER:
+        if (ggml_vk_indexer_rows_fast_shape(ctx, dst)) {
+            return ctx->device->pipeline_lightning_indexer_rows_fast;
+        }
         if (ctx->device->pipeline_lightning_indexer_cm1 && ggml_vk_indexer_fast_shape(dst)) {
             return ctx->device->pipeline_lightning_indexer_cm1;
         }
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
-            return ctx->device->pipeline_lightning_indexer_f32[src1->type];
+            return dst->src[4] ? ctx->device->pipeline_lightning_indexer_rows_f32[src1->type]
+                               : ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
         return nullptr;
     case GGML_OP_GATED_DELTA_NET:
@@ -17024,15 +17044,18 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    const uint32_t n_kv      = k->ne[2];
+    const ggml_tensor * k_rows = dst->src[4];
+    const uint32_t n_kv      = k_rows ? k_rows->ne[0] : k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
     const bool fast = pipeline == ctx->device->pipeline_lightning_indexer_cm1;
-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, indexer_keys);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, (fast ? indexer_cm1_queries : 8));
+    const bool fast_rows = pipeline == ctx->device->pipeline_lightning_indexer_rows_fast;
+    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, (fast_rows ? indexer_rows_keys : indexer_keys));
+    const uint32_t tokens_per_tile = fast_rows ? indexer_rows_queries : (fast ? indexer_cm1_queries : 8);
+    const uint32_t n_tiles_t = CEIL_DIV(n_tokens, tokens_per_tile);
     if (fast) {
         ctx->indexer_fast_count.fetch_add(1, std::memory_order_relaxed);
     }
@@ -17066,6 +17089,14 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         d_nb1, d_nb3,
     };
 
+    if (k_rows) {
+        (fast_rows ? ctx->indexer_rows_fast_count : ctx->indexer_rows_plain_count).fetch_add(1, std::memory_order_relaxed);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst),
+             ggml_vk_tensor_subbuffer(ctx, k_rows)},
+            pc, {n_tiles_kv, n_tiles_t, n_streams});
+        return;
+    }
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
@@ -30179,8 +30210,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[0]->ne[0] == 64;
         case GGML_OP_LIGHTNING_INDEXER:
             {
-                // no K row list (ggml_lightning_indexer_rows)
-                if (op->src[4] != nullptr) {
+                // Both rows kernels bind the same contiguous row list.
+                const ggml_tensor * k_rows = op->src[4];
+                if (k_rows != nullptr &&
+                    (k_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(k_rows) ||
+                     (vk_tensor_offset(k_rows) + k_rows->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0)) {
                     return false;
                 }
                 const ggml_tensor * q = op->src[0];
@@ -31203,6 +31237,17 @@ static uint64_t ggml_backend_vk_indexer_fast_count(ggml_backend_t backend) {
     return ((ggml_backend_vk_context *) backend->context)->indexer_fast_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_indexer_rows_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->indexer_rows_plain_count.load(std::memory_order_relaxed) + ctx->indexer_rows_fast_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_indexer_rows_fast_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->indexer_rows_fast_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_select_mask_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->select_mask_count.load(std::memory_order_relaxed);
@@ -31618,6 +31663,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_indexer_fast_count") == 0) {
         return (void *) ggml_backend_vk_indexer_fast_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_indexer_rows_count") == 0) {
+        return (void *) ggml_backend_vk_indexer_rows_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_indexer_rows_fast_count") == 0) {
+        return (void *) ggml_backend_vk_indexer_rows_fast_count;
     }
     if (strcmp(name, "ggml_backend_vk_select_mask_count") == 0) {
         return (void *) ggml_backend_vk_select_mask_count;

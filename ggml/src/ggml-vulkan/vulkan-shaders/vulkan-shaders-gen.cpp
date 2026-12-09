@@ -1648,6 +1648,8 @@ void process_shaders() {
     // K quant type is selected at runtime via the FaTypeK spec constant.
     std::map<std::string, std::string> li_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}};
     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
+    string_to_spv("lightning_indexer_rows_f32", "lightning_indexer.comp", merge_maps(li_dict, {{"ROWS", "1"}}));
+    string_to_spv("lightning_indexer_rows_fast", "lightning_indexer_rows_fast.comp", {});
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("lightning_indexer", "lightning_indexer_cm1.comp", {}, true, true);
 #endif

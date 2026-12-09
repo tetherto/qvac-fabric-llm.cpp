@@ -1285,6 +1285,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rwkv_wkv7_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_rows_f32[GGML_TYPE_COUNT]; // K read through a row list (src[4])
+    vk_pipeline pipeline_lightning_indexer_rows_fast;
     vk_pipeline pipeline_lightning_indexer_cm1;
     // [size_idx][kda] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2];
@@ -2106,6 +2108,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_mr_vstage_count {}; // group-list FA dispatches that stage V rows in LDS
     std::atomic<uint64_t> fa_mr_lb_count {};     // staged-V group-list FA dispatches from the MR_LB module
     std::atomic<uint64_t> indexer_fast_count {};
+    std::atomic<uint64_t> indexer_rows_plain_count {};
+    std::atomic<uint64_t> indexer_rows_fast_count {};
     std::atomic<uint64_t> select_mask_count {};
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};

@@ -940,6 +940,9 @@ llama_model_qwen4exp::graph::qsa_query llama_model_qwen4exp::graph::build_qsa_qu
     return { ggml_get_rows(ctx0, cur, out_ids), pos, pool_mask, ggml_get_rows(ctx0, inp_kpool->tail_idxs, out_ids), all_pool_ids };
 }
 
+// queries per graph up to which the indexer reads its keys through the row list: the tiled prompt kernels start at 64
+static constexpr int64_t indexer_rows_max_queries = 63;
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
@@ -1017,6 +1020,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                     pooled_all->nb[1], pooled_all->nb[1], pooled_all->nb[1]*pooled_all->ne[1], 0);
             score = ggml_lightning_indexer_rows(ctx0, q, pooled, weights, qry.pool_mask, inp_kpool->pool_cells);
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, score, il});
+        } else if (cparams.fused_lid_rows && n_q <= indexer_rows_max_queries) {
+            // decode and drafts: read the pooled keys through the cell list instead of copying them every layer
+            ggml_tensor * pooled = ggml_view_4d(ctx0, pooled_all, idx_dim, 1, pooled_all->ne[1], 1,
+                    pooled_all->nb[1], pooled_all->nb[1], pooled_all->nb[1]*pooled_all->ne[1], 0);
+            score = ggml_lightning_indexer_rows(ctx0, q, pooled, weights, qry.pool_mask, inp_kpool->pool_cells);
+            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER_ROWS, score, il});
         } else {
             ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
             pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);

@@ -21857,6 +21857,15 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+template <typename T, typename F>
+static void fill_indexer_tensor(ggml_tensor * t, F value) {
+    std::vector<T> data(ggml_nelements(t));
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = value(i);
+    }
+    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(T));
+}
+
 // Plain QSA scores, compared to the CPU. The shape expectations are fixtures, not calls to the dispatch predicate.
 struct test_lightning_indexer_fast : public test_case {
     static constexpr int64_t d = 128, heads = 4;
@@ -21897,15 +21906,6 @@ struct test_lightning_indexer_fast : public test_case {
         return ggml_lightning_indexer(ctx, q, k, w, m);
     }
 
-    template <typename T, typename F>
-    static void fill(ggml_tensor * t, F value) {
-        std::vector<T> data(ggml_nelements(t));
-        for (size_t i = 0; i < data.size(); ++i) {
-            data[i] = value(i);
-        }
-        ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(T));
-    }
-
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 rng(0xC011);
         for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
@@ -21932,9 +21932,9 @@ struct test_lightning_indexer_fast : public test_case {
                 return (int(rng() >> 8) - 8388608) * (1.0f/8388608);
             };
             if (t->type == GGML_TYPE_F16) {
-                fill<ggml_fp16_t>(t, [&](int64_t i) { return ggml_fp32_to_fp16(value(i)); });
+                fill_indexer_tensor<ggml_fp16_t>(t, [&](int64_t i) { return ggml_fp32_to_fp16(value(i)); });
             } else {
-                fill<float>(t, value);
+                fill_indexer_tensor<float>(t, value);
             }
         }
     }
@@ -22051,6 +22051,120 @@ struct test_lightning_indexer_rows : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// Vulkan decode route: the row-list indexer must give the bytes of a gather followed by the plain indexer
+struct test_lightning_indexer_rows_route : public test_case {
+    static constexpr int64_t hsk = 128, nh = 4;
+    const int64_t kv, n_store, nb, ns;
+    const bool strided, padded;
+    bool vulkan = false;
+    ggml_tensor * candidate = nullptr, * reference = nullptr;
+    backend_dispatch_counter count{"ggml_backend_vk_indexer_rows_count"};
+    backend_dispatch_counter fast_count{"ggml_backend_vk_indexer_rows_fast_count"};
+
+    test_lightning_indexer_rows_route(int64_t kv, int64_t nb, bool strided, int64_t ns = 1, bool padded = false) :
+        kv(kv), n_store(4*kv + 3), nb(nb), ns(ns), strided(strided), padded(padded) {}
+
+    std::string op_desc(ggml_tensor *) override { return "LIGHTNING_INDEXER_ROWS_ROUTE"; }
+    std::string vars() override { return VARS_TO_STR5(kv, nb, ns, strided, padded); }
+    bool run_whole_graph() override { return true; }
+    bool serial_test() override { return true; }
+    bool bytewise_reference() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        vulkan = strcmp(reg, "Vulkan") == 0;
+        const char * require = getenv("GGML_TEST_VK_REQUIRE_INDEXER_ROWS");
+        if (vulkan && require && atoi(require) != 0 && !ggml_backend_supports_op(backend, candidate)) {
+            GGML_ABORT("Vulkan indexer rows route required but unsupported: %s", vars().c_str());
+        }
+        return false; // CPU and CUDA run the same bitwise comparison; Metal reports the op unsupported
+    }
+    std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return { candidate, reference }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
+        const int64_t skip = strided || padded ? hsk : 0;
+        ggml_tensor * store = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, skip + hsk + (padded ? 2 : 0), n_store);
+        ggml_tensor * k = ggml_view_4d(ctx, store, hsk, 1, n_store, 1, store->nb[1], store->nb[1], store->nb[1]*n_store,
+                skip * sizeof(ggml_fp16_t));
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, strided ? 1 : ns);
+
+        candidate = ggml_lightning_indexer_rows(ctx, q, k, w, m, rows);
+        ggml_set_name(candidate, "candidate");
+        if (gf) {
+            ggml_build_forward_expand(gf, candidate);
+        }
+        // GET_ROWS widens the stored halves exactly, as in the model fallback. Only ROWS shares K across streams.
+        ggml_tensor * gathered = ggml_get_rows(ctx, ggml_view_2d(ctx, k, hsk, n_store, k->nb[2], 0), rows);
+        gathered = ggml_reshape_3d(ctx, gathered, hsk, 1, kv);
+        if (ns > 1) {
+            gathered = ggml_repeat_4d(ctx, gathered, hsk, 1, kv, ns);
+        }
+        reference = ggml_lightning_indexer(ctx, q, gathered, w, m);
+        ggml_set_name(reference, "reference");
+        return reference;
+    }
+
+    void initialize_tensors(ggml_context *) override {
+        std::mt19937 rng(4321);
+        std::vector<int32_t> cells(strided ? kv : n_store);
+        if (strided) {
+            for (int64_t i = 0; i < kv; ++i) { cells[i] = 3*i + 2; }
+        } else {
+            std::iota(cells.begin(), cells.end(), 0);
+            std::shuffle(cells.begin(), cells.end(), rng);
+        }
+        ggml_backend_tensor_set(candidate->src[4], cells.data(), 0, kv*sizeof(int32_t));
+
+        auto * q = candidate->src[0], * k = candidate->src[1], * w = candidate->src[2], * m = candidate->src[3];
+        const int64_t anchor = (cells[kv-1]*k->nb[2] + k->view_offs)/sizeof(ggml_fp16_t);
+        fill_indexer_tensor<ggml_fp16_t>(k->view_src, [&](int64_t i) -> ggml_fp16_t {
+            if (i >= anchor && i < anchor + hsk) { return ggml_fp32_to_fp16(i == anchor + hsk - 1 ? 1.f : 0.f); }
+            if (i % 17 == 0) { return ggml_fp16_t(rng() & 0x83ff); } // signed subnormals and zeros
+            return ggml_fp16_t(0x3000 | (rng() & 0x8fff)); // signed normal F16 with all fraction bits varying
+        });
+        auto sample = [&]() { return (int(rng() >> 8) - 8388608) * (1.f/8388608); };
+        fill_indexer_tensor<float>(q, [&](int64_t i) {
+            if (i/(nh*hsk) == nb*ns - 1 && i%hsk == hsk - 1) {
+                const int h = i/hsk % nh;
+                return (h % 2 ? -1.f : 1.f)*(h + 1);
+            }
+            return sample();
+        });
+        fill_indexer_tensor<float>(w, [&](int64_t i) { return i/nh == nb*ns - 1 ? (1 + i%nh)*0.125f : sample(); });
+        const int64_t n_mask = ggml_nelements(m);
+        fill_indexer_tensor<ggml_fp16_t>(m, [&](int64_t i) {
+            return ggml_fp32_to_fp16(i == n_mask - 1 ? -0.25f : (i % 31 == 7 ? -INFINITY : -(i % 17)*0.03125f));
+        });
+        ggml_backend_tensor_memset(candidate, 0xff, 0, ggml_nbytes(candidate));
+        ggml_backend_tensor_memset(reference, 0,    0, ggml_nbytes(reference));
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        count.sample(backend);
+        fast_count.sample(backend);
+        return count.before;
+    }
+    uint64_t fusion_count(ggml_backend_t backend) override { return count.read ? count.read(backend) : 0; }
+    int expected_fusion_delta() override { return vulkan ? 1 : 0; }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (vulkan) {
+            if (!fast_count.read) { return std::string("missing ") + fast_count.name; }
+            const uint64_t delta = fast_count.read(backend) - fast_count.before;
+            if (delta != uint64_t(!padded)) {
+                return std::string(fast_count.name) + ": delta " + std::to_string(delta) +
+                       ", expected " + std::to_string(!padded);
+            }
+        }
+        // An independent oracle on the last row, token and stream: ReLU leaves heads 0 and 2.
+        float last;
+        ggml_backend_tensor_get(candidate, &last, ggml_nbytes(candidate) - sizeof(last), sizeof(last));
+        return last == (1.f + 9.f)/8.f - 0.25f ? "" : "incorrect final score: " + std::to_string(last);
     }
 };
 
@@ -29238,6 +29352,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 100, 1000, 9, 3, GGML_TYPE_F16));
+    for (bool strided : {true, false}) {
+        for (int nb : {1, 2, 4, 8, 63}) {
+            for (int kv : {64, 1000, 4096}) {
+                test_cases.emplace_back(new test_lightning_indexer_rows_route(kv, nb, strided));
+            }
+            test_cases.emplace_back(new test_lightning_indexer_rows_route(65, nb, strided, 3));
+        }
+        test_cases.emplace_back(new test_lightning_indexer_rows_route(31, 2, strided, 3, true));
+    }
 
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
