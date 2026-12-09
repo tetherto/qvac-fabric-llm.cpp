@@ -154,6 +154,9 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
+    // Embedded QVAC requests retain raw model output and carry media out of band.
+    server_http_res_ptr qvac_chat(const server_http_req & req, std::vector<raw_buffer> files);
+
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,

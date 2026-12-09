@@ -34,7 +34,7 @@ static void run(result & out, int predict) {
     }});
     const auto input = payload.dump();
     out.stats.struct_size = sizeof(out.stats);
-    out.status = qvac_fabric_server_run(out.server, out.id, input.data(), input.size(),
+    out.status = qvac_fabric_server_run(out.server, out.id, input.data(), input.size(), nullptr, 0,
         [](const char * data, size_t size, void * user) {
             auto & value = *static_cast<result *>(user);
             value.text.append(data, size);
@@ -43,7 +43,7 @@ static void run(result & out, int predict) {
 }
 
 int main(int argc, char ** argv) try {
-    require(qvac_fabric_server_abi() == 1, "wrong service ABI");
+    require(qvac_fabric_server_abi() == 2, "wrong service ABI");
     char error[2048]{};
     require(!qvac_fabric_server_create("{", 1, error, sizeof(error)), "malformed JSON accepted");
     require(error[0] != '\0', "missing error");
@@ -69,6 +69,11 @@ int main(int argc, char ** argv) try {
     run(repeat, 24);
     require(repeat.status == 0, repeat.error);
     require(first.text == repeat.text, "seeded generation differs");
+    result prefill{server.get(), 6, false};
+    require(qvac_fabric_server_job_begin(server.get(), prefill.id, error, sizeof(error)) == 0, error);
+    run(prefill, 0);
+    require(prefill.status == 0, prefill.error);
+    require(prefill.text.empty() && prefill.stats.generated_tokens == 0, "prefill sampled a token");
     result cancelled{server.get(), 3, true};
     result peer{server.get(), 4, false};
     require(qvac_fabric_server_job_begin(server.get(), cancelled.id, error, sizeof(error)) == 0, error);
