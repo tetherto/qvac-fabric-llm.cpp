@@ -780,7 +780,13 @@ of the examples above with a `mel_valid_mask` input:
   `pos.weight`);
 - matrices may be f32, f16, bf16, the legacy and K-quant block types, or the
   IQ types; the subsampling and depthwise convolution weights f32, f16 or
-  bf16; norms and biases f32.
+  bf16; norms and biases f32;
+- the match records the reference geometry and its offline settings: no
+  x-scaling, full-context attention and non-causal downsampling. As for the
+  EOU template, the layers have no linear or convolution biases, so a GGUF holding one of the optional
+  biases the ggml encoder adds (`ff1`/`ff2` linear, `attn.q`/`k`/`v`/`qkv`/`out`,
+  `conv.pw1`/`dw`/`pw2`) gets `no_template` (`match.absent_tensors`) and keeps
+  its encoder on ggml (`test-parakeet-tdt-encoder-template-match`).
 
 Generation runs the k-means on up to four threads: `qvac-coreml-tool
 generate` takes about 7 minutes on an M2 (23 CPU-minutes), longer when other
