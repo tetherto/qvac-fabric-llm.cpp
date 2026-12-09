@@ -1,6 +1,7 @@
 #include "conversation/live_recognition.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <condition_variable>
@@ -13,6 +14,7 @@
 namespace qvac::conversation {
 namespace {
 constexpr std::size_t maximum_pending_turns = 2;
+constexpr std::size_t maximum_preview_samples = input_sample_rate * 15;
 constexpr auto unknown_token = "<unk>";
 
 std::string clean_transcript(std::string text) {
@@ -27,16 +29,22 @@ std::string clean_transcript(std::string text) {
 
 class SnapshotStream final : public RecognitionStream {
 public:
-    SnapshotStream(Recognizer & recognizer, TranscriptCallback callback, std::size_t interval)
-        : recognizer_(recognizer), callback_(std::move(callback)), interval_(interval) {}
+    SnapshotStream(Recognizer & recognizer, TranscriptCallback callback, std::size_t interval,
+                   const std::atomic<bool> & final_capture)
+        : recognizer_(recognizer), callback_(std::move(callback)), interval_(interval), final_capture_(final_capture) {}
 
     void push(const Audio & audio, Cancellation & stop) override {
         audio_.samples.insert(audio_.samples.end(), audio.samples.begin(), audio.samples.end());
-        if (!stop.cancelled() && audio_.samples.size() - decoded_samples_ >= interval_) decode(stop);
+        const auto preview_size = std::min(audio_.samples.size(), maximum_preview_samples);
+        if (preview_size == decoded_samples_ || stop.cancelled() || final_capture_.load()) return;
+        if (preview_size - decoded_samples_ < interval_ && preview_size != maximum_preview_samples) return;
+        // Keep a stable prefix for consumers that compare successive transcript revisions.
+        if (preview_size == audio_.samples.size()) decode(audio_, stop, true);
+        else decode(Audio{std::vector<float>(audio_.samples.begin(), audio_.samples.begin() + preview_size)}, stop, true);
     }
 
     std::string finish(Cancellation & stop) override {
-        if (!stop.cancelled() && !audio_.samples.empty() && decoded_samples_ != audio_.samples.size()) decode(stop);
+        if (!stop.cancelled() && decoded_samples_ != audio_.samples.size()) decode(audio_, stop, false);
         return stop.cancelled() ? std::string{} : text_;
     }
 
@@ -44,13 +52,15 @@ private:
     Recognizer & recognizer_;
     TranscriptCallback callback_;
     std::size_t interval_, decoded_samples_ = 0;
+    const std::atomic<bool> & final_capture_;
     Audio audio_;
     std::string text_;
 
-    void decode(Cancellation & stop) {
-        text_ = recognizer_.transcribe(audio_, stop);
-        decoded_samples_ = audio_.samples.size();
-        if (!stop.cancelled()) callback_(text_);
+    void decode(const Audio & audio, Cancellation & stop, bool preview) {
+        if (preview && final_capture_.load()) return;
+        text_ = recognizer_.transcribe(audio, stop);
+        decoded_samples_ = audio.samples.size();
+        if (!stop.cancelled() && (!preview || !final_capture_.load())) callback_(text_);
     }
 };
 } // namespace
@@ -124,6 +134,7 @@ public:
             result->set_value({});
         } else {
             state->ended = true;
+            state->final_capture.store(!final_audio.samples.empty());
             enqueue({Kind::finish, state, std::move(final_audio), result});
         }
         return future;
@@ -157,7 +168,12 @@ public:
                 if (job->result) job->result->set_value({});
                 job = jobs_.erase(job);
             }
-            enqueue({Kind::discard, state, {}, {}});
+            // A queued turn cannot have published a hypothesis. Clear only the active
+            // turn, before the worker can start another stream or reuse its turn ID.
+            if (active_ == state) {
+                jobs_.push_front({Kind::discard, state, {}, {}});
+                changed_.notify_one();
+            }
         }
     }
 
@@ -168,6 +184,7 @@ private:
         std::size_t samples = 0;
         bool ended = false;
         std::atomic<bool> discarded{false};
+        std::atomic<bool> final_capture{false};
         std::exception_ptr failure;
     };
     enum class Kind { start, audio, finish, discard, reference };
@@ -232,7 +249,9 @@ private:
         const TranscriptCallback callback = [this, state](const std::string & text) { publish(state, text); };
         stream_ = recognizer_.start_stream(callback);
         native_stream_ = bool(stream_);
-        if (!stream_) stream_ = std::make_unique<SnapshotStream>(recognizer_, callback, options_.snapshot_interval_samples);
+        if (!stream_) {
+            stream_ = std::make_unique<SnapshotStream>(recognizer_, callback, options_.snapshot_interval_samples, state->final_capture);
+        }
     }
 
     void complete(const Job & job) {
@@ -295,6 +314,7 @@ private:
             if (job.state->discarded.load() || job.state->failure) return;
             if (job.kind == Kind::start) begin(job.state);
             else if (stream_ && active_ == job.state && !cancellation_.cancelled()) {
+                if (!native_stream_ && job.state->final_capture.load()) return;
                 if (native_stream_ && options_.finalize_with_batch) {
                     active_audio_.samples.insert(active_audio_.samples.end(), job.audio.samples.begin(), job.audio.samples.end());
                 }

@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -168,6 +168,46 @@ test('a later log write failure requests graceful shutdown and returns failure',
   assert.equal(child.killed, false);
   assert.equal(signals.listenerCount('SIGINT'), 0);
   assert.match(errors.text(), /Conversation log failed: disk full\\x1b\[2J/);
+});
+
+test('a slow log pauses both child streams until it drains', { timeout: TEST_WATCHDOG_MS }, async () => {
+  const child = fakeChild();
+  const event = '{"type":"transcript","text":"Hello","turn":1}\n';
+  const diagnostic = 'native diagnostic\n';
+  const chunks = [];
+  let releaseFirstWrite;
+  let notifyFirstWrite;
+  const firstWrite = new Promise(resolve => { notifyFirstWrite = resolve; });
+  const log = new Writable({
+    highWaterMark: 1,
+    write(chunk, _encoding, callback) {
+      chunks.push(chunk.toString());
+      if (chunks.length === 1) {
+        releaseFirstWrite = callback;
+        notifyFirstWrite();
+      } else setImmediate(callback);
+    },
+  });
+  const result = runConversation(createDefaults(), 'terminal.log', [], {
+    createLog: async () => log, output: outputSink(), errorOutput: outputSink(), signals: new EventEmitter(),
+    spawnProcess: () => {
+      setImmediate(() => child.stdout.write(event));
+      return child;
+    },
+  });
+  await firstWrite;
+  assert.equal(child.stdout.isPaused(), true);
+  assert.equal(child.stderr.isPaused(), true);
+  const drained = Promise.all([once(child.stdout, 'end'), once(child.stderr, 'end')]);
+  child.stdout.end(event + event);
+  child.stderr.end(diagnostic);
+  assert.equal(log.writableLength, Buffer.byteLength(event));
+  releaseFirstWrite();
+  await drained;
+  child.emit('close', 0);
+  assert.equal(await result, 0);
+  assert.equal(chunks.join('').split(event).length - 1, 3);
+  assert(chunks.includes(diagnostic));
 });
 
 test('a native child that ignores log-failure shutdown is killed after the stop timeout', async t => {

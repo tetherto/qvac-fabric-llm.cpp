@@ -122,11 +122,16 @@ struct BlockedRecognizer : Recognizer {
     std::mutex mutex;
     std::condition_variable changed;
     bool entered = false, released = false;
+    std::size_t block_call = 1;
+    std::vector<std::size_t> decode_sizes;
     std::string transcribe(const Audio & audio, Cancellation &) override {
         std::unique_lock<std::mutex> lock(mutex);
-        entered = true;
-        changed.notify_all();
-        changed.wait(lock, [&] { return released; });
+        decode_sizes.push_back(audio.samples.size());
+        if (decode_sizes.size() == block_call) {
+            entered = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
         return "generation " + std::to_string(static_cast<int>(audio.samples.front()));
     }
     void wait_entered() {
@@ -149,6 +154,75 @@ struct ReleaseCallback {
     std::promise<void> & signal;
     ~ReleaseCallback() { try { signal.set_value(); } catch (const std::future_error &) {} }
 };
+
+void test_batch_preview_decodes_a_bounded_prefix() {
+    BlockedRecognizer recognizer;
+    Cancellation session;
+    LiveRecognition live(recognizer, session, {});
+    ReleaseBlockedRecognizer release{recognizer};
+    constexpr auto preview_samples = 15 * input_sample_rate;
+    const std::vector<float> samples(2 * preview_samples, 1.0f);
+    live.start(1);
+    live.push(1, samples.data(), samples.size());
+    recognizer.wait_entered();
+    auto result = live.finish(1);
+    recognizer.release();
+    require(result.get() == "generation 1" &&
+        recognizer.decode_sizes == std::vector<std::size_t>{preview_samples, samples.size()},
+        "Batch preview exceeded its window or finalization lost the complete utterance");
+}
+
+void test_final_pcm_bypasses_queued_batch_previews() {
+    BlockedRecognizer recognizer;
+    Cancellation session;
+    std::vector<std::string> partials;
+    LiveRecognition live(recognizer, session, [&](int, const auto & text) { partials.push_back(text); }, {64, chunk_samples});
+    ReleaseBlockedRecognizer release{recognizer};
+    const std::vector<float> preview(chunk_samples, 1.0f);
+    const std::vector<float> final(chunk_samples * 3, 2.0f);
+    live.start(1);
+    live.push(1, preview.data(), preview.size());
+    recognizer.wait_entered();
+    live.push(1, preview.data(), preview.size());
+    auto result = live.finish(1, Audio{final});
+    recognizer.release();
+    require(result.get() == "generation 2" &&
+        recognizer.decode_sizes == std::vector<std::size_t>{preview.size(), final.size()},
+        "Queued provisional PCM delayed or replaced final batch recognition");
+    require(partials == std::vector<std::string>{"generation 2"}, "An in-flight preview published after final PCM arrived");
+}
+
+void test_repeated_pending_discards_preserve_only_the_active_clear() {
+    BlockedRecognizer recognizer;
+    recognizer.block_call = 2;
+    Cancellation session;
+    std::promise<void> visible;
+    std::vector<std::pair<int, std::string>> partials;
+    LiveRecognition live(recognizer, session, [&](int turn, const auto & text) {
+        partials.emplace_back(turn, text);
+        if (partials.size() == 1) visible.set_value();
+    }, {16, 1});
+    ReleaseBlockedRecognizer release{recognizer};
+    const float first = 1, next = 2;
+    live.start(1);
+    live.push(1, &first, 1);
+    require(visible.get_future().wait_for(2s) == std::future_status::ready, "First hypothesis never became visible");
+    live.push(1, &first, 1);
+    recognizer.wait_entered();
+    live.discard(1);
+    constexpr int repeat_count = 2000;
+    for (int turn = 2; turn <= repeat_count; ++turn) {
+        require(live.try_start(turn), "A pending discard failed to release its slot");
+        live.discard(turn);
+    }
+    live.start(1);
+    live.push(1, &next, 1);
+    auto result = live.finish(1);
+    recognizer.release();
+    require(result.get() == "generation 2" &&
+        partials == std::vector<std::pair<int, std::string>>{{1, "generation 1"}, {1, {}}, {1, "generation 2"}},
+        "Queued discards accumulated clears or erased the reused turn's live transcript");
+}
 
 void test_discard_clear_follows_inflight_callback() {
     SnapshotRecognizer recognizer;
@@ -240,18 +314,23 @@ void test_try_start_reports_capacity_without_masking_invalid_turns() {
 }
 
 void test_throwing_discard_callback_does_not_stop_worker() {
-    SnapshotRecognizer recognizer;
+    BlockedRecognizer recognizer;
     Cancellation session;
     std::atomic<int> clears{0};
     LiveRecognition live(recognizer, session, [&](int, const std::string & text) {
         if (text.empty()) { ++clears; throw std::runtime_error("Discard callback failed"); }
     }, {16, 1});
-    const float sample = 0.1f;
+    ReleaseBlockedRecognizer release{recognizer};
+    const float sample = 1;
     live.start(1);
+    live.push(1, &sample, 1);
+    recognizer.wait_entered();
     live.discard(1);
     live.start(2);
     live.push(2, &sample, 1);
-    require(live.finish(2).get() == "heard 1", "A throwing discard callback terminated the ASR worker");
+    auto second = live.finish(2);
+    recognizer.release();
+    require(second.get() == "generation 1", "A throwing discard callback terminated the ASR worker");
     require(clears.load() == 1, "The discard notification was skipped instead of handled");
 }
 
@@ -367,6 +446,9 @@ void test_playback_reference_validation_and_session_stop() {
 int main() {
     try {
         test_snapshot_updates_and_finalization();
+        test_batch_preview_decodes_a_bounded_prefix();
+        test_final_pcm_bypasses_queued_batch_previews();
+        test_repeated_pending_discards_preserve_only_the_active_clear();
         test_native_revisions_replace_partial_text();
         test_native_final_pass_corrects_the_provisional_hypothesis();
         test_discard_suppresses_stale_reused_turn();

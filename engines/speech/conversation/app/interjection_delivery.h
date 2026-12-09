@@ -17,12 +17,14 @@ struct ListeningTurn {
     std::vector<float> samples;
     std::string interjection;
     std::string checked_transcript;
+    bool checked_suffix = false;
 };
 
 // Only an endpoint requested while speech is active may carry a prepared reply.
 template<class Input, class Accepted>
 std::optional<ListeningTurn> deliver_interjection(Input & input, const std::string & proposal,
-    const std::string & checked_transcript, std::chrono::milliseconds poll_interval, Accepted accepted) {
+    const std::string & checked_transcript, std::chrono::milliseconds poll_interval, Accepted accepted,
+    bool checked_suffix = false) {
     if (auto completed = input.wait_turn_for(std::chrono::milliseconds::zero())) {
         return ListeningTurn{std::move(*completed), {}, {}};
     }
@@ -33,10 +35,10 @@ std::optional<ListeningTurn> deliver_interjection(Input & input, const std::stri
         return {};
     }
     accepted();
-    return ListeningTurn{input.wait_turn(), proposal, checked_transcript};
+    return ListeningTurn{input.wait_turn(), proposal, checked_transcript, checked_suffix};
 }
 
-inline std::string canonical_interjection_transcript(const std::string & source) {
+inline std::string canonical_interjection_transcript(const std::string & source, std::vector<std::size_t> * offsets = nullptr) {
     constexpr auto formatting_separators = ".,;:!?\"";
     std::string result;
     for (std::size_t index = 0; index < source.size(); ++index) {
@@ -48,20 +50,31 @@ inline std::string canonical_interjection_transcript(const std::string & source)
             (!numeric_separator && std::strchr(formatting_separators, value));
         if (separator) {
             if (!result.empty() && result.back() != ' ') result += ' ';
+            else continue;
         } else {
             result += static_cast<char>(std::tolower(value));
         }
+        if (offsets) offsets->push_back(index);
     }
     if (!result.empty() && result.back() == ' ') result.pop_back();
     return result;
 }
 
 // A draft is valid only for the words checked before requesting the endpoint.
-inline std::string finalized_interjection(const ListeningTurn & listening, const std::string & transcript) {
+inline std::string matching_final_window(const ListeningTurn & listening, const std::string & transcript) {
     if (listening.interjection.empty() || transcript.empty()) return {};
-    if (canonical_interjection_transcript(listening.checked_transcript) ==
-        canonical_interjection_transcript(transcript)) return listening.interjection;
-    return {};
+    auto checked = canonical_interjection_transcript(listening.checked_transcript);
+    std::vector<std::size_t> offsets;
+    const auto final = canonical_interjection_transcript(transcript, listening.checked_suffix ? &offsets : nullptr);
+    if (checked.empty() || checked.size() > final.size()) return {};
+    const auto start = final.size() - checked.size();
+    if (!start) return checked == final ? transcript : std::string{};
+    if (!listening.checked_suffix || final[start - 1] != ' ' || final.compare(start, checked.size(), checked) != 0) return {};
+    return transcript.substr(offsets[start]);
+}
+
+inline std::string finalized_interjection(const ListeningTurn & listening, const std::string & transcript) {
+    return matching_final_window(listening, transcript).empty() ? std::string{} : listening.interjection;
 }
 
 enum class ListeningReplyKind { ordinary, interjection, listen };
@@ -75,13 +88,14 @@ inline ListeningReply plan_listening_reply(InterjectionEvaluator * evaluator, co
     const ListeningTurn & listening, const std::string & transcript, Cancellation & cancellation,
     bool allow_evaluation = true) {
     if (cancellation.cancelled() || transcript.empty()) return {};
-    const auto prepared = finalized_interjection(listening, transcript);
+    const auto final_window = matching_final_window(listening, transcript);
+    const auto prepared = final_window.empty() ? std::string{} : listening.interjection;
     if (!evaluator) return prepared.empty() ? ListeningReply{ListeningReplyKind::ordinary, {}}
         : ListeningReply{ListeningReplyKind::interjection, prepared};
     const auto preference = evaluator->observe_preferences(history, transcript);
     if (requests_reply(transcript)) return {ListeningReplyKind::ordinary, {}};
     if (!prepared.empty() && allow_evaluation &&
-        evaluator->still_applies(listening.checked_transcript, transcript, cancellation, prepared)) {
+        evaluator->still_applies(final_window, final_window, cancellation, prepared)) {
         return {ListeningReplyKind::interjection, prepared};
     }
     if (preference == InterjectionPreference::finish_first) return {};

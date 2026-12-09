@@ -136,6 +136,28 @@ struct EndpointModel : LanguageModel {
     }
 };
 
+void test_forced_endpoint_revalidates_a_matching_suffix() {
+    FakeCapture capture;
+    capture.forced = true;
+    const auto listening = deliver_interjection(capture, proposal, checked, 100ms, [] {}, true);
+    require(bool(listening), "Forced endpoint did not retain its checked window");
+    InterjectionConfig config;
+    std::string prefix;
+    while (prefix.size() <= config.maximum_partial_chars) prefix += "I am continuing my explanation. ";
+    const auto transcript = prefix + "BITCOIN can be sent without a bank!";
+    EndpointModel model;
+    model.replies = {"SPEAK"};
+    InterjectionEvaluator evaluator(model, config);
+    Cancellation cancellation;
+    const auto decision = plan_listening_reply(&evaluator, {}, *listening, transcript, cancellation);
+    require(decision.kind == ListeningReplyKind::interjection && decision.text == proposal && model.calls == 1,
+            "Matching final suffix was not accepted and revalidated within the interjection budget");
+    require(finalized_interjection(*listening, transcript + " New topic.").empty(),
+            "Extra words after the checked window did not invalidate the draft");
+    require(finalized_interjection(*listening, prefix + "Altbitcoin can be sent without a bank!").empty(),
+            "Checked text was incorrectly matched in the middle of a word");
+}
+
 constexpr auto correction_condition =
     "Hello, I want you to interrupt me only when you see that I am saying something that is wrong, okay? So I will start.";
 
@@ -205,6 +227,7 @@ int main() {
         test_natural_and_raced_endpoints_discard_draft();
         test_forced_endpoint_reuses_only_unchanged_context();
         test_inactive_capture_discards_proposal();
+        test_forced_endpoint_revalidates_a_matching_suffix();
         test_numeric_and_negation_changes_require_ordinary_generation();
         test_natural_endpoints_respect_correction_conditions();
         test_endpoint_correction_and_explicit_question();

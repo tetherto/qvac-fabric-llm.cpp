@@ -1,8 +1,10 @@
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const test = require('node:test');
+const { promisify } = require('node:util');
 
 const executable = process.env.CONVERSATION_CONTROL_TEST_EXECUTABLE;
+const cli = process.env.CONVERSATION_CLI_TEST_EXECUTABLE;
 const PROCESS_TIMEOUT_MS = 8000;
 
 async function runProcess(t, mode, action) {
@@ -44,3 +46,16 @@ test('stdin stop exits while stdout stays open and stalled',
 
 test('event backlog failure exits while stdout stays open and stalled',
   { skip: !executable }, t => runProcess(t, 'backlog-stalled'));
+
+test('native backend diagnostics escape controls in a failed model path', { skip: !cli }, async () => {
+  const path = 'missing-model-\x1b[2J.gguf';
+  const run = promisify(execFile);
+  await assert.rejects(run(cli, ['--text', 'Hello', '--llm-model', path, '--tts-model', 'unused.gguf', '--no-play'],
+    { timeout: PROCESS_TIMEOUT_MS }), error => {
+    assert.equal(error.code, 1);
+    const backend = error.stderr.split('\n').find(line => line.includes('gguf_init_from_file: failed to open'));
+    assert(backend?.includes('missing-model-\\x1b[2J.gguf'), error.stderr);
+    assert(!error.stderr.includes('\x1b'));
+    return true;
+  });
+});

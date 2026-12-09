@@ -224,6 +224,10 @@ if(CONVERSATION_BUILD_TESTS)
         set_tests_properties(conversation-control-subprocess PROPERTIES
             ENVIRONMENT "CONVERSATION_CONTROL_TEST_EXECUTABLE=$<TARGET_FILE:test-conversation-control-process>"
             TIMEOUT 30)
+        if(TARGET qvac-conversation-cli)
+            set_property(TEST conversation-control-subprocess APPEND PROPERTY
+                ENVIRONMENT "CONVERSATION_CLI_TEST_EXECUTABLE=$<TARGET_FILE:qvac-conversation-cli>")
+        endif()
     endif()
     add_executable(test-conversation-playback-feedback app/playback_feedback.test.cpp)
     target_include_directories(test-conversation-playback-feedback PRIVATE app)
