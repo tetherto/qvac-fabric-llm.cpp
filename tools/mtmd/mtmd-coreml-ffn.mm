@@ -17,8 +17,14 @@
 namespace {
 constexpr int rows = 512;
 constexpr int min_tokens = 256;
-constexpr int metal_channels = 1024;
-constexpr int max_chunks = 32; // 16384 rows, the largest default image
+// the Qwen3.5-2B/4B vision encoder and the bundled template gelu-f16-h1024-c3072
+constexpr int n_layers = 24;
+constexpr int hidden_size = 1024;
+constexpr int ffn_channels = 4096;
+constexpr int coreml_channels = 3072;
+constexpr int metal_channels = ffn_channels - coreml_channels;
+// each chunk adds about 7 graph nodes per layer; keep the graph within its fixed max_nodes
+constexpr int max_chunks = 32;
 std::mutex registry_mutex;
 size_t registered_runtimes = 0;
 
@@ -160,20 +166,24 @@ otf_template builtin_template() {
     result.layout_text.assign(reinterpret_cast<const char *>(ffn_gelu_layout_txt), sizeof(ffn_gelu_layout_txt));
     std::istringstream input(result.layout_text);
     result.parse(input);
-    require(result.hidden == 1024 && result.channels == 3072, "invalid bundled FFN template");
+    require(result.hidden == hidden_size && result.channels == coreml_channels, "invalid bundled FFN template");
     return result;
 }
 } // namespace
 
-mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, const std::string & mmproj_path, const std::string & cache_dir, std::string & error) {
+mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t backend, const std::string & mmproj_path,
+        const std::string & cache_dir, std::string & error) {
     @autoreleasepool {
         try {
             require(!cache_dir.empty(), "cache directory is required");
             if (@available(macOS 15.0, iOS 18.0, *)) {} else { throw std::runtime_error("Core ML FFN requires macOS 15 or iOS 18"); }
+            // the shared events are created on the default Metal device
+            ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+            require(dev && std::string(ggml_backend_dev_name(dev)) == "MTL0", "Core ML FFN requires the default Metal device");
             const auto & hp = model.hparams;
             require(model.modality == MTMD_MODALITY_VISION && model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
-                hp.n_embd == 1024 && hp.n_ff == 4096 && hp.ffn_op == FFN_GELU && !model.layers.empty(),
-                "Core ML FFN supports the Qwen3.5 vision encoder (1024 hidden, 4096 FFN channels, GELU)");
+                model.layers.size() == size_t(n_layers) && hp.n_embd == hidden_size && hp.n_ff == ffn_channels && hp.ffn_op == FFN_GELU,
+                "Core ML FFN supports the Qwen3.5-2B/4B vision encoder (24 layers, 1024 hidden, 4096 FFN channels, GELU)");
             for (const auto & layer : model.layers) {
                 require(layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b && !layer.ff_gate_w &&
                     layer.ff_up_w->ne[0] == hp.n_embd && layer.ff_up_w->ne[1] == hp.n_ff &&
@@ -277,7 +287,6 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
     const int64_t m = metal_channels;
     const int64_t n = ggml_nrows(input);
     const int64_t chunks = n / rows + (n % rows >= min_tokens ? 1 : 0);
-    // each chunk adds about 7 graph nodes per layer; keep the graph within its fixed max_nodes
     if (n < min_tokens || chunks > max_chunks) {
         return nullptr;
     }
@@ -295,7 +304,7 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
     auto * u = ggml_add(ctx, ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, m, up->nb[1], 0), input), ggml_view_1d(ctx, up_b, m, 0));
     auto * gpu = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, m, down->ne[1], down->nb[1], 0), ggml_gelu(ctx, u));
     ggml_build_forward_expand(graph, gpu);
-    ggml_tensor * ane = nullptr;
+    std::vector<ggml_tensor *> parts;
     for (int64_t c = 0; c < chunks; ++c) {
         // the identity op waits on the GPU and keeps the input alive until the worker has read it
         ggml_tensor * dependencies[] = {started[c].second, gpu};
@@ -303,7 +312,7 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
         auto * partial = ggml_view_2d(ctx, finish, hidden, rows, finish->nb[1], 0);
         const int64_t count = std::min<int64_t>(rows, n - c * rows);
         if (count < rows) { partial = ggml_view_2d(ctx, partial, hidden, count, partial->nb[1], 0); }
-        ane = ane ? ggml_concat(ctx, ane, partial, 1) : partial;
+        parts.push_back(partial);
     }
     if (chunks * rows < n) {
         // rows after the last chunk run the Core ML channels on Metal
@@ -312,7 +321,15 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
         auto * ut = ggml_add(ctx, ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, rest, up->nb[1], m * up->nb[1]), x),
             ggml_view_1d(ctx, up_b, rest, m * ggml_element_size(up_b)));
         auto * dt = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, rest, hidden, down->nb[1], ggml_row_size(down->type, m)), ggml_gelu(ctx, ut));
-        ane = ane ? ggml_concat(ctx, ane, dt, 1) : dt;
+        parts.push_back(dt);
     }
-    return ggml_add(ctx, ggml_add(ctx, gpu, ane), down_b);
+    // join neighbours pairwise so each row is copied about log2(parts) times; the finish ops keep the start order
+    while (parts.size() > 1) {
+        size_t joined = 0;
+        for (size_t i = 0; i < parts.size(); i += 2) {
+            parts[joined++] = i + 1 < parts.size() ? ggml_concat(ctx, parts[i], parts[i + 1], 1) : parts[i];
+        }
+        parts.resize(joined);
+    }
+    return ggml_add(ctx, ggml_add(ctx, gpu, parts[0]), down_b);
 }

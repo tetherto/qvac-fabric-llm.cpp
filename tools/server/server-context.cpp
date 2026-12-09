@@ -1276,7 +1276,7 @@ private:
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 
         std::string & mmproj_path = params_base.mmproj.path;
-        const std::string coreml_ffn_cache = has_mmproj && params_base.coreml_ffn ? common_coreml_ffn_cache(params_base) : "";
+        const std::string coreml_ffn_cache = has_mmproj && params_base.coreml_ffn_vision ? common_coreml_ffn_cache(params_base) : "";
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
             mparams.use_gpu          = params_base.mmproj_use_gpu;

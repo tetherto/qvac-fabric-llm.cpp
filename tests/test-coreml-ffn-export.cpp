@@ -75,6 +75,14 @@ int main() {
         check(f16_bytes.size() == 448 && memcmp(f16_bytes.data() + 128, up_rows, 8) == 0, "FP16 up rows of the channel range");
         check(memcmp(f16_bytes.data() + 256, bias, 4) == 0, "FP16 up bias of the channel range");
         check(memcmp(f16_bytes.data() + 384, down_cols, 8) == 0, "FP16 down columns of the channel range");
+        for (_Float16 * value : {&vision.up[4], &vision.up_bias[2], &vision.down[3]}) {
+            const _Float16 saved = *value;
+            *value = _Float16(INFINITY);
+            bool rejected_f16 = false;
+            try { otf_write_package(f16, vision, 2, dir / "f16-inf"); } catch (const std::runtime_error &) { rejected_f16 = true; }
+            check(rejected_f16, "non-finite FP16 weights and up biases must be rejected");
+            *value = saved;
+        }
 
         // otf_layer::read from a GGUF: gated text FFN (blk.), non-gated vision FFN with an up bias (v.blk.)
         const auto gguf_path = dir / "ffn.gguf";

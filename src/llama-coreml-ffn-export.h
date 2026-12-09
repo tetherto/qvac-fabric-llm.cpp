@@ -130,6 +130,12 @@ struct otf_layer {
     }
 };
 
+static void otf_require_finite(const _Float16 * v, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(float(v[i]))) { throw std::runtime_error("non-finite FFN weight"); }
+    }
+}
+
 // per-row symmetric int8 as coremltools linear_symmetric per_channel makes it: FP16 arithmetic, round half to even.
 // pre scales the FP16 weights first (0.5 for gate: coremltools folds the x/2 of the tanh SiLU into the gate conv)
 static void otf_quantize(const _Float16 * src, size_t stride, int64_t rows, int64_t cols, float pre, int8_t * q, _Float16 * s) {
@@ -214,6 +220,7 @@ static void otf_write_package(const otf_template & t, const otf_layer & w, int c
         } else if (b.role == "upb") {
             const size_t n = size_t(b.end - b.start);
             if (w.up_bias.size() != size_t(w.inter) || n * sizeof(_Float16) != b.size) { throw std::runtime_error("up bias differs from the template"); }
+            otf_require_finite(w.up_bias.data() + c0 + b.start, n);
             out.write((const char *) (w.up_bias.data() + c0 + b.start), b.size);
         } else if (b.kind == "data" && b.dtype == 1 && (b.role == "up" || b.role == "down")) {
             // FP16 weights, not quantized
@@ -228,6 +235,7 @@ static void otf_write_package(const otf_template & t, const otf_layer & w, int c
                 }
             }
             if (rows.size() * sizeof(_Float16) != b.size) { throw std::runtime_error("blob size differs from the template"); }
+            otf_require_finite(rows.data(), rows.size());
             out.write((const char *) rows.data(), b.size);
         } else {
             const auto & q = quantized(b);
