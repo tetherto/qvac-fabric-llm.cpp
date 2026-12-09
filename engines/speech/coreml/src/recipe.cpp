@@ -1534,6 +1534,17 @@ void Template::init(bool hash_files) {
         if (auto a = it->find("architecture"); a != it->end() && a->is_string()) info_.match_architecture = *a;
         if (auto m = it->find("metadata"); m != it->end()) {
             if (!m->is_object()) throw std::runtime_error("template.json: match.metadata must be an object");
+            // A value is the one the GGUF must hold, or {"one_of": [...]}:
+            // any of those (a GGUF value is never an object).
+            for (auto v = m->begin(); v != m->end(); ++v) {
+                if (!v->is_object()) continue;
+                const auto one = v->find("one_of");
+                if (v->size() != 1 || one == v->end() || !one->is_array() || one->empty() ||
+                    std::any_of(one->begin(), one->end(), [](const nlohmann::json & x) { return x.is_object(); })) {
+                    throw std::runtime_error("template.json: match.metadata " + v.key() +
+                                             " must be a value or {\"one_of\": [values]}");
+                }
+            }
             info_.match_metadata_json = m->dump();
         }
         if (auto a = it->find("absent_tensors"); a != it->end()) {
@@ -1699,8 +1710,15 @@ MatchResult match(const Template & t, const TensorSource & src) {
                 return m;
             }
             const nlohmann::json g = nlohmann::json::parse(got, nullptr, false);
-            if (g != it.value()) {
-                m.reason = "metadata " + it.key() + " is " + got + ", the template needs " + it.value().dump();
+            const nlohmann::json & v = it.value();
+            if (v.is_object()) {
+                const nlohmann::json & one = v.at("one_of");
+                if (std::find(one.begin(), one.end(), g) == one.end()) {
+                    m.reason = "metadata " + it.key() + " is " + got + ", the template needs one of " + one.dump();
+                    return m;
+                }
+            } else if (g != v) {
+                m.reason = "metadata " + it.key() + " is " + got + ", the template needs " + v.dump();
                 return m;
             }
         }

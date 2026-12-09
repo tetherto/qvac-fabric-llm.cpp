@@ -2642,6 +2642,69 @@ void case_match() {
         }
         CHECK_MSG(threw, "match.absent_tensors " + bad.dump() + " is refused");
     }
+
+    // A metadata value {"one_of": [...]}: the equivalent spellings a
+    // converter writes, any of which matches.
+    TemplateSpec spelled = toy_spec();
+    spelled.id = "toy-one-of";
+    spelled.match["metadata"]["toy.ctx"] = json{{"one_of", json::array({"None", "default"})}};
+    auto o = make_template(td / "one-of", spelled);
+    auto with_ctx = [&](const std::vector<TM> & extra) {
+        std::vector<TM> mm = meta;
+        mm.insert(mm.end(), extra.begin(), extra.end());
+        MemSource src({TT{"a", T_F32, {2, 3}, six}}, mm);
+        return recipe::match(*o, src);
+    };
+    CHECK(with_ctx({{"toy.ctx", "str", "None"}}).ok);
+    CHECK(with_ctx({{"toy.ctx", "str", "default"}}).ok);
+    m = with_ctx({{"toy.ctx", "str", "causal"}});
+    CHECK_MSG(!m.ok && m.reason == "metadata toy.ctx is \"causal\", the template needs one of [\"None\",\"default\"]",
+              m.reason);
+    m = with_ctx({});
+    CHECK_MSG(!m.ok && m.reason == "metadata toy.ctx is absent", m.reason);
+    // Anything else that is an object is refused when the template loads.
+    for (const json & bad :
+         {json{{"one_of", json::array()}}, json{{"one_of", "None"}},
+          json{{"one_of", json::array({"None"})}, {"also", 1}}, json{{"one_of", json::array({json{{"a", 1}}})}},
+          json{{"any_of", json::array({"None"})}}}) {
+        TemplateSpec sp = toy_spec();
+        sp.id = "toy-bad-one-of";
+        sp.match["metadata"]["toy.ctx"] = bad;
+        const std::string dir = td / "bad-one-of";
+        fs::remove_all(dir);
+        bool threw = false;
+        try {
+            make_template(dir, sp);
+        } catch (const std::exception & x) {
+            threw = std::string(x.what()).find("match.metadata toy.ctx must be a value or") != std::string::npos;
+        }
+        CHECK_MSG(threw, "match.metadata " + bad.dump() + " is refused");
+    }
+}
+
+// parse() warns about a palettized weight whose groups hold 4097 to 9999
+// values: fp16_kmeans clusters each in seconds. Smaller groups, and groups
+// from 10000 values (kmeans1d), get no warning.
+void case_slow_group_warning() {
+    auto warnings = [](int64_t rows, int64_t cols, int64_t group) {
+        const std::string dims = "[" + std::to_string(rows) + "," + std::to_string(cols) + "]";
+        const std::string elems = std::to_string(rows * cols);
+        const std::string g = std::to_string(group), groups = std::to_string(rows / (group ? group : rows) * 4);
+        return recipe::parse(recipe_text("t", zeros64(), "source \"w\" f32 " + dims + "\n",
+                                         {let_("w = t(\"w\")"),
+                                          blob("uint2", std::stoull(elems), "lut_indices(w, 2, " + g + ", 0)"),
+                                          blob("fp16", std::stoull(groups), "f16(lut_values(w, 2, " + g + ", 0))")}))
+            .warnings;
+    };
+    CHECK(warnings(8, 512, 8).empty());                           // 4096 values a group
+    CHECK(warnings(8, 1250, 8).empty());                          // 10000: kmeans1d
+    CHECK(warnings(16, 1024, 0).empty());                         // 16384 in the one group
+    const std::vector<std::string> slow = warnings(16, 1024, 8);  // 2 groups of 8192 values
+    CHECK_MSG(slow.size() == 1 && slow[0].rfind("recipe:", 0) == 0 &&
+                  slow[0].find("2 groups of 8192 values") != std::string::npos,
+              slow.empty() ? "no warning" : slow[0]);
+    CHECK(warnings(4097, 1, 4097).size() == 1);  // 4097 values: the first slow size
+    CHECK(warnings(9999, 1, 9999).size() == 1);  // 9999: the last
 }
 
 // ---- template names --------------------------------------------------------------------------

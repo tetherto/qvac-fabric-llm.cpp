@@ -541,9 +541,10 @@ struct MatchResult {
 };
 
 // template.json `match`: general.architecture, the required metadata
-// values, every recipe `source` (name, allowed type, shape), every `meta`
-// declaration (present, declared type) and, for each provided() key the
-// recipe uses, a registered implementation.
+// values (each the value itself, or {"one_of": [values]} for several
+// equivalent spellings), every recipe `source` (name, allowed type, shape),
+// every `meta` declaration (present, declared type) and, for each provided()
+// key the recipe uses, a registered implementation.
 MatchResult match(const Template & t, const TensorSource & src);
 
 }  // namespace recipe

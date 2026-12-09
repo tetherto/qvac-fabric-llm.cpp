@@ -431,7 +431,9 @@ script).
 3. Complete `recipe.txt` by hand (the recipe language: `include/qvac_coreml/recipe.h`
    and the vocabulary below).
 4. Write `template.json` with the fields only the author knows (`family`,
-   `stage`, `export_kind`, `match.metadata`, `match.absent_tensors` for the
+   `stage`, `export_kind`, `match.metadata` (each key's required value, or
+   `{"one_of": [...]}` when the converter writes several equivalent
+   spellings), `match.absent_tensors` for the
    optional tensors the engine would use but the export folded away (a name the
    recipe reads is refused), `exporter` with `{gguf}` and
    `{out}` in its `args`, `default_compute_units`, `memory`), then extract:
