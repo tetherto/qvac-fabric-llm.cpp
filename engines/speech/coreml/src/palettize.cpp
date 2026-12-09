@@ -19,6 +19,11 @@
 #include <numeric>
 #include <thread>
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
+
 namespace QVAC_COREML_NS {
 namespace palettize {
 
@@ -387,10 +392,18 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
             for (uint16_t h : seen) counts[h] = 0;
         }
     };
+#if defined(__APPLE__)
+    // The helpers run at the caller's QoS class (the scheduler's prepare
+    // worker is utility), not at the default a new thread gets.
+    const qos_class_t qos = qos_class_self();
+#endif
     // An exception ends its worker and halts the others; the first is kept.
     auto guarded = [&](bool caller, unsigned helper) noexcept {
         try {
             if (!caller) {
+#if defined(__APPLE__)
+                if (qos != QOS_CLASS_UNSPECIFIED) pthread_set_qos_class_self_np(qos, 0);
+#endif
                 if (ThreadHook hook = g_thread_hook.load()) hook(helper, true);
             }
             worker(caller);

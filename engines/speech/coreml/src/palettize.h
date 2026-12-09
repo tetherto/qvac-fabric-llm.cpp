@@ -46,8 +46,9 @@ struct Result {
 using Stop = std::function<bool()>;
 
 // Palettizes `half` (the weight's fp16 bit patterns, row-major, every value
-// finite) on the calling thread and up to `threads` - 1 helper threads; the
-// result does not depend on the thread count, and a helper that cannot be
+// finite) on the calling thread and up to `threads` - 1 helper threads at
+// its QoS class (Apple); the result does not depend on the thread count, and
+// a helper that cannot be
 // started leaves its groups to the others. Errors (`out` is then
 // incomplete): a geometry the recipe checker would have rejected
 // (deterministic); `stop` returned true (transient, failed::INTERRUPTED); an

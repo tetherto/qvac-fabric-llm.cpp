@@ -612,8 +612,12 @@ the nearest entry is best, which makes the clusters contiguous; for a fixed
 cluster the best entry is the fp16 value nearest its mean). The optimal
 clustering with exact centroids is not enough there: rounding its centroids
 can cost more than the exporter's clustering. The LUT holds the centroids in
-ascending order, then zeros. The work runs on up to four threads (half the
-host's), with the same result for any count.
+ascending order, then zeros. The work runs on the calling thread and up to
+three helpers (half the host's threads in all, at the calling thread's QoS
+class on Apple platforms), with the same result for any count; an exception
+in any of them ends the clustering with a transient error once every thread
+has stopped, and a helper that cannot be started leaves its groups to the
+others.
 
 A `lut` pair passes `verify` group by group: the group's indices and LUT are
 byte-equal, or its reconstruction error (the sum of `(lut[index] - x)^2` over

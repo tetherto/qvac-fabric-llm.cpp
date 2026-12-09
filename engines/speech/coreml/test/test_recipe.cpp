@@ -23,6 +23,11 @@
 
 #include <sys/wait.h>
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
+
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "ggml.h"
 #include "gguf.h"
@@ -958,6 +963,50 @@ void case_palettize_failures() {
             return false;
         });
     CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("stop failed") != std::string::npos, e.message);
+}
+
+// The helpers run at the calling thread's QoS class (Apple): a utility
+// prepare worker never starts default-QoS k-means threads.
+#if defined(__APPLE__)
+std::mutex g_qos_mu;
+std::vector<qos_class_t> g_helper_qos;
+void qos_hook(unsigned, bool started) {
+    if (!started) return;
+    std::lock_guard<std::mutex> lk(g_qos_mu);
+    g_helper_qos.push_back(qos_class_self());
+}
+#endif
+
+void case_palettize_qos() {
+#if defined(__APPLE__)
+    const std::vector<float> w = lcg_values(64 * 40);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {64, 40};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 2;
+    palettize::set_thread_hook_for_tests(&qos_hook);
+    for (qos_class_t want : {QOS_CLASS_UTILITY, QOS_CLASS_BACKGROUND, QOS_CLASS_USER_INITIATED}) {
+        g_helper_qos.clear();
+        qos_class_t caller = QOS_CLASS_UNSPECIFIED;
+        Error e;
+        std::thread t([&] {
+            pthread_set_qos_class_self_np(want, 0);
+            caller = qos_class_self();
+            palettize::Result out;
+            e = palettize::run(half.data(), g, 4, out);
+        });
+        t.join();
+        CHECK(e.ok() && caller == want);
+        CHECK_MSG(g_helper_qos.size() == 3, std::to_string(g_helper_qos.size()) + " helpers");
+        for (qos_class_t q : g_helper_qos) {
+            CHECK_MSG(q == want, "helper QoS " + std::to_string(static_cast<unsigned>(q)));
+        }
+    }
+    palettize::set_thread_hook_for_tests(nullptr);
+#endif
 }
 
 void case_op_i32() {
@@ -2570,6 +2619,7 @@ int main(int argc, char ** argv) {
                          {"op-lut-small-groups", case_op_lut_small_groups},
                          {"stop", case_stop},
                          {"palettize-failures", case_palettize_failures},
+                         {"palettize-qos", case_palettize_qos},
                          {"op-i32", case_op_i32},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},
