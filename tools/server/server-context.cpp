@@ -2366,7 +2366,28 @@ private:
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
+        send_result(std::move(res));
+    }
+
+    // the results of post_decode(), sent together when it returns: one lock and one wake-up of the waiting HTTP threads a
+    // step instead of one a token. At 8 streams, each token's notify_all woke all 8 of them, ~24 times a step
+    std::vector<server_task_result_ptr> results_batch;
+    bool results_batching = false;
+
+    void send_result(server_task_result_ptr && res) {
+        if (results_batching) {
+            results_batch.push_back(std::move(res));
+            return;
+        }
         queue_results.send(std::move(res));
+    }
+
+    void send_results_batch() {
+        results_batching = false;
+        if (!results_batch.empty()) {
+            queue_results.send(std::move(results_batch));
+            results_batch.clear();
+        }
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
@@ -2409,7 +2430,7 @@ private:
             res->stats = slot.stats;
         }
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_tts_result(server_slot & slot, int32_t sample_rate, const char * data, size_t data_len, bool final) {
@@ -2421,7 +2442,7 @@ private:
         res->audio.assign(data, data_len);
         res->final       = final;
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_final_response(server_slot & slot) {
@@ -2484,7 +2505,7 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {
@@ -2529,7 +2550,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending embeddings\n");
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_decision(const server_slot & slot, const common_batch & batch, int32_t i_batch) {
@@ -2617,7 +2638,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending decision result\n");
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_rerank(const server_slot & slot, const common_batch & batch) {
@@ -2648,7 +2669,7 @@ private:
 
         SLT_DBG(slot, "sending rerank result, res.score = %f\n", res->score);
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     //
@@ -5003,6 +5024,13 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        // send the results of this sub-batch together when it returns, also on an exception
+        struct results_flush {
+            server_context_impl & ctx;
+            ~results_flush() { ctx.send_results_batch(); }
+        } flush { *this };
+        results_batching = true;
+
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;

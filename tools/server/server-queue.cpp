@@ -498,6 +498,22 @@ void server_response::send(server_task_result_ptr && result) {
     }
 }
 
+void server_response::send(std::vector<server_task_result_ptr> && results) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    bool sent = false;
+    for (auto & result : results) {
+        if (result && waiting_task_ids.count(result->id) > 0) {
+            RES_DBG("task id = %d pushed to result queue\n", result->id);
+
+            queue_results.emplace_back(std::move(result));
+            sent = true;
+        }
+    }
+    if (sent) {
+        condition_results.notify_all();
+    }
+}
+
 void server_response::broadcast(server_task_result_ptr && result) {
     std::unique_lock<std::mutex> lock(mutex_results);
     for (const auto & id_task : waiting_task_ids) {
