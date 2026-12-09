@@ -10532,9 +10532,14 @@ struct test_hc_gemm_slices : public test_case {
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 0.0; }
     double err(const float * a, const float * b, size_t n) override { return (double) count_bit_differences(a, b, n); }
+    // Only the HC GEMM route keeps one reduction order at every width; another GEMM may split K per slice.
     bool skip_backend(ggml_backend_t backend) override {
         const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-        return strcmp(reg, "Vulkan") != 0;
+        if (strcmp(reg, "Vulkan") != 0) {
+            return true;
+        }
+        const auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_gemm_supported");
+        return supported && !(supported(backend) && hc_gemm_switch_on());
     }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { candidate }; }
     std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return { candidate, reference }; }
