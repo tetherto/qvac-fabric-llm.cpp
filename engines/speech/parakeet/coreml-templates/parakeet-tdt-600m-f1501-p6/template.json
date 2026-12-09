@@ -389,7 +389,7 @@
  "memory": {
   "runtime_weight_bytes": 460234368,
   "workspace_bytes": 0,
-  "compile_peak_bytes": 167284736,
+  "compile_peak_bytes": 152070048,
   "ane_compile_reserve_bytes": 1040187392,
   "load_peak_bytes": {
    "cpu_and_ane": 67108864,
@@ -421,5 +421,5 @@
  "prefer_ggml_on": [],
  "literals": [],
  "provided": [],
- "generation_peak_bytes": 117927936
+ "generation_peak_bytes": 133142624
 }
