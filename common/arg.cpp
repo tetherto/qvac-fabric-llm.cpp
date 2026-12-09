@@ -833,6 +833,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    // --coreml-ffn read LLAMA_COREML until it became negatable
+    if (std::getenv("LLAMA_COREML") && !std::getenv("LLAMA_ARG_COREML_FFN") && !std::getenv("LLAMA_ARG_NO_COREML_FFN")) {
+        LOG_WRN("LLAMA_COREML is no longer read, set LLAMA_ARG_COREML_FFN=1 to enable the Core ML FFN sidecar\n");
+    }
+
     // handle environment variables
     for (auto & opt : ctx_arg.options) {
         std::string value;

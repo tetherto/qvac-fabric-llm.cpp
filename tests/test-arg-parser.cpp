@@ -526,7 +526,19 @@ static void test(void) {
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
         assert(coreml_params.coreml_ffn == false);
         assert(coreml_params.coreml_ffn_vision == false);
+
+        // the LLAMA_ARG_NO_ variable wins over the positive one, and the command line wins over both
+        setenv("LLAMA_ARG_COREML_FFN", "1", true);
+        setenv("LLAMA_ARG_NO_COREML_FFN", "1", true);
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == false);
+
+        argv = {"binary_name", "--coreml-ffn"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == true);
+
         unsetenv("LLAMA_ARG_COREML_FFN");
+        unsetenv("LLAMA_ARG_NO_COREML_FFN");
         unsetenv("LLAMA_ARG_COREML_FFN_VISION");
         unsetenv("LLAMA_ARG_NO_COREML_FFN_VISION");
     }
