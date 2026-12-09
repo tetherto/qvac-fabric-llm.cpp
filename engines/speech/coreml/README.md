@@ -591,21 +591,29 @@ centroids; `lut_indices` is a `uint<nbits>` blob's whole expression and
 shape (the groups on `axis`, then 2^`nbits`, then 1). Both blobs of one
 weight name the same let with the same arguments, and the clustering runs
 once for the pair. `nbits` is 1, 2, 3, 4, 6 or 8; `group` divides the axis.
-Each group is clustered by the optimal 1-D k-means over its distinct fp16
-values weighted by their counts, with the floating-point operations of the
+Each group is clustered over its distinct fp16 values weighted by their
+counts. A group coremltools clusters with `kmeans1d` (fp16, 10000 values or
+more) gets the optimal 1-D k-means with the floating-point operations of the
 `kmeans1d` package coremltools vendors (fused multiply-adds included, as
-explicit `fma` calls), so a group coremltools clusters with `kmeans1d` (fp16,
-10000 values or more) gets the same indices and LUT bytes; the LUT holds the
-centroids in ascending order, then zeros. coremltools clusters a smaller
-group with scikit-learn's k-means++, which the generator does not reproduce:
-it uses the optimal clustering there. The work runs on up to four threads
-(half the host's), with the same result for any count.
+explicit `fma` calls), so the same indices and LUT bytes. coremltools
+clusters a smaller group with scikit-learn's k-means++, which the generator
+does not reproduce: there it runs the 1-D dynamic program on each cluster's
+error with its centroid rounded to fp16, which gives the least
+reconstruction error of any LUT of 2^`nbits` fp16 values (for a fixed LUT
+the nearest entry is best, which makes the clusters contiguous; for a fixed
+cluster the best entry is the fp16 value nearest its mean). The optimal
+clustering with exact centroids is not enough there: rounding its centroids
+can cost more than the exporter's clustering. The LUT holds the centroids in
+ascending order, then zeros. The work runs on up to four threads (half the
+host's), with the same result for any count.
 
 A `lut` pair passes `verify` group by group: the group's indices and LUT are
 byte-equal, or its reconstruction error (the sum of `(lut[index] - x)^2` over
 the group, `x` the fp16 weight) is at most the reference's times 1 + 2^-10
-(plus 2^-40). The second rule reads the source weight, so `verify` needs
-`--gguf` when a pair differs. `report` and `real` pass it.
+(plus 2^-40). The generator meets the second rule by construction, so the
+tolerance only covers floating-point sums. The second rule reads the source
+weight, so `verify` needs `--gguf` when a pair differs. `report` and `real`
+pass it.
 
 `patch <spec_offset> fp16|fp32 <count> <expr>` lines write `count` values
 into `model.mlmodel` at `spec_offset`, replacing the sentinel that

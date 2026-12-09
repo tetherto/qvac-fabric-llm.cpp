@@ -551,6 +551,112 @@ double brute_sse(const std::vector<double> & v, const std::vector<double> & w, s
     return best;
 }
 
+// The least sum w (c - v)^2 of any split of `v` into k contiguous clusters,
+// each cluster's c the best fp16 value (one of the fp16 neighbours of its mean).
+double brute_fp16_sse(const std::vector<double> & v, const std::vector<double> & w, size_t k) {
+    const size_t n = v.size();
+    double best = INFINITY;
+    for (uint32_t mask = 0; mask < (1u << (n - 1)); ++mask) {
+        if (static_cast<size_t>(__builtin_popcount(mask)) != k - 1) continue;
+        double total = 0.0;
+        size_t start = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i == n - 1 || (mask >> i) & 1u) {
+                double sw = 0, sx = 0;
+                for (size_t j = start; j <= i; ++j) sw += w[j], sx += w[j] * v[j];
+                const uint16_t near = recipe::f32_to_f16(static_cast<float>(sx / sw));
+                double least = INFINITY;
+                for (int step = -2; step <= 2; ++step) {
+                    // Neighbouring codes of the same sign (no -0 / +0 crossing needed here).
+                    const int code = static_cast<int>(near) + step;
+                    if (code < 0 || code > 0xffff || (code & 0x7c00) == 0x7c00) continue;
+                    if ((code ^ near) & 0x8000) continue;
+                    const double c = recipe::f16_to_f32(static_cast<uint16_t>(code));
+                    double e = 0.0;
+                    for (size_t j = start; j <= i; ++j) e += w[j] * (v[j] - c) * (v[j] - c);
+                    least = std::min(least, e);
+                }
+                total += least;
+                start = i + 1;
+            }
+        }
+        best = std::min(best, total);
+    }
+    return best;
+}
+
+// The weighted reconstruction error of values `v` through a cluster per value and an fp16 LUT.
+double lut_sse(const std::vector<double> & v, const std::vector<double> & w, const std::vector<uint32_t> & cl,
+               const std::vector<uint16_t> & lut) {
+    double e = 0.0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const double d = static_cast<double>(recipe::f16_to_f32(lut[cl[i]])) - v[i];
+        e += w[i] * d * d;
+    }
+    return e;
+}
+
+void case_op_lut_small_groups() {
+    // fp16_kmeans: the least error of any fp16 LUT on random mixed-magnitude
+    // fp16 inputs (the brute-force minimum), never above kmeans1d's centroids
+    // rounded to fp16 (strictly below them: op-lut-mixed-magnitude-group).
+    {
+        uint64_t x = 777;
+        auto next = [&] {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            return x >> 33;
+        };
+        int off = 0, kmeans_better = 0;
+        for (int trial = 0; trial < 400; ++trial) {
+            std::vector<uint16_t> codes;
+            const size_t want = 2 + next() % 11;
+            while (codes.size() < want) {
+                // Mantissa in [1, 2), exponent -12 .. 4, either sign: magnitudes from 2^-12 to 32.
+                const double mag = std::ldexp(1.0 + static_cast<double>(next() % 1024) / 1024.0,
+                                              static_cast<int>(next() % 17) - 12);
+                const uint16_t h = recipe::f32_to_f16(static_cast<float>(next() % 2 ? -mag : mag));
+                if (std::find(codes.begin(), codes.end(), h) == codes.end()) codes.push_back(h);
+            }
+            std::sort(codes.begin(), codes.end(),
+                      [](uint16_t a, uint16_t b) { return recipe::f16_to_f32(a) < recipe::f16_to_f32(b); });
+            const size_t n = codes.size(), k = 1 + next() % std::min<size_t>(n, 5);
+            std::vector<double> v, w;
+            for (uint16_t h : codes) {
+                v.push_back(recipe::f16_to_f32(h));
+                w.push_back(static_cast<double>(1 + next() % 9));
+            }
+            std::vector<uint32_t> cl(n);
+            std::vector<uint16_t> lut(k);
+            palettize::fp16_kmeans(v.data(), w.data(), n, k, cl.data(), lut.data());
+            bool shape_ok = cl[0] == 0 && cl[n - 1] == k - 1;
+            for (size_t i = 1; i < n; ++i) shape_ok = shape_ok && (cl[i] == cl[i - 1] || cl[i] == cl[i - 1] + 1);
+            for (size_t c = 1; c < k; ++c) {
+                shape_ok = shape_ok && recipe::f16_to_f32(lut[c - 1]) <= recipe::f16_to_f32(lut[c]);
+            }
+            const double ours = lut_sse(v, w, cl, lut), best = brute_fp16_sse(v, w, k);
+            if (!shape_ok || ours > best * (1 + 1e-12) + 1e-300 || ours < best * (1 - 1e-12)) ++off;
+            std::vector<uint32_t> kc(n);
+            std::vector<double> ce(k);
+            palettize::kmeans1d(v.data(), w.data(), n, k, kc.data(), ce.data());
+            std::vector<uint16_t> klut(k);
+            for (size_t c = 0; c < k; ++c) klut[c] = recipe::f32_to_f16(static_cast<float>(ce[c]));
+            if (lut_sse(v, w, kc, klut) < ours * (1 - 1e-12)) ++kmeans_better;
+        }
+        CHECK_MSG(off == 0, std::to_string(off) + " fp16 clusterings off the brute-force optimum");
+        CHECK_MSG(kmeans_better == 0, std::to_string(kmeans_better) + " inputs where kmeans1d's rounded LUT is better");
+    }
+    // Every value its own centroid when the palette has room.
+    {
+        const double v[] = {-3.5, 0.0, 0.125, 7.0};
+        const double w[] = {1, 4, 2, 1};
+        uint32_t cl[4];
+        uint16_t lut[4];
+        palettize::fp16_kmeans(v, w, 4, 4, cl, lut);
+        CHECK(std::vector<uint32_t>(cl, cl + 4) == std::vector<uint32_t>({0, 1, 2, 3}));
+        CHECK(std::vector<uint16_t>(lut, lut + 4) == std::vector<uint16_t>({0xc300, 0x0000, 0x3000, 0x4700}));
+    }
+}
+
 void case_op_lut() {
     // The weighted 1-D k-means against coremltools' kmeans1d (pinned).
     {
@@ -2315,6 +2421,7 @@ int main(int argc, char ** argv) {
                          {"op-matmul", case_op_matmul},
                          {"op-l2norm", case_op_l2norm},
                          {"op-lut", case_op_lut},
+                         {"op-lut-small-groups", case_op_lut_small_groups},
                          {"op-i32", case_op_i32},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},

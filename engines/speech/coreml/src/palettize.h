@@ -5,15 +5,18 @@
 // it: the weight rounded to fp16, its channels along one axis split into
 // groups, each group clustered into at most 2^nbits centroids.
 //
-// Each group is clustered by the optimal 1-D k-means over its distinct fp16
-// values weighted by their counts, with the floating-point operations of the
-// kmeans1d package that coremltools vendors (prefix sums and costs with fused
+// A group of KMEANS1D_MIN_VALUES values or more, which coremltools clusters
+// with the kmeans1d package it vendors, is clustered by the optimal 1-D
+// k-means over its distinct fp16 values weighted by their counts, with
+// kmeans1d's floating-point operations (prefix sums and costs with fused
 // multiply-adds, Gronlund et al.'s dynamic program with SMAWK, centroids as a
-// weighted running mean), so a group that coremltools clusters with kmeans1d
-// (fp16, 10000 or more values) gets the same indices and LUT bytes.
+// weighted running mean), so it gets the same indices and LUT bytes.
 // coremltools clusters a smaller group with scikit-learn's k-means++, which
-// is not reproduced: such a group gets the optimal clustering.
+// is not reproduced: such a group gets fp16_kmeans(), the clustering whose
+// fp16 LUT reconstructs the group with the least squared error, so no LUT of
+// as many fp16 entries (coremltools' included) reconstructs it better.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -34,7 +37,7 @@ struct Geometry {
 
 struct Result {
     std::vector<uint8_t> indices;  // one per element, row-major; each < 2^nbits
-    std::vector<uint16_t> lut;     // groups x 2^nbits fp16 bit patterns, ascending, zero padded
+    std::vector<uint16_t> lut;     // groups x 2^nbits fp16 bit patterns, non-decreasing, zero padded
 };
 
 // Palettizes `half` (the weight's fp16 bit patterns, row-major, every value
@@ -48,6 +51,20 @@ bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & o
 // clusters' centroids. Exposed for tests.
 void kmeans1d(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters,
               double * centroids);
+
+// The size from which coremltools clusters a group with kmeans1d.
+constexpr size_t KMEANS1D_MIN_VALUES = 10000;
+
+// Weighted 1-D k-means over `n` ascending distinct fp16 values (as doubles)
+// with positive weights, k <= n clusters, scored with the centroids rounded
+// to fp16: each value's cluster (ascending) and the clusters' fp16 centroids
+// (`lut`, k entries, non-decreasing), minimising sum w (lut[cluster] - x)^2.
+// That is the least error of any k fp16 values and any assignment: for a
+// fixed LUT the nearest entry is best, which splits the sorted values into
+// contiguous clusters, and for a fixed cluster the best entry is the fp16
+// value nearest its mean. Exposed for tests.
+void fp16_kmeans(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters,
+                 uint16_t * lut);
 
 // Bytes of the work buffers one worker holds for a group of `distinct`
 // values and k clusters (generation_peak_bytes accounting).

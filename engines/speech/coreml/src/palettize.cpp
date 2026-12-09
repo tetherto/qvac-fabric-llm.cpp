@@ -74,6 +74,32 @@ const std::vector<uint16_t> & ascending_codes() {
     return codes;
 }
 
+// One cluster of the ascending values, accumulated from its largest value
+// x[j] down: the sums of w, w d and w d^2 with d = x - x[j], so a cluster of
+// large values does not lose its error to the magnitude of the values below
+// it (a prefix sum would).
+struct Span {
+    double last, W = 0.0, S1 = 0.0, S2 = 0.0;
+    explicit Span(double x_last) : last(x_last) {}
+    void add(double x, double w) {
+        const double d = x - last;
+        W = W + w;
+        S1 = S1 + w * d;
+        S2 = S2 + (w * d) * d;
+    }
+    // sum w (x - mean)^2, the least error of any centroid.
+    double spread() const { return std::max(0.0, S2 - S1 * (S1 / W)); }
+    // The fp16 value nearest the mean: the best fp16 centroid, as the error
+    // of a centroid c is spread() + W (c - mean)^2.
+    uint16_t centroid() const { return f64_to_f16(last + S1 / W); }
+    // sum w (x - c)^2 for the fp16 centroid c.
+    double error(uint16_t c) const {
+        const double r = static_cast<double>(recipe::f16_to_f32(c)) - last;
+        const double off = r - S1 / W;
+        return spread() + W * off * off;
+    }
+};
+
 // Prefix sums and the cost of one cluster [i, j] of the sorted values.
 struct Cost {
     std::vector<double> w, s1, s2;
@@ -189,6 +215,65 @@ void kmeans1d(const double * x, const double * wt, size_t n, size_t k, uint32_t 
     }
 }
 
+void fp16_kmeans(const double * x, const double * wt, size_t n, size_t k, uint32_t * clusters, uint16_t * lut) {
+    k = std::min(k, n);
+    if (n == 0 || k == 0) return;
+    if (k == n) {
+        // Every value its own centroid (each x is an fp16 value): no error.
+        for (size_t i = 0; i < n; ++i) {
+            clusters[i] = static_cast<uint32_t>(i);
+            lut[i] = f64_to_f16(x[i]);
+        }
+        return;
+    }
+    // prev[j] / cur[j]: the least error of x[0..j] in kk / kk + 1 clusters;
+    // T[kk n + j]: the first value of the last cluster of cur[j]'s split.
+    // The cluster errors are not a Monge array once the centroids are
+    // rounded, so every start is tried (SMAWK would assume it), from the
+    // shortest last cluster up: the first start whose cluster alone spreads
+    // more than the best total ends the scan, as every earlier start only
+    // adds values to that cluster.
+    std::vector<double> prev(n), cur(n);
+    std::vector<uint32_t> T(k * n, 0);
+    for (size_t j = 0; j < n; ++j) {
+        Span s(x[j]);
+        for (size_t i = j + 1; i-- > 0;) s.add(x[i], wt[i]);
+        prev[j] = s.error(s.centroid());
+    }
+    for (size_t kk = 1; kk < k; ++kk) {
+        for (size_t j = 0; j < kk; ++j) cur[j] = INFINITY;  // fewer values than clusters
+        for (size_t j = kk; j < n; ++j) {
+            Span s(x[j]);
+            double best = INFINITY;
+            size_t arg = j;
+            for (size_t i = j + 1; i-- > kk;) {
+                s.add(x[i], wt[i]);
+                if (s.spread() >= best) break;
+                const double e = prev[i - 1] + s.error(s.centroid());
+                if (e < best) {
+                    best = e;
+                    arg = i;
+                }
+            }
+            cur[j] = best;
+            T[kk * n + j] = static_cast<uint32_t>(arg);
+        }
+        prev.swap(cur);
+    }
+    // Backtrack from the last cluster; each centroid is recomputed by the
+    // same sums the scan scored it with.
+    size_t end = n;
+    for (size_t kk = k; kk-- > 0;) {
+        const size_t j = end - 1;
+        const size_t t = kk == 0 ? 0 : T[kk * n + j];
+        Span s(x[j]);
+        for (size_t i = j + 1; i-- > t;) s.add(x[i], wt[i]);
+        lut[kk] = s.centroid();
+        for (size_t i = t; i <= j; ++i) clusters[i] = static_cast<uint32_t>(kk);
+        end = t;
+    }
+}
+
 uint64_t worker_bytes(uint64_t distinct, uint64_t k) {
     // counts + slots (65536 x 4 B each), values + weights + 3 prefix sums +
     // 2 DP rows (doubles), T (k x n uint32), rows/cols/argmins (size_t) and
@@ -216,6 +301,7 @@ bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & o
     const size_t groups = channels / size;
     const size_t palette = size_t{1} << g.nbits;
     const size_t total = outer * channels * inner;
+    const size_t group_values = outer * size * inner;
     out.indices.assign(total, 0);
     out.lut.assign(groups * palette, 0);
 
@@ -264,9 +350,13 @@ bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & o
             const size_t n = values.size();
             const size_t k = std::min(n, palette);
             clusters.assign(n, 0);
-            centroids.assign(k, 0.0);
-            kmeans1d(values.data(), weights.data(), n, k, clusters.data(), centroids.data());
-            for (size_t c = 0; c < k; ++c) out.lut[grp * palette + c] = f64_to_f16(centroids[c]);
+            if (group_values >= KMEANS1D_MIN_VALUES) {
+                centroids.assign(k, 0.0);
+                kmeans1d(values.data(), weights.data(), n, k, clusters.data(), centroids.data());
+                for (size_t c = 0; c < k; ++c) out.lut[grp * palette + c] = f64_to_f16(centroids[c]);
+            } else {
+                fp16_kmeans(values.data(), weights.data(), n, k, clusters.data(), out.lut.data() + grp * palette);
+            }
             each([&](size_t e) {
                 uint16_t h = half[e];
                 if (h == 0x8000u) h = 0;

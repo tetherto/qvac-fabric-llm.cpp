@@ -29,14 +29,15 @@
 // Palettization (lut_indices / lut_values) is coremltools' grouped-channel
 // k-means: `x` rounded to fp16, its channels along `axis` split into groups
 // of `group` channels (0: the whole axis), and each group's values clustered
-// into at most 2^nbits centroids by the optimal 1-D k-means over its distinct
-// values weighted by their counts (the kmeans1d that coremltools uses for an
-// fp16 group of 10000 or more values, with the same floating-point
-// operations, so such a group's indices and LUT are bit-equal). The LUT holds
-// the centroids rounded to fp16 in ascending order, then zeros; an index is
-// its value's centroid. coremltools clusters a smaller group with
-// scikit-learn's k-means++ instead, which this generator does not reproduce:
-// there the optimal clustering is used.
+// into at most 2^nbits centroids over its distinct values weighted by their
+// counts. A group of 10000 values or more gets the optimal 1-D k-means of the
+// kmeans1d that coremltools uses for it, with the same floating-point
+// operations, so its indices and LUT are bit-equal. coremltools clusters a
+// smaller group with scikit-learn's k-means++ instead, which this generator
+// does not reproduce: there the clusters minimise the reconstruction error
+// with the centroids rounded to fp16, the least error any fp16 LUT of that
+// size allows. The LUT holds the fp16 centroids in ascending order, then
+// zeros; an index is its value's centroid.
 
 #include "qvac_coreml/slot.h"
 
@@ -392,8 +393,10 @@ struct WeightBinCheck {
 // or its reconstruction error is no worse than the reference's: the sum over
 // the group of (lut[index] - x)^2, with x the fp16 weight the recipe
 // palettizes, is at most the reference's x (1 + 2^-10) (plus 2^-40 for an
-// all-but-exact group). The second rule needs the source (`src`): a
-// differing pair without one fails.
+// all-but-exact group). The generator meets it by construction: a kmeans1d
+// group is byte-equal, a smaller one has the least error of any fp16 LUT;
+// the tolerance covers the floating-point sums. The second rule needs the
+// source (`src`): a differing pair without one fails.
 constexpr double LUT_SSE_RTOL = 1.0 / 1024.0;
 constexpr double LUT_SSE_ATOL = 1.0 / 1099511627776.0;  // 2^-40
 

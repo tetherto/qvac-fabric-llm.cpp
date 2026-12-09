@@ -765,13 +765,16 @@ of the examples above with a `mel_valid_mask` input:
   (`lut_indices` and `lut_values` in the recipe, see the
   [Core ML runtime README](../../coreml/README.md#recipe-vocabulary)): the
   weight is dequantised by ggml and rounded to fp16, each group of 16 output
-  channels is clustered into 64 fp16 centroids by the optimal 1-D k-means
-  over its distinct values, and the indices are packed 6 bits each. A group
-  that coremltools clusters with the same `kmeans1d` (10000 values or more)
-  gets the same bytes. A smaller group (the depthwise and subsampling
-  convolutions', 144 to 4096 values), which coremltools clusters with
-  scikit-learn's k-means++, gets the optimal clustering, so its
-  reconstruction error is never worse than the exporter's. The
+  channels is clustered into 64 fp16 centroids over its distinct values, and
+  the indices are packed 6 bits each. A group that coremltools clusters with
+  `kmeans1d` (10000 values or more) gets the same optimal 1-D k-means and the
+  same bytes. A smaller group (the depthwise and subsampling convolutions',
+  144 to 4096 values), which coremltools clusters with scikit-learn's
+  k-means++, gets the clusters whose fp16 centroids reconstruct it with the
+  least squared error any 64 fp16 values allow, so its reconstruction error
+  is never larger than the exporter's (the optimum of exact centroids alone
+  is not enough: rounding them to fp16 can cost more than the exporter's
+  clustering does). The
   macOS 15 export folds each layer's relative positional projection into a
   constant, which the recipe computes (`matmul` of the positional table and
   `pos.weight`);

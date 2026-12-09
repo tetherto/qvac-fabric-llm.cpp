@@ -354,8 +354,8 @@ template writes 6-bit grouped-channel palettized weights, as
 `export-encoder-coreml.py --palettize-bits 6` does: the generator clusters
 each group of 16 output channels with the same k-means as coremltools, so the
 bundle has the exporter's weights (or, for the small convolution groups
-coremltools clusters with scikit-learn, weights that reconstruct the GGUF's no
-worse). Its capacity is 15 s (1501 mel frames; longer inputs stay on ggml),
+coremltools clusters with scikit-learn, the fp16 centroids with the least
+reconstruction error, never more than the exporter's). Its capacity is 15 s (1501 mel frames; longer inputs stay on ggml),
 its default units are `cpu_and_ane`, where the M2 places 1439 of its 1449
 operations on the Neural Engine and 10 on the CPU, and the k-means makes its
 generation take about 7 minutes on an M2 before the compile. Its memory
