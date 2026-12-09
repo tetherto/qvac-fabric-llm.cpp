@@ -804,13 +804,17 @@ generated bundle places 1439 of its 1449 operations on the Neural Engine and
 and on the M4 Max CI runners (macOS 26.7.2); other units report
 `unsupported(unvalidated_units)` and keep the encoder on ggml.
 
-Each memory constant is 1.25 x the largest value of the overlapped schedule
-(`diarizer-coreml-memory --deadline-minutes 30` on the q8_0 GGUF: encoder
-passes over the 15 s capacity while the encoder is generated, compiled,
-loaded and warmed in the background), rounded up to 8 MiB. The resident part
-is the palettized `weight.bin` (439 MiB); the settled footprint grew by at
-most 42.9 MiB, since the Neural Engine keeps the weights outside the process.
-The fit envelope is 720 MiB.
+The prepare charge, `load_peak_bytes.cpu_and_ane` and
+`ane_compile_reserve_bytes` are each 1.25 x the largest value of the
+overlapped schedule (`diarizer-coreml-memory --deadline-minutes 30` on the
+q8_0 GGUF: encoder passes over the 15 s capacity while the encoder is
+generated, compiled, loaded and warmed in the background), rounded up to 8
+MiB. The resident part is not a measurement: by the schema's convention
+(runtime weights + 2 x I/O + workspace) `runtime_weight_bytes` is the whole
+palettized `weight.bin` (439 MiB) and the workspace is 0. It only has to
+cover 1.25 x the measured step in the settled footprint, and does with room
+to spare: that step was at most 42.9 MiB, since on `cpu_and_ane` the Neural
+Engine keeps the weights outside the process. The fit envelope is 720 MiB.
 
 | Host | Runs | Prepare (MiB, charged 280) | Load + warm (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit 720) |
 |---|---:|---:|---:|---:|---:|---:|
