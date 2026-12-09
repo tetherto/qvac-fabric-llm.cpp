@@ -1169,6 +1169,16 @@ private:
     int64_t  t_prompt_start  = 0; // start of the oldest queued prompt decode
     uint64_t n_prompt_queued = 0;
 
+    struct qvac_queued_work {
+        int      id_task = -1;
+        uint64_t prompt  = 0;
+        uint64_t decode  = 0;
+    };
+
+    std::vector<qvac_queued_work> qvac_work;
+    int64_t                       qvac_work_start  = 0;
+    uint64_t                      qvac_work_tokens = 0;
+
     json json_ui_settings = json::object();
 
     server_slot_sched slot_sched;
@@ -2838,6 +2848,12 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        if (slot.task->params.qvac_contract && qvac_work_tokens) {
+            llama_synchronize(ctx_tgt);
+            metrics_flush_prompt();
+            qvac_flush_work();
+        }
+        const auto t_checkpoint = ggml_time_us();
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
@@ -2845,9 +2861,15 @@ private:
         try {
             cur.spill(qvac_checkpoint_directory);
         } catch (const std::exception & e) {
+            if (slot.task->params.qvac_contract) {
+                slot.stats.qvac_prompt_ms += (ggml_time_us() - t_checkpoint) / 1000.0;
+            }
             SLT_WRN(slot, "checkpoint storage failed: %s; the next divergent request will prefill\n", e.what());
             slot.prompt.checkpoints.pop_back();
             return;
+        }
+        if (slot.task->params.qvac_contract) {
+            slot.stats.qvac_prompt_ms += (ggml_time_us() - t_checkpoint) / 1000.0;
         }
         const auto cur_bytes = cur.size();
         const auto cur_min = cur.pos_min, cur_max = cur.pos_max;
@@ -4724,6 +4746,8 @@ private:
                     }
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    do_checkpoint =
+                        do_checkpoint && (!slot.task->params.qvac_contract || slot.task->params.cache_prompt);
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4780,7 +4804,7 @@ private:
 
                         slot.stats.qvac_vision_encode_ms += encode_ms;
                         slot.stats.qvac_vision_encode_tiles += encode_tiles;
-                        slot.stats.qvac_prompt_ms += (ggml_time_us() - t_decode_start) / 1000.0;
+                        qvac_queue_work(slot, true, n_tokens_out);
                         metrics_queue_prompt(n_tokens_out);
                         slot.stats.n_prompt_processed += n_tokens_out;
                         slot.stats.update_prompt_last();
@@ -4840,7 +4864,8 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens()) &&
+                            (!slot.task->params.qvac_contract || params_base.n_ctx_checkpoints > 1)) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4923,9 +4948,9 @@ private:
                     if (slot.task->params.qvac_contract) {
                         // Keep conversational boundaries, not generic near-end checkpoints
                         // that would displace the prefix needed for an edited user turn.
-                        do_checkpoint =
-                            do_checkpoint && (is_last_user_message || qvac_user_end(*slot.task, n_tokens_start) ||
-                                              qvac_prompt_end(*slot.task, n_tokens_start));
+                        do_checkpoint = do_checkpoint && ((is_last_user_message && params_base.n_ctx_checkpoints > 1) ||
+                                                          qvac_user_end(*slot.task, n_tokens_start) ||
+                                                          qvac_prompt_end(*slot.task, n_tokens_start));
                     }
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
@@ -5262,6 +5287,7 @@ private:
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.n_predict == 0) {
                     llama_synchronize(ctx_tgt);
+                    qvac_flush_work();
                     slot.stats.update_prompt_last();
                     slot.stats.update_gen_last();
                     slot.stop = STOP_TYPE_LIMIT;
@@ -5558,6 +5584,41 @@ private:
         n_prompt_queued = 0;
     }
 
+    void qvac_queue_work(const server_slot & slot, bool prompt, uint64_t n_tokens) {
+        if (!n_tokens) {
+            return;
+        }
+        if (!qvac_work_tokens) {
+            qvac_work_start = t_decode_start;
+        }
+        qvac_work.resize(slots.size());
+        auto &    work    = qvac_work[slot.id];
+        const int id_task = slot.task ? slot.task->id : -1;
+        if (work.id_task != id_task) {
+            work         = {};
+            work.id_task = id_task;
+        }
+        (prompt ? work.prompt : work.decode) += n_tokens;
+        qvac_work_tokens += n_tokens;
+    }
+
+    // Attribute asynchronous decode work only after synchronization; a reused slot must not inherit a cancelled task's time.
+    void qvac_flush_work() {
+        if (!qvac_work_tokens) {
+            return;
+        }
+        const double token_ms = double(ggml_time_us() - qvac_work_start) / (1000.0 * qvac_work_tokens);
+        for (auto & slot : slots) {
+            auto & work = qvac_work[slot.id];
+            if (slot.task && slot.task->id == work.id_task && slot.stats.is_set()) {
+                slot.stats.qvac_prompt_ms += work.prompt * token_ms;
+                slot.stats.qvac_decode_ms += work.decode * token_ms;
+            }
+            work = {};
+        }
+        qvac_work_tokens = 0;
+    }
+
     // has_output is computed by the caller, which also already synchronized the context if it is set
     void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
         metrics.n_decode++;
@@ -5590,21 +5651,23 @@ private:
 
         metrics_queue_prompt(n_prompt_tokens);
 
+        for (int i = off; i < off + n_tokens; ++i) {
+            const auto & t = batch.tokens[i];
+            qvac_queue_work(slots[t.id_slot], t.is_prompt, 1);
+        }
+
         if (has_output) {
             // the context is already synchronized, so the timings are correct
             metrics_flush_prompt();
+            qvac_flush_work();
         }
 
         // advance the prompt timing of the slots that had tokens in this batch
         // note: a second pass, it must run after the sync to reflect the compute
         const int64_t t_now = ggml_time_us();
-        const double token_ms = n_tokens > 0 ? double(t_now - t_decode_start) / (1000.0 * n_tokens) : 0;
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
             auto & slot = slots[t.id_slot];
-            if (slot.stats.is_set()) {
-                (t.is_prompt ? slot.stats.qvac_prompt_ms : slot.stats.qvac_decode_ms) += token_ms;
-            }
             if (t.is_prompt && slot.stats.is_set()) {
                 slot.stats.set_prompt_last(t_now);
             }
@@ -5619,6 +5682,7 @@ private:
 
         llama_synchronize(ctx_tgt);
         metrics_flush_prompt();
+        qvac_flush_work();
     }
 
     void metrics_on_prediction(const server_slot & slot) {
@@ -5971,6 +6035,7 @@ json server_routes::qvac_prepare(const server_http_req &   req,
         prepared["reasoning_budget_tokens"] = body.at("reasoning_budget_tokens");
     }
     prepared["qvac_contract"] = true;
+    prepared["cache_prompt"]               = json_value(body, "cache_prompt", true);
     prepared["qvac_restored_conversation"] = json_value(body, "qvac_restored_conversation", false);
     if (params.verbosity >= 3) {
         auto display = prepared.at("prompt").get<std::string>();

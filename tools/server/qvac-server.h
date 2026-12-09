@@ -23,7 +23,7 @@ typedef struct qvac_fabric_server qvac_fabric_server;
 
 typedef struct qvac_fabric_server_stats {
     uint32_t struct_size;
-    double   ttft_ms;
+    double   ttft_ms;  // Legacy JS prefill-evaluation time for generation requests.
     double   tokens_per_second;
     double   prompt_tokens_per_second;
     int64_t  prompt_tokens;

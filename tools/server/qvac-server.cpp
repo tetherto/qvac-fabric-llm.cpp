@@ -1188,6 +1188,8 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
         }
         prepared.body["id_slot"]                    = lease.index;
         prepared.body["qvac_restored_conversation"] = lease.restored_conversation;
+        prepared.body["cache_prompt"] =
+            server->share_cache || !json_value(prepared.body, "qvac_cacheKey", std::string()).empty();
         const auto req                              = request(prepared.body, stop);
         auto       response =
             server->routes->qvac_chat(req, std::move(prepared.files), lease.reference.get(), admission.get());
@@ -1272,6 +1274,14 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
             throw std::runtime_error("server did not return a completion stream: " + response->data);
         }
         response->on_complete();
+        // The existing JS counters time prefill work, excluding sampler setup
+        // and dispatch. The context loop also attributes checkpoint work here.
+        if (stats->prompt_work_ms > 0) {
+            stats->prompt_tokens_per_second = 1000.0 * stats->prompt_tokens / stats->prompt_work_ms;
+            if (!lease.rollback && stats->generated_tokens > 0) {
+                stats->ttft_ms = stats->prompt_work_ms;
+            }
+        }
         if (lease.rollback) {
             stats->prompt_tokens = 0;
         }
