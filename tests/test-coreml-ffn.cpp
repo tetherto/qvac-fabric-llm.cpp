@@ -95,7 +95,9 @@ static void check_context_lifecycle() {
     cp.op_offload = true;
     auto * offload = llama_init_from_model(model, cp);
     check(offload, "offload context creation");
-    const bool private_buffers = getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") != nullptr;
+    // the device hands out its private type without unified memory or with GGML_METAL_SHARED_BUFFERS_DISABLE (unless _ENABLE)
+    ggml_backend_dev_t metal = ggml_backend_dev_by_name("MTL0");
+    const bool private_buffers = metal && std::string(ggml_backend_buft_name(ggml_backend_dev_buffer_type(metal))) == "MTL0_Private";
     error[0] = '\0';
     check(!llama_set_coreml_ffn(offload, &params, error, sizeof(error)) && error[0], "synthetic model rejected with offload");
     check((strstr(error, "shared Metal compute buffers") != nullptr) == (private_buffers && llama_supports_coreml_ffn()),
@@ -116,6 +118,12 @@ int main() {
         char tiny[1] = {'x'};
         check(!llama_set_coreml_ffn(nullptr, nullptr, tiny, sizeof(tiny)) && tiny[0] == '\0', "bounded error buffer");
         llama_backend_init();
+        // the private-buffers variant needs the Metal device
+        if (getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") && !ggml_backend_dev_by_name("MTL0")) {
+            llama_backend_free();
+            fprintf(stderr, "Metal unavailable\n");
+            return 77;
+        }
         check_context_lifecycle();
         llama_backend_free();
         printf("Core ML FFN public API contracts passed (available=%d)\n", llama_supports_coreml_ffn());

@@ -344,6 +344,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
 }
 
 // default (shared) buffer type
+// ggml_backend_metal_buft_is_shared lists the shared-storage allocators; add new ones there
 
 static const char * ggml_backend_metal_buffer_type_shared_get_name(ggml_backend_buffer_type_t buft) {
     ggml_backend_metal_buffer_type * ctx = (ggml_backend_metal_buffer_type *)buft->context;
