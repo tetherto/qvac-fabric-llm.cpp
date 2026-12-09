@@ -1726,6 +1726,9 @@ struct ggml_cuda_mmq_shared_src1 {
 // Bytes of the Q8_1 copy of src1 that the dense MMQ path of the MUL_MAT dst quantizes, 0 if it does not quantize to Q8_1.
 size_t ggml_cuda_mmq_shared_src1_nbytes(const ggml_tensor * dst, int device);
 
+// Precision that src1 of a quantized MUL_MAT or MUL_MAT_ID is brought to: GGML_PREC_Q4 or GGML_PREC_Q8.
+ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc);
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_cuda_mmq_shared_src1 * shared_src1 = nullptr);
