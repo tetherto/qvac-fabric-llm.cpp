@@ -1,7 +1,7 @@
 #pragma once
 
 // Core ML sidecar for the FFN of a vision encoder: Metal runs part of the intermediate channels, a Core ML program on
-// CPU + Neural Engine runs the rest. Supports the Qwen3.5-2B/4B vision encoder.
+// CPU + Neural Engine runs the rest. Supports the Qwen3.5-0.8B, 2B, 4B and 9B vision encoders.
 // The runtime follows src/llama-coreml-ffn.mm (events, start/finish ops, failure drain): change both together.
 
 #include "ggml.h"

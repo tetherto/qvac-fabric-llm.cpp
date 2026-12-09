@@ -17,12 +17,44 @@
 namespace {
 constexpr int rows = 512;
 constexpr int min_tokens = 256;
-// the Qwen3.5-2B/4B vision encoder and the bundled template gelu-f16-h1024-c3072
-constexpr int n_layers = 24;
-constexpr int hidden_size = 1024;
-constexpr int ffn_channels = 4096;
-constexpr int coreml_channels = 3072;
-constexpr int metal_channels = ffn_channels - coreml_channels;
+
+// a supported vision encoder and its bundled template; Core ML takes coreml_channels, Metal the rest
+struct encoder_shape {
+    int n_layers;
+    int hidden;
+    int ffn_channels;
+    int coreml_channels;
+    const char * dir;
+    const unsigned char * program;
+    size_t program_size;
+    const unsigned char * manifest;
+    size_t manifest_size;
+    const unsigned char * layout;
+    size_t layout_size;
+};
+
+#define FFN_TEMPLATE(S) \
+    ffn_gelu_##S##_model_mlmodel, sizeof(ffn_gelu_##S##_model_mlmodel), \
+    ffn_gelu_##S##_Manifest_json, sizeof(ffn_gelu_##S##_Manifest_json), \
+    ffn_gelu_##S##_layout_txt, sizeof(ffn_gelu_##S##_layout_txt)
+
+const encoder_shape encoder_shapes[] = {
+    // Qwen3.5-0.8B
+    {12, 768, 3072, 2304, "gelu-f16-h768-c2304", FFN_TEMPLATE(h768_c2304)},
+    // Qwen3.5-2B and 4B
+    {24, 1024, 4096, 3072, "gelu-f16-h1024-c3072", FFN_TEMPLATE(h1024_c3072)},
+    // Qwen3.5-9B
+    {27, 1152, 4304, 3072, "gelu-f16-h1152-c3072", FFN_TEMPLATE(h1152_c3072)},
+};
+#undef FFN_TEMPLATE
+
+const encoder_shape * find_shape(int n_layers, int hidden, int ffn_channels) {
+    for (const auto & shape : encoder_shapes) {
+        if (shape.n_layers == n_layers && shape.hidden == hidden && shape.ffn_channels == ffn_channels) { return &shape; }
+    }
+    return nullptr;
+}
+
 // each chunk adds about 7 graph nodes per layer; keep the graph within its fixed max_nodes
 constexpr int max_chunks = 32;
 std::mutex registry_mutex;
@@ -86,6 +118,7 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata);
 struct mtmd_coreml_ffn {
     int hidden = 0;
     int channels = 0;
+    int metal_channels = 0;
     int first_layer = 0; // earlier layers keep the normal FFN: FP16 errors there grow through the later layers
     std::vector<std::unique_ptr<ffn_layer>> layers;
     id<MTLSharedEvent> ready = nil;
@@ -158,15 +191,15 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
     }
 }
 
-otf_template builtin_template() {
+otf_template builtin_template(const encoder_shape & shape) {
     otf_template result;
-    result.dir = "gelu-f16-h1024-c3072";
-    result.program.assign(ffn_gelu_model_mlmodel, ffn_gelu_model_mlmodel + sizeof(ffn_gelu_model_mlmodel));
-    result.manifest.assign(reinterpret_cast<const char *>(ffn_gelu_Manifest_json), sizeof(ffn_gelu_Manifest_json));
-    result.layout_text.assign(reinterpret_cast<const char *>(ffn_gelu_layout_txt), sizeof(ffn_gelu_layout_txt));
+    result.dir = shape.dir;
+    result.program.assign(shape.program, shape.program + shape.program_size);
+    result.manifest.assign(reinterpret_cast<const char *>(shape.manifest), shape.manifest_size);
+    result.layout_text.assign(reinterpret_cast<const char *>(shape.layout), shape.layout_size);
     std::istringstream input(result.layout_text);
     result.parse(input);
-    require(result.hidden == hidden_size && result.channels == coreml_channels, "invalid bundled FFN template");
+    require(result.hidden == shape.hidden && result.channels == shape.coreml_channels, "invalid bundled FFN template");
     return result;
 }
 } // namespace
@@ -181,9 +214,11 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
             ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
             require(dev && std::string(ggml_backend_dev_name(dev)) == "MTL0", "Core ML FFN requires the default Metal device");
             const auto & hp = model.hparams;
-            require(model.modality == MTMD_MODALITY_VISION && model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
-                model.layers.size() == size_t(n_layers) && hp.n_embd == hidden_size && hp.n_ff == ffn_channels && hp.ffn_op == FFN_GELU,
-                "Core ML FFN supports the Qwen3.5-2B/4B vision encoder (24 layers, 1024 hidden, 4096 FFN channels, GELU)");
+            const encoder_shape * shape = find_shape(int(model.layers.size()), hp.n_embd, hp.n_ff);
+            require(model.modality == MTMD_MODALITY_VISION && model.proj_type == PROJECTOR_TYPE_QWEN3VL && shape && hp.ffn_op == FFN_GELU,
+                "Core ML FFN supports the Qwen3.5-0.8B (12 layers, 768 hidden, 3072 FFN channels), 2B/4B (24 layers, 1024 hidden, 4096 FFN "
+                "channels) and 9B (27 layers, 1152 hidden, 4304 FFN channels) vision encoders with GELU");
+            const int metal_channels = shape->ffn_channels - shape->coreml_channels;
             for (const auto & layer : model.layers) {
                 require(layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b && !layer.ff_gate_w &&
                     layer.ff_up_w->ne[0] == hp.n_embd && layer.ff_up_w->ne[1] == hp.n_ff &&
@@ -197,12 +232,12 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
                 require(ggml_backend_metal_tensor_is_shared(layer.ff_up_w) && ggml_backend_metal_tensor_is_shared(layer.ff_down_w),
                     "Core ML FFN requires shared Metal storage");
             }
-            const auto tmpl = builtin_template();
-            require(hp.n_ff - metal_channels == tmpl.channels, "template does not match the FFN");
+            const auto tmpl = builtin_template(*shape);
             const auto cache = otf_cache_dir(cache_dir, mmproj_path, tmpl);
             auto state = std::make_unique<mtmd_coreml_ffn>();
             state->hidden = hp.n_embd;
             state->channels = hp.n_ff;
+            state->metal_channels = metal_channels;
             state->first_layer = int(model.layers.size()) / 2;
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             require(device, "no Metal device");
@@ -284,7 +319,7 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
     }
     const int64_t hidden = runtime->hidden;
     const int64_t channels = runtime->channels;
-    const int64_t m = metal_channels;
+    const int64_t m = runtime->metal_channels;
     const int64_t n = ggml_nrows(input);
     const int64_t chunks = n / rows + (n % rows >= min_tokens ? 1 : 0);
     if (n < min_tokens || chunks > max_chunks) {

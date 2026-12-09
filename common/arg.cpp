@@ -3102,7 +3102,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_COREML"));
     add_opt(common_arg(
         {"--coreml-ffn-vision"},
-        "run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-2B/4B mmproj, -DLLAMA_COREML=ON builds; default: off)",
+        "run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-0.8B/2B/4B/9B mmproj, -DLLAMA_COREML=ON builds; default: off)",
         [](common_params & params) {
             params.coreml_ffn_vision = true;
         }

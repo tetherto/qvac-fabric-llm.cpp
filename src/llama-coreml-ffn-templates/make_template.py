@@ -25,7 +25,9 @@ The Qwen3.5-4B and 9B templates use the same versions:
 
 The Qwen3.5 vision encoder template (tools/mtmd, up projection with bias, tanh GELU, down projection) keeps FP16
 weights: int8 weights move the image embeddings too far. Same versions:
+    make_template.py gelu-f16-h768-c2304 --act gelu --weights f16 --hidden 768 --channels 2304 --chunk 2048
     make_template.py gelu-f16-h1024-c3072 --act gelu --weights f16 --hidden 1024 --channels 3072 --chunk 2048
+    make_template.py gelu-f16-h1152-c3072 --act gelu --weights f16 --hidden 1152 --channels 3072 --chunk 2048
 """
 
 import argparse
