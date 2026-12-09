@@ -625,6 +625,18 @@ test('language model selection preserves custom weights and tuned sampling', asy
   assert.throws(() => normalizeConfiguration({ llmProfile: 'unknown' }), /Unsupported language model/);
 });
 
+test('a built-in profile alone supplies its catalog path and an explicit model path wins', () => {
+  for (const id of ['qwen3-4b-instruct-2507', 'qwen3.5-2b']) {
+    const profile = createModelProfiles().find(model => model.id === id);
+    const args = buildArguments({ llmProfile: id });
+    assert.equal(args[args.indexOf('--llm-model') + 1], profile.path);
+    assert.equal(args[args.indexOf('--llm-name') + 1], profile.name);
+  }
+  const llmModel = path.join('models', 'explicit.gguf');
+  const args = buildArguments({ llmProfile: 'qwen3-4b-instruct-2507', llmModel });
+  assert.equal(args[args.indexOf('--llm-model') + 1], llmModel);
+});
+
 test('Qwen3.5 2B selection resolves its local weights without replacing existing model choices', async t => {
   const filename = await settingsFile(t);
   const models = createModelProfiles('D:/workspace');

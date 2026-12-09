@@ -25,7 +25,7 @@ public:
     void assistant_progress(int turn, std::size_t spoken_chars, std::size_t speaking_chars);
     void assistant_heard(int turn, std::size_t spoken_chars);
     void input_level(float level);
-    void notice(const std::string & message);
+    void notice(const std::string & message, bool actionable = false);
     void devices(const AudioDevices & devices);
     void turn_end(int turn, std::int64_t milliseconds, std::size_t history_messages,
                   const TurnResult & result);

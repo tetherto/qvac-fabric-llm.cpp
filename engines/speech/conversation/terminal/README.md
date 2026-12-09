@@ -27,18 +27,20 @@ Supply an executable and local models in `settings.json`, for example:
 Other fields use the conversation defaults. `config.cjs` validates saved settings
 and maps them to native CLI arguments; extra native arguments can follow the
 log path. The same settings format can be consumed by external frontends.
-For a custom profile, `customLlmModel` supplies the model path unless an explicit
-`llmModel` is also present; that explicit path takes precedence.
+Built-in profiles supply the path from the model catalog. For a custom profile,
+`customLlmModel` supplies the path. An explicit `llmModel` takes precedence.
 
 Loading and warm-up status remain visible until the microphone-ready message.
 Then provisional input updates on one row, finalized input appears once, and
-assistant text streams below it. Native diagnostics and events go to the log.
+assistant text streams below it. The terminal displays notices for discarded
+turns and recoverable synthesis failures. Native diagnostics and events go to
+the log.
 Control characters in displayed text are escaped so model output cannot send
 terminal commands. Normal line breaks and Unicode text remain readable.
 Live previews clip complete grapheme clusters by terminal display width so wide
 CJK characters remain on one row without separating combining marks.
-Logs are created exclusively: choose a new log path for each session. Existing
-files, including settings, models, and previous logs, are never overwritten.
+Choose a new log path for each session. On POSIX systems, only the owner can
+read or write a new log. Existing files are protected by exclusive creation.
 The log must open successfully before native inference starts. A later log
 write failure requests native shutdown and returns a failure status.
 Ctrl+C requests a graceful stop through the native control pipe.

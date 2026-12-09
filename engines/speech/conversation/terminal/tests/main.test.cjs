@@ -142,6 +142,9 @@ test('a new log records events and a repeated destination preserves the existing
   });
   assert.equal(result, 0);
   assert.equal(await fs.readFile(logPath, 'utf8'), event);
+  if (process.platform !== 'win32') {
+    assert.equal((await fs.stat(logPath)).mode & 0o777, 0o600 & ~process.umask());
+  }
   await assert.rejects(runConversation(createDefaults(), logPath, [], {
     spawnProcess() { throw new Error('Native process must not launch'); },
   }), { code: 'EEXIST' });

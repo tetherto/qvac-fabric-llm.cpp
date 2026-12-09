@@ -1,4 +1,5 @@
 #include "duplex_capture.h"
+#include "live_input.h"
 #include "conversation/pipeline.h"
 
 #include <algorithm>
@@ -55,6 +56,51 @@ void test_quiet_first_words() {
     const auto first_word = std::find_if(turn.samples.begin(), turn.samples.end(), [](float sample) { return std::abs(sample) > 0.0001f; });
     require(first_word != turn.samples.end(), "Quiet first word must remain in captured PCM");
     require(turn.samples.size() < static_cast<std::size_t>(capture_sample_rate * 2), "Closing silence is trimmed for quiet ASR input");
+}
+
+class CaptureLengthRecognizer final : public Recognizer {
+public:
+    explicit CaptureLengthRecognizer(bool native) : native_(native) {}
+
+    std::string transcribe(const Audio & audio, Cancellation &) override {
+        return std::to_string(audio.samples.size());
+    }
+
+    std::unique_ptr<RecognitionStream> start_stream(const TranscriptCallback &) override {
+        return native_ ? std::make_unique<Stream>() : nullptr;
+    }
+
+private:
+    struct Stream final : RecognitionStream {
+        void push(const Audio &, Cancellation &) override {}
+        std::string finish(Cancellation &) override { return "provisional"; }
+    };
+    bool native_;
+};
+
+void test_final_recognition_uses_trimmed_capture() {
+    constexpr int spoken_frames = 20;
+    constexpr int endpoint_frames = 40;
+    constexpr int retained_tail_frames = 10;
+    CaptureOptions options;
+    options.adaptive_threshold = false;
+    options.preroll_ms = 0;
+    options.silence_ms = endpoint_frames * 20;
+    const auto speech = tone(0.1f, 200);
+    const std::vector<float> silence(frame_samples);
+    for (bool native : {false, true}) {
+        DuplexCaptureProcessor capture(options);
+        CaptureLengthRecognizer recognizer(native);
+        Cancellation session;
+        LiveInputTranscription input(recognizer, session, {});
+        feed(capture, silence, options.priming_ms / 20);
+        for (int index = 0; index < spoken_frames + endpoint_frames; ++index) {
+            const auto & frame = index < spoken_frames ? speech : silence;
+            require(input.observe(capture.push(frame.data(), frame.size())), "Capture was rejected");
+        }
+        const auto expected = (spoken_frames + retained_tail_frames) * frame_samples;
+        require(input.take(1) == std::to_string(expected), "Final ASR received the untrimmed endpoint pause");
+    }
 }
 
 void test_speech_during_priming_is_retained() {
@@ -658,6 +704,7 @@ void test_forced_endpoint_can_leave_barge_in_unguarded() {
 int main() {
     try {
         test_quiet_first_words();
+        test_final_recognition_uses_trimmed_capture();
         test_speech_during_priming_is_retained();
         test_priming_preserves_multiple_turn_boundaries();
         test_echo_search_ignores_only_silent_delay_windows();

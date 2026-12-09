@@ -50,7 +50,10 @@ struct FakeModel : LanguageModel {
 };
 
 struct FakeSynthesizer : Synthesizer {
-    void synthesize(const SpeechSegment &, const AudioCallback &, Cancellation &) override {}
+    void synthesize(const SpeechSegment &, const AudioCallback & emit, Cancellation &) override {
+        constexpr float sample = 0.1f;
+        emit(&sample, 1, input_sample_rate);
+    }
 };
 
 void require_ordinary_generation(const ListeningTurn & listening, const std::string & transcript = changed) {

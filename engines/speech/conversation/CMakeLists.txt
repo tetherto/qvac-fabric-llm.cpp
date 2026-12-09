@@ -161,7 +161,7 @@ if(CONVERSATION_BUILD_TESTS)
         "-DCASE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/speech-common-order"
         "-DCASE_GENERATOR=${CMAKE_GENERATOR}"
         "-DCASE_C_COMPILER=${CMAKE_C_COMPILER}" "-DCASE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
-        "-DCASE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" "-DCASE_SHARED=${BUILD_SHARED_LIBS}"
+        "-DCASE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" "-DCASE_SHARED=$<IF:$<BOOL:${BUILD_SHARED_LIBS}>,ON,OFF>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/speech_common_order.cmake")
     set_tests_properties(conversation-speech-common-order PROPERTIES TIMEOUT 180)
     add_executable(test-conversation-streaming-options tests/streaming_options.test.cpp)
@@ -253,7 +253,7 @@ if(CONVERSATION_BUILD_TESTS)
     target_link_libraries(test-conversation-audio PRIVATE qvac-conversation-audio)
     add_test(NAME conversation-audio COMMAND test-conversation-audio)
     add_executable(test-conversation-duplex-capture app/duplex_capture.test.cpp)
-    target_link_libraries(test-conversation-duplex-capture PRIVATE qvac-conversation-audio)
+    target_link_libraries(test-conversation-duplex-capture PRIVATE qvac-conversation-audio qvac-conversation-live-input)
     add_test(NAME conversation-duplex-capture COMMAND test-conversation-duplex-capture)
     if(CONVERSATION_BUILD_ADAPTERS)
         add_library(conversation-streaming-abi-probe SHARED tests/streaming_abi_probe.cpp)

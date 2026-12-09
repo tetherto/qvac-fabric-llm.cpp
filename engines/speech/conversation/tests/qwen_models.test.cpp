@@ -74,13 +74,16 @@ class UnusedRecognizer final : public Recognizer {
     }
 };
 
-class SilentSynthesizer final : public Synthesizer {
-    void synthesize(const SpeechSegment &, const AudioCallback &, Cancellation &) override {}
+class StubSynthesizer final : public Synthesizer {
+    void synthesize(const SpeechSegment &, const AudioCallback & emit, Cancellation &) override {
+        constexpr float sample = 0.1f;
+        emit(&sample, 1, input_sample_rate);
+    }
 };
 
 void test_normal_dialogue(LanguageModel & model, const Options & options) {
     UnusedRecognizer recognizer;
-    SilentSynthesizer synthesizer;
+    StubSynthesizer synthesizer;
     auto config = options.pipeline;
     config.runtime_context = runtime_host_context(options);
     Pipeline pipeline(recognizer, model, synthesizer, config);
@@ -158,7 +161,7 @@ void test_conditional_interruption(LanguageModel & model) {
 
 void test_conditional_endpoints(LanguageModel & model, const Options & options) {
     UnusedRecognizer recognizer;
-    SilentSynthesizer synthesizer;
+    StubSynthesizer synthesizer;
     auto config = options.pipeline;
     config.runtime_context = runtime_host_context(options);
     Pipeline pipeline(recognizer, model, synthesizer, config);
@@ -200,7 +203,7 @@ void test_conditional_endpoints(LanguageModel & model, const Options & options) 
 
 void test_interrupted_topic_change(LanguageModel & model, const Options & options, bool retain_full_answer) {
     UnusedRecognizer recognizer;
-    SilentSynthesizer synthesizer;
+    StubSynthesizer synthesizer;
     auto config = options.pipeline;
     config.runtime_context = runtime_host_context(options);
     Pipeline pipeline(recognizer, model, synthesizer, config);
@@ -228,7 +231,7 @@ void test_playback_outcome_feedback(LanguageModel & model, const Options & optio
     constexpr auto full_reply = "The pickup desk is next to the main entrance. The parcel code is V2P2.";
     for (const bool completed : {false, true}) {
         UnusedRecognizer recognizer;
-        SilentSynthesizer synthesizer;
+        StubSynthesizer synthesizer;
         auto config = options.pipeline;
         config.runtime_context = runtime_host_context(options);
         Pipeline pipeline(recognizer, model, synthesizer, config);

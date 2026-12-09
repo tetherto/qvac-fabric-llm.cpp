@@ -105,6 +105,11 @@ void test_real_response_interruption(Recognizer & recognizer, LanguageModel & mo
     bool interrupted = false;
     std::size_t callback_count = 0;
     TurnCallbacks callbacks;
+    std::string emitted;
+    callbacks.on_text = [&](const std::string & text) {
+        if (!emitted.empty()) emitted += ' ';
+        emitted += text;
+    };
     callbacks.on_audio = [&](const float * pcm, std::size_t count, int rate) {
         ++callback_count;
         output.write(pcm, count, rate);
@@ -122,8 +127,14 @@ void test_real_response_interruption(Recognizer & recognizer, LanguageModel & mo
     require(callback_count == 1, "Stale audio callbacks continued after interruption");
     feed(capture, closing_silence(options), completed);
     require(!completed.empty(), "The interrupting user's initial speech was lost");
-    require(pipeline.history().size() == 3 && pipeline.history().back().content.empty(),
-            "Interrupted audio was retained as a complete assistant response");
+    require(!emitted.empty() && result.reply == emitted &&
+            pipeline.history().size() == 3 && pipeline.history().back().content == emitted,
+            "Interrupted response lost emitted assistant text");
+    pipeline.record_speech_outcome(result, {SpeechStatus::interrupted, 0, 0});
+    const auto & outcome = pipeline.history().back().speech_outcome;
+    require(outcome && outcome->status == SpeechStatus::interrupted &&
+            outcome->spoken_chars == 0 && outcome->speaking_chars == 0,
+            "Headless interruption recorded assistant audio as played");
     Cancellation next(&session);
     output.reset_interrupt();
     const auto next_result = pipeline.run_audio(Audio{completed}, next);

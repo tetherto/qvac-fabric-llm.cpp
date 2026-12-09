@@ -7,10 +7,11 @@ const { readConfiguration, buildArguments } = require('./config.cjs');
 const { TerminalView, escapeTerminalText } = require('./terminal-view.cjs');
 
 const STOP_TIMEOUT_MS = 5000;
+const PRIVATE_LOG_MODE = 0o600;
 
 async function openLog(logPath) {
   await fs.mkdir(path.dirname(logPath), { recursive: true });
-  const file = await fs.open(logPath, 'wx');
+  const file = await fs.open(logPath, 'wx', PRIVATE_LOG_MODE);
   return file.createWriteStream();
 }
 
