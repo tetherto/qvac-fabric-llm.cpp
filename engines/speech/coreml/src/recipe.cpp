@@ -3,6 +3,7 @@
 #include "qvac_coreml/recipe.h"
 
 #include "milblob.h"
+#include "palettize.h"
 #include "sha256.h"
 #include "shape.h"
 
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <string>
 #include <tuple>
 
 namespace QVAC_COREML_NS {
@@ -1277,6 +1279,25 @@ Recipe parse(std::string_view text, const ParseContext & ctx) {
             it.ulp = it.expr->ulp;
             it.lut = checker.lut_part();
             it.lut_key = checker.lut_key();
+            if (it.lut == LutPart::indices) {
+                // fp16_kmeans() costs O(k n^2): seconds per group from a few
+                // thousand values below the kmeans1d size (README.md).
+                const Expr & x = *it.expr->args[0];
+                const size_t axis = static_cast<size_t>(it.expr->args[3]->number);
+                const int64_t channels = x.shape[axis];
+                const int64_t group = static_cast<int64_t>(it.expr->args[2]->number);
+                const int64_t size = group == 0 ? channels : group;
+                const uint64_t values = channels <= 0 ? 0
+                                                      : static_cast<uint64_t>(elements(x.shape, it.line) / channels) *
+                                                            static_cast<uint64_t>(size);
+                if (values >= palettize::SLOW_FP16_KMEANS_VALUES && values < palettize::KMEANS1D_MIN_VALUES) {
+                    r.warnings.push_back("recipe:" + std::to_string(it.line) + ": lut_indices() makes " +
+                                         std::to_string(channels / size) + " groups of " + std::to_string(values) +
+                                         " values; a group under " + std::to_string(palettize::KMEANS1D_MIN_VALUES) +
+                                         " values is clustered by the exhaustive fp16 search, O(k n^2), which "
+                                         "takes seconds per group at this size (README.md)");
+                }
+            }
             if (it.lut != LutPart::none) {
                 auto & seen = lut_pairs[it.lut_key];
                 bool & part = it.lut == LutPart::indices ? seen.first : seen.second;

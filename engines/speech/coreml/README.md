@@ -617,7 +617,31 @@ three helpers (half the host's threads in all, at the calling thread's QoS
 class on Apple platforms), with the same result for any count; an exception
 in any of them ends the clustering with a transient error once every thread
 has stopped, and a helper that cannot be started leaves its groups to the
-others.
+others (the result is the same). Every worker asks the evaluation's stop
+predicate before each group it takes and, inside a small group's search,
+every 1024 ends of its scan, so the predicate must be thread-safe.
+
+That search scores every start of every cluster: a group of n distinct
+values costs up to O(k n^2) at k = 2^`nbits` clusters, where `kmeans1d`
+costs O(k n), and no starting bound shortens the scan (where it stops
+depends only on the best total it settles on). One group at 64 clusters on
+an M2 takes:
+
+| distinct values | small-group search | `kmeans1d` |
+|---:|---:|---:|
+| 144 | 0.9 to 1.6 ms | under 0.5 ms |
+| 4096 | 0.8 to 3.1 s | 12 to 16 ms |
+| 9984 | 4.6 to 16.7 s | 32 to 39 ms |
+
+(one thread, best of one to three runs, from normal weights to a mix of
+three magnitudes; `kmeans1d` takes 52 ms for 16384 distinct values and 98 ms
+for 32768). The TDT 0.6B template's 1616 small groups (1584 of 144 values,
+32 of 4096) add half a CPU-minute to two to its generation. A template whose
+groups hold 4097 to 9999 values spends seconds on each, hours for a large
+model: `parse()` records a warning for such a `lut_indices()` line, which
+`qvac-coreml-tool` prints on stderr and `coreml_template.py extract`
+repeats. Groups of 4096 values or fewer, or of 10000 or more (`kmeans1d`),
+keep generation short.
 
 A `lut` pair passes `verify` group by group: the group's indices and LUT are
 byte-equal, or its reconstruction error (the sum of `(lut[index] - x)^2` over

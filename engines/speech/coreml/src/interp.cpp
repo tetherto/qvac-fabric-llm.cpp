@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
 #include <optional>
@@ -435,7 +436,9 @@ public:
 
     Tracker tracker;
     uint64_t tensors_read = 0;
-    Stop stop;  // asked before each palettized group
+    // evaluate()'s own predicate (never a copy, so a stateful one sees every
+    // question), asked before each palettized group; null in a patch pass.
+    const Stop * stop = nullptr;
 
     void plan_liveness() {
         // direct(x): the lets an expression names (not through other lets).
@@ -1113,7 +1116,8 @@ private:
         const uint64_t workers = std::max<uint64_t>(1, std::min<uint64_t>(palettize::MAX_THREADS, groups));
         const uint64_t work = workers * palettize::worker_bytes(group_values, palette_size);
         tracker.alloc(work);
-        Error pe = palettize::run(half.data(), g, lut_threads(), p.result, stop);
+        const Stop none;
+        Error pe = palettize::run(half.data(), g, lut_threads(), p.result, stop ? *stop : none);
         tracker.release(work);
         tracker.release(half_bytes);
         if (!pe.ok()) {
@@ -1310,14 +1314,23 @@ void check_lut_pairs(const Recipe & r, const uint8_t * ours, const uint8_t * ref
 Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(const BlobOut &)> & sink,
                EvalStats * stats, const ReadObserver & observer, const Stop & stop) {
     Interp in(r, src, observer);
-    in.stop = stop;
+    in.stop = &stop;
     in.plan_liveness();
     size_t b = 0;
     Error result;
     try {
         for (const Item & it : r.items) {
             if (it.kind != Item::Kind::blob) continue;
-            if (stop && stop()) {
+            // An exception from `stop` here is reported as palettize::run
+            // reports one from a group's question.
+            bool stopping = false;
+            try {
+                stopping = stop && stop();
+            } catch (...) {
+                result = failed::exception_error(std::current_exception(), "recipe: stop");
+                break;
+            }
+            if (stopping) {
                 result = Error::transient("recipe: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
                 break;
             }

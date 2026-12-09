@@ -1297,6 +1297,8 @@ def cmd_extract(a):
             # parse and match; the generator's peak memory goes into template.json.
             gen = json.loads(run([tool, "generate", "--template", stage, "--gguf", work / "twin-a.gguf",
                                   "-o", work / "gen-a.mlpackage"], "generate (twin A)"))
+            for w in gen.get("warnings", []):
+                print(f"extract: warning: {w}", file=sys.stderr)
             j["generation_peak_bytes"] = int(gen["generation_peak_bytes"])
             writes["template.json"] = (json.dumps(j, indent=2) + "\n").encode()
         # Every check has passed: write the template.

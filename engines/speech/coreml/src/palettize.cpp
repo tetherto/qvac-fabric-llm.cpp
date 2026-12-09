@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <new>
 #include <numeric>
@@ -72,17 +73,17 @@ uint16_t f64_to_f16(double x) {
 
 std::atomic<ThreadHook> g_thread_hook{nullptr};
 
-// Every finite fp16 code in ascending value order, -0 merged into +0
-// (numpy's unique treats them as one value). Leaked on purpose: a generation
-// still running at exit may read it after static destructors have run.
-const std::vector<uint16_t> & ascending_codes() {
-    static const std::vector<uint16_t> * codes = [] {
-        auto * v = new std::vector<uint16_t>();
-        for (uint32_t c = 0xfbffu; c > 0x8000u; --c) v->push_back(static_cast<uint16_t>(c));
-        for (uint32_t c = 0; c <= 0x7bffu; ++c) v->push_back(static_cast<uint16_t>(c));
-        return v;
-    }();
-    return *codes;
+// The finite fp16 codes, -0 merged into +0 (numpy's unique treats them as
+// one value): 0x8001 to 0xfbff, then 0x0000 to 0x7bff.
+constexpr size_t FINITE_CODES = 0x7bffu + 0x7c00u;
+
+// Calls `fn` with every finite fp16 code in ascending value order, -0 merged
+// into +0. No table: nothing to allocate, and nothing that a generation still
+// running at exit could read after static destructors have run.
+template <class F>
+void for_each_ascending_code(F && fn) {
+    for (uint32_t c = 0xfbffu; c > 0x8000u; --c) fn(static_cast<uint16_t>(c));
+    for (uint32_t c = 0; c <= 0x7bffu; ++c) fn(static_cast<uint16_t>(c));
 }
 
 // One cluster of the ascending values, accumulated from its largest value
@@ -226,16 +227,24 @@ void kmeans1d(const double * x, const double * wt, size_t n, size_t k, uint32_t 
     }
 }
 
-void fp16_kmeans(const double * x, const double * wt, size_t n, size_t k, uint32_t * clusters, uint16_t * lut) {
+namespace {
+
+// fp16_kmeans(), asking `ask(ctx)` before every `every`-th end of the scan
+// (every end for 1): false as soon as it says yes, the outputs then
+// incomplete. The ends run in blocks with no exit inside and `ask` is called
+// through a pointer, so the scan's loops compile as they would without it
+// (a check inlined at every end made a large group up to 9% slower).
+bool fp16_kmeans_scan(const double * x, const double * wt, size_t n, size_t k, uint32_t * clusters, uint16_t * lut,
+                      size_t every, bool (*ask)(const void *), const void * ctx) {
     k = std::min(k, n);
-    if (n == 0 || k == 0) return;
+    if (n == 0 || k == 0) return true;
     if (k == n) {
         // Every value its own centroid (each x is an fp16 value): no error.
         for (size_t i = 0; i < n; ++i) {
             clusters[i] = static_cast<uint32_t>(i);
             lut[i] = f64_to_f16(x[i]);
         }
-        return;
+        return true;
     }
     // prev[j] / cur[j]: the least error of x[0..j] in kk / kk + 1 clusters;
     // T[kk n + j]: the first value of the last cluster of cur[j]'s split.
@@ -243,17 +252,35 @@ void fp16_kmeans(const double * x, const double * wt, size_t n, size_t k, uint32
     // rounded, so every start is tried (SMAWK would assume it), from the
     // shortest last cluster up: the first start whose cluster alone spreads
     // more than the best total ends the scan, as every earlier start only
-    // adds values to that cluster.
+    // adds values to that cluster. That start depends only on the total the
+    // scan settles on, so no upper bound to begin with shortens it: the
+    // scan costs up to O(k n^2) Span updates (coreml/README.md has timings).
     std::vector<double> prev(n), cur(n);
     std::vector<uint32_t> T(k * n, 0);
-    for (size_t j = 0; j < n; ++j) {
+    size_t left = every - 1;  // ends before the next question
+    // Runs `end(j)` for j in [from, to), asking between blocks; false if
+    // `ask` said yes.
+    auto ends = [&](size_t from, size_t to, auto && end) {
+        for (size_t j = from; j < to;) {
+            if (left == 0) {
+                if (ask(ctx)) return false;
+                left = every;
+            }
+            const size_t block_end = j + std::min(left, to - j);
+            left -= block_end - j;
+            for (; j < block_end; ++j) end(j);
+        }
+        return true;
+    };
+    const bool first = ends(0, n, [&](size_t j) {
         Span s(x[j]);
         for (size_t i = j + 1; i-- > 0;) s.add(x[i], wt[i]);
         prev[j] = s.error(s.centroid());
-    }
+    });
+    if (!first) return false;
     for (size_t kk = 1; kk < k; ++kk) {
         for (size_t j = 0; j < kk; ++j) cur[j] = INFINITY;  // fewer values than clusters
-        for (size_t j = kk; j < n; ++j) {
+        const bool row = ends(kk, n, [&](size_t j) {
             Span s(x[j]);
             double best = INFINITY;
             size_t arg = j;
@@ -268,7 +295,8 @@ void fp16_kmeans(const double * x, const double * wt, size_t n, size_t k, uint32
             }
             cur[j] = best;
             T[kk * n + j] = static_cast<uint32_t>(arg);
-        }
+        });
+        if (!row) return false;
         prev.swap(cur);
     }
     // Backtrack from the last cluster; each centroid is recomputed by the
@@ -283,6 +311,19 @@ void fp16_kmeans(const double * x, const double * wt, size_t n, size_t k, uint32
         for (size_t i = t; i <= j; ++i) clusters[i] = static_cast<uint32_t>(kk);
         end = t;
     }
+    return true;
+}
+
+}  // namespace
+
+bool fp16_kmeans(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters, uint16_t * lut,
+                 const std::function<bool()> & interrupted) {
+    using Ask = bool (*)(const void *);
+    const Ask never = [](const void *) { return false; };
+    const Ask call = [](const void * f) { return (*static_cast<const std::function<bool()> *>(f))(); };
+    const size_t no_question = std::numeric_limits<size_t>::max();
+    if (!interrupted) return fp16_kmeans_scan(values, weights, n, k, clusters, lut, no_question, never, nullptr);
+    return fp16_kmeans_scan(values, weights, n, k, clusters, lut, 1, call, &interrupted);
 }
 
 uint64_t worker_bytes(uint64_t distinct, uint64_t k) {
@@ -328,14 +369,22 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
     std::atomic<size_t> next{0};
     // Set when `stop` said yes or a worker failed: no worker takes another group.
     std::atomic<bool> halt{false};
-    bool stopped = false;  // `stop` said yes (written by the calling thread only)
+    std::atomic<bool> stopped{false};  // `stop` said yes
     std::atomic<bool> any_failure{false};
     std::exception_ptr failure;  // the first worker's exception, read after the joins
-    // The calling thread (`caller`) asks `stop` before each group it takes.
+    // Every worker asks `stop` before each group it takes (none after the
+    // last), so none works on another group once it says yes, whichever
+    // worker is busy.
+    auto ask_stop = [&] {
+        if (!stop || !stop()) return false;
+        stopped.store(true);
+        halt.store(true);
+        return true;
+    };
     // A group holds at most this many distinct values: every buffer is
     // reserved for it up front, as worker_bytes() charges.
     const size_t distinct = std::min<size_t>(group_values, 65536);
-    auto worker = [&](bool caller) {
+    auto worker = [&] {
         std::vector<uint32_t> counts(65536, 0), slot(65536, 0);
         std::vector<double> values, weights, centroids;
         std::vector<uint32_t> clusters;
@@ -345,15 +394,10 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
         clusters.reserve(distinct);
         seen.reserve(distinct);
         centroids.reserve(palette);
-        const std::vector<uint16_t> & order = ascending_codes();
         for (;;) {
-            if (caller && stop && stop()) {
-                stopped = true;
-                halt.store(true);
-            }
             if (halt.load()) return;
             const size_t grp = next.fetch_add(1);
-            if (grp >= groups) return;
+            if (grp >= groups || ask_stop()) return;
             auto each = [&](auto fn) {
                 for (size_t o = 0; o < outer; ++o) {
                     for (size_t c = grp * size; c < (grp + 1) * size; ++c) {
@@ -370,7 +414,7 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
             });
             values.clear();
             weights.clear();
-            if (seen.size() * 16 < order.size()) {
+            if (seen.size() * 16 < FINITE_CODES) {
                 // Few distinct values: sort them instead of walking every code.
                 std::sort(seen.begin(), seen.end(), [](uint16_t a, uint16_t b) {
                     return recipe::f16_to_f32(a) < recipe::f16_to_f32(b);
@@ -381,12 +425,12 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
                     weights.push_back(static_cast<double>(counts[h]));
                 }
             } else {
-                for (uint16_t h : order) {
-                    if (counts[h] == 0) continue;
+                for_each_ascending_code([&](uint16_t h) {
+                    if (counts[h] == 0) return;
                     slot[h] = static_cast<uint32_t>(values.size());
                     values.push_back(recipe::f16_to_f32(h));
                     weights.push_back(static_cast<double>(counts[h]));
-                }
+                });
             }
             const size_t n = values.size();
             const size_t k = std::min(n, palette);
@@ -396,7 +440,16 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
                 kmeans1d(values.data(), weights.data(), n, k, clusters.data(), centroids.data());
                 for (size_t c = 0; c < k; ++c) out.lut[grp * palette + c] = f64_to_f16(centroids[c]);
             } else {
-                fp16_kmeans(values.data(), weights.data(), n, k, clusters.data(), out.lut.data() + grp * palette);
+                // A group of thousands of values takes seconds (O(k n^2)):
+                // every STOP_EVERY_ENDS ends of the scan look for a halt and
+                // ask `stop`, so a stop or a failure never waits for the
+                // group to finish.
+                auto between = [&] { return halt.load() || ask_stop(); };
+                using Between = decltype(between);
+                const auto ask = [](const void * f) { return (*static_cast<const Between *>(f))(); };
+                const bool done = fp16_kmeans_scan(values.data(), weights.data(), n, k, clusters.data(),
+                                                   out.lut.data() + grp * palette, STOP_EVERY_ENDS, ask, &between);
+                if (!done) return;
             }
             each([&](size_t e) {
                 uint16_t h = half[e];
@@ -420,7 +473,7 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
 #endif
                 if (ThreadHook hook = g_thread_hook.load()) hook(helper, true);
             }
-            worker(caller);
+            worker();
         } catch (...) {
             halt.store(true);
             if (!any_failure.exchange(true)) failure = std::current_exception();
@@ -440,18 +493,8 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
     }
     guarded(true, 0);
     for (std::thread & th : helpers) th.join();
-    if (failure) {
-        try {
-            std::rethrow_exception(failure);
-        } catch (const std::bad_alloc &) {
-            return Error::transient("palettize: out of memory", failed::ERROR_DOMAIN, failed::OUT_OF_MEMORY);
-        } catch (const std::exception & x) {
-            return Error::transient(std::string("palettize: ") + x.what());
-        } catch (...) {
-            return Error::transient("palettize: unknown exception");
-        }
-    }
-    if (stopped) return Error::transient("palettize: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
+    if (failure) return failed::exception_error(failure, "palettize");
+    if (stopped.load()) return Error::transient("palettize: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
     return {};
 }
 
