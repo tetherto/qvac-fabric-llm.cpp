@@ -19939,7 +19939,7 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     // The list kernel stages V rows unless the case switches that off. A replay on the other V route over the same
     // inputs must give the same output bytes.
     std::string check_outputs(ggml_backend_t backend) override {
-        if (layout == v_layout::cache && !supports_with_placeholder_data(backend)) {
+        if (layout == v_layout::cache && decides_alignment_from_views(backend) && !supports_with_placeholder_data(backend)) {
             return "support changed when K/V carry placeholder data pointers";
         }
         // Query from an aligned case so a too-strict rejection cannot silently skip the shifted cases on capable devices.
@@ -19980,6 +19980,17 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
             return "the V^T and staged V routes differ in output bytes";
         }
         return vstage ? check_lb_replay(backend, first) : std::string();
+    }
+
+    // the CUDA-family and Vulkan backends decide K/V alignment from view offsets and strides alone; others may read data
+    static bool decides_alignment_from_views(ggml_backend_t backend) {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        for (const char * owner : { "CUDA", "ROCm", "MUSA", "Vulkan" }) {
+            if (strcmp(name, owner) == 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // a size-only measurement marks preallocated tensors with a placeholder data pointer; support must not change
