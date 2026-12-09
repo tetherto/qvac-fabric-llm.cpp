@@ -710,6 +710,14 @@ if (GGML_VULKAN)
     llama_test(test-vulkan-moe-gate-add NAME test-vulkan-moe-gate-add-off)
     set_tests_properties(test-vulkan-moe-gate-add-off PROPERTIES ENVIRONMENT "GGML_VK_FUSE_MOE_GATE_ADD=0")
     set_tests_properties(test-vulkan-moe-gate-add test-vulkan-moe-gate-add-off PROPERTIES SKIP_RETURN_CODE 77)
+
+    # the perf logger over a graph that runs right after a same-device async copy from another backend (a drafter's inputs)
+    llama_build_and_test(test-vk-perf-logger-copy.cpp LINK ggml)
+    if (GGML_BACKEND_DL)
+        add_dependencies(test-vk-perf-logger-copy ggml-vulkan)
+    endif()
+    set_tests_properties(test-vk-perf-logger-copy PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "GGML_VK_PERF_LOGGER=1;GGML_VK_ALLOW_CPU_DEVICES=1")
 endif()
 
 # graph_optimize's pattern cover, checked on a test device; the entry point exists only in GGML_VULKAN_TEST_HOOKS builds
