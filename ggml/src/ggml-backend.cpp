@@ -2801,6 +2801,12 @@ bool ggml_backend_sched_share_compute_buffers(ggml_backend_sched_t dst, ggml_bac
     return ggml_gallocr_share_buffers(dst->galloc, src->galloc);
 }
 
+void ggml_backend_sched_copy_debug(ggml_backend_sched_t dst, ggml_backend_sched_t src) {
+    GGML_ASSERT(dst != nullptr && src != nullptr);
+    dst->debug         = src->debug;
+    dst->debug_realloc = src->debug_realloc;
+}
+
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run

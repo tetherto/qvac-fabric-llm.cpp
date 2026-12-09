@@ -457,6 +457,26 @@ llama_context::llama_context(
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        const char * LLAMA_GRAPH_CACHE_TOKENS = getenv("LLAMA_GRAPH_CACHE_TOKENS");
+        const char * LLAMA_GRAPH_CACHE_N      = getenv("LLAMA_GRAPH_CACHE_N");
+        if (LLAMA_GRAPH_CACHE_TOKENS) {
+            graph_cache_tokens = (uint32_t) std::max(0, atoi(LLAMA_GRAPH_CACHE_TOKENS));
+        } else {
+            // on by default with Metal layers, where it was measured: tree drafts and --spec-draft-n-auto change the
+            // verify size from step to step, and each change rebuilt the graph (2.3-2.9 ms for Qwen4-35B-A3B on an M5 Ultra)
+            for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
+                    graph_cache_tokens = 64;
+                    break;
+                }
+            }
+        }
+        if (LLAMA_GRAPH_CACHE_N) {
+            graph_cache_n = (uint32_t) std::max(1, atoi(LLAMA_GRAPH_CACHE_N));
+        }
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -963,6 +983,7 @@ void llama_context::sched_reserve() {
     }
     // recreated on first use, with the new graph size
     embd_stream.reset();
+    graph_cache_clear();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -2205,11 +2226,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     ubatch_on_embd_stream = stream != nullptr;
 
+    // a small ubatch of the main scheduler: the graph of its shape in the graph cache
+    graph_cache_entry * gce = stream ? nullptr : graph_cache_get(ubatch);
+    sched_cache_ub = gce ? gce->sched.get() : nullptr;
+
     ggml_backend_sched_t sched_ub = get_sched_ubatch();
 
     ggml_backend_sched_set_prefetch_weights_active(sched_ub, cparams.prefetch_weights && ubatch.n_tokens >= 32);
 
-    auto * res = stream ? stream->res.get() : get_gf_res_prev();
+    auto * res = gce ? gce->res.get() : stream ? stream->res.get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -2217,7 +2242,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype, sched_ub);
 
     // res holds the graph allocated in its scheduler
-    const bool res_active = stream ? stream->active : gf_res_prev_active == res;
+    const bool res_active = gce ? gce->active : stream ? stream->active : gf_res_prev_active == res;
 
     if (!graph_reuse_disable && res_active && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2231,7 +2256,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        if (stream) {
+        if (gce) {
+            gce->active = false;
+        } else if (stream) {
             stream->active = false;
         } else {
             gf_res_prev_active = nullptr;
@@ -2271,7 +2298,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (stream) {
+        if (gce) {
+            gce->active = true;
+        } else if (stream) {
             stream->active = true;
         } else {
             gf_res_prev_active = res;
@@ -3672,7 +3701,10 @@ llama_context::graph_stream * llama_context::get_embd_stream() {
 }
 
 ggml_backend_sched_t llama_context::get_sched_ubatch() const {
-    return ubatch_on_embd_stream && embd_stream ? embd_stream->sched.get() : sched.get();
+    if (ubatch_on_embd_stream && embd_stream) {
+        return embd_stream->sched.get();
+    }
+    return sched_cache_ub ? sched_cache_ub : sched.get();
 }
 
 void llama_context::embd_stream_order(bool on_stream) {
@@ -3727,6 +3759,98 @@ void llama_context::graph_res_prev_reset() {
     if (embd_stream) {
         embd_stream->res->reset();
         embd_stream->active = false;
+    }
+
+    graph_cache_reset();
+}
+
+llama_context::graph_cache_entry * llama_context::graph_cache_get(const llama_ubatch & ubatch) {
+    if (graph_cache_tokens == 0 || ubatch.n_tokens > graph_cache_tokens || !sched || cparams.pipeline_parallel ||
+        cparams.training || graph_reuse_disable) {
+        return nullptr;
+    }
+
+    // the shape that selects the entry, the graph of the entry is reused only if res->can_reuse() agrees
+    const uint64_t key =
+        (uint64_t) ubatch.n_tokens                            |
+        (uint64_t) std::min<uint32_t>(n_outputs, 0xffff) << 16 |
+        (uint64_t) std::min<uint32_t>(ubatch.n_seqs_unq, 0xff) << 32 |
+        (uint64_t) ubatch.is_ragged()                    << 40 |
+        (uint64_t) (ubatch.token != nullptr)             << 41 |
+        (uint64_t) (ubatch.embd != nullptr || ubatch.embd_row != nullptr) << 42;
+
+    ++graph_cache_tick;
+
+    graph_cache_entry * lru = nullptr;
+    for (auto & e : graph_cache) {
+        if (e.key == key) {
+            e.last_use = graph_cache_tick;
+            return &e;
+        }
+        if (lru == nullptr || e.last_use < lru->last_use) {
+            lru = &e;
+        }
+    }
+
+    if (graph_cache.size() >= graph_cache_n) {
+        // replace the least recently used entry: its scheduler and graph result are built anew
+        GGML_ASSERT(lru != nullptr);
+        lru->key      = key;
+        lru->last_use = graph_cache_tick;
+        lru->active   = false;
+        lru->res->reset();
+        ggml_backend_sched_reset(lru->sched.get());
+        return lru;
+    }
+
+    graph_cache_entry e;
+    e.key      = key;
+    e.last_use = graph_cache_tick;
+    e.sched.reset(ggml_backend_sched_new(
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+    ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(e.sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_prefetch_weights(e.sched.get(), cparams.prefetch_weights);
+    // the reallocation check of the context, read when the main scheduler was created
+    ggml_backend_sched_copy_debug(e.sched.get(), sched.get());
+
+    if (!ggml_backend_sched_share_compute_buffers(e.sched.get(), sched.get())) {
+        LLAMA_LOG_WARN("%s: the compute buffers cannot be shared, not caching graphs\n", __func__);
+        graph_cache_tokens = 0;
+        return nullptr;
+    }
+
+    e.res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+
+    if (graph_cache.empty()) {
+        // the entries must not move, process_ubatch() holds a pointer to one
+        graph_cache.reserve(graph_cache_n);
+        LLAMA_LOG_INFO("%s: caching the graphs of ubatches of up to %u tokens, %u shapes\n", __func__, graph_cache_tokens, graph_cache_n);
+    }
+
+    graph_cache.push_back(std::move(e));
+
+    return &graph_cache.back();
+}
+
+void llama_context::graph_cache_clear() {
+    if (graph_cache.empty()) {
+        return;
+    }
+
+    // a graph of an entry may still run in the buffers the entries share
+    for (const auto & e : graph_cache) {
+        ggml_backend_sched_synchronize(e.sched.get());
+    }
+
+    graph_cache.clear();
+    sched_cache_ub = nullptr;
+}
+
+void llama_context::graph_cache_reset() {
+    for (auto & e : graph_cache) {
+        e.res->reset();
+        e.active = false;
     }
 }
 
@@ -3803,6 +3927,9 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     graph_res_prev_reset();
+
+    // the reserve may grow the main buffers, which the cache entries would keep alive
+    graph_cache_clear();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3952,6 +4079,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.samplers_paused =*/ sampling.paused,
+        /*.samplers_graph  =*/ &sampling.graph,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(sched_gf ? sched_gf : sched.get()),
         /*.res         =*/ res,

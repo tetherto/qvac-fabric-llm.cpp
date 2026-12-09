@@ -393,6 +393,10 @@ extern "C" {
     // Buffers with reset callbacks are unsupported because reset can invalidate another graph's tensor extras.
     GGML_API bool ggml_backend_sched_share_compute_buffers(ggml_backend_sched_t dst, ggml_backend_sched_t src);
 
+    // Give dst the debug settings of src (GGML_SCHED_DEBUG, GGML_SCHED_DEBUG_REALLOC), which a scheduler reads from the
+    // environment when it is created, for a scheduler made later to run some of src's graphs
+    GGML_API void ggml_backend_sched_copy_debug(ggml_backend_sched_t dst, ggml_backend_sched_t src);
+
     // Initialize backend buffers from a measure graph
     GGML_API bool                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success

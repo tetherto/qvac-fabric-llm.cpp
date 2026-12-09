@@ -869,6 +869,9 @@ public:
 
     std::map<llama_seq_id, llama_sampler *> samplers;
     std::set<llama_seq_id>                  samplers_paused;
+
+    // a sampler of the chains sets inputs, which it keeps for the graph built last with it
+    bool has_inputs = false;
 };
 
 //
@@ -920,6 +923,10 @@ struct llm_graph_params {
 
     // the chains of paused samplers are in the graph but not computed
     std::set<llama_seq_id> samplers_paused;
+
+    // the graph built last with the samplers (build_sampling sets it): a sampler with inputs keeps the input tensors
+    // of that graph and sets only those
+    const llm_graph_result ** samplers_graph;
 
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
@@ -1217,6 +1224,7 @@ struct llm_graph_context {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
     std::set<llama_seq_id>                  samplers_paused;
+    const llm_graph_result **               samplers_graph;
 
     const llm_graph_cb & cb_func;
 

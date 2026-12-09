@@ -479,6 +479,10 @@ private:
         std::map<llama_seq_id, llama_sampler *> samplers;
         std::set<llama_seq_id>                  paused;
 
+        // the graph built last with the samplers (llm_graph_params::samplers_graph); the const graph_params() hands
+        // out its address
+        mutable const llm_graph_result * graph = nullptr;
+
         // row strides of the buffers below, from the reserve graph: zero before the first reserve
         llm_sampling_row_size row_size;
 
@@ -608,6 +612,35 @@ private:
     std::unique_ptr<graph_stream> embd_stream;
     bool embd_stream_enabled   = false;
     bool ubatch_on_embd_stream = false;
+
+    // small ubatches of the main scheduler keep the graph of their shape allocated: each entry has its own scheduler,
+    // which shares the compute buffers of the main one (one graph of the context runs at a time), so ubatches of
+    // alternating sizes, as speculative verify batches of varying length, reuse their graphs instead of rebuilding and
+    // reallocating one graph at every size change. LLAMA_GRAPH_CACHE_TOKENS: largest ubatch (0 = off; default 64 with
+    // Metal layers, else off), LLAMA_GRAPH_CACHE_N: number of entries, the least recently used one is replaced
+    struct graph_cache_entry {
+        uint64_t               key = 0;
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+        bool                   active   = false; // res holds the graph allocated in sched
+        uint64_t               last_use = 0;
+    };
+
+    std::vector<graph_cache_entry> graph_cache;
+
+    uint32_t graph_cache_tokens = 0;
+    uint32_t graph_cache_n      = 8;
+    uint64_t graph_cache_tick   = 0;
+
+    // the scheduler of the cache entry that computed the last ubatch, nullptr for the main scheduler or the embd stream
+    ggml_backend_sched_t sched_cache_ub = nullptr;
+
+    // the entry for the shape of ubatch, nullptr if it does not use the cache
+    graph_cache_entry * graph_cache_get(const llama_ubatch & ubatch);
+
+    // drop the entries (before the main scheduler or its buffers change), or forget their graphs
+    void graph_cache_clear();
+    void graph_cache_reset();
 
     // the model's Hadamard transforms plus the target's when tensors are borrowed through ctx_other
     std::unique_ptr<llama_hadamard> hdmd; // llama_hadamard is incomplete here
