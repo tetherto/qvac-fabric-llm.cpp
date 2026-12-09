@@ -922,25 +922,25 @@ TDT template) per template. 1.25 x their largest values, rounded up to 8 MiB,
 would charge 224 MiB of preparation and 24 MiB of load, but the TDT template
 (the same 24-layer, 1024-wide encoder with the same exporter arguments and
 6-bit k-means) needs 280 and 64 MiB on the M4 Max CI runners, where its runs
-peaked at 222.1 and 45.7 MiB. Both templates therefore charge the TDT
+peaked at 223.8 and 45.7 MiB. Both templates therefore charge the TDT
 template's 280 MiB of preparation and 64 MiB of load until their own M4 Max
 runs are folded, and keep its compiler reserve (below). As for the TDT
 template, the resident part is not a measurement: by the schema's convention
 it is the palettized `weight.bin`, and the settled footprint did not grow
 when the encoder became ready.
 
-| Template | Runs | Prepare (MiB, charged 280) | Load + first prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit) |
+| Template | Runs | Prepare (MiB, charged 280) | Load + first prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit) |
 |---|---:|---:|---:|---:|---:|---:|
 | CTC 0.6B | 3 | 177.8 | 15.5 | 0.0 (440) | 478.2 | 167.4 (720) |
 | Unified RNN-T 0.6B | 3 | 176.6 | 15.7 | 0.0 (441) | 465.7 | 164.8 (721) |
 
 The M2's ANECompilerService already held 668 to 699 MiB when these runs'
 loads began (a clean start needs root), so their compiler growth understates
-a cold compile, as the TDT template's dirty-start M2 runs did (472 and 495
-MiB against 791.3 MiB from a clean start). The compiler reserve therefore
-keeps the TDT template's 992 MiB, which covers that encoder geometry's
-clean-start growth on the M2 and the M4 Max, until a clean-start run measures
-these templates.
+a cold compile, as the TDT template's dirty-start M2 runs did (472 to 741
+MiB against 798.2 MiB from a clean start). The compiler reserve therefore
+keeps the TDT template's 1000 MiB, which covers that encoder geometry's
+clean-start growth on the M2 (798.2 MiB) and the M4 Max (772.8 MiB), until a
+clean-start run measures these templates.
 
 The CI macOS runner runs both schedules on every change and fails when a
 measurement times 1.25 exceeds a constant. In CI each generated encoder runs
