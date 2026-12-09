@@ -413,6 +413,7 @@ static void test(void) {
 
     {
         common_params coreml_params;
+        coreml_params.model.path = "model_file.gguf"; // LLAMA_EXAMPLE_COMMON requires a model
         argv = {"binary_name", "--coreml-ffn"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
         assert(coreml_params.coreml_ffn == true);
