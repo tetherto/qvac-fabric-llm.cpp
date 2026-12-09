@@ -726,7 +726,8 @@ if (PARAKEET_BUILD_TESTS)
         # The same for the TDT 0.6B v3 encoder template: it matches its
         # reference geometry (q8_0 or mixed q8_0 / q4_0) and refuses another
         # model type, depth, width, mel-bin count, bias or attention setting,
-        # causal downsampling, and a GGUF holding an optional encoder bias. With the staged TDT GGUF, that file matches.
+        # causal downsampling or convolution, and a GGUF holding an optional
+        # encoder bias. With the staged TDT GGUF, that file matches.
         set(_qvp_tdt_match_args --tool $<TARGET_FILE:qvac-coreml-tool>
             --template-dir "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-tdt-600m-f1501-p6")
         if (_qvp_gen_tdt_gguf)

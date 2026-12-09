@@ -47,7 +47,8 @@
    "parakeet.encoder.att_context_style": "regular",
    "parakeet.encoder.att_context_size_left": -1,
    "parakeet.encoder.att_context_size_right": -1,
-   "parakeet.preproc.n_mels": 128
+   "parakeet.preproc.n_mels": 128,
+   "parakeet.encoder.conv_context_size": "None"
   },
   "absent_tensors": [
    "encoder.blk.0.ff1.linear1.bias",

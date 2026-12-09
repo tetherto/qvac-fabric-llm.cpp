@@ -2,14 +2,16 @@
 
 The template was traced from the TDT 0.6B v3 GGUF at 15 s (1501 mel frames):
 24 layers of width 1024, no x-scaling, no linear or convolution biases,
-batch-normalised convolution, full-context attention. Twins come
+batch-normalised non-causal convolution, full-context attention. Twins come
 from the template's reference-gguf.json (the shipped GGUF's metadata and
 tensor geometry) through `qvac-coreml-tool twin`; `digest` refuses a GGUF the
 template does not match with "no_template: <reason>". Checked here:
 
 - a twin of the reference matches, with q8_0 or mixed q8_0 / q4_0 matrices;
 - a GGUF of another model type, depth, width, mel-bin count or attention
-  setting gets no_template, and so does one with causal downsampling;
+  setting gets no_template, and so does one with causal downsampling or a
+  causal convolution (the engine runs a causal encoder on ggml only, so a
+  generated sidecar would never be used);
 - a GGUF that holds an optional encoder bias (an FF, attention or convolution
   bias the ggml encoder adds when present) gets no_template: the traced graph
   has none, so generating from it would silently drop the bias;
@@ -114,10 +116,19 @@ class TdtTemplateMatch(unittest.TestCase):
                                   "metadata parakeet.encoder.att_context_style"),
             "causal-downsampling": ({"parakeet.encoder.causal_downsampling": True},
                                     "metadata parakeet.encoder.causal_downsampling"),
+            # The only change a causal TDT checkpoint makes to the metadata the
+            # template reads: every other key keeps the reference value.
+            "causal-convolution": ({"parakeet.encoder.conv_context_size": "causal"},
+                                   "metadata parakeet.encoder.conv_context_size"),
         }
         for name, (values, reason) in cases.items():
             with self.subTest(model=name):
                 self.assert_refused(self.digest(self.twin(name, self.with_meta(**values), tensors=False)), reason)
+
+    def test_match_records_the_offline_convolution(self):
+        self.assertEqual(self.template["match"]["metadata"].get("parakeet.encoder.conv_context_size"), "None")
+        ref = {e["key"]: e["value"] for e in self.manifest["metadata"]}
+        self.assertEqual(ref.get("parakeet.encoder.conv_context_size"), "None")
 
     def test_absent_tensors_list_every_optional_bias(self):
         want = sorted(f"encoder.blk.{i}.{b}" for i in range(N_LAYERS) for b in OPTIONAL_LAYER_BIASES)

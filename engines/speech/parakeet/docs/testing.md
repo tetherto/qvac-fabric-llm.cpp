@@ -180,7 +180,8 @@ the `eou` entry set, the staged GGUF itself must match too.
 `test-parakeet-tdt-encoder-template-match` checks the TDT 0.6B v3 template the
 same way: the reference geometry and mixed q8_0 / q4_0 matrices match; another
 model type, depth, width, mel-bin count, bias or attention setting, causal
-downsampling, or a GGUF holding an optional encoder bias get `no_template`. With the `tdt` entry set, the staged GGUF must match too.
+downsampling, a causal convolution, or a GGUF holding an optional encoder bias
+get `no_template`. With the `tdt` entry set, the staged GGUF must match too.
 
 ### Hexagon NPU tests
 
