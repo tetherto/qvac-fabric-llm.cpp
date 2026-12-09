@@ -193,6 +193,13 @@ cmake --build build --config Release
 
 Add `-DBUILD_LLAMA=OFF` to build only ggml and the speech engines, and `-DSPEECH_BUILD_TESTS=ON` for their tests. See [engines/speech/docs/BUILD.md](engines/speech/docs/BUILD.md) for the engine options.
 
+The optional [conversation engine](engines/speech/conversation/README.md) combines streaming ASR, a local language model, and TTS with interruption handling. Enable it with `-DFABRIC_BUILD_SPEECH=ON -DSPEECH_BUILD_CONVERSATION=ON` and keep `BUILD_LLAMA=ON`. It includes the native `qvac-conversation-cli` and a clean Node.js terminal view without external npm dependencies. External frontends can consume its JSON event interface. All components use the in-tree llama and ggml; no separate speech checkout is required.
+
+[Conversation CPU CI](.github/workflows/speech-conversation-ci.yml) explicitly
+builds the CLI and adapters with static and shared libraries and runs model-free
+CTest and Node terminal suites. Native display output escapes terminal controls;
+JSON events retain their original text.
+
 ---
 
 ## Quick Start

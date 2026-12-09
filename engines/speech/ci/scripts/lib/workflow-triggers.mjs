@@ -4,6 +4,7 @@ export const GGML_TRIGGER_PATH = 'ggml/**'
 export const PATH_FILTERED_EVENTS = ['push', 'pull_request']
 export const GGML_BUILD_WORKFLOWS = [
   '.github/workflows/speech-audiogen-ci.yml',
+  '.github/workflows/speech-conversation-ci.yml',
   '.github/workflows/speech-engines-cross-ci.yml',
   '.github/workflows/speech-gpu-ci.yml',
   '.github/workflows/speech-parakeet-ci.yml',
@@ -27,7 +28,7 @@ function eventBlock(lines, event) {
 }
 
 export function triggerPaths(source, event) {
-  return eventBlock(source.split('\n'), event)
+  return eventBlock(source.split(/\r?\n/), event)
     .map((line) => PATH_ENTRY.exec(line))
     .filter(Boolean)
     .map((match) => match[1])

@@ -1,10 +1,10 @@
-# qvac-fabric-speech.cpp
+# Fabric speech engines
 
 On-device speech and audio AI in C++17 on [ggml](https://github.com/tetherto/qvac-fabric-llm.cpp/tree/master/ggml): speech-to-text, speaker diarization, end-of-utterance detection, text-to-speech, voice cloning, sound effects, speech-to-speech, enhancement, and music generation.
 
 | Property | Value |
 |---|---|
-| Build | Feature-gated CMake superbuild over Whisper and three native engines |
+| Build | Feature-gated CMake superbuild over Whisper and native speech, audio, and conversation engines |
 | Runtime | No Python, PyTorch, NeMo, or ONNX Runtime at inference time |
 | Model formats | Whisper/Silero GGML `.bin`; Parakeet, TTS, and AudioGen GGUF |
 | Desktop | Linux, macOS, Windows |
@@ -13,6 +13,12 @@ On-device speech and audio AI in C++17 on [ggml](https://github.com/tetherto/qva
 | Shared ggml | One `qvac-fabric` dependency: the `ggml/` tree of [qvac-fabric-llm.cpp](https://github.com/tetherto/qvac-fabric-llm.cpp), the same ggml the LLM stack ships |
 
 ## Supported models
+
+The [conversation engine](conversation/README.md) adds a streaming ASR, LLM, and TTS pipeline with user interruptions, optional assistant interjections, playback feedback, and explicit model paths. Enable `FABRIC_BUILD_SPEECH=ON` and `SPEECH_BUILD_CONVERSATION=ON` from the Fabric root, with `BUILD_LLAMA=ON`. Its native executable and dependency-free Node.js terminal view expose the same pipeline; external frontends can consume the JSON event interface. Conversation is opt-in and reuses the in-tree speech, llama, and ggml targets.
+
+The dedicated [conversation CPU lane](docs/CI.md#conversation-cpu-lane) builds the
+CLI and adapters with static and shared libraries and runs model-free native
+and terminal regression tests, including legacy streaming ABI compatibility.
 
 Parakeet mel preprocessing keeps FFT twiddle tables in worker or stream scope,
 avoiding a reproduced MinGW heap crash during dynamic thread-local cleanup while
