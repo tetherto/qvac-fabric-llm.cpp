@@ -816,6 +816,7 @@ llama_build_and_test(test-vulkan-tensor-alignment.cpp LINK ggml)
 set_tests_properties(test-vulkan-tensor-alignment PROPERTIES SKIP_RETURN_CODE 77)
 llama_build_and_test(test-vulkan-irq-keeper.cpp LINK ggml)
 target_include_directories(test-vulkan-irq-keeper PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+set_tests_properties(test-vulkan-irq-keeper PROPERTIES TIMEOUT 120)
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 
 

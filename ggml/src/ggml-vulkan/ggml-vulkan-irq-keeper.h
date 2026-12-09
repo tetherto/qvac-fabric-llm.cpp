@@ -1,8 +1,13 @@
 #pragma once
 
+#include "ggml.h"
+
+#include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 
 #ifndef _WIN32
@@ -44,6 +49,88 @@ static inline bool ggml_vk_irq_keeper_busy(int waiters, int pollers, int64_t now
         return now_us - wait_start_us < spin_cap_us;
     }
     return now_us - last_wait_end_us < grace_us;
+}
+
+// a core in deep idle wakes late for the device's completion interrupt (C3 exit is 350 us on Strix Halo), and every
+// fence the host waits on pays that. the keeper thread spins on that core around the host's waits on the device
+struct vk_irq_keeper {
+    int64_t spin_cap_us = 0;
+    int64_t grace_us    = 0;
+    std::atomic<int>     waiters {0};
+    std::atomic<int>     pollers {0};
+    std::atomic<int64_t> wait_start_us {0};
+    std::atomic<int64_t> last_wait_end_us {0};
+    std::atomic<bool>    asleep {false};
+    std::mutex              mutex;
+    std::condition_variable cv;
+};
+
+static inline void ggml_vk_irq_keeper_wake(vk_irq_keeper * k) {
+    if (k->asleep.load()) {
+        std::lock_guard<std::mutex> lock(k->mutex);
+        k->cv.notify_one();
+    }
+}
+
+// marks a host wait on the device for the keeper, if there is one
+struct vk_irq_keeper_wait {
+    vk_irq_keeper * k;
+
+    explicit vk_irq_keeper_wait(vk_irq_keeper * k) : k(k) {
+        if (!k) {
+            return;
+        }
+        if (k->waiters.fetch_add(1) == 0) {
+            k->wait_start_us.store(ggml_time_us());
+        }
+        ggml_vk_irq_keeper_wake(k);
+    }
+
+    ~vk_irq_keeper_wait() {
+        if (!k) {
+            return;
+        }
+        k->last_wait_end_us.store(ggml_time_us());
+        k->waiters.fetch_sub(1);
+    }
+};
+
+// marks the last part of a wait, where the host polls for the end of the graph
+struct vk_irq_keeper_poll {
+    vk_irq_keeper * k;
+
+    explicit vk_irq_keeper_poll(vk_irq_keeper * k) : k(k) {
+        if (!k) {
+            return;
+        }
+        k->pollers.fetch_add(1);
+        ggml_vk_irq_keeper_wake(k);
+    }
+
+    ~vk_irq_keeper_poll() {
+        if (k) {
+            k->pollers.fetch_sub(1);
+        }
+    }
+};
+
+static inline bool ggml_vk_irq_keeper_is_busy(const vk_irq_keeper * k) {
+    return ggml_vk_irq_keeper_busy(k->waiters.load(), k->pollers.load(), ggml_time_us(), k->wait_start_us.load(),
+                                   k->last_wait_end_us.load(), k->spin_cap_us, k->grace_us);
+}
+
+template<typename SpinBatch>
+static inline void ggml_vk_irq_keeper_cycle(vk_irq_keeper * k, std::atomic<uint64_t> & spins, SpinBatch spin_batch) {
+    {
+        std::unique_lock<std::mutex> lock(k->mutex);
+        k->asleep = true;
+        k->cv.wait(lock, [k] { return ggml_vk_irq_keeper_is_busy(k); });
+        k->asleep = false;
+    }
+    spins.fetch_add(1);
+    while (ggml_vk_irq_keeper_is_busy(k)) {
+        spin_batch();
+    }
 }
 
 #ifndef _WIN32

@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-vulkan/ggml-vulkan-irq-keeper.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@ namespace {
 
 constexpr int64_t GRACE_US    = 2000;
 constexpr int64_t SPIN_CAP_US = 50000;
+constexpr auto    KEEPER_STEP_TIMEOUT = std::chrono::seconds(10);
 
 void check(bool ok, const char * what) {
     if (!ok) {
@@ -63,6 +65,44 @@ void check_busy_rule() {
     check(busy(0, 0, t + GRACE_US - 1, 0, t), "spins inside the grace period after a wait");
     check(!busy(0, 0, t + GRACE_US, 0, t), "sleeps once the grace period ends");
     check(!busy(0, 0, t, 0, 0), "sleeps before the first wait");
+}
+
+// false if the flag is still clear after KEEPER_STEP_TIMEOUT, so a broken keeper fails fast
+bool wait_for_flag(const std::atomic<bool> & flag) {
+    const auto deadline = std::chrono::steady_clock::now() + KEEPER_STEP_TIMEOUT;
+    while (!flag.load()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// a stuck keeper thread cannot be joined, so a failed step reports and aborts instead of unwinding
+void require_keeper_step(bool ok, const char * what) {
+    if (!ok) {
+        std::fprintf(stderr, "test-vulkan-irq-keeper: %s\n", what);
+        std::abort();
+    }
+}
+
+void check_controlled_wait() {
+    ggml_time_init();
+    vk_irq_keeper keeper; // zero cap and grace: only an active poll can wake the keeper
+    vk_irq_keeper_wait wait(&keeper);
+    std::atomic<uint64_t> spins {0};
+    std::atomic<bool> spun {false};
+    std::thread worker([&] {
+        ggml_vk_irq_keeper_cycle(&keeper, spins, [&] { spun.store(true); });
+    });
+    require_keeper_step(wait_for_flag(keeper.asleep), "the keeper did not go to sleep");
+    {
+        vk_irq_keeper_poll poll(&keeper);
+        require_keeper_step(wait_for_flag(spun), "the keeper did not spin for a host poll");
+    }
+    worker.join();
+    check(spins.load() == 1, "expected one spin transition during the controlled host poll");
 }
 
 #ifndef _WIN32
@@ -147,8 +187,6 @@ void check_lookup() {}
 #endif
 
 #if defined(__linux__)
-constexpr int SPIN_WAIT_MS = 2000;
-
 std::string read_first_line(const std::string & path) {
     std::ifstream f(path);
     std::string line;
@@ -205,15 +243,7 @@ void compute_once(ggml_backend_t backend) {
     ggml_free(ctx);
 }
 
-// the keeper wakes asynchronously: wait until the counter moves past start, or give up
-bool spin_count_moves(uint64_t (*spin_count)(), uint64_t start) {
-    for (int ms = 0; ms < SPIN_WAIT_MS && spin_count() == start; ++ms) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return spin_count() > start;
-}
-
-// a Vulkan device whose interrupt CPU can be read: the keeper runs pinned to it and spins when the host waits
+// A short graph must complete with the keeper pinned, but need not wake it before the wait ends.
 void check_keeper_thread() {
     setenv("GGML_VK_IRQ_KEEPER", "1", 1);
     ggml_backend_load_all();
@@ -222,8 +252,6 @@ void check_keeper_thread() {
         std::puts("Vulkan runtime unavailable; helper tests only");
         return;
     }
-    auto spin_count = (uint64_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_irq_keeper_spin_count");
-    check(spin_count != nullptr, "no keeper spin counter");
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
     ggml_backend_dev_props props;
     ggml_backend_dev_get_props(dev, &props);
@@ -235,14 +263,11 @@ void check_keeper_thread() {
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     check(backend != nullptr, "cannot init Vulkan device 0");
     const int cpu = pinned_cpu_of_thread("vk-irq-keeper");
-    const uint64_t spins = spin_count();
     compute_once(backend);
-    const bool moved = spin_count_moves(spin_count, spins);
     ggml_backend_free(backend);
     check(cpu != -1, "no keeper thread with GGML_VK_IRQ_KEEPER=1");
     check(cpu == irq_cpu, "the keeper thread is not pinned to the interrupt CPU");
-    check(moved, "the keeper did not spin for a host wait");
-    std::printf("keeper thread pinned to CPU %d, spun for the wait\n", cpu);
+    std::printf("keeper thread pinned to CPU %d\n", cpu);
 }
 #else
 void check_keeper_thread() {
@@ -256,6 +281,7 @@ int main() try {
     check_cpu_lists();
     check_default_rule();
     check_busy_rule();
+    check_controlled_wait();
     check_lookup();
     check_keeper_thread();
     std::puts("test-vulkan-irq-keeper: all checks passed");
