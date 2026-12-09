@@ -46,6 +46,8 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+// true if the backend part of the sampler sets inputs (backend_set_input): those of the graph built last with it
+bool llama_sampler_backend_has_inputs(const llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,

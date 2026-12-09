@@ -1566,6 +1566,12 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
+    // a sampler with inputs sets those of the graph built last with it, which may be another graph of the context: an
+    // entry of the graph cache, the reserve or the embd stream
+    if (has_inputs && params.samplers_graph && *params.samplers_graph != params.res) {
+        return false;
+    }
+
     if (samplers.size() != params.samplers.size() || samplers_paused != params.samplers_paused) {
         return false;
     }
@@ -1782,6 +1788,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     samplers         (params.samplers),
     samplers_paused  (params.samplers_paused),
+    samplers_graph   (params.samplers_graph),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -5006,6 +5013,9 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers, samplers_paused);
+    for (const auto & entry : samplers) {
+        inp_sampling->has_inputs = inp_sampling->has_inputs || llama_sampler_backend_has_inputs(entry.second);
+    }
     res->add_input(std::move(inp_sampling));
 
     // the rows of a paused sampler stay out of its chains, which then work on the first row and are not selected
@@ -5037,6 +5047,11 @@ void llm_graph_context::build_sampling() const {
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);
         }
+    }
+
+    // the samplers keep the input tensors of this graph from here on
+    if (samplers_graph) {
+        *samplers_graph = res;
     }
 
     static const std::vector<uint32_t> no_rows;
