@@ -326,6 +326,21 @@ def validate(m: dict, repo: Path = REPO, models: Path | None = None, check_model
             errors.append("workloads.moss-transcribe.runs needs at least "
                           + ", ".join(f"{k} {n}" for k, n in moss_runs.items()))
 
+    cv = wl.get("cosyvoice3")
+    if cv is not None:
+        # tts/scripts/bench-cosyvoice3-coreml.py's workload.
+        for key in ("flow", "hift", "llm"):
+            _check_file(errors, f"workloads.cosyvoice3.{key}", cv.get(key), repo, models, check_models)
+        fx = cv.get("fixture") or {}
+        if not (repo / str(fx.get("script", ""))).is_file():
+            errors.append("workloads.cosyvoice3.fixture.script must name the fixture script in the repo")
+        for k in ("voice_sha256", "tokens_sha256"):
+            if not re.fullmatch(r"[0-9a-f]{64}", str(fx.get(k, ""))):
+                errors.append(f"workloads.cosyvoice3.fixture.{k} must be a sha256")
+        runs = cv.get("runs", {})
+        if not all(isinstance(runs.get(k), int) and runs[k] >= 1 for k in ("metal", "cold_generate", "warm")):
+            errors.append("workloads.cosyvoice3.runs needs metal, cold_generate and warm run counts")
+
     q = m.get("quality_sets", {})
     if not q.get("wer"):
         errors.append("quality_sets.wer must list at least one set")

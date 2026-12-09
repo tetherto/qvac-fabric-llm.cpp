@@ -24,6 +24,7 @@
 #include "cosyvoice_coreml.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -107,13 +108,25 @@ struct model_ctx {
     std::shared_ptr<cosyvoice_coreml> coreml;
     std::shared_ptr<cosyvoice_coreml> coreml_frontend;
     std::shared_ptr<cosyvoice_coreml> coreml_f0;
+    // HiFT: when set, cosyvoice_hift_synth takes the decoder's Core ML model
+    // (into `coreml`) from it once, after the F0, excitation and source STFT
+    // and right before the decode, so a sidecar that became ready meanwhile
+    // serves this decode.
+    std::function<std::shared_ptr<cosyvoice_coreml>()> acquire_decoder;
 };
 
 // Load a GGUF into a resident model_ctx (all tensors materialised).
 //   backend == nullptr : create and OWN a CPU backend.
 //   backend != nullptr : borrow it; the caller owns it and must outlive every
 //                        model_ctx that borrows it.
-model_ctx cosyvoice_load_gguf(const std::string & path, ggml_backend_t backend = nullptr);
+// The file is opened once (POSIX): the metadata, the mapping and every
+// streamed weight are read through that one descriptor, so they all come from
+// one file whatever the path names meanwhile. `on_open`, when set, is called
+// with that descriptor right after the open (the caller takes the loaded
+// file's identity from it, e.g. with fstat); it is not called when the file is
+// read by path (Windows, or the descriptor could not be opened).
+model_ctx cosyvoice_load_gguf(const std::string & path, ggml_backend_t backend = nullptr,
+                              const std::function<void(int fd)> & on_open = {});
 // Free the backend + weight context held by a model_ctx.
 void cosyvoice_free(model_ctx & m);
 // Tensor lookup by name (throws std::runtime_error if absent).
