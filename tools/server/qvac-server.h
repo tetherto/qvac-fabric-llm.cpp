@@ -99,6 +99,17 @@ QVAC_SERVER_API int qvac_fabric_server_finetune(qvac_fabric_server *        serv
                                                 char *                      error,
                                                 size_t                      error_size);
 
+// Collect the terminal result separately so a host can publish it after releasing its job slot.
+QVAC_SERVER_API int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
+                                                   uint64_t                    id,
+                                                   const char *                payload,
+                                                   size_t                      size,
+                                                   qvac_fabric_server_token_cb progress,
+                                                   qvac_fabric_server_token_cb result,
+                                                   void *                      user,
+                                                   char *                      error,
+                                                   size_t                      error_size);
+
 // Payload is the existing addon's input envelopes; media buffers follow hoisting order.
 // The callback is called
 // on the run caller's thread; its bytes are borrowed until the callback returns.
