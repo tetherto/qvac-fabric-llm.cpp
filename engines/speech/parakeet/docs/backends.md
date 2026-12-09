@@ -642,7 +642,7 @@ or RNN-T GGUF is not probed, keeps the status it had before generation
 A full fp16 encoder of the 0.6B and 1.1B families does not place on the
 Neural Engine: on an M2 (macOS 27.2.1) the fixed-window Neural Engine export
 of TDT 0.6B v3 at fp16 (1501 mel frames, 1.1 GB of weights) places none of its
-1489 operations on the Neural Engine with `cpu_and_ne` and all of them on the
+1489 operations on the Neural Engine with `cpu_and_ane` and all of them on the
 GPU with `all`, while the same graph cut to 12 or 6 layers places every
 operation on the Neural Engine. With 6-bit grouped-channel palettized weights
 (coremltools `palettize_weights`, k-means, groups of 16 output channels), the

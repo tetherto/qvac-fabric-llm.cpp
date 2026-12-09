@@ -111,9 +111,15 @@ class Blob:
         return "fp16" if self.dtype == MIL_FP16 else "fp32"
 
     @property
+    def packed(self):
+        return self.dtype in MIL_UINT_BITS
+
+    @property
     def count(self):
-        # Packed indices: the element count up to the last byte's padding bits.
-        if self.dtype in MIL_UINT_BITS:
+        # Packed indices: the most elements the payload can hold. The last
+        # byte's padding bits make that an upper bound (3 uint6 indices take 3
+        # bytes, which could hold 4); blob_counts() has the spec's count.
+        if self.packed:
             return self.nbytes * 8 // MIL_UINT_BITS[self.dtype]
         return self.nbytes // (2 if self.dtype == MIL_FP16 else 4)  # fp32 and int32: 4 bytes
 
@@ -287,6 +293,30 @@ def spec_summary(spec):
 
 
 # ---- inline constants and patch sites ------------------------------------------------------
+
+
+def blob_counts(spec):
+    """{blob metadata offset: element count} of an ML program's weight.bin constants, from their shapes."""
+    out = {}
+    if spec.WhichOneof("Type") != "mlProgram":
+        return out
+
+    def walk(block):
+        for op in block.operations:
+            for k in op.attributes:
+                v = op.attributes[k]
+                if v.WhichOneof("value") != "blobFileValue" or v.type.WhichOneof("type") != "tensorType":
+                    continue
+                dims = v.type.tensorType.dimensions
+                if all(d.WhichOneof("dimension") == "constant" for d in dims):
+                    out[v.blobFileValue.offset] = int(np.prod([d.constant.size for d in dims], dtype=np.int64))
+            for b in op.blocks:
+                walk(b)
+
+    for fn in spec.mlProgram.functions.values():
+        for block in fn.block_specializations.values():
+            walk(block)
+    return out
 
 
 def inline_constants(spec):
@@ -904,8 +934,14 @@ def explain_blob(blob, tensors, max_candidates=8):
     return out
 
 
-def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=None):
-    """Draft recipe.txt text and the list of unexplained blob offsets."""
+def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=None, counts=None):
+    """Draft recipe.txt text and the list of unexplained blob offsets.
+
+    `counts` ({offset: elements}, blob_counts() of the spec) gives packed
+    blobs their element count; without it a packed blob's count is the upper
+    bound its bytes allow, flagged for the author to check against the shape.
+    """
+    counts = counts or {}
     ref_types = {}
     if manifest:
         for t in manifest.get("tensors", []):
@@ -916,7 +952,11 @@ def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=
         if not cands:
             flagged.append(b.offset)
             body.append(f"# UNEXPLAINED: complete this blob by hand (see the recipe language in include/qvac_coreml/recipe.h)")
-            body.append(f"blob {b.offset} {b.dtype_name} {b.count} ???")
+            count = counts.get(b.offset, b.count)
+            if b.packed and b.offset not in counts:
+                body.append(f"# COUNT: at most {b.count} (the last byte may hold padding bits): "
+                            "use the element count of the weight's shape")
+            body.append(f"blob {b.offset} {b.dtype_name} {count} ???")
             continue
         if len(cands) > 1:
             ambiguous.append(b.offset)
@@ -1029,8 +1069,10 @@ def cmd_suggest(a):
         parts = package_parts(pkg)
         data = parts["weights"].read_bytes()
         blobs = read_weight_bin(data)
-        spec_sha = hashlib.sha256(canonical_spec_bytes(parts["spec"])).hexdigest()
-        text, flagged, ambiguous = draft_recipe(a.id, spec_sha, len(data), blobs, gguf_tensors(twin), manifest)
+        spec = load_spec(parts["spec"])
+        spec_sha = hashlib.sha256(spec.SerializeToString(deterministic=True)).hexdigest()
+        text, flagged, ambiguous = draft_recipe(a.id, spec_sha, len(data), blobs, gguf_tensors(twin), manifest,
+                                                blob_counts(spec))
     Path(a.output).write_text(text)
     print(f"suggest: {len(blobs)} blobs, {len(flagged)} unexplained, {len(ambiguous)} ambiguous -> {a.output}",
           file=sys.stderr)

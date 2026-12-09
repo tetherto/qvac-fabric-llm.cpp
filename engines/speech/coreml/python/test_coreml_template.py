@@ -148,6 +148,47 @@ class DraftTest(unittest.TestCase):
         self.assertIn(f"blob {blobs[1].offset} fp16 24 ???", lines)
         self.assertEqual(lines[-1], "end")
 
+    def test_packed_count(self):
+        # Three uint6 indices take 3 bytes, which could hold 4: the spec's
+        # shape gives the count; without it the draft says it is a bound.
+        out = bytearray(64)
+        struct.pack_into("<II", out, 0, 1, 2)
+        hdr = bytearray(64)
+        struct.pack_into("<IIQQ", hdr, 0, 0xDEADBEEF, 13, 3, 128)
+        data = bytes(out + hdr + bytes([0x41, 0x20, 0x0c]) + bytes(61))
+        blobs = ctpl.read_weight_bin(data)
+        self.assertTrue(blobs[0].packed)
+        self.assertEqual(blobs[0].count, 4)
+        text, flagged, _ = ctpl.draft_recipe("toy", "ab" * 32, len(data), blobs, {}, None, {64: 3})
+        self.assertEqual(flagged, [64])
+        self.assertIn("blob 64 uint6 3 ???", text.splitlines())
+        self.assertNotIn("# COUNT", text)
+        text, _, _ = ctpl.draft_recipe("toy", "ab" * 32, len(data), blobs, {})
+        lines = text.splitlines()
+        i = lines.index("blob 64 uint6 4 ???")
+        self.assertTrue(lines[i - 1].startswith("# COUNT: at most 4"))
+
+    @needs(HAVE_CT, "coremltools")
+    def test_blob_counts(self):
+        from coremltools.proto import Model_pb2
+
+        m = Model_pb2.Model()
+        m.specificationVersion = 9
+        block = m.mlProgram.functions["main"].block_specializations["CoreML8"]
+        for name, offset, dims in (("idx", 64, [3]), ("lut", 192, [1, 1, 64, 1]), ("w", 384, [16, 1024])):
+            op = block.operations.add()
+            op.type = "const"
+            op.outputs.add().name = name
+            a = op.attributes["val"]
+            a.type.tensorType.dataType = 4
+            a.type.tensorType.rank = len(dims)
+            for d in dims:
+                a.type.tensorType.dimensions.add().constant.size = d
+            a.blobFileValue.fileName = "@model_path/weights/weight.bin"
+            a.blobFileValue.offset = offset
+        self.assertEqual(ctpl.blob_counts(m), {64: 3, 192: 64, 384: 16384})
+        self.assertEqual(ctpl.blob_counts(Model_pb2.Model()), {})
+
     def test_refresh_header(self):
         text = ("mlrecipe 1\ntemplate old\nspec_sha256 00\nweight_bin_size 1\nblobs 1\n"
                 'source "a" f32 [2]\n# blobs follow\nblob 64 fp16 2 f16(t("a"))\nend\n')
