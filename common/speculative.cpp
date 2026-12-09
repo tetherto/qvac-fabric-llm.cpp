@@ -210,7 +210,7 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
-    virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+    virtual void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
@@ -354,7 +354,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -443,7 +443,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if ((params.n_max <= (int) result.size()) ||
+                if ((n_draft_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -803,7 +803,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -891,7 +891,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                if (n_draft_max <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -1504,7 +1504,7 @@ public:
         return batch_inject.size() == 0 || decode_injection();
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -1515,12 +1515,12 @@ public:
         std::vector<int32_t> n_block    (n_seq,  0);
 
         // n_auto: shrink the noise blocks to the longest draft of the step (the dflash2 graph needs equal blocks)
-        int32_t n_draft = params.n_max;
+        int32_t n_draft = n_draft_max;
         if (params.n_auto) {
             n_draft = 0;
             for (const auto & dp : dparams) {
                 if (dp.drafting) {
-                    n_draft = std::max(n_draft, dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max);
+                    n_draft = std::max(n_draft, dp.n_max > 0 ? std::min(n_draft_max, dp.n_max) : n_draft_max);
                 }
             }
         }
@@ -1718,7 +1718,7 @@ public:
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -1842,8 +1842,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
-            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
+            const int32_t n_block_tokens = params.n_max + (sample_from_anchor ? 0 : 1);
 
             // a block that does not fit in the draft context fails the decode of its whole group
             if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
@@ -1919,7 +1918,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -1982,8 +1981,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
-            const int32_t n_block_tokens = n_draft + 1;
+            const int32_t n_block_tokens = params.n_max + 1;
             if (batch.size() + n_block_tokens > n_decode_max && !decode_blocks()) {
                 return;
             }
@@ -2050,7 +2048,7 @@ protected:
     }
 
 public:
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -2461,7 +2459,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t n_draft_max) override {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -2575,7 +2573,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // n_auto: stop at the step's draft length
-                if (params.n_max <= (int) result.size() || (params.n_auto && dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                if (n_draft_max <= (int) result.size() || (params.n_auto && dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2726,7 +2724,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
         assert(dparams.size() == n_seq);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2774,7 +2772,7 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
         assert(dparams.size() == n_seq);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2932,7 +2930,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
         assert(dparams.size() == n_seq);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -3103,7 +3101,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft(common_speculative_draft_params_vec & dparams, int32_t /*n_draft_max*/) override {
         assert(dparams.size() == n_seq);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -3476,6 +3474,21 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
     return result;
 }
 
+static bool is_model_drafter(common_speculative_type type) {
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct configured_draft_limits {
     int32_t model = -1; // no model drafter configured; an explicit n_max of zero is distinct
     int32_t ngram = 0;
@@ -3541,6 +3554,23 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     }
 
     return n_max;
+}
+
+int32_t common_speculative_n_max_mixed_model(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.size() < 2) {
+        return -1;
+    }
+
+    int32_t n_max_model = -1;
+    bool has_non_model = false;
+    for (const auto & impl : spec->impls) {
+        if (is_model_drafter(impl->type)) {
+            n_max_model = std::max(n_max_model, std::max(0, impl->n_max));
+        } else {
+            has_non_model = true;
+        }
+    }
+    return has_non_model ? n_max_model : -1;
 }
 
 void common_speculative_set_default_n_max(common_params_speculative & spec) {
@@ -4098,7 +4128,7 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
-void common_speculative_draft(common_speculative * spec) {
+void common_speculative_draft(common_speculative * spec, int32_t n_max_model) {
     if (spec == nullptr) {
         return;
     }
@@ -4122,9 +4152,15 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
+        const bool cap_model = n_max_model >= 0 && is_model_drafter(impl->type);
+        const int32_t n_draft_max = cap_model ? std::min(impl->n_max, n_max_model) : impl->n_max;
+        if (cap_model && n_draft_max <= 0) {
+            continue;
+        }
+
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-            impl->draft(dparams);
+            impl->draft(dparams, n_draft_max);
             impl->n_call_draft++;
         }
 
@@ -4143,29 +4179,25 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
-
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
-                        }
+                int32_t n_max = dp.n_max;
+                if (cap_model) {
+                    n_max = n_max > 0 ? std::min(n_max, n_draft_max) : n_draft_max;
+                }
+                if (n_max > 0 && (int) result.size() > n_max) {
+                    SPC_DBG("truncating draft to %d tokens\n", n_max);
+                    result.resize(n_max);
+                    if (dp.result_q && !dp.result_q->empty()) {
+                        dp.result_q->resize(n_max);
                     }
                 }
 
-                if (!result.empty()) {
-                    SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
-                            impl.get()->n_call_draft, result.size());
+                SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                        common_speculative_type_to_str(impl->type).c_str(), dp.prompt->size(),
+                        impl->n_call_draft, result.size());
 
-                    // remember which implementation was used
-                    spec->impl_last[seq_id] = impl.get();
-
-                    impl->n_gen_drafts++;
-                    impl->n_gen_tokens += result.size();
-                }
+                spec->impl_last[seq_id] = impl.get();
+                impl->n_gen_drafts++;
+                impl->n_gen_tokens += result.size();
             }
 
             if (dp.drafting) {
@@ -4184,8 +4216,17 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (dp.drafting) {
             dp.drafting = false;
+            spec->impl_last[seq_id] = nullptr;
         }
     }
+}
+
+bool common_speculative_drafted_by_model(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return false;
+    }
+    const auto * impl = spec->impl_last.at(seq_id);
+    return impl != nullptr && is_model_drafter(impl->type);
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {

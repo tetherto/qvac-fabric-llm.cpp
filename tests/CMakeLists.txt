@@ -396,6 +396,9 @@ if (TARGET test-server-prompt-checkpoints)
     llama_test(test-server-spec-checkpoint LABEL behavior ARGS
         "${HYBRID_TARGET_DIR}/qwen4exp-dense.gguf" "${SPEC_TARGET_DIR}/llama-dense.gguf")
     set_tests_properties(test-server-spec-checkpoint PROPERTIES FIXTURES_REQUIRED "hybrid-model;speculative-model")
+    llama_test(test-server-spec-n-auto NAME test-server-spec-n-auto-mixed LABEL "main behavior"
+        ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-server-spec-n-auto-mixed PROPERTIES FIXTURES_REQUIRED speculative-model)
 endif()
 
 # The dummy-model decode tests below get no benefit from many threads, and a

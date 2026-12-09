@@ -37,6 +37,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// maximum initialized model draft length, or -1 unless the chain also has a non-model drafter
+int32_t common_speculative_n_max_mixed_model(const common_speculative * spec);
+
 // Maximum draft that needs no checkpoint; a missing draft context imposes no limit.
 inline uint32_t common_speculative_rollback_limit(common_context_seq_rm_type rm, llama_context * ctx) {
     if (rm == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
@@ -128,8 +131,11 @@ void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id s
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
-// generate drafts for the sequences specified with `common_speculative_get_draft_params`
-void common_speculative_draft(common_speculative * spec);
+// generate drafts for the requested sequences; n_max_model caps only model drafters (0 skips them, -1 has no effect)
+void common_speculative_draft(common_speculative * spec, int32_t n_max_model = -1);
+
+// whether the most recent draft attempt for this sequence produced a nonempty model draft
+bool common_speculative_drafted_by_model(const common_speculative * spec, llama_seq_id seq_id);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

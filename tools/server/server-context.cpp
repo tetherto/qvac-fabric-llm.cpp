@@ -3837,12 +3837,12 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // --spec-draft-n-auto: one draft length for all generating slots
+        // A mixed chain picks one model width; its copy drafters still get the slot's full budget.
         int32_t n_draft_cap = -1;
         spec_n_auto_rows = 0;
         if (spec && params_base.speculative.draft.n_auto) {
             if (!spec_n_auto.ready()) {
-                spec_n_auto.init((int32_t) slots.size(), common_speculative_n_max(spec.get()), params_base.speculative.draft.n_min);
+                spec_n_auto.init((int32_t) slots.size(), spec.get(), params_base.speculative.draft.n_min);
             }
 
             std::vector<int32_t> seqs;
@@ -3859,6 +3859,7 @@ private:
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
             }
         }
+        const int32_t n_max_model = spec_n_auto.model_only ? n_draft_cap : -1;
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -3886,7 +3887,7 @@ private:
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
                 int n_draft_max = slot.get_n_draft_max();
-                if (n_draft_cap >= 0) {
+                if (!spec_n_auto.model_only && n_draft_cap >= 0) {
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
 
@@ -3938,7 +3939,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
+                common_speculative_draft(spec.get(), n_max_model);
             });
         }
 
@@ -3990,7 +3991,13 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
+            const int32_t rows_before = batch.size();
             slot.handle_last_sampled_token(batch);
+            if (n_max_model >= 0 && spec_n_auto_rows > 0 &&
+                    (batch.size() - rows_before != n_max_model + 1 ||
+                     !spec_n_auto.planned_draft(spec.get(), slot.id, n_max_model, (int32_t) slot.spec_draft.size(), slot.spec_is_replay))) {
+                spec_n_auto_rows = 0;
+            }
         });
 
         // process in chunks of params.n_batch
@@ -5026,7 +5033,7 @@ private:
 
                 // a replay is not a new draft
                 if (params_base.speculative.draft.n_auto && spec_n_auto.ready() && !slot.spec_is_replay) {
-                    spec_n_auto.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1);
+                    spec_n_auto.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1, spec.get());
                 }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();

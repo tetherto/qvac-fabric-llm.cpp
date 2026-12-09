@@ -2,6 +2,7 @@
 #include "server-context.h"
 #include "server-task.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -21,11 +22,11 @@ struct checkpoint_trace {
     }
 };
 
-static void check_completion(server_context & ctx) {
-    // The prompt ends in 8; the sampled 7 completes an earlier [8,7] followed by one match and fourteen misses.
+static void check_completion(server_context & ctx, bool n_auto) {
+    // The first sampled 7 completes an earlier [8,7]. Auto gets a full match on its very first (k = 0) step.
     llama_tokens prompt(24, 9);
     prompt[1] = prompt.back() = 8;
-    prompt[2] = prompt[3] = MATCH;
+    std::fill_n(prompt.begin() + 2, n_auto ? DRAFT + 1 : 2, MATCH);
     auto reader = ctx.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id = reader.get_new_id();
@@ -44,6 +45,7 @@ static void check_completion(server_context & ctx) {
         if (result->is_stop()) {
             const auto * final = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
             GGML_ASSERT(final && final->tokens == llama_tokens(N_PREDICT, MATCH));
+            GGML_ASSERT(!n_auto || final->stats.n_draft_accepted == DRAFT);
             GGML_ASSERT(final->stats.n_draft_tokens >= DRAFT);
             return;
         }
@@ -51,7 +53,7 @@ static void check_completion(server_context & ctx) {
 }
 
 static void check_rollback(const char * model, const char * drafter, int32_t ubatch, int32_t cap,
-                           uint32_t expected_slots, bool expect_checkpoint) {
+                           uint32_t expected_slots, bool expect_checkpoint, bool n_auto = false) {
     common_params params;
     params.model.path = model;
     params.n_gpu_layers = 0;
@@ -60,6 +62,7 @@ static void check_rollback(const char * model, const char * drafter, int32_t uba
     params.n_ctx = 128;
     params.n_batch = 32;
     params.n_ubatch = ubatch;
+    params.speculative.draft.n_auto = n_auto;
     params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
     if (drafter) {
         params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
@@ -76,7 +79,7 @@ static void check_rollback(const char * model, const char * drafter, int32_t uba
     checkpoint_trace trace;
     common_log_set_callback(common_log_main(), checkpoint_trace::observe, &trace);
     std::thread loop([&] { ctx.start_loop(); });
-    check_completion(ctx);
+    check_completion(ctx, n_auto);
     ctx.terminate();
     loop.join();
     common_log_set_callback(common_log_main(), nullptr, nullptr);
@@ -87,6 +90,7 @@ static void check_rollback(const char * model, const char * drafter, int32_t uba
 int main(int argc, char ** argv) {
     GGML_ASSERT(argc == 3);
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
+    check_rollback(argv[1], argv[2], 32, DRAFT, DRAFT, false, true);
     check_rollback(argv[1], nullptr, 32, DRAFT, 0, true);
     check_rollback(argv[1], argv[2], 32, DRAFT, DRAFT, false);
     check_rollback(argv[1], argv[2], 32, 7, 7, true);
