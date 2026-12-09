@@ -1,9 +1,12 @@
-#include "qvac-server.h"
-#include "json.h"
 #include "ggml-backend.h"
+#include "json.h"
+#include "qvac-server.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -26,12 +29,16 @@ struct result {
     result(qvac_fabric_server * engine, uint64_t job, bool stop) : server(engine), id(job), cancel(stop) {}
 };
 
-static void run(result & out, int predict) {
-    const json payload = json::array({{
-        {"type", "text"},
-        {"input", json::array({{{"role", "user"}, {"content", "Write a long story about a dragon."}}}).dump()},
-        {"generationParams", {{"predict", predict}, {"seed", 123}, {"temp", 0}}}
-    }});
+static void run(result & out, int predict, const std::string & key = "") {
+    json payload = json::array({
+        { { "type", "text" },
+         { "input",
+            json::array({ { { "role", "user" }, { "content", "Write a long story about a dragon." } } }).dump() },
+         { "generationParams", { { "predict", predict }, { "seed", 123 }, { "temp", 0 } } } }
+    });
+    if (!key.empty()) {
+        payload[0]["cacheKey"] = key;
+    }
     const auto input = payload.dump();
     out.stats.struct_size = sizeof(out.stats);
     out.status = qvac_fabric_server_run(out.server, out.id, input.data(), input.size(), nullptr, 0,
@@ -89,6 +96,45 @@ int main(int argc, char ** argv) try {
     qvac_fabric_server_job_cancel(server.get(), pre_cancel.id);
     run(pre_cancel, 24);
     require(pre_cancel.status == 0 && pre_cancel.text.empty(), "cancel-before-run generated text");
+    const auto cache_path =
+        std::filesystem::temp_directory_path() /
+        ("qvac-service-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+
+    struct cleanup {
+        std::filesystem::path path;
+
+        ~cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } remove_cache{ cache_path };
+
+    const auto key = cache_path.string();
+    result     cached{ server.get(), 7, false };
+    require(qvac_fabric_server_job_begin(server.get(), cached.id, error, sizeof(error)) == 0, error);
+    run(cached, 24, key);
+    require(cached.status == 0, cached.error);
+    require(qvac_fabric_server_cache(server.get(), key.data(), key.size(), 0, error, sizeof(error)) == 0, error);
+    {
+        std::ifstream file(cache_path, std::ios::binary);
+        uint32_t      words[4]{};
+        file.read(reinterpret_cast<char *>(words), sizeof(words));
+        require(bool(file) && words[3] == 0x514c4447, "cacheKey did not retain the published QLDG manifest format");
+    }
+    require(qvac_fabric_server_cache(server.get(), key.data(), key.size(), 1, error, sizeof(error)) == 0, error);
+    result restored{ server.get(), 8, false };
+    require(qvac_fabric_server_job_begin(server.get(), restored.id, error, sizeof(error)) == 0, error);
+    run(restored, 24, key);
+    require(restored.status == 0, restored.error);
+    require(restored.text == cached.text, "cache restore changed seeded generation");
+    require(restored.stats.cached_tokens > restored.stats.prompt_tokens + restored.stats.generated_tokens,
+            "saved cache prefix was not reused");
+    require(qvac_fabric_server_cache(server.get(), key.data(), key.size(), 1, error, sizeof(error)) == 0, error);
+    std::filesystem::resize_file(cache_path, std::filesystem::file_size(cache_path) / 2);
+    result corrupt{ server.get(), 9, false };
+    require(qvac_fabric_server_job_begin(server.get(), corrupt.id, error, sizeof(error)) == 0, error);
+    run(corrupt, 24, key);
+    require(corrupt.status != 0, "truncated cache was accepted");
     std::printf("PASS: token count, streaming, stats, seeded repeat, concurrent targeted cancel, cancel-before-run, cleanup\n");
     return 0;
 } catch (const std::exception & e) {

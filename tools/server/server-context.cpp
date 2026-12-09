@@ -1,41 +1,40 @@
 #include "server-context.h"
-#include <atomic>
-#include <thread>
+
 #include "base64.hpp"
+#include "build-info.h"
+#include "common.h"
+#include "fit.h"
+#include "llama.h"
+#include "log.h"
+#include "mtmd-helper.h"
+#include "mtmd.h"
+#include "qvac-cache-ledger.h"
+#include "sampling.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
-#include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-spec-n-auto.h"
 #include "server-stream.h"
-
-#include "build-info.h"
-#include "common.h"
-#include "fit.h"
-#include "llama.h"
-#include "log.h"
-#include "sampling.h"
+#include "server-task.h"
 #include "speculative.h"
-#include "mtmd.h"
-#include "mtmd-helper.h"
-#include "base64.hpp"
 
 #include <algorithm>
-#include <cstddef>
+#include <atomic>
 #include <cinttypes>
+#include <cstddef>
 #include <deque>
 #include <exception>
-#include <memory>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <random>
 #include <thread>
 #include <utility>
-#include <fstream>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -716,21 +715,34 @@ struct server_slot {
             }
 
             size_t pos;
+            const bool fold  = task->params.qvac_contract &&
+                               std::find(task->params.qvac_antiprompt.begin(), task->params.qvac_antiprompt.end(),
+                                         word) != task->params.qvac_antiprompt.end();
+            auto       lower = [](std::string value) {
+                for (auto & ch : value) {
+                    if (ch >= 'A' && ch <= 'Z') {
+                        ch += 'a' - 'A';
+                    }
+                }
+                return value;
+            };
+            const std::string match_text = fold ? lower(text) : text;
+            const std::string match_word = fold ? lower(word) : word;
 
             if (is_full_stop) {
                 const size_t tmp      = word.size() + last_token_size;
                 const size_t from_pos = text.size() > tmp ? text.size() - tmp : 0;
 
-                pos = text.find(word, from_pos);
+                pos = match_text.find(match_word, from_pos);
             } else {
                 // otherwise, partial stop
-                pos = string_find_partial_stop(text, word);
+                pos = string_find_partial_stop(match_text, match_word);
             }
 
             if (pos != std::string::npos && (stop_pos == std::string::npos || pos < stop_pos)) {
                 if (is_full_stop) {
                     stop           = STOP_TYPE_WORD;
-                    stopping_word  = word;
+                    stopping_word  = text.substr(pos, word.size());
                     has_next_token = false;
                 }
                 stop_pos = pos;
@@ -1104,6 +1116,8 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+    uint64_t                                     qvac_checkpoint_max_bytes = 0;
+    std::shared_ptr<server_checkpoint_directory> qvac_checkpoint_directory;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
@@ -1136,6 +1150,7 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+    std::string              qvac_load_error;
     std::vector<uint64_t> qvac_decode_counts;
 
     int trace = 0;        // env: LLAMA_TRACE
@@ -1235,6 +1250,7 @@ private:
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
+        qvac_load_error.clear();
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -1391,11 +1407,18 @@ private:
                 ctx_dft   = spec_init->context();
 
                 if (has_draft && model_dft == nullptr) {
+                    qvac_load_error = "[Speculative] failed to load the draft model '" + params_dft.model.path + "'";
                     SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
                     return false;
                 }
 
                 if (ctx_dft == nullptr) {
+                    qvac_load_error = spec_mtp ?
+                                          "[Speculative] failed to create the MTP context; " +
+                                              (has_draft ? "'" + params_dft.model.path +
+                                                               "' has no MTP layers or they could not be loaded" :
+                                                           "the model has no MTP layers or they could not be loaded") :
+                                          "[Speculative] failed to create the draft context";
                     SRV_ERR("%s", "failed to create MTP context\n");
                     return false;
                 }
@@ -2074,7 +2097,8 @@ private:
         }
 
         // the per-request limit takes priority over the global one
-        slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+        slot.n_predict_max =
+            task.params.qvac_contract || task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -2689,6 +2713,68 @@ private:
         return true;
     }
 
+    bool qvac_untrimmable() const {
+        char architecture[128]{};
+        llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture));
+        return llama_model_is_hybrid(model_tgt) || llama_model_is_recurrent(model_tgt) ||
+               std::string(architecture) == "deepseek4";
+    }
+
+    static bool qvac_user_end(const server_task & task, size_t position) {
+        if (!task.params.qvac_contract) {
+            return false;
+        }
+        const auto & spans = task.params.message_spans.spans;
+        for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_USER) {
+                return position == it->pos + it->len;
+            }
+        }
+        return false;
+    }
+
+    static bool qvac_prompt_end(const server_task & task, size_t position) {
+        if (!task.params.qvac_contract) {
+            return false;
+        }
+        const auto & spans = task.params.message_spans.spans;
+        return !spans.empty() && position == spans.back().pos + spans.back().len;
+    }
+
+    template <typename Checkpoints>
+    static void qvac_trim_checkpoints(Checkpoints & checkpoints, size_t count, uint64_t max_bytes) {
+        if (!count) {
+            checkpoints.clear();
+            return;
+        }
+        for (;;) {
+            uint64_t bytes  = 0;
+            auto     pinned = checkpoints.end();
+            for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+                bytes += (*it)->size();
+                if ((*it)->qvac_user_turn) {
+                    pinned = it;
+                }
+            }
+            // Preserve the latest user boundary beside the newest history checkpoint.
+            const auto limit =
+                count +
+                (pinned != checkpoints.end() && std::distance(pinned, checkpoints.end()) > int64_t(count) ? 1 : 0);
+            if (checkpoints.size() <= limit && (!max_bytes || bytes <= max_bytes)) {
+                return;
+            }
+            auto victim = checkpoints.begin();
+            if (victim == checkpoints.end()) {
+                return;
+            }
+            if (victim == pinned && checkpoints.size() > 2 &&
+                (!max_bytes || (*victim)->size() + checkpoints.back()->size() <= max_bytes)) {
+                ++victim;
+            }
+            checkpoints.erase(victim);
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2696,31 +2782,37 @@ private:
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        if (!slot.task->params.qvac_contract) {
+            int64_t last = -1;
+            for (auto it = slot.prompt.checkpoints.begin();
+                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
+                 it != slot.prompt.checkpoints.end();) {
+                const auto & cur = **it;
+                if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+                    SLT_TRC(slot,
+                            "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, "
+                            "n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-                it = slot.ckpt_pool.discard(slot.prompt.checkpoints, it);
-                continue;
+                    it = slot.ckpt_pool.discard(slot.prompt.checkpoints, it);
+                    continue;
+                }
+
+                last = cur.n_tokens;
+                ++it;
             }
 
-            last = cur.n_tokens;
-            ++it;
-        }
+            while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+                // make room for the new checkpoint, if needed
+                const auto & cur = *slot.prompt.checkpoints.front();
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+                SLT_WRN(slot,
+                        "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64
+                        ", size = %.3f MiB)\n",
+                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            slot.ckpt_pool.discard(slot.prompt.checkpoints, slot.prompt.checkpoints.begin());
+                slot.ckpt_pool.discard(slot.prompt.checkpoints, slot.prompt.checkpoints.begin());
+            }
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -2739,6 +2831,7 @@ private:
         auto & cur = slot.ckpt_pool.add(slot.prompt.checkpoints);
 
         cur.id_task = id_task;
+        cur.qvac_user_turn = qvac_user_end(*slot.task, slot.prompt.n_tokens() - n_tokens_cur);
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
@@ -2749,17 +2842,31 @@ private:
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        try {
+            cur.spill(qvac_checkpoint_directory);
+        } catch (const std::exception & e) {
+            SLT_WRN(slot, "checkpoint storage failed: %s; the next divergent request will prefill\n", e.what());
+            slot.prompt.checkpoints.pop_back();
+            return;
+        }
+        const auto cur_bytes = cur.size();
+        const auto cur_min = cur.pos_min, cur_max = cur.pos_max;
+        const auto cur_tokens = cur.n_tokens;
+        if (slot.task->params.qvac_contract) {
+            qvac_trim_checkpoints(slot.prompt.checkpoints, params_base.n_ctx_checkpoints, qvac_checkpoint_max_bytes);
+        }
 
         SLT_TRC(slot,
-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64
+                ", size = %.3f MiB)\n",
+                (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur_min, cur_max, cur_tokens,
+                (float) cur_bytes / 1024 / 1024);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
-    static constexpr uint32_t SLOT_CKPT_VERSION = 1;
+    static constexpr uint32_t SLOT_CKPT_VERSION = 2;
 
     static bool ckpt_read(std::ifstream & ifs, void * dst, size_t size, size_t & n_read) {
         if (!ifs.read((char *) dst, size)) {
@@ -2794,6 +2901,133 @@ private:
         }
     }
 
+    // Published addons append QCKP metadata after the llama sequence payload.
+    // Keep accepting it so an implementation switch does not discard hybrid history.
+    static constexpr uint32_t QVAC_CKPT_MAGIC = 0x504b4351;
+
+    static uint64_t qvac_hash(uint64_t hash, const void * ptr, size_t size) {
+        const auto * bytes = static_cast<const uint8_t *>(ptr);
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= bytes[i];
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    bool save_qvac_checkpoints(const std::string & filepath, const server_slot & slot, size_t & written) const {
+        written = 0;
+        if (slot.prompt.checkpoints.empty()) {
+            return true;
+        }
+        std::ofstream out(filepath, std::ios::binary | std::ios::app);
+        uint64_t      hash     = 1469598103934665603ULL;
+        auto          metadata = [&](const void * data, size_t size) {
+            ckpt_write(out, data, size, written);
+            hash = qvac_hash(hash, data, size);
+        };
+        const uint32_t version = 2, count = uint32_t(slot.prompt.checkpoints.size());
+        metadata(&QVAC_CKPT_MAGIC, sizeof(uint32_t));
+        metadata(&version, sizeof(version));
+        metadata(&count, sizeof(count));
+        for (const auto & checkpoint : slot.prompt.checkpoints) {
+            const auto & cur    = *checkpoint;
+            auto         prefix = slot.prompt.tokens.clone();
+            prefix.keep_first(cur.n_tokens);
+            const auto     packed = prefix.qvac_serialize();
+            const int32_t  n_past = prefix.pos_next();
+            const uint32_t flags = cur.qvac_user_turn ? 1 : 0, words = uint32_t(packed.size() / sizeof(llama_token));
+            metadata(&n_past, sizeof(n_past));
+            metadata(&flags, sizeof(flags));
+            metadata(&words, sizeof(words));
+            metadata(packed.data(), packed.size());
+            const auto     payload = cur.backing ? cur.target_data() : cur.data_tgt;
+            const uint64_t size = payload.size(), payload_hash = qvac_cache::hashBytes(payload.data(), payload.size());
+            metadata(&size, sizeof(size));
+            ckpt_write(out, payload.data(), payload.size(), written);
+            metadata(&payload_hash, sizeof(payload_hash));
+        }
+        ckpt_write(out, &hash, sizeof(hash), written);
+        out.close();
+        return bool(out);
+    }
+
+    size_t load_qvac_checkpoints(const std::string & filepath, size_t offset, server_slot & slot) const {
+        std::ifstream in(filepath, std::ios::binary | std::ios::ate);
+        const auto    end = in ? size_t(in.tellg()) : 0;
+        if (end < offset || !in.seekg(offset)) {
+            return 0;
+        }
+        size_t   consumed = 0;
+        uint64_t hash     = 1469598103934665603ULL;
+        auto     metadata = [&](void * data, size_t size) {
+            if (size > end - offset - consumed || !ckpt_read(in, data, size, consumed)) {
+                return false;
+            }
+            hash = qvac_hash(hash, data, size);
+            return true;
+        };
+        uint32_t magic = 0, version = 0, count = 0;
+        if (!metadata(&magic, sizeof(magic)) || magic != QVAC_CKPT_MAGIC) {
+            return 0;
+        }
+        if (!metadata(&version, sizeof(version)) || !version || version > 2 || !metadata(&count, sizeof(count)) ||
+            count > 1025) {
+            return 0;
+        }
+        decltype(slot.prompt.checkpoints) restored;
+        for (uint32_t i = 0; i < count; ++i) {
+            int32_t  n_past = 0;
+            uint32_t flags = 0, word_count = 0;
+            if (!metadata(&n_past, sizeof(n_past)) || (version >= 2 && !metadata(&flags, sizeof(flags))) ||
+                !metadata(&word_count, sizeof(word_count))) {
+                return 0;
+            }
+            if (word_count > (end - offset - consumed) / sizeof(llama_token)) {
+                return 0;
+            }
+            llama_tokens words(word_count);
+            if (!metadata(words.data(), words.size() * sizeof(llama_token))) {
+                return 0;
+            }
+            uint64_t size = 0, payload_hash = 0;
+            if (!metadata(&size, sizeof(size)) || size > end - offset - consumed) {
+                return 0;
+            }
+            auto checkpoint = std::make_shared<server_prompt_checkpoint>();
+            checkpoint->data_tgt.resize(size);
+            if (!ckpt_read(in, checkpoint->data_tgt.data(), size, consumed) ||
+                !metadata(&payload_hash, sizeof(payload_hash))) {
+                return 0;
+            }
+            if (qvac_cache::hashBytes(checkpoint->data_tgt.data(), size) != payload_hash) {
+                continue;
+            }
+            try {
+                auto prefix = server_tokens::deserialize(words, mctx != nullptr, &slot.prompt.tokens);
+                if (n_past <= 0 || prefix.pos_next() != n_past ||
+                    prefix.get_common_prefix(slot.prompt.tokens) != prefix.size()) {
+                    continue;
+                }
+                const auto first_position =
+                    qvac_untrimmable() ? n_past - 1 : std::max(0, n_past - llama_model_n_swa(model_tgt));
+                checkpoint->update_pos(prefix.size(), first_position, n_past - 1);
+                checkpoint->id_task        = -1;
+                checkpoint->qvac_user_turn = (flags & 1) != 0;
+                checkpoint->spill(qvac_checkpoint_directory);
+                restored.push_back(std::move(checkpoint));
+                qvac_trim_checkpoints(restored, params_base.n_ctx_checkpoints, qvac_checkpoint_max_bytes);
+            } catch (const std::exception &) {
+                continue;
+            }
+        }
+        uint64_t expected = 0;
+        if (!ckpt_read(in, &expected, sizeof(expected), consumed) || expected != hash) {
+            return 0;
+        }
+        slot.prompt.checkpoints = std::move(restored);
+        return consumed;
+    }
+
     // returns false if the appendix could not be written completely
     bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
         n_written = 0;
@@ -2813,11 +3047,13 @@ private:
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : slot.prompt.checkpoints) {
             const auto & cur = *ckpt;
+            const uint32_t flags = cur.qvac_user_turn ? 1 : 0;
+            ckpt_write(ofs, &flags, sizeof(flags), n_written);
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
+            ckpt_write_buf(ofs, cur.backing ? cur.target_data() : cur.data_tgt, n_written);
+            ckpt_write_buf(ofs, cur.backing ? cur.draft_data() : cur.data_dft, n_written);
             ckpt_write_buf(ofs, cur.data_spec, n_written);
         }
         ofs.flush();
@@ -2845,21 +3081,23 @@ private:
         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_CKPT_MAGIC) {
             return 0;
         }
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CKPT_VERSION ||
-            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || !version || version > SLOT_CKPT_VERSION ||
+            !ckpt_read(ifs, &count, sizeof(count), n_read)) {
             SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
-        std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
+        std::list<std::shared_ptr<server_prompt_checkpoint>> checkpoints;
         for (uint32_t i = 0; i < count; ++i) {
-            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            auto   ckpt    = std::make_shared<server_prompt_checkpoint>();
             auto & cur = *ckpt;
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
-            if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
-                !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
-                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
+            uint32_t flags = 0;
+            if ((version >= 2 && !ckpt_read(ifs, &flags, sizeof(flags), n_read)) ||
+                !ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
+                !ckpt_read(ifs, &cur.pos_min, sizeof(cur.pos_min), n_read) ||
+                !ckpt_read(ifs, &cur.pos_max, sizeof(cur.pos_max), n_read) ||
+                !ckpt_read_buf(ifs, cur.data_tgt, n_avail, n_read) ||
+                !ckpt_read_buf(ifs, cur.data_dft, n_avail, n_read) ||
                 !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
@@ -2869,13 +3107,15 @@ private:
                 SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
+            cur.qvac_user_turn = (flags & 1) != 0;
+            cur.spill(qvac_checkpoint_directory);
             checkpoints.push_back(std::move(ckpt));
-            if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
-                checkpoints.pop_front();
-            }
+            qvac_trim_checkpoints(checkpoints, params_base.n_ctx_checkpoints, qvac_checkpoint_max_bytes);
         }
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
-        if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
+        if (ctx_dft != nullptr && !checkpoints.empty() &&
+            (!checkpoints.back()->data_dft.empty() ||
+             (checkpoints.back()->backing && checkpoints.back()->backing->draft_size))) {
             const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
             if (!ok) {
@@ -3208,20 +3448,45 @@ private:
                             slot->prompt_clear();
                             const auto & state = task.qvac_state;
                             if (state && state->prompt.n_tokens()) {
-                                const auto & main = state->data.main;
-                                if (llama_state_seq_set_data_ext(ctx_tgt, main.data(), main.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) != main.size()) throw std::runtime_error("unable to restore cache snapshot");
-                                if (ctx_dft) {
-                                    const auto & draft = state->data.drft;
-                                    if (llama_state_seq_set_data_ext(ctx_dft, draft.data(), draft.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) != draft.size()) throw std::runtime_error("unable to restore draft cache snapshot");
+                                if (state->qvac_files) {
+                                    if (!state->qvac_files->load(ctx_tgt, ctx_dft, slot->id)) {
+                                        throw std::runtime_error("unable to restore disk cache snapshot");
+                                    }
+                                } else {
+                                    const auto & main = state->data.main;
+                                    if (llama_state_seq_set_data_ext(ctx_tgt, main.data(), main.size(), slot->id,
+                                                                     LLAMA_STATE_SEQ_FLAGS_NONE) != main.size()) {
+                                        throw std::runtime_error("unable to restore cache snapshot");
+                                    }
+                                    if (ctx_dft) {
+                                        const auto & draft = state->data.drft;
+                                        if (llama_state_seq_set_data_ext(ctx_dft, draft.data(), draft.size(), slot->id,
+                                                                         LLAMA_STATE_SEQ_FLAGS_NONE) != draft.size()) {
+                                            throw std::runtime_error("unable to restore draft cache snapshot");
+                                        }
+                                    }
                                 }
                                 slot->prompt = state->prompt.clone();
                                 common_speculative_set_state(spec.get(), slot->id, state->qvac_spec);
                             }
                         } else {
-                            server_prompt_cache snapshot(0, 0);
                             if (slot->prompt.n_tokens()) {
-                                if (!slot->prompt_save(snapshot)) throw std::runtime_error("unable to snapshot cache");
-                                auto state = std::make_shared<server_prompt_cache_state>(std::move(snapshot.states.back()));
+                                std::shared_ptr<server_prompt_cache_state> state;
+                                if (task.qvac_disk_snapshot && qvac_checkpoint_directory) {
+                                    state             = std::make_shared<server_prompt_cache_state>();
+                                    state->prompt     = slot->prompt.clone();
+                                    state->qvac_files = std::make_shared<server_state_files>(qvac_checkpoint_directory);
+                                    if (!state->qvac_files->save(ctx_tgt, ctx_dft, slot->id)) {
+                                        throw std::runtime_error("unable to write disk cache snapshot");
+                                    }
+                                } else {
+                                    server_prompt_cache snapshot(0, 0);
+                                    if (!slot->prompt_save(snapshot)) {
+                                        throw std::runtime_error("unable to snapshot cache");
+                                    }
+                                    state =
+                                        std::make_shared<server_prompt_cache_state>(std::move(snapshot.states.back()));
+                                }
                                 common_speculative_get_state(spec.get(), slot->id, state->qvac_spec);
                                 result->state = std::move(state);
                             }
@@ -3251,7 +3516,8 @@ private:
 
                     std::vector<char> packed;
                     try {
-                        packed = slot->prompt.tokens.serialize();
+                        packed = task.params.qvac_contract ? slot->prompt.tokens.qvac_serialize() :
+                                                             slot->prompt.tokens.serialize();
                     } catch (const std::exception & err) {
                         send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
                         break;
@@ -3267,7 +3533,8 @@ private:
                     }
 
                     size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
+                    if (!(task.params.qvac_contract && !spec ? save_qvac_checkpoints(filepath, *slot, nwrite_ckpt) :
+                                                               save_slot_checkpoints(filepath, *slot, nwrite_ckpt))) {
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
                     }
@@ -3325,9 +3592,17 @@ private:
                                 input.seekg(nread);
                                 input.read(reinterpret_cast<char *>(packed.data()), n_packed * sizeof(llama_token));
                                 if (!input) throw std::runtime_error("Truncated cache token metadata");
-                                auto saved = server_tokens::deserialize(llama_tokens(packed.begin(), packed.begin() + n_packed), mctx != nullptr);
-                                if (saved.size() > size_t(slot->n_ctx)) throw std::runtime_error(string_format(
-                                    "cached prompt (%zu tokens) exceeds the context limit of %d tokens", saved.size(), slot->n_ctx));
+                                const llama_tokens words(packed.begin(), packed.begin() + n_packed);
+                                const size_t       saved_tokens =
+                                    qvac_cache::hasMarker(words.data(), words.size()) ?
+                                        qvac_cache::deserialize(words.data(), words.size()).cacheTokens :
+                                        server_tokens::deserialize(words, mctx != nullptr, task.qvac_reference.get())
+                                            .size();
+                                if (saved_tokens > size_t(slot->n_ctx)) {
+                                    throw std::runtime_error(string_format(
+                                        "cached prompt (%zu tokens) exceeds the context limit of %d tokens",
+                                        saved_tokens, slot->n_ctx));
+                                }
                             }
                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
                         }
@@ -3336,7 +3611,8 @@ private:
                         }
                         packed.resize(n_packed);
 
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+                        server_tokens restored =
+                            server_tokens::deserialize(packed, mctx != nullptr, task.qvac_reference.get());
 
                         if (restored.size() > (size_t) slot->n_ctx) {
                             throw std::runtime_error("Restored prompt does not fit in the slot context");
@@ -3355,7 +3631,10 @@ private:
                     }
 
                     // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                    size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                    if (!nread_ckpt && task.params.qvac_contract) {
+                        nread_ckpt = load_qvac_checkpoints(filepath, nread, *slot);
+                    }
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
 
                     const int64_t t_end = ggml_time_us();
@@ -4329,7 +4608,7 @@ private:
                                     // restore the context checkpoint
                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                        if (cur.id_task != -1) {
+                                        if (cur.id_task != -1 && !cur.backing) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
                                         // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
@@ -4570,12 +4849,17 @@ private:
                             }
                         }
 
+                        if (do_checkpoint && (qvac_user_end(*slot.task, slot.prompt.n_tokens()) ||
+                                              qvac_prompt_end(*slot.task, slot.prompt.n_tokens()))) {
+                            break;
+                        }
+
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && !slot.task->params.qvac_contract) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4599,7 +4883,8 @@ private:
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
+                    const bool is_user_start =
+                        spans.is_user_start(n_tokens_start) || qvac_user_end(*slot.task, n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
                     // entire prompt has been processed
@@ -4618,7 +4903,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !qvac_prompt_end(*slot.task, n_tokens_start)) {
                             do_checkpoint = false;
                         }
                     }
@@ -4635,11 +4920,21 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
+                    if (slot.task->params.qvac_contract) {
+                        // Keep conversational boundaries, not generic near-end checkpoints
+                        // that would displace the prefix needed for an edited user turn.
+                        do_checkpoint =
+                            do_checkpoint && (is_last_user_message || qvac_user_end(*slot.task, n_tokens_start) ||
+                                              qvac_prompt_end(*slot.task, n_tokens_start));
+                    }
+
                     // no need to create checkpoints that are too close together, unless it's the last user message
-                    do_checkpoint = do_checkpoint && (
-                            slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                    do_checkpoint =
+                        do_checkpoint &&
+                        (slot.prompt.checkpoints.empty() || is_last_user_message || near_prompt_end ||
+                         (slot.task->params.qvac_contract && is_user_start) ||
+                         qvac_prompt_end(*slot.task, n_tokens_start) ||
+                         n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -5361,6 +5656,70 @@ bool server_context::load_model(common_params & params) {
     return impl->load_model(params);
 }
 
+std::string server_context::qvac_last_load_error() const {
+    return impl->qvac_load_error;
+}
+
+void server_context::qvac_set_checkpoint_policy(uint64_t max_bytes, const std::string & directory) {
+    const bool untrimmable = impl->qvac_untrimmable();
+    const auto quota       = llama_n_ctx(impl->ctx_tgt) / impl->params_base.n_parallel;
+    const auto window      = llama_model_n_swa(impl->model_tgt);
+    const bool sliding     = !untrimmable && window > 0 && !impl->params_base.swa_full && quota > uint32_t(window);
+    if (max_bytes && impl->params_base.n_ctx_checkpoints > 0 && (untrimmable || sliding)) {
+        auto *      ctx    = impl->ctx_tgt;
+        auto *      memory = llama_get_memory(ctx);
+        llama_token token  = llama_vocab_bos(impl->vocab);
+        if (token == LLAMA_TOKEN_NULL) {
+            token = llama_vocab_eos(impl->vocab);
+        }
+        if (token == LLAMA_TOKEN_NULL) {
+            token = 0;
+        }
+        auto   batch    = llama_batch_init(1, 0, 1);
+        size_t sizes[2] = {};
+        bool   ok       = true;
+        for (int i = 0; i < 2; ++i) {
+            batch.n_tokens     = 1;
+            batch.token[0]     = token;
+            batch.pos[0]       = i;
+            batch.n_seq_id[0]  = 1;
+            batch.seq_id[0][0] = 0;
+            batch.logits[0]    = false;
+            if (llama_decode(ctx, batch) != 0) {
+                ok = false;
+                break;
+            }
+            sizes[i] = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        llama_batch_free(batch);
+        llama_synchronize(ctx);
+        llama_memory_seq_rm(memory, 0, -1, -1);
+        llama_perf_context_reset(ctx);
+        if (ok && sizes[1] >= sizes[0]) {
+            const uint64_t slope   = sizes[1] - sizes[0];
+            const uint64_t cells   = sliding ? uint32_t(window) : quota;
+            const uint64_t largest = sizes[0] + slope * (cells - 1);
+            if (largest > max_bytes / impl->params_base.n_ctx_checkpoints) {
+                throw std::invalid_argument(
+                    "cache_checkpoints_max_bytes cannot hold cache_checkpoints checkpoints; raise the budget or lower "
+                    "cache_checkpoints");
+            }
+        }
+    }
+    impl->qvac_checkpoint_max_bytes = max_bytes;
+    if (!directory.empty()) {
+        impl->qvac_checkpoint_directory = std::make_shared<server_checkpoint_directory>(directory);
+    }
+}
+
+void server_context::qvac_limit_slots() {
+    const auto quota                      = llama_n_ctx(impl->ctx_tgt) / impl->params_base.n_parallel;
+    impl->params_base.kv_unified_per_slot = int32_t(quota);
+    for (auto & slot : impl->slots) {
+        slot.n_ctx = std::min(slot.n_ctx, int32_t(quota));
+    }
+}
+
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
@@ -5494,13 +5853,123 @@ void server_context::qvac_set_media_limits(uint64_t max_image_pixels, uint64_t m
 // server_routes
 //
 
-server_http_res_ptr server_routes::qvac_chat(const server_http_req & req, std::vector<raw_buffer> files) {
+json server_routes::qvac_prepare(const server_http_req &   req,
+                                 std::vector<raw_buffer> & files,
+                                 common_chat_session &     session) {
     if (!files.empty() && !meta->has_inp_image && !meta->has_inp_audio && !meta->has_inp_video) {
         throw std::invalid_argument("media input requires a multimodal projector");
     }
     json body = json::parse(req.body);
-    common_chat_session session;
-    json prepared = oaicompat_chat_params_parse(ctx_server.vocab, body, meta->chat_params, files, session, true);
+    const bool explicit_grammar =
+        body.contains("grammar") || body.contains("json_schema") ||
+        (!params.sampling.grammar.empty() && params.sampling.grammar.type != COMMON_GRAMMAR_TYPE_TOOL_CALLS);
+    json constraints = json::object();
+    for (const auto key : { "grammar", "json_schema" }) {
+        if (body.contains(key)) {
+            constraints[key] = body.at(key);
+            body.erase(key);
+        }
+    }
+    const auto render = [&](json value, common_chat_session & output) {
+        return oaicompat_chat_params_parse(ctx_server.vocab, value, meta->chat_params, files, output, true);
+    };
+    bool no_user = true;
+    for (const auto & message : body.at("messages")) {
+        const auto role = json_value(message, "role", std::string());
+        if (role == "user" || role == "tool") {
+            no_user = false;
+        }
+    }
+    json prepared;
+    bool prefix_needed = false;
+    try {
+        prepared = render(body, session);
+        if (no_user && body.contains("tools") && !body.at("tools").empty()) {
+            auto without = body;
+            without.erase("tools");
+            without.erase("tool_choice");
+            common_chat_session unused;
+            prefix_needed = render(without, unused).at("prompt") == prepared.at("prompt");
+        }
+    } catch (...) {
+        if (!no_user) {
+            throw;
+        }
+        prefix_needed = true;
+    }
+    if (prefix_needed) {
+        // Templates may require a user query even for a system/tools prefill.
+        // Retain only a token-safe prefix common to several placeholder queries.
+        std::vector<std::string>  variants;
+        std::vector<llama_tokens> tokenized;
+        json                      first;
+        for (const auto content : { "A", "z", "7", "?", " q", "\nq" }) {
+            auto value = body;
+            value["messages"].push_back({
+                { "role",    "user"  },
+                { "content", content }
+            });
+            value["add_generation_prompt"] = false;
+            common_chat_session output;
+            auto                rendered = render(value, output);
+            variants.push_back(rendered.at("prompt").get<std::string>());
+            tokenized.push_back(common_tokenize(ctx_server.vocab, variants.back(), true, true));
+            if (variants.size() == 1) {
+                first   = std::move(rendered);
+                session = std::move(output);
+            }
+        }
+        size_t cut = variants.front().size();
+        for (const auto & value : variants) {
+            const auto mismatch =
+                std::mismatch(variants.front().begin(), variants.front().end(), value.begin(), value.end());
+            cut = std::min(cut, size_t(mismatch.first - variants.front().begin()));
+        }
+        std::string without_tools;
+        if (body.contains("tools") && !body.at("tools").empty()) {
+            auto value = body;
+            value.erase("tools");
+            value.erase("tool_choice");
+            value["messages"].push_back({
+                { "role",    "user" },
+                { "content", "A"    }
+            });
+            value["add_generation_prompt"] = false;
+            common_chat_session unused;
+            without_tools = render(value, unused).at("prompt").get<std::string>();
+        }
+        bool safe = false;
+        for (int step = 0; cut && step < 256; ++step) {
+            const auto prefix = common_tokenize(ctx_server.vocab, variants.front().substr(0, cut), true, true);
+            safe = !prefix.empty() && std::all_of(tokenized.begin(), tokenized.end(), [&](const auto & tokens) {
+                return prefix.size() <= tokens.size() && std::equal(prefix.begin(), prefix.end(), tokens.begin());
+            });
+            if (safe) {
+                break;
+            }
+            do {
+                --cut;
+            } while (cut && (static_cast<unsigned char>(variants.front()[cut]) & 0xc0) == 0x80);
+        }
+        if (!safe ||
+            (!without_tools.empty() &&
+             (without_tools.compare(0, cut, variants.front(), 0, cut) == 0 ||
+              without_tools.size() < variants.front().size() - cut ||
+              without_tools.compare(without_tools.size() - (variants.front().size() - cut),
+                                    variants.front().size() - cut, variants.front(), cut, std::string::npos) != 0))) {
+            throw std::invalid_argument("chat template has no token-safe system/tools prefix");
+        }
+        prepared           = std::move(first);
+        prepared["prompt"] = variants.front().substr(0, cut);
+    }
+    for (const auto & item : constraints.items()) {
+        prepared[item.key()] = item.value();
+    }
+    prepared["qvac_explicit_grammar"] = explicit_grammar;
+    // An explicit -1 overrides a load-time budget for the embedded API.
+    if (body.contains("reasoning_budget_tokens")) {
+        prepared["reasoning_budget_tokens"] = body.at("reasoning_budget_tokens");
+    }
     prepared["qvac_contract"] = true;
     prepared["qvac_restored_conversation"] = json_value(body, "qvac_restored_conversation", false);
     if (params.verbosity >= 3) {
@@ -5511,16 +5980,38 @@ server_http_res_ptr server_routes::qvac_chat(const server_http_req & req, std::v
         }
         LOG_DBG("formatted prompt: %s\n", display.c_str());
     }
-    return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session);
+    return prepared;
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
-            const server_http_req & req,
-            server_task_type type,
-            const json & data,
-            const std::vector<raw_buffer> & files,
-            task_response_type res_type,
-            const common_chat_session & chat_session) {
+server_http_res_ptr server_routes::qvac_chat(const server_http_req & req,
+                                             std::vector<raw_buffer> files,
+                                             server_tokens *         prepared_tokens,
+                                             server_task_admission * admission) {
+    common_chat_session session;
+    auto                prepared = qvac_prepare(req, files, session);
+    return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
+                                   prepared_tokens, admission);
+}
+
+server_tokens server_routes::qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files) {
+    common_chat_session session;
+    auto                prepared = qvac_prepare(req, files, session);
+    if (ctx_server.mctx && !files.empty()) {
+        return process_mtmd_prompt(ctx_server.mctx, prepared.at("prompt").get<std::string>(), files,
+                                   ctx_server.init_opt);
+    }
+    return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, prepared.at("prompt"), true, true,
+                                    ctx_server.init_opt);
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(const server_http_req &         req,
+                                                                             server_task_type                type,
+                                                                             const json &                    data,
+                                                                             const std::vector<raw_buffer> & files,
+                                                                             task_response_type              res_type,
+                                                                             const common_chat_session & chat_session,
+                                                                             server_tokens *         prepared_tokens,
+                                                                             server_task_admission * admission) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -5557,7 +6048,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (ctx_server.mctx != nullptr && (res_type != TASK_RESPONSE_TYPE_NONE || !files.empty())) {
+        if (prepared_tokens) {
+            inputs.push_back(std::move(*prepared_tokens));
+        } else if (ctx_server.mctx != nullptr && (res_type != TASK_RESPONSE_TYPE_NONE || !files.empty())) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -5579,9 +6072,22 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
             task.params.qvac_contract = json_value(data, "qvac_contract", false);
+            if (task.params.qvac_contract) {
+                task.params.qvac_antiprompt = params.antiprompt;
+            }
             task.params.qvac_restored_conversation = json_value(data, "qvac_restored_conversation", false);
 
+            const bool qvac_user_grammar =
+                task.params.qvac_contract && json_value(data, "qvac_explicit_grammar", false);
+            auto user_grammar = qvac_user_grammar ? std::move(task.params.sampling.grammar) : common_grammar{};
             task.apply_chat_session(chat_session);
+            if (qvac_user_grammar) {
+                task.params.sampling.grammar      = std::move(user_grammar);
+                task.params.sampling.grammar_lazy = false;
+                task.params.sampling.generation_prompt.clear();
+                task.params.sampling.grammar_triggers.clear();
+                task.params.sampling.preserved_tokens.clear();
+            }
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
@@ -5602,7 +6108,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             tasks.push_back(std::move(task));
         }
 
-        rd.post_tasks(std::move(tasks), chat_session);
+        rd.post_tasks(std::move(tasks), chat_session, false, admission);
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;

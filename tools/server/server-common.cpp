@@ -1,30 +1,31 @@
+#include "server-common.h"
+
+#include "base64.hpp"
+#include "chat.h"
 #include "common.h"
 #include "download.h"
-#include "log.h"
-#include "llama.h"
-#include "mtmd.h"
-#include "mtmd-helper.h"
-#include "chat.h"
-#include "base64.hpp"
 #include "hash/hash.h"
-
-#include "server-common.h"
+#include "llama.h"
+#include "log.h"
+#include "mtmd-helper.h"
+#include "mtmd.h"
+#include "qvac-cache-ledger.h"
 
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
-#include <cmath>
-#include <filesystem>
-#include <random>
-#include <sstream>
-#include <fstream>
-#include <limits>
-#include <cstring>
-#include <type_traits>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
+#include <random>
+#include <sstream>
 #include <thread>
+#include <type_traits>
 
 #ifdef _WIN32
 // windows.h defines min and max as macros, which breaks std::min and std::max
@@ -741,7 +742,62 @@ std::vector<char> server_tokens::serialize() const {
     return writer.take();
 }
 
-server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_mtmd) {
+std::vector<char> server_tokens::qvac_serialize() const {
+    qvac_cache::Ledger ledger;
+    for (size_t i = 0; i < tokens.size();) {
+        const auto media = map_idx_to_media.find(i);
+        if (media != map_idx_to_media.end()) {
+            const auto * chunk = media->second.get();
+            const char * id    = mtmd_input_chunk_get_id(chunk);
+            const auto   count = mtmd_input_chunk_get_n_tokens(chunk);
+            ledger.entries.push_back({ qvac_cache::EntryKind::Media,
+                                       int64_t(qvac_cache::hashBytes(id, std::strlen(id))),
+                                       mtmd_input_chunk_get_n_pos(chunk), llama_pos(count) });
+            i += count;
+        } else {
+            ledger.entries.push_back({ qvac_cache::EntryKind::Token, tokens[i++], 1, 1 });
+        }
+    }
+    const auto   words = qvac_cache::serialize(ledger, pos_next(), tokens.size());
+    const auto * bytes = reinterpret_cast<const char *>(words.data());
+    return { bytes, bytes + words.size() * sizeof(llama_token) };
+}
+
+server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_mtmd, const server_tokens * reference) {
+    if (!packed.empty() && packed[0] == qvac_cache::LEDGER_MAGIC) {
+        const auto    saved = qvac_cache::deserialize(packed.data(), packed.size());
+        server_tokens result({}, has_mtmd);
+        for (const auto & entry : saved.ledger.entries) {
+            if (entry.kind == qvac_cache::EntryKind::Token) {
+                if (entry.identity < 0 || entry.identity > INT32_MAX || entry.positions != 1 ||
+                    entry.cacheTokens != 1) {
+                    throw std::runtime_error("invalid text token in cache ledger");
+                }
+                result.push_back(llama_token(entry.identity));
+                continue;
+            }
+            if (!has_mtmd) {
+                throw std::runtime_error("Cannot restore media tokens without an mmproj");
+            }
+            // Legacy files hold a media identity and span, not its preprocessing metadata.
+            // Only hydrate it from the matching input chunk. A different/missing image
+            // ends the reusable prefix and is evaluated by the normal server path.
+            const auto media =
+                reference ? reference->map_idx_to_media.find(result.size()) : result.map_idx_to_media.end();
+            if (!reference || media == reference->map_idx_to_media.end()) {
+                break;
+            }
+            const auto * chunk = media->second.get();
+            const auto * id    = mtmd_input_chunk_get_id(chunk);
+            if (uint64_t(entry.identity) != qvac_cache::hashBytes(id, std::strlen(id)) ||
+                entry.positions != mtmd_input_chunk_get_n_pos(chunk) ||
+                entry.cacheTokens != int64_t(mtmd_input_chunk_get_n_tokens(chunk))) {
+                break;
+            }
+            result.push_back_placeholder(chunk);
+        }
+        return result;
+    }
     static_assert(sizeof(llama_token) == sizeof(uint32_t), "unexpected llama_token size");
 
     if (packed.empty() || packed[0] != LLAMA_TOKEN_NULL) {

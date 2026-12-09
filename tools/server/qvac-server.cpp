@@ -7,6 +7,8 @@
 #include "qvac-compat/model-interface/LlamaFinetuner.hpp"
 #include "qvac-compat/model-interface/LoadFitNormalization.hpp"
 #include "qvac-compat/model-interface/qvac-training-host.h"
+#include "qvac-compat/model-interface/SpeculativeConfig.hpp"
+#include "qvac-compat/utils/ParseUnsigned.hpp"
 #include "server-context.h"
 #include "server-slot-sched.h"
 #include "speculative.h"
@@ -18,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <list>
 #include <shared_mutex>
 #ifdef _WIN32
 #    ifndef NOMINMAX
@@ -42,10 +45,16 @@
 #include <thread>
 
 struct qvac_service_slot {
+    uint64_t    last_used = 0;
     bool        busy      = false;
     bool        dirty     = false;
     bool        ephemeral = false;
     std::string key;
+};
+
+struct qvac_ram_entry {
+    qvac_service_slot                                slot;
+    std::shared_ptr<const server_prompt_cache_state> state;
 };
 
 struct qvac_fabric_server {
@@ -60,6 +69,7 @@ struct qvac_fabric_server {
     std::mutex                                             mutex;
     std::map<uint64_t, std::shared_ptr<std::atomic<bool>>> jobs;
     std::map<uint64_t, bool>                               pause_options;
+    std::map<uint64_t, std::shared_ptr<server_task_admission>> admissions;
     int                                                    backend_device   = 0;
     uint64_t                                               max_image_pixels = 50000000;
     std::mutex                                             cache_mutex;
@@ -67,6 +77,11 @@ struct qvac_fabric_server {
     std::vector<qvac_service_slot>                         slots;
     std::set<std::string>                                  saved_keys;
     bool                                                   share_cache = true;
+    uint64_t                                                   ram_limit   = 0;
+    uint64_t                                                   cache_clock = 0;
+    std::list<qvac_ram_entry>                                  ram;
+    uint64_t                                                   checkpoint_bytes = 0;
+    std::string                                                checkpoint_directory;
 
     ~qvac_fabric_server();
 };
@@ -126,7 +141,7 @@ int integer(const std::string & value, int low, int high) {
 void configure(qvac_fabric_server & server, const json & config) {
     const auto path = config.at("path").get<std::string>();
     if (path.empty() || !std::filesystem::is_regular_file(utf8_path(path))) {
-        throw std::invalid_argument("model path is not a regular file");
+        throw std::invalid_argument("Failed to read GGUF metadata from disk: " + path);
     }
     const auto options = config.at("config");
     if (!options.is_object()) {
@@ -141,8 +156,24 @@ void configure(qvac_fabric_server & server, const json & config) {
             throw std::invalid_argument("invalid argument: --kv-unified");
         }
         const auto value = scalar(item.value());
+        if (key == "openclCacheDir" || key == "backendsDir") {
+            static std::mutex           backend_options;
+            std::lock_guard<std::mutex> lock(backend_options);
+#ifdef __ANDROID__
+            if (key == "openclCacheDir" && !value.empty()) {
+                const auto cache = (utf8_path(value) / "opencl-cache").string();
+                setenv("GGML_OPENCL_CACHE_DIR", cache.c_str(), 1);
+            }
+#endif
+            if (key == "backendsDir" && !value.empty()) {
+                ggml_backend_load_all_from_path(value.c_str());
+            }
+            continue;
+        }
         if (key == "image-max-megapixels" || key == "cache-share-across-keys" || key == "verbosity" ||
-            key.rfind("spec-", 0) == 0) {
+            key.rfind("spec-", 0) == 0 || key == "cache-ram-mib" || key == "cache-checkpoints" ||
+            key == "cache-checkpoints-max-bytes" || key == "cache-checkpoint-storage" ||
+            key == "cache-checkpoint-dir") {
             if (!special.emplace(key, value).second) {
                 throw std::invalid_argument("duplicate option aliases: " + key);
             }
@@ -167,7 +198,27 @@ void configure(qvac_fabric_server & server, const json & config) {
         }
         server.share_cache = common_arg_utils::is_truthy(value);
     }
-    policy.try_emplace("device", "auto");
+    const auto unsigned_option = [&](const char * key, uint64_t fallback, uint64_t high) {
+        const auto it = special.find(key);
+        return it == special.end() ? fallback : qvac_service_compat::parseUnsigned64InRange(it->second, 0, high, key);
+    };
+    const auto checkpoint_count = unsigned_option("cache-checkpoints", 1, 1024);
+    server.checkpoint_bytes     = unsigned_option("cache-checkpoints-max-bytes", 0, UINT64_MAX);
+    server.ram_limit            = unsigned_option("cache-ram-mib", 0, 1ULL << 20) * 1024ULL * 1024ULL;
+    const auto storage = special.count("cache-checkpoint-storage") ? special.at("cache-checkpoint-storage") : "memory";
+    if (storage != "memory" && storage != "disk") {
+        throw std::invalid_argument("cache_checkpoint_storage must be \"disk\" or \"memory\"");
+    }
+    if (special.count("cache-checkpoint-dir")) {
+        server.checkpoint_directory = special.at("cache-checkpoint-dir");
+        if (storage != "disk" || server.checkpoint_directory.empty()) {
+            throw std::invalid_argument("cache_checkpoint_dir needs cache_checkpoint_storage \"disk\"");
+        }
+    }
+    if (storage == "disk" && server.checkpoint_directory.empty()) {
+        throw std::invalid_argument("cache_checkpoint_storage \"disk\" needs cache_checkpoint_dir");
+    }
+    policy.try_emplace("device", "gpu");
     policy.try_emplace("parallel", "1");
     ModelMetaData metadata;
     metadata.parse(path, "llm-llamacpp");
@@ -180,8 +231,18 @@ void configure(qvac_fabric_server & server, const json & config) {
     server.backend_device = int(normalized.runtimeBackendDevice);
     auto & p              = server.params;
     p.reasoning_format    = COMMON_REASONING_FORMAT_NONE;
+    if (p.reasoning_budget == 0) {
+        p.enable_reasoning = 0;
+    }
     p.sleep_idle_seconds  = -1;
     p.ctx_shift           = false;
+    p.n_ctx_checkpoints   = int32_t(checkpoint_count);
+    p.checkpoint_min_step = 8192;
+    // Conversation identity and eviction are owned by the embedded service.
+    p.cache_ram_mib       = 0;
+    if (p.n_parallel < 2) {
+        server.ram_limit = 0;
+    }
     if (p.kv_unified && p.n_ctx > 0) {
         p.kv_unified_per_slot = p.n_ctx / p.n_parallel;
     }
@@ -189,92 +250,21 @@ void configure(qvac_fabric_server & server, const json & config) {
     if (special.count("verbosity")) {
         p.verbosity = integer(special.at("verbosity"), 0, 5);
     }
-    const auto spec_type  = special.count("spec-type") ? special.at("spec-type") : "none";
-    const auto draft_path = special.count("spec-draft-model") ? special.at("spec-draft-model") : std::string();
-    if (!draft_path.empty()) {
-        const auto file = utf8_path(draft_path);
-        if (!file.is_absolute() || draft_path.rfind("//", 0) == 0 || draft_path.rfind("\\\\", 0) == 0) {
-            throw std::invalid_argument("spec-draft-model must be an absolute local path");
-        }
-        if (!std::filesystem::is_regular_file(file)) {
-            throw std::invalid_argument("spec-draft-model is not a regular file");
-        }
-    }
-    auto & spec = p.speculative;
-    if (spec_type == "none") {
-        if (!draft_path.empty() || special.count("spec-draft-n-max") || special.count("spec-draft-n-min") ||
-            special.count("spec-draft-p-min")) {
-            throw std::invalid_argument("spec-draft-* requires spec-type");
-        }
-    } else {
-        common_speculative_type type;
-        if (spec_type == "auto") {
-            if (draft_path.empty()) {
-                throw std::invalid_argument("spec-type auto requires spec-draft-model");
-            }
-            const auto types = common_speculative_types_from_gguf(draft_path);
-            if (types.empty() || types.front() == COMMON_SPECULATIVE_TYPE_NONE) {
-                throw std::invalid_argument("detected no speculative type from " + draft_path);
-            }
-            type = types.front();
-        } else if (spec_type == "draft-mtp") {
-            type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
-        } else if (spec_type == "draft-dflash") {
-            type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-        } else if (spec_type == "draft-dspark") {
-            type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
-        } else {
-            throw std::invalid_argument("unsupported spec-type: " + spec_type);
-        }
-        if (type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP && draft_path.empty()) {
-            throw std::invalid_argument("spec-type requires spec-draft-model");
-        }
-        spec.types = { type };
-        if (!draft_path.empty()) {
-            spec.draft.mparams.path = draft_path;
-            spec.draft.n_gpu_layers = p.n_gpu_layers;
-            spec.draft.devices      = p.devices;
-        }
-        if (special.count("spec-draft-n-max")) {
-            spec.draft.n_max          = integer(special.at("spec-draft-n-max"), 1, 64);
-            spec.draft.n_max_explicit = true;
-        }
-        common_speculative_set_default_n_max(spec);
-        if (special.count("spec-draft-n-min")) {
-            spec.draft.n_min = integer(special.at("spec-draft-n-min"), 0, 64);
-        }
-        if (spec.draft.n_min > spec.draft.n_max) {
-            throw std::invalid_argument("spec-draft-n-min must not exceed spec-draft-n-max");
-        }
-        if (special.count("spec-draft-p-min")) {
-            const auto & value       = special.at("spec-draft-p-min");
-            char *       end         = nullptr;
-            const auto   probability = std::strtof(value.c_str(), &end);
-            if (end != value.c_str() + value.size() || !std::isfinite(probability) || probability < 0 ||
-                probability > 1) {
-                throw std::invalid_argument("invalid spec-draft-p-min");
-            }
-            spec.draft.p_min = probability;
-        }
-        const auto limit = std::min({ p.n_ubatch, p.n_batch, p.n_batch / std::max(1, p.n_parallel) }) - 1;
-        if (limit < 1) {
-            throw std::invalid_argument("speculative decoding needs room for a sampled and drafted token per sequence");
-        }
-        spec.draft.n_max = std::min(spec.draft.n_max, limit);
-        spec.draft.n_min = std::min(spec.draft.n_min, spec.draft.n_max);
-        const auto limits =
-            common_speculative_get_output_limits(p.n_batch, p.n_parallel, common_speculative_n_max(&spec));
-        p.n_outputs_max         = std::max(1, limits.total);
-        p.n_outputs_max_per_seq = std::max(1, limits.per_seq);
-        if (const auto mismatch = common_speculative_draft_mismatch(p, path); !mismatch.empty()) {
-            throw std::invalid_argument("draft model does not match the model: " + mismatch);
-        }
-    }
+    load_fit_normalization::ConfigMap speculative_options;
     for (const auto & [key, value] : special) {
-        if (key.rfind("spec-", 0) == 0 && key != "spec-type" && key != "spec-draft-model" &&
-            key != "spec-draft-n-min" && key != "spec-draft-n-max" && key != "spec-draft-p-min") {
-            throw std::invalid_argument("unknown speculative option: " + key);
+        if (key.rfind("spec-", 0) == 0) {
+            speculative_options.emplace(key, value);
         }
+    }
+    const auto speculative = qvac_service_compat::speculative::parseSpeculativeConfig(speculative_options);
+    if (!speculative_options.empty()) {
+        throw std::invalid_argument("unknown speculative option: " + speculative_options.begin()->first);
+    }
+    qvac_service_compat::speculative::requireDraftModelFile(speculative);
+    qvac_service_compat::speculative::applySpeculativeConfig(speculative, p);
+    if (const auto mismatch = common_speculative_draft_mismatch(p, path); !mismatch.empty()) {
+        throw std::invalid_argument("[Speculative] the draft model '" + p.speculative.draft.mparams.path +
+                                    "' does not match the model: " + mismatch);
     }
     if (!p.mmproj.path.empty() && p.image_max_tokens <= 0) {
         gguf_init_params init{};
@@ -500,6 +490,9 @@ prepared_request chat_body(const json &                     input,
                 body["max_tokens"] = item.value();
             } else if (key == "temp") {
                 body["temperature"] = item.value();
+            } else if (key == "reasoning_budget") {
+                body["reasoning_budget_tokens"]                 = item.value();
+                body["chat_template_kwargs"]["enable_thinking"] = item.value().get<int64_t>() != 0;
             } else if (key == "json_schema") {
                 body[key] = item.value().is_string() ? json::parse(item.value().get<std::string>()) : item.value();
             } else if (key == "tool_choice" && item.value().is_string()) {
@@ -514,7 +507,8 @@ prepared_request chat_body(const json &                     input,
                         }
                     }
                     if (selected.empty()) {
-                        throw std::invalid_argument("unknown tool choice: " + choice);
+                        throw std::invalid_argument("generationParams.tool_choice names an undeclared function: " +
+                                                    choice);
                     }
                     body["tools"] = selected;
                     body[key]     = "required";
@@ -555,9 +549,12 @@ server_task_result_ptr cache_task(qvac_fabric_server & server, server_task task)
     return result;
 }
 
-std::shared_ptr<const server_prompt_cache_state> snapshot(qvac_fabric_server & server, int slot) {
+std::shared_ptr<const server_prompt_cache_state> snapshot(qvac_fabric_server & server,
+                                                          int                  slot,
+                                                          bool                 force_ram = false) {
     server_task task(SERVER_TASK_TYPE_QVAC_CACHE);
     task.id_slot = slot;
+    task.qvac_disk_snapshot = !force_ram && !server.checkpoint_directory.empty();
     auto result  = cache_task(server, std::move(task));
     return dynamic_cast<server_task_result_qvac_cache &>(*result).state;
 }
@@ -570,12 +567,17 @@ void restore(qvac_fabric_server & server, int slot, std::shared_ptr<const server
     cache_task(server, std::move(task));
 }
 
-void cache_file(qvac_fabric_server & server, int slot, server_task_type type, const std::string & path) {
+void cache_file(qvac_fabric_server &                 server,
+                int                                  slot,
+                server_task_type                     type,
+                const std::string &                  path,
+                std::shared_ptr<const server_tokens> reference = {}) {
     if (type == SERVER_TASK_TYPE_SLOT_RESTORE && !std::filesystem::is_regular_file(utf8_path(path))) {
         throw std::invalid_argument("cache file is not a regular file: " + path);
     }
     server_task task(type);
     task.params.qvac_contract = true;
+    task.qvac_reference       = std::move(reference);
     task.slot_action          = { slot, path, path };
     cache_task(server, std::move(task));
 }
@@ -608,6 +610,66 @@ void save_slot(qvac_fabric_server & server, int index, bool explicit_save = fals
     }
     server.saved_keys.insert(slot.key);
     slot.dirty = false;
+}
+
+void save_ram(qvac_fabric_server & server, int index, qvac_ram_entry & entry, bool explicit_save = false) {
+    auto &     slot     = server.slots.at(index);
+    const auto previous = slot;
+    auto       before   = snapshot(server, index);
+    try {
+        restore(server, index, entry.state);
+        slot = entry.slot;
+        save_slot(server, index, explicit_save);
+        entry.slot.dirty = slot.dirty;
+        restore(server, index, before);
+        slot = previous;
+    } catch (...) {
+        restore(server, index, std::move(before));
+        slot = previous;
+        throw;
+    }
+}
+
+void evict_slot(qvac_fabric_server & server, int index) {
+    auto & slot = server.slots.at(index);
+    if (!server.ram_limit || slot.key.empty()) {
+        save_slot(server, index);
+        return;
+    }
+    for (auto it = server.ram.begin(); it != server.ram.end();) {
+        if (it->slot.key == slot.key) {
+            it = server.ram.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    auto state = snapshot(server, index, true);
+    if (!state || state->size() > server.ram_limit) {
+        save_slot(server, index);
+        return;
+    }
+    auto bytes = [&] {
+        uint64_t n = state->size();
+        for (const auto & entry : server.ram) {
+            n += entry.state->size();
+        }
+        return n;
+    };
+    while (!server.ram.empty() && bytes() > server.ram_limit) {
+        save_ram(server, index, server.ram.front());
+        server.ram.pop_front();
+    }
+    server.ram.push_back({ slot, std::move(state) });
+}
+
+void flush_caches(qvac_fabric_server & server) {
+    for (size_t i = 0; i < server.slots.size(); ++i) {
+        save_slot(server, int(i));
+    }
+    for (auto & entry : server.ram) {
+        save_ram(server, 0, entry);
+    }
+    server.ram.clear();
 }
 
 void run_group(qvac_fabric_server &                       server,
@@ -647,6 +709,16 @@ void run_group(qvac_fabric_server &                       server,
     if (items.empty() || offset != media_count) {
         throw std::invalid_argument("empty batch or unused media buffers");
     }
+    const auto wave        = std::min(items.size(), size_t(server.params.n_parallel));
+    bool       independent = true;
+    for (size_t i = 0; i < wave; ++i) {
+        for (const auto & envelope : json::parse(items[i].payload)) {
+            if (envelope.contains("cacheKey") || envelope.contains("baseCacheKey")) {
+                independent = false;
+            }
+        }
+    }
+    auto admission = independent ? std::make_shared<server_task_admission>(wave) : nullptr;
     std::vector<std::string>              outputs(items.size());
     std::vector<qvac_fabric_server_stats> stats(items.size());
     std::atomic<size_t>                   next{ 0 };
@@ -665,6 +737,9 @@ void run_group(qvac_fabric_server &                       server,
                 {
                     std::lock_guard<std::mutex> lock(server.mutex);
                     server.jobs.emplace(id, cancelled);
+                    if (admission && index < wave) {
+                        server.admissions.emplace(id, admission);
+                    }
                 }
                 struct delivery {
                     const std::string &         id;
@@ -768,6 +843,7 @@ void run_group(qvac_fabric_server &                       server,
 }
 
 struct cache_lease {
+    std::shared_ptr<server_tokens>                   reference;
     qvac_fabric_server &                             server;
     int                                              index = -1;
     std::shared_ptr<const server_prompt_cache_state> before;
@@ -776,7 +852,9 @@ struct cache_lease {
     bool                                             committed             = false;
     bool                                             restored_conversation = false;
 
-    cache_lease(qvac_fabric_server & engine, const json & body, const std::function<bool()> & stop) : server(engine) {
+    cache_lease(qvac_fabric_server & engine, const prepared_request & prepared, const std::function<bool()> & stop) :
+        server(engine) {
+        const auto &                 body = prepared.body;
         const auto                   key  = json_value(body, "qvac_cacheKey", std::string());
         const auto                   base = json_value(body, "qvac_baseCacheKey", std::string());
         std::unique_lock<std::mutex> lock(server.cache_mutex);
@@ -789,7 +867,11 @@ struct cache_lease {
                 if (!key.empty() && server.slots[i].key == key) {
                     match = int(i);
                 }
-                if (!server.slots[i].busy && available < 0) {
+                const bool anonymous_reuse = key.empty() && server.share_cache;
+                if (!server.slots[i].busy &&
+                    (available < 0 ||
+                     (anonymous_reuse ? server.slots[i].last_used > server.slots[available].last_used :
+                                        server.slots[i].last_used < server.slots[available].last_used))) {
                     available = int(i);
                 }
             }
@@ -808,6 +890,22 @@ struct cache_lease {
             if (rollback) {
                 before = snapshot(server, index);
             }
+            const bool deleted =
+                !key.empty() && server.saved_keys.count(key) && !std::filesystem::exists(utf8_path(key));
+            if (deleted) {
+                for (auto it = server.ram.begin(); it != server.ram.end();) {
+                    if (it->slot.key == key) {
+                        it = server.ram.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (slot.key == key) {
+                    restore(server, index, {});
+                    slot.dirty            = false;
+                    restored_conversation = false;
+                }
+            }
             std::shared_ptr<const server_prompt_cache_state> parent;
             bool                                             parent_resident = false;
             if (!base.empty()) {
@@ -824,20 +922,35 @@ struct cache_lease {
                 }
             }
             if (slot.key != key || !base.empty() || (key.empty() && !server.share_cache)) {
-                save_slot(server, index);
+                evict_slot(server, index);
+                const auto source    = base.empty() ? key : base;
+                bool       ram_dirty = false;
+                auto       ram       = std::find_if(server.ram.begin(), server.ram.end(), [&](const auto & entry) {
+                    return !source.empty() && entry.slot.key == source;
+                });
+                if (!parent_resident && ram != server.ram.end()) {
+                    parent          = ram->state;
+                    ram_dirty       = ram->slot.dirty;
+                    parent_resident = true;
+                    if (base.empty()) {
+                        server.ram.erase(ram);
+                    }
+                }
                 if (parent_resident) {
                     restore(server, index, std::move(parent));
                     restored_conversation = true;
                 } else if (!base.empty() || (!key.empty() && std::filesystem::exists(utf8_path(key)))) {
                     const auto source = base.empty() ? key : base;
-                    cache_file(server, index, SERVER_TASK_TYPE_SLOT_RESTORE, source);
+                    reference         = std::make_shared<server_tokens>(
+                        server.routes->qvac_tokenize(request(body, stop), prepared.files));
+                    cache_file(server, index, SERVER_TASK_TYPE_SLOT_RESTORE, source, reference);
                     restored_conversation = true;
                     server.saved_keys.insert(source);
-                } else if (!server.share_cache) {
+                } else if (!server.share_cache || deleted) {
                     restore(server, index, {});
                 }
                 slot.key   = key;
-                slot.dirty = false;
+                slot.dirty = ram_dirty;
             }
             slot.ephemeral = json_value(body, "qvac_ephemeral", false);
         } catch (...) {
@@ -867,6 +980,7 @@ struct cache_lease {
         } else if (committed || !rollback) {
             slot.dirty = true;
         }
+        slot.last_used = ++server.cache_clock;
         slot.busy = false;
         server.cache_ready.notify_all();
     }
@@ -916,8 +1030,11 @@ qvac_fabric_server * qvac_fabric_server_create_ex(const char * config,
         std::call_once(init, [] { llama_backend_init(); });
         result->routes = std::make_unique<server_routes>(result->params, *result->context);
         if (!result->context->load_model(result->params)) {
-            throw std::runtime_error("server model load failed");
+            const auto detail = result->context->qvac_last_load_error();
+            throw std::runtime_error(detail.empty() ? "server model load failed" : detail);
         }
+        result->context->qvac_limit_slots();
+        result->context->qvac_set_checkpoint_policy(result->checkpoint_bytes, result->checkpoint_directory);
         result->slots.resize(result->params.n_parallel);
         result->context->qvac_set_media_limits(result->max_image_pixels, 0);
         result->routes->update_meta(*result->context);
@@ -946,6 +1063,14 @@ qvac_fabric_server::~qvac_fabric_server() {
                 LOG_ERR("cache flush failed: %s\n", e.what());
             }
         }
+        for (auto & entry : ram) {
+            try {
+                save_ram(*this, 0, entry);
+            } catch (const std::exception & e) {
+                LOG_ERR("RAM cache flush failed: %s\n", e.what());
+            }
+        }
+        ram.clear();
     }
     if (context) {
         context->terminate();
@@ -1026,9 +1151,13 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
             throw std::invalid_argument("invalid run arguments or stats ABI");
         }
         std::shared_ptr<std::atomic<bool>> cancelled;
+        std::shared_ptr<server_task_admission> admission;
         {
             std::lock_guard<std::mutex> lock(server->mutex);
             cancelled = server->jobs.at(id);
+            if (const auto it = server->admissions.find(id); it != server->admissions.end()) {
+                admission = it->second;
+            }
         }
         *stats                            = {};
         stats->struct_size                = sizeof(*stats);
@@ -1053,15 +1182,27 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
             throw std::runtime_error("server is not loaded");
         }
         auto        prepared = chat_body(input, media, media_count);
-        cache_lease lease(*server, prepared.body, stop);
+        cache_lease lease(*server, prepared, stop);
         if (lease.index < 0) {
             return;
         }
         prepared.body["id_slot"]                    = lease.index;
         prepared.body["qvac_restored_conversation"] = lease.restored_conversation;
         const auto req                              = request(prepared.body, stop);
-        auto       response                         = server->routes->qvac_chat(req, std::move(prepared.files));
+        auto       response =
+            server->routes->qvac_chat(req, std::move(prepared.files), lease.reference.get(), admission.get());
         check_response(*response);
+        auto emit = [&](const std::string & text) {
+            if (text.empty()) {
+                return;
+            }
+            if (first) {
+                stats->ttft_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                first = false;
+            }
+            token(text.data(), text.size(), user);
+        };
         auto consume = [&](const std::string & chunk) {
             size_t pos = 0;
             while (pos < chunk.size()) {
@@ -1107,22 +1248,16 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                         stats->stop_reason = 5;
                     }
                     // QVAC counts decoded generation tokens, excluding the sampled stop token.
-                    if ((reason == "eos" || reason == "word") && stats->generated_tokens > 0) {
+                    if (reason == "eos" && stats->generated_tokens > 0) {
                         const auto sampled = stats->generated_tokens--;
                         stats->tokens_per_second *= double(stats->generated_tokens) / sampled;
                     }
+                    if (reason == "word") {
+                        emit(json_value(event, "stopping_word", std::string()));
+                    }
                     continue;  // Final native content is the accumulated output, not a delta.
                 }
-                const auto text = json_value(event, "content", std::string());
-                if (text.empty()) {
-                    continue;
-                }
-                if (first) {
-                    stats->ttft_ms =
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-                    first = false;
-                }
-                token(text.data(), text.size(), user);
+                emit(json_value(event, "content", std::string()));
             }
         };
         if (response->is_stream()) {
@@ -1155,6 +1290,7 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
     if (server) {
         std::lock_guard<std::mutex> lock(server->mutex);
         server->jobs.erase(id);
+        server->admissions.erase(id);
         server->pause_options.erase(id);
     }
     return status;
@@ -1202,7 +1338,8 @@ int qvac_fabric_server_count_tokens(qvac_fabric_server * server,
             }))
                                   .body;
             auto       req  = request(body, stop);
-            response        = server->routes->post_chat_completions_tok(req);
+            *count          = server->routes->qvac_tokenize(req, {}).size();
+            return;
         } else {
             auto req = request(
                 {
@@ -1395,35 +1532,53 @@ int qvac_fabric_server_cache(qvac_fabric_server * server,
         std::shared_lock<std::shared_mutex> engine_lock(server->engine_mutex);
         const std::string                   key(key_data, key_size);
         std::unique_lock<std::mutex>        lock(server->cache_mutex);
-        int                                 index;
         for (;;) {
-            index = -1;
+            int index = -1;
             for (size_t i = 0; i < server->slots.size(); ++i) {
                 if (server->slots[i].key == key) {
                     index = int(i);
                     break;
                 }
             }
-            if (index < 0 || !server->slots[index].busy) {
-                break;
-            }
-            server->cache_ready.wait(lock);
-        }
-        if (index < 0) {
-            if (discard) {
+            if (index >= 0) {
+                if (server->slots[index].busy) {
+                    server->cache_ready.wait(lock);
+                    continue;
+                }
+                if (discard) {
+                    restore(*server, index, {});
+                    server->slots[index] = {};
+                    server->saved_keys.erase(key);
+                } else {
+                    save_slot(*server, index, true);
+                }
                 return;
             }
-            if (server->saved_keys.count(key) && std::filesystem::exists(utf8_path(key))) {
+            auto ram = std::find_if(server->ram.begin(), server->ram.end(),
+                                    [&](const auto & entry) { return entry.slot.key == key; });
+            if (ram != server->ram.end()) {
+                if (discard) {
+                    server->ram.erase(ram);
+                    server->saved_keys.erase(key);
+                    return;
+                }
+                for (size_t i = 0; i < server->slots.size(); ++i) {
+                    if (!server->slots[i].busy) {
+                        index = int(i);
+                        break;
+                    }
+                }
+                if (index < 0) {
+                    server->cache_ready.wait(lock);
+                    continue;
+                }
+                save_ram(*server, index, *ram, true);
+                return;
+            }
+            if (discard || (server->saved_keys.count(key) && std::filesystem::exists(utf8_path(key)))) {
                 return;
             }
             throw std::invalid_argument("saveCache: no conversation is cached under '" + key + "'");
-        }
-        if (discard) {
-            restore(*server, index, {});
-            server->slots[index] = {};
-            server->saved_keys.erase(key);
-        } else {
-            save_slot(*server, index, true);
         }
     });
 }
@@ -1441,14 +1596,15 @@ class training_host final : public qvac_training_host {
         for (const auto & item : server.configuration.at("config").items()) {
             config_[item.key()] = scalar(item.value());
         }
-        config_.try_emplace("device", "auto");
+        config_.try_emplace("device", "gpu");
         config_.try_emplace("parallel", "1");
         // These configure the service's cache and bounded media reader, not model placement.
         for (auto it = config_.begin(); it != config_.end();) {
             auto key = it->first;
             std::replace(key.begin(), key.end(), '_', '-');
             if ((key.rfind("cache-", 0) == 0 && key != "cache-type-k" && key != "cache-type-v") ||
-                key.rfind("spec-", 0) == 0 || key == "verbosity" || key == "image-max-megapixels") {
+                key.rfind("spec-", 0) == 0 || key == "verbosity" || key == "image-max-megapixels" ||
+                key == "openclCacheDir" || key == "backendsDir") {
                 it = config_.erase(it);
             } else {
                 ++it;
@@ -1466,11 +1622,7 @@ class training_host final : public qvac_training_host {
         }
     }
 
-    void prepareTraining() override {
-        for (size_t i = 0; i < server.slots.size(); ++i) {
-            save_slot(server, int(i));
-        }
-    }
+    void prepareTraining() override { flush_caches(server); }
 
     void reload(const FinetuneConfigOverrides & overrides) override {
         if (server.worker.joinable()) {
@@ -1497,6 +1649,8 @@ class training_host final : public qvac_training_host {
             if (!server.context->load_model(server.params)) {
                 throw std::runtime_error("server reload after training failed");
             }
+            server.context->qvac_limit_slots();
+            server.context->qvac_set_checkpoint_policy(server.checkpoint_bytes, server.checkpoint_directory);
             server.context->qvac_set_media_limits(server.max_image_pixels, 0);
             server.routes->update_meta(*server.context);
             auto * engine = &server;
@@ -1621,6 +1775,7 @@ int qvac_fabric_server_finetune(qvac_fabric_server *        server,
     if (server) {
         std::lock_guard<std::mutex> lock(server->mutex);
         server->jobs.erase(id);
+        server->admissions.erase(id);
         server->pause_options.erase(id);
     }
     return status;

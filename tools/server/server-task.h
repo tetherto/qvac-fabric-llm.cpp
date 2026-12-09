@@ -102,6 +102,8 @@ struct task_params {
     std::map<int, float> lora; // mapping adapter ID -> scale
 
     std::vector<std::string> antiprompt;
+    // Embedded API caller stops fold ASCII case; template stops remain literal.
+    std::vector<std::string> qvac_antiprompt;
     std::vector<std::string> response_fields;
 
     bool timings_per_token   = false;
@@ -207,7 +209,9 @@ struct server_task {
     slot_action slot_action;
     // Embedded cache snapshots are transferred only on the context owner thread.
     bool qvac_restore = false;
+    bool                                             qvac_disk_snapshot = false;
     std::shared_ptr<const server_prompt_cache_state> qvac_state;
+    std::shared_ptr<const server_tokens>             qvac_reference;
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;

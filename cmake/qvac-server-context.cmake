@@ -116,6 +116,7 @@ add_library(qvac-server-service STATIC tools/server/qvac-server.cpp
     tools/server/qvac-compat/utils/BackendSelection.cpp
     tools/server/qvac-compat/handlers/LoadConfigHandlers.cpp
     tools/server/qvac-compat/handlers/LlmParsers.cpp
+    tools/server/qvac-compat/model-interface/SpeculativeConfig.cpp
     tools/server/qvac-compat/model-interface/LlamaFinetuner.cpp
     tools/server/qvac-compat/model-interface/LlamaFinetuningHelpers.cpp)
 target_compile_features(qvac-server-service PRIVATE cxx_std_20)
