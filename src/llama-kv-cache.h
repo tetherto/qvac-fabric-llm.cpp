@@ -344,9 +344,11 @@ private:
     // scratch of seq_rm: the cells of the removed positions
     std::vector<uint32_t> seq_rm_idxs;
 
-    // the cells of the tokens of the last ubatch when it was a tree, see tree_accept()
-    std::vector<uint32_t> tree_cells;
-    uint32_t              tree_strm = 0;
+    // the cells of the tokens of the last ubatch when it was a tree, and their sequences (-1 once accepted), see
+    // tree_accept(): a ubatch can hold the trees of several sequences
+    std::vector<uint32_t>     tree_cells;
+    std::vector<llama_seq_id> tree_seqs;
+    uint32_t                  tree_strm = 0;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

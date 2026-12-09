@@ -1095,7 +1095,8 @@ std::vector<int32_t> llama_memory_recurrent::gdn_replay_rows(uint32_t cell_id, u
 void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32_t * rec_idx, uint32_t n_rs, uint32_t n_seqs, uint32_t n_seq_tokens,
         const int32_t * tree_parent, const int32_t * seq_off) {
     GGML_ASSERT(gdn_deferred);
-    GGML_ASSERT(!tree_parent || (gdn_tree && n_seqs == 1 && n_seq_tokens <= n_rs_seq + 1));
+    // trees: one per seq, the seqs one after another (the equal split), each of at most K tokens
+    GGML_ASSERT(!tree_parent || (gdn_tree && n_seq_tokens <= n_rs_seq + 1));
     GGML_ASSERT(!tree_parent || !seq_off);
 
     const uint32_t K       = n_rs_seq + 1;
@@ -1150,8 +1151,16 @@ void llama_memory_recurrent::set_input_gdn_deferred(int32_t * s_copy_base, int32
                 for (uint32_t k = 0; k < K; ++k) {
                     r[3 + k] = k < replay.size() ? replay[k] : 0;
                 }
+                // the parents within the seq: its tokens are [i*n_seq_tokens, (i + 1)*n_seq_tokens) of the ubatch
+                const int32_t t0 = (int32_t) (i*n_seq_tokens);
                 for (uint32_t t = 0; t < K; ++t) {
-                    r[3 + K + t] = tree_parent && t < n_seq_tokens ? tree_parent[t] : (int32_t) t - 1;
+                    int32_t par = (int32_t) t - 1;
+                    if (tree_parent && t < n_seq_tokens) {
+                        const int32_t p = tree_parent[t0 + t];
+                        GGML_ASSERT((p < 0 || (p >= t0 && p < t0 + (int32_t) t)) && "tree verify: a parent in another seq");
+                        par = p < 0 ? -1 : p - t0;
+                    }
+                    r[3 + K + t] = par;
                 }
             }
 

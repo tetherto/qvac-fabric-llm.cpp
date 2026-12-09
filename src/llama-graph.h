@@ -295,7 +295,7 @@ public:
     const llm_arch arch;
 };
 
-// tree verify (llama_ubatch::is_tree, one sequence): the parent of each token and tables of the columns that the token
+// tree verify (llama_ubatch::is_tree, a tree per sequence): the parent of each token and tables of the columns that the token
 // convolutions read along each token's path, see llm_graph_context::build_tree_cols
 class llm_graph_input_tree : public llm_graph_input_i {
 public:
@@ -308,9 +308,10 @@ public:
     // I32 [n_tokens]: the ubatch index of each token's parent, -1 for the token after the last one before the ubatch
     ggml_tensor * parents = nullptr;
 
-    // I32 [steps.size(), n_tokens]: entry [j, t] is the column of [n_hist history columns, the n_tokens new ones] that is
-    // steps[j] tokens before token t along its path (0: its own column n_hist + t); past the root of the tree the walk
-    // goes down the history columns
+    // I32 [steps.size(), n_seq_tokens, n_seqs]: entry [j, t, s] is the column of seq s's [n_hist history columns, its
+    // n_seq_tokens new ones] that is steps[j] tokens before its token t along its path (0: its own column n_hist + t);
+    // past the root of the tree the walk goes down the history columns. A ubatch of trees holds a tree per seq, the seqs
+    // one after another (the equal split)
     struct cols {
         int64_t              n_hist;
         std::vector<int32_t> steps;
@@ -318,6 +319,7 @@ public:
     };
     std::vector<cols> tables;
 
+    // t: the ubatch index of the token, the column is the one within its seq
     static int32_t col_back(const llama_ubatch & ubatch, int64_t n_hist, int64_t t, int32_t steps);
 };
 
@@ -1606,12 +1608,12 @@ struct llm_graph_context {
     // tree verify (ubatch.is_tree()): the parents of the ubatch tokens, I32 [n_tokens], see llm_graph_input_tree
     ggml_tensor * build_tree_parents() const;
 
-    // tree verify: I32 [steps.size(), n_tokens], the columns steps[j] tokens back along each token's path, of a
-    // convolution input with n_hist history columns (see llm_graph_input_tree::cols)
+    // tree verify: I32 [steps.size(), n_seq_tokens, n_seqs], the columns steps[j] tokens back along each token's path, of
+    // its seq's convolution input with n_hist history columns (see llm_graph_input_tree::cols)
     ggml_tensor * build_tree_cols(int64_t n_hist, const std::vector<int32_t> & steps) const;
 
-    // build_tree_cols repeated for n_rep rows, I32 [steps.size()*n_tokens, n_rep, 1]: the GET_ROWS indices that pick the
-    // columns from a conv input viewed as [1, n_hist + n_tokens, n_rep]. one per graph and table
+    // build_tree_cols repeated for n_rep rows, I32 [steps.size()*n_seq_tokens, n_rep, n_seqs]: the GET_ROWS indices that
+    // pick the columns from a conv input viewed as [1, n_hist + n_seq_tokens, n_rep, n_seqs]. one per graph and table
     ggml_tensor * build_tree_cols_rep(int64_t n_hist, const std::vector<int32_t> & steps, int64_t n_rep) const;
 
     mutable llm_graph_input_tree * inp_tree = nullptr;

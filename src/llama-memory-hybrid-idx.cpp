@@ -432,17 +432,17 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
 
-    // tree verify (llama_ubatch::is_tree, one sequence, order mode): the layout holds the cells before the tree, and the
-    // tree's own pools end at its tokens, pooled along their paths. each is new, its pooled key lives in the row of its
-    // last member, and only the descendants of that member see it
+    // tree verify (llama_ubatch::is_tree, a tree per sequence, order mode): the layout holds the cells before the trees,
+    // and a tree's own pools end at its tokens, pooled along their paths. each is new, its pooled key lives in the row of
+    // its last member, and only the descendants of that member see it
     struct tree_pool {
         int32_t               tok       = 0; // ubatch index of the last member
+        llama_seq_id          seq       = 0;
         std::vector<uint32_t> members;       // stream local cells, oldest first
         llama_pos             pos_first = 0; // position of the first member
         int64_t               row       = 0; // the last member's cell
     };
     bool                   tree = false;
-    llama_seq_id           tree_seq = 0;
     std::vector<tree_pool> tree_pools;
     std::vector<int64_t>   tree_rank;    // per ubatch token, its rank along its path (the cells before the tree, then its depth)
     std::vector<int32_t>   tree_pool_of; // per ubatch token, the tree pool ending at it or -1
@@ -879,31 +879,35 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     st.tree = ubatch.is_tree();
     st.tree_pools.clear();
     if (st.tree) {
-        GGML_ASSERT(by_order && ubatch.n_seqs_unq == 1 && "tree verify: one sequence, k-pools in order mode");
+        GGML_ASSERT(by_order && "tree verify: k-pools in order mode");
 
-        const llama_seq_id s  = ubatch.seq_id_unq[0];
-        const auto &       sq = lay.seqs[s];
-        const uint32_t     nt = ubatch.n_tokens;
-        const int64_t      r0 = (int64_t) sq.cells.size(); // the cells before the tree, in the layout
+        const uint32_t nt = ubatch.n_tokens;
 
-        st.tree_seq = s;
         st.tree_rank   .assign(nt, 0);
         st.tree_pool_of.assign(nt, -1);
         st.tree_cell   .assign(nt, 0);
 
+        // the rank of a root is the count of its seq's cells before the tree, in the layout
         for (uint32_t i = 0; i < nt; ++i) {
-            GGML_ASSERT(ubatch.seq_id[i][0] == s && ubatch.n_seq_id[i] == 1);
+            GGML_ASSERT(ubatch.n_seq_id[i] == 1);
+            const llama_seq_id s = ubatch.seq_id[i][0];
             st.tree_cell[i] = sinfo->idxs[i / n_tps][i % n_tps];
             const int32_t p = ubatch.tree_parent[i];
-            st.tree_rank[i] = p >= 0 ? st.tree_rank[p] + 1 : r0;
+            GGML_ASSERT(p < 0 || ubatch.seq_id[p][0] == s);
+            st.tree_rank[i] = p >= 0 ? st.tree_rank[p] + 1 : (int64_t) lay.seqs[s].cells.size();
         }
 
         for (uint32_t i = 0; i < nt; ++i) {
             if ((st.tree_rank[i] + 1) % kpool != 0) {
                 continue;
             }
+            const llama_seq_id s  = ubatch.seq_id[i][0];
+            const auto &       sq = lay.seqs[s];
+            const int64_t      r0 = (int64_t) sq.cells.size();
+
             kpool_state::tree_pool tp;
             tp.tok = (int32_t) i;
+            tp.seq = s;
             tp.row = (int64_t) sq.strm*kv_size + st.tree_cell[i];
             tp.members.resize(kpool);
             // walk back kpool members: the path to the root, then the layout's last cells
@@ -1031,7 +1035,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // a cell of this ubatch, written before any read, so the padded pools read a finite K row
     int64_t dummy_cell = 0;
     if (st.tree) {
-        dummy_cell = gcell(lay.seqs[st.tree_seq], st.tree_cell[0]);
+        dummy_cell = gcell(lay.seqs[ubatch->seq_id[0][0]], st.tree_cell[0]);
     } else {
         const llama_seq_id s = ubatch->seq_id[0][0];
         const auto & sq = lay.seqs[s];
@@ -1144,7 +1148,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     std::vector<uint32_t> tree_ip(st.tree_pools.size());
     for (size_t k = 0; k < st.tree_pools.size(); ++k) {
         const auto & tp = st.tree_pools[k];
-        const auto & sq = lay.seqs[st.tree_seq];
+        const auto & sq = lay.seqs[tp.seq];
 
         GGML_ASSERT(i_new < n_new);
         for (uint32_t m = 0; m < kpool; ++m) {
@@ -1155,7 +1159,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             is_row[tp.row] = 1;
         }
         if (npos != nullptr) {
-            const auto & e = mem->get_mem_idx()->get_cells(st.tree_seq).ext_get(tp.members[0]);
+            const auto & e = mem->get_mem_idx()->get_cells(tp.seq).ext_get(tp.members[0]);
             npos[0*n_new_g + i_new] = tp.pos_first;
             npos[1*n_new_g + i_new] = e.y;
             npos[2*n_new_g + i_new] = e.x;

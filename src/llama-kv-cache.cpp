@@ -554,22 +554,33 @@ bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const std::vector<bool> & 
     if (other) {
         return true;
     }
-    if (tree_cells.size() != keep.size()) {
-        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens\n", __func__, keep.size());
+    // the tokens of seq_id in the last ubatch, in order: keep has one entry each
+    std::vector<size_t> own;
+    for (size_t i = 0; i < tree_seqs.size(); ++i) {
+        if (tree_seqs[i] == seq_id) {
+            own.push_back(i);
+        }
+    }
+    if (own.size() != keep.size()) {
+        LLAMA_LOG_ERROR("%s: the last ubatch was not a tree of %zu tokens of seq %d\n", __func__, keep.size(), seq_id);
         return false;
     }
 
     auto & cells = v_cells[tree_strm];
     auto & head  = v_heads[tree_strm];
 
-    for (size_t i = 0; i < keep.size(); ++i) {
-        const uint32_t idx = tree_cells[i];
-        if (!keep[i] && cells.seq_has(idx, seq_id) && cells.seq_rm(idx, seq_id)) {
+    for (size_t j = 0; j < own.size(); ++j) {
+        const uint32_t idx = tree_cells[own[j]];
+        if (!keep[j] && cells.seq_has(idx, seq_id) && cells.seq_rm(idx, seq_id)) {
             head = std::min(head, idx);
         }
+        tree_seqs[own[j]] = -1;
     }
 
-    tree_cells.clear();
+    if (std::all_of(tree_seqs.begin(), tree_seqs.end(), [](llama_seq_id s) { return s < 0; })) {
+        tree_cells.clear();
+        tree_seqs.clear();
+    }
 
     return true;
 }
@@ -1313,10 +1324,16 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     tree_cells.clear();
+    tree_seqs .clear();
     if (ubatch.is_tree()) {
         GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == ubatch.n_tokens);
         tree_cells = sinfo.idxs[0];
         tree_strm  = sinfo.strm[0];
+        tree_seqs.resize(ubatch.n_tokens);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            GGML_ASSERT(ubatch.n_seq_id[i] == 1 && "tree verify: a token of one sequence");
+            tree_seqs[i] = ubatch.seq_id[i][0];
+        }
     }
 
     // keep track of the max sequence position that we would overwrite with this ubatch
