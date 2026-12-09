@@ -9,6 +9,10 @@
 // engine serves a short input on Core ML (so the encoder is really active)
 // and the long input with the ggml transcript.
 //
+// The long input must run on ggml alone: a regression that tiled it into
+// Core ML windows could give the same tokens, so the gate also checks that
+// no encoder dispatch of the long input ran on Core ML.
+//
 // Each transcription runs in its own child process, so every Engine is the
 // only one in its process. Child A loads with Core ML and waits for every
 // sidecar at construction; child B loads with PARAKEET_COREML_DISABLE set.
@@ -38,6 +42,7 @@ struct ChildResult {
     bool coreml_active = false;
     bool coreml_planned = false;
     bool short_used_coreml = false;
+    bool long_used_coreml = false;
     std::string long_backend;
     double long_seconds = 0.0;
     std::string long_tokens;
@@ -91,6 +96,7 @@ std::string run_engine(const std::string & gguf, const std::string & short_wav, 
          << "coreml_active=" << (engine.encoder_on_coreml() ? 1 : 0) << "\n"
          << "coreml_planned=" << (coreml_sidecar_planned(engine.coreml_status_json()) ? 1 : 0) << "\n"
          << "short_used_coreml=" << (short_result.encoder_used_coreml ? 1 : 0) << "\n"
+         << "long_used_coreml=" << (long_result.encoder_used_coreml ? 1 : 0) << "\n"
          << "long_backend=" << long_result.encoder_backend << "\n"
          << "long_seconds="
          << (long_result.sample_rate > 0 ? static_cast<double>(long_result.audio_samples) / long_result.sample_rate
@@ -119,6 +125,7 @@ ChildResult run_child(const char * self, const std::string & gguf, const std::st
     r.coreml_active = field(raw, "coreml_active") == "1";
     r.coreml_planned = field(raw, "coreml_planned") == "1";
     r.short_used_coreml = field(raw, "short_used_coreml") == "1";
+    r.long_used_coreml = field(raw, "long_used_coreml") == "1";
     r.long_backend = field(raw, "long_backend");
     r.long_seconds = std::atof(field(raw, "long_seconds").c_str());
     r.long_tokens = field(raw, "long_tokens");
@@ -166,6 +173,8 @@ int main(int argc, char ** argv) {
     check(coreml.short_used_coreml, "the short input ran on the Core ML encoder");
     check(!ggml.coreml_active && !ggml.short_used_coreml, "PARAKEET_COREML_DISABLE keeps ggml");
     check(coreml.long_seconds >= min_seconds, "the long input is long enough for the gate");
+    check(!coreml.long_used_coreml && coreml.long_backend == "ggml",
+          "the long input (over the encoder's capacity) ran on the ggml encoder alone");
     const size_t got = count_tokens(coreml.long_tokens), want = count_tokens(ggml.long_tokens);
     std::fprintf(stderr, "[long-form-gate] long input %.1f s: Core ML engine %zu tokens (encoder %s), ggml %zu tokens\n",
                  coreml.long_seconds, got, coreml.long_backend.c_str(), want);

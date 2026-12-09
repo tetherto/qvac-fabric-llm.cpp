@@ -828,8 +828,8 @@ English recording), the generated encoder's transcripts equal the exporter's
 6-bit bundle's on every clip (0 of 960 words differ), and differ from ggml's
 (q8_0 GGUF) in 8 of 954 words (0.84%), on 4 clips. `test-transcribe-coreml-parity`
 on `jfk.wav` (tokens, segments and the streaming result equal to ggml's) and
-`test-parakeet-coreml-long-form-gate` (a 60 s input stays on ggml with the
-ggml tokens) run on it in CI, with the real-weights gate and the memory
+`test-parakeet-coreml-long-form-gate` (an input of 60 s or more runs on the
+ggml encoder alone, with the ggml tokens) run on it in CI, with the real-weights gate and the memory
 schedule.
 
 On the same M2, the exporter's 6-bit bundles of the other 0.6B families place

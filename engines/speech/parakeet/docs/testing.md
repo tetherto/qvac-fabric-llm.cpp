@@ -176,7 +176,8 @@ The `tdt` entry registers (label `coreml-generated`, never skipped):
   ggml's tokens, segments and streaming result on it, batch and streaming;
 - `test-parakeet-coreml-long-form-gate-generated-tdt`: on the encoder that run
   generated, `jfk.wav` runs on Core ML and the 160 s `abcba.wav` (over the
-  15 s capacity) gives the ggml tokens.
+  15 s capacity) runs on the ggml encoder alone (no Core ML dispatch) with
+  the ggml tokens.
 
 Each gate removes and recreates its own cache directory under the build tree
 (`coreml-generated-encoder-cache/`) before it runs, except the TDT long-form
