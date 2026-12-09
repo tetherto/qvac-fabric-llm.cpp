@@ -152,7 +152,7 @@ Audio capture_user_turn(const Options & options, const std::atomic<bool> & stop,
         [&options, &events] {
             const auto message = "That turn exceeded " + std::to_string(options.capture.maximum_utterance_ms / 1000) +
                 " seconds and was discarded. Please repeat in a shorter turn. Listening.";
-            events.notice(message);
+            events.notice(message, /*actionable=*/true);
             if (!events.enabled()) std::cout << '\n' << message << '\n' << std::flush;
         },
         [&events](float rms) { events.input_level(rms * microphone_visual_gain); },
@@ -167,7 +167,7 @@ void report_turn(EventWriter & events, int turn, std::int64_t milliseconds,
                   const Pipeline & pipeline, const TurnResult & result) {
     if (result.speech_failed) {
         constexpr auto message = "Speech synthesis stopped before the answer finished. You can continue the conversation.";
-        events.notice(message);
+        events.notice(message, /*actionable=*/true);
         if (!events.enabled()) std::cout << '\n' << message << "\n" << escape_terminal_text(result.speech_error) << '\n';
     }
     events.turn_end(turn, milliseconds, pipeline.history().size(), result);
@@ -429,7 +429,7 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, AudioOu
         [&events] { events.set_microphone_active(true); },
         [&events] {
             constexpr auto message = "That turn exceeded the recording limit and was discarded. Please repeat in a shorter turn.";
-            events.notice(message);
+            events.notice(message, /*actionable=*/true);
             if (!events.enabled()) std::cout << '\n' << message << '\n';
         },
         [&events](float rms) { events.input_level(rms * microphone_visual_gain); },

@@ -40,7 +40,7 @@ to 128 bytes and may be fragmented across pipe writes. CRLF is accepted.
 | `assistant_progress` | `turn`, `spoken_chars`, `speaking_chars` | Playback progress as cumulative UTF-8 **byte** offsets into the joined assistant text. Text before `spoken_chars` belongs to completed playback segments; text between the two offsets belongs to the currently playing segment. Remaining text is generated but unplayed. |
 | `assistant_heard` | `turn`, `spoken_chars`, `speaking_chars` | Optional later ASR-confirmed prefix for an interrupted/failed reply. Both offsets are equal; update only the matching finished assistant row, monotonically, without reopening playback. |
 | `turn_end` | `turn`, `duration_ms`, `history_messages`, `cancelled`, `interrupted`, `output_limited` | Completion statistics for one turn; speech interruption cancels that response without stopping the session. |
-| `notice` | `message` | Recoverable notice, such as discarded oversized microphone input. |
+| `notice` | `message`, optional `actionable` | Recoverable notice. Discarded oversized input and recoverable speech synthesis failures set `actionable: true` for display. |
 | `devices` | `capture`, `playback` | Device enumeration result; each entry has `index`, `name`, and `isDefault`. |
 | `help` | `text`, `turn` | Human-readable usage text encoded as JSON. |
 
