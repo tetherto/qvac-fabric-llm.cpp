@@ -894,12 +894,15 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 }
 
 llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail) {
-    if (has_cpl || !tree_parent.empty()) {
-        // coupled sequences and trees keep the equal split
+    if (has_cpl) {
+        // coupled sequences keep the equal split
         return split_equal(n_ubatch, false, n_keep_tail);
     }
 
     GGML_ASSERT(n_keep_tail == 0 || n_ubatch > n_keep_tail);
+
+    // a tree (speculative verify) goes whole into one ubatch: its tokens read their ancestors there
+    const bool whole = !tree_parent.empty();
 
     std::vector<seq_set_t> cur_seq_set;
     std::vector<idx_vec_t> idxs_per_seq;
@@ -929,6 +932,10 @@ llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep
             n_rem += used[idx] ? 0 : 1;
         }
         uint32_t n_take = std::min(n_rem, n_ubatch - n_added);
+        if (whole && n_take < n_rem) {
+            GGML_ASSERT(n_rem <= n_ubatch && "a tree verify larger than the ubatch");
+            n_take = 0;
+        }
         if (n_keep_tail > 0 && n_take < n_rem && n_rem - n_take < n_keep_tail) {
             n_take = n_rem > n_keep_tail ? std::min(n_take, n_rem - n_keep_tail) : 0;
         }
