@@ -1006,6 +1006,13 @@ core. The `qvac-ggml-*-1` library names and `QVAC_GGML_*_ABI_1` symbol nodes
 identify the first shared-core linkage generation. They do not promise ABI
 compatibility between Fabric releases.
 
+The default `GGML_MAX_NAME` is 160, including the terminating null byte, to
+retain diffusion tensor names. This changes `ggml_tensor` layout from the
+previous 128-byte name field. Rebuild the runtime, backend modules and all
+consuming addons together; compiling only diffusion with a larger value is
+not compatible with an existing runtime. RPC protocol 123 carries this layout;
+RPC clients and servers must be upgraded together.
+
 A process must use one Fabric release. Fabric, its core libraries, backend
 modules and consuming addons must be built and released in lockstep with
 matching build configurations. Mixing releases is unsupported; the library
