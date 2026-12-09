@@ -24,7 +24,7 @@ The same `--coreml-ffn` flag enables all these models and selects the split auto
 
 `--coreml-ffn-split METALxN` is an optional override: `METAL` is the number of intermediate FFN channels kept on Metal and `N` is the number of Core ML programs per layer. An explicit split takes precedence over automatic selection. The equivalent environment variables are `LLAMA_COREML=1` and the optional `LLAMA_ARG_COREML_FFN_SPLIT`. Unsupported models and splits log a configuration warning and keep inference on Metal.
 
-Only prompt batches of 256 or more tokens use the sidecar; decode stays on Metal. Other models, other builds and unsupported contexts log a warning and run on Metal. The first start exports and compiles programs into `--coreml-ffn-cache` (default `~/Library/Caches/llama.cpp/coreml-ffn`, or `$LLAMA_CACHE/coreml-ffn`); size and startup cost depend on the model and split. For Qwen3.8-27B, this takes about 1-2 minutes and 4.5-9 GB; later starts load them in about 3 s.
+Only prompt batches of 256 or more tokens use the sidecar; decode stays on Metal. Other models, other builds and unsupported contexts, including private Metal compute buffers (`GGML_METAL_SHARED_BUFFERS_DISABLE`), log a warning and run on Metal. The first start exports and compiles programs into `--coreml-ffn-cache` (default `~/Library/Caches/llama.cpp/coreml-ffn`, or `$LLAMA_CACHE/coreml-ffn`); size and startup cost depend on the model and split. For Qwen3.8-27B, this takes about 1-2 minutes and 4.5-9 GB; later starts load them in about 3 s.
 
 For Qwen3.5-0.8B, 1024 intermediate FFN channels stay on Metal and the remaining 2560 run through one Core ML program per layer:
 
