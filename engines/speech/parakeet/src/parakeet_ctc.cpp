@@ -342,6 +342,9 @@ struct ParakeetCtcModel::Impl {
     // and runs on ggml with today's ggml plan until its slot is ready.
     std::unique_ptr<CoremlSidecars> coreml;
     std::shared_ptr<pcm::Slot> encoder_slot;
+    // The encoder slot loads a bundle generated from a matching template (no
+    // bundle beside the GGUF), not a prebuilt one.
+    bool encoder_slot_generated = false;
     std::shared_ptr<pcm::Slot> bypass_slot;
     // Synchronous encoder sidecar that owns the encoder: loaded before
     // weight allocation when the GGUF has no encoder weights or
@@ -2321,8 +2324,10 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
     }
     pcm::SourceStat loaded = model.impl->source;
     loaded.changed = loaded.changed || !model.impl->source_ok;
+    const pcm::generation::Candidate * picked = pick_encoder_template(probed);
+    model.impl->encoder_slot_generated = picked != nullptr && picked->matched;
     model.impl->encoder_slot = model.impl->coreml->add(
-        encoder_sidecar_request("encoder", path, encoder_minimal, pick_encoder_template(probed), loaded));
+        encoder_sidecar_request("encoder", path, encoder_minimal, picked, loaded));
     if (verbose) {
         PARAKEET_LOG_INFO("parakeet: Core ML encoder at '%s': %s\n", path.c_str(),
                           pcm::state_label(model.impl->encoder_slot->state(), "").c_str());
@@ -5557,6 +5562,28 @@ static bool coreml_encoder_takes_shape(const ParakeetCtcModel & model,
 // route usable (a capacity miss is not a prediction failure), or throws on a
 // strict route. EOU, Nemotron and the AOSC bypass need the exact compiled
 // shape, so any other length is simply a ggml dispatch.
+//
+// A CTC or Unified RNN-T encoder generated from a template takes no
+// valid-frame mask, and its transcript of an input that leaves its capacity
+// mostly zero padding can differ from ggml's, or come out empty. In automatic
+// mode that input runs on ggml, so generating the encoder never changes a
+// short transcript; the long-form windows fill the capacity and stay on Core
+// ML. use = require keeps it on Core ML, zero-padded, and a bundle beside the
+// GGUF keeps its padded calls, as before.
+static bool generated_encoder_leaves_on_ggml(const ParakeetCtcModel & model, const EncoderRoute & route,
+                                             int n_mel_frames) {
+#ifdef PARAKEET_USE_COREML
+    return model.impl && model.impl->encoder_slot_generated && !route.strict() &&
+           (model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT) &&
+           route_underfills_capacity(route, model.encoder_cfg.subsampling_factor, n_mel_frames);
+#else
+    (void) model;
+    (void) route;
+    (void) n_mel_frames;
+    return false;
+#endif
+}
+
 static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & model,
                                                      const EncoderRoute & route,
                                                      int n_mel_frames,
@@ -5567,6 +5594,7 @@ static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & mo
                                     capture_intermediates, allow_coreml_padded)) {
         return EncoderEligibility::ggml;
     }
+    if (generated_encoder_leaves_on_ggml(model, route, n_mel_frames)) return EncoderEligibility::ggml;
     const bool capacity_bound = model.model_type == ParakeetModelType::CTC ||
                                 model.model_type == ParakeetModelType::RNNT ||
                                 model.model_type == ParakeetModelType::TDT;

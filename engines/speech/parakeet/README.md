@@ -367,17 +367,21 @@ plus a 280 MiB preparation allowance (the settled footprint grew by at most
 [docs/backends.md](docs/backends.md#tdt-06b-v3-encoder-6-bit-palettized).
 
 The CTC 0.6B and Unified RNN-T 0.6B templates have the same 15 s capacity and
-default units, but follow their families' fixed-capacity contract: a shorter
-input is zero-padded and a longer offline input is split into overlapping 15
-s windows, each run on the generated encoder (Unified RNN-T's cache-aware
-streaming stays on ggml). The M2 places all 1264 operations of each on the
-Neural Engine. Their transcripts match the exporter's 6-bit bundles' on whole
-files, which differ from ggml's single pass in 4 (CTC) and 3 (Unified) of 948
-words on 15 s windows. On 14 s clips, the generated CTC encoder differs from
-the exporter's bundle in 1 of 976 words; the generated Unified encoder gives
-no text on one clip where the exporter's bundle gives 29 words, and the same
-text on the other 33 (the RNN-T decode of that zero-padded window is fragile
-for both bundles). The CTC template records the English 1025-token
+default units, but follow their families' fixed-capacity contract: a longer
+offline input is split into overlapping 15 s windows, each run on the
+generated encoder (Unified RNN-T's cache-aware streaming stays on ggml). These
+exports take no `mel_valid_mask`, so a shorter input would be zero-padded to
+15 s, and that can change its transcript: on 14 s clips the padded generated
+encoders differ from ggml in 28 of 965 (CTC) and 45 of 959 (Unified) words,
+and the Unified one gives no text on one clip (`abcba.wav`, 112 to 126 s)
+where ggml gives 29 words. Under the default `use = automatic`, an input
+shorter than the capacity therefore runs on ggml, so generating these
+encoders never changes a short transcript; `use = require` still runs it on
+the generated encoder, zero-padded, and a bundle beside the GGUF keeps its
+padded calls. The M2 places all 1264 operations of each on the Neural Engine.
+Their transcripts match the exporter's 6-bit bundles' on whole files, which
+differ from ggml's single pass in 4 (CTC) and 3 (Unified) of 948 words on 15
+s windows. The CTC template records the English 1025-token
 vocabulary, so IndicConformer keeps its encoder on ggml. Their memory
 envelopes are validated for `cpu_and_ane` on an M2: 664 MiB (CTC) and 665 MiB
 (Unified), the palettized weights as resident plus a 224 MiB preparation

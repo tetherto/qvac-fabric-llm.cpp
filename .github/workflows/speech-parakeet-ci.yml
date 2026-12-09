@@ -495,10 +495,11 @@ jobs:
       # its end-of-utterance chunks and a WER within 0.1 of ggml's. The
       # generated TDT 0.6B encoder (6-bit palettized weights): transcript
       # parity with ggml on a short clip, and a 60 s input that stays on ggml
-      # with the ggml tokens. The generated CTC 0.6B encoder: the same parity
-      # on a short clip; the generated Unified RNN-T 0.6B encoder: a 16 s input
-      # on two 15 s Core ML windows with tokens close to ggml's single pass;
-      # both: a 60 s input whose every 15 s window runs on Core ML with tokens
+      # with the ggml tokens. The generated CTC 0.6B and Unified RNN-T 0.6B
+      # encoders: a 16 s input on two 15 s Core ML windows with tokens close to
+      # ggml's single pass; a 14 s span of abcba.wav (the padded Unified
+      # encoder emptied its transcript) that runs on ggml with ggml's tokens;
+      # a 60 s input whose every 15 s window runs on Core ML with tokens
       # close to ggml's. Each test fails (never skips) unless every
       # sidecar was generated. The fit tests check the generated charge is the
       # same with an empty and a full cache and with fresh and stale hints, the
@@ -522,9 +523,11 @@ jobs:
             --require test-fit-coreml-generated-eou-encoder \
             --require test-transcribe-coreml-parity-generated-tdt \
             --require test-parakeet-coreml-long-form-gate-generated-tdt \
-            --require test-transcribe-coreml-parity-generated-ctc \
+            --require test-parakeet-coreml-long-form-generated-ctc-16s \
+            --require test-parakeet-coreml-short-input-generated-ctc \
             --require test-parakeet-coreml-long-form-generated-ctc \
             --require test-parakeet-coreml-long-form-generated-unified-16s \
+            --require test-parakeet-coreml-short-input-generated-unified \
             --require test-parakeet-coreml-long-form-generated-unified
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on

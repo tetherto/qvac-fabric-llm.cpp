@@ -170,21 +170,27 @@ family, or that names another family. The `eou` entry registers (label
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
   charge nothing.
 
-The `tdt`, `ctc` and `unified` entries each register two gates (label
-`coreml-generated`; a skip fails them). The first generates the encoder from
-an empty cache; the second runs after it on the same cache:
+The `tdt` entry registers two gates and the `ctc` and `unified` entries
+three each (label `coreml-generated`; a skip fails them). The first generates
+the encoder from an empty cache; the others run after it on the same cache:
 
-- `test-transcribe-coreml-parity-generated-tdt` and `-ctc`: `jfk.wav` on the
-  encoder generated from the family's 15 s template, with the batch tokens
-  and segments and the streaming result equal to ggml's;
-- `test-parakeet-coreml-long-form-generated-unified-16s`: `jfk.wav` tiled to
-  16 s runs both of its 15 s windows on the generated Unified RNN-T encoder,
-  with a token similarity to ggml's single pass of at least 0.95, the floor
-  of the published sidecar's gate. Exact parity on the zero-padded 11 s clip
-  does not hold for this family: the exporter's bundle, like the generated
-  one, drops ggml's final period;
+- `test-transcribe-coreml-parity-generated-tdt`: `jfk.wav` on the encoder
+  generated from the TDT 15 s template (masked, so a short input runs on it),
+  with the batch tokens and segments and the streaming result equal to
+  ggml's;
 - `test-parakeet-coreml-long-form-gate-generated-tdt`: a 60 s input, over the
   TDT template's capacity, stays on ggml with the ggml tokens;
+- `test-parakeet-coreml-long-form-generated-ctc-16s` and `-unified-16s`:
+  `jfk.wav` tiled to 16 s runs both of its 15 s windows on the generated
+  encoder, with a token similarity to ggml's single pass of at least 0.95,
+  the floor of the published Unified sidecar's gate;
+- `test-parakeet-coreml-short-input-generated-ctc` and `-unified`
+  (`test-coreml-short-input-ggml`): `abcba.wav` from 112 to 126 s, the clip on
+  which the zero-padded generated Unified encoder returned no text where ggml
+  gives 29 words. With the generated encoder active, the call must run on
+  ggml (these encoders take no `mel_valid_mask`, so under `use = automatic` an
+  input shorter than their capacity stays on ggml) with a non-empty token
+  stream equal to ggml's;
 - `test-parakeet-coreml-long-form-generated-ctc` and `-unified`: `jfk.wav`
   tiled to 60 s runs every encoder window on the generated encoder (CTC and
   RNN-T split a longer input into 15 s windows), with a token similarity to

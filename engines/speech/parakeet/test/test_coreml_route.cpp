@@ -77,6 +77,11 @@
 //                         window of an EOU stream with the default options
 //                         (left context + chunk + lookahead, as stream_start
 //                         sizes it: 1 + samples / hop mel frames)
+//   underfilled-capacity  an input that leaves a whole encoder frame of an
+//                         unmasked fixed capacity as padding under-fills it
+//                         (a generated CTC or Unified RNN-T encoder runs it
+//                         on ggml in automatic mode); every long-form window
+//                         fills it; a masked or flexible encoder never is
 //   eou-full-window       a stream window whose last mel frame is zero is a
 //                         full Core ML call only for an EOU model with
 //                         causal downsampling whose valid prefix gives the
@@ -1695,6 +1700,42 @@ void case_offline_encoder_templates() {
           "the Unified RNN-T 0.6B template is traced at 15 s with 6-bit weights");
 }
 
+// An unmasked fixed-capacity encoder is under-filled by an input that leaves
+// a whole encoder frame of its capacity as padding. The long-form plan's
+// windows (whole encoder frames of the capacity) fill it; a masked encoder, a
+// flexible capacity and the ggml route are never under-filled.
+void case_underfilled_capacity() {
+    FakeEncoder enc;
+    const auto held = [&](int fixed_mel_frames, bool masked) {
+        EncoderRouteGeometry g;
+        g.fixed_mel_frames = fixed_mel_frames;
+        g.masks_mel_padding = masked;
+        return EncoderRoute::coreml(reinterpret_cast<parakeet_coreml_context *>(&enc), g, kFakeLabel, nullptr,
+                                    EncoderRoute::Ops{}, false);
+    };
+    const int capacity = 1 + 16000 * 15 / 160;  // 1501 mel frames, 187 whole encoder frames
+    const EncoderRoute unmasked = held(capacity, false);
+    CHECK(route_underfills_capacity(unmasked, kSub, 1126), "a 11.25 s input under-fills the 15 s capacity");
+    CHECK(route_underfills_capacity(unmasked, kSub, 1401), "a 14 s input under-fills it");
+    CHECK(route_underfills_capacity(unmasked, kSub, 1495), "one mel frame short of 187 encoder frames under-fills it");
+    CHECK(!route_underfills_capacity(unmasked, kSub, 1496), "187 whole encoder frames fill it");
+    CHECK(!route_underfills_capacity(unmasked, kSub, capacity), "the capacity fills it");
+
+    // Every window the long-form plan cuts from a longer input fills it.
+    const LongFormPlan plan = routed_plan(unmasked, 6001);
+    CHECK(plan.enabled && plan.window_frames == capacity / kSub, "a 60 s input is tiled at the capacity");
+    const std::vector<LongFormWindow> windows = plan_long_form_windows_asymmetric(
+        6001, plan.center_frames * kSub, plan.left_context_frames * kSub, plan.right_context_frames * kSub);
+    CHECK(windows.size() > 1, "the 60 s input has several windows");
+    for (const LongFormWindow & w : windows) {
+        CHECK(!route_underfills_capacity(unmasked, kSub, w.window_len), "a long-form window fills the capacity");
+    }
+
+    CHECK(!route_underfills_capacity(held(capacity, true), kSub, 160), "a masked encoder is never under-filled");
+    CHECK(!route_underfills_capacity(held(0, false), kSub, 160), "a flexible capacity is never under-filled");
+    CHECK(!route_underfills_capacity(EncoderRoute::ggml(), kSub, 160), "the ggml route is never under-filled");
+}
+
 // A stream window whose last mel frame is zero is a full Core ML call only
 // where both backends give the same encoder output: an EOU model with causal
 // downsampling, and a valid prefix with the same first-stage length as the
@@ -2143,6 +2184,7 @@ int main() {
     case_sortformer_aosc_diarizer_charge();
     case_coreml_verdicts_validated();
     case_eou_full_window();
+    case_underfilled_capacity();
 #if defined(QVAC_COREML_HAVE_GGML)
     case_generated_sidecar();
     case_generated_encoder();

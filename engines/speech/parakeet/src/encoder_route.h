@@ -180,6 +180,22 @@ inline bool route_fits_capacity(const EncoderRoute & route, int n_mel_frames) {
     return capacity <= 0 || n_mel_frames <= capacity;
 }
 
+// Whether an input of `n_mel_frames` leaves much of a fixed-capacity encoder
+// without a valid-frame mask (`masks_mel_padding` false) as zero padding.
+// That encoder pads a shorter input to its capacity, and the padding reaches
+// every valid frame through attention. An input fills the capacity when it
+// covers every whole encoder frame of it (`capacity / subsampling_factor`
+// encoder frames), as each window of the long-form plan does (1496 of 1501
+// mel frames at 15 s): at most part of one encoder frame is padding. A masked
+// encoder, a flexible or unknown capacity and the ggml route are never
+// under-filled.
+inline bool route_underfills_capacity(const EncoderRoute & route, int subsampling_factor, int n_mel_frames) {
+    const EncoderRouteGeometry & g = route.geometry();
+    if (!route.holds() || g.masks_mel_padding || g.fixed_mel_frames <= 0) return false;
+    const int sub = subsampling_factor > 0 ? subsampling_factor : 1;
+    return n_mel_frames < g.fixed_mel_frames / sub * sub;
+}
+
 // One encoder dispatch on a route: Core ML when the route can serve it,
 // otherwise ggml. Only a failed prediction retires the sidecar; a call the
 // handle cannot serve runs this dispatch on ggml and leaves the route usable

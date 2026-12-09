@@ -2637,57 +2637,61 @@ if (PARAKEET_BUILD_TESTS)
         # The CTC 0.6B and Unified RNN-T 0.6B encoders generated from the GGUF
         # alone (the `ctc` and `unified` entries of
         # PARAKEET_TEST_GENERATED_ENCODER_GGUFS), on their fixed-capacity
-        # contract: a short input is zero-padded to the 15 s window, a longer
-        # one is split into 15 s windows that each run on Core ML. The first
-        # gate generates the encoder from an empty cache; the 60 s gate then
-        # tiles jfk.wav to 60 s on that encoder, every window on Core ML with
-        # a token stream close to ggml's single pass. A skip fails each gate:
-        # the encoder must have been generated and active.
-        # - CTC: transcript parity (batch and streaming tokens equal to ggml)
-        #   on jfk.wav; the 60 s similarity floor 0.95 (the M2 measures 1.0).
-        # - Unified RNN-T: exact parity on the padded 11 s clip does not hold
-        #   for this family (the exporter's bundle drops ggml's final period
-        #   as well), so its first gate is the windowed token gate on jfk.wav
-        #   tiled to 16 s, floor 0.95 as for the published sidecar (the M2
-        #   measures 0.981 with both the exporter's and the generated bundle);
-        #   the 60 s floor is 0.90 (both measure 0.937).
-        if (PARAKEET_COREML)
+        # contract: a longer input is split into 15 s windows that each run on
+        # Core ML; a shorter one, which the encoder (no mel_valid_mask) would
+        # zero-pad, runs on ggml in automatic mode. Per family, the first gate
+        # generates the encoder from an empty cache and tiles jfk.wav to 16 s
+        # (two 15 s Core ML windows, tokens close to ggml's single pass, floor
+        # 0.95 as for the published Unified sidecar); the short-input gate then
+        # transcribes abcba.wav from 112 to 126 s, where the padded Unified
+        # encoder returned an empty transcript, and checks the call ran on
+        # ggml with ggml's tokens; the 60 s gate tiles jfk.wav to 60 s, every
+        # window on Core ML. A skip fails each gate: the encoder must have been
+        # generated and active. On the M2, CTC measures 1.0 at 60 s (floor
+        # 0.95); Unified 0.981 at 16 s and 0.937 at 60 s (floor 0.90), as the
+        # exporter's bundle does.
+        if (PARAKEET_COREML AND (_qvp_gen_ctc_gguf OR _qvp_gen_unified_gguf))
+            add_executable(test-coreml-short-input-ggml
+                test/test_coreml_short_input_ggml.cpp)
+            target_link_libraries(test-coreml-short-input-ggml PRIVATE qvac-parakeet)
+            target_include_directories(test-coreml-short-input-ggml PRIVATE include)
+            parakeet_apply_ccache(test-coreml-short-input-ggml)
             set(_qvp_gen_cache_root "${CMAKE_CURRENT_BINARY_DIR}/coreml-generated-encoder-cache")
-            if (_qvp_gen_ctc_gguf)
-                set(_qvp_gen_ctc_cache "${_qvp_gen_cache_root}/ctc")
-                add_test(NAME test-transcribe-coreml-parity-generated-ctc
-                    COMMAND ${CMAKE_COMMAND} "-DEMPTY_DIR=${_qvp_gen_ctc_cache}" "-DEMPTY_ROOT=${_qvp_gen_cache_root}"
+            foreach (_qvp_gen_family ctc unified)
+                set(_qvp_gen_family_gguf "${_qvp_gen_${_qvp_gen_family}_gguf}")
+                if (NOT _qvp_gen_family_gguf)
+                    continue()
+                endif()
+                if (_qvp_gen_family STREQUAL "ctc")
+                    set(_qvp_gen_60s_floor 0.95)
+                else()
+                    set(_qvp_gen_60s_floor 0.90)
+                endif()
+                set(_qvp_gen_family_cache "${_qvp_gen_cache_root}/${_qvp_gen_family}")
+                set(_qvp_gen_first test-parakeet-coreml-long-form-generated-${_qvp_gen_family}-16s)
+                add_test(NAME ${_qvp_gen_first}
+                    COMMAND ${CMAKE_COMMAND} "-DEMPTY_DIR=${_qvp_gen_family_cache}" "-DEMPTY_ROOT=${_qvp_gen_cache_root}"
                             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/run-with-empty-dir.cmake" --
-                            $<TARGET_FILE:test-transcribe-coreml-parity> "${_qvp_gen_ctc_gguf}" "${_qvp_jfk_wav}")
-                set_tests_properties(test-transcribe-coreml-parity-generated-ctc PROPERTIES
-                    LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
-                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_ctc_cache}")
-                add_test(NAME test-parakeet-coreml-long-form-generated-ctc
-                    COMMAND test-rnnt-coreml-long-form "${_qvp_gen_ctc_gguf}" "${_qvp_jfk_wav}"
-                            1501 60 0.95 windowed-coreml)
-                set_tests_properties(test-parakeet-coreml-long-form-generated-ctc PROPERTIES
-                    LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
-                    DEPENDS test-transcribe-coreml-parity-generated-ctc
-                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_ctc_cache}")
-            endif()
-            if (_qvp_gen_unified_gguf)
-                set(_qvp_gen_unified_cache "${_qvp_gen_cache_root}/unified")
-                add_test(NAME test-parakeet-coreml-long-form-generated-unified-16s
-                    COMMAND ${CMAKE_COMMAND} "-DEMPTY_DIR=${_qvp_gen_unified_cache}" "-DEMPTY_ROOT=${_qvp_gen_cache_root}"
-                            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/run-with-empty-dir.cmake" --
-                            $<TARGET_FILE:test-rnnt-coreml-long-form> "${_qvp_gen_unified_gguf}" "${_qvp_jfk_wav}"
+                            $<TARGET_FILE:test-rnnt-coreml-long-form> "${_qvp_gen_family_gguf}" "${_qvp_jfk_wav}"
                             1501 16 0.95 windowed-coreml)
-                set_tests_properties(test-parakeet-coreml-long-form-generated-unified-16s PROPERTIES
+                set_tests_properties(${_qvp_gen_first} PROPERTIES
                     LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
-                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_unified_cache}")
-                add_test(NAME test-parakeet-coreml-long-form-generated-unified
-                    COMMAND test-rnnt-coreml-long-form "${_qvp_gen_unified_gguf}" "${_qvp_jfk_wav}"
-                            1501 60 0.90 windowed-coreml)
-                set_tests_properties(test-parakeet-coreml-long-form-generated-unified PROPERTIES
+                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
+                add_test(NAME test-parakeet-coreml-short-input-generated-${_qvp_gen_family}
+                    COMMAND test-coreml-short-input-ggml "${_qvp_gen_family_gguf}"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/test/samples/abcba.wav" 112 14)
+                set_tests_properties(test-parakeet-coreml-short-input-generated-${_qvp_gen_family} PROPERTIES
                     LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
-                    DEPENDS test-parakeet-coreml-long-form-generated-unified-16s
-                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_unified_cache}")
-            endif()
+                    DEPENDS ${_qvp_gen_first}
+                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
+                add_test(NAME test-parakeet-coreml-long-form-generated-${_qvp_gen_family}
+                    COMMAND test-rnnt-coreml-long-form "${_qvp_gen_family_gguf}" "${_qvp_jfk_wav}"
+                            1501 60 ${_qvp_gen_60s_floor} windowed-coreml)
+                set_tests_properties(test-parakeet-coreml-long-form-generated-${_qvp_gen_family} PROPERTIES
+                    LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
+                    DEPENDS ${_qvp_gen_first}
+                    ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
+            endforeach()
         endif()
 
         add_executable(test-diarize-coreml-short-parity

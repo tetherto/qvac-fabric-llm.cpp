@@ -829,12 +829,17 @@ made from the TDT template's exporter arguments, `--n-mel-frames 1501
 --precision fp16 --palettize-bits 6 --palettize-group-size 16`, on each
 family's GGUF:
 
-- the capacity is 15 s (1501 mel frames). The CTC and RNN-T exports take no
-  `mel_valid_mask`: as with an exporter bundle of those families (see
-  [Core ML family routing](#core-ml-family-routing)), a shorter input is
-  zero-padded and a longer offline input is split into overlapping 15 s
-  windows, each of which runs on the generated encoder. Unified RNN-T's
-  cache-aware streaming stays on ggml;
+- the capacity is 15 s (1501 mel frames). As with an exporter bundle of
+  those families (see [Core ML family routing](#core-ml-family-routing)), a
+  longer offline input is split into overlapping 15 s windows, each of which
+  runs on the generated encoder; every window covers the capacity's 187 whole
+  encoder frames (1496 of its 1501 mel frames). The CTC and RNN-T exports take
+  no `mel_valid_mask`, so a shorter input would be zero-padded, which changes
+  some transcripts (see the accuracy below). Under `use = automatic` an input
+  shorter than 1496 mel frames runs on ggml instead, so generating these
+  encoders never changes a short transcript; `use = require` runs it on the
+  generated encoder, zero-padded, and a bundle beside the GGUF keeps its
+  padded calls. Unified RNN-T's cache-aware streaming stays on ggml;
 - the weights are written as for the TDT template: 6-bit grouped-channel
   palettization with the same k-means, and each layer's relative positional
   projection computed by the recipe. Both graphs x-scale their input and add
@@ -858,8 +863,9 @@ when other work loads the CPU) before the compile; each bundle takes about
 Neural Engine under `cpu_and_ane` and `all`, as the exporter's 6-bit bundles
 do.
 
-Accuracy on the M2, q8_0 GGUFs. The clips are the 34 clips of 14 s used for
-the TDT template (`jfk`, `sample-16k`, `abcba`, `abcdba` and a 60 s English
+Accuracy on the M2, q8_0 GGUFs, with each clip zero-padded on the encoder
+(`use = require`; under `use = automatic` these clips run on ggml). The clips
+are the 34 clips of 14 s used for the TDT template (`jfk`, `sample-16k`, `abcba`, `abcdba` and a 60 s English
 recording). The whole files are `diarization-sample-16k` (27 s), the 60 s
 recording, `abcba` (161 s) and `abcdba` (191 s), each transcribed whole with
 the Core ML encoder on 15 s windows against ggml's single pass. Word
@@ -910,13 +916,13 @@ clean-start growth on the M2 and the M4 Max, until a clean-start run measures
 these templates.
 
 The CI macOS runner runs both schedules on every change and fails when a
-measurement times 1.25 exceeds a constant. In CI the generated CTC encoder
-runs `test-transcribe-coreml-parity` on `jfk.wav` and the 60 s long-form
-token gate (at least 0.95). The generated Unified encoder runs the long-form
-token gate on `jfk.wav` tiled to 16 s (two windows, at least 0.95) and to
-60 s (at least 0.90); exact `jfk.wav` parity does not hold for Unified even
-with the exporter's bundle, which drops the final period. Both templates run
-their real-weights gates.
+measurement times 1.25 exceeds a constant. In CI each generated encoder runs
+the long-form token gate on `jfk.wav` tiled to 16 s (two windows, at least
+0.95) and to 60 s (at least 0.95 for CTC, 0.90 for Unified), and
+`test-coreml-short-input-ggml` on `abcba.wav` from 112 to 126 s, the clip the
+padded Unified encoder emptied: the call must run on ggml with ggml's tokens
+while the generated encoder is active. Both templates run their real-weights
+gates.
 
 ## Neural Engine fixed-window encoder and TDT decoder sidecars
 
