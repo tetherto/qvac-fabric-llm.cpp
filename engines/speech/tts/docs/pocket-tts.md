@@ -567,7 +567,7 @@ sampled a phase fails. Each constant is 1.25 times the largest value over
 every run on every validated host (`template.json` `memory`), rounded up to
 8 MiB, so a run that sets a new maximum fails until the constants are
 recomputed. Validated on an Apple M2 (macOS 27.2.1, 27 runs) and the CI
-runners' Apple M4 Max (macOS 26.7.2, 126 runs),
+runners' Apple M4 Max (macOS 26.7.2, 129 runs),
 MiB:
 
 | Phase | M2 | M4 Max | Charged |
@@ -578,7 +578,7 @@ MiB:
 | Mimi load + warm-up (`cpu_and_ane`) | 0.8–49.9 | 1.1–53.8 | 72 |
 | steady, both running | 48.0–103.3 | 213.9–458.5 | 579.6 (both resident parts, with the step's `workspace_bytes` 366.7) |
 | whole run | 139.8–152.2 | 302.8–497.3 | envelope 1147.6 |
-| ANECompilerService while Mimi loads (absolute) | 83.3–400.2 | 41.2–1227.0 | reserve 1536 |
+| ANECompilerService while Mimi loads (absolute) | 83.3–400.2 | 41.2–1709.9 | reserve 2144 |
 
 On the M4 Max the step on `cpu_and_gpu` holds GPU working memory the M2 does
 not, so every device is charged that larger footprint (the envelope is the
@@ -590,7 +590,7 @@ absolute size includes whatever else compiled for the Neural Engine on the
 same Mac (6 M4 Max runs found the service clean, and it grew at most
 51.5 MiB in them; on the CI runners the size before Mimi's load otherwise
 ranged from 42.0 to 637.0 MiB depending on the jobs before it, and its growth
-while Mimi loaded was 0.3–460.9 on the M4 Max and 19.8–41.6 on the M2), so
+while Mimi loaded was 0.3–1150.2 on the M4 Max and 19.8–41.6 on the M2), so
 the reserve is conservative; it only gates when a cold Neural
 Engine load may start, and is not part of fit. The CI macOS runner runs the
 schedule three times on every pull request (`tts-ci.yml`).
