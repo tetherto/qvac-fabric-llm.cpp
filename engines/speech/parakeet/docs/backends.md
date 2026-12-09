@@ -783,9 +783,11 @@ of the examples above with a `mel_valid_mask` input:
   bf16; norms and biases f32;
 - the match records the reference geometry and its offline settings: no
   x-scaling, full-context attention, non-causal downsampling and a non-causal
-  convolution (`conv_context_size` `None`). A causal TDT checkpoint gets
-  `no_template`, since the engine runs a causal encoder on ggml only and a
-  generated bundle would never serve it. As for the EOU template, the layers
+  convolution (`conv_context_size` `None` or `default`: the converter writes
+  `None` for a null value in the NeMo config and `default` when the config
+  has none, and the engine treats both as non-causal). A causal TDT
+  checkpoint gets `no_template`, since the engine runs a causal encoder on
+  ggml only and a generated bundle would never serve it. As for the EOU template, the layers
   have no linear or convolution biases, so a GGUF holding one of the optional
   biases the ggml encoder adds (`ff1`/`ff2` linear, `attn.q`/`k`/`v`/`qkv`/`out`,
   `conv.pw1`/`dw`/`pw2`) gets `no_template` (`match.absent_tensors`) and keeps
