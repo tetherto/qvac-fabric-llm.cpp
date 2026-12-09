@@ -378,7 +378,10 @@ the exporter's bundle in 1 of 976 words; the generated Unified encoder gives
 no text on one clip where the exporter's bundle gives 29 words, and the same
 text on the other 33 (the RNN-T decode of that zero-padded window is fragile
 for both bundles). The CTC template records the English 1025-token
-vocabulary, so IndicConformer keeps its encoder on ggml. See
+vocabulary, so IndicConformer keeps its encoder on ggml. Their memory
+envelopes are validated for `cpu_and_ane` on an M2: 664 MiB (CTC) and 665 MiB
+(Unified), the palettized weights as resident plus a 224 MiB preparation
+allowance (the settled footprint did not grow). See
 [docs/backends.md](docs/backends.md#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized).
 
 The EOU encoder template's capacity is the window of a default EOU stream
