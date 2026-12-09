@@ -145,6 +145,15 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
 
     buf_compute_meta.resize(max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false));
 
+    // before the warmup, which reserves the graph with the sidecar's operations
+    if (!params.coreml_ffn_cache.empty() && model.modality == MTMD_MODALITY_VISION) {
+        std::string error;
+        coreml_ffn.reset(mtmd_coreml_ffn_load(model, backends.backend, params.mmproj_path, params.coreml_ffn_cache, error));
+        if (!coreml_ffn) {
+            LOG_WRN("%s: Core ML FFN could not be enabled: %s; using Metal\n", __func__, error.c_str());
+        }
+    }
+
     auto batch = get_dummy_batch();
     if (model.modality != MTMD_MODALITY_GEN_AUDIO) {
         // check batching support
@@ -2546,6 +2555,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    // a failed Core ML prediction fails this encode only; the next one uses the sidecar again
+    if (!mtmd_coreml_ffn_check(coreml_ffn.get())) {
+        status = GGML_STATUS_FAILED;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
