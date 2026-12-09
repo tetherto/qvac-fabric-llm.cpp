@@ -2121,8 +2121,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 if (!dp.drafting) {
                     continue;
                 }
-                const bool tree = !(params.probabilistic && dp.result_q) && dp.result_parents;
-                n_need = std::max(n_need, tree || dp.n_max <= 0 ? params.n_max : std::min(params.n_max, dp.n_max));
+                // a tree grows from the lattice of its block: the caller sizes it with n_max too (the depth it keeps)
+                n_need = std::max(n_need, dp.n_max <= 0 ? params.n_max : std::min(params.n_max, dp.n_max));
             }
             n_draft = std::max(1, std::min(n_draft, n_need));
         }
