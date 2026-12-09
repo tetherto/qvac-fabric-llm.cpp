@@ -1682,16 +1682,17 @@ class training_host final : public qvac_training_host {
 };
 }  // namespace
 
-int qvac_fabric_server_finetune(qvac_fabric_server *        server,
-                                uint64_t                    id,
-                                const char *                payload,
-                                size_t                      size,
-                                qvac_fabric_server_token_cb callback,
-                                void *                      user,
-                                char *                      error,
-                                size_t                      error_size) {
+int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
+                                   uint64_t                    id,
+                                   const char *                payload,
+                                   size_t                      size,
+                                   qvac_fabric_server_token_cb callback,
+                                   qvac_fabric_server_token_cb terminal_callback,
+                                   void *                      user,
+                                   char *                      error,
+                                   size_t                      error_size) {
     const auto status = guarded(error, error_size, [&] {
-        if (!server || !callback) {
+        if (!server || !callback || !terminal_callback) {
             throw std::invalid_argument("invalid finetune arguments");
         }
         std::unique_lock<std::shared_mutex>        exclusive(server->engine_mutex);
@@ -1780,7 +1781,7 @@ int qvac_fabric_server_finetune(qvac_fabric_server *        server,
                 { "epochs_completed", stats.epochsCompleted } } }
         };
         const auto event = terminal.dump();
-        callback(event.data(), event.size(), user);
+        terminal_callback(event.data(), event.size(), user);
     });
     if (server) {
         std::lock_guard<std::mutex> lock(server->mutex);
@@ -1789,4 +1790,15 @@ int qvac_fabric_server_finetune(qvac_fabric_server *        server,
         server->pause_options.erase(id);
     }
     return status;
+}
+
+int qvac_fabric_server_finetune(qvac_fabric_server *        server,
+                                uint64_t                    id,
+                                const char *                payload,
+                                size_t                      size,
+                                qvac_fabric_server_token_cb callback,
+                                void *                      user,
+                                char *                      error,
+                                size_t                      error_size) {
+    return qvac_fabric_server_finetune_ex(server, id, payload, size, callback, callback, user, error, error_size);
 }

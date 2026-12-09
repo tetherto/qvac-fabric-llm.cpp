@@ -54,6 +54,12 @@ caches, releases the inference context, owns the training context and restores
 the inference service before returning. Callers must still enforce exclusive
 job admission so another request cannot enter while training is queued.
 
+Use `qvac_fabric_server_finetune_ex` to stream progress and collect the terminal
+result separately. Return the collected result through the host scheduler after
+the native call finishes, so completion reaches JS after the exclusive job slot
+is released. The original `finetune` entry point retains its combined callback
+for compatibility; a terminal callback does not itself release a host job.
+
 Validation is in progress. Cache-file interoperability, extended checkpoint and
 RAM policies, GPU performance, all platform builds and a cooperative Wasm driver
 remain production cutover gates. Passing the small C conformance test alone is
