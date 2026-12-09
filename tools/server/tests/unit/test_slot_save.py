@@ -677,16 +677,17 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
 
 
 # checkpoint appendix: magic(4) version(4) count(4), then per checkpoint
-# n_tokens(8) pos_min(4) pos_max(4) and three blobs (target, draft, speculative), each size(8) + data
+# v2 adds flags(4) before n_tokens(8) pos_min(4) pos_max(4); three blobs
+# (target, draft, speculative) follow, each size(8) + data.
 def parse_ckpt_appendix(data):
-    off = data.find(struct.pack("<II", 0x504b4353, 1))
+    off = data.find(struct.pack("<II", 0x504b4353, 2))
     assert off > 0
     count = struct.unpack_from("<I", data, off + 8)[0]
     ckpts = []
     pos = off + 12
     for _ in range(count):
         start = pos
-        pos += 16
+        pos += 20
         blobs = []
         for _ in range(3):
             n = struct.unpack_from("<Q", data, pos)[0]
@@ -742,7 +743,7 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
 
     if damage == "oversized_blob":
         # the first target blob declares a size that cannot be allocated, it must be rejected before allocating
-        data = data[:ckpts[0][0] + 16] + struct.pack("<Q", 1 << 62)
+        data = data[:ckpts[0][2] - 8] + struct.pack("<Q", 1 << 62)
     elif damage == "empty_target":
         # the target blobs are removed and their size set to 0, a valid save never writes an empty target state
         for start, end, tgt in reversed(ckpts):
