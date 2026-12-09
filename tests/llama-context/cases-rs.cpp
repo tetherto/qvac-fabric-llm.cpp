@@ -221,22 +221,21 @@ struct case_rollback : ctx_test {
         return "a rolled-back recurrent state restores into fresh and dirty contexts with identical replay";
     }
 
-    case_result run(model_run & mr) const override {
+    // one rollback pass with these K/V types and flash attention (COUNT / AUTO = from params): the replays of the
+    // restored contexts match the source's within nmse_eps. With reload_rs the source first reloads its own
+    // recurrent state from a recurrent-only checkpoint and keeps its live K/V
+    case_result run_pass(model_run & mr, const char * label, ggml_type type_kv, llama_flash_attn_type fa,
+                         float nmse_eps, bool reload_rs) const {
         const llama_vocab * vocab   = llama_model_get_vocab(mr.model);
         const int           n_vocab = llama_vocab_n_tokens(vocab);
 
-        // the deferred gdn commit restores the state only to rounding (see nmse_eps below); F16 K/V, in the cache or
-        // the flash attention cast, can round one element differently and lift the logits nmse to 1e-12 - 1e-8
-        const bool gdn_deferred = gdn_deferred_requested(mr.model);
         const auto make_rs_ctx = [&]() {
             ctx_opts opts;
             opts.n_seq_max = 1;
             opts.n_rs_seq  = 8;
-            if (gdn_deferred) {
-                opts.type_k = GGML_TYPE_F32;
-                opts.type_v = GGML_TYPE_F32;
-                opts.fa     = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-            }
+            opts.type_k    = type_kv;
+            opts.type_v    = type_kv;
+            opts.fa        = fa;
             return mr.ctx(opts);
         };
 
@@ -287,10 +286,12 @@ struct case_rollback : ctx_test {
         ckpt.update_tgt(ctx_src.get(), 0, 0);
         ckpt.load_tgt(ctx_dst.get(), 0, 0);
 
-        // exact match - the same context configuration replaying the same tokens.
-        // the deferred gdn commit saves the state through a host replay that sums in another order
-        // than the op, so the restored state matches the source only to rounding
-        const float nmse_eps = gdn_deferred ? 1e-10f : 0.0f;
+        if (reload_rs) {
+            common_prompt_checkpoint ckpt_rs;
+            ckpt_rs.update_tgt(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            CTX_REQUIRE(ckpt_rs.load_tgt(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY),
+                    std::string(label) + ": the source failed to reload its recurrent state");
+        }
 
         std::vector<std::vector<float>> logits_src_replay(n_rollback);
         for (uint32_t i = 0; i < n_rollback; ++i) {
@@ -312,11 +313,12 @@ struct case_rollback : ctx_test {
 
             const logits_diff diff = compare_logits(logits_src, logits_dst, n_vocab);
             if (!(diff.nmse() <= nmse_eps)) {
-                TLOG_ERR("%s: replay position %d: max diff %.9e, nmse %.9e, first index %lld, non-finite %zu\n",
-                         __func__, pos, (double) diff.diff_max, diff.nmse(), (long long) diff.i_first, diff.n_nan);
+                TLOG_ERR("%s: %s: replay position %d: max diff %.9e, nmse %.9e, first index %lld, non-finite %zu\n",
+                         __func__, label, pos, (double) diff.diff_max, diff.nmse(), (long long) diff.i_first, diff.n_nan);
             }
             CTX_REQUIRE(diff.nmse() <= nmse_eps,
-                    "replay logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
+                    std::string(label) + ": replay logits mismatch at position " + std::to_string(pos) +
+                    ", nmse " + std::to_string(diff.nmse()));
         }
 
         // the replay ran in single-token ubatches, which hold no snapshot that deep
@@ -365,16 +367,43 @@ struct case_rollback : ctx_test {
 
             const logits_diff diff = compare_logits(logits_src_replay[i].data(), logits_dirty, n_vocab);
             if (!(diff.nmse() <= nmse_eps)) {
-                TLOG_ERR("%s: dirty replay position %d: max diff %.9e, nmse %.9e, first index %lld, non-finite %zu\n",
-                         __func__, pos, (double) diff.diff_max, diff.nmse(), (long long) diff.i_first, diff.n_nan);
+                TLOG_ERR("%s: %s: dirty replay position %d: max diff %.9e, nmse %.9e, first index %lld, non-finite %zu\n",
+                         __func__, label, pos, (double) diff.diff_max, diff.nmse(), (long long) diff.i_first, diff.n_nan);
             }
             CTX_REQUIRE(diff.nmse() <= nmse_eps,
-                    "dirty-ctx logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
+                    std::string(label) + ": dirty-ctx logits mismatch at position " + std::to_string(pos) +
+                    ", nmse " + std::to_string(diff.nmse()));
         }
 
-        TLOG_INF("%s: recurrent rollback checkpoint restored successfully\n", __func__);
-
         return case_result::pass();
+    }
+
+    case_result run(model_run & mr) const override {
+        case_result res;
+        if (!gdn_deferred_requested(mr.model)) {
+            // exact match - the same context configuration replaying the same tokens
+            res = run_pass(mr, "params", GGML_TYPE_COUNT, LLAMA_FLASH_ATTN_TYPE_AUTO, 0.0f, false);
+        } else {
+            // the deferred gdn commit saves the recurrent state through a host replay that sums in another order
+            // than the op, so the restored state matches the live one only to F32 rounding. With F32 K/V and flash
+            // attention off that keeps the replay logits within 1e-10 of the live source. The save does not depend
+            // on the K/V types or the attention path, so this pass covers it for all of them
+            res = run_pass(mr, "F32 K/V, flash attention off", GGML_TYPE_F32, LLAMA_FLASH_ATTN_TYPE_DISABLED, 1e-10f, false);
+
+            // with F16 K/V, in the cache or the flash attention cast, that rounding can move a replayed element to the
+            // neighbouring F16 value, and the logits nmse to 1e-8 and above, so no bound tells it from a broken restore.
+            // In the K/V types and flash attention of the params the source reloads its own recurrent state instead:
+            // source, fresh and dirty context then hold the same recurrent bytes and must replay exactly alike
+            if (res.status == test_status::PASS) {
+                res = run_pass(mr, "params K/V and flash attention", GGML_TYPE_COUNT, LLAMA_FLASH_ATTN_TYPE_AUTO, 0.0f, true);
+            }
+        }
+
+        if (res.status == test_status::PASS) {
+            TLOG_INF("%s: recurrent rollback checkpoint restored successfully\n", __func__);
+        }
+
+        return res;
     }
 };
 
