@@ -7,11 +7,20 @@
 #include "../ggml/src/ggml-impl.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cinttypes>
 #include <climits>
 #include <cstdarg>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 struct llama_logger_state {
     ggml_log_callback log_callback = llama_log_callback_default;
@@ -20,21 +29,200 @@ struct llama_logger_state {
 
 static llama_logger_state g_logger_state;
 
+// the pages of a lazy tensor that need no prefetch hint: one bit a page, set once mincore found the page resident or once
+// llama_prefetch_rows hinted it
+// a gather of a few rows of a large mmap'd table costs one madvise per row, ~0.9 us each on an M5 Ultra. qwen4exp's 11.5 GB
+// PLE n-gram table: 0.45 ms a step at 8 requests, nearly all of it on pages that are resident.
+// llama_prefetch_rows_init checks the whole tensor once (~0.2 us a page on macOS, 0.15 s for that table) and maps the
+// resident pages into the process, then a cursor checks a few words again on each call, the whole tensor every
+// LLAMA_PREFETCH_RECHECK_US, so an evicted page is hinted again. The hint never changes what is read
+static constexpr int64_t LLAMA_PREFETCH_RECHECK_US = 600ll*1000*1000;
+
+struct llama_prefetch_pages {
+    std::vector<uint64_t> bits;
+    uintptr_t first  = 0; // the first page of the tensor
+    size_t    npage  = 0;
+    size_t    cursor = 0; // the next word to check
+    int64_t   t_last = 0; // the time the cursor has caught up to
+};
+
+static std::mutex g_prefetch_mtx;
+static std::unordered_map<const ggml_tensor *, llama_prefetch_pages> g_prefetch_pages;
+
+static size_t llama_page_size() {
+#if defined(__linux__) || defined(__APPLE__)
+    static const size_t page = (size_t) std::max<long>(1, sysconf(_SC_PAGESIZE));
+#else
+    static const size_t page = 4096;
+#endif
+    return page;
+}
+
+// set the bits of words [w0, w1) from the residency of their pages
+static void llama_prefetch_check(llama_prefetch_pages & st, size_t w0, size_t w1) {
+    std::fill(st.bits.begin() + w0, st.bits.begin() + w1, 0);
+#if defined(__linux__) || defined(__APPLE__)
+#if defined(__APPLE__)
+    using mincore_vec_t = char;
+#else
+    using mincore_vec_t = unsigned char;
+#endif
+    const size_t page = llama_page_size();
+    const size_t p0   = w0*64;
+    const size_t p1   = std::min(w1*64, st.npage);
+    if (p0 >= p1) {
+        return;
+    }
+    std::vector<mincore_vec_t> vec(p1 - p0);
+    if (mincore((void *) ((st.first + p0)*page), (p1 - p0)*page, vec.data()) != 0) {
+        return; // unknown: the pages are hinted on their next use
+    }
+    for (size_t p = p0; p < p1; ++p) {
+        st.bits[p/64] |= (uint64_t) (vec[p - p0] & 1) << (p%64);
+    }
+#endif
+}
+
+static llama_prefetch_pages & llama_prefetch_pages_of(const ggml_tensor * tensor, bool reset) {
+    const size_t page  = llama_page_size();
+    const auto   first = (uintptr_t) tensor->data / page;
+    const size_t npage = ((uintptr_t) tensor->data + ggml_nbytes(tensor) + page - 1)/page - first;
+
+    auto & st = g_prefetch_pages[tensor];
+    if (reset || st.first != first || st.npage != npage) {
+        st.bits.assign((npage + 63)/64, 0);
+        st.first  = first;
+        st.npage  = npage;
+        st.cursor = 0;
+        st.t_last = ggml_time_us();
+        llama_prefetch_check(st, 0, st.bits.size());
+    }
+    return st;
+}
+
+// map the resident pages of the tensor into this process
+// the first touch of a resident page in a fresh mapping is a soft fault, ~2.6 us on an M5 Ultra: the gathers of the first
+// minutes would take one for nearly every row instead of the hint, which maps the page too. madvise over a range maps its
+// resident pages at ~0.45 us a page (0.23 us on 4 threads) and reads the others ahead, so it covers runs of resident pages
+// only. Linux maps with MADV_POPULATE_READ, where it exists
+static void llama_prefetch_map_resident(const llama_prefetch_pages & st) {
+#if defined(__APPLE__) || (defined(__linux__) && defined(MADV_POPULATE_READ))
+#if defined(__APPLE__)
+    const int advice = MADV_WILLNEED;
+#else
+    const int advice = MADV_POPULATE_READ;
+#endif
+    const size_t page = llama_page_size();
+
+    // runs of resident pages, up to 1024 pages (16 MiB with 16 KiB pages) each
+    std::vector<std::pair<size_t, size_t>> runs;
+    for (size_t p = 0; p < st.npage;) {
+        if (st.bits[p/64] == 0 && p%64 == 0) {
+            p += 64;
+            continue;
+        }
+        if (!(st.bits[p/64] >> (p%64) & 1)) {
+            ++p;
+            continue;
+        }
+        size_t q = p;
+        while (q < st.npage && q - p < 1024 && (st.bits[q/64] >> (q%64) & 1)) {
+            ++q;
+        }
+        runs.emplace_back(p, q - p);
+        p = q;
+    }
+
+    const size_t n_threads = std::min<size_t>(4, (runs.size() + 15)/16);
+    auto work = [&](size_t t) {
+        for (size_t i = t; i < runs.size(); i += n_threads) {
+            madvise((void *) ((st.first + runs[i].first)*page), runs[i].second*page, advice);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t t = 1; t < n_threads; ++t) {
+        threads.emplace_back(work, t);
+    }
+    if (n_threads > 0) {
+        work(0);
+    }
+    for (auto & th : threads) {
+        th.join();
+    }
+#else
+    GGML_UNUSED(st);
+#endif
+}
+
+static bool llama_prefetch_usable(const ggml_tensor * tensor) {
+    return tensor && tensor->data && tensor->buffer && ggml_backend_buffer_is_host(tensor->buffer) && ggml_is_matrix(tensor);
+}
+
+void llama_prefetch_rows_init(const ggml_tensor * tensor) {
+    if (!llama_prefetch_usable(tensor)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_prefetch_mtx);
+
+    const int64_t t0 = ggml_time_us();
+    const auto  & st = llama_prefetch_pages_of(tensor, true);
+    const int64_t t1 = ggml_time_us();
+
+    llama_prefetch_map_resident(st);
+
+    size_t n_resident = 0;
+    for (const uint64_t w : st.bits) {
+        n_resident += std::bitset<64>(w).count();
+    }
+    LLAMA_LOG_INFO("%s: %zu of %zu pages of '%s' resident (checked in %.1f ms, mapped in %.1f ms)\n", __func__, n_resident, st.npage,
+            tensor->name, (t1 - t0)/1000.0, (ggml_time_us() - t1)/1000.0);
+}
+
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
-    if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
+    if (n_rows == 0 || !llama_prefetch_usable(tensor)) {
         return;
     }
 
-    GGML_ASSERT(ggml_is_matrix(tensor));
-
     const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
     const auto * base = (const char *) tensor->data;
+    const size_t page = llama_page_size();
 
     std::vector<llama_memory_range> mr;
     mr.reserve(n_rows);
-    for (size_t i = 0; i < n_rows; ++i) {
-        GGML_ASSERT(rows[i] >= 0 && rows[i] < tensor->ne[1]);
-        mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
+    {
+        std::lock_guard<std::mutex> lock(g_prefetch_mtx);
+
+        auto & st = llama_prefetch_pages_of(tensor, false);
+
+        // check again the words due since t_last
+        const int64_t n_words = (int64_t) st.bits.size();
+        const int64_t t_now   = ggml_time_us();
+        const int64_t n_due   = std::min(t_now - st.t_last, LLAMA_PREFETCH_RECHECK_US) * n_words / LLAMA_PREFETCH_RECHECK_US;
+        if (n_due > 0) {
+            const size_t w0 = st.cursor;
+            const size_t w1 = std::min<size_t>(w0 + n_due, n_words);
+            llama_prefetch_check(st, w0, w1);
+            if ((int64_t) (w1 - w0) < n_due) {
+                llama_prefetch_check(st, 0, n_due - (w1 - w0));
+            }
+            st.cursor = (w0 + n_due) % n_words;
+            st.t_last = n_due == n_words ? t_now : st.t_last + n_due * LLAMA_PREFETCH_RECHECK_US / n_words;
+        }
+
+        for (size_t i = 0; i < n_rows; ++i) {
+            GGML_ASSERT(rows[i] >= 0 && rows[i] < tensor->ne[1]);
+            const char * addr = base + (size_t) rows[i] * tensor->nb[1];
+            const size_t p0 = (uintptr_t) addr/page - st.first;
+            const size_t p1 = ((uintptr_t) addr + row_bytes - 1)/page - st.first;
+            bool known = true;
+            for (size_t p = p0; p <= p1; ++p) {
+                known = known && (st.bits[p/64] >> (p%64) & 1);
+                st.bits[p/64] |= (uint64_t) 1 << (p%64);
+            }
+            if (!known) {
+                mr.push_back({ addr, row_bytes });
+            }
+        }
     }
 
     llama_prefetch(std::move(mr));
