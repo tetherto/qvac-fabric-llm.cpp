@@ -355,15 +355,16 @@ A full fp16 0.6B or 1.1B encoder does not place on the Neural Engine, so the
 `export-encoder-coreml.py --palettize-bits 6` does: the generator clusters
 each group of 16 output channels with the same k-means as coremltools, so the
 bundle has the exporter's weights (or, for the small convolution groups
-coremltools clusters with scikit-learn, weights that reconstruct the GGUF's no
-worse). The TDT template's capacity is 15 s (1501 mel frames; longer inputs
-stay on ggml), its default units are `cpu_and_ane`, where the M2 places 1439
-of its 1449 operations on the Neural Engine and 10 on the CPU, and the
-k-means makes its generation take about 7 minutes on an M2 before the
-compile. Its memory envelope is validated for `cpu_and_ane` on an M2 and on
-the M4 Max CI runners: 720 MiB, the 440 MiB palettized weights as resident
-plus a 280 MiB preparation allowance (the settled footprint grew by at most
-43 MiB). See
+coremltools clusters with scikit-learn, the fp16 centroids with the least
+reconstruction error, never more than the exporter's). The TDT template's
+capacity is 15 s (1501 mel frames; longer inputs stay on ggml), its default
+units are `cpu_and_ane`, where the M2 places 1439 of its 1449 operations on
+the Neural Engine and 10 on the CPU, and the k-means makes its generation
+take about 7 minutes on an M2 before the compile. Its memory envelope is
+validated for `cpu_and_ane` on an M2 and on the M4 Max CI runners: 720 MiB,
+the 440 MiB palettized weights as resident (the schema's convention, not a
+measurement: the settled footprint grew by at most 43 MiB) plus a 280 MiB
+preparation allowance. See
 [docs/backends.md](docs/backends.md#tdt-06b-v3-encoder-6-bit-palettized).
 
 The CTC 0.6B and Unified RNN-T 0.6B templates have the same 15 s capacity and

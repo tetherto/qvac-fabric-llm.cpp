@@ -6,15 +6,27 @@
 #include "generator_test_util.h"
 
 #include "digest.h"
+#include "failed.h"
 #include "palettize.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
 
 #include <sys/wait.h>
+
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
 
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "ggml.h"
@@ -551,6 +563,112 @@ double brute_sse(const std::vector<double> & v, const std::vector<double> & w, s
     return best;
 }
 
+// The least sum w (c - v)^2 of any split of `v` into k contiguous clusters,
+// each cluster's c the best fp16 value (one of the fp16 neighbours of its mean).
+double brute_fp16_sse(const std::vector<double> & v, const std::vector<double> & w, size_t k) {
+    const size_t n = v.size();
+    double best = INFINITY;
+    for (uint32_t mask = 0; mask < (1u << (n - 1)); ++mask) {
+        if (static_cast<size_t>(__builtin_popcount(mask)) != k - 1) continue;
+        double total = 0.0;
+        size_t start = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i == n - 1 || (mask >> i) & 1u) {
+                double sw = 0, sx = 0;
+                for (size_t j = start; j <= i; ++j) sw += w[j], sx += w[j] * v[j];
+                const uint16_t near = recipe::f32_to_f16(static_cast<float>(sx / sw));
+                double least = INFINITY;
+                for (int step = -2; step <= 2; ++step) {
+                    // Neighbouring codes of the same sign (no -0 / +0 crossing needed here).
+                    const int code = static_cast<int>(near) + step;
+                    if (code < 0 || code > 0xffff || (code & 0x7c00) == 0x7c00) continue;
+                    if ((code ^ near) & 0x8000) continue;
+                    const double c = recipe::f16_to_f32(static_cast<uint16_t>(code));
+                    double e = 0.0;
+                    for (size_t j = start; j <= i; ++j) e += w[j] * (v[j] - c) * (v[j] - c);
+                    least = std::min(least, e);
+                }
+                total += least;
+                start = i + 1;
+            }
+        }
+        best = std::min(best, total);
+    }
+    return best;
+}
+
+// The weighted reconstruction error of values `v` through a cluster per value and an fp16 LUT.
+double lut_sse(const std::vector<double> & v, const std::vector<double> & w, const std::vector<uint32_t> & cl,
+               const std::vector<uint16_t> & lut) {
+    double e = 0.0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const double d = static_cast<double>(recipe::f16_to_f32(lut[cl[i]])) - v[i];
+        e += w[i] * d * d;
+    }
+    return e;
+}
+
+void case_op_lut_small_groups() {
+    // fp16_kmeans: the least error of any fp16 LUT on random mixed-magnitude
+    // fp16 inputs (the brute-force minimum), never above kmeans1d's centroids
+    // rounded to fp16 (strictly below them: op-lut-mixed-magnitude-group).
+    {
+        uint64_t x = 777;
+        auto next = [&] {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            return x >> 33;
+        };
+        int off = 0, kmeans_better = 0;
+        for (int trial = 0; trial < 400; ++trial) {
+            std::vector<uint16_t> codes;
+            const size_t want = 2 + next() % 11;
+            while (codes.size() < want) {
+                // Mantissa in [1, 2), exponent -12 .. 4, either sign: magnitudes from 2^-12 to 32.
+                const double mag = std::ldexp(1.0 + static_cast<double>(next() % 1024) / 1024.0,
+                                              static_cast<int>(next() % 17) - 12);
+                const uint16_t h = recipe::f32_to_f16(static_cast<float>(next() % 2 ? -mag : mag));
+                if (std::find(codes.begin(), codes.end(), h) == codes.end()) codes.push_back(h);
+            }
+            std::sort(codes.begin(), codes.end(),
+                      [](uint16_t a, uint16_t b) { return recipe::f16_to_f32(a) < recipe::f16_to_f32(b); });
+            const size_t n = codes.size(), k = 1 + next() % std::min<size_t>(n, 5);
+            std::vector<double> v, w;
+            for (uint16_t h : codes) {
+                v.push_back(recipe::f16_to_f32(h));
+                w.push_back(static_cast<double>(1 + next() % 9));
+            }
+            std::vector<uint32_t> cl(n);
+            std::vector<uint16_t> lut(k);
+            palettize::fp16_kmeans(v.data(), w.data(), n, k, cl.data(), lut.data());
+            bool shape_ok = cl[0] == 0 && cl[n - 1] == k - 1;
+            for (size_t i = 1; i < n; ++i) shape_ok = shape_ok && (cl[i] == cl[i - 1] || cl[i] == cl[i - 1] + 1);
+            for (size_t c = 1; c < k; ++c) {
+                shape_ok = shape_ok && recipe::f16_to_f32(lut[c - 1]) <= recipe::f16_to_f32(lut[c]);
+            }
+            const double ours = lut_sse(v, w, cl, lut), best = brute_fp16_sse(v, w, k);
+            if (!shape_ok || ours > best * (1 + 1e-12) + 1e-300 || ours < best * (1 - 1e-12)) ++off;
+            std::vector<uint32_t> kc(n);
+            std::vector<double> ce(k);
+            palettize::kmeans1d(v.data(), w.data(), n, k, kc.data(), ce.data());
+            std::vector<uint16_t> klut(k);
+            for (size_t c = 0; c < k; ++c) klut[c] = recipe::f32_to_f16(static_cast<float>(ce[c]));
+            if (lut_sse(v, w, kc, klut) < ours * (1 - 1e-12)) ++kmeans_better;
+        }
+        CHECK_MSG(off == 0, std::to_string(off) + " fp16 clusterings off the brute-force optimum");
+        CHECK_MSG(kmeans_better == 0, std::to_string(kmeans_better) + " inputs where kmeans1d's rounded LUT is better");
+    }
+    // Every value its own centroid when the palette has room.
+    {
+        const double v[] = {-3.5, 0.0, 0.125, 7.0};
+        const double w[] = {1, 4, 2, 1};
+        uint32_t cl[4];
+        uint16_t lut[4];
+        palettize::fp16_kmeans(v, w, 4, 4, cl, lut);
+        CHECK(std::vector<uint32_t>(cl, cl + 4) == std::vector<uint32_t>({0, 1, 2, 3}));
+        CHECK(std::vector<uint16_t>(lut, lut + 4) == std::vector<uint16_t>({0xc300, 0x0000, 0x3000, 0x4700}));
+    }
+}
+
 void case_op_lut() {
     // The weighted 1-D k-means against coremltools' kmeans1d (pinned).
     {
@@ -610,8 +728,8 @@ void case_op_lut() {
         g.group = 16;
         g.nbits = 6;
         palettize::Result one, four;
-        CHECK(palettize::run(half.data(), g, 1, one));
-        CHECK(palettize::run(half.data(), g, 4, four));
+        CHECK(palettize::run(half.data(), g, 1, one).ok());
+        CHECK(palettize::run(half.data(), g, 4, four).ok());
         CHECK(one.indices == four.indices && one.lut == four.lut);
         CHECK(one.lut.size() == 2 * 64 && one.indices.size() == w.size());
         const std::string lut = detail::to_hex(detail::sha256(reinterpret_cast<const uint8_t *>(one.lut.data()),
@@ -706,6 +824,345 @@ void case_op_lut() {
     CHECK(v.pass && v.blobs[1].lut_worst_ratio < 0.05);
     v = check(worse, file, &s);
     CHECK(!v.pass && v.blobs[1].lut_worst_ratio > 20.0);
+}
+
+// The group that failed the verify rule on the CTC 0.6B template's twin Q
+// (seed 3, q8_0): encoder.blk.1.conv.dw.weight x bn.scale, channels 336-351,
+// 144 fp16 values of mixed magnitude in one 6-bit group of 16 channels, with
+// coremltools' LUT and indices (scikit-learn's k-means++). kmeans1d's
+// optimum with its centroids rounded to fp16 reconstructs it with 1.00396 x
+// coremltools' error, over the rule's 1 + 2^-10; fp16_kmeans() never exceeds it.
+void case_op_lut_mixed_magnitude_group() {
+    static const uint16_t X[144] = {
+        0x0077, 0x057e, 0x18e5, 0x11e1, 0x9d06, 0x1505, 0x9742, 0x9d2c, 0x1aab, 0xb72e, 0xc19d, 0x4975,
+        0x4c18, 0x483e, 0xc8bf, 0xcc9e, 0xc58d, 0x4743, 0x197a, 0x993d, 0x82c8, 0x9496, 0x0be7, 0x1a88,
+        0x9db6, 0x193e, 0x1e56, 0xc833, 0xc761, 0xc30a, 0x48d0, 0x4045, 0xcade, 0xbad9, 0x4b36, 0x4903,
+        0x9b12, 0x9c30, 0x19d2, 0x97e5, 0x1c4c, 0x1c84, 0x1b7c, 0x1670, 0x1f23, 0x1a3c, 0x9adf, 0x9cb6,
+        0x2057, 0x1c7a, 0xa031, 0x9ca1, 0x1c0d, 0x1921, 0x3aba, 0xba75, 0xa245, 0x3db6, 0x4813, 0xc0bc,
+        0x3f72, 0xc4aa, 0xc6aa, 0x9c00, 0x9732, 0xa1a4, 0x9b2b, 0x0de5, 0x2229, 0x9438, 0x9931, 0x9cda,
+        0x1ade, 0x1da8, 0x9321, 0x1c6c, 0x1ca8, 0x1f11, 0x0b21, 0x9e21, 0x9045, 0x3661, 0x37ee, 0x32aa,
+        0xb9a5, 0x395c, 0xb58b, 0x3866, 0xb46d, 0x38a2, 0x3bcf, 0xb63f, 0x4142, 0xb0bf, 0x3f6a, 0xbb50,
+        0x3994, 0xb81f, 0x3296, 0xb8c3, 0xc116, 0x4032, 0xc01a, 0xc019, 0x34a7, 0x3922, 0xbf79, 0xc140,
+        0x30bb, 0x32e2, 0xba37, 0x2df2, 0xa87a, 0xb014, 0xb4b0, 0x353f, 0xb229, 0x18a5, 0x9465, 0x932b,
+        0xa135, 0x985c, 0x1a08, 0x206c, 0x113d, 0x204a, 0x481c, 0xc6ce, 0x4bb1, 0x49a8, 0xc057, 0xc0d3,
+        0x3723, 0xc7b7, 0x4c1b, 0xc241, 0xbe0e, 0x48ae, 0x288a, 0xc8b2, 0x2d31, 0x44fb, 0xc485, 0xc44a,
+    };
+    static const uint16_t REF_LUT[64] = {
+        0x9c51, 0x4903, 0xc8b2, 0x4c18, 0xc241, 0xcc9e, 0x403c, 0xcade, 0xc761, 0x4743, 0xbb50, 0xc4aa,
+        0x44fb, 0xc01a, 0x3884, 0x4b36, 0x481c, 0x49a8, 0xc833, 0x4bb1, 0xc6aa, 0xb5e5, 0xc58d, 0xc116,
+        0x48ae, 0xbe0e, 0x4142, 0x3bcf, 0x32b6, 0x4975, 0x3db6, 0xc30a, 0x3f6e, 0xc44a, 0xb9a5, 0xc7b7,
+        0x48d0, 0xb229, 0x483e, 0xc19d, 0xc0c8, 0xbf79, 0xb8c3, 0xc485, 0x36c2, 0x395b, 0x2d92, 0xc6ce,
+        0x3aba, 0xb48e, 0xba56, 0xc8bf, 0xc057, 0x34f3, 0xb72e, 0xb06a, 0x30bb, 0x4813, 0xc140, 0xb81f,
+        0x1d64, 0x4c1b, 0x37ee, 0xbad9,
+    };
+    static const uint8_t REF_IDX[144] = {
+        0, 0, 60, 60, 0, 60, 0, 0, 60, 54, 39, 29, 3, 38, 51, 5, 22, 9, 60, 0, 0, 0, 0, 60,
+        0, 60, 60, 18, 8, 31, 36, 6, 7, 63, 15, 1, 0, 0, 60, 0, 60, 60, 60, 60, 60, 60, 0, 0,
+        60, 60, 0, 0, 60, 60, 48, 50, 0, 30, 57, 40, 32, 11, 20, 0, 0, 0, 0, 0, 60, 0, 0, 0,
+        60, 60, 0, 60, 60, 60, 0, 0, 0, 44, 62, 28, 34, 45, 21, 14, 49, 14, 27, 21, 26, 55, 32, 10,
+        45, 59, 28, 42, 23, 6, 13, 13, 53, 45, 41, 58, 56, 28, 50, 46, 0, 55, 49, 53, 37, 60, 0, 0,
+        0, 0, 60, 60, 60, 60, 16, 47, 19, 17, 52, 40, 44, 35, 61, 4, 25, 24, 60, 2, 46, 12, 43, 33,
+    };
+    const size_t n = 144;
+    auto sse_of = [&](const uint16_t * lut, const uint8_t * idx) {
+        double s = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double d = static_cast<double>(recipe::f16_to_f32(lut[idx[i]])) - recipe::f16_to_f32(X[i]);
+            s += d * d;
+        }
+        return s;
+    };
+    const double sse_ref = sse_of(REF_LUT, REF_IDX);
+    // kmeans1d's clustering with its centroids rounded to fp16.
+    std::vector<uint16_t> codes;
+    for (size_t i = 0; i < n; ++i) codes.push_back(X[i] == 0x8000u ? 0 : X[i]);
+    std::vector<uint16_t> distinct = codes;
+    std::sort(distinct.begin(), distinct.end(),
+              [](uint16_t a, uint16_t b) { return recipe::f16_to_f32(a) < recipe::f16_to_f32(b); });
+    distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+    std::vector<double> v, w;
+    for (uint16_t h : distinct) {
+        v.push_back(recipe::f16_to_f32(h));
+        w.push_back(static_cast<double>(std::count(codes.begin(), codes.end(), h)));
+    }
+    const size_t k = std::min<size_t>(v.size(), 64);
+    std::vector<uint32_t> cl(v.size());
+    std::vector<double> ce(k);
+    palettize::kmeans1d(v.data(), w.data(), v.size(), k, cl.data(), ce.data());
+    std::vector<uint16_t> old_lut(64, 0);
+    for (size_t c = 0; c < k; ++c) old_lut[c] = recipe::f32_to_f16(static_cast<float>(ce[c]));
+    std::vector<uint8_t> old_idx(n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t at = static_cast<size_t>(std::find(distinct.begin(), distinct.end(), codes[i]) - distinct.begin());
+        old_idx[i] = static_cast<uint8_t>(cl[at]);
+    }
+    const double sse_old = sse_of(old_lut.data(), old_idx.data());
+    CHECK_MSG(sse_old > sse_ref * (1 + recipe::LUT_SSE_RTOL) + recipe::LUT_SSE_ATOL,
+              "kmeans1d " + std::to_string(sse_old) + " vs coremltools " + std::to_string(sse_ref));
+    // The generator's clustering of the group.
+    std::vector<uint16_t> half(X, X + n);
+    palettize::Geometry g;
+    g.shape = {16, 1, 9};
+    g.axis = 0;
+    g.group = 16;
+    g.nbits = 6;
+    palettize::Result ours;
+    CHECK(palettize::run(half.data(), g, 1, ours).ok());
+    const double sse_ours = sse_of(ours.lut.data(), ours.indices.data());
+    CHECK_MSG(sse_ours <= sse_ref, "ours " + std::to_string(sse_ours) + " vs coremltools " + std::to_string(sse_ref));
+    // verify_weight_bin() on the recipe's weight.bin against one holding
+    // coremltools' bytes: ours passes, kmeans1d's fails.
+    std::vector<float> xf(n);
+    for (size_t i = 0; i < n; ++i) xf[i] = recipe::f16_to_f32(X[i]);
+    MemSource s({TT{"w", T_F32, {16, 1, 9}, xf}}, {});
+    const recipe::Recipe r = recipe::parse(
+        recipe_text("t", zeros64(), "source \"w\" f32 [16,1,9]\n",
+                    {let_("w = t(\"w\")"), blob("uint6", n, "lut_indices(w, 6, 16, 0)"),
+                     blob("fp16", 64, "f16(lut_values(w, 6, 16, 0))")}));
+    std::vector<uint8_t> file;
+    milblob::Writer wr(r.blob_count, r.weight_bin_size, [&](const uint8_t * p, size_t len) {
+        file.insert(file.end(), p, p + len);
+        return Error{};
+    });
+    CHECK(wr.begin().ok());
+    CHECK(recipe::evaluate(r, s, [&](const recipe::BlobOut & b) {
+              return wr.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
+          }).ok());
+    CHECK(wr.finish().ok());
+    const uint64_t idx_at = r.items[1].offset + 64, lut_at = r.items[2].offset + 64;
+    auto with = [&](const uint16_t * lut, const uint8_t * idx) {
+        std::vector<uint8_t> f = file;
+        std::fill(f.begin() + static_cast<ptrdiff_t>(idx_at), f.begin() + static_cast<ptrdiff_t>(idx_at + 108), 0);
+        for (size_t e = 0; e < n; ++e) {
+            for (unsigned b = 0; b < 6; ++b) {
+                const size_t bit = e * 6 + b;
+                if ((idx[e] >> b) & 1u) f[idx_at + (bit >> 3)] |= static_cast<uint8_t>(1u << (bit & 7));
+            }
+        }
+        std::memcpy(f.data() + lut_at, lut, 128);
+        return f;
+    };
+    const std::vector<uint8_t> ref = with(REF_LUT, REF_IDX), old = with(old_lut.data(), old_idx.data());
+    auto chk = recipe::verify_weight_bin(r, file.data(), file.size(), ref.data(), ref.size(), &s);
+    CHECK_MSG(chk.pass && chk.blobs[0].lut_worst_ratio <= 1.0, "ratio " + std::to_string(chk.blobs[0].lut_worst_ratio));
+    chk = recipe::verify_weight_bin(r, old.data(), old.size(), ref.data(), ref.size(), &s);
+    CHECK_MSG(!chk.pass && chk.blobs[0].lut_worst_ratio > 1.0 + recipe::LUT_SSE_RTOL,
+              "kmeans1d ratio " + std::to_string(chk.blobs[0].lut_worst_ratio));
+}
+
+// A stop predicate ends a palettization between groups and an evaluation
+// between blobs, with a transient interruption; it is asked on the calling
+// thread only, and a predicate that never says yes changes nothing.
+void case_stop() {
+    auto interrupted = [](const Error & e) {
+        return e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::INTERRUPTED;
+    };
+    // [64, 40] in groups of one channel: 64 groups of 40 values.
+    const std::vector<float> w = lcg_values(64 * 40);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {64, 40};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 2;
+    palettize::Result plain, never;
+    CHECK(palettize::run(half.data(), g, 1, plain).ok());
+    int asked = 0;
+    CHECK(palettize::run(half.data(), g, 4, never, [&] { return ++asked < 0; }).ok());
+    CHECK(asked > 0 && never.indices == plain.indices && never.lut == plain.lut);
+    // Asked before each group the calling thread takes: the fourth question
+    // stops it (one thread: after three groups).
+    for (unsigned threads : {1u, 4u}) {
+        palettize::Result out;
+        std::mutex mu;
+        std::set<std::thread::id> askers;
+        int n = 0;
+        const Error e = palettize::run(half.data(), g, threads, out, [&] {
+            std::lock_guard<std::mutex> lk(mu);
+            askers.insert(std::this_thread::get_id());
+            return ++n > 3;
+        });
+        // (With helpers, the groups may all be taken before a fourth question.)
+        CHECK_MSG(interrupted(e) ? n == 4 : threads > 1 && e.ok() && n < 4, e.message);
+        CHECK(askers.size() == 1 && *askers.begin() == std::this_thread::get_id());
+        if (threads == 1) {
+            // Groups 0-2 done, the rest untouched.
+            CHECK(std::equal(out.lut.begin(), out.lut.begin() + 3 * 4, plain.lut.begin()));
+            CHECK(std::all_of(out.lut.begin() + 3 * 4, out.lut.end(), [](uint16_t h) { return h == 0; }));
+        }
+    }
+    // evaluate(): asked before each blob (and each group of a palettization).
+    int sunk = 0, n = 0;
+    auto sink = [&](const recipe::BlobOut &) {
+        ++sunk;
+        return Error{};
+    };
+    MemSource s = src_a({1, 2, 3, 4, 5, 6});
+    const recipe::Recipe r = recipe::parse(recipe_text(
+        "t", zeros64(), kSrcA,
+        {blob("fp16", 6, "f16(t(\"a\"))"), blob("fp16", 6, "f16(t(\"a\"))"), blob("fp16", 6, "f16(t(\"a\"))")}));
+    Error e = recipe::evaluate(r, s, sink, nullptr, nullptr, [&] { return ++n > 1; });
+    CHECK_MSG(interrupted(e), e.message);
+    CHECK(sunk == 1 && n == 2);
+    n = sunk = 0;
+    e = recipe::evaluate(r, s, sink, nullptr, nullptr, [&] { return ++n < 0; });
+    CHECK(e.ok() && sunk == 3 && n == 3);
+    // The palettization inside a blob: the first question is the blob's, the
+    // second the first group's.
+    MemSource s4({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
+    const recipe::Recipe rl = recipe::parse(
+        recipe_text("t", zeros64(), "source \"w\" f32 [4,3]\n",
+                    {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 2, 0)"),
+                     blob("fp16", 8, "f16(lut_values(w, 2, 2, 0))")}));
+    n = sunk = 0;
+    e = recipe::evaluate(rl, s4, sink, nullptr, nullptr, [&] { return ++n > 1; });
+    CHECK_MSG(interrupted(e), e.message);
+    CHECK(sunk == 0 && n == 2);
+}
+
+// A helper that cannot be started leaves its groups to the others; an
+// exception in any worker (the calling thread's `stop` included) halts every
+// worker, joins them and comes back as a transient error.
+std::atomic<int> g_hook_mode{0};  // 1: helper 2 cannot start; 2: helper 1 throws; 3: helper 1 runs out of memory
+std::atomic<int> g_helpers_ran{0};
+void thread_hook(unsigned helper, bool started) {
+    if (started) ++g_helpers_ran;
+    const int mode = g_hook_mode.load();
+    if (mode == 1 && !started && helper == 2) {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "no thread");
+    }
+    if (mode == 2 && started && helper == 1) throw std::runtime_error("helper failed");
+    if (mode == 3 && started && helper == 1) throw std::bad_alloc();
+}
+
+void case_palettize_failures() {
+    const std::vector<float> w = lcg_values(64 * 40);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {64, 40};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 2;
+    palettize::Result plain;
+    CHECK(palettize::run(half.data(), g, 1, plain).ok());
+    palettize::set_thread_hook_for_tests(&thread_hook);
+    // Helper 2 cannot start: helper 1 and the calling thread do the work.
+    g_hook_mode = 1;
+    g_helpers_ran = 0;
+    palettize::Result fewer;
+    Error e = palettize::run(half.data(), g, 4, fewer);
+    CHECK_MSG(e.ok(), e.message);
+    CHECK(g_helpers_ran == 1 && fewer.indices == plain.indices && fewer.lut == plain.lut);
+    // A helper throws.
+    g_hook_mode = 2;
+    palettize::Result out;
+    e = palettize::run(half.data(), g, 4, out);
+    CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("helper failed") != std::string::npos, e.message);
+    g_hook_mode = 3;
+    e = palettize::run(half.data(), g, 4, out);
+    CHECK_MSG(e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::OUT_OF_MEMORY,
+              e.message);
+    g_hook_mode = 0;
+    palettize::set_thread_hook_for_tests(nullptr);
+    // The calling thread's `stop` throws: the helpers stop too.
+    int asked = 0;
+    e = palettize::run(half.data(), g, 4, out, [&]() -> bool {
+        ++asked;
+        throw std::runtime_error("stop failed");
+    });
+    CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("stop failed") != std::string::npos, e.message);
+    CHECK(asked == 1);
+    // Through evaluate(): the error ends the evaluation.
+    MemSource s4({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
+    const recipe::Recipe rl = recipe::parse(
+        recipe_text("t", zeros64(), "source \"w\" f32 [4,3]\n",
+                    {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 2, 0)"),
+                     blob("fp16", 8, "f16(lut_values(w, 2, 2, 0))")}));
+    int n = 0;
+    e = recipe::evaluate(
+        rl, s4, [](const recipe::BlobOut &) { return Error{}; }, nullptr, nullptr, [&]() -> bool {
+            if (++n == 2) throw std::runtime_error("stop failed");
+            return false;
+        });
+    CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("stop failed") != std::string::npos, e.message);
+}
+
+// The helpers run at the calling thread's QoS class (Apple): a utility
+// prepare worker never starts default-QoS k-means threads.
+#if defined(__APPLE__)
+std::mutex g_qos_mu;
+std::vector<qos_class_t> g_helper_qos;
+void qos_hook(unsigned, bool started) {
+    if (!started) return;
+    std::lock_guard<std::mutex> lk(g_qos_mu);
+    g_helper_qos.push_back(qos_class_self());
+}
+#endif
+
+void case_palettize_qos() {
+#if defined(__APPLE__)
+    const std::vector<float> w = lcg_values(64 * 40);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {64, 40};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 2;
+    palettize::set_thread_hook_for_tests(&qos_hook);
+    for (qos_class_t want : {QOS_CLASS_UTILITY, QOS_CLASS_BACKGROUND, QOS_CLASS_USER_INITIATED}) {
+        g_helper_qos.clear();
+        qos_class_t caller = QOS_CLASS_UNSPECIFIED;
+        Error e;
+        std::thread t([&] {
+            pthread_set_qos_class_self_np(want, 0);
+            caller = qos_class_self();
+            palettize::Result out;
+            e = palettize::run(half.data(), g, 4, out);
+        });
+        t.join();
+        CHECK(e.ok() && caller == want);
+        CHECK_MSG(g_helper_qos.size() == 3, std::to_string(g_helper_qos.size()) + " helpers");
+        for (qos_class_t q : g_helper_qos) {
+            CHECK_MSG(q == want, "helper QoS " + std::to_string(static_cast<unsigned>(q)));
+        }
+    }
+    palettize::set_thread_hook_for_tests(nullptr);
+#endif
+}
+
+// generation_peak_bytes during a palettization: the let, its fp16 copy, the
+// result (kept until both blobs are written) and MAX_THREADS workers (fewer
+// for fewer groups) are live at once, whatever this host's thread count.
+void case_palettize_peak() {
+    struct Case {
+        int64_t rows, cols, group;
+        uint64_t workers;
+    };
+    for (const Case & c : {Case{4, 3, 2, 2}, Case{64, 40, 1, palettize::MAX_THREADS}}) {
+        const uint64_t elems = static_cast<uint64_t>(c.rows * c.cols);
+        const uint64_t groups = static_cast<uint64_t>(c.rows / c.group);
+        const std::string dims = std::to_string(c.rows) + "," + std::to_string(c.cols);
+        MemSource src({TT{"w", T_F32, {c.rows, c.cols}, lcg_values(elems)}}, {});
+        const std::string g = std::to_string(c.group);
+        const recipe::Recipe r = recipe::parse(
+            recipe_text("t", zeros64(), "source \"w\" f32 [" + dims + "]\n",
+                        {let_("w = t(\"w\")"), blob("uint2", elems, "lut_indices(w, 2, " + g + ", 0)"),
+                         blob("fp16", groups * 4, "f16(lut_values(w, 2, " + g + ", 0))")}));
+        recipe::EvalStats st;
+        const Error e = recipe::evaluate(r, src, [](const recipe::BlobOut &) { return Error{}; }, &st);
+        CHECK_MSG(e.ok(), e.message);
+        const uint64_t values_per_group = elems / groups;
+        const uint64_t want = elems * 4 + elems * 2 + (elems + groups * 4 * 2) +
+                              c.workers * palettize::worker_bytes(values_per_group, 4);
+        CHECK_MSG(st.peak_bytes == want, "peak " + std::to_string(st.peak_bytes) + ", want " + std::to_string(want));
+    }
+    // The per-worker bound covers SMAWK's recursion: rows halve per level, so
+    // the kept columns, their values and the odd rows stay under 40 B a value.
+    const uint64_t base = palettize::worker_bytes(0, 64);
+    CHECK(palettize::worker_bytes(65536, 64) - base >= 65536 * (126 + 4 * 64));
 }
 
 void case_op_i32() {
@@ -2315,6 +2772,12 @@ int main(int argc, char ** argv) {
                          {"op-matmul", case_op_matmul},
                          {"op-l2norm", case_op_l2norm},
                          {"op-lut", case_op_lut},
+                         {"op-lut-small-groups", case_op_lut_small_groups},
+                         {"op-lut-mixed-magnitude-group", case_op_lut_mixed_magnitude_group},
+                         {"stop", case_stop},
+                         {"palettize-failures", case_palettize_failures},
+                         {"palettize-qos", case_palettize_qos},
+                         {"palettize-peak", case_palettize_peak},
                          {"op-i32", case_op_i32},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},

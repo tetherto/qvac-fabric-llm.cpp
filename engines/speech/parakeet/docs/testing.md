@@ -174,12 +174,13 @@ The `tdt` entry registers two gates and the `ctc` and `unified` entries
 three each (label `coreml-generated`; a skip fails them). The first generates
 the encoder from an empty cache; the others run after it on the same cache:
 
-- `test-transcribe-coreml-parity-generated-tdt`: `jfk.wav` on the encoder
-  generated from the TDT 15 s template (masked, so a short input runs on it),
-  with the batch tokens and segments and the streaming result equal to
-  ggml's;
-- `test-parakeet-coreml-long-form-gate-generated-tdt`: a 60 s input, over the
-  TDT template's capacity, stays on ggml with the ggml tokens;
+- `test-transcribe-coreml-parity-generated-tdt`: from an empty cache, the
+  encoder is generated from `parakeet-tdt-600m-f1501-p6` and `jfk.wav` gives
+  ggml's tokens, segments and streaming result on it, batch and streaming;
+- `test-parakeet-coreml-long-form-gate-generated-tdt`: on the encoder that run
+  generated, `jfk.wav` runs on Core ML and the 160 s `abcba.wav` (over the
+  15 s capacity) runs on the ggml encoder alone (no Core ML dispatch) with
+  the ggml tokens;
 - `test-parakeet-coreml-long-form-generated-ctc-16s` and `-unified-16s`:
   `jfk.wav` tiled to 16 s runs both of its 15 s windows on the generated
   encoder, with a token similarity to ggml's single pass of at least 0.95,
@@ -202,7 +203,11 @@ template's envelope under its default `cpu_and_ane` units, which catches the
 fit's copy of the engine's encoder-family check drifting from the engine's.
 
 Each first gate removes and recreates its family's cache directory under the
-build tree (`coreml-generated-encoder-cache/`) before it runs.
+build tree (`coreml-generated-encoder-cache/`) before it runs. The gates that
+compare Core ML with ggml run each Engine in a child that re-executes the test
+binary (`posix_spawn`): a child that only forked cannot compile Metal
+pipelines, and ggml aborts there. A child that fails reports its exit status
+or signal.
 `test-parakeet-eou-encoder-template-match` (`-L coreml-runtime`, model-free)
 checks the template's match on twins of its reference GGUF: the reference
 geometry, mixed q8_0 / q4_0 matrices and the registry's recorded
@@ -210,10 +215,16 @@ geometry, mixed q8_0 / q4_0 matrices and the registry's recorded
 0.6B-shaped GGUF, or an EOU GGUF holding an optional encoder bias get
 `no_template`; every matrix source accepts each block type ggml reads. With
 the `eou` entry set, the staged GGUF itself must match too.
+`test-parakeet-tdt-encoder-template-match` checks the TDT 0.6B v3 template the
+same way: the reference geometry and mixed q8_0 / q4_0 matrices match; another
+model type, depth, width, mel-bin count, bias or attention setting, causal
+downsampling, a causal convolution, or a GGUF holding an optional encoder bias
+get `no_template`. With the `tdt` entry set, the staged GGUF must match too.
 `test-parakeet-ctc-encoder-template-match` and
 `test-parakeet-unified-encoder-template-match` (`-L coreml-runtime`,
 model-free) check the same for the CTC 0.6B and Unified RNN-T 0.6B templates:
-the reference geometry and mixed q8_0 / q4_0 matrices match; another model
+the reference geometry, mixed q8_0 / q4_0 matrices and ternary TQ1_0 / TQ2_0
+matrices match; another model
 type, layer count, mel-bin count, bias, x-scaling or attention setting, causal
 downsampling or a causal convolution context, and for CTC IndicConformer's
 5633-token vocabulary, get `no_template`, and so does

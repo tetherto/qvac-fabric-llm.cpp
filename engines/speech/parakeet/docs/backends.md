@@ -643,7 +643,7 @@ its own encoder programs, is not probed.
 A full fp16 encoder of the 0.6B and 1.1B families does not place on the
 Neural Engine: on an M2 (macOS 27.2.1) the fixed-window Neural Engine export
 of TDT 0.6B v3 at fp16 (1501 mel frames, 1.1 GB of weights) places none of its
-1489 operations on the Neural Engine with `cpu_and_ne` and all of them on the
+1489 operations on the Neural Engine with `cpu_and_ane` and all of them on the
 GPU with `all`, while the same graph cut to 12 or 6 layers places every
 operation on the Neural Engine. With 6-bit grouped-channel palettized weights
 (coremltools `palettize_weights`, k-means, groups of 16 output channels), the
@@ -766,19 +766,31 @@ of the examples above with a `mel_valid_mask` input:
   (`lut_indices` and `lut_values` in the recipe, see the
   [Core ML runtime README](../../coreml/README.md#recipe-vocabulary)): the
   weight is dequantised by ggml and rounded to fp16, each group of 16 output
-  channels is clustered into 64 fp16 centroids by the optimal 1-D k-means
-  over its distinct values, and the indices are packed 6 bits each. A group
-  that coremltools clusters with the same `kmeans1d` (10000 values or more)
-  gets the same bytes. A smaller group (the depthwise and subsampling
-  convolutions', 144 to 4096 values), which coremltools clusters with
-  scikit-learn's k-means++, gets the optimal clustering, so its
-  reconstruction error is never worse than the exporter's. The
+  channels is clustered into 64 fp16 centroids over its distinct values, and
+  the indices are packed 6 bits each. A group that coremltools clusters with
+  `kmeans1d` (10000 values or more) gets the same optimal 1-D k-means and the
+  same bytes. A smaller group (the depthwise and subsampling convolutions',
+  144 to 4096 values), which coremltools clusters with scikit-learn's
+  k-means++, gets the clusters whose fp16 centroids reconstruct it with the
+  least squared error any 64 fp16 values allow, so its reconstruction error
+  is never larger than the exporter's (the optimum of exact centroids alone
+  is not enough: rounding them to fp16 can cost more than the exporter's
+  clustering does). The
   macOS 15 export folds each layer's relative positional projection into a
   constant, which the recipe computes (`matmul` of the positional table and
   `pos.weight`);
 - matrices may be f32, f16, bf16, the legacy and K-quant block types, or the
   IQ types; the subsampling and depthwise convolution weights f32, f16 or
-  bf16; norms and biases f32.
+  bf16; norms and biases f32;
+- the match records the reference geometry and its offline settings: no
+  x-scaling, full-context attention, non-causal downsampling and a non-causal
+  convolution (`conv_context_size` `None`). A causal TDT checkpoint gets
+  `no_template`, since the engine runs a causal encoder on ggml only and a
+  generated bundle would never serve it. As for the EOU template, the layers
+  have no linear or convolution biases, so a GGUF holding one of the optional
+  biases the ggml encoder adds (`ff1`/`ff2` linear, `attn.q`/`k`/`v`/`qkv`/`out`,
+  `conv.pw1`/`dw`/`pw2`) gets `no_template` (`match.absent_tensors`) and keeps
+  its encoder on ggml (`test-parakeet-tdt-encoder-template-match`).
 
 Generation runs the k-means on up to four threads: `qvac-coreml-tool
 generate` takes about 7 minutes on an M2 (23 CPU-minutes), longer when other
@@ -793,13 +805,17 @@ generated bundle places 1439 of its 1449 operations on the Neural Engine and
 and on the M4 Max CI runners (macOS 26.7.2); other units report
 `unsupported(unvalidated_units)` and keep the encoder on ggml.
 
-Each memory constant is 1.25 x the largest value of the overlapped schedule
-(`diarizer-coreml-memory --deadline-minutes 30` on the q8_0 GGUF: encoder
-passes over the 15 s capacity while the encoder is generated, compiled,
-loaded and warmed in the background), rounded up to 8 MiB. The resident part
-is the palettized `weight.bin` (439 MiB); the settled footprint grew by at
-most 42.9 MiB, since the Neural Engine keeps the weights outside the process.
-The fit envelope is 720 MiB.
+The prepare charge, `load_peak_bytes.cpu_and_ane` and
+`ane_compile_reserve_bytes` are each 1.25 x the largest value of the
+overlapped schedule (`diarizer-coreml-memory --deadline-minutes 30` on the
+q8_0 GGUF: encoder passes over the 15 s capacity while the encoder is
+generated, compiled, loaded and warmed in the background), rounded up to 8
+MiB. The resident part is not a measurement: by the schema's convention
+(runtime weights + 2 x I/O + workspace) `runtime_weight_bytes` is the whole
+palettized `weight.bin` (439 MiB) and the workspace is 0. It only has to
+cover 1.25 x the measured step in the settled footprint, and does with room
+to spare: that step was at most 42.9 MiB, since on `cpu_and_ane` the Neural
+Engine keeps the weights outside the process. The fit envelope is 720 MiB.
 
 | Host | Runs | Prepare (MiB, charged 280) | Load + warm (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit 720) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -817,8 +833,8 @@ English recording), the generated encoder's transcripts equal the exporter's
 6-bit bundle's on every clip (0 of 960 words differ), and differ from ggml's
 (q8_0 GGUF) in 8 of 954 words (0.84%), on 4 clips. `test-transcribe-coreml-parity`
 on `jfk.wav` (tokens, segments and the streaming result equal to ggml's) and
-`test-parakeet-coreml-long-form-gate` (a 60 s input stays on ggml with the
-ggml tokens) run on it in CI, with the real-weights gate and the memory
+`test-parakeet-coreml-long-form-gate` (an input of 60 s or more runs on the
+ggml encoder alone, with the ggml tokens) run on it in CI, with the real-weights gate and the memory
 schedule.
 
 #### CTC 0.6B and Unified RNN-T 0.6B encoders (6-bit palettized)

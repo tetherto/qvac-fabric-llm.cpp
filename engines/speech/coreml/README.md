@@ -52,7 +52,9 @@ slot with no model and no running job fails with the reason
 `the process is exiting: no new Core ML work starts` (logged once per library
 on stderr): a fresh request, and a slot whose job was still queued. A strict
 caller gets an error instead of waiting, also one already waiting. A ready
-model stays usable, and a running job still publishes.
+model stays usable, and a running job still publishes, except a generation,
+which stops at its next blob or palettized group (step 6 of
+[Generating a stage's sidecar in an engine](#generating-a-stages-sidecar-in-an-engine)).
 
 The wait runs from:
 
@@ -230,6 +232,12 @@ route `generate`:
    apfs or hfs volume) gives `PrepareResult::unsupported = "cache_fs"`: the
    slot reports `unsupported(cache_fs)`, terminal and with no error class,
    and the stage stays on ggml.
+6. A generation nobody waits for any more (every slot of the job dropped or
+   evicted, or the process exiting: `PrepareContext::abandoned()`) stops at
+   its next blob or palettized group with a transient `interrupted` failure.
+   It publishes nothing and leaves no failure record, so the next request
+   generates at once; a slot that subscribed meanwhile gets the job queued
+   again. A compile, load or warm-up that has started runs to its end.
 6. Each unit acquires its slot once with `Demand::now` and one deadline: the
    time the unit would take on ggml on this host. With `wait = none` the
    slot waits only on a non-stale warm hint (`<cache>/qvac-coreml-v1/hints`),
@@ -591,21 +599,33 @@ centroids; `lut_indices` is a `uint<nbits>` blob's whole expression and
 shape (the groups on `axis`, then 2^`nbits`, then 1). Both blobs of one
 weight name the same let with the same arguments, and the clustering runs
 once for the pair. `nbits` is 1, 2, 3, 4, 6 or 8; `group` divides the axis.
-Each group is clustered by the optimal 1-D k-means over its distinct fp16
-values weighted by their counts, with the floating-point operations of the
+Each group is clustered over its distinct fp16 values weighted by their
+counts. A group coremltools clusters with `kmeans1d` (fp16, 10000 values or
+more) gets the optimal 1-D k-means with the floating-point operations of the
 `kmeans1d` package coremltools vendors (fused multiply-adds included, as
-explicit `fma` calls), so a group coremltools clusters with `kmeans1d` (fp16,
-10000 values or more) gets the same indices and LUT bytes; the LUT holds the
-centroids in ascending order, then zeros. coremltools clusters a smaller
-group with scikit-learn's k-means++, which the generator does not reproduce:
-it uses the optimal clustering there. The work runs on up to four threads
-(half the host's), with the same result for any count.
+explicit `fma` calls), so the same indices and LUT bytes. coremltools
+clusters a smaller group with scikit-learn's k-means++, which the generator
+does not reproduce: there it runs the 1-D dynamic program on each cluster's
+error with its centroid rounded to fp16, which gives the least
+reconstruction error of any LUT of 2^`nbits` fp16 values (for a fixed LUT
+the nearest entry is best, which makes the clusters contiguous; for a fixed
+cluster the best entry is the fp16 value nearest its mean). The optimal
+clustering with exact centroids is not enough there: rounding its centroids
+can cost more than the exporter's clustering. The LUT holds the centroids in
+ascending order, then zeros. The work runs on the calling thread and up to
+three helpers (half the host's threads in all, at the calling thread's QoS
+class on Apple platforms), with the same result for any count; an exception
+in any of them ends the clustering with a transient error once every thread
+has stopped, and a helper that cannot be started leaves its groups to the
+others.
 
 A `lut` pair passes `verify` group by group: the group's indices and LUT are
 byte-equal, or its reconstruction error (the sum of `(lut[index] - x)^2` over
 the group, `x` the fp16 weight) is at most the reference's times 1 + 2^-10
-(plus 2^-40). The second rule reads the source weight, so `verify` needs
-`--gguf` when a pair differs. `report` and `real` pass it.
+(plus 2^-40). The generator meets the second rule by construction, so the
+tolerance only covers floating-point sums. The second rule reads the source
+weight, so `verify` needs `--gguf` when a pair differs. `report` and `real`
+pass it.
 
 `patch <spec_offset> fp16|fp32 <count> <expr>` lines write `count` values
 into `model.mlmodel` at `spec_offset`, replacing the sentinel that

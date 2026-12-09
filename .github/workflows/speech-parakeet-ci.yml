@@ -483,6 +483,7 @@ jobs:
             --require test-coreml-encoder-owner-stub-tdt \
             --require test-sortformer-diarizer-template-match \
             --require test-parakeet-eou-encoder-template-match \
+            --require test-parakeet-tdt-encoder-template-match \
             --require test-parakeet-ctc-encoder-template-match \
             --require test-parakeet-unified-encoder-template-match
 

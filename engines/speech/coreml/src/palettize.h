@@ -5,17 +5,22 @@
 // it: the weight rounded to fp16, its channels along one axis split into
 // groups, each group clustered into at most 2^nbits centroids.
 //
-// Each group is clustered by the optimal 1-D k-means over its distinct fp16
-// values weighted by their counts, with the floating-point operations of the
-// kmeans1d package that coremltools vendors (prefix sums and costs with fused
+// A group of KMEANS1D_MIN_VALUES values or more, which coremltools clusters
+// with the kmeans1d package it vendors, is clustered by the optimal 1-D
+// k-means over its distinct fp16 values weighted by their counts, with
+// kmeans1d's floating-point operations (prefix sums and costs with fused
 // multiply-adds, Gronlund et al.'s dynamic program with SMAWK, centroids as a
-// weighted running mean), so a group that coremltools clusters with kmeans1d
-// (fp16, 10000 or more values) gets the same indices and LUT bytes.
+// weighted running mean), so it gets the same indices and LUT bytes.
 // coremltools clusters a smaller group with scikit-learn's k-means++, which
-// is not reproduced: such a group gets the optimal clustering.
+// is not reproduced: such a group gets fp16_kmeans(), the clustering whose
+// fp16 LUT reconstructs the group with the least squared error, so no LUT of
+// as many fp16 entries (coremltools' included) reconstructs it better.
 
+#include "qvac_coreml/slot.h"
+
+#include <cstddef>
 #include <cstdint>
-#include <string>
+#include <functional>
 #include <vector>
 
 #ifndef QVAC_COREML_NS
@@ -34,14 +39,29 @@ struct Geometry {
 
 struct Result {
     std::vector<uint8_t> indices;  // one per element, row-major; each < 2^nbits
-    std::vector<uint16_t> lut;     // groups x 2^nbits fp16 bit patterns, ascending, zero padded
+    std::vector<uint16_t> lut;     // groups x 2^nbits fp16 bit patterns, non-decreasing, zero padded
 };
 
+// Asked on the calling thread before each group it takes: true stops the run.
+using Stop = std::function<bool()>;
+
 // Palettizes `half` (the weight's fp16 bit patterns, row-major, every value
-// finite) with up to `threads` worker threads; the result does not depend on
-// the thread count. Returns false with `err` set on a geometry the
-// recipe checker would have rejected.
-bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, std::string * err = nullptr);
+// finite) on the calling thread and up to `threads` - 1 helper threads at
+// its QoS class (Apple); the result does not depend on the thread count, and
+// a helper that cannot be
+// started leaves its groups to the others. Errors (`out` is then
+// incomplete): a geometry the recipe checker would have rejected
+// (deterministic); `stop` returned true (transient, failed::INTERRUPTED); an
+// exception in any worker, `stop` included (transient; out of memory is
+// failed::OUT_OF_MEMORY), after which no worker takes another group and
+// every started thread is joined before the first is reported.
+Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, const Stop & stop = nullptr);
+
+// Test seam: called with a helper's number (1 .. threads - 1) on the calling
+// thread before that helper is started (`started` false), and first thing on
+// the helper (`started` true). It may throw. Null outside tests.
+using ThreadHook = void (*)(unsigned helper, bool started);
+void set_thread_hook_for_tests(ThreadHook hook);
 
 // Weighted optimal 1-D k-means over `n` ascending distinct values with
 // positive weights, k <= n clusters: each value's cluster (ascending) and the
@@ -49,9 +69,27 @@ bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & o
 void kmeans1d(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters,
               double * centroids);
 
-// Bytes of the work buffers one worker holds for a group of `distinct`
+// The size from which coremltools clusters a group with kmeans1d.
+constexpr size_t KMEANS1D_MIN_VALUES = 10000;
+
+// Weighted 1-D k-means over `n` ascending distinct fp16 values (as doubles)
+// with positive weights, k <= n clusters, scored with the centroids rounded
+// to fp16: each value's cluster (ascending) and the clusters' fp16 centroids
+// (`lut`, k entries, non-decreasing), minimising sum w (lut[cluster] - x)^2.
+// That is the least error of any k fp16 values and any assignment: for a
+// fixed LUT the nearest entry is best, which splits the sorted values into
+// contiguous clusters, and for a fixed cluster the best entry is the fp16
+// value nearest its mean. Exposed for tests.
+void fp16_kmeans(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters,
+                 uint16_t * lut);
+
+// Bytes one worker holds at most, for groups of up to `distinct` distinct
 // values and k clusters (generation_peak_bytes accounting).
 uint64_t worker_bytes(uint64_t distinct, uint64_t k);
+
+// The most threads the generator palettizes with (half the host's, 1 to 4);
+// generation_peak_bytes charges this many workers on every host.
+constexpr unsigned MAX_THREADS = 4;
 
 }  // namespace palettize
 }  // namespace QVAC_COREML_NS

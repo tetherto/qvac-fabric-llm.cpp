@@ -729,11 +729,28 @@ if (PARAKEET_BUILD_TESTS)
         set_tests_properties(test-parakeet-eou-encoder-template-match PROPERTIES
             LABELS "unit;coreml-runtime" TIMEOUT 600)
 
-        # The same for the CTC 0.6B and Unified RNN-T 0.6B encoder templates:
-        # each matches its reference geometry (q8_0 or mixed q8_0 / q4_0) and
-        # refuses another model type, depth, mel-bin count, bias or attention
-        # setting, IndicConformer's vocabulary (CTC), and a GGUF without one of
-        # the biases the graph adds. With the staged GGUF, that file matches.
+        # The same for the TDT 0.6B v3 encoder template: it matches its
+        # reference geometry (q8_0 or mixed q8_0 / q4_0) and refuses another
+        # model type, depth, width, mel-bin count, bias or attention setting,
+        # causal downsampling or convolution, and a GGUF holding an optional
+        # encoder bias. With the staged TDT GGUF, that file matches.
+        set(_qvp_tdt_match_args --tool $<TARGET_FILE:qvac-coreml-tool>
+            --template-dir "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-tdt-600m-f1501-p6")
+        if (_qvp_gen_tdt_gguf)
+            list(APPEND _qvp_tdt_match_args --gguf "${_qvp_gen_tdt_gguf}")
+        endif()
+        add_test(NAME test-parakeet-tdt-encoder-template-match
+            COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_SOURCE_DIR}/test/test_tdt_encoder_template_match.py"
+                    ${_qvp_tdt_match_args})
+        set_tests_properties(test-parakeet-tdt-encoder-template-match PROPERTIES
+            LABELS "unit;coreml-runtime" TIMEOUT 600)
+
+        # The CTC 0.6B and Unified RNN-T 0.6B encoder templates: each matches
+        # its reference geometry (q8_0, mixed q8_0 / q4_0, or ternary matrices)
+        # and refuses another model type, depth, mel-bin count, bias or
+        # attention setting, a causal convolution, IndicConformer's vocabulary
+        # (CTC), and a GGUF without one of the biases the graph adds. With the
+        # staged GGUF, that file matches.
         foreach (_qvp_match_family ctc unified)
             set(_qvp_match_args --tool $<TARGET_FILE:qvac-coreml-tool>
                 --template-dir "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/parakeet-${_qvp_match_family}-600m-f1501-p6")
