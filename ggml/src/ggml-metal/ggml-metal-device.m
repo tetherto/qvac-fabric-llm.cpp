@@ -907,6 +907,10 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int 
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
+void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buf, int tptg0, int tptg1, int tptg2) {
+    [encoder->obj dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>) buf.metal indirectBufferOffset:buf.offs threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+}
+
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }

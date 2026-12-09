@@ -187,6 +187,7 @@
 #define FC_LIGHTNING_INDEXER_ROWS      3000
 #define FC_MUL_MM_SK                   3100
 #define FC_HC_POST_NORM                3200
+#define FC_MUL_MM_ID_GRP               3300
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -862,7 +863,18 @@ typedef struct {
     int32_t  ne21; // n_tokens
     int32_t  ne20;  // n_expert_used
     uint64_t nb21;
+    // the indirect grids of the sorted passes after the tile list (u32 index ig_off): {ig_x0, 1, tiles}, then
+    // {ig_x1, 1, tiles} (0: not written)
+    int32_t  ig_off;
+    int32_t  ig_x0;
+    int32_t  ig_x1;
 } ggml_metal_kargs_mul_mm_id_map0;
+
+// kernel_mul_mm_id_in_half: rows of ne10 f32 values nb_src bytes apart as dense half rows
+typedef struct {
+    int32_t  ne10;
+    uint64_t nb_src;
+} ggml_metal_kargs_mul_mm_id_in_half;
 
 typedef struct {
     int32_t  ne0;

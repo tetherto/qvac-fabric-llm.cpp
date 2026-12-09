@@ -1526,24 +1526,46 @@ static constexpr int GGML_METAL_MM_ID_GRP_NSG = 2;
 static constexpr int GGML_METAL_MM_ID_GRP_NSG_LONG_K = 8;
 static constexpr int GGML_METAL_MM_ID_GRP_LONG_K     = 2048;
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool sorted, bool glu) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(ggml_metal_library_t lib, const ggml_tensor * op, bool sorted, bool glu, int r, int nsg_force, int h) {
     char name[256];
 
     GGML_ASSERT(!glu || (sorted && op->src[0]->type == GGML_TYPE_Q8_0));
+    GGML_ASSERT(r == 1 || sorted);
 
-    snprintf(name, 256, "kernel_mul_mm_id_%s%s_%s%s_%s", sorted ? "srt" : "grp", glu ? "_glu" : "", ggml_type_name(op->src[0]->type),
-            ggml_metal_tensor_is_r32(op->src[0]) ? "_r32" : "", ggml_type_name(op->src[1]->type));
+    static const int pf_env = getenv("GGML_METAL_MMID_PF") ? atoi(getenv("GGML_METAL_MMID_PF")) : -1;
+
+    const bool r32 = ggml_metal_tensor_is_r32(op->src[0]);
+
+    // the sorted repacked q8_0 passes load the next block's activations ahead (M5 Ultra, Qwen4-35B-A3B Q8_0, with 2 gate/up
+    // row tiles: llama-bench 16/32/64-token steps -0.7/-0.7/-1.5%); GGML_METAL_MMID_PF=0 turns it off
+    const int pf = !sorted ? 0 : pf_env >= 0 ? (pf_env & 2) : r32 ? 2 : 0;
+
+    char base[256];
+    snprintf(base, 256, "kernel_mul_mm_id_%s%s_%s%s_%s", sorted ? "srt" : "grp", glu ? "_glu" : "", ggml_type_name(op->src[0]->type),
+            r32 ? "_r32" : "", ggml_type_name(op->src[1]->type));
+    snprintf(name, 256, "%s_r%d_pf%d_h%d", base, r, pf, h);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, (int16_t) r,   FC_MUL_MM_ID_GRP + 1);
+        ggml_metal_cv_set_int16(cv, (int16_t) pf,  FC_MUL_MM_ID_GRP + 2);
+        ggml_metal_cv_set_int16(cv, (int16_t) h,   FC_MUL_MM_ID_GRP + 3);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
     }
 
     int nsg = op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] >= GGML_METAL_MM_ID_GRP_LONG_K ?
         GGML_METAL_MM_ID_GRP_NSG_LONG_K : GGML_METAL_MM_ID_GRP_NSG;
-    while (nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(res) < nsg*32) {
+    if (nsg_force > 0) {
+        nsg = nsg_force;
+    }
+    // every row tile of a threadgroup takes nsg/r simdgroups
+    nsg = std::max(nsg, r);
+    while (nsg > r && ggml_metal_pipeline_max_theads_per_threadgroup(res) < nsg*32) {
         nsg /= 2;
     }
+    GGML_ASSERT(nsg % r == 0 && ggml_metal_pipeline_max_theads_per_threadgroup(res) >= nsg*32);
 
     // 32 rows per threadgroup; the iq4_nl table (256 half2), then the parts of K of simdgroups 1.. (32 rows x 16 pairs),
     // with glu those of the up rows after them

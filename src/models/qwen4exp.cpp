@@ -1479,6 +1479,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         auto inp = std::make_unique<llm_graph_input_qwen4exp_const_i32>((int32_t) n_expert);
         inp->t = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_tokens);
         ggml_set_input(inp->t);
+        // the name tells backends that the column holds a valid expert id (see ggml_metal_op_mmid_ids_all_valid)
+        ggml_set_name(inp->t, "shexp_ids");
         shexp_ids = inp->t;
         res->add_input(std::move(inp));
     }

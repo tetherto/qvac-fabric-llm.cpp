@@ -23090,7 +23090,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split));
     // the whole expert FFN (gate, up, SWIGLU, down) with argsort-routed ids: from 12 tokens one sort of the pairs serves
     // both sorted passes (Metal GGML_METAL_FUSION_MOE_SRT), below the mat-vec path
-    for (int64_t n : { 5, 12, 16, 33, 64 }) {
+    for (int64_t n : { 5, 12, 16, 33, 64, 65, 128 }) {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split_down));
