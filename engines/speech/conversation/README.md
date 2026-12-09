@@ -360,6 +360,8 @@ detection finds the endpoint. Redirected output logs each update on its own line
 The LLM waits for that final transcript before answering. File and supplied-text
 input retain their existing one-shot behavior. Preview decoding runs on a bounded
 worker queue, so capture and noise/echo detection continue during ASR inference.
+Batch-only recognizers preview up to the first 15 seconds and decode the full
+captured utterance at the endpoint.
 If both ASR turn slots are occupied, capture drops the new utterance as a whole
 at its endpoint and asks the user to repeat it. This preserves accepted turn IDs
 and keeps the session available after the recognizer catches up. Priming replay

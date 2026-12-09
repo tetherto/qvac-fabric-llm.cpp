@@ -117,7 +117,7 @@ private:
 class AudioOutput {
 public:
     AudioOutput(bool play, int device, std::string output_path, const std::atomic<bool> & stop,
-                std::shared_ptr<DuplexAudioDevice> duplex = {});
+                std::shared_ptr<DuplexAudioDevice> duplex = {}, std::string input_path = {});
     ~AudioOutput();
     AudioOutput(const AudioOutput &) = delete;
     AudioOutput & operator=(const AudioOutput &) = delete;

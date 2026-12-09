@@ -104,6 +104,28 @@ void test_stalled_sink_has_bounded_critical_backlog() {
     require(bounded, "A stalled frontend allowed an unbounded critical-event backlog");
 }
 
+void test_coalesced_progress_follows_its_text() {
+    StalledSink sink;
+    std::ostream output(&sink);
+    EventWriter events(true, output, true);
+    events.state("speaking", {}, 1);
+    const bool entered = sink.wait_for_write();
+    if (!entered) sink.resume();
+    require(entered, "Asynchronous event sink did not start");
+    events.assistant_progress(1, 0, 4);
+    events.text("assistant_text", "New segment", 1);
+    events.assistant_progress(1, 4, 15);
+    sink.resume();
+    events.flush();
+    const auto text = sink.str();
+    const auto segment = text.find("\"type\":\"assistant_text\"");
+    const auto progress = text.find("\"type\":\"assistant_progress\"");
+    require(segment < progress && progress != std::string::npos &&
+            text.find("\"speaking_chars\":15", progress) != std::string::npos &&
+            text.find("\"type\":\"assistant_progress\"", progress + 1) == std::string::npos,
+            "The coalesced playback boundary must follow the text it refers to");
+}
+
 void test_failed_sink_is_reported_without_terminating_worker() {
     class FailedSink final : public std::streambuf {
         std::streamsize xsputn(const char *, std::streamsize) override { return 0; }
@@ -121,6 +143,13 @@ void test_json_escaping() {
     require(json_string(std::string(1, '\0')) == "\"\\u0000\"", "JSON NUL escaping");
     require(json_string(std::string(1, '\x1f')) == "\"\\u001f\"", "JSON control escaping");
     require(json_string("Fran\xc3\xa7" "ais") == "\"Fran\xc3\xa7" "ais\"", "Preserve UTF-8 text");
+    std::ostringstream output;
+    EventWriter events(true, output);
+    events.state("error", "model-\xff-\xc3\xa7-\xe2.gguf");
+    require(output.str().find("model-\xef\xbf\xbd-\xc3\xa7-\xef\xbf\xbd.gguf") != std::string::npos,
+            "Startup error must replace malformed UTF-8 without altering valid text");
+    require(json_string("\xed\xa0\x80") == "\"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\"",
+            "UTF-8 surrogate encodings must not appear verbatim in JSON");
 }
 
 void test_failed_speech_and_confirmed_words() {
@@ -273,6 +302,7 @@ int main() {
         test_json_escaping();
         test_stalled_sink_does_not_block_capture();
         test_stalled_sink_has_bounded_critical_backlog();
+        test_coalesced_progress_follows_its_text();
         test_failed_sink_is_reported_without_terminating_worker();
         test_failed_speech_and_confirmed_words();
         test_events();

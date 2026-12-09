@@ -23,12 +23,33 @@ function requestStop(child, timeoutMs) {
 }
 
 function readEvents(child, log, view, isLogFailed) {
-  child.stderr.on('data', bytes => { if (!isLogFailed()) log.write(bytes); });
+  const inputs = [child.stdout, child.stderr];
+  let waitingForDrain = false;
+  const resume = () => {
+    if (!waitingForDrain) return;
+    waitingForDrain = false;
+    for (const input of inputs) input.resume();
+  };
+  const logChunk = bytes => {
+    if (isLogFailed()) return;
+    if (!log.write(bytes)) {
+      waitingForDrain = true;
+      for (const input of inputs) input.pause();
+    }
+  };
+  log.on('drain', resume);
+  log.on('error', resume);
+  for (const input of inputs) input.on('data', logChunk);
   const lines = readline.createInterface({ input: child.stdout });
   lines.on('line', line => {
-    if (!isLogFailed()) log.write(`${line}\n`);
     try { view.accept(JSON.parse(line)); } catch { /* Native diagnostics remain in the log. */ }
   });
+  return () => {
+    log.off('drain', resume);
+    log.off('error', resume);
+    for (const input of inputs) input.off('data', logChunk);
+    lines.close();
+  };
 }
 
 async function closeLog(log, completion) {
@@ -42,7 +63,7 @@ async function runConversation(config, logPath, extraArguments = [], {
 } = {}) {
   const log = await createLog(logPath);
   const view = new TerminalView(output);
-  let child, stopTimer, failed = false, stopping = false;
+  let child, stopTimer, stopReading, failed = false, stopping = false;
   const reportError = message => errorOutput.write(`${escapeTerminalText(message)}\n`);
   const stop = () => {
     if (!child || stopping) return;
@@ -60,7 +81,7 @@ async function runConversation(config, logPath, extraArguments = [], {
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     child.stdin.on('error', () => {});
-    readEvents(child, log, view, () => failed);
+    stopReading = readEvents(child, log, view, () => failed);
     signals.on('SIGINT', stop);
     const code = await waitForChild(child, reportError);
     clearTimeout(stopTimer);
@@ -70,6 +91,7 @@ async function runConversation(config, logPath, extraArguments = [], {
   } finally {
     signals.removeListener('SIGINT', stop);
     clearTimeout(stopTimer);
+    stopReading?.();
     view.close();
     await closeLog(log, logCompletion);
   }

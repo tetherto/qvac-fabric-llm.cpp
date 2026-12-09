@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -29,6 +31,44 @@ public:
     ~TemporaryFile() { std::error_code ignored; std::filesystem::remove(path, ignored); }
     std::filesystem::path path;
 };
+
+std::string file_bytes(const std::filesystem::path & path) {
+    std::ifstream input(path, std::ios::binary);
+    require(bool(input), "Could not read WAV test fixture");
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+void test_recording_rejects_input_aliases() {
+    TemporaryFile source, hard_link, symlink, separate;
+    std::atomic<bool> stop{false};
+    const std::vector<float> pcm(capture_sample_rate / 10, 0.25f);
+    {
+        AudioOutput recording(false, -1, source.path.string(), stop);
+        recording.write(pcm.data(), pcm.size(), capture_sample_rate);
+    }
+    const auto original = file_bytes(source.path);
+    const auto try_alias = [&](const std::filesystem::path & destination) {
+        AudioOutput output(false, -1, destination.string(), stop, {}, source.path.string());
+        rejects([&] { output.write(pcm.data(), pcm.size(), capture_sample_rate); });
+        require(file_bytes(source.path) == original, "Output alias changed the input WAV bytes");
+    };
+    try_alias(source.path);
+    std::filesystem::create_hard_link(source.path, hard_link.path);
+    try_alias(hard_link.path);
+    std::error_code link_error;
+    std::filesystem::create_symlink(source.path, symlink.path, link_error);
+#ifndef _WIN32
+    require(!link_error, "Could not create symlink regression fixture");
+#endif
+    if (!link_error) try_alias(symlink.path);
+    {
+        AudioOutput output(false, -1, separate.path.string(), stop, {}, source.path.string());
+        output.write(pcm.data(), pcm.size(), capture_sample_rate);
+    }
+    require(file_bytes(separate.path) == original && file_bytes(source.path) == original,
+            "A distinct WAV recording did not preserve the input");
+}
+
 void test_headless_recording() {
     TemporaryFile file;
     std::atomic<bool> stop{false};
@@ -394,6 +434,7 @@ void test_live_capture_readiness() {
 int main() {
     try {
         test_headless_recording();
+        test_recording_rejects_input_aliases();
         test_played_speech_snapshot_uses_only_audible_frames();
         test_played_speech_snapshot_survives_interruption_reset();
         test_played_speech_snapshot_fails_conservatively();

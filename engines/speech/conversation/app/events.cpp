@@ -1,5 +1,6 @@
 #include "events.h"
 #include "pipe_output.h"
+#include "../src/terminal_text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +32,16 @@ std::string device_array(const std::vector<AudioDeviceInfo> & devices) {
 
 std::string json_string(const std::string & value) {
     std::string result = "\"";
-    for (unsigned char character : value) {
+    for (std::size_t index = 0; index < value.size();) {
+        const auto character = static_cast<unsigned char>(value[index]);
+        if (character >= 0x80) {
+            const auto size = detail::utf8_sequence_size(value, index);
+            if (size) result.append(value, index, size);
+            else result += "\xef\xbf\xbd";
+            index += size ? size : 1;
+            continue;
+        }
+        ++index;
         switch (character) {
         case '"': result += "\\\""; break;
         case '\\': result += "\\\\"; break;
@@ -67,7 +77,7 @@ public:
         if (failure_) std::rethrow_exception(failure_);
         if (!key.empty()) {
             const auto pending = std::find_if(queue_.begin(), queue_.end(), [&](const Entry & entry) { return entry.key == key; });
-            if (pending != queue_.end()) { pending->json = json; return; }
+            if (pending != queue_.end()) queue_.erase(pending);
         }
         if (queue_.size() == maximum_pending_events) {
             throw std::runtime_error("Frontend event backlog exceeded its limit; resume reading native events");

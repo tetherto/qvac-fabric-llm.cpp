@@ -355,22 +355,22 @@ private:
     }
 
     std::optional<ListeningTurn> deliver(PersistentAudioInput & input, const InterjectionDecision & decision,
-                                         const std::string & checked_transcript, EventWriter & events,
+                                         const InterjectionCandidate & checked, EventWriter & events,
                                          int turn, const std::function<void()> & accepted) {
-        auto delivered = deliver_interjection(input, decision.text, checked_transcript, poll_interval, [&] {
+        auto delivered = deliver_interjection(input, decision.text, checked.latest_text, poll_interval, [&] {
             watch_.interjected();
             accepted();
             constexpr auto message = "The assistant is joining the conversation.";
             events.notice(message);
             if (!events.enabled()) terminal_display().write(std::string("\n") + message + '\n');
             trace(turn, "accepted");
-        });
+        }, checked.source_offset != 0);
         if (delivered && delivered->interjection.empty()) trace(turn, "delivery=ordinary_reply_after_endpoint");
         if (!delivered) trace(turn, "declined=no_active_speech");
         return delivered;
     }
 
-    std::optional<std::string> ready(int turn, const InterjectionCandidate & candidate, const std::string & proposed_text,
+    std::optional<InterjectionCandidate> ready(int turn, const InterjectionCandidate & candidate, const std::string & proposed_text,
                Cancellation & session, EventWriter & events) {
         const auto started = std::chrono::steady_clock::now();
         const auto latest = watch_.refresh(turn, candidate);
@@ -391,7 +391,7 @@ private:
             std::chrono::steady_clock::now() - started).count();
         trace(turn, std::string("decision=") + (accepted ? "SPEAK" : "WAIT") +
                     " duration_ms=" + std::to_string(elapsed));
-        return accepted ? std::optional<std::string>(latest->latest_text) : std::nullopt;
+        return accepted ? latest : std::nullopt;
     }
 
     void disable(EventWriter & events, const std::exception & error) {
@@ -536,7 +536,7 @@ int run_session(Options options, EventWriter & events) {
     if ((options.interruption || options.assistant_interruption) && options.text.empty() && options.input_wav.empty()) {
         run_interactive_turns(options, pipeline, playback_rate, controls, cancellation, events, *recognizer, *language_model);
     } else {
-        AudioOutput output(options.play, options.playback_device, options.output_wav, controls.stop());
+        AudioOutput output(options.play, options.playback_device, options.output_wav, controls.stop(), {}, options.input_wav);
         run_turns(options, pipeline, output, controls, cancellation, events, *recognizer);
     }
     if (!events.enabled()) terminal_display().clear_preview();
