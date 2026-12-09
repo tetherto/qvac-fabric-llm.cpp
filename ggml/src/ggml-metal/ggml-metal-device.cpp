@@ -791,12 +791,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate(ggml_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm(ggml_metal_library_t lib) {
-    const char * name = "kernel_dsv4_hc_post_norm_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm(ggml_metal_library_t lib, bool xh, bool xh_only) {
+    const char * base = "kernel_dsv4_hc_post_norm_f32";
+    const char * name = xh_only ? "kernel_dsv4_hc_post_norm_f32_xh_only" : xh ? "kernel_dsv4_hc_post_norm_f32_xh" : "kernel_dsv4_hc_post_norm_f32";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, xh || xh_only, FC_HC_POST_NORM + 0);
+        ggml_metal_cv_set_bool(cv, xh_only,       FC_HC_POST_NORM + 1);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
     }
 
     return res;

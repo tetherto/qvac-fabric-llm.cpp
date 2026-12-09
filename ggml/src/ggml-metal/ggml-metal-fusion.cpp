@@ -542,9 +542,10 @@ static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
 // of the first 256, the up projection to hc*n_embd gates and the gated mean of the streams, in one kernel
 // (kernel_hc_pre_mm). M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench steps: 1 token 9.44 -> 9.18 ms, 4 tokens 14.11 -> 13.93,
 // 8 tokens tie; at 16 and 32 tokens the scalar kernel loses 2% and 5% against the few-row MMA up projection.
-// 4 streams take kernel_hc_pre_mm_mma, on the matrix units, to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens (see
-// ggml-metal-fusion.h); where the encoder cannot take it (GGML_METAL_HC_PRE_MMA=0, no simdgroup matrices) it leaves the
-// groups of more than GGML_METAL_HC_PRE_MM_MAX_TOKENS tokens unfused
+// 4 streams take kernel_hc_pre_mm_mma (simdgroup MMA) or kernel_hc_pre_mm_sk (the M5's matrix units, from 9 tokens), to
+// GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA tokens (see ggml-metal-fusion.h); where the encoder cannot take them
+// (GGML_METAL_HC_PRE_MMA=0, no simdgroup matrices) it leaves the groups of more than GGML_METAL_HC_PRE_MM_MAX_TOKENS
+// tokens unfused
 
 static bool ggml_metal_fusion_check_hc_pre_mm(
         const ggml_metal_fusion      * fusion,
@@ -626,7 +627,8 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
 // MUL_MAT + SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE: the whole Qwen4 hyper-connection mixer after its norm. The
 // down projection [hc*n_embd -> 256 + hc] runs few threadgroups (one per 8 output rows), so it splits K over the grid
 // and the tail (kernel_hc_pre_mm_mma) adds the partial sums up as it reads them. The down projection must feed only the
-// SCALE; the encoder falls back to the mat-mul alone when it does not split (ggml_metal_op_mul_mat_mma_nsplit)
+// SCALE; the encoder falls back to the mat-mul alone when it does not split (ggml_metal_op_mul_mat_mma_nsplit). After the
+// combine + norm (GGML_METAL_FUSION_HC_POST_NORM) the skinny mixer path takes the group (ggml_metal_op_sk_mix_check)
 static bool ggml_metal_fusion_check_hc_mix(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
@@ -644,7 +646,7 @@ static bool ggml_metal_fusion_check_hc_mix(
 
     if (sc->src[0] != down || down->type != GGML_TYPE_F32 || !ggml_is_contiguous(down) ||
         (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_Q8_0) || w->ne[2] != 1 || w->ne[3] != 1 ||
-        xd->type != GGML_TYPE_F32 || xd->ne[2] != 1 || xd->ne[3] != 1 || !ggml_metal_op_mul_mat_use_mma(down) ||
+        xd->type != GGML_TYPE_F32 || xd->ne[2] != 1 || xd->ne[3] != 1 ||
         x->ne[1] != 4 || pre->ne[0] % 8 != 0 || node_idxs[idx + 1] != node_idxs[idx] + 1) {
         return false;
     }
