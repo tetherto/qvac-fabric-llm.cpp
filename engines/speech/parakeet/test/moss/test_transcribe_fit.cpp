@@ -143,6 +143,23 @@ void check_host_budget(const FitResult &fit) {
         "scheduler host allocations falsely fit within 1 GiB");
 }
 
+// A memory budget in the options replaces the device's free memory reading:
+// the verdict holds at exactly the projected total and fails one byte under.
+void check_budget(const std::filesystem::path & path, const FitResult & fit) {
+    TranscribeOptions options;
+    options.model_path = path.string();
+    options.coreml.memory_budget_bytes = (int64_t) fit.ggml_required_bytes;
+    const auto at = parakeet::moss::fit_params(options, {}, SHORT_SECONDS, 0);
+    check(at.device_free_bytes == fit.ggml_required_bytes, "the budget is the free memory the fit used");
+    check(at.fits && at.ggml_only_fits && at.coreml.fits && at.ggml_required_bytes == fit.ggml_required_bytes,
+          "a budget of exactly the projected total fits");
+    options.coreml.memory_budget_bytes = (int64_t) fit.ggml_required_bytes - 1;
+    const auto under = parakeet::moss::fit_params(options, {}, SHORT_SECONDS, 0);
+    check(!under.fits && !under.ggml_only_fits && !under.coreml.fits && under.status == FitStatus::Failure &&
+              under.reason == "does-not-fit",
+          "a budget one byte under the projected total does not fit");
+}
+
 void check_thread_scaling(const std::filesystem::path &path) {
   TranscribeOptions options;
   options.model_path = path.string();
@@ -181,6 +198,7 @@ int main() try {
     check_scaling(path, fit);
     check_runtime_parity(path, fit);
     check_host_budget(fit);
+    check_budget(path, fit);
     check_thread_scaling(path);
     std::filesystem::remove(path);
     check_real_model();

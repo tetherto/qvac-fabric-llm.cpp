@@ -46,7 +46,8 @@ set(PARAKEET_COREML_OBJC_SOURCES
 # Parakeet's adoption of the shared Core ML runtime (coreml): C++
 # compiled with the runtime's namespace (QVAC_COREML_NS=parakeet_coreml).
 set(PARAKEET_COREML_RUNTIME_GLUE_SOURCES
-    src/coreml/parakeet_coreml_sidecars.cpp)
+    src/coreml/parakeet_coreml_sidecars.cpp
+    src/moss/transcribe_coreml_slot.cpp)
 set(PARAKEET_COREML_RUNTIME_NS parakeet_coreml)
 
 # ccache shaves ~30 % off iterative rebuild time on developer machines.
@@ -247,6 +248,7 @@ set(PARAKEET_MOSS_SOURCES
     src/moss/transcribe_decoder.cpp
     src/moss/transcribe_text.cpp
     src/moss/transcribe_fit.cpp
+    src/moss/transcribe_fit_verdict.cpp
     src/moss/transcribe_engine.cpp
     src/moss/transcribe_cli.cpp
 )
@@ -480,6 +482,7 @@ if (PARAKEET_BUILD_LIBRARY)
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f358
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f745
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/nemotron-diar-f1125
+        ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-transcribe-enc-f3000
         ${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/sortformer-diar-f410)
     qvac_coreml_add_to(qvac-parakeet NAMESPACE ${PARAKEET_COREML_RUNTIME_NS} PREFIX PARAKEET ENABLE ${PARAKEET_COREML}
                        TEMPLATES ${PARAKEET_COREML_TEMPLATE_DIRS})
@@ -646,11 +649,14 @@ if (PARAKEET_BUILD_TESTS)
         add_executable(test-parakeet-coreml-route
             test/test_coreml_route.cpp
             src/parakeet_coreml_path.cpp
+            src/moss/transcribe_fit_verdict.cpp
             ${PARAKEET_COREML_RUNTIME_GLUE_SOURCES})
         target_compile_definitions(test-parakeet-coreml-route PRIVATE QVAC_COREML_NS=qvac_coreml_test
-            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates")
+            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates"
+            PARAKEET_MOSS_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/moss-transcribe-enc-f3000")
         target_include_directories(test-parakeet-coreml-route PRIVATE
-            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include)
+            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
         target_compile_features(test-parakeet-coreml-route PRIVATE cxx_std_17)
         target_link_libraries(test-parakeet-coreml-route PRIVATE qvac-coreml-test-runtime)
         parakeet_apply_ccache(test-parakeet-coreml-route)
@@ -1749,6 +1755,32 @@ if (PARAKEET_BUILD_TESTS)
         ARGS  "${CMAKE_CURRENT_SOURCE_DIR}/test/samples/diarization-sample-16k.wav")
     set_property(TEST test-moss-transcribe-coreml-parity PROPERTY SKIP_RETURN_CODE 77)
 
+    # The encoder generated from a MOSS-Transcribe GGUF that has no bundle
+    # beside it (PARAKEET_TEST_MOSS_GENERATED_GGUF): generation into an empty
+    # cache, window and transcript parity against ggml, cache adoption, fit
+    # before and after, unvalidated units and memory-degrade. Registered only
+    # with the GGUF set; it has no skip path then.
+    set(PARAKEET_TEST_MOSS_GENERATED_GGUF "" CACHE FILEPATH
+        "parakeet: a MOSS-Transcribe GGUF with no -encoder.mlmodelc beside it, for the generated Core ML encoder")
+    if (PARAKEET_COREML AND PARAKEET_TEST_MOSS_GENERATED_GGUF)
+        add_executable(test-moss-transcribe-coreml-generated test/moss/test_transcribe_coreml_generated.cpp
+            ${PARAKEET_MOSS_TEST_SOURCES} src/coreml/parakeet_coreml_shape.cpp ${PARAKEET_COREML_OBJC_SOURCES})
+        target_link_libraries(test-moss-transcribe-coreml-generated PRIVATE ggml parakeet-backend-defs
+            ${PARAKEET_FOUNDATION_FRAMEWORK} ${PARAKEET_COREML_FRAMEWORK})
+        target_include_directories(test-moss-transcribe-coreml-generated PRIVATE src include ggml/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+        target_compile_definitions(test-moss-transcribe-coreml-generated PRIVATE PARAKEET_USE_COREML)
+        parakeet_apply_backend_defs(test-moss-transcribe-coreml-generated)
+        parakeet_apply_ccache(test-moss-transcribe-coreml-generated)
+        parakeet_test_use_coreml_runtime(test-moss-transcribe-coreml-generated)
+        add_test(NAME test-moss-transcribe-coreml-generated
+            COMMAND test-moss-transcribe-coreml-generated
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/samples/diarization-sample-16k.wav")
+        set_tests_properties(test-moss-transcribe-coreml-generated PROPERTIES
+            LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400
+            ENVIRONMENT "MOSS_TRANSCRIBE_GENERATED_MODEL=${PARAKEET_TEST_MOSS_GENERATED_GGUF}")
+    endif()
+
     # Not a test: times one 30 s window on the staged sidecar against the
     # ggml GPU encoder (median of 5 after a warm-up) as a markdown row.
     add_executable(bench-moss-transcribe-coreml test/moss/bench_transcribe_coreml.cpp
@@ -2078,6 +2110,13 @@ if (PARAKEET_BUILD_TESTS)
         # passes overlapped with background prepares and loads, footprint and
         # ANECompilerService sampled. A measurement tool, not a ctest: it needs
         # a cold ANE and minutes per run.
+        # The same validation for the MOSS-Transcribe encoder template:
+        # transcriptions of one window overlapped with the encoder's
+        # background prepare and load.
+        add_executable(moss-transcribe-coreml-memory test/moss/transcribe_coreml_memory.cpp)
+        target_link_libraries(moss-transcribe-coreml-memory PRIVATE qvac-parakeet)
+        target_include_directories(moss-transcribe-coreml-memory PRIVATE include src ggml/include)
+        parakeet_apply_ccache(moss-transcribe-coreml-memory)
         add_executable(diarizer-coreml-memory test/diarizer_coreml_memory.cpp)
         target_link_libraries(diarizer-coreml-memory PRIVATE qvac-parakeet)
         target_include_directories(diarizer-coreml-memory PRIVATE include src ggml/include)
@@ -2390,6 +2429,12 @@ if (PARAKEET_BUILD_TESTS)
             set_property(TEST ${route_test} PROPERTY SKIP_REGULAR_EXPRESSION "SKIP: ")
         endforeach()
         set_property(TEST test_route_probe_runtime PROPERTY SKIP_RETURN_CODE 77)
+        add_test(
+            NAME test-bench-moss-transcribe-coreml
+            COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/test_bench_moss_transcribe_coreml.py")
+        set_property(TEST test-bench-moss-transcribe-coreml PROPERTY LABELS "unit")
+        set_property(TEST test-bench-moss-transcribe-coreml PROPERTY ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
         add_test(
             NAME test-export-moss-transcribe-coreml
             COMMAND ${Python3_EXECUTABLE}
