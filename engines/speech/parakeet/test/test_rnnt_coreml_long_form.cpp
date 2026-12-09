@@ -4,22 +4,27 @@
 // transcribed in separate child processes with Core ML enabled and disabled.
 // An over-capacity result can report encoder_used_coreml only when the Engine
 // selected the fixed-capacity long-form plan and every window used Core ML.
+// The children re-execute this binary (spawn_child.h) rather than continue
+// after fork(), which cannot compile Metal pipelines.
+//
+// usage: test-rnnt-coreml-long-form <rnnt.gguf> <wav> <fixed-mel-frames> <target-seconds>
+//            <min-token-similarity> <windowed-coreml|cache-aware|native-context>
+//        (internal: --child <gguf> <wav> <target-seconds> <disable-coreml> <disable-windowing>
+//         <deterministic-cpu>, flags 0 or 1, payload on fd 3)
 
 #include "coreml_test_options.h"
 #include "parakeet/engine.h"
+#include "spawn_child.h"
 #include "test_utils.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
-
-#ifndef _WIN32
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 #ifndef _WIN32
 namespace {
@@ -48,92 +53,79 @@ std::vector<float> tile_to_seconds(const std::vector<float> & source,
     return samples;
 }
 
-std::string run_child(const std::string & gguf, const std::string & wav,
+// The child: one Engine transcribes the tiled input; returns the payload.
+std::string run_engine(const std::string & gguf, const std::string & wav,
+                       int target_seconds, bool disable_coreml,
+                       bool disable_windowing, bool deterministic_cpu) {
+    if (disable_coreml) {
+        setenv("PARAKEET_COREML_DISABLE", "1", 1);
+    } else {
+        unsetenv("PARAKEET_COREML_DISABLE");
+    }
+
+    std::vector<float> source;
+    int sample_rate = 0;
+    if (!parakeet_test::load_wav_pcm16le_mono(wav, source, sample_rate) ||
+        source.empty()) {
+        throw std::runtime_error("cannot read " + wav);
+    }
+    const std::vector<float> samples =
+        tile_to_seconds(source, sample_rate, target_seconds);
+
+    parakeet::EngineOptions opts;
+    opts.model_gguf_path = gguf;
+    opts.n_gpu_layers = 999;
+    if (deterministic_cpu) {
+        // Exact token equality needs a stable reduction order in both
+        // children; other modes exercise the GPU with a similarity gate.
+        constexpr int kReferenceThreads = 2;
+        opts.n_gpu_layers = 0;
+        opts.n_threads = kReferenceThreads;
+    }
+    if (disable_windowing) {
+        opts.long_form_window_frames = -1;
+    }
+    // Wait for every sidecar at construction: they load in the
+    // background otherwise, and the call would run on ggml.
+    if (!disable_coreml) opts.coreml = coreml_ready_options();
+    parakeet::Engine engine(opts);
+    const parakeet::EngineResult result = engine.transcribe_samples(
+        samples.data(), static_cast<int>(samples.size()), sample_rate);
+
+    std::ostringstream payload;
+    payload << "coreml_available=" << (engine.encoder_on_coreml() ? 1 : 0)
+            << "\ncoreml_planned="
+            << (coreml_sidecar_planned(engine.coreml_status_json()) ? 1 : 0)
+            << "\ncoreml_used=" << (result.encoder_used_coreml ? 1 : 0)
+            << "\nmel_frames=" << result.mel_frames
+            << "\nencoder_frames=" << result.encoder_frames
+            << "\ntokens=";
+    for (size_t i = 0; i < result.token_ids.size(); ++i) {
+        if (i > 0) payload << ',';
+        payload << result.token_ids[i];
+    }
+    payload << '\n';
+    return payload.str();
+}
+
+// Runs this binary in its --child mode and returns the payload, or an empty
+// string (reported) when the child failed.
+std::string run_child(const char * self, const std::string & gguf, const std::string & wav,
                       int target_seconds, bool disable_coreml,
                       bool disable_windowing, bool deterministic_cpu = false) {
-    int fds[2];
-    if (pipe(fds) != 0) return {};
-
-    const pid_t pid = fork();
-    if (pid == 0) {
-        close(fds[0]);
-        if (disable_coreml) {
-            setenv("PARAKEET_COREML_DISABLE", "1", 1);
-        } else {
-            unsetenv("PARAKEET_COREML_DISABLE");
-        }
-
-        std::vector<float> source;
-        int sample_rate = 0;
-        if (!parakeet_test::load_wav_pcm16le_mono(wav, source, sample_rate) ||
-            source.empty()) {
-            close(fds[1]);
-            _exit(2);
-        }
-        const std::vector<float> samples =
-            tile_to_seconds(source, sample_rate, target_seconds);
-
-        try {
-            parakeet::EngineOptions opts;
-            opts.model_gguf_path = gguf;
-            opts.n_gpu_layers = 999;
-            if (deterministic_cpu) {
-                // Exact token equality needs a stable reduction order in both
-                // children; other modes exercise the GPU with a similarity gate.
-                constexpr int kReferenceThreads = 2;
-                opts.n_gpu_layers = 0;
-                opts.n_threads = kReferenceThreads;
-            }
-            if (disable_windowing) {
-                opts.long_form_window_frames = -1;
-            }
-            // Wait for every sidecar at construction: they load in the
-            // background otherwise, and the call would run on ggml.
-            if (!disable_coreml) opts.coreml = coreml_ready_options();
-            parakeet::Engine engine(opts);
-            const parakeet::EngineResult result = engine.transcribe_samples(
-                samples.data(), static_cast<int>(samples.size()), sample_rate);
-
-            std::ostringstream payload;
-            payload << "coreml_available=" << (engine.encoder_on_coreml() ? 1 : 0)
-                    << "\ncoreml_planned="
-                    << (coreml_sidecar_planned(engine.coreml_status_json()) ? 1 : 0)
-                    << "\ncoreml_used=" << (result.encoder_used_coreml ? 1 : 0)
-                    << "\nmel_frames=" << result.mel_frames
-                    << "\nencoder_frames=" << result.encoder_frames
-                    << "\ntokens=";
-            for (size_t i = 0; i < result.token_ids.size(); ++i) {
-                if (i > 0) payload << ',';
-                payload << result.token_ids[i];
-            }
-            payload << '\n';
-            const std::string body = payload.str();
-            for (size_t offset = 0; offset < body.size();) {
-                const ssize_t written =
-                    write(fds[1], body.data() + offset, body.size() - offset);
-                if (written <= 0) break;
-                offset += static_cast<size_t>(written);
-            }
-            close(fds[1]);
-            _exit(0);
-        } catch (...) {
-            close(fds[1]);
-            _exit(3);
-        }
+    const char * mode = disable_coreml ? "ggml" : "coreml";
+    const parakeet_test::ChildRun run = parakeet_test::run_child_process(
+        {self, "--child", gguf, wav, std::to_string(target_seconds),
+         disable_coreml ? "1" : "0", disable_windowing ? "1" : "0",
+         deterministic_cpu ? "1" : "0"});
+    if (!run.exited_cleanly() || run.payload.rfind("error=", 0) == 0) {
+        std::string error = run.payload.rfind("error=", 0) == 0 ? run.payload.substr(6) : std::string();
+        while (!error.empty() && error.back() == '\n') error.pop_back();
+        std::fprintf(stderr, "[rnnt-coreml-long-form] child (%s) %s%s%s\n", mode,
+                     run.how().c_str(), error.empty() ? "" : ": ", error.c_str());
+        return {};
     }
-
-    close(fds[1]);
-    std::string output;
-    char chunk[4096];
-    ssize_t count = 0;
-    while ((count = read(fds[0], chunk, sizeof(chunk))) > 0) {
-        output.append(chunk, static_cast<size_t>(count));
-    }
-    close(fds[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return {};
-    return output;
+    return run.payload;
 }
 
 bool parse_bool_line(const std::string & line, const char * key, bool & value) {
@@ -197,6 +189,20 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "[rnnt-coreml-long-form] SKIP: Core ML is Apple-only.\n");
     return 0;
 #else
+    if (argc == 8 && std::string(argv[1]) == "--child") {
+        std::string payload;
+        int rc = 0;
+        try {
+            payload = run_engine(argv[2], argv[3], std::atoi(argv[4]),
+                                 std::string(argv[5]) == "1", std::string(argv[6]) == "1",
+                                 std::string(argv[7]) == "1");
+        } catch (const std::exception & e) {
+            payload = std::string("error=") + e.what() + "\n";
+            rc = 3;
+        }
+        parakeet_test::write_payload(payload);
+        return rc;
+    }
     if (argc != 7) {
         std::fprintf(stderr,
             "usage: %s <rnnt.gguf> <wav> <fixed-mel-frames> "
@@ -218,7 +224,7 @@ int main(int argc, char ** argv) {
     }
 
     const ChildResult coreml = parse_result(
-        run_child(gguf, wav, target_seconds,
+        run_child(argv[0], gguf, wav, target_seconds,
                   /*disable_coreml=*/false,
                   /*disable_windowing=*/false, native_context));
     if (!coreml.parsed) {
@@ -259,7 +265,7 @@ int main(int argc, char ** argv) {
     }
 
     const ChildResult ggml = parse_result(
-        run_child(gguf, wav, target_seconds,
+        run_child(argv[0], gguf, wav, target_seconds,
                   /*disable_coreml=*/true,
                   /*disable_windowing=*/cache_aware, native_context));
     if (!ggml.parsed || ggml.coreml_available || ggml.coreml_planned || ggml.coreml_used) {
