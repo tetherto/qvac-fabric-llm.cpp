@@ -2194,6 +2194,26 @@ typedef struct {
     int64_t ne01;
 } ggml_metal_kargs_argmax;
 
+// GGML_OP_SPEC_ACCEPT
+#define GGML_METAL_SPEC_ACCEPT_K1_MAX 64
+
+typedef struct {
+    int32_t  mode;
+    int32_t  k1;
+    int32_t  nb;
+    int32_t  mask_token;
+    int32_t  n_seq;
+    int32_t  n_sec;   // POS: position sections
+    int32_t  has_d;   // MASK: over cell lists
+    int64_t  n_kv;    // MASK: mask columns
+    int64_t  n_rows_a; // MASK: mask rows (ne[1])
+    uint64_t nba0;    // MASK: mask strides
+    uint64_t nba1;
+    uint64_t nba3;
+    uint64_t nbd0;    // MASK: cell list strides
+    uint64_t nbd1;
+} ggml_metal_kargs_spec_accept;
+
 typedef struct {
     uint32_t points;
     uint32_t samples;

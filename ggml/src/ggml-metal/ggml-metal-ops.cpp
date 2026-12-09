@@ -720,6 +720,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_argmax(ctx, idx);
             } break;
+        case GGML_OP_SPEC_ACCEPT:
+            {
+                n_fuse = ggml_metal_op_spec_accept(ctx, idx);
+            } break;
         case GGML_OP_OPT_STEP_ADAMW:
             {
                 n_fuse = ggml_metal_op_opt_step_adamw(ctx, idx);
@@ -10361,6 +10365,71 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_spec_accept(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * seqs = op->src[2];
+    const ggml_tensor * a    = op->src[3];
+    const ggml_tensor * d    = op->src[6];
+
+    const int32_t mode = op->op_params[0];
+    const int32_t k1   = op->op_params[1];
+    const int32_t nb   = op->op_params[2];
+
+    GGML_ASSERT(k1 <= GGML_METAL_SPEC_ACCEPT_K1_MAX);
+
+    const int32_t n_seq = (int32_t) seqs->ne[1];
+
+    ggml_metal_kargs_spec_accept args = {
+        /*.mode       =*/ mode,
+        /*.k1         =*/ k1,
+        /*.nb         =*/ nb,
+        /*.mask_token =*/ op->op_params[3],
+        /*.n_seq      =*/ n_seq,
+        /*.n_sec      =*/ mode == GGML_SPEC_ACCEPT_POS ? (int32_t) (ggml_nelements(a)/((int64_t) nb*n_seq)) : 0,
+        /*.has_d      =*/ d != nullptr,
+        /*.n_kv       =*/ mode == GGML_SPEC_ACCEPT_MASK ? a->ne[0] : 0,
+        /*.n_rows_a   =*/ mode == GGML_SPEC_ACCEPT_MASK ? a->ne[1] : 0,
+        /*.nba0       =*/ a ? a->nb[0] : 0,
+        /*.nba1       =*/ a ? a->nb[1] : 0,
+        /*.nba3       =*/ a ? a->nb[3] : 0,
+        /*.nbd0       =*/ d ? d->nb[0] : 0,
+        /*.nbd1       =*/ d ? d->nb[1] : 0,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_spec_accept(lib);
+
+    // unused sources are bound to the destination
+    const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+    auto bid_or_dst = [&](const ggml_tensor * t) { return t ? ggml_metal_get_buffer_id(t) : bid_dst; };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[3]), 4);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[4]), 5);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[5]), 6);
+    ggml_metal_encoder_set_buffer  (enc, bid_or_dst(op->src[6]), 7);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst, 8);
+
+    if (mode == GGML_SPEC_ACCEPT_MASK) {
+        // a column of the mask a thread
+        const int nth = 256;
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_seq, (int) ((args.n_kv + nth - 1)/nth), 1, nth, 1, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_seq, 1, 1, 1, 1, 1);
+    }
 
     return 1;
 }

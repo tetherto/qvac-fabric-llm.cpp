@@ -150,6 +150,29 @@ LLAMA_API void    llama_set_output_argmax(struct llama_context * ctx, bool value
 // The arg-max of the logits row of output i of the last batch, -1 when the context did not compute it
 LLAMA_API int32_t llama_get_argmax_ith   (struct llama_context * ctx, int32_t i);
 
+// Device-side acceptance of greedy token trees (Metal). A target context keeps the arg-max of a batch whose rows are all
+// outputs in a device buffer too, which a draft context's next batches read before the host has the target's results
+LLAMA_API bool    llama_set_argmax_dev (struct llama_context * ctx, bool value);
+// Rows of the last batch of ctx whose arg-max is in the device buffer: all of them for one ubatch of outputs, else 0
+LLAMA_API int32_t llama_argmax_dev_rows(struct llama_context * ctx);
+
+struct llama_spec_accept_seq {
+    llama_seq_id seq_id;
+    int32_t      root;   // target batch row of the token sampled before the tree
+    int32_t      n_rows; // the root and the tree's nodes, consecutive rows
+};
+
+// For a draft context whose target (ctx_other) has just submitted a batch of token trees (tree: token and parent row of
+// each of its first n_rows rows, parent -1 at a root): its next two batches are an inject of k1 rows a sequence (embd
+// rows, placeholders) and a draft of nb rows a sequence (the tokens are placeholders, the positions continue after the
+// k1 inject rows), both in the order of seqs. They take the accepted path's rows, the next token, the positions, cells
+// and mask entries from the target's arg-max on the device (ggml_spec_accept), with no host step between the batches.
+// After the draft batch, the cells past each accepted path belong to that sequence until the caller removes them
+// (llama_memory_seq_rm from the root position + path length). Cleared by the draft batch
+LLAMA_API bool llama_spec_accept_set  (struct llama_context * ctx, const struct llama_spec_accept_seq * seqs, int32_t n_seq,
+        const int32_t * tree, int32_t n_rows, int32_t k1, int32_t nb, llama_token mask_token);
+LLAMA_API void llama_spec_accept_clear(struct llama_context * ctx);
+
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0

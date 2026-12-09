@@ -12,6 +12,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1915,6 +1917,158 @@ void llama_context::layer_inp_dev_alloc() {
     }
 }
 
+bool llama_context::set_argmax_dev(bool value) {
+    synchronize();
+
+    argmax_dev      = nullptr;
+    argmax_dev_rows = 0;
+    buf_argmax_dev.reset();
+    ctx_argmax_dev.reset();
+
+    if (!value) {
+        return true;
+    }
+
+    ggml_backend_dev_t dev = model.dev_output();
+
+    // the draft context's ops that read the buffer run on its device (a host op would read it at submit time)
+    {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_probe(ggml_init(params));
+        ggml_tensor * am   = ggml_new_tensor_1d(ctx_probe.get(), GGML_TYPE_I32, 4);
+        ggml_tensor * tree = ggml_new_tensor_2d(ctx_probe.get(), GGML_TYPE_I32, 2, 4);
+        ggml_tensor * seqs = ggml_new_tensor_2d(ctx_probe.get(), GGML_TYPE_I32, 2, 1);
+        ggml_tensor * op   = ggml_spec_accept(ctx_probe.get(), am, tree, seqs, nullptr, nullptr, nullptr, nullptr,
+                GGML_SPEC_ACCEPT_PATH, 2, 2, 0);
+        if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || !ggml_backend_dev_supports_op(dev, op)) {
+            return false;
+        }
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_argmax_dev.reset(ggml_init(params));
+
+    argmax_dev = ggml_new_tensor_1d(ctx_argmax_dev.get(), GGML_TYPE_I32, cparams.n_batch);
+    ggml_set_name(argmax_dev, "argmax_dev");
+
+    auto * buft = ggml_backend_dev_buffer_type(dev);
+
+    buf_argmax_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_argmax_dev.get(), buft));
+    if (!buf_argmax_dev) {
+        argmax_dev = nullptr;
+        ctx_argmax_dev.reset();
+        return false;
+    }
+
+    // the token embeddings for the anchors of a draft context: on the device as they are, else a device buffer over
+    // their host memory (a unified-memory device such as Metal maps it without a copy)
+    tok_embd_dev = nullptr;
+    buf_tok_embd_dev.reset();
+    ctx_tok_embd_dev.reset();
+    if (model.tok_embd != nullptr && model.tok_embd->buffer != nullptr) {
+        ggml_backend_buffer_t buf_te = model.tok_embd->buffer;
+        if (dev != nullptr && ggml_backend_dev_supports_buft(dev, ggml_backend_buffer_get_type(buf_te))) {
+            tok_embd_dev = model.tok_embd;
+        } else if (dev != nullptr && ggml_backend_buffer_is_host(buf_te)) {
+            const size_t nbytes = ggml_nbytes(model.tok_embd);
+            ggml_backend_buffer_t buf_map = ggml_backend_dev_buffer_from_host_ptr(dev, model.tok_embd->data, nbytes, nbytes);
+            if (buf_map != nullptr) {
+                ggml_init_params tparams = {
+                    /*.mem_size   =*/ ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx_tok_embd_dev.reset(ggml_init(tparams));
+                buf_tok_embd_dev.reset(buf_map);
+                tok_embd_dev = ggml_dup_tensor(ctx_tok_embd_dev.get(), model.tok_embd);
+                ggml_set_name(tok_embd_dev, "token_embd_dev");
+                if (ggml_backend_tensor_alloc(buf_map, tok_embd_dev, model.tok_embd->data) != GGML_STATUS_SUCCESS) {
+                    tok_embd_dev = nullptr;
+                    buf_tok_embd_dev.reset();
+                    ctx_tok_embd_dev.reset();
+                }
+            }
+        }
+    }
+    if (tok_embd_dev == nullptr) {
+        LLAMA_LOG_WARN("%s: the token embeddings are not readable on the device: a draft context cannot take its anchors there\n", __func__);
+    }
+
+    // the graphs that compute the arg-max now also write it to the buffer: graph_params() differ, so none is reused
+
+    return true;
+}
+
+bool llama_context::spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
+        int32_t k1, int32_t nb, llama_token mask_token) {
+    spec_accept_clear();
+
+    llama_context * tgt = cparams.ctx_other;
+    if (tgt == nullptr || tgt->get_argmax_dev() == nullptr || tgt->get_tok_embd_dev() == nullptr || tgt->get_argmax_dev_rows() < n_rows) {
+        return false;
+    }
+    if (n_seq <= 0 || n_rows <= 0 || k1 < 1 || nb < 1 || k1 > 64) {
+        return false;
+    }
+
+    auto & st = spec_accept;
+
+    st.seq_ids.resize(n_seq);
+    st.seqs.resize(2*n_seq);
+    for (int32_t s = 0; s < n_seq; ++s) {
+        if (seqs[s].root < 0 || seqs[s].n_rows < 1 || seqs[s].root + seqs[s].n_rows > n_rows) {
+            st = {};
+            return false;
+        }
+        st.seq_ids[s]    = seqs[s].seq_id;
+        st.seqs[2*s + 0] = seqs[s].root;
+        st.seqs[2*s + 1] = seqs[s].n_rows;
+    }
+    st.tree.assign(tree, tree + 2*n_rows);
+
+    st.shape = { n_seq, n_rows, k1, nb, mask_token };
+
+    return true;
+}
+
+void llama_context::spec_accept_clear() {
+    spec_accept = {};
+}
+
+void llama_context::spec_accept_capture(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) {
+    auto & st = spec_accept;
+
+    const int32_t k1    = st.shape.k1;
+    const int32_t n_seq = st.shape.n_seq;
+
+    GGML_ASSERT((int32_t) ubatch.n_tokens == k1*n_seq && "the inject of a deferred acceptance is one ubatch of k1 rows a sequence");
+    for (int32_t s = 0; s < n_seq; ++s) {
+        GGML_ASSERT(ubatch.seq_id[s*k1][0] == st.seq_ids[s]);
+    }
+
+    if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa_context *>(mctx)) {
+        iswa->get_base()->get_cells(st.inj_cells);
+        iswa->get_swa ()->get_cells(st.inj_cells_swa);
+    } else if (const auto * kv = dynamic_cast<const llama_kv_cache_context *>(mctx)) {
+        kv->get_cells(st.inj_cells);
+    } else {
+        GGML_ABORT("a deferred acceptance needs a KV cache draft context");
+    }
+
+    GGML_ASSERT(st.inj_cells.empty()     || (int32_t) st.inj_cells.size()     == k1*n_seq);
+    GGML_ASSERT(st.inj_cells_swa.empty() || (int32_t) st.inj_cells_swa.size() == k1*n_seq);
+
+    st.injected = true;
+}
+
 bool llama_context::h_nextn_dev_alloc() {
     synchronize();
 
@@ -2957,7 +3111,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (inject_src) {
         // the rows are read by the backend that computes the inject: the embd stream's when this context has one
         inject_backend = inject_src->ev_layer_inp_written ? embd_row_backend(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend) {
+        if (inject_backend && spec_accept.shape.n_seq > 0) {
+            // the inject of a deferred acceptance follows a short target batch that may still run: order it on the device
+            // (on the shared queue of a Metal device, the command buffers already run in commit order)
+            ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+        } else if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
             ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
@@ -2986,6 +3144,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    int32_t n_ubatch_done = 0;
+    bool    argmax_dev_in_order = true;
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -3007,7 +3168,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // the arg-max rows follow the ubatch: the device buffer is the batch's only when the ubatch keeps the batch order
+        if (argmax_dev != nullptr) {
+            const auto * bd = ubatch.data.get();
+            for (uint32_t i = 0; argmax_dev_in_order && i < ubatch.n_tokens; ++i) {
+                argmax_dev_in_order = bd != nullptr && i < bd->batch_idxs.size() && bd->batch_idxs[i] == (int64_t) i;
+            }
+        }
+
+        // the inject of a deferred acceptance: its cells, which the rows of the draft batch take or see
+        if (spec_accept.shape.n_seq > 0 && ubatch.embd_row && !spec_accept.injected) {
+            spec_accept_capture(ubatch, mctx.get());
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        n_ubatch_done++;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3184,6 +3360,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    // the device arg-max holds the batch when it was one ubatch of outputs in batch order (see build_argmax)
+    argmax_dev_rows = argmax_dev && output_argmax_ok && n_ubatch_done == 1 && n_outputs_all == n_tokens_all && argmax_dev_in_order ?
+        (int32_t) n_outputs_all : 0;
+
+    // the draft batch of a deferred acceptance ends it
+    if (spec_accept.shape.n_seq > 0 && spec_accept.injected && !has_embd_row) {
+        spec_accept_clear();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -4092,6 +4277,11 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.argmax_dev    =*/ argmax_dev,
+        /*.argmax_src    =*/ spec_accept.shape.n_seq > 0 && cparams.ctx_other ? cparams.ctx_other->get_argmax_dev() : nullptr,
+        /*.tok_embd_src  =*/ spec_accept.shape.n_seq > 0 && cparams.ctx_other ? cparams.ctx_other->get_tok_embd_dev() : nullptr,
+        /*.spec_accept   =*/ spec_accept.shape.n_seq > 0 ? &spec_accept : nullptr,
+        /*.spec_accept_shape =*/ spec_accept.shape,
         /*.samplers    =*/ sampling.samplers,
         /*.samplers_paused =*/ sampling.paused,
         /*.samplers_graph  =*/ &sampling.graph,
@@ -6031,6 +6221,23 @@ int32_t llama_get_argmax_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_argmax_ith(i);
+}
+
+bool llama_set_argmax_dev(llama_context * ctx, bool value) {
+    return ctx->set_argmax_dev(value);
+}
+
+int32_t llama_argmax_dev_rows(llama_context * ctx) {
+    return ctx->get_argmax_dev_rows();
+}
+
+bool llama_spec_accept_set(llama_context * ctx, const llama_spec_accept_seq * seqs, int32_t n_seq,
+        const int32_t * tree, int32_t n_rows, int32_t k1, int32_t nb, llama_token mask_token) {
+    return ctx->spec_accept_set(seqs, n_seq, tree, n_rows, k1, nb, mask_token);
+}
+
+void llama_spec_accept_clear(llama_context * ctx) {
+    ctx->spec_accept_clear();
 }
 
 bool llama_set_draft_vocab(llama_context * ctx, const int32_t * ranges, int32_t n_ranges) {

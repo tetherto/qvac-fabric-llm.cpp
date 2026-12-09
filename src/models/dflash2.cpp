@@ -224,6 +224,15 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     }
 
     ggml_tensor * inp_tokens = build_inp_tokens();
+
+    // a deferred acceptance (llama_spec_accept_set): each block's anchor is the target's next token after the accepted
+    // path, the positions start after the path, the rows go to the path's cells and see the cells before them, all on
+    // the device (the batch holds placeholders: the mask token, positions after the k1 inject rows)
+    if (spec_accept != nullptr) {
+        inp_pos    = build_spec_accept_draft(inp_pos, inp_attn, inp_attn_iswa);
+        inp_tokens = ggml_reshape_1d(ctx0, build_spec_accept(build_inp_spec_accept(), GGML_SPEC_ACCEPT_TOKENS, inp_tokens), n_tokens);
+    }
+
     ggml_tensor * cur        = build_layers(inp_tokens);
 
     build_logits(cur);

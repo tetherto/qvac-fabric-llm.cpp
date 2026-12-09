@@ -473,6 +473,9 @@ public:
     std::vector<ggml_tensor *> get_v_rot() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // the cell of each token of the current ubatch, as set_input_k_idxs writes them
+    void get_cells(std::vector<int32_t> & cells) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
