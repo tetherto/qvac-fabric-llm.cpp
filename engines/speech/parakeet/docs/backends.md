@@ -896,16 +896,22 @@ bundles.
 
 The memory envelopes are validated for `cpu_and_ane` on the M2 (macOS
 27.2.1); other units report `unsupported(unvalidated_units)` and keep the
-encoder on ggml. Each constant is 1.25 x the largest value of three cold
-overlapped schedule runs (`diarizer-coreml-memory --deadline-minutes 30` on
-the q8_0 GGUF, as for the TDT template), rounded up to 8 MiB, except the
-compiler reserve (below). The resident part is the palettized `weight.bin`;
-the settled footprint did not grow when the encoder became ready.
+encoder on ggml. The table below gives three cold overlapped schedule runs
+(`diarizer-coreml-memory --deadline-minutes 30` on the q8_0 GGUF, as for the
+TDT template) per template. 1.25 x their largest values, rounded up to 8 MiB,
+would charge 224 MiB of preparation and 24 MiB of load, but the TDT template
+(the same 24-layer, 1024-wide encoder with the same exporter arguments and
+6-bit k-means) needs 280 and 64 MiB on the M4 Max CI runners, where its runs
+peaked at 222.1 and 45.7 MiB. Both templates therefore charge the TDT
+template's 280 MiB of preparation and 64 MiB of load until their own M4 Max
+runs are folded, and keep its compiler reserve (below). The resident part is
+the palettized `weight.bin`; the settled footprint did not grow when the
+encoder became ready.
 
-| Template | Runs | Prepare (MiB, charged 224) | Load + first prediction (MiB, charged 24) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit) |
+| Template | Runs | Prepare (MiB, charged 280) | Load + first prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit) |
 |---|---:|---:|---:|---:|---:|---:|
-| CTC 0.6B | 3 | 177.8 | 15.5 | 0.0 (440) | 478.2 | 167.4 (664) |
-| Unified RNN-T 0.6B | 3 | 176.6 | 15.7 | 0.0 (441) | 465.7 | 164.8 (665) |
+| CTC 0.6B | 3 | 177.8 | 15.5 | 0.0 (440) | 478.2 | 167.4 (720) |
+| Unified RNN-T 0.6B | 3 | 176.6 | 15.7 | 0.0 (441) | 465.7 | 164.8 (721) |
 
 The M2's ANECompilerService already held 668 to 699 MiB when these runs'
 loads began (a clean start needs root), so their compiler growth understates

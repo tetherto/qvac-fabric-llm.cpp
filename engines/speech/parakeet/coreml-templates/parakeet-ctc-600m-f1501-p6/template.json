@@ -54,10 +54,10 @@
   "memory": {
     "runtime_weight_bytes": 459886336,
     "workspace_bytes": 0,
-    "compile_peak_bytes": 108564480,
+    "compile_peak_bytes": 167284736,
     "ane_compile_reserve_bytes": 1040187392,
     "load_peak_bytes": {
-      "cpu_and_ane": 25165824,
+      "cpu_and_ane": 67108864,
       "all": null,
       "cpu_and_gpu": null,
       "cpu_only": null
@@ -75,7 +75,7 @@
       "margin": 1.25,
       "runs": 3,
       "resident_bytes": 461136704,
-      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 8 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation (the 6-bit k-means included) to the end of its compile; load_peak_bytes.cpu_and_ane the load and warm increment; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with runtime_weight_bytes the palettized weight.bin and workspace_bytes 0) the step in the process's settled footprint when the encoder becomes ready, which on cpu_and_ane holds no copy of the weights (the Neural Engine keeps them outside the process); and ane_compile_reserve_bytes ANECompilerService's growth during the load over its size before it, from a clean start. The M2's ANECompilerService already held 668 to 697 MiB before these runs' loads (a clean start needs root), so their growth, at most 478.2 MiB, understates a cold compile: ane_compile_reserve_bytes keeps the TDT 0.6B v3 template's bound (the same 24-layer, 1024-wide encoder with 6-bit weights; 791.3 MiB of growth from a clean start on the M2) until a clean-start run measures this template"
+      "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 8 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation (the 6-bit k-means included) to the end of its compile; load_peak_bytes.cpu_and_ane the load and warm increment; the resident part (runtime_weight_bytes + 2 x I/O + workspace_bytes, with runtime_weight_bytes the palettized weight.bin and workspace_bytes 0) the step in the process's settled footprint when the encoder becomes ready, which on cpu_and_ane holds no copy of the weights (the Neural Engine keeps them outside the process); and ane_compile_reserve_bytes ANECompilerService's growth during the load over its size before it, from a clean start. The prepare and load constants keep the TDT 0.6B v3 template's (prepare 280 MiB, load 64 MiB: the same 24-layer, 1024-wide encoder, exporter arguments and 6-bit k-means, folded over the M2 and the M4 Max CI runners) until this template's M4 Max runs are folded: its three M2 runs alone give 224 and 24 MiB. The M2's ANECompilerService already held 668 to 697 MiB before these runs' loads (a clean start needs root), so their growth, at most 478.2 MiB, understates a cold compile: ane_compile_reserve_bytes keeps the TDT 0.6B v3 template's bound (the same 24-layer, 1024-wide encoder with 6-bit weights; 791.3 MiB of growth from a clean start on the M2) until a clean-start run measures this template"
     }
   },
   "prefer_ggml_on": [],
