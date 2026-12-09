@@ -922,9 +922,10 @@ would charge 224 MiB of preparation and 24 MiB of load, but the TDT template
 6-bit k-means) needs 280 and 64 MiB on the M4 Max CI runners, where its runs
 peaked at 222.1 and 45.7 MiB. Both templates therefore charge the TDT
 template's 280 MiB of preparation and 64 MiB of load until their own M4 Max
-runs are folded, and keep its compiler reserve (below). The resident part is
-the palettized `weight.bin`; the settled footprint did not grow when the
-encoder became ready.
+runs are folded, and keep its compiler reserve (below). As for the TDT
+template, the resident part is not a measurement: by the schema's convention
+it is the palettized `weight.bin`, and the settled footprint did not grow
+when the encoder became ready.
 
 | Template | Runs | Prepare (MiB, charged 280) | Load + first prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit) |
 |---|---:|---:|---:|---:|---:|---:|
