@@ -3,6 +3,9 @@
 #include "playback_progress.h"
 #include "terminal_display.h"
 #include "miniaudio.h"
+#ifdef CONVERSATION_HAS_VOICE_PROCESSING_IO
+#include "voice_processing_audio.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -115,16 +118,18 @@ private:
 struct CaptureState {
     SampleRing ring{capture_sample_rate * capture_buffer_seconds};
     std::atomic<bool> overflow{false};
+
+    void write(const float * samples, std::size_t count) {
+        if (ring.write(samples, count) != count) overflow.store(true);
+    }
 };
 
 void capture_callback(ma_device * device, void *, const void * input, ma_uint32 count) {
     if (!input) return;
     auto & state = *static_cast<CaptureState *>(device->pUserData);
-    if (state.ring.write(static_cast<const float *>(input), count) != count) state.overflow.store(true);
+    state.write(static_cast<const float *>(input), count);
 }
-void playback_callback(ma_device * device, void * output, const void *, ma_uint32 count) {
-    auto & ring = *static_cast<SampleRing *>(device->pUserData);
-    auto * samples = static_cast<float *>(output);
+void render_playback(SampleRing & ring, float * samples, std::size_t count) {
     if (ring.muted()) {
         ring.clear();
         std::fill(samples, samples + count, 0.0f);
@@ -136,6 +141,107 @@ void playback_callback(ma_device * device, void * output, const void *, ma_uint3
     }
     ring.report_reference(samples, count);
 }
+void playback_callback(ma_device * device, void * output, const void *, ma_uint32 count) {
+    render_playback(*static_cast<SampleRing *>(device->pUserData), static_cast<float *>(output), count);
+}
+
+#ifdef CONVERSATION_HAS_VOICE_PROCESSING_IO
+class VoiceCapture {
+public:
+    explicit VoiceCapture(int rate) : resample_(rate != capture_sample_rate) {
+        if (!resample_) return;
+        const auto config = ma_linear_resampler_config_init(ma_format_f32, 1, rate, capture_sample_rate);
+        require_audio(ma_linear_resampler_init(&config, nullptr, &resampler_), "Initialize voice capture resampler");
+    }
+    ~VoiceCapture() {
+        if (resample_) ma_linear_resampler_uninit(&resampler_, nullptr);
+    }
+    void write(const float * samples, std::size_t count) noexcept {
+        if (!resample_) {
+            state.write(samples, count);
+            return;
+        }
+        ma_uint64 consumed = count;
+        ma_uint64 produced = converted_.size();
+        if (ma_linear_resampler_process_pcm_frames(&resampler_, samples, &consumed, converted_.data(), &produced) != MA_SUCCESS ||
+            consumed != count) {
+            failed.store(true);
+            return;
+        }
+        state.write(converted_.data(), produced);
+    }
+    CaptureState state;
+    std::atomic<bool> failed{false};
+private:
+    const bool resample_;
+    ma_linear_resampler resampler_{};
+    std::vector<float> converted_ = std::vector<float>(capture_sample_rate * capture_buffer_seconds);
+};
+#endif
+}
+
+class DuplexAudioDevice {
+public:
+#ifdef CONVERSATION_HAS_VOICE_PROCESSING_IO
+    explicit DuplexAudioDevice(int rate) : rate_(rate), capture_(rate), device_(rate, this, capture, playback) {}
+
+    bool capture_failed() const { return device_.capture_error() != noErr || capture_.failed.load(); }
+    CaptureState & capture_state() { return capture_.state; }
+    std::chrono::milliseconds playback_delay() const {
+        return std::chrono::ceil<std::chrono::milliseconds>(std::chrono::duration<double>(device_.playback_latency())) +
+            std::chrono::milliseconds(playback_tail_margin_ms);
+    }
+#else
+    bool capture_failed() const { return false; }
+    CaptureState & capture_state() { return capture_; }
+    std::chrono::milliseconds playback_delay() const { return {}; }
+#endif
+
+    int rate() const { return rate_; }
+    void set_playback(SampleRing * ring) {
+        std::lock_guard<std::mutex> lock(playback_mutex_);
+        playback_ = ring;
+    }
+
+private:
+    int rate_ = 0;
+    std::mutex playback_mutex_;
+    SampleRing * playback_ = nullptr;
+#ifdef CONVERSATION_HAS_VOICE_PROCESSING_IO
+    VoiceCapture capture_;
+    VoiceProcessingAudio device_;
+
+    static void capture(void * context, const float * samples, std::size_t count) noexcept {
+        static_cast<DuplexAudioDevice *>(context)->capture_.write(samples, count);
+    }
+
+    static void playback(void * context, float * samples, std::size_t count) noexcept {
+        auto & duplex = *static_cast<DuplexAudioDevice *>(context);
+        std::lock_guard<std::mutex> lock(duplex.playback_mutex_);
+        if (duplex.playback_) render_playback(*duplex.playback_, samples, count);
+        else std::fill_n(samples, count, 0.0f);
+    }
+#else
+    CaptureState capture_;
+#endif
+};
+
+std::shared_ptr<DuplexAudioDevice> open_voice_processing_audio(int capture_device, int playback_device,
+    int playback_rate, const std::function<void(const std::string &)> & on_fallback) {
+#ifdef CONVERSATION_HAS_VOICE_PROCESSING_IO
+    if (capture_device >= 0 || playback_device >= 0 || playback_rate <= 0) return {};
+    try {
+        return std::make_shared<DuplexAudioDevice>(playback_rate);
+    } catch (const std::runtime_error & error) {
+        if (on_fallback) on_fallback(std::string("Using playback-reference echo suppression. ") + error.what());
+    }
+#else
+    (void) capture_device;
+    (void) playback_device;
+    (void) playback_rate;
+    (void) on_fallback;
+#endif
+    return {};
 }
 
 AudioDevices audio_devices() {
@@ -189,33 +295,21 @@ public:
     Impl(const CaptureOptions & options, const std::atomic<bool> & stop,
          std::function<void()> ready, std::function<void()> limit,
          std::function<void(float)> level, std::function<void(const std::string &)> notice,
-         CaptureObserver on_capture)
-        : stop_(stop), processor_(options), on_ready_(std::move(ready)),
+         CaptureObserver on_capture, std::shared_ptr<DuplexAudioDevice> duplex)
+        : stop_(stop), duplex_(std::move(duplex)), processor_(options, bool(duplex_)), on_ready_(std::move(ready)),
           on_limit_(std::move(limit)), on_level_(std::move(level)), on_notice_(std::move(notice)),
           on_capture_(std::move(on_capture)) {
-        auto config = ma_device_config_init(ma_device_type_capture);
-        config.capture.format = ma_format_f32;
-        config.capture.channels = 1;
-        config.sampleRate = capture_sample_rate;
-        config.dataCallback = capture_callback;
-        config.pUserData = &state_;
-        ma_device_id selected{};
-        if (options.device >= 0) {
-            selected = device_id(context_.context, options.device, true);
-            config.capture.pDeviceID = &selected;
-        }
-        require_audio(ma_device_init(&context_.context, &config, &device_), "Open microphone");
         try {
-            require_audio(ma_device_start(&device_), "Start microphone");
+            if (!duplex_) open_microphone(options.device);
             worker_ = std::thread([this] { capture(); });
-        } catch (...) { ma_device_uninit(&device_); throw; }
+        } catch (...) { close_microphone(); throw; }
     }
 
     ~Impl() {
         done_.store(true);
         condition_.notify_all();
         worker_.join();
-        ma_device_uninit(&device_);
+        close_microphone();
     }
 
     void wait_ready() {
@@ -277,9 +371,11 @@ public:
 
 private:
     const std::atomic<bool> & stop_;
-    AudioContext context_;
+    std::shared_ptr<DuplexAudioDevice> duplex_;
+    std::unique_ptr<AudioContext> context_;
     CaptureState state_;
     ma_device device_{};
+    bool device_open_ = false;
     DuplexCaptureProcessor processor_;
     mutable std::mutex mutex_;
     std::mutex interrupt_mutex_;
@@ -294,6 +390,28 @@ private:
     bool announced_ready_ = false, ended_ = false;
     std::exception_ptr failure_;
     std::thread worker_;
+
+    void open_microphone(int index) {
+        context_ = std::make_unique<AudioContext>();
+        auto config = ma_device_config_init(ma_device_type_capture);
+        config.capture.format = ma_format_f32;
+        config.capture.channels = 1;
+        config.sampleRate = capture_sample_rate;
+        config.dataCallback = capture_callback;
+        config.pUserData = &state_;
+        ma_device_id selected{};
+        if (index >= 0) {
+            selected = device_id(context_->context, index, true);
+            config.capture.pDeviceID = &selected;
+        }
+        require_audio(ma_device_init(&context_->context, &config, &device_), "Open microphone");
+        device_open_ = true;
+        require_audio(ma_device_start(&device_), "Start microphone");
+    }
+
+    void close_microphone() {
+        if (device_open_) ma_device_uninit(&device_);
+    }
 
     bool stopped() const { return stop_.load() || done_.load(); }
 
@@ -340,13 +458,15 @@ private:
     }
 
     void capture_frames() {
+        auto & state = duplex_ ? duplex_->capture_state() : state_;
         float frame[analysis_frame_samples]{};
         std::size_t filled = 0;
         auto last_level = std::chrono::steady_clock::now() - input_level_interval;
         while (!stopped()) {
             deliver_requested_endpoint();
-            if (state_.overflow.load()) throw std::runtime_error("Microphone buffer overflow; capture cannot keep up");
-            filled += state_.ring.read(frame + filled, analysis_frame_samples - filled);
+            if (duplex_ && duplex_->capture_failed()) throw std::runtime_error("Voice-processing microphone capture failed");
+            if (state.overflow.load()) throw std::runtime_error("Microphone buffer overflow; capture cannot keep up");
+            filled += state.ring.read(frame + filled, analysis_frame_samples - filled);
             if (filled != analysis_frame_samples) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
                 continue;
@@ -372,9 +492,10 @@ private:
 
 PersistentAudioInput::PersistentAudioInput(const CaptureOptions & options, const std::atomic<bool> & stop,
     std::function<void()> ready, std::function<void()> limit, std::function<void(float)> level,
-    std::function<void(const std::string &)> notice, CaptureObserver on_capture)
+    std::function<void(const std::string &)> notice, CaptureObserver on_capture,
+    std::shared_ptr<DuplexAudioDevice> duplex)
     : impl_(std::make_unique<Impl>(options, stop, std::move(ready), std::move(limit), std::move(level), std::move(notice),
-                                   std::move(on_capture))) {}
+                                   std::move(on_capture), std::move(duplex))) {}
 PersistentAudioInput::~PersistentAudioInput() = default;
 void PersistentAudioInput::wait_ready() { impl_->wait_ready(); }
 std::vector<float> PersistentAudioInput::wait_turn() { return impl_->wait_turn(); }
@@ -403,16 +524,19 @@ Audio resample_played_speech(const Audio & audio) {
 
 class AudioOutput::Impl {
 public:
-    Impl(bool play, int device, std::string path, const std::atomic<bool> & stop)
-        : play_(play), device_index_(device), path_(std::move(path)), stop_(stop) {}
+    Impl(bool play, int device, std::string path, const std::atomic<bool> & stop,
+         std::shared_ptr<DuplexAudioDevice> duplex)
+        : play_(play), device_index_(device), path_(std::move(path)), stop_(stop), duplex_(std::move(duplex)) {}
     ~Impl() {
         progress_done_.store(true);
         if (progress_worker_.joinable()) progress_worker_.join();
+        if (duplex_) duplex_->set_playback(nullptr);
         if (device_open_) ma_device_uninit(&device_);
         if (encoder_open_) ma_encoder_uninit(&encoder_);
     }
     void open(int rate) {
         if (rate <= 0) throw std::invalid_argument("Invalid TTS output sample rate");
+        if (duplex_ && duplex_->rate() != rate) throw std::runtime_error("TTS sample rate differs from voice-processing playback");
         if (sample_rate_) {
             if (sample_rate_ != rate) throw std::runtime_error("TTS changed output sample rate during the session");
             return;
@@ -424,9 +548,19 @@ public:
             encoder_open_ = true;
         }
         if (!play_) return;
-        context_ = std::make_unique<AudioContext>();
         ring_ = std::make_unique<SampleRing>(static_cast<std::size_t>(rate) * playback_buffer_seconds);
         ring_->set_mute_flags(&stop_, &interrupted_);
+        ring_->set_reference(reference_, rate);
+        if (duplex_) {
+            playback_delay_ = duplex_->playback_delay();
+            duplex_->set_playback(ring_.get());
+        } else {
+            open_speaker(rate);
+        }
+        progress_worker_ = std::thread([this] { monitor_progress(); });
+    }
+    void open_speaker(int rate) {
+        context_ = std::make_unique<AudioContext>();
         auto config = ma_device_config_init(ma_device_type_playback);
         config.playback.format = ma_format_f32;
         config.playback.channels = 1;
@@ -435,7 +569,6 @@ public:
         config.periods = playback_period_count;
         config.dataCallback = playback_callback;
         config.pUserData = ring_.get();
-        ring_->set_reference(reference_, rate);
         ma_device_id selected{};
         if (device_index_ >= 0) { selected = device_id(context_->context, device_index_, false); config.playback.pDeviceID = &selected; }
         require_audio(ma_device_init(&context_->context, &config, &device_), "Open speaker");
@@ -446,7 +579,6 @@ public:
         playback_delay_ = std::chrono::milliseconds(frames * milliseconds_per_second / hardware_rate + playback_tail_margin_ms);
         require_audio(ma_device_start(&device_), "Start speaker");
         device_started_ = true;
-        progress_worker_ = std::thread([this] { monitor_progress(); });
     }
     void write(const float * samples, std::size_t count, int rate) {
         {
@@ -498,6 +630,8 @@ public:
                 played_speech_.interrupt(audible);
             }
             if (ring_) ring_->clear();
+            // Keep duplex capture and echo cancellation running during barge-in.
+            if (duplex_) duplex_->set_playback(nullptr);
             if (device_open_ && device_started_) {
                 require_audio(ma_device_stop(&device_), "Stop interrupted playback");
                 device_started_ = false;
@@ -517,6 +651,7 @@ public:
         progress_.reset();
         played_speech_.reset();
         progress_generation_.fetch_add(1);
+        if (duplex_ && ring_) duplex_->set_playback(ring_.get());
         if (device_open_ && !device_started_ && !stop_.load()) {
             require_audio(ma_device_start(&device_), "Resume playback");
             device_started_ = true;
@@ -599,6 +734,7 @@ private:
     int device_index_, sample_rate_ = 0;
     std::string path_;
     const std::atomic<bool> & stop_;
+    std::shared_ptr<DuplexAudioDevice> duplex_;
     std::unique_ptr<AudioContext> context_;
     std::unique_ptr<SampleRing> ring_;
     ma_device device_{};
@@ -626,8 +762,9 @@ private:
     bool progress_reported_ = false;
 };
 
-AudioOutput::AudioOutput(bool play, int device, std::string path, const std::atomic<bool> & stop)
-    : impl_(std::make_unique<Impl>(play, device, std::move(path), stop)) {}
+AudioOutput::AudioOutput(bool play, int device, std::string path, const std::atomic<bool> & stop,
+                         std::shared_ptr<DuplexAudioDevice> duplex)
+    : impl_(std::make_unique<Impl>(play, device, std::move(path), stop, std::move(duplex))) {}
 AudioOutput::~AudioOutput() = default;
 void AudioOutput::write(const float * samples, std::size_t count, int rate) { impl_->write(samples, count, rate); }
 void AudioOutput::drain() { impl_->drain(); }

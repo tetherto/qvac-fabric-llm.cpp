@@ -144,6 +144,10 @@ if(CONVERSATION_BUILD_TESTS OR (CONVERSATION_BUILD_EXECUTABLES AND CONVERSATION_
     elseif(APPLE)
         target_link_libraries(qvac-conversation-audio PRIVATE
             "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+            target_sources(qvac-conversation-audio PRIVATE app/voice_processing_audio.cpp)
+            target_compile_definitions(qvac-conversation-audio PRIVATE CONVERSATION_HAS_VOICE_PROCESSING_IO)
+        endif()
     endif()
 endif()
 

@@ -50,6 +50,8 @@ public:
         return result;
     }
 
+    int sample_rate() const { return sample_rate_; }
+
 private:
     std::vector<float> samples_;
     int sample_rate_ = 0;
@@ -63,19 +65,19 @@ bool report_status(const StartupStatus & on_status, const std::string & message,
 }
 } // namespace
 
-void warm_up_models(Recognizer & recognizer, LanguageModel & language_model,
+int warm_up_models(Recognizer & recognizer, LanguageModel & language_model,
                     Synthesizer & synthesizer, Cancellation & cancellation,
                     const StartupStatus & on_status) {
-    if (!report_status(on_status, "Warming speech synthesis...", cancellation)) return;
+    if (!report_status(on_status, "Warming speech synthesis...", cancellation)) return 0;
     WarmupAudio audio;
     synthesizer.synthesize({warmup_speech}, [&](const float * samples, std::size_t count, int rate) {
         if (cancellation.cancelled()) return false;
         audio.collect(samples, count, rate);
         return !cancellation.cancelled();
     }, cancellation);
-    if (!report_status(on_status, "Warming recognition...", cancellation)) return;
+    if (!report_status(on_status, "Warming recognition...", cancellation)) return 0;
     recognizer.transcribe(audio.recognition_audio(), cancellation);
-    if (!report_status(on_status, "Warming language model...", cancellation)) return;
+    if (!report_status(on_status, "Warming language model...", cancellation)) return 0;
     const std::vector<Message> messages = {{"system", "Reply briefly in English."}, {"user", "Reply with Ready."}};
     std::size_t output_pieces = 0;
     language_model.generate(messages, [&](const std::string & piece) {
@@ -83,6 +85,7 @@ void warm_up_models(Recognizer & recognizer, LanguageModel & language_model,
         if (piece.empty()) return true;
         return ++output_pieces < maximum_warmup_output_pieces;
     }, cancellation);
+    return cancellation.cancelled() ? 0 : audio.sample_rate();
 }
 
 } // namespace qvac::conversation::app

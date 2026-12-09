@@ -74,15 +74,15 @@ struct Fixture {
     RecordingSynthesizer synthesizer{events};
     Cancellation cancellation;
 
-    void warm() {
-        warm_up_models(recognizer, language_model, synthesizer, cancellation,
+    int warm() {
+        return warm_up_models(recognizer, language_model, synthesizer, cancellation,
             [&](const std::string & status) { events.push_back(status); });
     }
 };
 
 void test_order_and_discarded_content() {
     Fixture fixture;
-    fixture.warm();
+    require(fixture.warm() == synthesis_rate, "Warm-up exposes the native TTS rate for duplex audio");
     const std::vector<std::string> expected = {"Warming speech synthesis...", "tts",
         "Warming recognition...", "asr", "Warming language model...", "llm"};
     require(fixture.events == expected, "Warm-up stages or statuses ran out of order");
@@ -129,7 +129,7 @@ void test_bounded_collection() {
 void test_cancellation() {
     Fixture pre_cancelled;
     pre_cancelled.cancellation.cancel();
-    pre_cancelled.warm();
+    require(pre_cancelled.warm() == 0, "Cancelled warm-up has no playback rate");
     require(pre_cancelled.events.empty(), "Cancelled startup ran a warm-up stage");
 
     Fixture during_synthesis;
@@ -140,7 +140,7 @@ void test_cancellation() {
 
     Fixture during_recognition;
     during_recognition.recognizer.cancel_during_recognition = true;
-    during_recognition.warm();
+    require(during_recognition.warm() == 0, "Cancellation after synthesis clears the playback rate");
     require(during_recognition.events.size() == 4, "Startup continued after recognition cancellation");
 
     Fixture during_status;

@@ -35,7 +35,7 @@ std::optional<EchoSearchWindow> find_echo_search_window(const std::vector<float>
 // Only record_playback() may be called concurrently with capture processing.
 class DuplexCaptureProcessor {
 public:
-    explicit DuplexCaptureProcessor(CaptureOptions options);
+    explicit DuplexCaptureProcessor(CaptureOptions options, bool playback_echo_cancelled = false);
     std::vector<CaptureUpdate> push_updates(const float * samples, std::size_t count);
     // Convenience for callers that cannot encounter multiple turns during priming.
     CaptureUpdate push(const float * samples, std::size_t count);
@@ -62,6 +62,7 @@ private:
     float effective_threshold_;
     std::vector<float> priming_;
     std::vector<float> calibration_rms_;
+    const bool playback_echo_cancelled_;
     std::mutex reference_mutex_;
     std::vector<float> reference_;
     double reference_fraction_ = 0;

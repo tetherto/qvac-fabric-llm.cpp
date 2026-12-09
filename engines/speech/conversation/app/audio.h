@@ -72,6 +72,10 @@ struct CaptureUpdate;
 // False rejects a completed turn without stopping microphone capture.
 using CaptureObserver = std::function<bool(const CaptureUpdate &)>;
 
+class DuplexAudioDevice;
+std::shared_ptr<DuplexAudioDevice> open_voice_processing_audio(int capture_device, int playback_device,
+    int playback_rate, const std::function<void(const std::string &)> & on_fallback = {});
+
 AudioDevices audio_devices();
 void list_audio_devices();
 std::vector<float> capture_turn(const CaptureOptions & options, const std::atomic<bool> & stop,
@@ -88,7 +92,8 @@ public:
                          std::function<void()> on_limit = {},
                          std::function<void(float)> on_level = {},
                          std::function<void(const std::string &)> on_notice = {},
-                         CaptureObserver on_capture = {});
+                         CaptureObserver on_capture = {},
+                         std::shared_ptr<DuplexAudioDevice> duplex = {});
     ~PersistentAudioInput();
     PersistentAudioInput(const PersistentAudioInput &) = delete;
     PersistentAudioInput & operator=(const PersistentAudioInput &) = delete;
@@ -111,7 +116,8 @@ private:
 
 class AudioOutput {
 public:
-    AudioOutput(bool play, int device, std::string output_path, const std::atomic<bool> & stop);
+    AudioOutput(bool play, int device, std::string output_path, const std::atomic<bool> & stop,
+                std::shared_ptr<DuplexAudioDevice> duplex = {});
     ~AudioOutput();
     AudioOutput(const AudioOutput &) = delete;
     AudioOutput & operator=(const AudioOutput &) = delete;
