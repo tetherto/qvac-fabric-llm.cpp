@@ -1914,6 +1914,13 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
         !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
         return 0;
     }
+    // the graph normalizes the rows of the concat and the kernel all ne values of cur and of msg in a token, so each
+    // token of cur and msg must stay one row: a reshape to [ne/2, 2, T] normalizes the two halves separately
+    for (const ggml_tensor * rs : { cc->src[0], cc->src[1] }) {
+        if (rs->ne[0] != ne || rs->ne[1] != 1 || rs->ne[2] != T || rs->ne[3] != 1) {
+            return 0;
+        }
+    }
     for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cur, msg, wd, wf, wg, down, dst }) {
         if (t->type != GGML_TYPE_F32) {
             return 0;
