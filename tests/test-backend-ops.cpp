@@ -23443,23 +23443,31 @@ struct test_mul_mat_dense_q8_0_pw_wide : public test_mul_mat_dense_q8_0_wmma {
 // A dense Q8_0 GEMM that Vulkan on RADV RDNA3 runs as column chunks when it is wide and its weight large enough.
 struct test_mul_mat_dense_n_chunk : public test_mul_mat {
     static constexpr int64_t chunk_cols = 512;
+    static constexpr int64_t wide_chunk_cols = 2048;
+    static constexpr int64_t tile_m = 128;
     static constexpr int64_t min_weights = 2097152;
     bool has_counter = false;
     bool supported = false;
     bool hc_down = false;
+    // a small-weight GEMM wider than wide_chunk_cols: Q8_0 or F32, run in chunks of that width
+    const bool wide;
 
-    test_mul_mat_dense_n_chunk(int64_t m, int64_t n, int64_t k) :
-        test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+    test_mul_mat_dense_n_chunk(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
+        test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}), wide(wide) {}
 
-    std::string vars() override { return test_mul_mat::vars() + ",n_chunk_route=1"; }
+    std::string vars() override { return test_mul_mat::vars() + (wide ? ",n_chunk_wide=1" : ",n_chunk_route=1"); }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
         hc_down = hc_down_replaces_dense(backend, m, n, k);
-        return backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_count", "ggml_backend_vk_dense_n_chunk_supported",
-                                    has_counter, supported);
+        return wide ? backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_wide_count",
+                                           "ggml_backend_vk_dense_n_chunk_wide_supported", has_counter, supported)
+                    : backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_count",
+                                           "ggml_backend_vk_dense_n_chunk_supported", has_counter, supported);
     }
 
-    bool takes_chunks() const { return !hc_down && n > chunk_cols && m * k >= min_weights; }
+    bool takes_chunks() const {
+        return !hc_down && (wide ? n > wide_chunk_cols && m * k < min_weights && m > tile_m : n > chunk_cols && m * k >= min_weights);
+    }
 
     bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
 
@@ -23472,6 +23480,8 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     const int64_t m;
     const int64_t n;
     const int64_t k;
+    const ggml_type type_a;
+    const bool wide;
     ggml_tensor * candidate = nullptr;
     ggml_tensor * reference = nullptr;
     bool has_counter = false;
@@ -23482,12 +23492,15 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
         return "MUL_MAT";
     }
 
-    std::string vars() override { return VARS_TO_STR3(m, n, k) + ",n_chunk_bit_exact=1"; }
+    std::string vars() override {
+        return VARS_TO_STR3(m, n, k) + (type_a == GGML_TYPE_Q8_0 ? "" : ",type_a=f32") + (wide ? ",n_chunk_wide=1" : "") + ",n_chunk_bit_exact=1";
+    }
 
     bool run_whole_graph() override { return true; }
 
     bool skip_backend(ggml_backend_t backend) override {
-        auto support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_dense_n_chunk_supported");
+        auto support = backend_proc<backend_supported_fn>(backend, wide ? "ggml_backend_vk_dense_n_chunk_wide_supported" :
+                                                                          "ggml_backend_vk_dense_n_chunk_supported");
         return support == nullptr || !support(backend) || hc_down_replaces_dense(backend, m, n, k);
     }
 
@@ -23498,18 +23511,24 @@ struct test_mul_mat_dense_n_chunk_bit_exact : public test_case {
     std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() override { return {candidate, reference}; }
 
     uint64_t fusion_count(ggml_backend_t backend) override {
-        return backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_count", "ggml_backend_vk_dense_n_chunk_supported",
-                                    has_counter, supported);
+        return wide ? backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_wide_count",
+                                           "ggml_backend_vk_dense_n_chunk_wide_supported", has_counter, supported)
+                    : backend_fusion_count(backend, "ggml_backend_vk_dense_n_chunk_count",
+                                           "ggml_backend_vk_dense_n_chunk_supported", has_counter, supported);
     }
 
-    bool expect_fusion() override { return has_counter && supported; }
+    // a wide GEMM of exactly the chunk width stays whole: the control of the gate
+    bool takes_chunks() const { return !wide || n > 2048; }
 
-    int expected_fusion_delta() override { return expect_fusion() ? 1 : -1; }
+    bool expect_fusion() override { return has_counter && supported && takes_chunks(); }
 
-    test_mul_mat_dense_n_chunk_bit_exact(int64_t m, int64_t n, int64_t k) : m(m), n(n), k(k) {}
+    int expected_fusion_delta() override { return has_counter && supported ? (takes_chunks() ? 1 : 0) : -1; }
+
+    test_mul_mat_dense_n_chunk_bit_exact(int64_t m, int64_t n, int64_t k, ggml_type type_a = GGML_TYPE_Q8_0, bool wide = false) :
+        m(m), n(n), k(k), type_a(type_a), wide(wide) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
         ggml_set_name(a, "a");
         ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, 2);
         ggml_set_name(b, "b");
@@ -26152,6 +26171,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {1000, 1029, 1759, 2044, 2048}) {
             test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, k));
         }
+    }
+    // wide small-weight GEMMs (the Qwen4-35B-A3B shared-expert and k/v projections at m512 and the f32 router at m256):
+    // 2048 columns stay whole, wider ones run as 2048-column chunks, with a ragged last chunk, and match the whole GEMM bit for bit
+    for (auto [type_a, m] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_Q8_0, 512}, {GGML_TYPE_F32, 256}}) {
+        for (int64_t n : {2048, 2304, 4096, 8192, 8200}) {
+            test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, n, 2048, type_a, true));
+            test_cases.emplace_back(new test_mul_mat_dense_n_chunk_bit_exact(m, n, 2048, type_a, true));
+        }
+    }
+    // one M tile reads B once, so chunking would only add dispatches: the GDN gate projection and a single-tile GEMM stay whole
+    for (auto [type_a, m, k] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{{GGML_TYPE_Q8_0, 48, 5120}, {GGML_TYPE_Q8_0, 128, 2048}, {GGML_TYPE_F32, 128, 2048}, {GGML_TYPE_Q8_0, 129, 2048}}) {
+        test_cases.emplace_back(new test_mul_mat_dense_n_chunk(m, 8192, k, type_a, true));
     }
     // Change only K or M from the 384 x 2304 projection: a K tail leaves the dense WMMA tile, a ragged M takes it.
     test_cases.emplace_back(new test_mul_mat_dense_q8_0_wmma(384, 33, 2336));

@@ -410,6 +410,9 @@ static constexpr uint32_t mul_mat_vec_id_max_tokens_radv_rdna3 = 16;
 // dense_n_chunk_min_weights change their split_k per chunk and lose more to the extra dispatches than they gain.
 static constexpr int64_t dense_n_chunk_cols_radv_rdna3 = 512;
 static constexpr int64_t dense_n_chunk_min_weights = 2097152;
+// ... while a Q8_0 or F32 GEMM with a smaller weight and more than one row tile (Qwen4's shared-expert and k/v
+// projections, its MoE router) runs as chunks of this width, since past 4096 columns it slows down per column
+static constexpr int64_t dense_n_chunk_wide_cols_radv_rdna3 = 2048;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -2098,6 +2101,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> fa_bias_fold_count {};
     std::atomic<uint64_t> fa_bias_fold_fallback_count {};
     std::atomic<uint64_t> fa_mr_bias_count {};
+    std::atomic<uint64_t> dense_n_chunk_wide_count {}; // wide GEMMs of a small weight run as column chunks
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> fa_mr_vstage_count {}; // group-list FA dispatches that stage V rows in LDS
     std::atomic<uint64_t> fa_mr_lb_count {};     // staged-V group-list FA dispatches from the MR_LB module
