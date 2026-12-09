@@ -13,7 +13,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <thread>
 
@@ -62,6 +64,8 @@ uint16_t f64_to_f16(double x) {
     }
     return static_cast<uint16_t>(sign | out);
 }
+
+std::atomic<ThreadHook> g_thread_hook{nullptr};
 
 // Every finite fp16 code in ascending value order, -0 merged into +0
 // (numpy's unique treats them as one value). Leaked on purpose: a generation
@@ -284,6 +288,8 @@ uint64_t worker_bytes(uint64_t distinct, uint64_t k) {
            distinct * 4;
 }
 
+void set_thread_hook_for_tests(ThreadHook hook) { g_thread_hook.store(hook); }
+
 Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, const Stop & stop) {
     auto fail = [](const std::string & m) { return Error::deterministic(m); };
     const size_t rank = g.shape.size();
@@ -301,13 +307,20 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
     const size_t palette = size_t{1} << g.nbits;
     const size_t total = outer * channels * inner;
     const size_t group_values = outer * size * inner;
-    out.indices.assign(total, 0);
-    out.lut.assign(groups * palette, 0);
+    try {
+        out.indices.assign(total, 0);
+        out.lut.assign(groups * palette, 0);
+    } catch (const std::bad_alloc &) {
+        return Error::transient("palettize: out of memory", failed::ERROR_DOMAIN, failed::OUT_OF_MEMORY);
+    }
 
     std::atomic<size_t> next{0};
-    std::atomic<bool> stopped{false};
-    // The calling thread (`caller`) asks `stop` before each group it takes;
-    // the helpers take no group once it said yes.
+    // Set when `stop` said yes or a worker failed: no worker takes another group.
+    std::atomic<bool> halt{false};
+    bool stopped = false;  // `stop` said yes (written by the calling thread only)
+    std::atomic<bool> any_failure{false};
+    std::exception_ptr failure;  // the first worker's exception, read after the joins
+    // The calling thread (`caller`) asks `stop` before each group it takes.
     auto worker = [&](bool caller) {
         std::vector<uint32_t> counts(65536, 0), slot(65536, 0);
         std::vector<double> values, weights, centroids;
@@ -315,8 +328,11 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
         std::vector<uint16_t> seen;
         const std::vector<uint16_t> & order = ascending_codes();
         for (;;) {
-            if (caller && stop && stop()) stopped.store(true);
-            if (stopped.load()) return;
+            if (caller && stop && stop()) {
+                stopped = true;
+                halt.store(true);
+            }
+            if (halt.load()) return;
             const size_t grp = next.fetch_add(1);
             if (grp >= groups) return;
             auto each = [&](auto fn) {
@@ -371,13 +387,44 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
             for (uint16_t h : seen) counts[h] = 0;
         }
     };
+    // An exception ends its worker and halts the others; the first is kept.
+    auto guarded = [&](bool caller, unsigned helper) noexcept {
+        try {
+            if (!caller) {
+                if (ThreadHook hook = g_thread_hook.load()) hook(helper, true);
+            }
+            worker(caller);
+        } catch (...) {
+            halt.store(true);
+            if (!any_failure.exchange(true)) failure = std::current_exception();
+        }
+    };
     const unsigned n_threads = static_cast<unsigned>(std::max<size_t>(1, std::min<size_t>(threads, groups)));
     std::vector<std::thread> helpers;
-    helpers.reserve(n_threads - 1);
-    for (unsigned t = 1; t < n_threads; ++t) helpers.emplace_back(worker, false);
-    worker(true);
+    try {
+        helpers.reserve(n_threads - 1);
+        for (unsigned t = 1; t < n_threads; ++t) {
+            if (ThreadHook hook = g_thread_hook.load()) hook(t, false);
+            helpers.emplace_back(guarded, false, t);
+        }
+    } catch (...) {
+        // No more helpers (no thread, or no memory for one): the started
+        // ones and the calling thread take every group.
+    }
+    guarded(true, 0);
     for (std::thread & th : helpers) th.join();
-    if (stopped.load()) return Error::transient("palettize: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
+    if (failure) {
+        try {
+            std::rethrow_exception(failure);
+        } catch (const std::bad_alloc &) {
+            return Error::transient("palettize: out of memory", failed::ERROR_DOMAIN, failed::OUT_OF_MEMORY);
+        } catch (const std::exception & x) {
+            return Error::transient(std::string("palettize: ") + x.what());
+        } catch (...) {
+            return Error::transient("palettize: unknown exception");
+        }
+    }
+    if (stopped) return Error::transient("palettize: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
     return {};
 }
 

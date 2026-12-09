@@ -10,12 +10,15 @@
 #include "palettize.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <mutex>
 #include <set>
+#include <stdexcept>
+#include <system_error>
 #include <thread>
 
 #include <sys/wait.h>
@@ -887,6 +890,74 @@ void case_stop() {
     e = recipe::evaluate(rl, s4, sink, nullptr, nullptr, [&] { return ++n > 1; });
     CHECK_MSG(interrupted(e), e.message);
     CHECK(sunk == 0 && n == 2);
+}
+
+// A helper that cannot be started leaves its groups to the others; an
+// exception in any worker (the calling thread's `stop` included) halts every
+// worker, joins them and comes back as a transient error.
+std::atomic<int> g_hook_mode{0};  // 1: helper 2 cannot start; 2: helper 1 throws; 3: helper 1 runs out of memory
+std::atomic<int> g_helpers_ran{0};
+void thread_hook(unsigned helper, bool started) {
+    if (started) ++g_helpers_ran;
+    const int mode = g_hook_mode.load();
+    if (mode == 1 && !started && helper == 2) {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "no thread");
+    }
+    if (mode == 2 && started && helper == 1) throw std::runtime_error("helper failed");
+    if (mode == 3 && started && helper == 1) throw std::bad_alloc();
+}
+
+void case_palettize_failures() {
+    const std::vector<float> w = lcg_values(64 * 40);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {64, 40};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 2;
+    palettize::Result plain;
+    CHECK(palettize::run(half.data(), g, 1, plain).ok());
+    palettize::set_thread_hook_for_tests(&thread_hook);
+    // Helper 2 cannot start: helper 1 and the calling thread do the work.
+    g_hook_mode = 1;
+    g_helpers_ran = 0;
+    palettize::Result fewer;
+    Error e = palettize::run(half.data(), g, 4, fewer);
+    CHECK_MSG(e.ok(), e.message);
+    CHECK(g_helpers_ran == 1 && fewer.indices == plain.indices && fewer.lut == plain.lut);
+    // A helper throws.
+    g_hook_mode = 2;
+    palettize::Result out;
+    e = palettize::run(half.data(), g, 4, out);
+    CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("helper failed") != std::string::npos, e.message);
+    g_hook_mode = 3;
+    e = palettize::run(half.data(), g, 4, out);
+    CHECK_MSG(e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::OUT_OF_MEMORY,
+              e.message);
+    g_hook_mode = 0;
+    palettize::set_thread_hook_for_tests(nullptr);
+    // The calling thread's `stop` throws: the helpers stop too.
+    int asked = 0;
+    e = palettize::run(half.data(), g, 4, out, [&]() -> bool {
+        ++asked;
+        throw std::runtime_error("stop failed");
+    });
+    CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("stop failed") != std::string::npos, e.message);
+    CHECK(asked == 1);
+    // Through evaluate(): the error ends the evaluation.
+    MemSource s4({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
+    const recipe::Recipe rl = recipe::parse(
+        recipe_text("t", zeros64(), "source \"w\" f32 [4,3]\n",
+                    {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 2, 0)"),
+                     blob("fp16", 8, "f16(lut_values(w, 2, 2, 0))")}));
+    int n = 0;
+    e = recipe::evaluate(
+        rl, s4, [](const recipe::BlobOut &) { return Error{}; }, nullptr, nullptr, [&]() -> bool {
+            if (++n == 2) throw std::runtime_error("stop failed");
+            return false;
+        });
+    CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("stop failed") != std::string::npos, e.message);
 }
 
 void case_op_i32() {
@@ -2498,6 +2569,7 @@ int main(int argc, char ** argv) {
                          {"op-lut", case_op_lut},
                          {"op-lut-small-groups", case_op_lut_small_groups},
                          {"stop", case_stop},
+                         {"palettize-failures", case_palettize_failures},
                          {"op-i32", case_op_i32},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},

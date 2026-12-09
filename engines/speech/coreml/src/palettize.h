@@ -47,10 +47,20 @@ using Stop = std::function<bool()>;
 
 // Palettizes `half` (the weight's fp16 bit patterns, row-major, every value
 // finite) on the calling thread and up to `threads` - 1 helper threads; the
-// result does not depend on the thread count. Errors: a geometry the recipe
-// checker would have rejected (deterministic); `stop` returned true
-// (transient, failed::INTERRUPTED; `out` is then incomplete).
+// result does not depend on the thread count, and a helper that cannot be
+// started leaves its groups to the others. Errors (`out` is then
+// incomplete): a geometry the recipe checker would have rejected
+// (deterministic); `stop` returned true (transient, failed::INTERRUPTED); an
+// exception in any worker, `stop` included (transient; out of memory is
+// failed::OUT_OF_MEMORY), after which no worker takes another group and
+// every started thread is joined before the first is reported.
 Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, const Stop & stop = nullptr);
+
+// Test seam: called with a helper's number (1 .. threads - 1) on the calling
+// thread before that helper is started (`started` false), and first thing on
+// the helper (`started` true). It may throw. Null outside tests.
+using ThreadHook = void (*)(unsigned helper, bool started);
+void set_thread_hook_for_tests(ThreadHook hook);
 
 // Weighted optimal 1-D k-means over `n` ascending distinct values with
 // positive weights, k <= n clusters: each value's cluster (ascending) and the
