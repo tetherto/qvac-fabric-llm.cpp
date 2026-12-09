@@ -633,6 +633,7 @@ struct common_params {
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool coreml_ffn        = false; // run part of each supported Qwen prefill FFN through Core ML
+    bool coreml_ffn_vision = false; // run part of each supported vision encoder FFN through Core ML
     std::string coreml_ffn_cache;   // compiled Core ML FFN programs, empty = <cache dir>/coreml-ffn
     int32_t coreml_ffn_metal    = 0; // Metal channels per FFN, 0 = automatic selection
     int32_t coreml_ffn_packages = 0; // Core ML programs per FFN, 0 = automatic selection
@@ -1004,6 +1005,8 @@ inline bool common_create_directories(const std::filesystem::path & path, std::e
 
 std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
+// --coreml-ffn-cache, or <cache dir>/coreml-ffn
+std::string common_coreml_ffn_cache(const common_params & params);
 std::filesystem::path fs_get_config_directory();
 
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);

@@ -5,6 +5,7 @@
 #include "ggml-cpp.h"
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
+#include "mtmd-coreml-ffn.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -29,6 +30,10 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+
+    // vision Core ML FFN sidecar, off when coreml_ffn_cache is empty
+    std::string coreml_ffn_cache;
+    std::string mmproj_path;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -210,6 +215,9 @@ struct mtmd_subcontext {
     bool debug_output_embeddings = false;
 
     bool support_batch = false;
+
+    // graphs built while it is set hold pointers into it
+    std::unique_ptr<mtmd_coreml_ffn, void (*)(mtmd_coreml_ffn *)> coreml_ffn{nullptr, mtmd_coreml_ffn_free};
 
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
