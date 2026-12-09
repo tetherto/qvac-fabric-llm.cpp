@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -525,8 +526,9 @@ Audio resample_played_speech(const Audio & audio) {
 class AudioOutput::Impl {
 public:
     Impl(bool play, int device, std::string path, const std::atomic<bool> & stop,
-         std::shared_ptr<DuplexAudioDevice> duplex)
-        : play_(play), device_index_(device), path_(std::move(path)), stop_(stop), duplex_(std::move(duplex)) {}
+         std::shared_ptr<DuplexAudioDevice> duplex, std::string input_path)
+        : play_(play), device_index_(device), path_(std::move(path)), input_path_(std::move(input_path)),
+          stop_(stop), duplex_(std::move(duplex)) {}
     ~Impl() {
         progress_done_.store(true);
         if (progress_worker_.joinable()) progress_worker_.join();
@@ -541,12 +543,8 @@ public:
             if (sample_rate_ != rate) throw std::runtime_error("TTS changed output sample rate during the session");
             return;
         }
+        if (!path_.empty()) open_recording(rate);
         sample_rate_ = rate;
-        if (!path_.empty()) {
-            auto config = ma_encoder_config_init(ma_encoding_format_wav, ma_format_f32, 1, rate);
-            require_audio(ma_encoder_init_file(path_.c_str(), &config, &encoder_), "Open output WAV");
-            encoder_open_ = true;
-        }
         if (!play_) return;
         ring_ = std::make_unique<SampleRing>(static_cast<std::size_t>(rate) * playback_buffer_seconds);
         ring_->set_mute_flags(&stop_, &interrupted_);
@@ -558,6 +556,15 @@ public:
             open_speaker(rate);
         }
         progress_worker_ = std::thread([this] { monitor_progress(); });
+    }
+    void open_recording(int rate) {
+        if (!input_path_.empty() && std::filesystem::exists(path_) &&
+            std::filesystem::equivalent(input_path_, path_)) {
+            throw std::invalid_argument("--output-wav resolves to the same file as --input-wav");
+        }
+        auto config = ma_encoder_config_init(ma_encoding_format_wav, ma_format_f32, 1, rate);
+        require_audio(ma_encoder_init_file(path_.c_str(), &config, &encoder_), "Open output WAV");
+        encoder_open_ = true;
     }
     void open_speaker(int rate) {
         context_ = std::make_unique<AudioContext>();
@@ -732,7 +739,7 @@ private:
     }
     bool play_, device_open_ = false, encoder_open_ = false, device_started_ = false;
     int device_index_, sample_rate_ = 0;
-    std::string path_;
+    std::string path_, input_path_;
     const std::atomic<bool> & stop_;
     std::shared_ptr<DuplexAudioDevice> duplex_;
     std::unique_ptr<AudioContext> context_;
@@ -763,8 +770,8 @@ private:
 };
 
 AudioOutput::AudioOutput(bool play, int device, std::string path, const std::atomic<bool> & stop,
-                         std::shared_ptr<DuplexAudioDevice> duplex)
-    : impl_(std::make_unique<Impl>(play, device, std::move(path), stop, std::move(duplex))) {}
+                         std::shared_ptr<DuplexAudioDevice> duplex, std::string input_path)
+    : impl_(std::make_unique<Impl>(play, device, std::move(path), stop, std::move(duplex), std::move(input_path))) {}
 AudioOutput::~AudioOutput() = default;
 void AudioOutput::write(const float * samples, std::size_t count, int rate) { impl_->write(samples, count, rate); }
 void AudioOutput::drain() { impl_->drain(); }

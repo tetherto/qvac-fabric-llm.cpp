@@ -3,6 +3,7 @@
 #include "adapters_cloning.h"
 #include "cancellation_monitor.h"
 #include "speech_padding.h"
+#include "terminal_text.h"
 #include "pocket_options.h"
 #include "parler_options.h"
 #include "ggml-backend.h"
@@ -37,7 +38,7 @@ std::atomic<bool> verbose_runtime_logs{false};
 
 void runtime_log(ggml_log_level level, const char * text, void *) {
     if (verbose_runtime_logs.load() || level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) {
-        std::fputs(text, stderr);
+        std::fputs(detail::escape_terminal_text(text).c_str(), stderr);
     }
 }
 
