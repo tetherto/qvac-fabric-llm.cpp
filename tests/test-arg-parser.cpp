@@ -411,6 +411,29 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
     }
 
+    {
+        common_params coreml_params;
+        argv = {"binary_name", "--coreml-ffn"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+        assert(coreml_params.coreml_ffn == true);
+
+        argv = {"binary_name", "--no-coreml-ffn"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+        assert(coreml_params.coreml_ffn == false);
+
+        argv = {"binary_name", "--coreml-ffn-vision"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn_vision == true);
+
+        argv = {"binary_name", "--no-coreml-ffn-vision"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn_vision == false);
+
+        // only tools that load a multimodal projector take the vision option
+        argv = {"binary_name", "--coreml-ffn-vision"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
+    }
+
     argv = {"binary_name", "--spec-draft-vocab", "0:98304,248032:248320"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
     assert((params.speculative.draft.vocab_ranges == std::vector<int32_t>{0, 98304, 248032, 248320}));
@@ -486,6 +509,25 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), dflash_params, LLAMA_EXAMPLE_SPECULATIVE));
         assert(dflash_params.speculative.draft.n_max == 7);
         unsetenv("LLAMA_ARG_SPEC_DRAFT_N_MAX");
+    }
+
+    {
+        common_params coreml_params;
+        argv = {"binary_name"};
+        setenv("LLAMA_ARG_COREML_FFN", "1", true);
+        setenv("LLAMA_ARG_COREML_FFN_VISION", "true", true);
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == true);
+        assert(coreml_params.coreml_ffn_vision == true);
+
+        setenv("LLAMA_ARG_COREML_FFN", "false", true);
+        setenv("LLAMA_ARG_NO_COREML_FFN_VISION", "1", true);
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_SERVER));
+        assert(coreml_params.coreml_ffn == false);
+        assert(coreml_params.coreml_ffn_vision == false);
+        unsetenv("LLAMA_ARG_COREML_FFN");
+        unsetenv("LLAMA_ARG_COREML_FFN_VISION");
+        unsetenv("LLAMA_ARG_NO_COREML_FFN_VISION");
     }
 
     setenv("LLAMA_ARG_THREADS", "blah", true);

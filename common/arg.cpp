@@ -3095,16 +3095,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--coreml-ffn"},
-        "run part of each FFN through Core ML for prompts of 256+ tokens (Qwen3.5-0.8B/2B/4B/9B and Qwen3.8-27B, -DLLAMA_COREML=ON builds; default: off)",
-        [](common_params & params) {
-            params.coreml_ffn = true;
+        {"--no-coreml-ffn"},
+        string_format("whether to run part of each FFN through Core ML for prompts of 256+ tokens (Qwen3.5-0.8B/2B/4B/9B and Qwen3.8-27B, -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.coreml_ffn = value;
         }
-    ).set_env("LLAMA_COREML"));
+    ).set_env("LLAMA_ARG_COREML_FFN"));
     add_opt(common_arg(
         {"--coreml-ffn-vision"},
-        "run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-2B/4B mmproj, -DLLAMA_COREML=ON builds; default: off)",
-        [](common_params & params) {
-            params.coreml_ffn_vision = true;
+        {"--no-coreml-ffn-vision"},
+        string_format("whether to run part of each vision encoder FFN through Core ML for images of 256+ patches (Qwen3.5-2B/4B mmproj, -DLLAMA_COREML=ON builds; default: %s)", params.coreml_ffn_vision ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.coreml_ffn_vision = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_COREML_FFN_VISION"));
     add_opt(common_arg(
