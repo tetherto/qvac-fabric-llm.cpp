@@ -793,10 +793,10 @@ of the examples above with a `mel_valid_mask` input:
   its encoder on ggml (`test-parakeet-tdt-encoder-template-match`).
 
 Generation runs the k-means on up to four threads: `qvac-coreml-tool
-generate` takes about 7 minutes on an M2 (23 CPU-minutes), longer when other
-work loads the CPU (16 to 29 minutes to ready in the schedule runs below),
-once per GGUF and cache directory, before the on-device compile. The bundle
-takes 440 MB in the cache.
+generate` takes about 7 minutes on an M2 (25 CPU-minutes), longer when other
+work loads the CPU (13 to 30 minutes to ready in the M2 schedule runs below,
+4 to 9 on the M4 Max), once per GGUF and cache directory, before the
+on-device compile. The bundle takes 440 MB in the cache.
 
 Its default compute units are `cpu_and_ane`. On an M2 (macOS 27.2.1) the
 generated bundle places 1439 of its 1449 operations on the Neural Engine and
@@ -817,14 +817,16 @@ cover 1.25 x the measured step in the settled footprint, and does with room
 to spare: that step was at most 42.9 MiB, since on `cpu_and_ane` the Neural
 Engine keeps the weights outside the process. The fit envelope is 720 MiB.
 
-| Host | Runs | Prepare (MiB, charged 280) | Load + warm (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 992) | Peak increment (MiB, fit 720) |
-|---|---:|---:|---:|---:|---:|---:|
-| Apple M2, macOS 27.2.1 | 3 | 156.5 | 27.5 | 35.2 | 791.3 | 145.8 |
-| Apple M4 Max, macOS 26.7.2 (CI) | 4 | 222.1 | 45.7 | 42.9 | 772.8 | 215.2 |
+| Host | Runs | Prepare (MiB, charged 280) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit 720) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Apple M2, macOS 27.2.1 | 6 | 183.7 | 31.7 | 24.8 | 35.2 | 798.2 | 170.9 |
+| Apple M4 Max, macOS 26.7.2 (CI) | 10 | 223.8 | 45.7 | 25.4 | 42.9 | 772.8 | 215.2 |
 
-The compiler growth is from a clean start on both hosts (the M2's other two
-runs began on a dirty one and grew 472 and 495 MiB, one M4 Max run 585
-MiB). The CI macOS runner runs the same
+The compiler growth is from a clean start on both hosts (four M2 runs began
+on a dirty one and grew 472 to 741 MiB, seven M4 Max runs 461 to 677 MiB).
+An encoder's load has no warm-up prediction, so its first prediction, on the
+first Core ML pass, is held to the load charge; the earliest reports (three
+M2 runs, two M4 Max runs) predate that measurement. The CI macOS runner runs the same
 schedule on every change and fails when a measurement times 1.25 exceeds a
 constant.
 
