@@ -24,8 +24,11 @@ class UnusedRecognizer final : public Recognizer {
     }
 };
 
-class SilentSynthesizer final : public Synthesizer {
-    void synthesize(const SpeechSegment &, const AudioCallback &, Cancellation &) override {}
+class StubSynthesizer final : public Synthesizer {
+    void synthesize(const SpeechSegment &, const AudioCallback & emit, Cancellation &) override {
+        constexpr float sample = 0.1f;
+        emit(&sample, 1, input_sample_rate);
+    }
 };
 
 std::string environment(const char * name) {
@@ -103,7 +106,7 @@ void replay_dialogue(const std::string & model, const std::string & fixture) {
     const auto options = model_options(model, language);
     auto brain = make_language_model(options.language_model);
     UnusedRecognizer recognizer;
-    SilentSynthesizer synthesizer;
+    StubSynthesizer synthesizer;
     Pipeline pipeline(recognizer, *brain, synthesizer, options.pipeline);
     std::string message;
     std::size_t turns = 0;

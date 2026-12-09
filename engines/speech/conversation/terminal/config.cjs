@@ -164,12 +164,18 @@ function createModelProfiles(workspaceRoot = WORKSPACE_ROOT) {
   return llmModels.map(model => ({ ...model, path: model.path ? path.join(workspaceRoot, model.path) : '' }));
 }
 
-function normalizeLlmSelection(result, input) {
-  if (input.llmProfile !== undefined && !llmModels.some(model => model.id === input.llmProfile)) {
+function normalizeLlmSelection(result, input, defaults) {
+  const profile = llmModels.find(model => model.id === input.llmProfile);
+  if (input.llmProfile !== undefined && !profile) {
     throw new Error('Unsupported language model profile.');
   }
-  if (input.llmProfile === 'custom' && input.llmModel === undefined && input.customLlmModel !== undefined) {
-    result.llmModel = input.customLlmModel;
+  if (input.llmModel === undefined) {
+    if (profile?.path) {
+      const workspaceRoot = runtimeWorkspaceRoot(path.dirname(defaults.executable));
+      result.llmModel = path.join(workspaceRoot, profile.path);
+    } else if (profile?.id === 'custom' && input.customLlmModel !== undefined) {
+      result.llmModel = input.customLlmModel;
+    }
   }
   const selected = llmModels.find(model => model.path && path.basename(model.path).toLowerCase() === path.basename(result.llmModel).toLowerCase());
   result.llmProfile = input.llmProfile === 'custom' ? 'custom' : selected?.id || 'custom';
@@ -210,7 +216,7 @@ function normalizeConfiguration(input = {}, defaults = createDefaults(), { check
   if (result.replyLanguage.length > MAX_REPLY_LANGUAGE_LENGTH || !/^(speech|auto|[a-z]{2,3}(?:-[a-z0-9]{2,8})*)$/i.test(result.replyLanguage)) {
     throw new Error('Reply language must be speech, auto, or a language tag such as pt or pt-BR.');
   }
-  normalizeLlmSelection(result, input);
+  normalizeLlmSelection(result, input, defaults);
   if (result.description === LEGACY_PARLER_DESCRIPTION) result.description = DEFAULT_PARLER_DESCRIPTION;
   if (result.maxTokens >= result.context) throw new Error('Reply token limit must be smaller than the model context.');
   if (result.reasoning && result.maxTokens + result.reasoningTokens + REASONING_CONTEXT_RESERVE >= result.context) {

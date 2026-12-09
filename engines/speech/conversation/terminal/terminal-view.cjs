@@ -135,6 +135,13 @@ class TerminalView {
       case 'state':
         this.showState(event);
         break;
+      case 'notice':
+        if (event.actionable === true && event.message) {
+          this.clearPreview();
+          this.finishAnswer();
+          this.output.write(`${escapeTerminalText(event.message)}\n`);
+        }
+        break;
     }
   }
 

@@ -27,7 +27,8 @@ public:
     // A full pending-turn queue is recoverable; invalid or duplicate IDs still throw.
     bool try_start(int turn);
     bool push(int turn, const float *, std::size_t);
-    std::future<std::string> finish(int turn);
+    // A nonempty final capture replaces streamed PCM for authoritative batch recognition.
+    std::future<std::string> finish(int turn, Audio final_audio = {});
     // Optional playback-reference ASR uses the same worker, never a live stream.
     // Busy recognition or resumed user speech produces an empty result.
     std::future<std::string> transcribe_reference(Audio);

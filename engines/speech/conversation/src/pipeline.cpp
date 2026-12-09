@@ -561,7 +561,13 @@ SynthesisAttempt run_synthesis_attempt(Synthesizer & synthesizer, const SpeechSe
             return flow.publish_audio(samples, count, rate);
         } catch (...) { callback_error = std::current_exception(); throw; }
     };
-    try { synthesizer.synthesize(segment, audio, stop); }
+    try {
+        synthesizer.synthesize(segment, audio, stop);
+        if (!attempt.delivered_pcm && !stop.cancelled()) {
+            attempt.failed = true;
+            attempt.error = "Speech synthesis returned no audio";
+        }
+    }
     catch (...) {
         if (callback_error) std::rethrow_exception(callback_error);
         if (!stop.cancelled()) {

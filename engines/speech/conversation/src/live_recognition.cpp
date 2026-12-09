@@ -112,7 +112,10 @@ public:
         return true;
     }
 
-    std::future<std::string> finish(int turn) {
+    std::future<std::string> finish(int turn, Audio final_audio) {
+        if (final_audio.sample_rate != input_sample_rate || final_audio.samples.size() > options_.maximum_samples) {
+            throw std::invalid_argument("Final capture exceeds the recognition format or sample limit");
+        }
         auto result = std::make_shared<std::promise<std::string>>();
         auto future = result->get_future();
         std::lock_guard<std::mutex> lock(mutex_);
@@ -121,7 +124,7 @@ public:
             result->set_value({});
         } else {
             state->ended = true;
-            enqueue({Kind::finish, state, {}, result});
+            enqueue({Kind::finish, state, std::move(final_audio), result});
         }
         return future;
     }
@@ -237,14 +240,18 @@ private:
         std::exception_ptr failure;
         try {
             if (job.state->failure) std::rethrow_exception(job.state->failure);
-            text = stream_ && !job.state->discarded.load() && !cancellation_.cancelled()
-                ? clean_transcript(stream_->finish(cancellation_)) : std::string{};
-            // Native sessions share engine state with batch recognition.
-            // Destroy the session before requesting the authoritative transcript.
-            stream_.reset();
-            if (native_stream_ && options_.finalize_with_batch && !active_audio_.samples.empty() &&
+            const bool has_final_capture = !job.audio.samples.empty();
+            const auto & batch_audio = has_final_capture ? job.audio : active_audio_;
+            const bool run_batch = native_stream_ ? options_.finalize_with_batch : has_final_capture;
+            if (stream_ && (native_stream_ || !run_batch) &&
                 !job.state->discarded.load() && !cancellation_.cancelled()) {
-                text = clean_transcript(recognizer_.transcribe(active_audio_, cancellation_));
+                text = clean_transcript(stream_->finish(cancellation_));
+            }
+            // Release the stream before starting the final batch pass on the same engine.
+            stream_.reset();
+            if (run_batch && !batch_audio.samples.empty() &&
+                !job.state->discarded.load() && !cancellation_.cancelled()) {
+                text = clean_transcript(recognizer_.transcribe(batch_audio, cancellation_));
                 publish(job.state, text);
             }
         } catch (...) { failure = std::current_exception(); }
@@ -323,7 +330,9 @@ LiveRecognition::~LiveRecognition() = default;
 void LiveRecognition::start(int turn) { impl_->start(turn); }
 bool LiveRecognition::try_start(int turn) { return impl_->try_start(turn); }
 bool LiveRecognition::push(int turn, const float * samples, std::size_t count) { return impl_->push(turn, samples, count); }
-std::future<std::string> LiveRecognition::finish(int turn) { return impl_->finish(turn); }
+std::future<std::string> LiveRecognition::finish(int turn, Audio final_audio) {
+    return impl_->finish(turn, std::move(final_audio));
+}
 std::future<std::string> LiveRecognition::transcribe_reference(Audio audio) { return impl_->transcribe_reference(std::move(audio)); }
 void LiveRecognition::discard(int turn) { impl_->discard(turn); }
 

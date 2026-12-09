@@ -97,6 +97,17 @@ test('assistant streams on one line while diagnostics and progress stay hidden',
   assert.equal(f.text(), 'Assistant: Yes, I hear you. Olá — go ahead.\n');
 });
 
+test('actionable notices clear the preview or finish the answer and escape controls', () => {
+  const f = fixture();
+  f.view.showPreview('unfinished');
+  f.view.accept({ type: 'notice', actionable: true, message: 'Turn discarded. Please repeat in a shorter turn.\x1b[2J' });
+  f.view.accept({ type: 'assistant_text', text: 'Partial answer', turn: 1 });
+  f.view.accept({ type: 'notice', actionable: true, message: 'Speech synthesis stopped. You can continue.' });
+  assert.equal(f.text(),
+    'You: unfinished\x1b[1G\x1b[2KTurn discarded. Please repeat in a shorter turn.\\x1b[2J\n' +
+    'Assistant: Partial answer\nSpeech synthesis stopped. You can continue.\n');
+});
+
 test('new user speech preserves separation from an interrupted answer', () => {
   const f = fixture();
   f.view.accept({ type: 'assistant_text', turn: 1, text: 'Bitcoin is' });

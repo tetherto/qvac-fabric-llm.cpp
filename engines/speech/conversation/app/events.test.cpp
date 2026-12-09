@@ -258,6 +258,14 @@ void test_control_commands() {
     require(commands.append("stop\n", 5), "Commands recover after oversized line");
     require(!commands.append("STOP\n", 5), "Commands have explicit case-sensitive names");
 }
+
+void test_actionable_notice_is_marked_for_display() {
+    std::ostringstream output;
+    EventWriter events(true, output);
+    events.notice("Please repeat.", /*actionable=*/true);
+    require(output.str() == "{\"type\":\"notice\",\"message\":\"Please repeat.\",\"actionable\":true}\n",
+            "User-facing notice lost its actionable flag");
+}
 }
 
 int main() {
@@ -270,6 +278,7 @@ int main() {
         test_events();
         test_levels_and_devices();
         test_disabled_and_concurrent_output();
+        test_actionable_notice_is_marked_for_display();
         test_control_commands();
         test_capture_and_interruption_state();
         test_live_transcription_and_playback_progress();

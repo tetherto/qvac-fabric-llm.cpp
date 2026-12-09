@@ -365,9 +365,11 @@ void test_text_appears_during_synthesis() {
         std::future<void> & displayed;
         int calls = 0;
         explicit Synth(std::future<void> & ready) : displayed(ready) {}
-        void synthesize(const SpeechSegment &, const AudioCallback &, Cancellation &) override {
+        void synthesize(const SpeechSegment &, const AudioCallback & emit, Cancellation &) override {
             if (++calls == 1) require(displayed.wait_for(3s) == std::future_status::ready,
                 "Generated text waited for speech synthesis or playback");
+            constexpr float sample = 0.1f;
+            emit(&sample, 1, input_sample_rate);
         }
     } synthesizer(display_finished);
     Fixture fixture;
@@ -581,6 +583,36 @@ void test_transient_synthesis_failure_retries_only_unheard_segment() {
     require(fixture.synthesizer.segments.size() == 3 && fixture.synthesizer.segments[0].text == "Hello." &&
             fixture.synthesizer.segments[1].text == "Hello." && fixture.synthesizer.segments[2].text == "How are you?" &&
             audio_callbacks == 2, "Retry did not remain confined to a segment that emitted no audio");
+}
+
+void test_zero_pcm_cannot_complete_a_speakable_segment() {
+    for (const bool recover : {false, true}) {
+        Fixture fixture;
+        fixture.synthesizer.action = [&](const SpeechSegment & segment, const AudioCallback & emit, Cancellation &) {
+            if (segment.text != "Hello." || (recover && fixture.synthesizer.segments.size() > 1)) {
+                emit_test_speech(emit);
+            }
+        };
+        Pipeline pipeline(fixture.recognizer, fixture.model, fixture.synthesizer);
+        std::vector<std::size_t> completed;
+        std::size_t audio_callbacks = 0;
+        TurnCallbacks callbacks;
+        callbacks.on_audio = [&](const float *, std::size_t, int) { ++audio_callbacks; return true; };
+        callbacks.on_speech_boundary = [&](auto end, bool finished) { if (finished) completed.push_back(end); };
+        const auto result = pipeline.run_text("Say hello", fixture.cancellation, callbacks);
+        require(result.synthesis_retries == 1 && !result.cancelled, "Silent speech did not use the synthesis retry");
+        require(fixture.synthesizer.segments.size() == (recover ? 3 : 2) &&
+                fixture.synthesizer.segments[0].text == "Hello." && fixture.synthesizer.segments[1].text == "Hello.",
+                "Synthesis advanced past an unheard segment before retrying it");
+        if (recover) {
+            require(!result.speech_failed && audio_callbacks == 2 && completed.size() == 2 &&
+                    completed.front() == std::string("Hello.").size() && completed.back() == result.reply.size(),
+                    "A retried segment failed to complete after delivering audio");
+        } else {
+            require(result.speech_failed && audio_callbacks == 0 && completed.empty(),
+                    "A silent segment or a later segment advanced the heard prefix");
+        }
+    }
 }
 
 void test_exhausted_synthesis_failure_preserves_history_and_next_turn() {
@@ -1161,6 +1193,7 @@ int main() {
         test_utf8_output_boundary();
         test_failures_roll_back();
         test_transient_synthesis_failure_retries_only_unheard_segment();
+        test_zero_pcm_cannot_complete_a_speakable_segment();
         test_exhausted_synthesis_failure_preserves_history_and_next_turn();
         test_partial_synthesis_failure_drains_audio_without_repeating();
         test_synthesis_failure_does_not_override_cancellation_or_invalid_pcm();

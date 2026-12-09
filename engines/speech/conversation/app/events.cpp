@@ -191,9 +191,10 @@ void EventWriter::assistant_progress(int turn, std::size_t spoken_chars, std::si
           "assistant_progress" + std::to_string(turn));
 }
 
-void EventWriter::notice(const std::string & message) {
+void EventWriter::notice(const std::string & message, bool actionable) {
     std::lock_guard<std::mutex> lock(mutex_);
-    write("{\"type\":\"notice\",\"message\":" + json_string(message) + "}");
+    write("{\"type\":\"notice\",\"message\":" + json_string(message) +
+          (actionable ? ",\"actionable\":true}" : "}"));
 }
 
 void EventWriter::assistant_heard(int turn, std::size_t spoken_chars) {

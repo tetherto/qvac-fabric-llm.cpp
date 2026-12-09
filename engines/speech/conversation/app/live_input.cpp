@@ -37,7 +37,7 @@ bool LiveInputTranscription::observe(const CaptureUpdate & update) {
     }
     if (!started_ && !rejected_) throw std::logic_error("Completed capture has no live transcription stream");
     std::promise<std::string> rejected;
-    auto transcript = rejected_ ? rejected.get_future() : recognition_.finish(next_turn_);
+    auto transcript = rejected_ ? rejected.get_future() : recognition_.finish(next_turn_, Audio{update.samples});
     if (rejected_) rejected.set_value({});
     {
         std::lock_guard<std::mutex> lock(mutex_);
