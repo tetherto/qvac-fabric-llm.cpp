@@ -1,6 +1,7 @@
 #include "nvrtc-fusion.cuh"
 #include "l2-clip.cuh"
 #include "depth-mix.cuh"
+#include "bias-table.cuh"
 #include "moe-weighted-reduction.cuh"
 
 #ifdef GGML_CUDA_NVRTC_FUSION
@@ -289,6 +290,15 @@ struct nf_graph {
                     kind[i + k] = NF_NONE;
                 }
                 i += m.node_count - 1;
+            }
+        }
+        // the bias table of the attention is one kernel for its MUL_MAT and SUB
+        for (int i = 0; i + 1 < n; ++i) {
+            ggml_cuda_bias_table_match m;
+            if (node(i)->op == GGML_OP_MUL_MAT && ggml_cuda_match_bias_table(g, i, m)) {
+                kind[i]     = NF_NONE;
+                kind[i + 1] = NF_NONE;
+                ++i;
             }
         }
         // the depth mix has its own kernel too

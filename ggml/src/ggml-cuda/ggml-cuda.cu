@@ -44,6 +44,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/l2-clip.cuh"
 #include "ggml-cuda/depth-mix.cuh"
+#include "ggml-cuda/bias-table.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mm-small.cuh"
 #include "ggml-cuda/mmq-cutlass.cuh"
@@ -5800,6 +5801,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context *         cuda_ctx,
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (node->op == GGML_OP_MUL_MAT) {
+        ggml_cuda_bias_table_match table;
+        if (ggml_cuda_match_bias_table(cgraph, i, table)) {
+            ggml_cuda_op_bias_table(*cuda_ctx, table);
+            ++cuda_ctx->bias_table_fusion_count;
+            return 1;
+        }
+    }
+
     if (ggml_cuda_depth_mix_starts_at(node->op)) {
         ggml_cuda_depth_mix_match mix;
         if (ggml_cuda_match_depth_mix(cgraph, i, mix)) {
@@ -7776,10 +7786,26 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// move the MUL_MAT of each bias table right before its SUB, so that both run as one kernel. it stays where it is when
+// a node in between writes to one of its inputs: behind that node it would read the new values
+static void ggml_cuda_bias_table_reorder(ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const int sub = ggml_cuda_bias_table_find_sub(cgraph, i);
+        if (sub > i + 1 && !ggml_cuda_bias_table_inputs_written(cgraph, i, sub)) {
+            std::rotate(cgraph->nodes + i, cgraph->nodes + i + 1, cgraph->nodes + sub);
+            i = sub;
+        }
+    }
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
+
+    if (!disable_fusion) {
+        ggml_cuda_bias_table_reorder(cgraph);
+    }
 
 #ifdef GGML_CUDA_NVRTC_FUSION
     if (params != nullptr && ggml_cuda_nvrtc_active()) {
@@ -7799,6 +7825,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     };
+
+    if (!disable_fusion && params != nullptr) {
+        // the bias table kernel reads the srcs of its MUL_MAT while it writes the SUB
+        for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+            if (ggml_cuda_bias_table_find_sub(cgraph, i) == i + 1) {
+                add_alloc_deps(i, i + 1);
+            }
+        }
+    }
 
     if (!disable_fusion) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
@@ -9389,6 +9424,21 @@ static uint64_t ggml_backend_cuda_depth_mix_fusion_count(ggml_backend_t backend)
     return ctx->depth_mix_fusion_count;
 }
 
+static uint64_t ggml_backend_cuda_bias_table_fusion_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->bias_table_fusion_count;
+}
+
+static uint64_t ggml_backend_cuda_fattn_scan_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->fattn_scan_count;
+}
+
+static uint64_t ggml_backend_cuda_fattn_prefix_count(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->fattn_prefix_count;
+}
+
 static uint64_t ggml_backend_cuda_fattn_compact_count(ggml_backend_t backend) {
     const auto * ctx = (const ggml_backend_cuda_context *) backend->context;
     return ctx->fattn_compact_count;
@@ -9450,6 +9500,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_mlp_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_mlp_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_bias_table_fusion_count") == 0) {
+        return ggml_cuda_fusion_disabled() ? nullptr : (void *)ggml_backend_cuda_bias_table_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fattn_scan_count") == 0) {
+        return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_scan_count : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_cuda_fattn_prefix_count") == 0) {
+        return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_prefix_count : nullptr;
     }
     if (strcmp(name, "ggml_backend_cuda_fattn_compact_count") == 0) {
         return ggml_cuda_flash_attn_ext_compact_supported() ? (void *)ggml_backend_cuda_fattn_compact_count : nullptr;
