@@ -755,7 +755,7 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
             struct.pack_into("<I", data, tgt, 0xdeadbeef)
     else:
         # more than 1024 entries: one-byte fillers that never match go first, the real checkpoints stay last
-        filler = struct.pack("<qiiQBQQ", 0, 0, 1 << 30, 1, 0, 0, 0)
+        filler = struct.pack("<IqiiQBQQ", 0, 0, 0, 1 << 30, 1, 0, 0, 0)
         data = data[:off + 12] + filler * (1025 - len(ckpts)) + data[off + 12:]
         struct.pack_into("<I", data, off + 8, 1025)
 
