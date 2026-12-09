@@ -846,8 +846,10 @@ family's GGUF:
   the linear and convolution biases, so a GGUF without one of those biases
   gets `no_template`;
 - the match records the traced checkpoint's settings: model type, 24 layers of
-  width 1024, mel bins, x-scaling, biases, and the attention and convolution
-  styles (Unified records the chunked-limited attention and dynamic-chunked
+  width 1024, mel bins, x-scaling, biases, the non-causal downsampling and
+  convolution context (`conv_context_size` `None`; a causal one gets
+  `no_template`, since the offline encoder route requires both), and the
+  attention and convolution styles (Unified records the chunked-limited attention and dynamic-chunked
   convolution its checkpoint streams with; the offline trace runs full
   context). The CTC template also records the 1025-token vocabulary, so
   IndicConformer, with the same encoder geometry and 5633 tokens, gets

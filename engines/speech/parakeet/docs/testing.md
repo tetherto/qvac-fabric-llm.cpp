@@ -209,8 +209,9 @@ the `eou` entry set, the staged GGUF itself must match too.
 `test-parakeet-unified-encoder-template-match` (`-L coreml-runtime`,
 model-free) check the same for the CTC 0.6B and Unified RNN-T 0.6B templates:
 the reference geometry and mixed q8_0 / q4_0 matrices match; another model
-type, layer count, mel-bin count, bias, x-scaling or attention setting, and
-for CTC IndicConformer's 5633-token vocabulary, get `no_template`, and so does
+type, layer count, mel-bin count, bias, x-scaling or attention setting, causal
+downsampling or a causal convolution context, and for CTC IndicConformer's
+5633-token vocabulary, get `no_template`, and so does
 a GGUF without one of the biases the traced graph adds; every matrix source
 accepts each block type ggml reads; the template is traced at 1501 mel frames
 with no `mel_valid_mask` input. With the `ctc` or `unified` entry set, the

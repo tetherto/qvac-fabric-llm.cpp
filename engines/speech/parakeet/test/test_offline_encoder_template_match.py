@@ -12,7 +12,8 @@ geometry) through `qvac-coreml-tool twin`; `digest` refuses a GGUF the
 template does not match with "no_template: <reason>". Checked here:
 
 - a twin of the reference matches, with q8_0 or mixed q8_0 / q4_0 matrices;
-- a GGUF of another model type, layer count, mel-bin count or bias setting gets
+- a GGUF of another model type, layer count, mel-bin count or bias setting,
+  or with causal downsampling or a causal convolution context, gets
   no_template, and so does, for the CTC template, IndicConformer (the same
   encoder geometry with a 5633-token vocabulary, not validated with it);
 - a GGUF without one of the biases the traced graph adds gets no_template;
@@ -65,12 +66,16 @@ FAMILIES = {
     },
 }
 
-# Refused by both: another depth, no biases, no x-scaling, causal downsampling.
+# Refused by both: another depth, no biases, no x-scaling, causal downsampling,
+# and a causal convolution context alone (the offline encoder route requires
+# non-causal convolution as well, so such a GGUF could never use the bundle).
 COMMON_REFUSED = {
     "layers-17": ({"parakeet.encoder.n_layers": 17}, "metadata parakeet.encoder.n_layers"),
     "no-bias": ({"parakeet.encoder.use_bias": False}, "metadata parakeet.encoder.use_bias"),
     "no-xscaling": ({"parakeet.encoder.xscaling": False}, "metadata parakeet.encoder.xscaling"),
     "causal": ({"parakeet.encoder.causal_downsampling": True}, "metadata parakeet.encoder.causal_downsampling"),
+    "causal-conv": ({"parakeet.encoder.conv_context_size": "causal"},
+                    "metadata parakeet.encoder.conv_context_size"),
 }
 
 # Every block type ggml reads (to_float) whose 32- or 256-wide block divides
