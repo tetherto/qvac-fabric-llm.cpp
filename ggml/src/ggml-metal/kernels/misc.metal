@@ -1122,6 +1122,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
 // DSV4_HC_POST with identity comb and activated post weights, followed by the RMS_NORM + MUL of the next mixer (see
 // GGML_METAL_FUSION_HC_POST_NORM): threadgroup (stream ih, token it) writes its combine row d = x*post + residual and the
 // normed row d*rsqrt(mean(d^2) + eps)*w, each thread keeping 8 values of the row
+constant bool FC_hc_post_norm_xh [[function_constant(FC_HC_POST_NORM + 0)]]; // xn also as half rows (xh)
+constant bool FC_hc_post_norm_xh_only [[function_constant(FC_HC_POST_NORM + 1)]]; // xn only as half rows: no reader of the f32 xn
+
 kernel void kernel_dsv4_hc_post_norm_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         constant ggml_metal_kargs_hc_post_norm & nargs,
@@ -1131,6 +1134,7 @@ kernel void kernel_dsv4_hc_post_norm_f32(
         device       char * dst,
         device const char * w,
         device       char * xn,
+        device       half * xh,
         threadgroup  float * shmem [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
@@ -1177,7 +1181,12 @@ kernel void kernel_dsv4_hc_post_norm_f32(
         const int i0 = tiitg + j*nth;
         if (i0 < args.n_embd) {
             const float g = *(device const float *) (w + i0*sizeof(float) + ih*nargs.nb_w1);
-            *(device float *) (xn + i0*nargs.nb_n0 + ih*nargs.nb_n1 + it*nargs.nb_n2) = v[j]*scale*g;
+            if (!FC_hc_post_norm_xh_only) {
+                *(device float *) (xn + i0*nargs.nb_n0 + ih*nargs.nb_n1 + it*nargs.nb_n2) = v[j]*scale*g;
+            }
+            if (FC_hc_post_norm_xh) {
+                xh[(uint64_t) it*nargs.xh_ld + ih*args.n_embd + i0] = (half) (v[j]*scale*g);
+            }
         }
     }
 }

@@ -8724,8 +8724,8 @@ struct test_hc_pre_mm : public test_case {
         return has_fusion_label ? (uint64_t) count + (uint64_t) std::max<int64_t>(mix, 0) : 0;
     }
 
-    // 4 streams fuse to 32 tokens (Metal: on the matrix units), others to 8
-    int64_t max_fused() const { return hc == 4 && n_embd % 8 == 0 ? 32 : 8; }
+    // 4 streams fuse to 64 tokens (Metal: simdgroup MMA, or the M5's matrix units from 9 tokens), others to 8
+    int64_t max_fused() const { return hc == 4 && n_embd % 8 == 0 ? 64 : 8; }
 
     bool expect_fusion()    override { return has_fusion_label && n_t <= max_fused(); }
     bool expect_no_fusion() override { return has_fusion_label && n_t >  max_fused(); }
@@ -8769,6 +8769,80 @@ struct test_hc_pre_mm : public test_case {
         ggml_set_name(out, "out");
 
         outs = { sc, out };
+        return out;
+    }
+};
+
+// the combine of a block's output into the hyper-connection streams, the next mixer's norm and the whole mixer, as qwen4exp
+// builds them (GGML_METAL_FUSION_HC_POST_NORM, then GGML_METAL_FUSION_HC_MIX; Metal: the skinny mixer path, the norm also
+// writing half rows the down projection reads into the matrix units, the down projection writing half silu rows for the tail)
+struct test_hc_mix_chain : public test_case {
+    const ggml_type type;
+    const int64_t n_embd, n_t;
+
+    std::vector<ggml_tensor *> outs;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX_CHAIN";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, n_embd, n_t);
+    }
+
+    // the CPU rounds the activations of the bf16/q8_0 projections to the weight type (q8_0: both projections' inputs to 8
+    // bits, ~5-8e-4 on every Metal path); Metal's skinny path takes them as half
+    double max_nmse_err() override { return type == GGML_TYPE_Q8_0 ? 2e-3 : 5e-4; }
+
+    test_hc_mix_chain(ggml_type type = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t n_t = 8)
+        : type(type), n_embd(n_embd), n_t(n_t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc   = 4;
+        const int64_t n_lo = 256;
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_t);
+        ggml_set_name(x, "x");
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_t);
+        ggml_set_name(residual, "residual");
+        // the previous mixer's inject rows, the last hc of its [n_lo + hc, T] scaled down rows
+        ggml_tensor * prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_t);
+        ggml_set_name(prev, "prev");
+
+        ggml_tensor * post = ggml_scale(ctx, prev, 1.0f / (float) hc);
+        post = ggml_view_2d(ctx, post, hc, n_t, post->nb[1], n_lo*post->nb[0]);
+        post = ggml_scale(ctx, ggml_sigmoid(ctx, post), 2.0f);
+
+        ggml_tensor * comb = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
+        ggml_set_name(comb, "comb");
+
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, comb, 1e-6f), w_norm);
+        ggml_set_name(xn, "xn");
+
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type, hc*n_embd, n_lo + hc);
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * sc = ggml_mul_mat(ctx, w_down, ggml_reshape_2d(ctx, xn, hc*n_embd, n_t));
+        sc = ggml_scale(ctx, sc, 1.0f / (float) hc);
+        ggml_set_name(sc, "sc");
+        ggml_set_output(sc);
+
+        ggml_tensor * lo = ggml_silu(ctx, ggml_view_2d(ctx, sc, n_lo, n_t, sc->nb[1], 0));
+
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type, n_lo, hc*n_embd);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_t),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_t), 1.0f / (float) hc);
+        ggml_set_name(out, "out");
+
+        outs = { comb, sc, out };
         return out;
     }
 };
@@ -19953,6 +20027,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : { 1, 8, 32 }) {
         test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, true, true, true));
     }
+    // the combine, the norm and the whole mixer (the skinny mixer path on Metal), decode to 64-token verify batches and past
+    for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        for (int64_t nt : { 1, 2, 4, 8, 9, 13, 16, 24, 31, 32, 33, 48, 57, 64, 65 }) {
+            test_cases.emplace_back(new test_hc_mix_chain(t, 2048, nt));
+        }
+    }
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 3, true, true, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
@@ -24671,13 +24751,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Qwen4-35B-A3B hyper-connection mixer tail, decode to 32-token verify batches, and past the fused range
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 17, 24, 31, 32, 33, 40}) {
+        for (int64_t n_t : {1, 2, 3, 4, 7, 8, 9, 13, 16, 17, 24, 31, 32, 33, 40, 48, 49, 63, 64, 65}) {
             test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t));
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 3, 5));
         test_cases.emplace_back(new test_hc_pre_mm(t, 80, 4, 11));
         // the whole mixer after its norm: the down projection in K slices (Metal)
-        for (int64_t n_t : {1, 2, 5, 8, 13, 16, 24, 32, 40}) {
+        for (int64_t n_t : {1, 2, 5, 8, 13, 16, 24, 32, 40, 57, 64, 65}) {
             test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t, true));
         }
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 4, 8, true));
@@ -25894,13 +25974,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen4-35B-A3B hyper-connection mixer: the down projection (8192 -> 260: few rows, long K), the up projection and the
     // fused up + gated stream mean, decode to 32-token verify batches
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (int64_t n : {1, 8, 16, 32}) {
+        for (int64_t n : {1, 8, 16, 32, 64}) {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1}));
         }
-        for (int64_t n_t : {1, 8}) {
+        for (int64_t n_t : {1, 8, 16, 32}) {
             test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t));
         }
+        // the whole mixer after its norm
+        for (int64_t n_t : {8, 16, 32, 64}) {
+            test_cases.emplace_back(new test_hc_pre_mm(t, 2048, 4, n_t, true));
+        }
+    }
+
+    // Qwen4-35B-A3B narrow projections of verify batches: the GDN beta/alpha [2048 -> 64], QSA [2048 -> 128] and
+    // [2048 -> 512], the f32 router [2048 -> 256]
+    for (int64_t n : {8, 16, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 64,  n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 128, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 256, n, 2048, {1, 1}, {1, 1}));
     }
     return test_cases;
 }

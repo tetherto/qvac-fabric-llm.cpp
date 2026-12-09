@@ -47,7 +47,8 @@ struct ggml_metal {
 
     struct ggml_metal_fusion_info * finfo;
 
-    // the zeroed counts of the deferred GDN's gated norm (see GGML_METAL_GDN_CNT_SLOTS)
+    // the zeroed counts of the deferred GDN's gated norm (see GGML_METAL_GDN_CNT_SLOTS) and of the skinny mat-muls' K
+    // slices (GGML_METAL_SK_CNT_SLOTS)
     id<MTLBuffer> gdn_cnt;
 
     // capture state
@@ -201,7 +202,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         {
             id<MTLDevice> mtl_device = ggml_metal_device_get_obj(dev);
-            const size_t size = (size_t) GGML_METAL_GDN_CNT_SLOTS*GGML_METAL_GDN_CNT_PER_SLOT*sizeof(uint32_t);
+            const size_t size = (size_t) GGML_METAL_CTX_BUF_BYTES;
             res->gdn_cnt = [mtl_device newBufferWithLength:size options:MTLResourceStorageModeShared];
             if (res->gdn_cnt) {
                 memset(res->gdn_cnt.contents, 0, size);

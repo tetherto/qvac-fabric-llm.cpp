@@ -185,6 +185,8 @@
 #define FC_HC_PRE_MM                   2800
 #define FC_TOP_K_ROWS                  2900
 #define FC_LIGHTNING_INDEXER_ROWS      3000
+#define FC_MUL_MM_SK                   3100
+#define FC_HC_POST_NORM                3200
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -833,6 +835,24 @@ typedef struct {
     int32_t  nei1;
     uint64_t nbi1;
 } ggml_metal_kargs_mul_mv_ext;
+
+// the skinny mat-mul on the matrix units (kernel_mul_mm_sk, see ggml_metal_op_mul_mat_sk): src0 [ne00, ne01] (bf16 or q8_0
+// rows) times src1 [ne00, ne11] (f32 rows, ne11 <= 64) in K slices along the grid's y dimension
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    uint64_t nb01;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb1;  // dst: bytes between tokens
+    int32_t  cnt;  // K slices: the first count of the dispatch's slot (GGML_METAL_SK_CNT_SLOTS)
+    // the mixer epilogue (kernel_mul_mm_skh, FC_MUL_MM_SK + 6): dst is the SCALE output s_scale*r + s_bias, and the silu of
+    // its first n_lo rows goes to half rows of ld_lo values
+    float    s_scale;
+    float    s_bias;
+    int32_t  n_lo;
+    int32_t  ld_lo;
+} ggml_metal_kargs_mul_mm_sk;
 
 typedef struct {
     int32_t  ne10;
@@ -1630,6 +1650,23 @@ typedef struct {
 #define GGML_METAL_GDN_CNT_SLOTS    16
 #define GGML_METAL_GDN_CNT_PER_SLOT 4096
 
+// the counts of the K slices of the skinny mat-muls (kernel_mul_mm_sk), one a 32-row tile, after the GDN counts in the
+// same context buffer: a dispatch's slot is its graph node modulo the slots, the last threadgroup of a tile zeroes its count
+#define GGML_METAL_SK_CNT_BASE     (GGML_METAL_GDN_CNT_SLOTS*GGML_METAL_GDN_CNT_PER_SLOT)
+#define GGML_METAL_SK_CNT_SLOTS    32
+#define GGML_METAL_SK_CNT_PER_SLOT 64
+#define GGML_METAL_CNT_TOTAL       (GGML_METAL_SK_CNT_BASE + GGML_METAL_SK_CNT_SLOTS*GGML_METAL_SK_CNT_PER_SLOT)
+
+// the skinny mixer path's half rows, in the same context buffer after the counts (bytes): the normed streams of a
+// hyper-connection mixer (64 tokens of up to GGML_METAL_SK_XH_LD_MAX values), then the silu of its down rows (64 tokens of
+// up to GGML_METAL_SK_LO_LD_MAX). Fragments of 16 tokens read whole rows past the last token, never past the region. One
+// mixer at a time uses them: each depends on the one before
+#define GGML_METAL_SK_XH_OFFS    (((GGML_METAL_CNT_TOTAL*4 + 255)/256)*256)
+#define GGML_METAL_SK_XH_LD_MAX  16384
+#define GGML_METAL_SK_LO_OFFS    (GGML_METAL_SK_XH_OFFS + 64*GGML_METAL_SK_XH_LD_MAX*2)
+#define GGML_METAL_SK_LO_LD_MAX  1024
+#define GGML_METAL_CTX_BUF_BYTES (GGML_METAL_SK_LO_OFFS + 64*GGML_METAL_SK_LO_LD_MAX*2)
+
 typedef struct {
     int32_t  C;        // channels
     int32_t  n_tokens;
@@ -2264,6 +2301,7 @@ typedef struct {
     uint64_t nb_n0; // xn strides
     uint64_t nb_n1;
     uint64_t nb_n2;
+    int32_t  xh_ld; // FC_HC_POST_NORM + 0: xn as half rows of xh_ld values a token (the skinny mixer down's input)
 } ggml_metal_kargs_hc_post_norm;
 
 // GGML_METAL_FUSION_SHEXP_GATE: dst = moe + sh*sigmoid(dot(w, x)) per token
