@@ -286,11 +286,17 @@ void fp16_kmeans(const double * x, const double * wt, size_t n, size_t k, uint32
 }
 
 uint64_t worker_bytes(uint64_t distinct, uint64_t k) {
-    // counts + slots (65536 x 4 B each), values + weights + 3 prefix sums +
-    // 2 DP rows (doubles), T (k x n uint32), rows/cols/argmins (size_t) and
-    // the clusters.
-    return 2 * 65536 * 4 + distinct * (2 + 3 + 2) * 8 + k * distinct * 4 + distinct * 3 * sizeof(size_t) +
-           distinct * 4;
+    // For the worker's life: counts + slot (65536 x 4 B each), and values,
+    // weights (doubles), seen (fp16 codes) and clusters (uint32) reserved for
+    // `distinct`, the centroids (k doubles). For one group, the larger of the
+    // two clusterings, kmeans1d: 3 prefix sums (distinct + 1 doubles), 2 DP
+    // rows (doubles), T (k x distinct uint32), rows / cols / argmins (size_t),
+    // and at each level of SMAWK's recursion the kept columns (size_t) and
+    // their values (doubles) for its rows plus the odd rows (size_t, half as
+    // many), whose rows halve from `distinct`: under twice that in all.
+    const uint64_t z = sizeof(size_t), d = sizeof(double);
+    return 2 * 65536 * 4 + distinct * (2 * d + 2 + 4) + k * d + 3 * (distinct + 1) * d + 2 * distinct * d +
+           k * distinct * 4 + 3 * distinct * z + 2 * distinct * (z + d) + distinct * z;
 }
 
 void set_thread_hook_for_tests(ThreadHook hook) { g_thread_hook.store(hook); }
@@ -326,11 +332,19 @@ Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & 
     std::atomic<bool> any_failure{false};
     std::exception_ptr failure;  // the first worker's exception, read after the joins
     // The calling thread (`caller`) asks `stop` before each group it takes.
+    // A group holds at most this many distinct values: every buffer is
+    // reserved for it up front, as worker_bytes() charges.
+    const size_t distinct = std::min<size_t>(group_values, 65536);
     auto worker = [&](bool caller) {
         std::vector<uint32_t> counts(65536, 0), slot(65536, 0);
         std::vector<double> values, weights, centroids;
         std::vector<uint32_t> clusters;
         std::vector<uint16_t> seen;
+        values.reserve(distinct);
+        weights.reserve(distinct);
+        clusters.reserve(distinct);
+        seen.reserve(distinct);
+        centroids.reserve(palette);
         const std::vector<uint16_t> & order = ascending_codes();
         for (;;) {
             if (caller && stop && stop()) {

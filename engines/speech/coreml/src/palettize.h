@@ -83,9 +83,13 @@ constexpr size_t KMEANS1D_MIN_VALUES = 10000;
 void fp16_kmeans(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters,
                  uint16_t * lut);
 
-// Bytes of the work buffers one worker holds for a group of `distinct`
+// Bytes one worker holds at most, for groups of up to `distinct` distinct
 // values and k clusters (generation_peak_bytes accounting).
 uint64_t worker_bytes(uint64_t distinct, uint64_t k);
+
+// The most threads the generator palettizes with (half the host's, 1 to 4);
+// generation_peak_bytes charges this many workers on every host.
+constexpr unsigned MAX_THREADS = 4;
 
 }  // namespace palettize
 }  // namespace QVAC_COREML_NS

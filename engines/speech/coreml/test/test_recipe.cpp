@@ -1009,6 +1009,38 @@ void case_palettize_qos() {
 #endif
 }
 
+// generation_peak_bytes during a palettization: the let, its fp16 copy, the
+// result (kept until both blobs are written) and MAX_THREADS workers (fewer
+// for fewer groups) are live at once, whatever this host's thread count.
+void case_palettize_peak() {
+    struct Case {
+        int64_t rows, cols, group;
+        uint64_t workers;
+    };
+    for (const Case & c : {Case{4, 3, 2, 2}, Case{64, 40, 1, palettize::MAX_THREADS}}) {
+        const uint64_t elems = static_cast<uint64_t>(c.rows * c.cols);
+        const uint64_t groups = static_cast<uint64_t>(c.rows / c.group);
+        const std::string dims = std::to_string(c.rows) + "," + std::to_string(c.cols);
+        MemSource src({TT{"w", T_F32, {c.rows, c.cols}, lcg_values(elems)}}, {});
+        const std::string g = std::to_string(c.group);
+        const recipe::Recipe r = recipe::parse(
+            recipe_text("t", zeros64(), "source \"w\" f32 [" + dims + "]\n",
+                        {let_("w = t(\"w\")"), blob("uint2", elems, "lut_indices(w, 2, " + g + ", 0)"),
+                         blob("fp16", groups * 4, "f16(lut_values(w, 2, " + g + ", 0))")}));
+        recipe::EvalStats st;
+        const Error e = recipe::evaluate(r, src, [](const recipe::BlobOut &) { return Error{}; }, &st);
+        CHECK_MSG(e.ok(), e.message);
+        const uint64_t values_per_group = elems / groups;
+        const uint64_t want = elems * 4 + elems * 2 + (elems + groups * 4 * 2) +
+                              c.workers * palettize::worker_bytes(values_per_group, 4);
+        CHECK_MSG(st.peak_bytes == want, "peak " + std::to_string(st.peak_bytes) + ", want " + std::to_string(want));
+    }
+    // The per-worker bound covers SMAWK's recursion: rows halve per level, so
+    // the kept columns, their values and the odd rows stay under 40 B a value.
+    const uint64_t base = palettize::worker_bytes(0, 64);
+    CHECK(palettize::worker_bytes(65536, 64) - base >= 65536 * (126 + 4 * 64));
+}
+
 void case_op_i32() {
     // An int32 blob: integral values in range, little-endian; anything else
     // fails deterministically.
@@ -2620,6 +2652,7 @@ int main(int argc, char ** argv) {
                          {"stop", case_stop},
                          {"palettize-failures", case_palettize_failures},
                          {"palettize-qos", case_palettize_qos},
+                         {"palettize-peak", case_palettize_peak},
                          {"op-i32", case_op_i32},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},

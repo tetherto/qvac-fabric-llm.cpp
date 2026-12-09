@@ -1097,23 +1097,33 @@ private:
             }
             half[i] = h;
         }
-        // The workers' buffers, at most one group's distinct values each.
+        // The result (an index per element and each group's LUT) is
+        // allocated before the clustering and kept until both blobs are
+        // written; the workers' buffers (at most one group's distinct values
+        // each) live through run(). The charge is MAX_THREADS workers (fewer
+        // for fewer groups) whatever this host runs, so the peak a template
+        // records does not depend on the host that extracted it.
+        const uint64_t palette_size = uint64_t{1} << g.nbits;
         const size_t size = static_cast<size_t>(g.group == 0 ? channels : g.group);
+        const uint64_t groups = size == 0 ? 0 : static_cast<uint64_t>(channels) / size;
         const uint64_t group_values = std::min<uint64_t>(half.size() / static_cast<size_t>(channels) * size, 65536);
-        const unsigned threads = lut_threads();
-        const uint64_t work = threads * palettize::worker_bytes(group_values, uint64_t{1} << g.nbits);
-        tracker.alloc(work);
         Palette p;
-        Error pe = palettize::run(half.data(), g, threads, p.result, stop);
+        p.bytes = half.size() + groups * palette_size * sizeof(uint16_t);
+        tracker.alloc(p.bytes);
+        const uint64_t workers = std::max<uint64_t>(1, std::min<uint64_t>(palettize::MAX_THREADS, groups));
+        const uint64_t work = workers * palettize::worker_bytes(group_values, palette_size);
+        tracker.alloc(work);
+        Error pe = palettize::run(half.data(), g, lut_threads(), p.result, stop);
         tracker.release(work);
         tracker.release(half_bytes);
         if (!pe.ok()) {
-            if (pe.cls == ErrorClass::deterministic) pe.message = "recipe:" + std::to_string(e.line) + ": " + pe.message;
+            tracker.release(p.bytes);
+            if (pe.cls == ErrorClass::deterministic) {
+                pe.message = "recipe:" + std::to_string(e.line) + ": " + pe.message;
+            }
             throw EvalError(pe);
         }
-        p.bytes = p.result.indices.size() + p.result.lut.size() * sizeof(uint16_t);
         p.key = key;
-        tracker.alloc(p.bytes);
         return palettes_.emplace(key, std::move(p)).first->second;
     }
 
@@ -1124,10 +1134,10 @@ private:
         palettes_.erase(std::string(p.key));
     }
 
-    // Worker threads of one palettization: half the host's threads, 1 to 4.
+    // Threads of one palettization: half the host's, 1 to MAX_THREADS.
     static unsigned lut_threads() {
         const unsigned hw = std::thread::hardware_concurrency();
-        return std::max(1u, std::min(4u, hw / 2));
+        return std::max(1u, std::min(palettize::MAX_THREADS, hw / 2));
     }
 
     V provided(const Expr & e) {
