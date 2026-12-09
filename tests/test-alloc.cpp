@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -1337,6 +1339,109 @@ static void test_sched_width_dependent_order() {
     check_no_overlap(graph);
 }
 
+#ifdef _WIN32
+static void set_env(const char * name, const char * value) { _putenv_s(name, value ? value : ""); }
+#else
+static void set_env(const char * name, const char * value) {
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+}
+#endif
+
+// sets an environment variable for the lifetime of the object and restores the previous value
+struct scoped_env {
+    std::string name;
+    std::string previous;
+    bool        had_previous;
+
+    scoped_env(const char * name, const char * value) : name(name) {
+        const char * old = getenv(name);
+        had_previous = old != nullptr;
+        previous     = old ? old : "";
+        set_env(name, value);
+    }
+    ~scoped_env() { set_env(name.c_str(), had_previous ? previous.c_str() : nullptr); }
+};
+
+// n0 = sqr(a); out = add(v, b) with v a view of n0, or out = add(n0, v) with v a view of the placed leaf b
+static ggml_tensor * build_view_source_graph(ggml_context * ctx, ggml_cgraph * graph, bool view_of_leaf, size_t size_bytes = 64) {
+    ggml_tensor * a   = make_input_with_size(ctx, size_bytes);
+    ggml_tensor * b   = make_input_with_size(ctx, size_bytes);
+    ggml_tensor * n0  = ggml_sqr(ctx, a);
+    ggml_tensor * v   = ggml_view_1d(ctx, view_of_leaf ? b : n0, a->ne[0], 0);
+    ggml_tensor * out = view_of_leaf ? ggml_add(ctx, n0, v) : ggml_add(ctx, v, b);
+    ggml_set_output(out);
+    ggml_build_forward_expand(graph, out);
+    return v;
+}
+
+static void count_realloc(ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * user_data) {
+    ++*(int *) user_data;
+}
+
+static ggml_backend_sched_ptr dummy_backend_pair_sched_new(dummy_backend & first, dummy_backend & second) {
+    ggml_backend_t             backends[] = { &first.context->backend, &second.context->backend };
+    ggml_backend_buffer_type_t bufts[]    = { &first.buffer_type, &second.buffer_type };
+    return ggml_backend_sched_ptr(ggml_backend_sched_new(backends, bufts, 2, 64, false, false));
+}
+
+// a same-size graph whose view reads a placed leaf instead of a node re-plans, and the debug check accepts it
+static void test_sched_view_source_change_replans() {
+    scoped_env             debug_realloc("GGML_SCHED_DEBUG_REALLOC", "1");
+    dummy_backend          first  = dummy_backend_init(SIZE_MAX);
+    dummy_backend          second = dummy_backend_init(SIZE_MAX);
+    ggml_backend_sched_ptr sched  = dummy_backend_pair_sched_new(first, second);
+    int                    n_realloc = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(), count_realloc, &n_realloc);
+
+    auto [ctx_node, graph_node, ctx_node_ptr] = make_context();
+    auto [ctx_leaf, graph_leaf, ctx_leaf_ptr] = make_context();
+    build_view_source_graph(ctx_node, graph_node, false);
+    ggml_tensor * leaf_view = build_view_source_graph(ctx_leaf, graph_leaf, true);
+    GGML_ASSERT(ggml_graph_n_nodes(graph_node) == ggml_graph_n_nodes(graph_leaf));
+    GGML_ASSERT(graph_node->n_leafs == graph_leaf->n_leafs);
+
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_node));
+    const int n_first = n_realloc;
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_leaf));
+    GGML_ASSERT(n_realloc == n_first + 1);
+    GGML_ASSERT(ggml_graph_node(graph_leaf, 1) == leaf_view);
+    check_all_allocated(graph_leaf);
+    check_no_overlap(graph_leaf);
+}
+
+// a plan made at runtime for another, smaller graph promises no worst case: outgrowing it re-plans, and the debug check accepts it
+static void test_sched_growth_past_runtime_plan_replans() {
+    constexpr size_t       small_bytes = 64;
+    constexpr size_t       large_bytes = 1024;
+    scoped_env             debug_realloc("GGML_SCHED_DEBUG_REALLOC", "1");
+    dummy_backend          first  = dummy_backend_init(SIZE_MAX);
+    dummy_backend          second = dummy_backend_init(SIZE_MAX);
+    ggml_backend_sched_ptr sched  = dummy_backend_pair_sched_new(first, second);
+    int                    n_realloc = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(), count_realloc, &n_realloc);
+
+    auto [ctx_reserve, graph_reserve, ctx_reserve_ptr] = make_context();
+    auto [ctx_small, graph_small, ctx_small_ptr]       = make_context();
+    auto [ctx_large, graph_large, ctx_large_ptr]       = make_context();
+    build_view_source_graph(ctx_reserve, graph_reserve, false, large_bytes);
+    build_view_source_graph(ctx_small, graph_small, true, small_bytes);
+    build_view_source_graph(ctx_large, graph_large, true, large_bytes);
+
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph_reserve));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_small));
+    const int n_after_small = n_realloc;
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_large));
+    GGML_ASSERT(n_realloc == n_after_small + 1);
+    check_all_allocated(graph_large);
+    check_no_overlap(graph_large);
+}
+
 // Check that the size reported by ggml_backend_alloc_ctx_tensors_from_buft_size
 // matches the actual size of the buffer allocated for the ctx tensors
 static ggml_backend_buffer_ptr check_size_matches(ggml_backend_buffer_type_t buft, ggml_context * ctx) {
@@ -1920,6 +2025,8 @@ int main() {
     run("test_device_alloc_deps_not_used_by_sched", test_device_alloc_deps_not_used_by_sched);
     run("test_reordered_graph_same_sizes", test_reordered_graph_same_sizes);
     run("test_sched_width_dependent_order", test_sched_width_dependent_order);
+    run("test_sched_view_source_change_replans", test_sched_view_source_change_replans);
+    run("test_sched_growth_past_runtime_plan_replans", test_sched_growth_past_runtime_plan_replans);
     run("test_view_kind_keeps_plan", test_view_kind_keeps_plan);
     run("test_inplace_class_change_replans", test_inplace_class_change_replans);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);

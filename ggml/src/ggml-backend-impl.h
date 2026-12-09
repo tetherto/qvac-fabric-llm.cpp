@@ -113,6 +113,11 @@ extern "C" {
     __attribute__((visibility("hidden")))
 #endif
     void ggml_gallocr_set_device_alloc_deps(struct ggml_gallocr * galloc, bool enabled);
+    // true if the last ggml_gallocr_alloc_graph found another graph than the planned one, not a planned graph that outgrew it
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    bool ggml_gallocr_plan_differs(struct ggml_gallocr * galloc);
 
     //
     // Backend (meta)
