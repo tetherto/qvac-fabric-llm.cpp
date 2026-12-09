@@ -587,7 +587,7 @@ static bool whisper_sched_graph_init(struct whisper_sched & allocr, std::vector<
 // via ggml_backend_sched_reserve_size, never allocated. The inter-graph
 // dependencies the comment above refers to (embd_conv / embd_enc / KV tensors
 // produced by an earlier graph or state buffer) are reproduced by marking
-// those tensors externally-allocated (data = (void *) 1) before the dependent
+// those tensors externally-allocated (a zero-size dummy buffer) before the dependent
 // graph is measured -- see whisper_fit_params -- so the reserve sees exactly
 // the pre-allocated leafs a real alloc-time measurement sees. The whisper_sched
 // stays alive afterwards because the graph tensors live in its `meta` buffer.
@@ -1038,16 +1038,19 @@ static void read_safe(whisper_model_loader * loader, T & dest) {
 // these measure structs is passed to a loader/init function, every allocation
 // the real path makes is *sized* through ggml's size-only APIs instead of
 // performed, weight payloads are seeked past instead of read, and the created
-// tensors are marked externally-allocated: data = (void *) 1 (the same trick
-// ggml's own measure paths use, so ggml_gallocr excludes them from measured
-// compute buffers) plus a ZERO-SIZE dummy buffer of the buffer type the real
-// allocation would have used -- ggml_backend_sched places tensors by
-// tensor->buffer (buffer type support, WEIGHTS usage, host-ness), so the
+// tensors are marked externally-allocated with a ZERO-SIZE dummy buffer of the
+// buffer type the real allocation would have used, as llama's no_alloc load
+// does: ggml_gallocr treats a tensor with a buffer as allocated, so it stays
+// out of the measured compute buffers, and ggml_backend_sched places tensors
+// by tensor->buffer (buffer type support, WEIGHTS usage, host-ness), so the
 // dummy is what makes the measured graph split identically to a real load's.
+// data stays NULL: a fake address such as 1 is a misaligned offset to
+// backends that check one in supports_op (Vulkan's MUL_MAT since #29791),
+// which would move the measured ops to the CPU.
 // A context/state produced this way must NEVER be used for inference.
 
 // zero-size buffer of `buft` (the trick weight_buft_supported also uses);
-// assigns it to every tensor of `ctx` and marks them externally-allocated.
+// assigns it to every tensor of `ctx`, which marks them externally-allocated.
 // Returns nullptr on failure; the caller owns the buffer.
 static ggml_backend_buffer_t whisper_fit_mark_ctx_tensors(ggml_context * ctx, ggml_backend_buffer_type_t buft) {
     ggml_backend_buffer_t dummy = ggml_backend_buft_alloc_buffer(buft, 0);
@@ -1056,7 +1059,6 @@ static ggml_backend_buffer_t whisper_fit_mark_ctx_tensors(ggml_context * ctx, gg
     }
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
         t->buffer = dummy;
-        t->data   = (void *)(uintptr_t) 1;
     }
     return dummy;
 }
@@ -10214,8 +10216,7 @@ bool whisper_fit_mark_graph_output(whisper_fit_state_measure & m, whisper_sched 
         return false;
     }
     m.dummy_buffers.push_back(dummy);
-    t->buffer = dummy;
-    t->data   = (void *)(uintptr_t) 1;
+    t->buffer = dummy; // data stays NULL, see whisper_fit_mark_ctx_tensors
     return true;
 }
 
