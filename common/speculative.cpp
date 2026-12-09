@@ -219,6 +219,10 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // see common_speculative_draft_deferred
+    virtual bool draft_deferred(const std::vector<common_speculative_deferred_seq> & /*seqs*/, const std::vector<int32_t> & /*tree*/,
+            int32_t /*n_draft*/) { return false; }
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -2091,9 +2095,110 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            if (seq_id < (llama_seq_id) deferred_beg.size()) {
+                deferred_beg[seq_id] = -1;
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    // the blocks of a deferred draft (draft_deferred): row of each sequence's block in the draft batch, -1 for none.
+    // Another decode of the draft context replaces its outputs, and a new request of a sequence does not take them
+    std::vector<int32_t> deferred_beg;
+    int32_t              deferred_nb = 0;
+
+    void deferred_drop() {
+        deferred_beg.assign(n_seq, -1);
+        deferred_nb = 0;
+    }
+
+    bool process(const common_batch & batch_in) override {
+        deferred_drop();
+        return common_speculative_impl_draft_dflash::process(batch_in);
+    }
+
+    bool draft_deferred(const std::vector<common_speculative_deferred_seq> & seqs, const std::vector<int32_t> & tree,
+            int32_t n_draft) override {
+        auto * ctx_dft = params.ctx_dft;
+
+        deferred_drop();
+
+        // a causal draft (each block row sees the rows before it: the path's cells, then the block's) whose inject reads
+        // the target's rows on the device, greedy
+        if (!causal_attn || !use_dev_features || injects_per_seq() || params.probabilistic || seqs.empty()) {
+            return false;
+        }
+
+        // the inject rows a sequence: the longest path a tree allows
+        int32_t k1 = 1;
+        {
+            const int32_t n_rows = (int32_t) tree.size()/2;
+            std::vector<int32_t> depth(n_rows, 0);
+            for (const auto & sq : seqs) {
+                for (int32_t r = sq.root; r < sq.root + sq.n_rows; ++r) {
+                    const int32_t p = tree[2*r + 1];
+                    depth[r] = p < 0 ? 0 : depth[p] + 1;
+                    k1 = std::max(k1, depth[r] + 1);
+                }
+            }
+        }
+
+        const int32_t nb = std::max(1, std::min(params.n_max, n_draft)) + 1;
+        if ((int64_t) nb*(int64_t) seqs.size() > n_decode_max) {
+            return false;
+        }
+
+        std::vector<llama_spec_accept_seq> sa(seqs.size());
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            sa[i] = { seqs[i].seq_id, seqs[i].root, seqs[i].n_rows };
+            if (i > 0 && seqs[i].seq_id <= seqs[i - 1].seq_id) {
+                return false; // the batches hold the sequences in ascending order
+            }
+        }
+        if (!llama_spec_accept_set(ctx_dft, sa.data(), (int32_t) sa.size(), tree.data(), (int32_t) tree.size()/2, k1, nb, mask_token_id)) {
+            return false;
+        }
+
+        // the inject: k1 rows a sequence at the path's positions, their target rows from the device
+        batch_inject.clear();
+        for (const auto & sq : seqs) {
+            for (int32_t k = 0; k < k1; ++k) {
+                const llama_pos p          = sq.pos + k;
+                const llama_pos pos_arr[4] = { p, p, p, 0 };
+                batch_inject.add_embd_row(0, pos_arr, sq.seq_id, false);
+            }
+        }
+        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get()) != 0) {
+            llama_spec_accept_clear(ctx_dft);
+            for (const auto & sq : seqs) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), sq.seq_id, sq.pos, -1);
+            }
+            return false;
+        }
+
+        // the draft: nb rows a sequence, placed after the inject rows; the device moves them after the accepted path
+        batch.clear();
+        for (const auto & sq : seqs) {
+            deferred_beg[sq.seq_id] = batch.size();
+            for (int32_t i = 0; i < nb; ++i) {
+                batch.add(mask_token_id, sq.pos + k1 + i, sq.seq_id, false);
+            }
+        }
+        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            LOG_ERR("%s: the deferred draft failed\n", __func__);
+            llama_spec_accept_clear(ctx_dft);
+            deferred_drop();
+            for (const auto & sq : seqs) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), sq.seq_id, sq.pos, -1);
+            }
+            return false;
+        }
+        batch.clear();
+
+        deferred_nb = nb;
+
+        return true;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -2125,6 +2230,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 n_need = std::max(n_need, dp.n_max <= 0 ? params.n_max : std::min(params.n_max, dp.n_max));
             }
             n_draft = std::max(1, std::min(n_draft, n_need));
+        }
+
+        // the sequences whose block a deferred draft holds (draft_deferred) read it, the others decode below. a causal
+        // block's first rows are those of a shorter block, so the step's block size takes the first rows of it
+        if (deferred_nb > 0) {
+            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            const int32_t n_block_tokens = n_draft + 1;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting || deferred_beg[seq_id] < 0 || !dp.result_parents || n_block_tokens > deferred_nb ||
+                        params.probabilistic) {
+                    continue;
+                }
+                // drafted: the caller reads the non-empty result
+                common_speculative_lattice_tree(lattice + (size_t) deferred_beg[seq_id] * n_embd_dec, n_embd_dec, n_block_tokens,
+                        selector_top_k, spec_tree_n > 0 ? spec_tree_n : n_block_tokens - 1, *dp.result, *dp.result_parents, dp.result_est);
+            }
+            deferred_drop();
         }
 
         // decodes the blocks in the batch and reads back their drafts
@@ -2177,7 +2301,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
+            if (!dp.drafting || !dp.result->empty()) {
                 continue;
             }
 
@@ -4302,6 +4426,15 @@ bool common_speculative_process_rows(common_speculative * spec, const common_bat
     }
 
     return result;
+}
+
+bool common_speculative_draft_deferred(common_speculative * spec, const std::vector<common_speculative_deferred_seq> & seqs,
+        const std::vector<int32_t> & tree, int32_t n_draft) {
+    if (spec == nullptr || spec->impls.size() != 1) {
+        return false;
+    }
+
+    return spec->impls[0]->draft_deferred(seqs, tree, n_draft);
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {

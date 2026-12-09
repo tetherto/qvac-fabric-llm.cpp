@@ -108,6 +108,16 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor * get_argmax_dev()    const { return argmax_dev; }
+    ggml_tensor * get_tok_embd_dev()  const { return tok_embd_dev; }
+    int32_t       get_argmax_dev_rows() const { return argmax_dev_rows; }
+
+    bool set_argmax_dev(bool value);
+
+    // device-side acceptance of ctx_other's last batch for the next batches, see llama_spec_accept_set()
+    bool spec_accept_set(const llama_spec_accept_seq * seqs, int32_t n_seq, const int32_t * tree, int32_t n_rows,
+            int32_t k1, int32_t nb, llama_token mask_token);
+    void spec_accept_clear();
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;
@@ -632,6 +642,24 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // device buffer with the arg-max of a batch whose rows are all outputs (llama_set_argmax_dev), [n_batch]
+    ggml_context_ptr        ctx_argmax_dev;
+    ggml_backend_buffer_ptr buf_argmax_dev;
+    ggml_tensor *           argmax_dev      = nullptr;
+    int32_t                 argmax_dev_rows = 0; // rows of the last batch it holds
+
+    // the token embeddings as the device reads them, for the anchors a draft context takes from argmax_dev: the model's
+    // table itself, or a device buffer over the host memory of the table (no copy)
+    ggml_context_ptr        ctx_tok_embd_dev;
+    ggml_backend_buffer_ptr buf_tok_embd_dev;
+    ggml_tensor *           tok_embd_dev = nullptr;
+
+    // device-side acceptance of ctx_other's last batch (llama_spec_accept_set), shape.n_seq == 0 when off
+    llama_spec_accept_state spec_accept;
+
+    // records the cells of the inject batch of a deferred acceptance
+    void spec_accept_capture(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

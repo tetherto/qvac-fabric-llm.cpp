@@ -9181,6 +9181,173 @@ struct test_gated_delta_net_tree : public test_case {
     }
 };
 
+// GGML_OP_SPEC_ACCEPT: greedy acceptance of token trees for a draft context's next step
+struct test_spec_accept : public test_case {
+    const int                  mode;
+    const std::vector<int32_t> n_rows; // rows of each sequence's tree: its root, then its nodes
+    const int32_t              k1;
+    const int32_t              nb;
+    const bool                 lists;  // MASK: over cell lists (kv_rows) instead of the cells
+
+    static constexpr int64_t n_kv = 96;
+
+    std::string vars() override {
+        return VARS_TO_STR5(mode, n_rows, k1, nb, lists);
+    }
+
+    test_spec_accept(int mode = GGML_SPEC_ACCEPT_PATH, std::vector<int32_t> n_rows = {5, 1, 8}, int32_t k1 = 8, int32_t nb = 4,
+            bool lists = true)
+        : mode(mode), n_rows(std::move(n_rows)), k1(k1), nb(nb), lists(lists) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_seq = n_rows.size();
+        int64_t n_tot = 0;
+        for (int32_t n : n_rows) {
+            n_tot += n;
+        }
+
+        ggml_tensor * argmax = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tot);
+        ggml_tensor * tree   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_tot);
+        ggml_tensor * seqs   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_seq);
+        ggml_set_name(argmax, "argmax");
+        ggml_set_name(tree,   "tree");
+        ggml_set_name(seqs,   "seqs");
+
+        ggml_tensor * a = nullptr;
+        ggml_tensor * b = nullptr;
+        ggml_tensor * c = nullptr;
+        ggml_tensor * d = nullptr;
+
+        switch (mode) {
+            case GGML_SPEC_ACCEPT_POS:
+                a = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*nb*n_seq);
+                ggml_set_name(a, "pos");
+                break;
+            case GGML_SPEC_ACCEPT_CELLS:
+                a = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nb*n_seq);
+                b = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k1, n_seq);
+                ggml_set_name(a, "ub");
+                ggml_set_name(b, "inj");
+                break;
+            case GGML_SPEC_ACCEPT_MASK:
+                a = lists ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb, 1, n_seq)
+                          : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb*n_seq, 1, 1);
+                b = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k1, n_seq);
+                c = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nb*n_seq);
+                ggml_set_name(a, "mask");
+                ggml_set_name(b, "inj");
+                ggml_set_name(c, "ub");
+                if (lists) {
+                    d = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_seq);
+                    ggml_set_name(d, "lists");
+                }
+                break;
+            default:
+                break;
+        }
+
+        ggml_tensor * out = ggml_spec_accept(ctx, argmax, tree, seqs, a, b, c, d, (enum ggml_spec_accept_mode) mode, k1, nb, 7);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+
+        const int64_t n_seq = n_rows.size();
+        int64_t n_tot = 0;
+        for (int32_t n : n_rows) {
+            n_tot += n;
+        }
+
+        // trees over 3 tokens, so that paths of several rows are accepted
+        std::vector<int32_t> argmax(n_tot), tree(2*n_tot), seqs(2*n_seq);
+        for (int64_t s = 0, r0 = 0; s < n_seq; r0 += n_rows[s], ++s) {
+            seqs[2*s + 0] = (int32_t) r0;
+            seqs[2*s + 1] = n_rows[s];
+            for (int32_t j = 0; j < n_rows[s]; ++j) {
+                tree[2*(r0 + j) + 0] = (int32_t) (rng() % 3);
+                tree[2*(r0 + j) + 1] = j == 0 ? -1 : (int32_t) (r0 + rng() % j);
+            }
+        }
+        for (auto & v : argmax) {
+            v = (int32_t) (rng() % 3);
+        }
+
+        // distinct cells: k1 inject cells and nb ubatch cells a sequence
+        std::vector<int32_t> cells(n_kv);
+        std::iota(cells.begin(), cells.end(), 0);
+        std::shuffle(cells.begin(), cells.end(), rng);
+        GGML_ASSERT((k1 + nb)*n_seq <= n_kv);
+        std::vector<int32_t> inj(k1*n_seq);
+        std::vector<int64_t> ub(nb*n_seq);
+        for (int64_t s = 0; s < n_seq; ++s) {
+            for (int32_t q = 0; q < k1; ++q) {
+                inj[s*k1 + q] = cells[s*(k1 + nb) + q];
+            }
+            for (int32_t q = 0; q < nb; ++q) {
+                ub[s*nb + q] = cells[s*(k1 + nb) + k1 + q];
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "argmax") == 0) {
+                ggml_backend_tensor_set(t, argmax.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "tree") == 0) {
+                ggml_backend_tensor_set(t, tree.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "seqs") == 0) {
+                ggml_backend_tensor_set(t, seqs.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "inj") == 0) {
+                ggml_backend_tensor_set(t, inj.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "ub") == 0) {
+                ggml_backend_tensor_set(t, ub.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "pos") == 0) {
+                // [p, p, p, 0] a row, p = base + k1 + i
+                const int64_t n_tok = nb*n_seq;
+                std::vector<int32_t> pos(4*n_tok, 0);
+                for (int64_t s = 0; s < n_seq; ++s) {
+                    const int32_t base = (int32_t) (rng() % 1000);
+                    for (int32_t i = 0; i < nb; ++i) {
+                        for (int sec = 0; sec < 3; ++sec) {
+                            pos[sec*n_tok + s*nb + i] = base + k1 + i;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, pos.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "lists") == 0) {
+                // each sequence's list: its cells and some others in cell order, then -1
+                std::vector<int32_t> l(n_kv*n_seq, -1);
+                for (int64_t s = 0; s < n_seq; ++s) {
+                    std::vector<int32_t> mine;
+                    for (int32_t q = 0; q < k1; ++q) {
+                        mine.push_back(inj[s*k1 + q]);
+                    }
+                    for (int32_t q = 0; q < nb; ++q) {
+                        mine.push_back((int32_t) ub[s*nb + q]);
+                    }
+                    for (int32_t x = 0; x < (int32_t) n_kv; x += 5) {
+                        if (std::find(mine.begin(), mine.end(), x) == mine.end()) {
+                            mine.push_back(x);
+                        }
+                    }
+                    std::sort(mine.begin(), mine.end());
+                    std::copy(mine.begin(), mine.end(), l.begin() + s*n_kv);
+                }
+                ggml_backend_tensor_set(t, l.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "mask") == 0) {
+                std::vector<ggml_fp16_t> m(ggml_nelements(t));
+                for (auto & v : m) {
+                    const uint32_t r = rng() % 3;
+                    v = ggml_fp32_to_fp16(r == 0 ? 0.0f : r == 1 ? -INFINITY : 0.5f);
+                }
+                ggml_backend_tensor_set(t, m.data(), 0, ggml_nbytes(t));
+            } else if (!ggml_is_view_op(t->op) && t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV_RAGGED and GGML_OP_GATED_DELTA_NET_RAGGED: sequences of different lengths in one batch
 static std::vector<int32_t> ragged_seq_off(const std::vector<int64_t> & seq_lens) {
     std::vector<int32_t> off(seq_lens.size() + 1, 0);
@@ -24673,6 +24840,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_conv_direct(10240, 257, 1, 1));     // Flash-Next channels
     test_cases.emplace_back(new test_ssm_conv_direct(256, 64, 1, 1, true));  // another whole-concat reader: no fusion
 
+    for (int mode = GGML_SPEC_ACCEPT_PATH; mode <= GGML_SPEC_ACCEPT_RESULT; ++mode) {
+        test_cases.emplace_back(new test_spec_accept(mode, {5, 1, 8}, 8, 4, true));
+        test_cases.emplace_back(new test_spec_accept(mode, {8, 8, 3, 2}, 8, 8, true));
+    }
+    test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {5, 1, 8}, 8, 4, false));
+    test_cases.emplace_back(new test_spec_accept(GGML_SPEC_ACCEPT_MASK, {8, 8, 3, 2}, 8, 8, false));
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {1, 1, 1, 2}, false));
     test_cases.emplace_back(new test_ssm_conv_ragged(384, 4, {40, 1, 2, 33, 1, 64}, true, true));

@@ -1506,6 +1506,7 @@ private:
                 // a verify batch has an output per draft row, which a greedy slot takes the arg-max of: the backend
                 // computes it beside the logits instead of a CPU pass over the vocabulary per row
                 llama_set_output_argmax(ctx_tgt, true);
+
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -1655,6 +1656,14 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+
+            // drafters that grow trees (DFlash2) accept on the device where the target's device can, see
+            // spec_draft_deferred(); LLAMA_SPEC_GPU_ACCEPT=0 accepts on the host
+            const char * gpu_accept = getenv("LLAMA_SPEC_GPU_ACCEPT");
+            if ((gpu_accept ? atoi(gpu_accept) != 0 : true) && common_speculative_drafts_trees(spec.get()) &&
+                    llama_set_argmax_dev(ctx_tgt, true)) {
+                SRV_INF("%s", "the drafter accepts its trees on the device\n");
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -5124,6 +5133,74 @@ private:
         return true;
     }
 
+    // the draft context injected the accepted paths of the last batch and drafted the next blocks on the device
+    // (spec_draft_deferred): the paths are not injected after the accept
+    bool spec_deferred_batch = false;
+
+    // when the batch just submitted is the trees of greedy slots and nothing else, in one ubatch, the drafter takes each
+    // tree's accepted path from the target's arg-max on the device, injects it and drafts the next block behind the
+    // verify (common_speculative_draft_deferred). The step then has no host step between the verify and the drafter: the
+    // accept below runs while the drafter does. M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto trees: -3.2/-1.9/-3.5% a
+    // step at 1/4/8 requests. LLAMA_SPEC_GPU_ACCEPT=0 accepts on the host
+    bool spec_draft_deferred(int32_t off) {
+        // 0: off, 2: also count the steps by outcome on stderr
+        static const int mode = getenv("LLAMA_SPEC_GPU_ACCEPT") ? atoi(getenv("LLAMA_SPEC_GPU_ACCEPT")) : 1;
+        if (mode == 0 || !spec) {
+            return false;
+        }
+        static int64_t n_steps[8] = {};
+        const auto count = [&](int why) {
+            n_steps[why]++;
+            if (mode == 2 && (n_steps[0] + n_steps[1] + n_steps[2] + n_steps[3] + n_steps[4] + n_steps[5]) % 256 == 0) {
+                fprintf(stderr, "spec_draft_deferred: deferred %lld, not: sub-batch %lld, argmax %lld, rows %lld, seqs %lld, drafter %lld\n",
+                        (long long) n_steps[0], (long long) n_steps[1], (long long) n_steps[2], (long long) n_steps[3],
+                        (long long) n_steps[4], (long long) n_steps[5]);
+            }
+            return why == 0;
+        };
+        if (off != 0 || batch.view.size() != batch.size()) {
+            return count(1);
+        }
+
+        const int32_t n = batch.view.size();
+        if (n <= 0 || llama_argmax_dev_rows(ctx_tgt) != n) {
+            return count(2);
+        }
+
+        std::vector<int32_t> tree(2*n);
+        for (int32_t i = 0; i < n; ++i) {
+            const auto & t = batch.view.tokens[i];
+            if (t.tree_parent == -2) {
+                return count(3); // not a tree's row
+            }
+            tree[2*i + 0] = t.id;
+            tree[2*i + 1] = t.tree_parent;
+        }
+
+        std::vector<common_speculative_deferred_seq> seqs;
+        int32_t n_rows = 0;
+        for (const auto & slot : slots) {
+            if (slot.spec_i_batch.empty()) {
+                continue;
+            }
+            const int32_t root = slot.spec_i_batch[0];
+            if (root < 0 || root >= n || tree[2*root + 1] != -1) {
+                return count(4);
+            }
+            seqs.push_back({ slot.id, root, (int32_t) slot.spec_i_batch.size(), batch.view.tokens[root].pos[0] });
+            n_rows += (int32_t) slot.spec_i_batch.size();
+        }
+        if (seqs.empty() || n_rows != n) {
+            return count(4);
+        }
+
+        // the drafter's depth, as the next step's draft sets it (n_draft_cap)
+        const int32_t n_max   = common_speculative_n_max(spec.get());
+        const int32_t n_draft = params_base.speculative.draft.n_auto ? std::min(n_max, spec_tree_plan((int32_t) seqs.size()) + 1) : n_max;
+
+        return count(common_speculative_draft_deferred(spec.get(), seqs, tree, n_draft) ? 0 : 5);
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -5160,8 +5237,14 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        spec_deferred_batch = false;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // a batch of greedy trees: the drafter accepts the paths on the device, injects them and drafts the next
+            // blocks behind the verify, before the host has the target's results
+            if (ret == 0) {
+                spec_deferred_batch = spec_draft_deferred(off);
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5719,8 +5802,9 @@ private:
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
 
-        // a slot released above starts its next request from a fresh draft context, so its path is dropped
-        if (spec && !tree_paths.empty()) {
+        // a slot released above starts its next request from a fresh draft context, so its path is dropped. A deferred
+        // draft injected the paths already
+        if (spec && !tree_paths.empty() && !spec_deferred_batch) {
             common_batch path_batch(ctx_tgt);
             std::vector<int32_t> rows;
             for (const auto & e : tree_paths) {

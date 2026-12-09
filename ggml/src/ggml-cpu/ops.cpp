@@ -10058,6 +10058,158 @@ void ggml_compute_forward_tdt_step(
                       (int32_t *) dst->data);
 }
 
+// ggml_compute_forward_spec_accept
+
+// the accepted path of one sequence: its root row, then the child of the last path row whose token is that row's arg-max
+// (the first such child in row order, as the host's walk), at most k1 rows. returns the path length, *next the arg-max of
+// the last path row
+static int32_t ggml_spec_accept_walk(const int32_t * argmax, const int32_t * tree, int32_t root, int32_t n_rows, int32_t k1,
+        int32_t * path, int32_t * next) {
+    int32_t len = 1;
+    int32_t cur = root;
+    path[0] = root;
+    while (len < k1) {
+        const int32_t tok = argmax[cur];
+        int32_t child = -1;
+        for (int32_t r = root + 1; r < root + n_rows; ++r) {
+            if (tree[2*r + 1] == cur && tree[2*r + 0] == tok) {
+                child = r;
+                break;
+            }
+        }
+        if (child < 0) {
+            break;
+        }
+        path[len++] = child;
+        cur = child;
+    }
+    *next = argmax[cur];
+    return len;
+}
+
+void ggml_compute_forward_spec_accept(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * argmax = dst->src[0];
+    const ggml_tensor * tree   = dst->src[1];
+    const ggml_tensor * seqs   = dst->src[2];
+    const ggml_tensor * a      = dst->src[3];
+    const ggml_tensor * b      = dst->src[4];
+    const ggml_tensor * c      = dst->src[5];
+    const ggml_tensor * d      = dst->src[6];
+
+    int32_t op_params[4];
+    memcpy(op_params, dst->op_params, sizeof(op_params));
+
+    const int32_t mode       = op_params[0];
+    const int32_t k1         = op_params[1];
+    const int32_t nb         = op_params[2];
+    const int32_t mask_token = op_params[3];
+
+    const int64_t n_seq = seqs->ne[1];
+
+    const int32_t * am = (const int32_t *) argmax->data;
+    const int32_t * tr = (const int32_t *) tree->data;
+    const int32_t * sq = (const int32_t *) seqs->data;
+
+    std::vector<int32_t> path(k1);
+
+    if (mode == GGML_SPEC_ACCEPT_MASK) {
+        memcpy(dst->data, a->data, ggml_nbytes(a));
+    }
+
+    for (int64_t s = 0; s < n_seq; ++s) {
+        int32_t next = 0;
+        const int32_t len = ggml_spec_accept_walk(am, tr, sq[2*s + 0], sq[2*s + 1], k1, path.data(), &next);
+
+        switch (mode) {
+            case GGML_SPEC_ACCEPT_PATH:
+                {
+                    int32_t * out = (int32_t *) dst->data + s*k1;
+                    for (int32_t k = 0; k < k1; ++k) {
+                        out[k] = path[std::min(k, len - 1)];
+                    }
+                } break;
+            case GGML_SPEC_ACCEPT_TOKENS:
+                {
+                    int32_t * out = (int32_t *) dst->data + s*nb;
+                    out[0] = next;
+                    for (int32_t i = 1; i < nb; ++i) {
+                        out[i] = mask_token;
+                    }
+                } break;
+            case GGML_SPEC_ACCEPT_POS:
+                {
+                    const int64_t n_tok = (int64_t) nb*n_seq;
+                    const int64_t n_sec = ggml_nelements(a)/n_tok;
+                    const int32_t * src = (const int32_t *) a->data;
+                    int32_t       * out = (int32_t *) dst->data;
+                    for (int64_t sec = 0; sec < n_sec; ++sec) {
+                        for (int32_t i = 0; i < nb; ++i) {
+                            const int64_t r = sec*n_tok + s*nb + i;
+                            out[r] = sec < 3 ? src[r] - k1 + len : src[r];
+                        }
+                    }
+                } break;
+            case GGML_SPEC_ACCEPT_CELLS:
+                {
+                    const int64_t * ub  = (const int64_t *) a->data;
+                    const int32_t * inj = (const int32_t *) b->data;
+                    int64_t       * out = (int64_t *) dst->data;
+                    for (int32_t i = 0; i < nb; ++i) {
+                        const int32_t j = len + i;
+                        out[s*nb + i] = j < k1 ? (int64_t) inj[s*k1 + j] : ub[s*nb + j - k1];
+                    }
+                } break;
+            case GGML_SPEC_ACCEPT_MASK:
+                {
+                    const int32_t * inj  = (const int32_t *) b->data;
+                    const int64_t * ub   = (const int64_t *) c->data;
+                    const int64_t   n_kv = a->ne[0];
+                    for (int64_t col = 0; col < n_kv; ++col) {
+                        const int64_t cell = d ? *(const int32_t *) ((const char *) d->data + col*d->nb[0] + s*d->nb[1]) : col;
+                        if (cell < 0) {
+                            continue;
+                        }
+                        // the cell's place in the sequence's list: the k1 inject cells, then the nb cells of the ubatch
+                        int32_t j = -1;
+                        for (int32_t q = 0; q < k1 && j < 0; ++q) {
+                            if (inj[s*k1 + q] == cell) {
+                                j = q;
+                            }
+                        }
+                        for (int32_t q = 0; q < nb && j < 0; ++q) {
+                            if (ub[s*nb + q] == cell) {
+                                j = k1 + q;
+                            }
+                        }
+                        if (j < 0) {
+                            continue;
+                        }
+                        for (int32_t i = 0; i < nb; ++i) {
+                            const int64_t row   = d ? i : s*nb + i;
+                            const int64_t slice = d ? s : 0;
+                            ggml_fp16_t * m = (ggml_fp16_t *) ((char *) dst->data + col*a->nb[0] + row*a->nb[1] + slice*a->nb[3]);
+                            *m = GGML_CPU_FP32_TO_FP16(j <= len + i ? 0.0f : -INFINITY);
+                        }
+                    }
+                } break;
+            case GGML_SPEC_ACCEPT_RESULT:
+                {
+                    int32_t * out = (int32_t *) dst->data + 2*s;
+                    out[0] = len;
+                    out[1] = next;
+                } break;
+            default:
+                GGML_ABORT("unknown spec accept mode");
+        }
+    }
+}
+
 // ggml_compute_forward_roll
 
 static int64_t ggml_wrap_index(int64_t i, int64_t ne) {

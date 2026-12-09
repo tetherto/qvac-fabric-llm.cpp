@@ -3463,6 +3463,20 @@ void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
+void llama_kv_cache_context::get_cells(std::vector<int32_t> & cells) const {
+    const auto & sinfo = sinfos[i_cur];
+
+    cells.resize((size_t) sinfo.size()*sinfo.n_stream());
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const int64_t offs = (int64_t) sinfo.strm[s]*kv->get_size();
+
+        for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            cells[(size_t) s*sinfo.size() + i] = (int32_t) (offs + sinfo.idxs[s][i]);
+        }
+    }
+}
+
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }

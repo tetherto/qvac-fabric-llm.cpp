@@ -71,6 +71,22 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
 // the accepted path of a tree verify
 bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, const std::vector<int32_t> & rows);
 
+// a sequence's tree in the target batch just submitted, see common_speculative_draft_deferred
+struct common_speculative_deferred_seq {
+    llama_seq_id seq_id;
+    int32_t      root;   // target batch row of the token sampled before the tree
+    int32_t      n_rows; // the root and the nodes, consecutive rows
+    llama_pos    pos;    // the root's position
+};
+
+// greedy trees in the target batch just submitted (tree: token and parent row of each target batch row, -1 at a root):
+// the drafter injects each accepted path and drafts the next block (n_draft tokens) from the target's arg-max on the
+// device, queued behind the target batch with no host step between them (llama_spec_accept_set). The next
+// common_speculative_draft() reads those drafts instead of decoding. The caller removes the draft context's cells past
+// each accepted path, and does not inject the paths itself. Returns false when the drafter cannot (nothing submitted)
+bool common_speculative_draft_deferred(common_speculative * spec, const std::vector<common_speculative_deferred_seq> & seqs,
+        const std::vector<int32_t> & tree, int32_t n_draft);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
