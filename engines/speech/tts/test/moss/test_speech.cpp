@@ -1,14 +1,20 @@
 #include "speech_fixtures.h"
 #include "../../../test/moss_precision.h"
 
+#include "json.hpp"
 #include "moss/cli.h"
 #include "moss/speech_generation.h"
+#include "moss/speech_codec.h"
 #include "moss/speech_lm.h"
 #include "moss/speech_prompt.h"
 #include "moss/speech_request.h"
 #include "moss/speech_tokenizer.h"
 
+#include "../test_env_portable.h"
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -17,6 +23,7 @@
 #include <new>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace moss_speech_fixtures;
@@ -764,6 +771,372 @@ void test_tokenizer_sidecar_strict() {
     std::filesystem::remove(path);
 }
 
+// A Core ML stage under test control: ready (with a model), not ready yet
+// (pending), or without any route; optionally blocking in acquire until the
+// caller's cancel flag is set.
+class ScriptedStage final : public CoremlStage {
+public:
+    std::shared_ptr<StageModel> model;
+    bool pending = false;
+    bool strict_ = false;
+    bool routed_ = true;
+    bool block_until_cancel = false;
+    // With block_until_cancel, the acquisitions before this one answer at once.
+    int block_from_acquire = 1;
+    std::atomic<bool> in_acquire{false};
+    int acquires = 0;
+
+    std::chrono::milliseconds last_estimate{-1};
+
+    StageCall acquire(const std::atomic<bool> * cancel, std::chrono::milliseconds ggml_estimate) override {
+        ++acquires;
+        last_estimate = ggml_estimate;
+        if (block_until_cancel && acquires >= block_from_acquire) {
+            in_acquire = true;
+            // Bounded, so a dropped cancel flag fails the test instead of hanging it.
+            const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!(cancel && cancel->load()) && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            StageCall call;
+            call.pending = pending;
+            return call;
+        }
+        StageCall call;
+        call.model = model;
+        call.pending = !model && pending;
+        return call;
+    }
+    bool strict() const override { return strict_; }
+    bool routed() const override { return routed_; }
+    bool ready() const override { return model != nullptr; }
+    std::string state() const override { return model ? "ready" : "queued"; }
+    std::string status() const override { return "{}"; }
+    std::string construction_json() const override { return "{}"; }
+    std::string prewarm(tts_cpp::CoremlOptions::Prewarm, bool, const std::atomic<uint64_t> &) override {
+        return "{}";
+    }
+    bool wait(int64_t, const std::atomic<uint64_t> *) const override { return ready(); }
+};
+
+// A stage model that answers with the planted pooled states.
+class PlantedModel final : public StageModel {
+public:
+    explicit PlantedModel(std::unique_ptr<SpeechTokenizerSidecar> sidecar) : sidecar_(std::move(sidecar)) {}
+    int window() const override { return VQ_CHUNK / VQ_HOP; }
+    bool predict(const std::vector<float> & input, std::vector<float> & output) override {
+        return sidecar_->pooled_states(input, output);
+    }
+    const char * label() const override { return FAKE_SIDECAR_LABEL; }
+    void retire() override {}
+
+private:
+    std::unique_ptr<SpeechTokenizerSidecar> sidecar_;
+};
+
+// A full segment acquires the stage once, before any of its work; a partial
+// one never does. A run reports coreml_pending when some full segment ran on
+// ggml only because the stage was not ready yet.
+void test_tokenizer_stage_acquisition() {
+    const auto path = write_vq("speech-vq-stage", WEIGHT_SEED);
+    SpeechTokenizer reference(path.string(), {}, 1);
+    SpeechTokenizer tokenizer(path.string(), {}, 1);
+    auto stage = std::make_shared<ScriptedStage>();
+    stage->pending = true;
+    tokenizer.attach_stage(stage);
+    const std::vector<float> audio = random_signal(VQ_CHUNK + VQ_CHUNK / 2, AUDIO_SEED);
+    tokenizer.begin_run();
+    check(tokenizer.encode(audio) == reference.encode(audio) && stage->acquires == 1,
+          "a pending stage runs the full segment on ggml after one acquisition");
+    check(stage->last_estimate == tokenizer_acquire_budget() && stage->last_estimate.count() > 0,
+          "a full segment's acquisition carries its estimated ggml time as the bounded wait's deadline");
+    check(tokenizer.run_pending() && tokenizer.run_backend() == GGML_STAGE_BACKEND,
+          "the run reports coreml_pending on ggml");
+
+    int calls = 0;
+    std::vector<float> seen;
+    stage->model = std::make_shared<PlantedModel>(planted_sidecar(path, NEVER_FAIL, &calls, &seen));
+    tokenizer.begin_run();
+    tokenizer.encode(std::vector<float>(audio.begin(), audio.begin() + VQ_CHUNK));
+    check(!tokenizer.run_pending() && calls == 1 && tokenizer.run_backend() == FAKE_SIDECAR_LABEL,
+          "a ready stage serves the next full segment and clears coreml_pending");
+
+    stage->model.reset();
+    stage->pending = false;
+    stage->routed_ = false;
+    tokenizer.begin_run();
+    tokenizer.encode(std::vector<float>(audio.begin(), audio.begin() + VQ_CHUNK));
+    check(!tokenizer.run_pending() && tokenizer.run_backend() == GGML_STAGE_BACKEND,
+          "a stage with no route is not pending");
+    std::filesystem::remove(path);
+}
+
+// Runs `encode` while a second thread sets the cancel flag once the stage is
+// blocked in its acquisition; true when the call threw TokenizationCancelled.
+template <typename Fn>
+bool cancelled_during_acquisition(ScriptedStage & stage, std::atomic<bool> & cancel, Fn && encode) {
+    cancel = false;
+    stage.in_acquire = false;
+    std::thread canceller([&] {
+        while (!stage.in_acquire) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        cancel = true;
+    });
+    bool cancelled = false;
+    try {
+        encode();
+    } catch (const TokenizationCancelled &) {
+        cancelled = true;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "unexpected: %s\n", e.what());
+    }
+    canceller.join();
+    return cancelled;
+}
+
+// The engine's cancel flag ends a full segment's Core ML wait, and the whole
+// tokenization then reports cancelled: no partial codes (a voice would pair
+// the tail's tokens with the head's mel frames), strict included, on every
+// segment count. A later tokenization is unaffected.
+void test_tokenizer_cancel_during_acquisition() {
+    const auto path = write_vq("speech-vq-cancel", WEIGHT_SEED);
+    SpeechTokenizer reference(path.string(), {}, 1);
+    SpeechTokenizer tokenizer(path.string(), {}, 1);
+    auto stage = std::make_shared<ScriptedStage>();
+    stage->block_until_cancel = true;
+    stage->strict_ = true;
+    tokenizer.attach_stage(stage);
+    std::atomic<bool> cancel{false};
+    tokenizer.set_cancel(&cancel);
+    const std::vector<float> one = random_signal(VQ_CHUNK, AUDIO_SEED);
+    const std::vector<float> longer = random_signal(VQ_CHUNK + VQ_CHUNK / 2, AUDIO_SEED);
+
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode_segment(one.data(), one.size()); }),
+          "a cancel during the acquisition ends the segment as cancelled");
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode(one); }),
+          "a cancelled one-segment voice reports cancelled, not a voice too short");
+    std::vector<int32_t> partial;
+    check(cancelled_during_acquisition(*stage, cancel, [&] { partial = tokenizer.encode(longer); }) &&
+              partial.empty(),
+          "a cancelled 1.5-segment tokenization returns none of the tail's codes");
+
+    cancel = false;
+    stage->block_until_cancel = false;
+    stage->strict_ = false;
+    check(tokenizer.encode(longer) == reference.encode(longer),
+          "after a cancel, the next tokenization equals a clean tokenizer's");
+    std::filesystem::remove(path);
+}
+
+// A CAM++ speaker encoder at the narrowest width campplus_embed runs (growth
+// 32, 128 bottleneck channels), one layer per dense block.
+constexpr int CAM_HEAD = 32;
+constexpr int CAM_INIT = 32;
+constexpr int CAM_GROWTH = 32;
+constexpr int CAM_BOTTLENECK = 128;
+constexpr int CAM_EMBD = 192;
+constexpr int CAM_FCM = CAM_HEAD * (80 / 8);
+
+void add_cam_bn(GgufBuilder & b, const std::string & base, int64_t channels) {
+    b.add1(base + "/s", channels);
+    b.add1(base + "/b", channels);
+}
+
+void add_cam_res_block(GgufBuilder & b, const std::string & base, bool shortcut) {
+    b.add1(base + "/conv1/weight", 9 * CAM_HEAD * CAM_HEAD);
+    add_cam_bn(b, base + "/bn1", CAM_HEAD);
+    b.add1(base + "/conv2/weight", 9 * CAM_HEAD * CAM_HEAD);
+    add_cam_bn(b, base + "/bn2", CAM_HEAD);
+    if (shortcut) {
+        b.add1(base + "/shortcut/0/weight", CAM_HEAD * CAM_HEAD);
+        add_cam_bn(b, base + "/shortcut/1", CAM_HEAD);
+    }
+}
+
+// One dense block and its transition; returns the channels after both.
+int add_cam_block(GgufBuilder & b, int index, int channels) {
+    const std::string block = "campplus/xvector/block" + std::to_string(index) + "/tdnnd1";
+    add_cam_bn(b, block + "/nonlinear1/batchnorm", channels);
+    b.add1(block + "/linear1/weight", (int64_t) channels * CAM_BOTTLENECK);
+    add_cam_bn(b, block + "/nonlinear2/batchnorm", CAM_BOTTLENECK);
+    b.add1(block + "/cam_layer/linear_local/weight", 3 * CAM_BOTTLENECK * CAM_GROWTH);
+    b.add1(block + "/cam_layer/linear1/weight", CAM_BOTTLENECK * CAM_BOTTLENECK / 2);
+    b.add1(block + "/cam_layer/linear1/bias", CAM_BOTTLENECK / 2);
+    b.add1(block + "/cam_layer/linear2/weight", CAM_BOTTLENECK / 2 * CAM_GROWTH);
+    b.add1(block + "/cam_layer/linear2/bias", CAM_GROWTH);
+    const int grown = channels + CAM_GROWTH;
+    const std::string transit = "campplus/xvector/transit" + std::to_string(index);
+    add_cam_bn(b, transit + "/nonlinear/batchnorm", grown);
+    b.add1(transit + "/linear/weight", (int64_t) grown * (grown / 2));
+    return grown / 2;
+}
+
+void add_campplus(GgufBuilder & b) {
+    gguf_set_val_u32(b.file, "campplus.feat_dim", 80);
+    gguf_set_val_u32(b.file, "campplus.embedding_size", CAM_EMBD);
+    gguf_set_val_u32(b.file, "campplus.init_channels", CAM_INIT);
+    gguf_set_val_u32(b.file, "campplus.growth_rate", CAM_GROWTH);
+    gguf_set_val_u32(b.file, "campplus.bn_size", CAM_BOTTLENECK / CAM_GROWTH);
+    for (const char * key : {"campplus.block1_layers", "campplus.block2_layers", "campplus.block3_layers"}) {
+        gguf_set_val_u32(b.file, key, 1);
+    }
+    b.add1("campplus/head/conv1/weight", 9 * CAM_HEAD);
+    add_cam_bn(b, "campplus/head/bn1", CAM_HEAD);
+    add_cam_res_block(b, "campplus/head/layer1/0", true);
+    add_cam_res_block(b, "campplus/head/layer1/1", false);
+    add_cam_res_block(b, "campplus/head/layer2/0", true);
+    add_cam_res_block(b, "campplus/head/layer2/1", false);
+    b.add1("campplus/head/conv2/weight", 9 * CAM_HEAD * CAM_HEAD);
+    add_cam_bn(b, "campplus/head/bn2", CAM_HEAD);
+    b.add1("campplus/xvector/tdnn/linear/weight", 5 * CAM_FCM * CAM_INIT);
+    add_cam_bn(b, "campplus/xvector/tdnn/nonlinear/batchnorm", CAM_INIT);
+    int channels = CAM_INIT;
+    for (int block = 1; block <= 3; ++block) {
+        channels = add_cam_block(b, block, channels);
+    }
+    add_cam_bn(b, "campplus/xvector/out_nonlinear/batchnorm", channels);
+    b.add1("campplus/xvector/dense/linear/weight", (int64_t) channels * 2 * CAM_EMBD);
+    add_cam_bn(b, "campplus/xvector/dense/nonlinear/batchnorm", CAM_EMBD);
+}
+
+// A speech codec GGUF with what SpeechCodec reads before decoding: the VQ
+// tokenizer fixture, the prompt mel and Kaldi filterbanks, a CAM++ encoder
+// and a default voice of `voice_samples` at the tokenizer's rate.
+std::filesystem::path write_codec(const char * tag, int64_t voice_samples) {
+    std::mt19937 rng(WEIGHT_SEED);
+    GgufBuilder b;
+    b.random = &rng;
+    b.constants["whispervq.mel_filters"] = {GGML_TYPE_F32, VQ_MEL_FILTER};
+    b.constants["s3gen/mel_fb/24k_80"] = {GGML_TYPE_F32, VQ_MEL_FILTER};
+    b.constants["campplus/mel_fb_kaldi_80"] = {GGML_TYPE_F32, VQ_MEL_FILTER};
+    add_vq_meta(b.file);
+    gguf_set_val_u32(b.file, "s3gen.encoder.token_mel_ratio", 1);
+    gguf_set_val_u32(b.file, "s3gen.spk_embed_dim", CAM_EMBD);
+    gguf_set_val_u32(b.file, "moss-speech-codec.voice.sample_rate", VQ_SAMPLE_RATE);
+    speech_add_vq_tensors(b);
+    b.add1("s3gen/mel_fb/24k_80", 80 * 961);
+    b.add1("campplus/mel_fb_kaldi_80", 80 * 257);
+    b.add1("voice.default_audio", voice_samples);
+    add_campplus(b);
+    const auto path = moss_fixtures::temp_gguf(tag);
+    b.write(path);
+    return path;
+}
+
+bool same_conditioning(const SpeechVoice & a, const SpeechVoice & b) {
+    return a.tokens == b.tokens && a.feat_frames == b.feat_frames && a.feat == b.feat;
+}
+
+// SpeechCodec caches the default voice, so a cancel while it is first
+// tokenized must leave nothing behind: the call reports cancelled (never a
+// voice built from the tail segment's codes against the head's mel frames),
+// and the next default voice equals a clean codec's.
+void test_default_voice_after_cancel() {
+    const auto path = write_codec("speech-codec-voice", VQ_CHUNK * 8 + VQ_CHUNK / 2);
+    SpeechCodec clean(path.string(), {}, 1);
+    const SpeechVoice expected = clean.default_voice();
+    check(expected.tokens.size() > (size_t) (VQ_CHUNK / 2 / clean.tokenizer().config().samples_per_token()),
+          "the default voice keeps more tokens than its tail segment yields");
+
+    SpeechCodec codec(path.string(), {}, 1);
+    std::atomic<bool> cancel{true};
+    codec.tokenizer().set_cancel(&cancel);
+    bool cancelled = false;
+    try {
+        (void) codec.default_voice();
+    } catch (const TokenizationCancelled &) {
+        cancelled = true;
+    }
+    check(cancelled, "a cancel while the default voice is tokenized reports cancelled");
+    cancel = false;
+    check(same_conditioning(codec.default_voice(), expected),
+          "after a cancel, the default voice equals a clean codec's");
+    std::filesystem::remove(path);
+}
+
+// coreml_pending reports only segments that ran on ggml: a segment cancelled
+// during a pending acquisition never ran, while an earlier pending segment of
+// the same run that did run on ggml keeps the bit.
+void test_tokenizer_pending_only_for_segments_that_ran() {
+    const auto path = write_vq("speech-vq-pending", WEIGHT_SEED);
+    SpeechTokenizer tokenizer(path.string(), {}, 1);
+    auto stage = std::make_shared<ScriptedStage>();
+    stage->pending = true;
+    stage->block_until_cancel = true;
+    tokenizer.attach_stage(stage);
+    std::atomic<bool> cancel{false};
+    tokenizer.set_cancel(&cancel);
+    const std::vector<float> one = random_signal(VQ_CHUNK, AUDIO_SEED);
+
+    tokenizer.begin_run();
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode(one); }) && !tokenizer.run_pending(),
+          "a segment cancelled during a pending acquisition is not reported pending");
+
+    stage->acquires = 0;
+    stage->block_from_acquire = 2;
+    tokenizer.begin_run();
+    std::vector<float> two = one;
+    two.insert(two.end(), one.begin(), one.end());
+    check(cancelled_during_acquisition(*stage, cancel, [&] { tokenizer.encode(two); }) && tokenizer.run_pending(),
+          "an earlier segment that ran on ggml keeps the run pending after a later cancel");
+    std::filesystem::remove(path);
+}
+
+// A tokenizer with no Core ML route (this fixture matches no template; a
+// build without Core ML has none at all), the stage SpeechEngine reports,
+// still answers in the shared schema: a schema-1 status naming the stage, and
+// request groups that succeed with the stage skipped whenever their scope
+// covers it.
+void test_tokenizer_status_without_a_route() {
+    const auto path = write_vq("speech-vq-status", WEIGHT_SEED);
+    {
+        SpeechTokenizer tokenizer(path.string(), {}, 1);
+        const auto status = nlohmann::json::parse(tokenizer.coreml().status());
+        check(status.value("schema", 0) == 1 && status.value("engine", "") == "moss" &&
+                  status.contains("generation") && status["stages"].size() == 1 &&
+                  status["stages"][0]["stage"] == "speech-tokenizer" && status["stages"][0]["route"] == "none",
+              "the tokenizer status is schema 1 with the route-none stage (" + status.dump() + ")");
+        const auto skipped = [](const std::string & group) {
+            const auto j = nlohmann::json::parse(group);
+            return j.value("success", false) && j["slots"].empty() && j["skipped_route_none"].size() == 1 &&
+                   j["skipped_route_none"][0]["stage"] == "speech-tokenizer";
+        };
+        const std::atomic<uint64_t> cancels{0};
+        check(skipped(tokenizer.coreml().construction_json()),
+              "the default construction group skips the route-none tokenizer");
+        check(skipped(tokenizer.coreml().prewarm(tts_cpp::CoremlOptions::Prewarm::all, false, cancels)),
+              "a prewarm of every stage skips the route-none tokenizer");
+        const auto none =
+            nlohmann::json::parse(tokenizer.coreml().prewarm(tts_cpp::CoremlOptions::Prewarm::none, false, cancels));
+        check(none.value("success", false) && none["skipped_route_none"].empty(), "a prewarm of nothing skips nothing");
+    }
+    std::filesystem::remove(path);
+}
+
+// MOSS_COREML_DISABLE wins over use = require: the effective policy is off, so
+// a full segment runs on ggml instead of failing as strict.
+void test_tokenizer_kill_switch_beats_require() {
+    const auto path = write_vq("speech-vq-kill", WEIGHT_SEED);
+    tts_cpp::CoremlOptions required;
+    required.use = tts_cpp::CoremlOptions::Use::require;
+    const std::vector<float> audio = random_signal(VQ_CHUNK, AUDIO_SEED);
+    setenv(COREML_DISABLE_ENV, "1", 1);
+    {
+        SpeechTokenizer tokenizer(path.string(), {}, 1, AttentionLayout::Automatic, required);
+        bool ok = true;
+        try {
+            tokenizer.encode(audio);
+        } catch (const std::exception &) {
+            ok = false;
+        }
+        check(ok && !tokenizer.coreml().strict(), "MOSS_COREML_DISABLE turns use = require off");
+    }
+    unsetenv(COREML_DISABLE_ENV);
+    SpeechTokenizer strict(path.string(), {}, 1, AttentionLayout::Automatic, required);
+    expect_failure([&] { strict.encode(audio); }, COREML_STRICT_ENV,
+                   "use = require without a Core ML route fails a full segment");
+    std::filesystem::remove(path);
+}
+
 tts_cpp::moss::SpeechRequest valid_request() {
     tts_cpp::moss::SpeechRequest request;
     request.messages.push_back({tts_cpp::moss::SpeechRole::User, {}, std::vector<float>(1600, 0.1f), 16000});
@@ -874,6 +1247,12 @@ int main() {
         test_tokenizer_partial_segments_stay_on_ggml();
         test_tokenizer_sidecar_fallback();
         test_tokenizer_sidecar_strict();
+        test_tokenizer_stage_acquisition();
+        test_tokenizer_cancel_during_acquisition();
+        test_default_voice_after_cancel();
+        test_tokenizer_pending_only_for_segments_that_ran();
+        test_tokenizer_kill_switch_beats_require();
+        test_tokenizer_status_without_a_route();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "unexpected: %s\n", e.what());
         return 1;

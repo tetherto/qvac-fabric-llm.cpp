@@ -965,7 +965,8 @@ has `alpha` near 8e-6 and its inverse overflows fp16.
 A sidecar whose shapes do not match the model is not attached. A failed DiT
 call is retired and that step and the rest of the request run on ggml; a
 failed VAE window sends the whole decode to ggml. `SoundEffectEngine::dit_on_coreml()`
-and `vae_on_coreml()` say whether each sidecar is attached, and
+says whether the DiT sidecar is attached and `vae_on_coreml()` whether the
+VAE's Core ML model is ready now (it loads in the background), and
 `SoundEffectResult::dit_backend` and `vae_backend` report where the request
 ran: `ggml`, the Core ML placement label (`coreml-all`, `coreml-gpu`,
 `coreml-ane`, `coreml-cpu`), or `mixed`. The CLI appends both to its summary
@@ -977,6 +978,9 @@ makes a missing or failed sidecar an error instead of a fallback, and
 `cpu_and_gpu` for every MOSS sidecar in the tts engine, unlike the Audio8 and
 Supertonic sidecars, whose default is `all`: none of these stages ran faster
 on the Neural Engine, and the reasons are below for each stage.
+
+Without a bundle next to the GGUF, the library can also generate this VAE
+from the GGUF on the device; see [MOSS on-device generation](#moss-on-device-generation).
 
 `bench-moss-coreml` against ggml on Metal (f16 GGUF, median of five after a
 warm-up, measured 2026-10-08):
@@ -1313,7 +1317,8 @@ shorter segment covers, which is faster than a full Core ML segment, so a
 short question, and the last part of a long turn, stay on ggml. A failed call
 retires the sidecar and the segment and the rest of the request encode on
 ggml.
-`SpeechEngine::tokenizer_on_coreml()` says whether a sidecar is attached, and
+`SpeechEngine::tokenizer_on_coreml()` says whether the tokenizer's Core ML
+model is ready now (it loads in the background), and
 `SpeechResult::tokenizer_backend` reports where the request's segments were
 encoded (`ggml`, the Core ML placement label, or `mixed` when segments ran on
 both); the CLI appends it to the encode time. `MOSS_COREML_DISABLE`, `MOSS_COREML_STRICT`, and
@@ -1337,6 +1342,196 @@ whatever the audio covers, while ggml's cost follows the audio: a 5 s segment
 takes 63 ms on ggml and took 390 ms padded on the M4 sidecar, and the two
 break even only past roughly 80-90 % of a segment on both machines. That is why only full
 segments use the sidecar; typical short questions never reach it.
+
+### MOSS on-device generation
+
+With `TTS_CPP_COREML=ON` and `TTS_CPP_COREML_GENERATE=ON` (the macOS
+default), on macOS 15 or later, the library embeds weight-free templates for
+the 30 s speech tokenizer (`moss-speech-tokenizer-30s`) and the 320-frame
+SoundEffect VAE (`moss-sfx-vae-w320`). When no compiled bundle sits next to
+the GGUF and a cache directory is set, the engine builds the stage's sidecar
+from the GGUF it loaded, compiles it on the device, keeps it in the cache and
+loads it in the background; the stage runs on ggml until it is ready, and
+later runs and engines on the same cache load the cached artifact.
+
+- **Tokenizer.** The recipe dequantizes the encoder, keeps the position rows
+  of one segment and writes fp16. The generated model takes exactly one full
+  segment, as the prebuilt sidecar does (see above), and the codebook search
+  stays on ggml. A shorter segment never waits for it or starts it.
+- **VAE.** The recipe reorders the GGUF's GEMM columns into the stride-phase
+  kernels of the exporter's graph and clamps the Snake inverse at 60000
+  before the fp16 conversion. One request holds one model for its entire
+  decode; a failed prediction retires it and the whole decode runs on ggml.
+
+Both run under `cpu_and_gpu`, the MOSS default, and the loader makes one
+zero-input warm-up prediction before the stage reports ready, so the first
+real call does not pay the GPU's pipeline setup. The Neural Engine units are
+not validated (the tokenizer's codes drift on it, see above), so a request
+for `all`, `cpu_and_ane` or `cpu_only` reports `unsupported(unvalidated_units)`
+and stays on ggml unless a prebuilt bundle is present.
+
+Options (`SpeechOptions::coreml` for the tokenizer,
+`SoundEffectOptions::coreml` for the VAE, `tts-cpp/coreml_options.h`):
+
+| Field | Effect |
+|---|---|
+| `cache_dir` | Where generated sidecars are kept. Unset: `QVAC_COREML_CACHE_DIR`; neither: no generation. |
+| `use` | `off` keeps the stage on ggml; `require` makes a full segment or a VAE request that cannot run on Core ML an error (strict). |
+| `generate` | `never` uses only a prebuilt bundle. |
+| `prewarm`, `wait` | `prewarm = none` defers the build to the first request; `wait = construct` blocks construction until the stage is ready, `wait = call` blocks the first eligible call. |
+| `compute_units` | `cpu_and_gpu` (default) is the only validated policy for generation. |
+| `memory_budget_bytes` | The budget fit assessed; see below. |
+
+`MOSS_COREML_DISABLE`, `MOSS_COREML_STRICT` and `MOSS_COREML_COMPUTE_UNITS`
+apply as before; the explicit fields take precedence, except that
+`MOSS_COREML_DISABLE` turns the stage off whatever `use` says (no strict
+error follows). The other MOSS stages keep using only the environment
+variables. A compiled bundle next to the GGUF (`<stem>-tokenizer.mlmodelc`,
+`<stem>-vae.mlmodelc`) takes precedence over generation and loads the same
+way: in the background, never inside the constructor unless `wait =
+construct`, with its warm-up prediction, and with ggml until it is ready or
+if it cannot load.
+
+Each unit acquires its stage once, at its start, and keeps that route to the
+end: a full tokenizer segment before its log-mel, a SoundEffect request
+before its text encoding. A stage that becomes ready partway through serves
+the next unit. Under the default policy a unit waits for a load in progress
+only when the stage has a hint (a previous load on this host) and the hinted
+load ends within the unit's estimated ggml time (about 4 ms per kept latent
+frame for the VAE, so 6 s for a 30 s request, and 250 ms for a full tokenizer
+segment, which is below a tokenizer load); a cold or unhinted load is never
+waited on, nor is a preparation. So with an adjacent bundle that has loaded
+on this host before, a new process, `moss-cli --mode sfx` included, decodes
+its first request on Core ML. A unit adopts a generated sidecar that an
+earlier process left in the cache, with its hint, before deciding the wait,
+so with `prewarm = none` a new process on a primed cache also decodes its
+first request on Core ML. Under the other prewarm scopes the construction
+group has already queued that adoption as a preparation, so the first request
+decodes on ggml while the cached sidecar loads.
+`SpeechResult::coreml_pending` (some full segment of the response) and
+`SoundEffectResult::coreml_pending` (the request's VAE) are true when that
+unit ran on ggml only because the stage was not ready yet, and are never set
+for a unit that was cancelled before it ran; `tokenizer_backend` and
+`vae_backend` name where it ran. `cancel()` also ends an acquisition that is
+waiting (`wait = call` or strict), and the call returns cancelled. A cancelled
+tokenization returns no partial codes: the response is cancelled, and a voice
+being built at the time (the default voice included) is discarded, never
+cached.
+
+Both engines expose the shared Core ML surface:
+
+| Method | Returns |
+|---|---|
+| `coreml_status()` | Schema-1 status JSON: the engine, cache directory, generation support and one stage (`speech-tokenizer` or `sfx-vae`) with its state, route (`prebuilt`, `generated`, `cached` or `none`), units, label and timings. In a build without Core ML, generation is unsupported (reason `build`) and the stage is `unsupported(build)` with route `none`. |
+| `coreml_construction_json()` | The construction request group's result (`prewarm` scope at construction). A stage with no route is listed under `skipped_route_none`. |
+| `coreml_prewarm(scope, wait)` | Requests the stage (`none` requests nothing; a stage with no route is listed under `skipped_route_none`); with `wait`, blocks until the group finishes or `cancel()`. |
+| `coreml_wait(timeout_ms)` | Blocks until the stage is ready (`true`), reaches a terminal, idle or deferred state, the timeout passes (`0` only polls, `-1` never times out) or `cancel()` is called. |
+
+`tokenizer_on_coreml()` and `vae_on_coreml()` report whether the stage is
+ready now.
+
+`moss-cli` keeps generated sidecars under
+`~/Library/Application Support/qvac-speech/coreml` on macOS unless
+`QVAC_COREML_CACHE_DIR` is set, so `--mode sfx` and `--mode s2s` generate on
+the first run and load the cached models afterwards.
+
+**Fit.** SoundEffect `fit_params` decides the VAE's route the same way before
+and after a generation (it never reads the cache) and, for a priced route,
+adds the template's Core ML envelope to the ggml estimate, which keeps the
+ggml VAE weights charged. A priced route is a generated VAE, or a bundle
+beside the GGUF that is a copy of the validated generated model (the
+template's fp16 weight size and 320-frame window, on validated compute
+units): the memory validation measured that adjacent route within the same
+charges. With `coreml.memory_budget_bytes` on a priced route, every verdict
+compares against the smaller of the free memory and the budget; otherwise
+against the free memory, as without Core ML, so `use = off` and `generate =
+never` keep today's verdict. Memory-degrade is decided once, the same way in
+fit and in the engine: when the ggml estimate of the longest, guided request
+the model accepts, with the margin, plus the envelope exceeds that capacity,
+fit reports `coreml.disabled_reason = "memory"` with the ggml-only verdict,
+and the engine resolves `use = off` for the VAE, strict included. The engine
+reads the margin from `SoundEffectOptions::fit_margin_bytes` (default 256
+MiB), so set it to the margin passed to `fit_params`. Because that request
+bounds every request, Core ML that stays on always fits the assessed request,
+and fit never refuses a request ggml serves. A prebuilt DiT bundle, or a VAE
+bundle of any other geometry (palettized weights, another window), makes fit
+return `Error` with `coreml-memory-estimate-unavailable`: its memory is not
+priced.
+SpeechEngine has no fit estimate; it assesses a budget against its GGUF
+sizes plus its 2 GiB turn headroom, so a roomy budget keeps the generated
+tokenizer and one only that projection fits keeps it on ggml.
+
+**Memory envelope.** Each charge covers 1.25 times the largest observed
+phase of the overlapped schedule, rounded up to 8 MiB. The schedule runs
+ggml calls while the sidecar is generated, compiled, loaded and warmed
+in the background, then for the generated and an adjacent copy alike; each
+tokenizer call is the production full-segment path (log-mel, encoder, ggml
+quantizer over the pooled states). The envelope adds the resident charge to the larger
+of the prepare and load charges, with no additional margin.
+
+| Template | Prepare | Load and warm-up | Resident | Envelope |
+|---|---:|---:|---:|---:|
+| `moss-speech-tokenizer-30s` | 128 MiB (99.9) | 976 MiB (776.3) | 976 MiB (777.5) | 1,952 MiB |
+| `moss-sfx-vae-w320` | 520 MiB (413.0) | 1,296 MiB (1031.6) | 1,312 MiB (1047.3) | 2,608 MiB |
+
+Parentheses show the largest measurement in MiB across twelve Apple M2 runs
+(macOS 27.2.1) and Apple M4 Max CI runs (macOS 26.7.2) in `cpu_and_gpu`.
+The M4 Max results include seventy-two runs for each template.
+The largest whole-run increases above the warm ggml footprint were 866 MiB
+for the tokenizer and 1,235 MiB for the VAE. Both resident charges include
+fp16 weights, twice the function I/O, and workspace to cover the observed
+steady state. Neither GPU route needs a compiler reserve. CI rechecks the
+phases and envelope with three fresh runs per stage on the M4 Max.
+
+**Tests.** `test-moss-coreml-generated --tokenizer GGUF --vae GGUF
+--cache-dir DIR --require-coreml` generates both stages into an empty cache
+and checks them against ggml on the same weights (tokenizer codes on one full
+segment agree at 95 % or more, the VAE waveform at cosine 0.999 or more),
+plus the routes, status, coreml_pending while the model generates, strict
+mode, the cached second slot, an adjacent bundle's background load and
+fallback, fit and memory-degrade for the tokenizer and the VAE;
+`--memory-schedule DIR` runs the memory schedule instead, once on the
+generated route and once on an adjacent copy of its artifact.
+`test-moss-fit-stable` checks that the routes and the VAE fit are the same
+with an empty cache, a populated one and stale or fresh warm hints; ctest
+runs it on twins of the templates' reference manifests. The real-weights
+inputs are stage-only GGUFs written by the converters:
+
+```sh
+python scripts/convert-moss-speech-codec-to-gguf.py MOSS-Speech-Codec \
+    --tokenizer-only --outfile moss-speech-tokenizer-f16.gguf
+python scripts/convert-moss-sfx-to-gguf.py MOSS-SoundEffect-v2.0 \
+    --vae-only --outfile moss-sfx-vae-f16.gguf
+```
+
+**Benchmark.** `MOSS_BENCH_GENERATE_CACHE=<empty dir>` switches
+`bench-moss-coreml` to the generated route of the stages its other variables
+name (`MOSS_SPEECH_COREML_CODEC`, `MOSS_SFX_COREML_MODEL`): default options
+with that cache, as an application constructs them. Per stage it prints Metal
+(first sample and median), the cold first call, the time until the stage is
+ready and the warm Core ML median, and it fails unless the route is
+`generate`, SoundEffect fit keeps Core ML, the first call fell back to ggml
+while pending and the warm calls ran on the generated model. Run it from a
+`scripts/coreml/fresh-host.sh` copy for a cold host.
+
+For the full protocol, `scripts/bench-moss-coreml.py --bench <bench-moss-coreml>
+--tokenizer <GGUF> --vae <GGUF> --python <coremltools python> --out <dir>` runs
+each configuration in its own process (`MOSS_BENCH_SAMPLE`): Metal and the cold
+generated route ten times each on fresh host identities, time to ready (the
+construction group reports the stage ready) five times, cached startup (new
+processes on a primed cache with default options) five times, and five warm
+units after `coreml_wait()` on the generated sidecar and on the exporter's fp16
+export next to the GGUF. It writes `results.jsonl` and `report.md` with
+medians, MAD, the backend and route of every sample, peak footprint, max RSS
+and the cache and e5rt bytes, and fails unless the cold first unit is within
+1.05 x Metal and the warm generated unit within 5 % of the exporter's export.
+Run it on AC power on an idle machine.
+
+The SoundEffect directory needs `model_index.json`, the text encoder,
+transformer, scheduler and VAE configs and `vae/`; the codec directory needs
+`config.json`, `preprocessor_config.json` and `model.safetensors`. To run the model-free tokenizer and SoundEffect exporter tests with
+the pinned requirements instead of skipping, configure the test build with
+`-DTTS_CPP_MOSS_EXPORTER_PYTHON=/path/to/venv/bin/python` (CI does).
 
 ### Hexagon NPU speech-to-speech
 
