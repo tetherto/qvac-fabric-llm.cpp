@@ -348,6 +348,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
 }
 
 // default (shared) buffer type
+// ggml_backend_metal_buft_is_shared lists the shared-storage allocators; add new ones there
 
 static const char * ggml_backend_metal_buffer_type_shared_get_name(ggml_backend_buffer_type_t buft) {
     ggml_backend_metal_buffer_type * ctx = (ggml_backend_metal_buffer_type *)buft->context;
@@ -644,6 +645,16 @@ static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml
 bool ggml_backend_metal_tensor_is_shared(const ggml_tensor * tensor) {
     auto * buffer = tensor->buffer;
     return buffer && ggml_backend_buffer_is_metal(buffer) && ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context);
+}
+
+bool ggml_backend_metal_buft_is_shared(ggml_backend_buffer_type_t buft) {
+    // compare the allocators, not get_name: the get_name bodies are identical; the private allocator asks for private storage
+    if (!buft || (buft->iface.alloc_buffer != ggml_backend_metal_buffer_type_shared_alloc_buffer &&
+                  buft->iface.alloc_buffer != ggml_backend_metal_buffer_type_mapped_alloc_buffer)) {
+        return false;
+    }
+    // ggml_metal_buffer_init turns a shared request into private storage when the device does not use shared buffers
+    return ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context)->use_shared_buffers;
 }
 
 void ggml_backend_metal_shared_event(ggml_backend_t backend, void * event, uint64_t value, bool wait) {
