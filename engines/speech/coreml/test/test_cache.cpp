@@ -1630,6 +1630,38 @@ void case_interrupted_generation() {
     CHECK(live.asked >= static_cast<int>(env.tpl->recipe().blob_count));
 }
 
+// The last subscriber leaves after the generation asked before its last
+// blob, during the final write or fsync: the generation still stops, after
+// writing every blob and before the compile, as an interruption.
+struct LeavesAfter final : PrepareContext {
+    explicit LeavesAfter(int n) : live_answers(n) {}
+    void phase(PreparePhase) override {}
+    bool abandoned() const override { return ++asked > live_answers; }
+    int live_answers;
+    mutable std::atomic<int> asked{0};
+};
+
+void case_abandoned_before_compile() {
+    Env env;
+    const std::string a = env.source("a.gguf");
+    const int blobs = static_cast<int>(env.tpl->recipe().blob_count);
+    LeavesAfter late(blobs);  // a live answer before every blob, then gone
+    PrepareOutcome o = cache::prepare(env.inputs(a), &late);
+    CHECK_MSG(o.kind == PrepareOutcome::Kind::failed && o.reason == "interrupted", o.reason + ": " + o.error.message);
+    CHECK(o.error.cls == ErrorClass::transient && o.error.domain == failed::ERROR_DOMAIN &&
+          o.error.code == failed::INTERRUPTED);
+    CHECK_MSG(late.asked == blobs + 1, std::to_string(late.asked) + " questions");
+    CHECK(g_compiles == 0 && env.artifacts() == 0 && count_files(env.layout().staging) == 0);
+    CHECK(!failed::read(failed::record_path(env.layout().failed, o.key32)));
+    CHECK(generation::internal::result_of(o).interrupted);
+    // A subscriber that stays gets the artifact: one question per blob and
+    // one before the compile.
+    LeavesAfter stays(1 << 30);
+    o = cache::prepare(env.inputs(a), &stays);
+    CHECK(ready(o) && !o.cache_hit && g_compiles == 1);
+    CHECK_MSG(stays.asked == blobs + 1, std::to_string(stays.asked) + " questions");
+}
+
 void case_toctou() {
     Env env;
     const std::string a = env.source("a.gguf");
@@ -2232,6 +2264,7 @@ int main(int argc, char ** argv) {
                          {"malformed-records", case_malformed_records},
                          {"toctou", case_toctou},
                          {"interrupted-generation", case_interrupted_generation},
+                         {"abandoned-before-compile", case_abandoned_before_compile},
                          {"loaded-source", case_loaded_source},
                          {"preflight", case_preflight},
                          {"would-block-requeue", case_would_block_requeue},

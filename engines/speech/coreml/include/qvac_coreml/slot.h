@@ -125,8 +125,9 @@ public:
     virtual void phase(PreparePhase p) = 0;
     // True when no live subscriber remains or the process is exiting. The
     // scheduler never pre-empts a started job; the generator asks this between
-    // blobs and palettized groups and stops (PrepareResult::interrupted) when
-    // it says yes. Thread-safe.
+    // blobs, from every palettization worker between and within groups, and
+    // once more before the compile, and stops (PrepareResult::interrupted)
+    // when it says yes. Thread-safe: several workers may ask at once.
     virtual bool abandoned() const = 0;
 };
 
