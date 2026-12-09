@@ -696,9 +696,15 @@ bool llama_model_qwen4exp::graph::build_layers_ane_halves(
     GGML_UNUSED(inp); GGML_UNUSED(mctx_hyb); GGML_UNUSED(inp_kpool); GGML_UNUSED(ple_emb); GGML_UNUSED(inp_pos); GGML_UNUSED(res_hc);
     return false;
 #else
-    const int64_t h = n_tokens/2;
-    if (n_layer < 2 || n_tokens % 2 != 0 || h < 256 || h > llama_coreml_lin_rows(model) || (loras && !loras->empty()) ||
+    const int64_t n_a = n_tokens/2;
+    const int64_t n_b = n_tokens - n_a;
+    if (n_layer < 2 || n_a < 256 || (loras && !loras->empty()) ||
             ubatch.n_seqs != 1 || !ubatch.equal_seqs()) {
+        return false;
+    }
+    const int64_t rows = llama_coreml_lin_rows(model);
+    // The 1024-row programs run at full size even on a short tail.
+    if (n_b > rows || (rows == 1024 ? n_tokens < 1792 : n_a != n_b)) {
         return false;
     }
     auto * inp_rs = inp->get_recr();
@@ -726,7 +732,7 @@ bool llama_model_qwen4exp::graph::build_layers_ane_halves(
     const int64_t conv_ch     = head_k_dim*num_k_heads*2 + head_v_dim*num_v_heads;
 
     auto half = [&](ggml_tensor * r, int k) {
-        return ggml_view_3d(ctx0, r, r->ne[0], r->ne[1], h, r->nb[1], r->nb[2], k*h*r->nb[2]);
+        return ggml_view_3d(ctx0, r, r->ne[0], r->ne[1], k == 0 ? n_a : n_b, r->nb[1], r->nb[2], k*n_a*r->nb[2]);
     };
     auto attn_mix = [&](ggml_tensor * r, int il) {
         const auto & L = model.layers[il];
@@ -760,6 +766,7 @@ bool llama_model_qwen4exp::graph::build_layers_ane_halves(
         ggml_tensor * state   = nullptr;
     };
     auto gdn_half = [&](ggml_tensor * x, ggml_tensor * qkvz, int il, bool is_a, carry & c) {
+        const int64_t h = x->ne[1];
         const auto & L = model.layers[il];
         ggml_tensor * conv_states_all = inp_rs->mctx->get_r_l(il);
         ggml_tensor * ssm_states_all  = inp_rs->mctx->get_s_l(il);

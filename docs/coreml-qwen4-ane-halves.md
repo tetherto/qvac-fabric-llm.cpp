@@ -43,8 +43,9 @@ to FP16 in an IOSurface and runs the programs, one per output channel range conc
 used. The worker converts the outputs back to F32 itself, which avoids GPU casts that cost about 115 ms per 2048-token
 pass. `finish` makes the GPU wait for the worker's event.
 
-The path applies to single-sequence prompt batches whose halves hold 256 tokens up to the exported rows, without
-LoRA adapters or layer-input embeddings. Anything else, including a missing program, keeps the normal graph.
+With the 1024-row programs, single-sequence prompt batches of 1792 to 2048 tokens use the ANE. Shorter tails run on Metal. On M3 Ultra with #685, Metal was faster at 1536 tokens and the ANE was faster at 1792. For odd lengths the second half takes the extra token and continues the first half's conv and recurrent state.
+
+Other exports use equal halves of at least 256 tokens that fit the exported rows. LoRA adapters, layer-input embeddings, or a missing required projection use the normal graph.
 
 ## Results
 
