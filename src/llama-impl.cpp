@@ -38,6 +38,10 @@ static llama_logger_state g_logger_state;
 // LLAMA_PREFETCH_RECHECK_US, so an evicted page is hinted again. The hint never changes what is read
 static constexpr int64_t LLAMA_PREFETCH_RECHECK_US = 600ll*1000*1000;
 
+// the rows of a gather up to which the cache lines of resident rows are prefetched too: their random misses then overlap
+// instead of coming one after another in the gather. qwen4exp's PLE gather at 8 requests (~540 rows): 0.18 -> 0.06 ms
+static constexpr size_t LLAMA_PREFETCH_CACHE_ROWS = 8192;
+
 struct llama_prefetch_pages {
     std::vector<uint64_t> bits;
     uintptr_t first  = 0; // the first page of the tensor
@@ -222,6 +226,17 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
             if (!known) {
                 mr.push_back({ addr, row_bytes });
             }
+#if defined(__GNUC__) || defined(__clang__)
+            else if (n_rows <= LLAMA_PREFETCH_CACHE_ROWS) {
+                // bring the lines of a resident row into the cache now: the gather then finds them there instead of
+                // taking one miss after another (~0.3 us a row of a table this size)
+                const uintptr_t l0 = (uintptr_t) addr & ~(uintptr_t) 63;
+                const uintptr_t l1 = ((uintptr_t) addr + row_bytes - 1) & ~(uintptr_t) 63;
+                for (uintptr_t l = l0; l <= l1; l += 64) {
+                    __builtin_prefetch((const void *) l, 0, 3);
+                }
+            }
+#endif
         }
     }
 
