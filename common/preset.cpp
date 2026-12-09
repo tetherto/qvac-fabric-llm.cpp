@@ -266,18 +266,19 @@ static bool is_bool_arg(const common_arg & arg) {
 }
 
 static std::string parse_bool_arg(const common_arg & arg, const std::string & key, const std::string & value) {
-    // if this is a negated arg, we need to reverse the value
+    // a negated key disables the option unless its value is falsey, as the LLAMA_ARG_NO_ variable does when set
     for (const auto & neg_arg : arg.args_neg) {
         if (rm_leading_dashes(neg_arg) == key) {
-            return common_arg_utils::is_truthy(value) ? "false" : "true";
+            return common_arg_utils::is_falsey(value) ? "true" : "false";
         }
     }
-    // so is the LLAMA_ARG_NO_ form of its environment variable, which get_map_key_opt also accepts as a key
+    // the LLAMA_ARG_NO_ form of the option's variable is a negated key too (get_map_key_opt registers it);
+    // a variable without the LLAMA_ARG_ prefix has no separate negated form
     if (arg.env) {
         std::string neg_env = arg.env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
         if (neg_env != arg.env && neg_env == key) {
-            return common_arg_utils::is_truthy(value) ? "false" : "true";
+            return common_arg_utils::is_falsey(value) ? "true" : "false";
         }
     }
     // otherwise, not negated

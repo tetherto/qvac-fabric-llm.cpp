@@ -8,6 +8,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <limits>
 #include <string>
 #include <vector>
@@ -454,18 +455,23 @@ static void test(void) {
 
     {
         printf("test-arg-parser: test negated keys in presets\n\n");
-        const auto path = std::filesystem::temp_directory_path() / "test-arg-parser-preset.ini";
+        // a unique name, so concurrent runs on one host do not share the file
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("test-arg-parser-preset-" + std::to_string(std::random_device{}()) + ".ini");
         {
             std::ofstream ini(path);
             ini << "[neg-arg]\nno-kv-offload = true\n"
+                << "[neg-arg-yes]\nno-kv-offload = yes\n"
                 << "[neg-env]\nLLAMA_ARG_NO_KV_OFFLOAD = true\n"
+                << "[neg-env-yes]\nLLAMA_ARG_NO_KV_OFFLOAD = yes\n"
                 << "[neg-env-false]\nLLAMA_ARG_NO_KV_OFFLOAD = false\n"
                 << "[pos-env]\nLLAMA_ARG_KV_OFFLOAD = false\n";
         }
         common_preset_context ctx(LLAMA_EXAMPLE_COMMON);
         common_preset global;
         const common_presets presets = ctx.load_from_ini(path, global);
-        std::filesystem::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
 
         auto kv_offload = [&](const char * name) {
             common_params preset_params;
@@ -473,7 +479,9 @@ static void test(void) {
             return !preset_params.no_kv_offload;
         };
         assert(kv_offload("neg-arg")       == false);
+        assert(kv_offload("neg-arg-yes")   == false);
         assert(kv_offload("neg-env")       == false);
+        assert(kv_offload("neg-env-yes")   == false);
         assert(kv_offload("neg-env-false") == true);
         assert(kv_offload("pos-env")       == false);
     }

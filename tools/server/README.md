@@ -2136,6 +2136,8 @@ Each section in the file defines a new preset. Keys within a section correspond 
 
 Short argument forms (e.g., `c`, `ngl`) and environment variable names (e.g., `LLAMA_ARG_N_GPU_LAYERS`) are also supported as keys.
 
+A negated key, `no-<x>` or `LLAMA_ARG_NO_<X>`, disables the option unless its value is `false` (or `0`, `off`, `disabled`), which enables it. As an environment variable, `LLAMA_ARG_NO_<X>` disables the option whatever its value.
+
 Example:
 
 ```ini
