@@ -1272,6 +1272,15 @@ if (PARAKEET_BUILD_TESTS)
     target_link_libraries(test-coreml-compile-wait PRIVATE Threads::Threads)
     parakeet_register_test(test-coreml-compile-wait LABEL "unit")
 
+    # The child processes of the Core ML device gates: payload, exit status
+    # and signal, and a child whose status waitpid cannot collect never
+    # counts as a clean exit.
+    if (NOT WIN32)
+        add_executable(test-spawn-child test/test_spawn_child.cpp)
+        target_compile_features(test-spawn-child PRIVATE cxx_std_17)
+        parakeet_register_test(test-spawn-child LABEL "unit")
+    endif()
+
     # Internal regression gate for the round-2 mel preprocess sweep
     # (real-FFT, MelState reuse). Pure unit test -- no GGUF needed.
     add_executable(test-mel-fft-parity
