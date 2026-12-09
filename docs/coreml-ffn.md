@@ -1,6 +1,6 @@
 # Qwen Core ML FFN sidecar
 
-Opt-in Core ML sidecar for Qwen3.5-0.8B, 2B, 4B and 9B and Qwen3.8-27B prefill, and for the Qwen3.5-2B, 4B and 9B vision encoders, on Apple Silicon: part of each FFN runs through Core ML while Metal runs the rest. The runtime requests CPU and Neural Engine compute units; Core ML selects operation placement. [Vision encoder](#vision-encoder) covers the vision sidecar; the other sections describe the text sidecar.
+Opt-in Core ML sidecar for Qwen3.5-0.8B, 2B, 4B and 9B and Qwen3.8-27B prefill, and for the Qwen3.5-0.8B, 2B, 4B and 9B vision encoders, on Apple Silicon: part of each FFN runs through Core ML while Metal runs the rest. The runtime requests CPU and Neural Engine compute units; Core ML selects operation placement. [Vision encoder](#vision-encoder) covers the vision sidecar; the other sections describe the text sidecar.
 
 ## Command line
 
