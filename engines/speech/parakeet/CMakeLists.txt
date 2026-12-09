@@ -652,7 +652,8 @@ if (PARAKEET_BUILD_TESTS)
             src/parakeet_coreml_path.cpp
             ${PARAKEET_COREML_RUNTIME_GLUE_SOURCES})
         target_compile_definitions(test-parakeet-coreml-route PRIVATE QVAC_COREML_NS=qvac_coreml_test
-            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates")
+            QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates"
+            PARAKEET_COREML_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
         target_include_directories(test-parakeet-coreml-route PRIVATE
             src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include)
         target_compile_features(test-parakeet-coreml-route PRIVATE cxx_std_17)
@@ -2563,6 +2564,19 @@ if (PARAKEET_BUILD_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
         parakeet_apply_ccache(test-parakeet-coreml-stream-window-gate)
 
+        # fit_params on a generated encoder (test_fit_coreml_generated_encoder.cpp),
+        # registered for the EOU and CTC 0.6B entries below.
+        if (PARAKEET_COREML AND (_qvp_gen_eou_gguf OR _qvp_gen_ctc_gguf))
+            add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
+            target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
+            target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
+                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
+            # The expected charge is recomputed from the embedded template's memory section.
+            target_compile_definitions(test-fit-coreml-generated-encoder PRIVATE
+                PARAKEET_TEST_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
+            parakeet_apply_ccache(test-fit-coreml-generated-encoder)
+        endif()
+
         # The EOU encoder generated from the GGUF alone (the `eou` entry of
         # PARAKEET_TEST_GENERATED_ENCODER_GGUFS). Each gate starts from its own
         # empty cache and fails unless the encoder stage was generated into it:
@@ -2595,14 +2609,6 @@ if (PARAKEET_BUILD_TESTS)
                     ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gate_cache}")
             endforeach()
 
-            add_executable(test-fit-coreml-generated-encoder test/test_fit_coreml_generated_encoder.cpp)
-            target_link_libraries(test-fit-coreml-generated-encoder PRIVATE qvac-parakeet)
-            target_include_directories(test-fit-coreml-generated-encoder PRIVATE include
-                ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
-            # The expected charge is recomputed from the embedded template's memory section.
-            target_compile_definitions(test-fit-coreml-generated-encoder PRIVATE
-                PARAKEET_TEST_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
-            parakeet_apply_ccache(test-fit-coreml-generated-encoder)
             add_test(NAME test-fit-coreml-generated-eou-encoder
                 COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_eou_gguf}"
                         "${_qvp_gen_cache_root}/eou-fit" ${_qvp_gen_eou_template})
@@ -2692,6 +2698,17 @@ if (PARAKEET_BUILD_TESTS)
                     DEPENDS ${_qvp_gen_first}
                     ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
             endforeach()
+            # fit_params charges the generated CTC encoder's envelope (the
+            # engine's family check and the fit's copy of it agree), the same
+            # with an empty and a full cache and with fresh and stale hints,
+            # and an Engine near the budget memory-degrades. Its own cache.
+            if (_qvp_gen_ctc_gguf)
+                add_test(NAME test-fit-coreml-generated-ctc-encoder
+                    COMMAND test-fit-coreml-generated-encoder "${_qvp_gen_ctc_gguf}"
+                            "${_qvp_gen_cache_root}/ctc-fit" parakeet-ctc-600m-f1501-p6)
+                set_tests_properties(test-fit-coreml-generated-ctc-encoder PROPERTIES
+                    LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400)
+            endif()
         endif()
 
         add_executable(test-diarize-coreml-short-parity

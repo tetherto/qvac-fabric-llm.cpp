@@ -2324,7 +2324,7 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
     }
     pcm::SourceStat loaded = model.impl->source;
     loaded.changed = loaded.changed || !model.impl->source_ok;
-    const pcm::generation::Candidate * picked = pick_encoder_template(probed);
+    const pcm::generation::Candidate * picked = pick_encoder_template(probed, model_type_name(model.model_type));
     model.impl->encoder_slot_generated = picked != nullptr && picked->matched;
     model.impl->encoder_slot = model.impl->coreml->add(
         encoder_sidecar_request("encoder", path, encoder_minimal, picked, loaded));

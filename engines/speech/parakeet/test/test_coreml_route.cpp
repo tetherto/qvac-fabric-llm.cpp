@@ -1627,6 +1627,35 @@ void case_generated_encoder() {
     CHECK(pick_encoder_template({probed[0]}) == nullptr, "no template the library has: prebuilt only");
     CHECK(pick_encoder_template({}) == nullptr, "no probe: prebuilt only");
 
+    // With no match, the no_template reason is the one of the template
+    // traced from the GGUF's model type (an IndicConformer GGUF, model type
+    // ctc, gets the CTC template's vocabulary reason, not the EOU one's).
+    std::vector<pcm::generation::Candidate> none;
+    for (const std::string & id : ids) {
+        pcm::generation::Candidate c;
+        c.template_id = id;
+        c.available = true;
+        c.reason = "refused by " + id;
+        none.push_back(c);
+    }
+    for (const pcm::generation::Candidate & c : none) {
+        const std::string type = encoder_template_model_type(c.template_id);
+        CHECK(!type.empty() && pick_encoder_template(none, type) == &c,
+              (c.template_id + ": a GGUF of its model type gets its reason").c_str());
+    }
+    CHECK(pick_encoder_template(none) == &none[0], "no model type: the first template the library has");
+    CHECK(pick_encoder_template(none, "nemotron") == &none[0], "no template of that model type: the first");
+    std::vector<pcm::generation::Candidate> ctc_missing = none;
+    for (pcm::generation::Candidate & c : ctc_missing) {
+        if (encoder_template_model_type(c.template_id) == "ctc") c.available = false;
+    }
+    CHECK(pick_encoder_template(ctc_missing, "ctc") == &ctc_missing[0],
+          "the model type's template not in the library: the first one it has");
+    std::vector<pcm::generation::Candidate> one_matches = none;
+    one_matches[0].matched = true;
+    CHECK(pick_encoder_template(one_matches, "ctc") == &one_matches[0], "a matching template always wins");
+    CHECK(encoder_template_model_type("no-such-template").empty(), "an unlisted id has no model type");
+
     const SidecarRequest req = request_for(&probed[1], gguf);
     CHECK(req.stage == "encoder" && req.generated == &probed[1] && !req.present, "a generated request");
     CHECK(req.stage_default == pcm::ComputeUnits::all, "the template's default units are the stage default");
@@ -1698,6 +1727,18 @@ void case_offline_encoder_templates() {
           "the CTC 0.6B template is traced at 15 s with 6-bit weights");
     CHECK(std::find(ids.begin(), ids.end(), "parakeet-unified" + suffix) != ids.end(),
           "the Unified RNN-T 0.6B template is traced at 15 s with 6-bit weights");
+
+    // Each id's model type is the one its template.json matches.
+    for (const std::string & id : ids) {
+        std::ifstream in(std::string(PARAKEET_COREML_TEMPLATES) + "/" + id + "/template.json");
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string key = "\"parakeet.model.type\": \"";
+        const size_t at = text.find(key);
+        const size_t end = at == std::string::npos ? at : text.find('"', at + key.size());
+        const std::string matched = end == std::string::npos ? "" : text.substr(at + key.size(), end - at - key.size());
+        CHECK(!matched.empty() && matched == encoder_template_model_type(id),
+              (id + ": the model type its template.json matches (" + matched + ")").c_str());
+    }
 }
 
 // An unmasked fixed-capacity encoder is under-filled by an input that leaves

@@ -196,6 +196,11 @@ the encoder from an empty cache; the others run after it on the same cache:
   RNN-T split a longer input into 15 s windows), with a token similarity to
   ggml's single pass of at least 0.95 (CTC) or 0.90 (Unified).
 
+The `ctc` entry also registers `test-fit-coreml-generated-ctc-encoder`, the
+EOU fit test above on the CTC GGUF and its own cache: the charge is the CTC
+template's envelope under its default `cpu_and_ane` units, which catches the
+fit's copy of the engine's encoder-family check drifting from the engine's.
+
 Each first gate removes and recreates its family's cache directory under the
 build tree (`coreml-generated-encoder-cache/`) before it runs.
 `test-parakeet-eou-encoder-template-match` (`-L coreml-runtime`, model-free)

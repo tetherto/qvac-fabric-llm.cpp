@@ -185,8 +185,9 @@ private:
 // ---- Encoder templates ---------------------------------------------------
 
 // The encoder templates this library may embed, one per exported encoder
-// graph (today the EOU 120M encoder at its stream window). Each template's
-// `match` accepts exactly the GGUFs it was made for.
+// graph (the EOU 120M encoder at its stream window; the TDT, CTC and Unified
+// RNN-T 0.6B encoders at 15 s). Each template's `match` accepts exactly the
+// GGUFs it was made for.
 const std::vector<std::string> & encoder_template_ids();
 
 // encoder_template_ids() probed against `gguf_path` (nothing is read with
@@ -194,11 +195,19 @@ const std::vector<std::string> & encoder_template_ids();
 std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSidecars & sidecars,
                                                                 const std::string & gguf_path);
 
+// The GGUF `parakeet.model.type` the encoder template `id` was traced from
+// (its template.json match), "" for an id encoder_template_ids() does not list.
+std::string encoder_template_model_type(const std::string & id);
+
 // The encoder template of one GGUF from `probed` (encoder_template_ids()
-// probed against it): the first that matches, else the first the library
-// has, whose plan() then reports no_template, else null (no generator or no
-// template embedded: the stage is prebuilt-only, as before generation).
-const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed);
+// probed against it): the first that matches; else one the library has,
+// whose plan() then reports no_template with that template's reason: the
+// one traced from the GGUF's `model_type` when there is one (an
+// IndicConformer GGUF gets the CTC template's vocabulary reason), otherwise
+// the first; else null (no generator or no template embedded: the stage is
+// prebuilt-only, as before generation).
+const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed,
+                                                         const std::string & model_type = {});
 
 // The sidecar request of an encoder stage (`encoder` or `bypass-encoder`)
 // for the bundle at `path`. Its stage default is cpu_and_ane for the

@@ -526,6 +526,7 @@ jobs:
             --require test-parakeet-coreml-long-form-generated-ctc-16s \
             --require test-parakeet-coreml-short-input-generated-ctc \
             --require test-parakeet-coreml-long-form-generated-ctc \
+            --require test-fit-coreml-generated-ctc-encoder \
             --require test-parakeet-coreml-long-form-generated-unified-16s \
             --require test-parakeet-coreml-short-input-generated-unified \
             --require test-parakeet-coreml-long-form-generated-unified

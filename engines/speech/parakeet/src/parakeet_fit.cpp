@@ -459,7 +459,8 @@ CoremlCharge coreml_generated_encoder_fit_charge(const ParakeetCtcModel & model,
     CoremlSidecars sidecars(opts.coreml);
     const std::vector<pcm::generation::Candidate> probed = probe_encoder_templates(sidecars, opts.model_gguf_path);
     const SidecarRequest request = encoder_request("encoder", path, false, false, true, nullptr,
-                                                   pick_encoder_template(probed), pcm::SourceStat{});
+                                                   pick_encoder_template(probed, model_type_name(model.model_type)),
+                                                   pcm::SourceStat{});
     return encoder_generated_charge(sidecars, request);
 #else
     (void) model;
