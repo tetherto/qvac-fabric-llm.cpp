@@ -52,7 +52,9 @@ slot with no model and no running job fails with the reason
 `the process is exiting: no new Core ML work starts` (logged once per library
 on stderr): a fresh request, and a slot whose job was still queued. A strict
 caller gets an error instead of waiting, also one already waiting. A ready
-model stays usable, and a running job still publishes.
+model stays usable, and a running job still publishes, except a generation,
+which stops at its next blob or palettized group (step 6 of
+[Generating a stage's sidecar in an engine](#generating-a-stages-sidecar-in-an-engine)).
 
 The wait runs from:
 
@@ -230,6 +232,12 @@ route `generate`:
    apfs or hfs volume) gives `PrepareResult::unsupported = "cache_fs"`: the
    slot reports `unsupported(cache_fs)`, terminal and with no error class,
    and the stage stays on ggml.
+6. A generation nobody waits for any more (every slot of the job dropped or
+   evicted, or the process exiting: `PrepareContext::abandoned()`) stops at
+   its next blob or palettized group with a transient `interrupted` failure.
+   It publishes nothing and leaves no failure record, so the next request
+   generates at once; a slot that subscribed meanwhile gets the job queued
+   again. A compile, load or warm-up that has started runs to its end.
 6. Each unit acquires its slot once with `Demand::now` and one deadline: the
    time the unit would take on ggml on this host. With `wait = none` the
    slot waits only on a non-stale warm hint (`<cache>/qvac-coreml-v1/hints`),

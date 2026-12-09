@@ -6,6 +6,7 @@
 #include "generator_test_util.h"
 
 #include "digest.h"
+#include "failed.h"
 #include "palettize.h"
 
 #include <algorithm>
@@ -13,6 +14,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <mutex>
+#include <set>
+#include <thread>
 
 #include <sys/wait.h>
 
@@ -716,8 +720,8 @@ void case_op_lut() {
         g.group = 16;
         g.nbits = 6;
         palettize::Result one, four;
-        CHECK(palettize::run(half.data(), g, 1, one));
-        CHECK(palettize::run(half.data(), g, 4, four));
+        CHECK(palettize::run(half.data(), g, 1, one).ok());
+        CHECK(palettize::run(half.data(), g, 4, four).ok());
         CHECK(one.indices == four.indices && one.lut == four.lut);
         CHECK(one.lut.size() == 2 * 64 && one.indices.size() == w.size());
         const std::string lut = detail::to_hex(detail::sha256(reinterpret_cast<const uint8_t *>(one.lut.data()),
@@ -812,6 +816,77 @@ void case_op_lut() {
     CHECK(v.pass && v.blobs[1].lut_worst_ratio < 0.05);
     v = check(worse, file, &s);
     CHECK(!v.pass && v.blobs[1].lut_worst_ratio > 20.0);
+}
+
+// A stop predicate ends a palettization between groups and an evaluation
+// between blobs, with a transient interruption; it is asked on the calling
+// thread only, and a predicate that never says yes changes nothing.
+void case_stop() {
+    auto interrupted = [](const Error & e) {
+        return e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::INTERRUPTED;
+    };
+    // [64, 40] in groups of one channel: 64 groups of 40 values.
+    const std::vector<float> w = lcg_values(64 * 40);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {64, 40};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 2;
+    palettize::Result plain, never;
+    CHECK(palettize::run(half.data(), g, 1, plain).ok());
+    int asked = 0;
+    CHECK(palettize::run(half.data(), g, 4, never, [&] { return ++asked < 0; }).ok());
+    CHECK(asked > 0 && never.indices == plain.indices && never.lut == plain.lut);
+    // Asked before each group the calling thread takes: the fourth question
+    // stops it (one thread: after three groups).
+    for (unsigned threads : {1u, 4u}) {
+        palettize::Result out;
+        std::mutex mu;
+        std::set<std::thread::id> askers;
+        int n = 0;
+        const Error e = palettize::run(half.data(), g, threads, out, [&] {
+            std::lock_guard<std::mutex> lk(mu);
+            askers.insert(std::this_thread::get_id());
+            return ++n > 3;
+        });
+        // (With helpers, the groups may all be taken before a fourth question.)
+        CHECK_MSG(interrupted(e) ? n == 4 : threads > 1 && e.ok() && n < 4, e.message);
+        CHECK(askers.size() == 1 && *askers.begin() == std::this_thread::get_id());
+        if (threads == 1) {
+            // Groups 0-2 done, the rest untouched.
+            CHECK(std::equal(out.lut.begin(), out.lut.begin() + 3 * 4, plain.lut.begin()));
+            CHECK(std::all_of(out.lut.begin() + 3 * 4, out.lut.end(), [](uint16_t h) { return h == 0; }));
+        }
+    }
+    // evaluate(): asked before each blob (and each group of a palettization).
+    int sunk = 0, n = 0;
+    auto sink = [&](const recipe::BlobOut &) {
+        ++sunk;
+        return Error{};
+    };
+    MemSource s = src_a({1, 2, 3, 4, 5, 6});
+    const recipe::Recipe r = recipe::parse(recipe_text(
+        "t", zeros64(), kSrcA,
+        {blob("fp16", 6, "f16(t(\"a\"))"), blob("fp16", 6, "f16(t(\"a\"))"), blob("fp16", 6, "f16(t(\"a\"))")}));
+    Error e = recipe::evaluate(r, s, sink, nullptr, nullptr, [&] { return ++n > 1; });
+    CHECK_MSG(interrupted(e), e.message);
+    CHECK(sunk == 1 && n == 2);
+    n = sunk = 0;
+    e = recipe::evaluate(r, s, sink, nullptr, nullptr, [&] { return ++n < 0; });
+    CHECK(e.ok() && sunk == 3 && n == 3);
+    // The palettization inside a blob: the first question is the blob's, the
+    // second the first group's.
+    MemSource s4({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
+    const recipe::Recipe rl = recipe::parse(
+        recipe_text("t", zeros64(), "source \"w\" f32 [4,3]\n",
+                    {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 2, 0)"),
+                     blob("fp16", 8, "f16(lut_values(w, 2, 2, 0))")}));
+    n = sunk = 0;
+    e = recipe::evaluate(rl, s4, sink, nullptr, nullptr, [&] { return ++n > 1; });
+    CHECK_MSG(interrupted(e), e.message);
+    CHECK(sunk == 0 && n == 2);
 }
 
 void case_op_i32() {
@@ -2422,6 +2497,7 @@ int main(int argc, char ** argv) {
                          {"op-l2norm", case_op_l2norm},
                          {"op-lut", case_op_lut},
                          {"op-lut-small-groups", case_op_lut_small_groups},
+                         {"stop", case_stop},
                          {"op-i32", case_op_i32},
                          {"patches", case_patches},
                          {"template-literals-patches", case_template_literals_patches},

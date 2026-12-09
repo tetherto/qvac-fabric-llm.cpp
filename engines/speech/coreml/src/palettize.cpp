@@ -6,6 +6,7 @@
 
 #include "palettize.h"
 
+#include "failed.h"
 #include "qvac_coreml/recipe.h"
 
 #include <algorithm>
@@ -63,15 +64,16 @@ uint16_t f64_to_f16(double x) {
 }
 
 // Every finite fp16 code in ascending value order, -0 merged into +0
-// (numpy's unique treats them as one value).
+// (numpy's unique treats them as one value). Leaked on purpose: a generation
+// still running at exit may read it after static destructors have run.
 const std::vector<uint16_t> & ascending_codes() {
-    static const std::vector<uint16_t> codes = [] {
-        std::vector<uint16_t> v;
-        for (uint32_t c = 0xfbffu; c > 0x8000u; --c) v.push_back(static_cast<uint16_t>(c));
-        for (uint32_t c = 0; c <= 0x7bffu; ++c) v.push_back(static_cast<uint16_t>(c));
+    static const std::vector<uint16_t> * codes = [] {
+        auto * v = new std::vector<uint16_t>();
+        for (uint32_t c = 0xfbffu; c > 0x8000u; --c) v->push_back(static_cast<uint16_t>(c));
+        for (uint32_t c = 0; c <= 0x7bffu; ++c) v->push_back(static_cast<uint16_t>(c));
         return v;
     }();
-    return codes;
+    return *codes;
 }
 
 // One cluster of the ascending values, accumulated from its largest value
@@ -282,11 +284,8 @@ uint64_t worker_bytes(uint64_t distinct, uint64_t k) {
            distinct * 4;
 }
 
-bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, std::string * err) {
-    auto fail = [&](const std::string & m) {
-        if (err) *err = m;
-        return false;
-    };
+Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, const Stop & stop) {
+    auto fail = [](const std::string & m) { return Error::deterministic(m); };
     const size_t rank = g.shape.size();
     if (rank == 0 || g.axis < 0 || static_cast<size_t>(g.axis) >= rank) return fail("palettize: axis out of range");
     if (!(g.nbits == 1 || g.nbits == 2 || g.nbits == 3 || g.nbits == 4 || g.nbits == 6 || g.nbits == 8)) {
@@ -306,13 +305,20 @@ bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & o
     out.lut.assign(groups * palette, 0);
 
     std::atomic<size_t> next{0};
-    auto worker = [&] {
+    std::atomic<bool> stopped{false};
+    // The calling thread (`caller`) asks `stop` before each group it takes;
+    // the helpers take no group once it said yes.
+    auto worker = [&](bool caller) {
         std::vector<uint32_t> counts(65536, 0), slot(65536, 0);
         std::vector<double> values, weights, centroids;
         std::vector<uint32_t> clusters;
         std::vector<uint16_t> seen;
         const std::vector<uint16_t> & order = ascending_codes();
-        for (size_t grp = next.fetch_add(1); grp < groups; grp = next.fetch_add(1)) {
+        for (;;) {
+            if (caller && stop && stop()) stopped.store(true);
+            if (stopped.load()) return;
+            const size_t grp = next.fetch_add(1);
+            if (grp >= groups) return;
             auto each = [&](auto fn) {
                 for (size_t o = 0; o < outer; ++o) {
                     for (size_t c = grp * size; c < (grp + 1) * size; ++c) {
@@ -366,15 +372,13 @@ bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & o
         }
     };
     const unsigned n_threads = static_cast<unsigned>(std::max<size_t>(1, std::min<size_t>(threads, groups)));
-    if (n_threads <= 1) {
-        worker();
-    } else {
-        std::vector<std::thread> pool;
-        pool.reserve(n_threads);
-        for (unsigned t = 0; t < n_threads; ++t) pool.emplace_back(worker);
-        for (std::thread & th : pool) th.join();
-    }
-    return true;
+    std::vector<std::thread> helpers;
+    helpers.reserve(n_threads - 1);
+    for (unsigned t = 1; t < n_threads; ++t) helpers.emplace_back(worker, false);
+    worker(true);
+    for (std::thread & th : helpers) th.join();
+    if (stopped.load()) return Error::transient("palettize: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
+    return {};
 }
 
 }  // namespace palettize

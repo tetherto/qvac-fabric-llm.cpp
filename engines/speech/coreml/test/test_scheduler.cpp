@@ -110,6 +110,8 @@ struct Behaviour {
     bool warm_fail = false;
     int gone = 0;              // first N load calls find their generated artifact gone
     std::string unsupported;   // prepare: generation is unsupported here, for this reason
+    int interrupt = 0;         // prepare: first N calls stop as interrupted (after the wait)
+    bool stop_if_abandoned = false;  // prepare: stop as interrupted when abandoned() says yes (after the wait)
 };
 
 struct World {
@@ -281,6 +283,12 @@ PrepareResult fake_prepare(const PrepareRequest & req, PrepareContext & ctx) {
     ctx.phase(PreparePhase::digesting);
     ctx.phase(PreparePhase::generating);
     if (b.block) block_on(key);
+    if (n <= b.interrupt || (b.stop_if_abandoned && ctx.abandoned())) {
+        leave(key);
+        out.interrupted = true;
+        out.error = Error::transient("fake generation stopped", "qvac.coreml", 6);
+        return out;
+    }
     ctx.phase(PreparePhase::compiling);
     leave(key);
     if (!b.unsupported.empty()) {
@@ -2246,6 +2254,41 @@ void case_key_lock_requeue() {
     CHECK(max_active() == 1);
 }
 
+// A generation that stopped because nobody waited for it is queued again for
+// a subscriber that came back, and otherwise ends without a delivery; the
+// next request prepares it afresh.
+void case_prepare_interrupted() {
+    Env e;
+    Behaviour once;
+    once.interrupt = 1;
+    set_beh("prepare:ik", once);
+    auto gen = e.generated("ifn", "ik");
+    gen->request(Priority::now);
+    CHECK(wait_for([&] { return is_ready(gen); }));
+    CHECK(calls("prepare:ik") == 2 && calls("ifn") == 1);
+    CHECK(e.m->stats().requeues >= 1);
+    CHECK(gen->status().error_class == ErrorClass::none);
+
+    Behaviour lone;
+    lone.block = true;
+    lone.stop_if_abandoned = true;
+    set_beh("prepare:ak", lone);
+    auto first = e.generated("afn", "ak");
+    first->request(Priority::minimal);
+    CHECK(wait_for([] { return in_progress("prepare:ak"); }));
+    first.reset();
+    release("prepare:ak");
+    // abandoned() said yes before the fake left.
+    CHECK(wait_for([] { return !in_progress("prepare:ak"); }));
+    CHECK(calls("prepare:ak") == 1 && calls("afn") == 0);
+    // Joining the ending job re-queues it; arriving after it starts a new one.
+    auto again = e.generated("afn", "ak");
+    again->request(Priority::now);
+    CHECK(wait_for([&] { return is_ready(again); }));
+    CHECK(calls("prepare:ak") == 2 && calls("afn") == 1);
+    CHECK(again->status().error_class == ErrorClass::none);
+}
+
 // A generated artifact that vanished between its publication and the load
 // (a prune, a cleared cache) sends the slot back to preparation, which
 // regenerates it. The retry is bounded; a prebuilt slot just fails.
@@ -3806,6 +3849,7 @@ const Case kCases[] = {
     {"resident-cap-shared-release", case_resident_cap_shared_release},
     {"call-wait-pins-nothing", case_call_wait_pins_nothing},
     {"key-lock-requeue", case_key_lock_requeue},
+    {"prepare-interrupted", case_prepare_interrupted},
     {"artifact-gone-regenerates", case_artifact_gone_regenerates},
     {"prepare-unsupported", case_prepare_unsupported},
     {"memory-admission", case_memory_admission},

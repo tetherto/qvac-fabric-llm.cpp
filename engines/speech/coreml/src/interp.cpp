@@ -6,6 +6,7 @@
 
 #include "qvac_coreml/recipe.h"
 
+#include "failed.h"
 #include "milblob.h"
 #include "palettize.h"
 #include "sha256.h"
@@ -434,6 +435,7 @@ public:
 
     Tracker tracker;
     uint64_t tensors_read = 0;
+    Stop stop;  // asked before each palettized group
 
     void plan_liveness() {
         // direct(x): the lets an expression names (not through other lets).
@@ -1102,11 +1104,13 @@ private:
         const uint64_t work = threads * palettize::worker_bytes(group_values, uint64_t{1} << g.nbits);
         tracker.alloc(work);
         Palette p;
-        std::string err;
-        const bool ok = palettize::run(half.data(), g, threads, p.result, &err);
+        Error pe = palettize::run(half.data(), g, threads, p.result, stop);
         tracker.release(work);
         tracker.release(half_bytes);
-        if (!ok) throw EvalError(Error::deterministic("recipe:" + std::to_string(e.line) + ": " + err));
+        if (!pe.ok()) {
+            if (pe.cls == ErrorClass::deterministic) pe.message = "recipe:" + std::to_string(e.line) + ": " + pe.message;
+            throw EvalError(pe);
+        }
         p.bytes = p.result.indices.size() + p.result.lut.size() * sizeof(uint16_t);
         p.key = key;
         tracker.alloc(p.bytes);
@@ -1294,14 +1298,19 @@ void check_lut_pairs(const Recipe & r, const uint8_t * ours, const uint8_t * ref
 }  // namespace
 
 Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(const BlobOut &)> & sink,
-               EvalStats * stats, const ReadObserver & observer) {
+               EvalStats * stats, const ReadObserver & observer, const Stop & stop) {
     Interp in(r, src, observer);
+    in.stop = stop;
     in.plan_liveness();
     size_t b = 0;
     Error result;
     try {
         for (const Item & it : r.items) {
             if (it.kind != Item::Kind::blob) continue;
+            if (stop && stop()) {
+                result = Error::transient("recipe: stopped", failed::ERROR_DOMAIN, failed::INTERRUPTED);
+                break;
+            }
             std::vector<uint8_t> bytes = in.blob_bytes(it, in.tracker);
             BlobOut out;
             out.offset = it.offset;

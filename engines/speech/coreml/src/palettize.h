@@ -16,9 +16,11 @@
 // fp16 LUT reconstructs the group with the least squared error, so no LUT of
 // as many fp16 entries (coremltools' included) reconstructs it better.
 
+#include "qvac_coreml/slot.h"
+
 #include <cstddef>
 #include <cstdint>
-#include <string>
+#include <functional>
 #include <vector>
 
 #ifndef QVAC_COREML_NS
@@ -40,11 +42,15 @@ struct Result {
     std::vector<uint16_t> lut;     // groups x 2^nbits fp16 bit patterns, non-decreasing, zero padded
 };
 
+// Asked on the calling thread before each group it takes: true stops the run.
+using Stop = std::function<bool()>;
+
 // Palettizes `half` (the weight's fp16 bit patterns, row-major, every value
-// finite) with up to `threads` worker threads; the result does not depend on
-// the thread count. Returns false with `err` set on a geometry the
-// recipe checker would have rejected.
-bool run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, std::string * err = nullptr);
+// finite) on the calling thread and up to `threads` - 1 helper threads; the
+// result does not depend on the thread count. Errors: a geometry the recipe
+// checker would have rejected (deterministic); `stop` returned true
+// (transient, failed::INTERRUPTED; `out` is then incomplete).
+Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, const Stop & stop = nullptr);
 
 // Weighted optimal 1-D k-means over `n` ascending distinct values with
 // positive weights, k <= n clusters: each value's cluster (ascending) and the

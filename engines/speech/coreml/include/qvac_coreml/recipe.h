@@ -318,12 +318,18 @@ struct EvalStats {
 // digested. A non-ok result aborts the evaluation.
 using ReadObserver = std::function<Error(const std::string & name, const std::array<uint8_t, 32> & raw_sha256)>;
 
+// Asked on the evaluating thread before each blob and before each group of a
+// palettization: true stops the evaluation (a generation nobody waits for any
+// more, or a process that is exiting).
+using Stop = std::function<bool()>;
+
 // Evaluates every blob in file order. `let` bindings are evaluated on first use
 // and freed after their last use. Errors: a non-finite fp16/fp32 output, NaN in
 // clip() or a source that no longer matches its `source` line are
-// deterministic; source read failures carry the source's class.
+// deterministic; source read failures carry the source's class; `stop`
+// returning true is transient (domain qvac.coreml, the cache's INTERRUPTED code).
 Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(const BlobOut &)> & sink,
-               EvalStats * stats = nullptr, const ReadObserver & observer = nullptr);
+               EvalStats * stats = nullptr, const ReadObserver & observer = nullptr, const Stop & stop = nullptr);
 
 // One evaluated patch line: `bytes` little-endian fp16 / fp32 values (or, for
 // a str line, the string's bytes) to write at `offset` in model.mlmodel.

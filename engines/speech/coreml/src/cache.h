@@ -277,7 +277,7 @@ struct PrepareOutcome {
     std::string memo_id;
     KeyLock lease;           // ready: the shared lease (hand it to the loaded model)
     Error error;             // failed: class, domain, code
-    std::string reason;      // source_changed | no_space | cache_fs | ...
+    std::string reason;      // source_changed | no_space | cache_fs | interrupted | ...
     int64_t digest_ms = 0;
     int64_t write_ms = 0;
     int64_t compile_ms = 0;
@@ -293,9 +293,11 @@ PrepareOutcome prepare(const PrepareInputs & in, PrepareContext * ctx = nullptr)
 // Writes the .mlpackage (Manifest.json, Data/com.apple.CoreML/model.mlmodel,
 // Data/com.apple.CoreML/weights/weight.bin) for `src` at `package_dir`
 // (qvac-coreml-tool generate, the pipeline's step 5). `observer` sees every
-// tensor read (the write-time digest re-check).
+// tensor read (the write-time digest re-check); `stop` is asked between
+// blobs and palettized groups (recipe::evaluate()).
 Error write_package(const recipe::Template & t, recipe::TensorSource & src, const std::string & package_dir,
-                    recipe::EvalStats * stats = nullptr, const recipe::ReadObserver & observer = nullptr);
+                    recipe::EvalStats * stats = nullptr, const recipe::ReadObserver & observer = nullptr,
+                    const recipe::Stop & stop = nullptr);
 
 // ---- Prune ---------------------------------------------------------------------
 
