@@ -750,6 +750,7 @@ always a GGUF that the generator and `f32` can read:
 | legacy quants | `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0` |
 | k-quants | `q2_k`, `q3_k`, `q4_k`, `q5_k`, `q6_k` |
 | non-linear quants | `iq4_nl`, `iq4_xs` |
+| ternary quants | `tq1_0`, `tq2_0` |
 
 Any other type, for example `f64` or `q8_k` (ggml has no quantiser for them)
 or `q8_1` (ggml cannot read it back), fails with

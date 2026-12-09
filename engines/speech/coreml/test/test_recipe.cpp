@@ -2260,7 +2260,7 @@ void case_twin_types() {
         log = read_bytes(log_path);
         return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
     };
-    const std::string supported = "f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k, q3_k, q4_k, q5_k, q6_k, iq3_xxs, iq4_nl, iq3_s, iq2_s, iq4_xs, bf16";
+    const std::string supported = "f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k, q3_k, q4_k, q5_k, q6_k, iq3_xxs, iq4_nl, iq3_s, iq2_s, iq4_xs, bf16, tq1_0, tq2_0";
     std::string log;
     for (size_t b = 0, e; b < supported.size(); b = e + 2) {
         e = std::min(supported.find(", ", b), supported.size());

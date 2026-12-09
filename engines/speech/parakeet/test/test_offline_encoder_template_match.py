@@ -18,7 +18,8 @@ template does not match with "no_template: <reason>". Checked here:
   encoder geometry with a 5633-token vocabulary, not validated with it);
 - a GGUF without one of the biases the traced graph adds gets no_template;
 - every matrix source accepts each block type ggml can read whose block fits
-  the row: the legacy and K-quant types and all nine IQ types;
+  the row: the legacy and K-quant types, all nine IQ types and the ternary
+  TQ1_0 and TQ2_0, and a twin with TQ1_0 and TQ2_0 matrices matches;
 - the template is traced at 15 s (mel x 1501 in, 188 x 1024 out) and has no
   mel_valid_mask input (shorter inputs are zero-padded, longer ones tiled);
 - with --gguf, the shipped GGUF matches.
@@ -84,6 +85,7 @@ MATRIX_TYPES = {
     "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1",
     "q2_k", "q3_k", "q4_k", "q5_k", "q6_k",
     "iq2_xxs", "iq2_xs", "iq3_xxs", "iq1_s", "iq3_s", "iq2_s", "iq4_nl", "iq4_xs", "iq1_m",
+    "tq1_0", "tq2_0",
 }
 
 
@@ -105,16 +107,19 @@ class OfflineEncoderTemplateMatch(unittest.TestCase):
     def tearDownClass(cls):
         cls.work.cleanup()
 
-    def twin(self, name, manifest=None, types="q8_0", tensors=True):
+    def twin(self, name, manifest=None, types="q8_0", tensors=True, tensor_types=()):
         """A twin of `manifest` (default the reference). tensors=False keeps
-        only the metadata: enough for a refusal decided on metadata."""
+        only the metadata: enough for a refusal decided on metadata.
+        tensor_types: `name=type` entries written in that type."""
         m = copy.deepcopy(manifest or self.manifest)
         if not tensors:
             m["tensors"] = []
         path = Path(self.work.name) / f"{name}.json"
         path.write_text(json.dumps(m))
         out = Path(self.work.name) / f"{name}.gguf"
-        r = run([ARGS.tool, "twin", "--manifest", str(path), "--seed", "1", "--types", types, "-o", str(out)])
+        forced = [a for t in tensor_types for a in ("--tensor-type", t)]
+        r = run([ARGS.tool, "twin", "--manifest", str(path), "--seed", "1", "--types", types, *forced,
+                 "-o", str(out)])
         self.assertEqual(r.returncode, 0, r.stderr)
         path.unlink()
         return out
@@ -145,6 +150,14 @@ class OfflineEncoderTemplateMatch(unittest.TestCase):
 
     def test_mixed_quant_matches(self):
         self.assert_matches(self.digest(self.twin("mixed", types="q8_0,q4_0")))
+
+    def test_ternary_matrices_match(self):
+        # The first layer's query projection (rows of 1024) in TQ2_0 and its
+        # first feed-forward matrix (rows of 1024) in TQ1_0: 256-wide blocks.
+        forced = ["encoder.blk.0.attn.q.weight=tq2_0", "encoder.blk.0.ff1.linear1.weight=tq1_0"]
+        for t in forced:
+            self.assertRegex(self.recipe, r'source "%s" [a-z0-9_,]*\b%s\b' % tuple(re.escape(x) for x in t.split("=")))
+        self.assert_matches(self.digest(self.twin("ternary", tensor_types=forced)))
 
     def test_other_models_refused(self):
         cases = dict(COMMON_REFUSED)

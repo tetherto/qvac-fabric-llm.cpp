@@ -854,9 +854,9 @@ family's GGUF:
   context). The CTC template also records the 1025-token vocabulary, so
   IndicConformer, with the same encoder geometry and 5633 tokens, gets
   `no_template`;
-- matrices may be f32, f16, bf16, the legacy and K-quant block types, or any
-  of the nine IQ types; the subsampling and depthwise convolution weights
-  f32, f16 or bf16; norms and biases f32.
+- matrices may be f32, f16, bf16, the legacy and K-quant block types, any
+  of the nine IQ types, or the ternary TQ1_0 and TQ2_0; the subsampling and
+  depthwise convolution weights f32, f16 or bf16; norms and biases f32.
 
 Generation takes 6 to 9 minutes on an M2 (k-means on four threads, longer
 when other work loads the CPU) before the compile; each bundle takes about
