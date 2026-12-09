@@ -272,6 +272,14 @@ static std::string parse_bool_arg(const common_arg & arg, const std::string & ke
             return common_arg_utils::is_truthy(value) ? "false" : "true";
         }
     }
+    // so is the LLAMA_ARG_NO_ form of its environment variable, which get_map_key_opt also accepts as a key
+    if (arg.env) {
+        std::string neg_env = arg.env;
+        string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
+        if (neg_env != arg.env && neg_env == key) {
+            return common_arg_utils::is_truthy(value) ? "false" : "true";
+        }
+    }
     // otherwise, not negated
     return value;
 }
