@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -96,12 +98,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
+        const char * pad_env = std::getenv("LLAMA_IDX_ROW_PAD");
+        const bool pad_rows = model.arch == LLM_ARCH_QWEN4EXP && ggml_blck_size(type_k) == 1 &&
+                (!pad_env || std::strcmp(pad_env, "0") != 0);
+        const uint32_t k_pad = pad_rows ? llama_idx_row_pad(ggml_row_size(type_k, hparams_idx.n_embd_head_k_full),
+                hparams_idx.indexer_kpool, ggml_type_size(type_k)) : 0;
+
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified));
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified), k_pad);
     }()),
     n_kpool_priv(filter_idx == nullptr ? 0 : kpool_n_priv(model.hparams, kv_size, n_seq_max, unified)),
     n_kpool_spare(filter_idx == nullptr ? 0 : kv_size*kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified)) {}
@@ -687,10 +695,10 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
-    // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
-    const int64_t n_tok = k->ne[0] - n_embd;
-    GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(
+        ggml_context * ctx, ggml_tensor * k, int64_t n_embd, uint32_t row_slots) : ctx(ctx) {
+    const int64_t n_tok = (int64_t(row_slots) - 1) * n_embd;
+    GGML_ASSERT(n_tok > 0 && n_tok + n_embd <= k->ne[0]);
 
     const int64_t n_cells = k->ne[1]*k->ne[2];
 
@@ -716,7 +724,7 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd, mem->get_kpool_row());
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)

@@ -4109,7 +4109,7 @@ public:
         size_written += size;
     }
 
-    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t size) override {
+    void write_tensor(ggml_tensor *, size_t, size_t size, size_t) override {
         if (skip_tensors) {
             return;
         }
@@ -4147,13 +4147,17 @@ public:
         data_offsets.reserve(winfos.size());
 
         for (const auto & winfo : winfos) {
+            if (winfo.packed_row) {
+                get_tensor_data(winfo.tensor, base_ptr + winfo.data_offset, winfo.offset, winfo.size, winfo.packed_row);
+                continue;
+            }
             tensors.push_back(winfo.tensor);
             offsets.push_back(winfo.offset);
             sizes.push_back(winfo.size);
             data_offsets.push_back(winfo.data_offset);
         }
 
-        ggml_backend_tensor_get_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+        ggml_backend_tensor_get_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
     }
 
     void write(const void * src, size_t size) override {
@@ -4166,13 +4170,13 @@ public:
         buf_size -= size;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
 
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, packed_row});
 
         ptr += size;
         size_written += size;
@@ -4194,6 +4198,7 @@ private:
         size_t data_offset;
         size_t size;
         size_t offset;
+        size_t packed_row;
     };
     std::vector<write_info> winfos;
 };
@@ -4217,13 +4222,17 @@ public:
         data_offsets.reserve(rinfos.size());
 
         for (const auto & rinfo : rinfos) {
+            if (rinfo.packed_row) {
+                set_tensor_data(rinfo.tensor, base_ptr + rinfo.data_offset, rinfo.offset, rinfo.size, rinfo.packed_row);
+                continue;
+            }
             tensors.push_back(rinfo.tensor);
             offsets.push_back(rinfo.offset);
             sizes.push_back(rinfo.size);
             data_offsets.push_back(rinfo.data_offset);
         }
 
-        ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
     }
 
     const uint8_t * read(size_t size) override {
@@ -4241,13 +4250,13 @@ public:
         memcpy(dst, read(size), size);
     }
 
-    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
 
         // save for later during destruction
-        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, packed_row});
 
         ptr += size;
         size_read += size;
@@ -4273,6 +4282,7 @@ private:
         size_t data_offset;
         size_t size;
         size_t offset;
+        size_t packed_row;
     };
     std::vector<read_info> rinfos;
 };
@@ -4286,9 +4296,9 @@ public:
         size_written += size;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
         temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+        get_tensor_data(tensor, temp_buffer.data(), offset, size, packed_row);
         write(temp_buffer.data(), temp_buffer.size());
     }
 
@@ -4435,9 +4445,10 @@ public:
         buf_size -= size;
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        // save the write for later during destruction; ggml_view_1d() needs a mutable tensor
-        winfos.push_back({const_cast<ggml_tensor *>(tensor), ptr, size, offset});
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
+        // Device snapshots belong to this context; copy its native rows, including the zero padding.
+        const size_t native_size = packed_row ? size / packed_row * tensor->nb[1] : size;
+        winfos.push_back({tensor, ptr, native_size, offset});
     }
 
     size_t n_bytes() override {
@@ -4619,9 +4630,9 @@ public:
         memcpy(dst, read(size), size);
     }
 
-    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        // save for later during destruction
-        rinfos.push_back({tensor, ptr, size, offset});
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
+        const size_t native_size = packed_row ? size / packed_row * tensor->nb[1] : size;
+        rinfos.push_back({tensor, ptr, native_size, offset});
     }
 
     void discard() override {

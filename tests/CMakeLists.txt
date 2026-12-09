@@ -313,6 +313,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # (llama_model_saver, llama_model::get_tensor, llama_context::get_sched), which llama.dll does not export
     target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_INTERNALS)
     llama_test(test-llama-archs NAME test-mtp-shared-cpu ARGS --mtp-shared-cpu)
+    llama_test(test-llama-archs NAME test-idx-row-pad ARGS --idx-row-pad)
     if (GGML_CUDA)
         llama_test(test-llama-archs NAME test-mtp-shared ARGS --mtp-shared)
     endif()

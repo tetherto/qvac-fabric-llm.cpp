@@ -2,6 +2,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <numeric>
@@ -38,10 +39,10 @@ public:
         data.insert(data.end(), bytes, bytes + size);
     }
 
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row) override {
         const size_t start = data.size();
         data.resize(start + size);
-        ggml_backend_tensor_get(tensor, data.data() + start, offset, size);
+        get_tensor_data(tensor, data.data() + start, offset, size, packed_row);
     }
 
     size_t n_bytes() override {
@@ -102,7 +103,7 @@ static std::unique_ptr<llama_model> make_test_model(enum llama_rope_type rope_ty
     return model;
 }
 
-static llama_kv_cache make_test_cache(const llama_model & model, ggml_type type_k) {
+static llama_kv_cache make_test_cache(const llama_model & model, ggml_type type_k, uint32_t k_pad = 0) {
     return llama_kv_cache(
             model,
             model.no_alloc(),
@@ -119,7 +120,7 @@ static llama_kv_cache make_test_cache(const llama_model & model, ggml_type type_
             /* mem_other = */ nullptr,
             /* filter    = */ {},
             /* reuse     = */ {},
-            /* share     = */ {});
+            /* share     = */ {}, "", false, 0, k_pad);
 }
 
 static llama_ubatch make_image_grid_ubatch() {
@@ -236,6 +237,42 @@ static void test_sequence_state_roundtrip_preserves_mrope_ext() {
     GGML_ASSERT(resaved == saved);
 }
 
+static void test_pitched_sequence_restore() {
+    auto model = make_test_model(LLAMA_ROPE_TYPE_IMROPE, false);
+    auto dense = make_test_cache(*model, GGML_TYPE_F16);
+    auto padded = make_test_cache(*model, GGML_TYPE_F16, 32);
+    dense.apply_ubatch(make_slot_info(), make_image_grid_ubatch());
+    auto * src = dense.get_k_storage(TEST_LAYER);
+    auto * dst = padded.get_k_storage(TEST_LAYER);
+    constexpr uint8_t key = 0x15, poison = 0xff;
+    ggml_backend_tensor_memset(src, key, 0, ggml_nbytes(src));
+    ggml_backend_tensor_memset(dst, poison, 0, ggml_nbytes(dst));
+
+    const auto saved = write_sequence_state(dense);
+    vector_reader reader(saved);
+    llama_kv_cache::slot_info_vec_t slots = { make_slot_info() };
+    slots[0].idxs[0] = { 0, 2, 3 }; // two runs, ending at the storage boundary
+    padded.state_read_sinfo(reader, TEST_SEQ_ID, 0, nullptr, &slots);
+    GGML_ASSERT(write_sequence_state(padded) == saved);
+
+    std::vector<uint8_t> expected(ggml_nbytes(dst), poison), actual(expected.size());
+    for (auto cell : slots[0].idxs[0]) {
+        auto row = expected.begin() + cell*dst->nb[1];
+        std::fill_n(row, src->nb[1], key);
+        std::fill(row + src->nb[1], row + dst->nb[1], 0);
+    }
+    ggml_backend_tensor_get(dst, actual.data(), 0, actual.size());
+    GGML_ASSERT(actual == expected);
+
+    ggml_backend_tensor_memset(dst, poison, 0, ggml_nbytes(dst));
+    padded.state_clear(TEST_SEQ_ID);
+    for (auto cell : slots[0].idxs[0]) {
+        std::fill_n(expected.begin() + cell*dst->nb[1], dst->nb[1], 0);
+    }
+    ggml_backend_tensor_get(dst, actual.data(), 0, actual.size());
+    GGML_ASSERT(actual == expected);
+}
+
 // upstream (ggml-org/llama.cpp#28392): FP8 KV cache support checks and shared K/V cache scales
 static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams = {};
@@ -345,6 +382,7 @@ int main() {
     test_mrope_k_shift_input_layout();
     test_quantized_k_shift_width_pads_to_block();
     test_sequence_state_roundtrip_preserves_mrope_ext();
+    test_pitched_sequence_restore();
     test_fp8_cache_support();
 
     llama_backend_free();

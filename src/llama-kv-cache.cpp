@@ -89,7 +89,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-                 uint32_t   n_stream_k_extra) :
+                 uint32_t   n_stream_k_extra,
+                 uint32_t   k_pad) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -307,7 +308,7 @@ llama_kv_cache::llama_kv_cache(
         resolve_tq_type(type_k, "k", hparams.n_embd_head_k(il), n_embd_k_gqa);
         resolve_tq_type(type_v, "v", hparams.n_embd_head_v(il), n_embd_v_gqa);
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream + n_stream_k_extra) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, int64_t(n_embd_k_gqa) + k_pad, kv_size, n_stream + n_stream_k_extra) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
@@ -317,7 +318,7 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, k->ne[0], kv_size, k->nb[1], s*k->nb[2]) : nullptr);
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
@@ -1581,19 +1582,14 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
-    const uint64_t n_embd_k_gqa = k->ne[0];
-
-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    assert(k->ne[0] >= hparams.n_embd_k_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
-            ggml_row_size(k->type, n_embd_k_gqa),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            k->nb[1], k->nb[2], k->nb[2]*sinfo.s0);
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1673,10 +1669,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     const int64_t n_stream = k->ne[2];
 
-    if (n_stream > 1) {
+    if (n_embd_gqa != k->ne[0]) {
+        GGML_ASSERT(n_embd_gqa == hparams.n_embd_k_gqa(il) && n_embd_gqa < k->ne[0]);
+        k = ggml_view_2d(ctx, k, n_embd_gqa, k->ne[1]*n_stream, k->nb[1], 0);
+    } else if (n_stream > 1) {
         const int64_t kv_size = get_size();
 
-        assert(n_embd_gqa == k->ne[0]);
         assert(kv_size    == k->ne[1]);
 
         // merge the buffer across all streams because the idxs are global
@@ -2325,7 +2323,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     const int64_t n_head_kv     = hparams.n_head_kv(il);
     const int64_t n_embd_k_gqa  = hparams.n_embd_k_gqa(il);
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
-    const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
+    const int64_t n_cells       = k->ne[1]*n_stream;
 
     if (!ggml_is_quantized(k->type) && k->type != GGML_TYPE_F8_E4M3 && !rot && !rp.k_norm) {
         // we rotate only the n_rot dimensions
@@ -2333,7 +2331,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
             ggml_view_3d(ctx, k,
                 rp.n_rot, n_head_kv, n_cells,
                 ggml_row_size(k->type, n_embd_head_k),
-                ggml_row_size(k->type, n_embd_k_gqa),
+                k->nb[1],
                 ggml_row_size(k->type, rp.n_offs));
 
         if (is_mrope_shift) {
@@ -2348,6 +2346,9 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     }
 
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
+    if (k->ne[0] != n_embd_k_gqa || k->ne[2] != n_stream) {
+        k = ggml_view_2d(ctx, k, n_embd_k_gqa, n_cells, k->nb[1], 0);
+    }
     ggml_tensor * tmp = ggml_reshape_3d(ctx, ggml_cast(ctx, k, GGML_TYPE_F32), n_embd_head_k, n_head_kv, n_cells);
 
     // rotate back
@@ -2684,12 +2685,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         // Write row size of key
         const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
+        const size_t packed_row = k_size_row == k->nb[1] ? 0 : k_size_row;
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            io.write_tensor(k, range.first * k->nb[1], buf_size, packed_row);
         }
     }
 
@@ -3017,9 +3019,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
         }
+        const size_t packed_row = k_size_row == k->nb[1] ? 0 : k_size_row;
 
         for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            io.read_tensor(k, r.from * k->nb[1], (size_t) (r.to - r.from) * k_size_row, packed_row);
         }
     }
 
@@ -3155,13 +3158,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     const bool is_contiguous = sinfo.is_contiguous();
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = k->nb[1];
 
         if (is_contiguous) {
             llama_clear_tensor_data(k, sinfo.head() * k_size_row, cell_count * k_size_row);

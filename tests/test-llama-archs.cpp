@@ -16,8 +16,8 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 #include "../src/llama-model.h"
-#ifdef LLAMA_TEST_VK_QWEN4_ORDER
 #include "../src/llama-memory-hybrid-idx.h"
+#ifdef LLAMA_TEST_VK_QWEN4_ORDER
 int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
 int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, const char * module);
 int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module);
@@ -228,6 +228,9 @@ static void usage(char ** argv) {
     LOG("  --glm5-invalid-metadata  Run only the GLM5 invalid-metadata rejection test\n");
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
+#ifdef LLAMA_TEST_INTERNALS
+    LOG("  --idx-row-pad            Check indexer row pitch and session compatibility (CPU only)\n");
+#endif
     LOG("  --qsa-indexer-skip       Run only the QSA indexer skip and budget crossing test (CPU only)\n");
     LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
@@ -1839,6 +1842,138 @@ static int test_qsa_output_rows(size_t seed, float stdev) {
     printf("QSA output rows test passed\n");
     return 0;
 }
+
+#ifdef LLAMA_TEST_INTERNALS
+static bool idx_has_pitch(llama_context * ctx, uint32_t streams, size_t bytes) {
+    const auto * mem = static_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+    const auto * idx = mem->get_mem_idx();
+    GGML_ASSERT(idx && mem->get_kpool() == 4 && idx->get_n_stream() == streams);
+    const auto layers = idx->get_layer_ids();
+    GGML_ASSERT(!layers.empty());
+    for (uint32_t il : layers) {
+        const auto * k = idx->get_k_storage(il);
+        if (k->nb[1] != bytes) {
+            printf("stream count %u, indexer layer %u: expected pitch %zu B, got %zu B\n", streams, il, bytes, k->nb[1]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int test_idx_row_pad() {
+    constexpr llama_pos prefix = 16; // four real pools compete for two slots
+    constexpr size_t seed = 1234;
+    constexpr float stdev = 0.1f;
+    init_normal_pool(seed, stdev);
+    auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, false);
+    kv_writer(LLM_ARCH_QWEN4EXP, meta.get()).add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, 8u);
+    auto model = get_model(meta.get(), nullptr, seed, stdev, {});
+    const uint32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    qsa_indexer_nodes nodes;
+
+    auto context = [&](llama_model * m, uint32_t streams, bool pad) {
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 256*streams;
+        cp.n_seq_max = streams;
+        cp.kv_unified = false;
+        cp.n_batch = cp.n_ubatch = 32;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.type_k = GGML_TYPE_F16;
+        cp.cb_eval = observe_qsa_indexer;
+        cp.cb_eval_user_data = &nodes;
+        set_env_var("LLAMA_IDX_ROW_PAD", pad ? nullptr : "0");
+        llama_context_ptr ctx(llama_init_from_model(m, cp));
+        GGML_ASSERT(ctx);
+        return ctx;
+    };
+    auto decode = [&](llama_context * ctx, llama_pos begin, llama_pos end, uint32_t streams, llama_seq_id first_seq = 0) {
+        common_batch batch(ctx);
+        for (uint32_t s = 0; s < streams; ++s) {
+            for (llama_pos p = begin; p < end; ++p) {
+                batch.add(1 + 32*s + p, p, first_seq + s, true);
+            }
+        }
+        nodes = {};
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        GGML_ASSERT(nodes.score && nodes.top_k);
+    };
+    auto save = [](llama_context * ctx) {
+        std::vector<uint8_t> bytes(llama_state_get_size(ctx));
+        GGML_ASSERT(!bytes.empty() && llama_state_get_data(ctx, bytes.data(), bytes.size()) == bytes.size());
+        return bytes;
+    };
+    auto same_logits = [&](llama_context * a, llama_context * b, uint32_t rows) {
+        for (uint32_t i = 0; i < rows; ++i) {
+            const float * x = llama_get_logits_ith(a, i);
+            const float * y = llama_get_logits_ith(b, i);
+            GGML_ASSERT(x && y && finite_abs_peak(y, vocab) > 0);
+            if (std::memcmp(x, y, vocab*sizeof(float)) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    bool ok = true;
+    auto check = [&](const char * name, bool pass) {
+        printf("%s: %s\n", name, pass ? "PASS" : "FAIL");
+        ok &= pass;
+    };
+
+    for (const uint32_t streams : { 1u, 2u }) {
+        auto off = context(model.get(), streams, false);
+        auto on  = context(model.get(), streams, true);
+        const bool pitch_off = idx_has_pitch(off.get(), streams, 512);
+        const bool pitch_on  = idx_has_pitch(on.get(),  streams, 576);
+        decode(off.get(), 0, prefix, streams);
+        decode(on.get(),  0, prefix, streams);
+        const auto bytes_off = save(off.get());
+        const auto bytes_on  = save(on.get());
+        printf("%u stream(s), full state: pad off %zu B, pad on %zu B\n", streams, bytes_off.size(), bytes_on.size());
+        decode(off.get(), prefix, prefix + 1, streams);
+        decode(on.get(),  prefix, prefix + 1, streams);
+        const bool layouts_match = bytes_off == bytes_on && same_logits(off.get(), on.get(), streams);
+
+        auto restore = [&](const std::vector<uint8_t> & bytes, bool pad) {
+            auto ctx = context(model.get(), streams, pad);
+            GGML_ASSERT(llama_state_set_data(ctx.get(), bytes.data(), bytes.size()) == bytes.size());
+            decode(ctx.get(), prefix, prefix + 1, streams);
+            return ctx;
+        };
+        auto restored = restore(bytes_on, true);
+        const bool restored_pitch = idx_has_pitch(restored.get(), streams, 576);
+        const bool roundtrip = pitch_on && restored_pitch && same_logits(restored.get(), on.get(), streams);
+        if (streams == 1) {
+            check("(a) padded round trip", roundtrip);
+            auto off_to_on = restore(bytes_off, true);
+            auto on_to_off = restore(bytes_on, false);
+            check("(b) both cross-format directions", pitch_off && pitch_on && layouts_match &&
+                    idx_has_pitch(off_to_on.get(), streams, 576) && idx_has_pitch(on_to_off.get(), streams, 512) &&
+                    same_logits(off_to_on.get(), off.get(), streams) && same_logits(on_to_off.get(), on.get(), streams));
+        } else {
+            check("(d) padded two-stream round trip", roundtrip && layouts_match);
+            auto mem = llama_get_memory(restored.get());
+            GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            GGML_ASSERT(llama_memory_seq_token_count(mem, 1) == prefix + 1);
+            GGML_ASSERT(llama_memory_seq_rm(mem, 1, 2, 4));
+            GGML_ASSERT(llama_memory_seq_token_count(mem, 1) == prefix - 1);
+            GGML_ASSERT(llama_memory_seq_token_count(mem, 0) == prefix + 1);
+            // The oracle never restored or copied: apply the same interior removal to its original sequence.
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(off.get()), 0, 2, 4));
+            decode(off.get(),      prefix + 1, prefix + 2, 1, 0);
+            decode(restored.get(), prefix + 1, prefix + 2, 1, 1);
+            check("(c) copied and shortened restored sequence", pitch_off && restored_pitch && same_logits(restored.get(), off.get(), 1));
+        }
+    }
+    auto glm_meta = get_gguf_ctx(LLM_ARCH_GLM5_NEXT, true);
+    auto glm = get_model(glm_meta.get(), nullptr, seed, stdev, {});
+    auto glm_ctx = context(glm.get(), 1, true);
+    check("(e) smallest pad and GLM5 exclusion", llama_idx_row_pad(512, 4, 2) == 32 &&
+            llama_idx_row_pad(576, 4, 2) == 0 && llama_idx_row_pad(512, 1, 2) == 0 &&
+            llama_idx_row_pad(512, 2, 2) == 64 && idx_has_pitch(glm_ctx.get(), 1, 768));
+    return ok ? 0 : 1;
+}
+#endif
 
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
@@ -4609,6 +4744,13 @@ int main(int argc, char ** argv) {
     }
 #endif
     llama_backend_init();
+
+#ifdef LLAMA_TEST_INTERNALS
+    if (argc == 2 && strcmp(argv[1], "--idx-row-pad") == 0) {
+        common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+        return test_idx_row_pad();
+    }
+#endif
 
     if (argc == 2 && (strcmp(argv[1], "--mtp-shared") == 0 || strcmp(argv[1], "--mtp-shared-cpu") == 0)) {
 #ifdef LLAMA_TEST_INTERNALS
