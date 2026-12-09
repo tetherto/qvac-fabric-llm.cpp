@@ -75,8 +75,8 @@ kernel void kernel_ssm_conv_f32_f32_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
-// ggml_ssm_conv_tree: token i2 reads the columns win[0 .. nc-2, i2] of its channel's row of src0 for taps 0 .. nc-2
-// and its own column n_hist + i2 (n_hist = ne00 - ne1) for the last tap. one sequence
+// ggml_ssm_conv_tree: token i2 of sequence i3 reads the columns win[0 .. nc-2, i2, i3] of its channel's row of src0 for
+// taps 0 .. nc-2 and its own column n_hist + i2 (n_hist = ne00 - ne1) for the last tap
 kernel void kernel_ssm_conv_tree_f32(
         constant ggml_metal_kargs_ssm_conv & args,
         device const  void * src0,
@@ -88,6 +88,7 @@ kernel void kernel_ssm_conv_tree_f32(
         uint3   ntg[[threads_per_threadgroup]]) {
     const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
     const int64_t i2 = tgpig.y;
+    const int64_t i3 = tgpig.z;
 
     if (ir >= args.ne01) {
         return;
@@ -95,9 +96,9 @@ kernel void kernel_ssm_conv_tree_f32(
 
     const int nc = FC_ssm_conv_nc;
 
-    device const float * s = (device const float *) ((device const char *) src0 + ir*args.nb01);
+    device const float * s = (device const float *) ((device const char *) src0 + ir*args.nb01 + i3*args.nb02);
     device const float * c = (device const float *) ((device const char *) src1 + ir*args.nb11);
-    device const int32_t * w = win + i2*(nc - 1);
+    device const int32_t * w = win + (i3*args.ne1 + i2)*(nc - 1);
 
     float sumf = 0.0f;
     for (int l = 0; l < nc - 1; ++l) {
@@ -105,7 +106,7 @@ kernel void kernel_ssm_conv_tree_f32(
     }
     sumf += s[args.ne00 - args.ne1 + i2] * c[nc - 1];
 
-    dst[(ir*args.nb0 + i2*args.nb1)/sizeof(float)] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+    dst[(ir*args.nb0 + i2*args.nb1 + i3*args.nb2)/sizeof(float)] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
 // one decode step of a depthwise conv with d_conv = 4 (CONCAT + SSM_CONV + SILU + the conv state CPY): the window is

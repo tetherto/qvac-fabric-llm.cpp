@@ -6694,17 +6694,17 @@ struct ggml_tensor * ggml_ssm_conv_tree(
     GGML_ASSERT(ggml_is_3d(sx));
     GGML_ASSERT(ggml_is_matrix(c));
     GGML_ASSERT(win->type == GGML_TYPE_I32);
-    GGML_ASSERT(sx->ne[2] == 1);
 
     const int64_t d_conv  = c->ne[0];
     const int64_t d_inner = c->ne[1];
-    const int64_t n_t     = win->ne[1];
+    const int64_t n_t     = win->ne[1]; // tokens per sequence
+    const int64_t n_s     = sx->ne[2];
 
     GGML_ASSERT(sx->ne[1] == d_inner);
     GGML_ASSERT(sx->ne[0] >= d_conv - 1 + n_t);
-    GGML_ASSERT(win->ne[0] == d_conv - 1 && ggml_is_contiguous(win));
+    GGML_ASSERT(win->ne[0] == d_conv - 1 && win->ne[2] == n_s && win->ne[3] == 1 && ggml_is_contiguous(win));
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, 1);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
 
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;

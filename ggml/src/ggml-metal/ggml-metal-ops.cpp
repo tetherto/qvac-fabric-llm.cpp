@@ -3403,8 +3403,8 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
     const bool use_batched = (ne1 > 16);
 
     if (op->src[2]) {
-        // tree windows (ggml_ssm_conv_tree)
-        GGML_ASSERT(op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2]) && ne02 == 1);
+        // tree windows (ggml_ssm_conv_tree), a tree per sequence
+        GGML_ASSERT(op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2]) && op->src[2]->ne[2] == ne02);
 
         auto pipeline = ggml_metal_library_get_pipeline_ssm_conv(lib, op, (int32_t) ne10, use_silu);
 
@@ -3416,7 +3416,7 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[2]), 4);
 
         const int nth = 32;
-        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nth - 1) / nth, ne1, 1, nth, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nth - 1) / nth, ne1, ne02, nth, 1, 1);
     } else if (use_batched) {
         // Determine the smallest power of 2 that's >= ne1, but <= 256
         int BATCH_SIZE;

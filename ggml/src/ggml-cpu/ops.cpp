@@ -11527,7 +11527,7 @@ static void ggml_compute_forward_ssm_conv_f32(
             const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
             float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
-            const int32_t * w = win ? (const int32_t *) ((const char *) win->data + i2*win->nb[1]) : nullptr;
+            const int32_t * w = win ? (const int32_t *) ((const char *) win->data + i2*win->nb[1] + i3*win->nb[2]) : nullptr;
 
             // TODO: transpose the output for smaller strides for big batches?
             // d_inner
