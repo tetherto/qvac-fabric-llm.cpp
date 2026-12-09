@@ -1059,6 +1059,8 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
         {"id_slot",          id_slot},
         {"tokens_predicted", n_decoded},
         {"tokens_evaluated", n_prompt_tokens},
+        {"prompt_tokens_cached", n_prompt_tokens_cache},
+        {"tokens_cached", n_tokens_cached},
     };
     // populate the timings object when needed (usually for the last response or with timings_per_token enabled)
     if (stats.is_set()) {

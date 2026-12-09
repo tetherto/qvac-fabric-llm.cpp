@@ -404,7 +404,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    bool preloaded_media = false);
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(
@@ -438,6 +439,12 @@ json format_response_rerank(
 
 // shared between server_slot and server_task_result_*
 struct server_slot_stats {
+    double qvac_prompt_ms = 0;
+    double qvac_decode_ms = 0;
+    double qvac_vision_encode_ms = 0;
+    int64_t qvac_vision_encode_tiles = 0;
+    uint64_t qvac_concurrency_weight = 0;
+    uint64_t qvac_token_weight = 0;
     uint64_t n_prompt_cached    = 0;
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;

@@ -75,9 +75,10 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    std::vector<uint8_t> qvac_spec;
 
     size_t size() const {
-        size_t res = data.size();
+        size_t res = data.size() + qvac_spec.size();
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();

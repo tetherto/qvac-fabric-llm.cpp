@@ -12,6 +12,8 @@
 #include "server-common.h"
 #include "mtmd-helper.h"
 
+struct server_prompt_cache_state;
+
 
 enum server_task_type {
     SERVER_TASK_TYPE_COMPLETION,
@@ -32,6 +34,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_QVAC_CACHE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -75,6 +78,8 @@ struct server_control_response {
 };
 
 struct task_params {
+    bool qvac_contract = false;
+    bool qvac_restored_conversation = false;
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
@@ -200,6 +205,9 @@ struct server_task {
         std::string filepath;
     };
     slot_action slot_action;
+    // Embedded cache snapshots are transferred only on the context owner thread.
+    bool qvac_restore = false;
+    std::shared_ptr<const server_prompt_cache_state> qvac_state;
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
@@ -487,6 +495,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     int32_t n_decoded;
     int32_t n_prompt_tokens;
     int32_t n_prompt_tokens_cache;
+    int32_t n_tokens_cached = 0;
 
     bool post_sampling_probs;
     bool is_progress = false;
@@ -683,6 +692,11 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+struct server_task_result_qvac_cache : server_task_result {
+    std::shared_ptr<const server_prompt_cache_state> state;
+    json to_json() override { return {{"success", true}}; }
 };
 
 // used exclusively by router mode

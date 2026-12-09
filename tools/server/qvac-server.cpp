@@ -1,7 +1,34 @@
 #include "qvac-server.h"
-#include "server-context.h"
-#include "common.h"
 
+#include "arg.h"
+#include "common.h"
+#include "fit.h"
+#include "gguf.h"
+#include "qvac-compat/model-interface/LlamaFinetuner.hpp"
+#include "qvac-compat/model-interface/LoadFitNormalization.hpp"
+#include "qvac-compat/model-interface/qvac-training-host.h"
+#include "server-context.h"
+#include "server-slot-sched.h"
+#include "speculative.h"
+
+#include <sys/stat.h>
+
+#include <charconv>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <shared_mutex>
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <io.h>
+#    include <windows.h>
+#else
+#    include <fcntl.h>
+#    include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -10,25 +37,45 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
-struct qvac_fabric_server {
-    common_params params;
-    server_context context;
-    std::unique_ptr<server_routes> routes;
-    std::thread worker;
-    std::mutex mutex;
-    std::map<uint64_t, std::shared_ptr<std::atomic<bool>>> jobs;
-    int backend_device = 0;
+struct qvac_service_slot {
+    bool        busy      = false;
+    bool        dirty     = false;
+    bool        ephemeral = false;
+    std::string key;
+};
 
-    ~qvac_fabric_server() {
-        context.terminate();
-        if (worker.joinable()) worker.join();
-    }
+struct qvac_fabric_server {
+    common_params                                          params;
+    std::unique_ptr<server_context>                        context = std::make_unique<server_context>();
+    std::shared_mutex                                      engine_mutex;
+    json                                                   configuration;
+    LlamaFinetuner *                                       active_training = nullptr;
+    uint64_t                                               training_id     = 0;
+    std::unique_ptr<server_routes>                         routes;
+    std::thread                                            worker;
+    std::mutex                                             mutex;
+    std::map<uint64_t, std::shared_ptr<std::atomic<bool>>> jobs;
+    std::map<uint64_t, bool>                               pause_options;
+    int                                                    backend_device   = 0;
+    uint64_t                                               max_image_pixels = 50000000;
+    std::mutex                                             cache_mutex;
+    std::condition_variable                                cache_ready;
+    std::vector<qvac_service_slot>                         slots;
+    std::set<std::string>                                  saved_keys;
+    bool                                                   share_cache = true;
+
+    ~qvac_fabric_server();
 };
 
 namespace {
+std::filesystem::path utf8_path(const std::string & path) {
+    return std::filesystem::path(std::u8string(path.begin(), path.end()));
+}
+
 void set_error(char * error, size_t size, const char * message) {
     if (error && size) {
         const size_t n = std::min(size - 1, std::strlen(message));
@@ -37,16 +84,29 @@ void set_error(char * error, size_t size, const char * message) {
     }
 }
 
-template<typename F> int guarded(char * error, size_t size, F && fn) noexcept {
+template <typename F> int guarded(char * error, size_t size, F && fn) noexcept {
     set_error(error, size, "");
-    try { fn(); return 0; }
-    catch (const std::exception & e) { set_error(error, size, e.what()); }
-    catch (...) { set_error(error, size, "unknown Fabric server error"); }
+    try {
+        fn();
+        return 0;
+    } catch (const std::invalid_argument & e) {
+        set_error(error, size, e.what());
+        return -2;
+    } catch (const common_json_error & e) {
+        set_error(error, size, e.what());
+        return -2;
+    } catch (const std::exception & e) {
+        set_error(error, size, e.what());
+    } catch (...) {
+        set_error(error, size, "unknown Fabric server error");
+    }
     return -1;
 }
 
 json parse(const char * input, size_t size) {
-    if (!input) throw std::invalid_argument("null JSON input");
+    if (!input) {
+        throw std::invalid_argument("null JSON input");
+    }
     return json::parse(std::string(input, size));
 }
 
@@ -55,235 +115,1513 @@ std::string scalar(const json & value) {
 }
 
 int integer(const std::string & value, int low, int high) {
-    size_t end = 0;
-    const int n = std::stoi(value, &end);
-    if (end != value.size() || n < low || n > high) throw std::invalid_argument("integer out of range: " + value);
-    return n;
-}
-
-float number(const std::string & value) {
-    size_t end = 0;
-    const float n = std::stof(value, &end);
-    if (end != value.size() || !std::isfinite(n)) throw std::invalid_argument("invalid number: " + value);
+    size_t    end = 0;
+    const int n   = std::stoi(value, &end);
+    if (end != value.size() || n < low || n > high) {
+        throw std::invalid_argument("integer out of range: " + value);
+    }
     return n;
 }
 
 void configure(qvac_fabric_server & server, const json & config) {
-    auto & p = server.params;
-    p.model.path = config.at("path").get<std::string>();
-    if (p.model.path.empty()) throw std::invalid_argument("model path is empty");
-    if (config.contains("projectionPath") && scalar(config.at("projectionPath")) != "") {
-        throw std::invalid_argument("server PoC: multimodal inference is not implemented");
+    const auto path = config.at("path").get<std::string>();
+    if (path.empty() || !std::filesystem::is_regular_file(utf8_path(path))) {
+        throw std::invalid_argument("model path is not a regular file");
     }
-    p.n_ctx = 4096;
-    p.n_predict = 128;
-    p.fit_params = false;
-    p.reasoning_format = COMMON_REASONING_FORMAT_NONE;
-    p.sleep_idle_seconds = -1;
-    const json options = config.at("config");
-    if (!options.is_object()) throw std::invalid_argument("config must be an object");
+    const auto options = config.at("config");
+    if (!options.is_object()) {
+        throw std::invalid_argument("config must be an object");
+    }
+    load_fit_normalization::ConfigMap  policy;
+    std::map<std::string, std::string> special;
     for (const auto & item : options.items()) {
-        std::string key = item.key();
+        auto key = item.key();
         std::replace(key.begin(), key.end(), '_', '-');
-        const std::string value = scalar(item.value());
-        if (key == "ctx-size") p.n_ctx = integer(value, 1, INT32_MAX);
-        else if (key == "predict") p.n_predict = integer(value, -1, INT32_MAX);
-        else if (key == "parallel") p.n_parallel = integer(value, 1, 256);
-        else if (key == "batch-size") p.n_batch = integer(value, 1, INT32_MAX);
-        else if (key == "ubatch-size") p.n_ubatch = integer(value, 1, INT32_MAX);
-        else if (key == "threads") p.cpuparams.n_threads = integer(value, 1, 1024);
-        else if (key == "threads-batch") p.cpuparams_batch.n_threads = integer(value, 1, 1024);
-        else if (key == "gpu-layers") p.n_gpu_layers = integer(value, -2, INT32_MAX);
-        else if (key == "temp") p.sampling.temp = number(value);
-        else if (key == "top-p") p.sampling.top_p = number(value);
-        else if (key == "top-k") p.sampling.top_k = integer(value, 0, INT32_MAX);
-        else if (key == "seed") p.sampling.seed = static_cast<uint32_t>(integer(value, 0, INT32_MAX));
-        else if (key == "verbosity") p.verbosity = integer(value, 0, 5);
-        else if (key == "device") {
-            if (value == "cpu") { p.devices = { nullptr }; p.n_gpu_layers = 0; }
-            else if (value != "gpu" && value != "auto") throw std::invalid_argument("server PoC: unsupported device");
-        } else if (key == "backend" && value == "auto") {
-        } else if (key == "chat-template") p.chat_template = value;
-        else throw std::invalid_argument("server PoC: unsupported load option: " + item.key());
+        if (key == "kv-unified") {
+            throw std::invalid_argument("invalid argument: --kv-unified");
+        }
+        const auto value = scalar(item.value());
+        if (key == "image-max-megapixels" || key == "cache-share-across-keys" || key == "verbosity" ||
+            key.rfind("spec-", 0) == 0) {
+            if (!special.emplace(key, value).second) {
+                throw std::invalid_argument("duplicate option aliases: " + key);
+            }
+        } else {
+            policy.emplace(item.key(), value);
+        }
     }
-    if (p.n_ctx < p.n_parallel) throw std::invalid_argument("ctx_size must provide at least one token per slot");
-    if (p.devices.size() == 1 && p.devices[0] == nullptr) p.n_gpu_layers = 0;
+    if (special.count("image-max-megapixels")) {
+        const auto & value  = special.at("image-max-megapixels");
+        uint64_t     pixels = 0;
+        const auto   parsed = std::from_chars(value.data(), value.data() + value.size(), pixels);
+        if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || !pixels ||
+            pixels > UINT64_MAX / 1000000) {
+            throw std::invalid_argument("image-max-megapixels must be a positive integer");
+        }
+        server.max_image_pixels = pixels * 1000000;
+    }
+    if (special.count("cache-share-across-keys")) {
+        const auto & value = special.at("cache-share-across-keys");
+        if (!common_arg_utils::is_truthy(value) && !common_arg_utils::is_falsey(value)) {
+            throw std::invalid_argument("invalid cache-share-across-keys");
+        }
+        server.share_cache = common_arg_utils::is_truthy(value);
+    }
+    policy.try_emplace("device", "auto");
+    policy.try_emplace("parallel", "1");
+    ModelMetaData metadata;
+    metadata.parse(path, "llm-llamacpp");
+    auto normalized = load_fit_normalization::normalizeLoadForFit(
+        path, std::move(policy), metadata, {},
+        load_fit_normalization::productionDependencies([](ggml_log_level level, const char * text, void *) {
+            common_log_add(common_log_main(), level, "%s", text);
+        }));
+    server.params         = std::move(normalized.params);
+    server.backend_device = int(normalized.runtimeBackendDevice);
+    auto & p              = server.params;
+    p.reasoning_format    = COMMON_REASONING_FORMAT_NONE;
+    p.sleep_idle_seconds  = -1;
+    p.ctx_shift           = false;
+    if (p.kv_unified && p.n_ctx > 0) {
+        p.kv_unified_per_slot = p.n_ctx / p.n_parallel;
+    }
+    p.mmproj.path = config.value("projectionPath", p.mmproj.path);
+    if (special.count("verbosity")) {
+        p.verbosity = integer(special.at("verbosity"), 0, 5);
+    }
+    const auto spec_type  = special.count("spec-type") ? special.at("spec-type") : "none";
+    const auto draft_path = special.count("spec-draft-model") ? special.at("spec-draft-model") : std::string();
+    if (!draft_path.empty()) {
+        const auto file = utf8_path(draft_path);
+        if (!file.is_absolute() || draft_path.rfind("//", 0) == 0 || draft_path.rfind("\\\\", 0) == 0) {
+            throw std::invalid_argument("spec-draft-model must be an absolute local path");
+        }
+        if (!std::filesystem::is_regular_file(file)) {
+            throw std::invalid_argument("spec-draft-model is not a regular file");
+        }
+    }
+    auto & spec = p.speculative;
+    if (spec_type == "none") {
+        if (!draft_path.empty() || special.count("spec-draft-n-max") || special.count("spec-draft-n-min") ||
+            special.count("spec-draft-p-min")) {
+            throw std::invalid_argument("spec-draft-* requires spec-type");
+        }
+    } else {
+        common_speculative_type type;
+        if (spec_type == "auto") {
+            if (draft_path.empty()) {
+                throw std::invalid_argument("spec-type auto requires spec-draft-model");
+            }
+            const auto types = common_speculative_types_from_gguf(draft_path);
+            if (types.empty() || types.front() == COMMON_SPECULATIVE_TYPE_NONE) {
+                throw std::invalid_argument("detected no speculative type from " + draft_path);
+            }
+            type = types.front();
+        } else if (spec_type == "draft-mtp") {
+            type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        } else if (spec_type == "draft-dflash") {
+            type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+        } else if (spec_type == "draft-dspark") {
+            type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        } else {
+            throw std::invalid_argument("unsupported spec-type: " + spec_type);
+        }
+        if (type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP && draft_path.empty()) {
+            throw std::invalid_argument("spec-type requires spec-draft-model");
+        }
+        spec.types = { type };
+        if (!draft_path.empty()) {
+            spec.draft.mparams.path = draft_path;
+            spec.draft.n_gpu_layers = p.n_gpu_layers;
+            spec.draft.devices      = p.devices;
+        }
+        if (special.count("spec-draft-n-max")) {
+            spec.draft.n_max          = integer(special.at("spec-draft-n-max"), 1, 64);
+            spec.draft.n_max_explicit = true;
+        }
+        common_speculative_set_default_n_max(spec);
+        if (special.count("spec-draft-n-min")) {
+            spec.draft.n_min = integer(special.at("spec-draft-n-min"), 0, 64);
+        }
+        if (spec.draft.n_min > spec.draft.n_max) {
+            throw std::invalid_argument("spec-draft-n-min must not exceed spec-draft-n-max");
+        }
+        if (special.count("spec-draft-p-min")) {
+            const auto & value       = special.at("spec-draft-p-min");
+            char *       end         = nullptr;
+            const auto   probability = std::strtof(value.c_str(), &end);
+            if (end != value.c_str() + value.size() || !std::isfinite(probability) || probability < 0 ||
+                probability > 1) {
+                throw std::invalid_argument("invalid spec-draft-p-min");
+            }
+            spec.draft.p_min = probability;
+        }
+        const auto limit = std::min({ p.n_ubatch, p.n_batch, p.n_batch / std::max(1, p.n_parallel) }) - 1;
+        if (limit < 1) {
+            throw std::invalid_argument("speculative decoding needs room for a sampled and drafted token per sequence");
+        }
+        spec.draft.n_max = std::min(spec.draft.n_max, limit);
+        spec.draft.n_min = std::min(spec.draft.n_min, spec.draft.n_max);
+        const auto limits =
+            common_speculative_get_output_limits(p.n_batch, p.n_parallel, common_speculative_n_max(&spec));
+        p.n_outputs_max         = std::max(1, limits.total);
+        p.n_outputs_max_per_seq = std::max(1, limits.per_seq);
+        if (const auto mismatch = common_speculative_draft_mismatch(p, path); !mismatch.empty()) {
+            throw std::invalid_argument("draft model does not match the model: " + mismatch);
+        }
+    }
+    for (const auto & [key, value] : special) {
+        if (key.rfind("spec-", 0) == 0 && key != "spec-type" && key != "spec-draft-model" &&
+            key != "spec-draft-n-min" && key != "spec-draft-n-max" && key != "spec-draft-p-min") {
+            throw std::invalid_argument("unknown speculative option: " + key);
+        }
+    }
+    if (!p.mmproj.path.empty() && p.image_max_tokens <= 0) {
+        gguf_init_params init{};
+        init.no_alloc = true;
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> projector(gguf_init_from_file(p.mmproj.path.c_str(), init),
+                                                                      gguf_free);
+        if (projector) {
+            std::string type;
+            for (const auto key : { "clip.projector_type", "clip.vision.projector_type" }) {
+                const auto id = gguf_find_key(projector.get(), key);
+                if (id >= 0 && gguf_get_kv_type(projector.get(), id) == GGUF_TYPE_STRING) {
+                    type = gguf_get_val_str(projector.get(), id);
+                }
+                if (!type.empty()) {
+                    break;
+                }
+            }
+            const bool qwen = type.rfind("qwen", 0) == 0 && type.find("vl") != std::string::npos;
+            const int  cap  = qwen || type == "qwen2.5o" ? 2048 : type == "gemma4v" || type == "gemma4uv" ? 280 : 0;
+            if (cap > 0 && p.image_min_tokens < cap) {
+                p.image_max_tokens = cap;
+            }
+        }
+    }
+    if (p.n_parallel < 1 || p.n_parallel > 256 || (p.n_ctx && p.n_ctx < p.n_parallel)) {
+        throw std::invalid_argument("invalid context or parallel capacity");
+    }
     postprocess_cpu_params(p.cpuparams, nullptr);
     postprocess_cpu_params(p.cpuparams_batch, &p.cpuparams);
 }
 
-json chat_body(const json & input) {
-    if (!input.is_array() || input.size() != 1 || input.at(0).at("type").get<std::string>() != "text") {
-        throw std::invalid_argument("server PoC: expected one text input; batch and media are not implemented");
+raw_buffer read_media(const std::string & name) {
+    const auto path = utf8_path(name);
+#ifdef _WIN32
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(_wfopen(path.c_str(), L"rb"), std::fclose);
+    if (!file) {
+        throw std::invalid_argument("cannot open media: " + name);
     }
-    const json & text = input.at(0);
-    for (const char * key : {"cacheKey", "baseCacheKey"}) {
-        if (text.contains(key)) throw std::invalid_argument(std::string("server PoC: ") + key + " is not implemented");
+    struct _stat64 info{};
+    const bool     regular = _fstat64(_fileno(file.get()), &info) == 0 && (info.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::invalid_argument("cannot open media: " + name);
     }
-    if (json_value(text, "prefill", false) || json_value(text, "ephemeral", false)) {
-        throw std::invalid_argument("server PoC: prefill and persistent sessions are not implemented");
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(fdopen(fd, "rb"), std::fclose);
+    if (!file) {
+        close(fd);
+        throw std::invalid_argument("cannot open media: " + name);
     }
-    json messages = json::parse(text.at("input").get<std::string>());
-    if (!messages.is_array() || messages.empty()) throw std::invalid_argument("history must be a nonempty array");
-    for (const auto & message : messages) {
+    struct stat info{};
+    const bool  regular = fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+#endif
+    if (!regular || info.st_size <= 0 || uintmax_t(info.st_size) > std::numeric_limits<size_t>::max()) {
+        throw std::invalid_argument("media must be a nonempty regular file: " + name);
+    }
+    raw_buffer bytes(static_cast<size_t>(info.st_size));
+    if (fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size()) {
+        throw std::runtime_error("cannot read media: " + name);
+    }
+    return bytes;
+}
+
+struct prepared_request {
+    json                    body;
+    std::vector<raw_buffer> files;
+};
+
+prepared_request chat_body(const json &                     input,
+                           const qvac_fabric_server_media * media       = nullptr,
+                           size_t                           media_count = 0) {
+    if (!input.is_array()) {
+        throw std::invalid_argument("expected an array of input envelopes");
+    }
+    const json * text    = nullptr;
+    size_t       buffers = 0;
+    for (const auto & part : input) {
+        const auto type = part.at("type").get<std::string>();
+        if (type == "text" && !text) {
+            text = &part;
+        } else if (type == "media") {
+            ++buffers;
+        } else {
+            throw std::invalid_argument("expected one text envelope and media buffers");
+        }
+    }
+    if (!text || buffers != media_count || (media_count && !media)) {
+        throw std::invalid_argument("missing text or mismatched media buffers");
+    }
+    json history = json::parse(text->at("input").get<std::string>());
+    if (!history.is_array() || history.empty()) {
+        throw std::invalid_argument("history must be a nonempty array");
+    }
+    prepared_request      prepared;
+    json                  messages = json::array();
+    json                  tools    = json::array();
+    std::set<std::string> tool_names;
+    size_t                next_media    = 0;
+    json                  pending_media = json::array();
+    auto                  media_part    = [&](const json & part) {
+        raw_buffer file;
+        const auto path = json_value(part, "content", std::string());
+        if (path.empty()) {
+            if (next_media >= media_count) {
+                throw std::invalid_argument("media marker has no buffer");
+            }
+            const auto & buffer = media[next_media++];
+            if (!buffer.data || !buffer.size) {
+                throw std::invalid_argument("empty media buffer");
+            }
+            file.assign(buffer.data, buffer.data + buffer.size);
+        } else {
+            file = read_media(path);
+        }
+        prepared.files.push_back(std::move(file));
+        return json{
+            { "type", "media_marker"     },
+            { "text", get_media_marker() }
+        };
+    };
+    for (auto message : history) {
+        if (json_value(message, "type", std::string()) == "function") {
+            const auto name = message.at("name").get<std::string>();
+            if (!tool_names.insert(name).second) {
+                throw std::invalid_argument("duplicate tool: " + name);
+            }
+            message.erase("type");
+            tools.push_back({
+                { "type",     "function" },
+                { "function", message    }
+            });
+            continue;
+        }
         const auto role = message.at("role").get<std::string>();
-        if ((role != "system" && role != "user" && role != "assistant") || !message.at("content").is_string()) {
-            throw std::invalid_argument("server PoC: only system/user/assistant text messages are implemented");
+        if (role.empty()) {
+            throw std::invalid_argument("missing message role");
         }
-        for (const auto & field : message.items()) {
-            if (field.key() != "role" && field.key() != "content") throw std::invalid_argument("server PoC: unsupported message field: " + field.key());
+        if (json_value(message, "type", std::string()) == "media") {
+            if (role != "user") {
+                throw std::invalid_argument("media requires a user role");
+            }
+            pending_media.push_back(media_part(message));
+            continue;
+        }
+        if (message.contains("content") && message.at("content").is_array()) {
+            if (role != "user") {
+                throw std::invalid_argument("ordered media parts require a user role");
+            }
+            for (auto & part : message["content"]) {
+                const auto type = part.at("type").get<std::string>();
+                if (type == "media") {
+                    part = media_part(part);
+                } else if (type == "text") {
+                    part = {
+                        { "type", "text"          },
+                        { "text", part.at("text") }
+                    };
+                } else {
+                    throw std::invalid_argument("invalid content part");
+                }
+            }
+        }
+        if (message.contains("tool_calls")) {
+            for (auto & call : message["tool_calls"]) {
+                json arguments = call.value("arguments", json::object());
+                call           = {
+                    { "type", "function" },
+                    { "id", json_value(call, "id", std::string()) },
+                    { "function",
+                     { { "name", call.at("name") },
+                        { "arguments", arguments.is_string() ? arguments.get<std::string>() : arguments.dump() } } }
+                };
+            }
+        }
+        message.erase("type");
+        if (!pending_media.empty()) {
+            if (role != "user") {
+                throw std::invalid_argument("must append a user question after loading media");
+            }
+            auto content  = std::move(pending_media);
+            pending_media = json::array();
+            if (message.at("content").is_string()) {
+                content.push_back({
+                    { "type", "text"                },
+                    { "text", message.at("content") }
+                });
+            } else {
+                for (auto & part : message["content"]) {
+                    content.push_back(std::move(part));
+                }
+            }
+            message["content"] = std::move(content);
+        }
+        messages.push_back(std::move(message));
+    }
+    if (!pending_media.empty()) {
+        throw std::invalid_argument("must append a user question after loading media");
+    }
+    if (messages.empty()) {
+        throw std::invalid_argument("history must contain a message, not only tools");
+    }
+    if (next_media != media_count) {
+        throw std::invalid_argument("unused media buffers");
+    }
+    const auto last_role = messages.back().at("role").get<std::string>();
+    prepared.body        = {
+        { "messages",              messages                                   },
+        { "tools",                 tools                                      },
+        { "stream",                true                                       },
+        { "reasoning_format",      "none"                                     },
+        { "add_generation_prompt", last_role == "user" || last_role == "tool" }
+    };
+    for (const auto key : { "cacheKey", "baseCacheKey", "ephemeral", "prefill" }) {
+        if (text->contains(key)) {
+            prepared.body[std::string("qvac_") + key] = text->at(key);
         }
     }
-    json body = {{"messages", messages}, {"stream", true}, {"reasoning_format", "none"}, {"stream_options", {{"include_usage", true}}}};
-    if (text.contains("generationParams")) {
-        for (const auto & item : text.at("generationParams").items()) {
+    auto & body = prepared.body;
+    if (text->contains("generationParams")) {
+        for (const auto & item : text->at("generationParams").items()) {
             const std::string key = item.key();
-            if (key == "predict") body["max_tokens"] = item.value();
-            else if (key == "temp") body["temperature"] = item.value();
-            else if (key == "seed" || key == "top_p" || key == "top_k" || key == "frequency_penalty" || key == "presence_penalty" || key == "repeat_penalty") body[key] = item.value();
-            else throw std::invalid_argument("server PoC: unsupported generation option: " + key);
+            if (key == "predict") {
+                body["max_tokens"] = item.value();
+            } else if (key == "temp") {
+                body["temperature"] = item.value();
+            } else if (key == "json_schema") {
+                body[key] = item.value().is_string() ? json::parse(item.value().get<std::string>()) : item.value();
+            } else if (key == "tool_choice" && item.value().is_string()) {
+                const auto choice = item.value().get<std::string>();
+                if (choice == "auto" || choice == "none" || choice == "required") {
+                    body[key] = choice;
+                } else {
+                    json selected = json::array();
+                    for (const auto & tool : tools) {
+                        if (tool.at("function").at("name") == choice) {
+                            selected.push_back(tool);
+                        }
+                    }
+                    if (selected.empty()) {
+                        throw std::invalid_argument("unknown tool choice: " + choice);
+                    }
+                    body["tools"] = selected;
+                    body[key]     = "required";
+                }
+            } else {
+                body[key] = item.value();
+            }
         }
     }
-    return body;
+    if (json_value(*text, "prefill", false)) {
+        body["max_tokens"] = 0;
+    }
+    return prepared;
 }
 
 server_http_req request(const json & body, const std::function<bool()> & stop) {
-    server_http_req req{{}, {}, "", "", body.dump(), {}, stop};
+    server_http_req req{ {}, {}, "", "", body.dump(), {}, stop };
     return req;
 }
 
 void check_response(const server_http_res & response) {
-    if (response.status != 200) throw std::runtime_error(response.data);
-}
+    if (response.status == 400 || response.status == 422) {
+        throw std::invalid_argument(response.data);
+    }
+    if (response.status != 200) {
+        throw std::runtime_error(response.data);
+    }
 }
 
-uint32_t qvac_fabric_server_abi(void) { return 1; }
+server_task_result_ptr cache_task(qvac_fabric_server & server, server_task task) {
+    auto reader = server.context->get_response_reader();
+    task.id     = reader.get_new_id();
+    reader.post_task(std::move(task));
+    auto result = reader.next([] { return false; });
+    if (!result || result->is_error()) {
+        throw std::runtime_error(result ? result->to_json().dump() : "cache operation terminated");
+    }
+    return result;
+}
 
-qvac_fabric_server * qvac_fabric_server_create(const char * config, size_t size, char * error, size_t error_size) {
+std::shared_ptr<const server_prompt_cache_state> snapshot(qvac_fabric_server & server, int slot) {
+    server_task task(SERVER_TASK_TYPE_QVAC_CACHE);
+    task.id_slot = slot;
+    auto result  = cache_task(server, std::move(task));
+    return dynamic_cast<server_task_result_qvac_cache &>(*result).state;
+}
+
+void restore(qvac_fabric_server & server, int slot, std::shared_ptr<const server_prompt_cache_state> state) {
+    server_task task(SERVER_TASK_TYPE_QVAC_CACHE);
+    task.id_slot      = slot;
+    task.qvac_restore = true;
+    task.qvac_state   = std::move(state);
+    cache_task(server, std::move(task));
+}
+
+void cache_file(qvac_fabric_server & server, int slot, server_task_type type, const std::string & path) {
+    if (type == SERVER_TASK_TYPE_SLOT_RESTORE && !std::filesystem::is_regular_file(utf8_path(path))) {
+        throw std::invalid_argument("cache file is not a regular file: " + path);
+    }
+    server_task task(type);
+    task.params.qvac_contract = true;
+    task.slot_action          = { slot, path, path };
+    cache_task(server, std::move(task));
+}
+
+void save_slot(qvac_fabric_server & server, int index, bool explicit_save = false) {
+    auto & slot = server.slots.at(index);
+    if (slot.key.empty() || !slot.dirty || (!explicit_save && slot.ephemeral)) {
+        return;
+    }
+    if (!explicit_save && server.saved_keys.count(slot.key) && !std::filesystem::exists(utf8_path(slot.key))) {
+        return;
+    }
+    const auto temporary =
+        slot.key + ".qvac-tmp-" + std::to_string(reinterpret_cast<uintptr_t>(&server)) + "-" + std::to_string(index);
+    try {
+        cache_file(server, index, SERVER_TASK_TYPE_SLOT_SAVE, temporary);
+        const auto from = utf8_path(temporary);
+        const auto to   = utf8_path(slot.key);
+#ifdef _WIN32
+        if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw std::runtime_error("failed to promote tmp file");
+        }
+#else
+        std::filesystem::rename(from, to);
+#endif
+    } catch (const std::exception & e) {
+        std::error_code ignored;
+        std::filesystem::remove(utf8_path(temporary), ignored);
+        throw std::runtime_error("failed to save session file: " + slot.key + ": " + e.what());
+    }
+    server.saved_keys.insert(slot.key);
+    slot.dirty = false;
+}
+
+void run_group(qvac_fabric_server &                       server,
+               const json &                               input,
+               const qvac_fabric_server_media *           media,
+               size_t                                     media_count,
+               const std::shared_ptr<std::atomic<bool>> & cancelled,
+               qvac_fabric_server_token_cb                token,
+               void *                                     user,
+               qvac_fabric_server_stats &                 aggregate) {
+    if (server.params.n_parallel < 2) {
+        throw std::invalid_argument("Batch run() requires parallel >= 2");
+    }
+
+    struct item {
+        std::string id;
+        std::string payload;
+        size_t      offset;
+        size_t      media_count;
+    };
+
+    std::vector<item>     items;
+    std::set<std::string> names;
+    size_t                offset = 0;
+    for (const auto & value : input) {
+        const auto name = value.at("id").get<std::string>();
+        if (name.empty() || !names.insert(name).second) {
+            throw std::invalid_argument("duplicate or empty batch id");
+        }
+        const auto count = value.at("mediaCount").get<size_t>();
+        if (count > media_count - offset) {
+            throw std::invalid_argument("invalid batch media count");
+        }
+        items.push_back({ name, value.at("messages").dump(), offset, count });
+        offset += count;
+    }
+    if (items.empty() || offset != media_count) {
+        throw std::invalid_argument("empty batch or unused media buffers");
+    }
+    std::vector<std::string>              outputs(items.size());
+    std::vector<qvac_fabric_server_stats> stats(items.size());
+    std::atomic<size_t>                   next{ 0 };
+    std::mutex                            output_mutex;
+    std::exception_ptr                    failure;
+    static std::atomic<uint64_t>          next_id{ uint64_t(1) << 63 };
+    auto                                  work = [&] {
+        try {
+            for (;;) {
+                const auto index = next.fetch_add(1);
+                if (index >= items.size() || cancelled->load()) {
+                    break;
+                }
+                const auto & item = items[index];
+                const auto   id   = next_id.fetch_add(1);
+                {
+                    std::lock_guard<std::mutex> lock(server.mutex);
+                    server.jobs.emplace(id, cancelled);
+                }
+                struct delivery {
+                    const std::string &         id;
+                    std::string &               output;
+                    std::mutex &                mutex;
+                    qvac_fabric_server_token_cb callback;
+                    void *                      user;
+                    std::exception_ptr          failure;
+                } out{ item.id, outputs[index], output_mutex, token, user, {} };
+                stats[index].struct_size = sizeof(qvac_fabric_server_stats);
+                char       error[2048]{};
+                const auto status = qvac_fabric_server_run(
+                    &server, id, item.payload.data(), item.payload.size(),
+                    item.media_count ? media + item.offset : nullptr, item.media_count,
+                    [](const char * data, size_t size, void * ptr) noexcept {
+                        auto & out = *static_cast<delivery *>(ptr);
+                        try {
+                            if (!size) {
+                                return;
+                            }
+                            std::lock_guard<std::mutex> lock(out.mutex);
+                            out.output.append(data, size);
+                            const auto encoded = json({
+                                                          { "type", "batch_output" },
+                                                          { "id", out.id },
+                                                          { "output", std::string(data, size) }
+                            })
+                                                     .dump();
+                            out.callback(encoded.data(), encoded.size(), out.user);
+                        } catch (...) {
+                            out.failure = std::current_exception();
+                        }
+                    },
+                    &out, &stats[index], error, sizeof(error));
+                if (out.failure) {
+                    std::rethrow_exception(out.failure);
+                }
+                if (status == -2) {
+                    throw std::invalid_argument(error);
+                }
+                if (status != 0) {
+                    throw std::runtime_error(error);
+                }
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(output_mutex);
+            if (!failure) {
+                failure = std::current_exception();
+            }
+            cancelled->store(true);
+        }
+    };
+    std::vector<std::thread> workers;
+    try {
+        for (size_t i = 0; i < std::min(items.size(), size_t(server.params.n_parallel)); ++i) {
+            workers.emplace_back(work);
+        }
+    } catch (...) {
+        cancelled->store(true);
+        for (auto & worker : workers) {
+            worker.join();
+        }
+        throw;
+    }
+    for (auto & worker : workers) {
+        worker.join();
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    double weight = 0;
+    for (const auto & stat : stats) {
+        aggregate.prompt_tokens += stat.prompt_tokens;
+        aggregate.generated_tokens += stat.generated_tokens;
+        aggregate.cached_tokens += stat.cached_tokens;
+        aggregate.ttft_ms += stat.ttft_ms / items.size();
+        aggregate.tokens_per_second += stat.tokens_per_second / items.size();
+        aggregate.prompt_tokens_per_second += stat.prompt_tokens_per_second / items.size();
+        aggregate.prompt_work_ms += stat.prompt_work_ms;
+        aggregate.decode_work_ms += stat.decode_work_ms;
+        aggregate.draft_tokens += stat.draft_tokens;
+        aggregate.draft_accepted_tokens += stat.draft_accepted_tokens;
+        aggregate.speculative |= stat.speculative;
+        const auto count = stat.prompt_tokens + stat.generated_tokens;
+        aggregate.avg_concurrent_seq += count * stat.avg_concurrent_seq;
+        weight += count;
+    }
+    aggregate.avg_concurrent_seq = weight > 0 ? aggregate.avg_concurrent_seq / weight : 1;
+    // Work time is apportioned once across all sequences of a shared decode.
+    // Summing per-sequence TPS would count overlapping batch time repeatedly.
+    aggregate.tokens_per_second =
+        aggregate.decode_work_ms > 0 ? 1000.0 * aggregate.generated_tokens / aggregate.decode_work_ms : 0;
+    aggregate.prompt_tokens_per_second =
+        aggregate.prompt_work_ms > 0 ? 1000.0 * aggregate.prompt_tokens / aggregate.prompt_work_ms : 0;
+    json result = json::array();
+    for (const auto & output : outputs) {
+        result.push_back(output);
+    }
+    const auto encoded = result.dump();
+    token(encoded.data(), encoded.size(), user);
+}
+
+struct cache_lease {
+    qvac_fabric_server &                             server;
+    int                                              index = -1;
+    std::shared_ptr<const server_prompt_cache_state> before;
+    qvac_service_slot                                previous;
+    bool                                             rollback              = false;
+    bool                                             committed             = false;
+    bool                                             restored_conversation = false;
+
+    cache_lease(qvac_fabric_server & engine, const json & body, const std::function<bool()> & stop) : server(engine) {
+        const auto                   key  = json_value(body, "qvac_cacheKey", std::string());
+        const auto                   base = json_value(body, "qvac_baseCacheKey", std::string());
+        std::unique_lock<std::mutex> lock(server.cache_mutex);
+        for (;;) {
+            if (stop()) {
+                return;
+            }
+            int match = -1, available = -1;
+            for (size_t i = 0; i < server.slots.size(); ++i) {
+                if (!key.empty() && server.slots[i].key == key) {
+                    match = int(i);
+                }
+                if (!server.slots[i].busy && available < 0) {
+                    available = int(i);
+                }
+            }
+            index = match >= 0 ? (server.slots[match].busy ? -1 : match) : available;
+            if (index >= 0) {
+                break;
+            }
+            server.cache_ready.wait_for(lock, std::chrono::milliseconds(10));
+        }
+        auto & slot           = server.slots[index];
+        previous              = slot;
+        restored_conversation = !key.empty() && slot.key == key;
+        slot.busy             = true;
+        try {
+            rollback = json_value(body, "qvac_prefill", false);
+            if (rollback) {
+                before = snapshot(server, index);
+            }
+            std::shared_ptr<const server_prompt_cache_state> parent;
+            bool                                             parent_resident = false;
+            if (!base.empty()) {
+                for (size_t i = 0; i < server.slots.size(); ++i) {
+                    if (server.slots[i].key != base) {
+                        continue;
+                    }
+                    if (server.slots[i].busy && int(i) != index) {
+                        throw std::invalid_argument("baseCacheKey is busy");
+                    }
+                    parent          = snapshot(server, int(i));
+                    parent_resident = true;
+                    break;
+                }
+            }
+            if (slot.key != key || !base.empty() || (key.empty() && !server.share_cache)) {
+                save_slot(server, index);
+                if (parent_resident) {
+                    restore(server, index, std::move(parent));
+                    restored_conversation = true;
+                } else if (!base.empty() || (!key.empty() && std::filesystem::exists(utf8_path(key)))) {
+                    const auto source = base.empty() ? key : base;
+                    cache_file(server, index, SERVER_TASK_TYPE_SLOT_RESTORE, source);
+                    restored_conversation = true;
+                    server.saved_keys.insert(source);
+                } else if (!server.share_cache) {
+                    restore(server, index, {});
+                }
+                slot.key   = key;
+                slot.dirty = false;
+            }
+            slot.ephemeral = json_value(body, "qvac_ephemeral", false);
+        } catch (...) {
+            slot      = previous;
+            slot.busy = false;
+            server.cache_ready.notify_all();
+            index = -1;
+            throw;
+        }
+    }
+
+    ~cache_lease() {
+        if (index < 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(server.cache_mutex);
+        auto &                      slot = server.slots[index];
+        if (rollback && !committed) {
+            try {
+                restore(server, index, std::move(before));
+                slot = previous;
+            } catch (const std::exception & e) {
+                LOG_ERR("cache rollback failed: %s\n", e.what());
+                slot.key.clear();
+                slot.dirty = false;
+            }
+        } else if (committed || !rollback) {
+            slot.dirty = true;
+        }
+        slot.busy = false;
+        server.cache_ready.notify_all();
+    }
+};
+}  // namespace
+
+uint32_t qvac_fabric_server_abi(void) {
+    return 2;
+}
+
+void qvac_fabric_server_set_logger(qvac_fabric_server_log_cb callback, void * user) try {
+    if (!callback) {
+        return;
+    }
+    static std::once_flag            once;
+    static qvac_fabric_server_log_cb logger;
+    static void *                    logger_user;
+    std::call_once(once, [&] {
+        logger             = callback;
+        logger_user        = user;
+        const auto forward = [](ggml_log_level level, const char * text, void *) {
+            const int priority = level == GGML_LOG_LEVEL_ERROR ? 0 :
+                                 level == GGML_LOG_LEVEL_WARN  ? 1 :
+                                 level == GGML_LOG_LEVEL_INFO  ? 2 :
+                                                                 3;
+            logger(priority, text, logger_user);
+        };
+        common_log_set_callback(common_log_main(), forward, nullptr);
+        llama_log_set(forward, nullptr);
+        ggml_log_set(forward, nullptr);
+        common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
+    });
+} catch (...) {
+}
+
+qvac_fabric_server * qvac_fabric_server_create_ex(const char * config,
+                                                  size_t       size,
+                                                  int *        status_code,
+                                                  char *       error,
+                                                  size_t       error_size) {
     std::unique_ptr<qvac_fabric_server> result;
-    const int status = guarded(error, error_size, [&] {
-        result = std::make_unique<qvac_fabric_server>();
-        configure(*result, parse(config, size));
+    const int                           status = guarded(error, error_size, [&] {
+        result                = std::make_unique<qvac_fabric_server>();
+        result->configuration = parse(config, size);
+        configure(*result, result->configuration);
         static std::once_flag init;
         std::call_once(init, [] { llama_backend_init(); });
-        result->routes = std::make_unique<server_routes>(result->params, result->context);
-        if (!result->context.load_model(result->params)) throw std::runtime_error("server model load failed");
-        result->routes->update_meta(result->context);
-        result->backend_device = result->params.n_gpu_layers != 0 && llama_supports_gpu_offload() ? 1 : 0;
-        auto * engine = result.get();
-        result->worker = std::thread([engine] { engine->context.start_loop(); });
+        result->routes = std::make_unique<server_routes>(result->params, *result->context);
+        if (!result->context->load_model(result->params)) {
+            throw std::runtime_error("server model load failed");
+        }
+        result->slots.resize(result->params.n_parallel);
+        result->context->qvac_set_media_limits(result->max_image_pixels, 0);
+        result->routes->update_meta(*result->context);
+        auto * engine  = result.get();
+        result->worker = std::thread([engine] { engine->context->start_loop(); });
     });
-    if (status != 0) result.reset();
+    if (status != 0) {
+        result.reset();
+    }
+    if (status_code) {
+        *status_code = status;
+    }
     return result.release();
 }
 
-void qvac_fabric_server_destroy(qvac_fabric_server * server) { delete server; }
+qvac_fabric_server * qvac_fabric_server_create(const char * config, size_t size, char * error, size_t error_size) {
+    return qvac_fabric_server_create_ex(config, size, nullptr, error, error_size);
+}
+
+qvac_fabric_server::~qvac_fabric_server() {
+    if (worker.joinable()) {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            try {
+                save_slot(*this, int(i));
+            } catch (const std::exception & e) {
+                LOG_ERR("cache flush failed: %s\n", e.what());
+            }
+        }
+    }
+    if (context) {
+        context->terminate();
+    }
+    if (worker.joinable()) {
+        worker.join();
+    }
+}
+
+void qvac_fabric_server_destroy(qvac_fabric_server * server) {
+    delete server;
+}
 
 int qvac_fabric_server_job_begin(qvac_fabric_server * server, uint64_t id, char * error, size_t error_size) {
     return guarded(error, error_size, [&] {
-        if (!server) throw std::invalid_argument("null server");
+        if (!server) {
+            throw std::invalid_argument("null server");
+        }
         std::lock_guard<std::mutex> lock(server->mutex);
-        if (!server->jobs.emplace(id, std::make_shared<std::atomic<bool>>(false)).second) throw std::invalid_argument("job ID is already live");
+        if (!server->jobs.emplace(id, std::make_shared<std::atomic<bool>>(false)).second) {
+            throw std::invalid_argument("job ID is already live");
+        }
     });
 }
 
-void qvac_fabric_server_job_cancel(qvac_fabric_server * server, uint64_t id) {
-    if (!server) return;
+void qvac_fabric_server_job_set_pause_checkpoint(qvac_fabric_server * server, uint64_t id, int save) try {
+    if (!server) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(server->mutex);
-    const auto found = server->jobs.find(id);
-    if (found != server->jobs.end()) found->second->store(true);
+    if (server->jobs.count(id)) {
+        server->pause_options[id] = save != 0;
+    }
+} catch (...) {
+}
+
+void qvac_fabric_server_job_cancel(qvac_fabric_server * server, uint64_t id) {
+    if (!server) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(server->mutex);
+    const auto                  found = server->jobs.find(id);
+    if (found != server->jobs.end()) {
+        found->second->store(true);
+        if (server->active_training && server->training_id == id) {
+            server->active_training->requestPause(server->pause_options.count(id) ? server->pause_options.at(id) :
+                                                                                    false);
+        }
+    }
 }
 
 void qvac_fabric_server_cancel_all(qvac_fabric_server * server) {
-    if (!server) return;
+    if (!server) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(server->mutex);
-    for (const auto & job : server->jobs) job.second->store(true);
+    for (const auto & job : server->jobs) {
+        job.second->store(true);
+    }
+    if (server->active_training) {
+        server->active_training->requestPause(false);
+    }
 }
 
-int qvac_fabric_server_run(qvac_fabric_server * server, uint64_t id, const char * payload, size_t size,
-        qvac_fabric_server_token_cb token, void * user, qvac_fabric_server_stats * stats, char * error, size_t error_size) {
+int qvac_fabric_server_run(qvac_fabric_server *             server,
+                           uint64_t                         id,
+                           const char *                     payload,
+                           size_t                           size,
+                           const qvac_fabric_server_media * media,
+                           size_t                           media_count,
+                           qvac_fabric_server_token_cb      token,
+                           void *                           user,
+                           qvac_fabric_server_stats *       stats,
+                           char *                           error,
+                           size_t                           error_size) {
     const int status = guarded(error, error_size, [&] {
-        if (!server || !token || !stats || stats->struct_size != sizeof(*stats)) throw std::invalid_argument("invalid run arguments or stats ABI");
+        if (!server || !token || !stats || stats->struct_size != sizeof(*stats) || (media_count && !media)) {
+            throw std::invalid_argument("invalid run arguments or stats ABI");
+        }
         std::shared_ptr<std::atomic<bool>> cancelled;
-        { std::lock_guard<std::mutex> lock(server->mutex); cancelled = server->jobs.at(id); }
-        *stats = {};
-        stats->struct_size = sizeof(*stats);
-        stats->backend_device = server->backend_device;
-        const auto start = std::chrono::steady_clock::now();
-        bool first = true;
-        const std::function<bool()> stop = [cancelled] { return cancelled->load(); };
-        if (stop()) return;
-        const auto req = request(chat_body(parse(payload, size)), stop);
-        auto response = server->routes->post_chat_completions(req);
+        {
+            std::lock_guard<std::mutex> lock(server->mutex);
+            cancelled = server->jobs.at(id);
+        }
+        *stats                            = {};
+        stats->struct_size                = sizeof(*stats);
+        stats->backend_device             = server->backend_device;
+        stats->speculative                = !server->params.speculative.types.empty() &&
+                                            server->params.speculative.types.front() != COMMON_SPECULATIVE_TYPE_NONE;
+        const auto                  start = std::chrono::steady_clock::now();
+        bool                        first = true;
+        const std::function<bool()> stop  = [cancelled] {
+            return cancelled->load();
+        };
+        if (stop()) {
+            return;
+        }
+        const auto input = parse(payload, size);
+        if (input.is_array() && !input.empty() && input.at(0).contains("messages")) {
+            run_group(*server, input, media, media_count, cancelled, token, user, *stats);
+            return;
+        }
+        std::shared_lock<std::shared_mutex> engine_lock(server->engine_mutex);
+        if (!server->context || !server->routes) {
+            throw std::runtime_error("server is not loaded");
+        }
+        auto        prepared = chat_body(input, media, media_count);
+        cache_lease lease(*server, prepared.body, stop);
+        if (lease.index < 0) {
+            return;
+        }
+        prepared.body["id_slot"]                    = lease.index;
+        prepared.body["qvac_restored_conversation"] = lease.restored_conversation;
+        const auto req                              = request(prepared.body, stop);
+        auto       response                         = server->routes->qvac_chat(req, std::move(prepared.files));
         check_response(*response);
         auto consume = [&](const std::string & chunk) {
             size_t pos = 0;
             while (pos < chunk.size()) {
-                const size_t end = chunk.find('\n', pos);
+                const size_t      end  = chunk.find('\n', pos);
                 const std::string line = chunk.substr(pos, end == std::string::npos ? end : end - pos);
-                pos = end == std::string::npos ? chunk.size() : end + 1;
-                if (line.compare(0, 6, "data: ") != 0 || line == "data: [DONE]") continue;
+                pos                    = end == std::string::npos ? chunk.size() : end + 1;
+                if (line.compare(0, 6, "data: ") != 0 || line == "data: [DONE]") {
+                    continue;
+                }
                 const json event = json::parse(line.substr(6));
-                if (event.contains("error")) throw std::runtime_error(event.at("error").dump());
-                if (event.contains("usage")) {
-                    const json & usage = event.at("usage");
-                    stats->prompt_tokens = json_value(usage, "prompt_tokens", int64_t(0));
-                    stats->generated_tokens = json_value(usage, "completion_tokens", int64_t(0));
-                    if (usage.contains("prompt_tokens_details")) stats->cached_tokens = json_value(usage.at("prompt_tokens_details"), "cached_tokens", int64_t(0));
+                if (event.contains("error")) {
+                    throw std::runtime_error(event.at("error").dump());
+                }
+                if (event.contains("tokens_predicted")) {
+                    stats->generated_tokens = event.at("tokens_predicted").get<int64_t>();
+                }
+                if (event.contains("tokens_cached")) {
+                    stats->cached_tokens = event.at("tokens_cached").get<int64_t>();
+                }
+                if (event.contains("prompt_tokens_cached")) {
+                    stats->prompt_tokens =
+                        event.at("tokens_evaluated").get<int64_t>() - event.at("prompt_tokens_cached").get<int64_t>();
                 }
                 if (event.contains("timings")) {
-                    stats->tokens_per_second = json_value(event.at("timings"), "predicted_per_second", 0.0);
-                    stats->prompt_tokens_per_second = json_value(event.at("timings"), "prompt_per_second", 0.0);
+                    const auto & timing             = event.at("timings");
+                    stats->tokens_per_second        = json_value(timing, "predicted_per_second", 0.0);
+                    stats->prompt_tokens_per_second = json_value(timing, "prompt_per_second", 0.0);
+                    stats->prompt_tokens            = json_value(timing, "prompt_n", int64_t(0));
+                    stats->avg_concurrent_seq       = json_value(timing, "avg_concurrent_seq", 1.0);
+                    stats->vision_encode_ms         = json_value(timing, "vision_encode_ms", 0.0);
+                    stats->vision_encode_tiles      = json_value(timing, "vision_encode_tiles", int64_t(0));
+                    stats->prompt_work_ms           = json_value(timing, "qvac_prompt_ms", 0.0);
+                    stats->decode_work_ms           = json_value(timing, "qvac_decode_ms", 0.0);
+                    stats->draft_tokens             = json_value(timing, "draft_n", int64_t(0));
+                    stats->draft_accepted_tokens    = json_value(timing, "draft_n_accepted", int64_t(0));
                 }
-                if (!event.contains("choices")) continue;
-                for (const auto & choice : event.at("choices")) {
-                    if (!choice.contains("delta")) continue;
-                    const json & delta = choice.at("delta");
-                    if (!delta.contains("content") || !delta.at("content").is_string()) continue;
-                    const auto text = delta.at("content").get<std::string>();
-                    if (text.empty()) continue;
-                    if (first) {
-                        stats->ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-                        first = false;
+                if (json_value(event, "stop", false)) {
+                    stats->generated_tokens = json_value(event, "tokens_predicted", int64_t(0));
+                    stats->cached_tokens    = json_value(event, "tokens_cached", int64_t(0));
+                    const auto reason       = json_value(event, "stop_type", std::string());
+                    stats->stop_reason      = reason == "eos" ? 1 : reason == "word" ? 2 : reason == "limit" ? 3 : 0;
+                    if (json_value(event, "truncated", false)) {
+                        stats->stop_reason = 5;
                     }
-                    token(text.data(), text.size(), user);
+                    // QVAC counts decoded generation tokens, excluding the sampled stop token.
+                    if ((reason == "eos" || reason == "word") && stats->generated_tokens > 0) {
+                        const auto sampled = stats->generated_tokens--;
+                        stats->tokens_per_second *= double(stats->generated_tokens) / sampled;
+                    }
+                    continue;  // Final native content is the accumulated output, not a delta.
                 }
+                const auto text = json_value(event, "content", std::string());
+                if (text.empty()) {
+                    continue;
+                }
+                if (first) {
+                    stats->ttft_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                    first = false;
+                }
+                token(text.data(), text.size(), user);
             }
         };
         if (response->is_stream()) {
             std::string chunk;
-            bool more;
-            do { chunk.clear(); more = response->next(chunk); consume(chunk); } while (more && !stop());
+            bool        more;
+            do {
+                chunk.clear();
+                more = response->next(chunk);
+                consume(chunk);
+            } while (more && !stop());
         } else if (!stop()) {
             throw std::runtime_error("server did not return a completion stream: " + response->data);
         }
         response->on_complete();
+        if (lease.rollback) {
+            stats->prompt_tokens = 0;
+        }
+        if (stop() && lease.rollback) {
+            stats->prompt_tokens = 0;
+            stats->cached_tokens =
+                lease.before && lease.previous.key == json_value(prepared.body, "qvac_cacheKey", std::string()) ?
+                    lease.before->prompt.n_tokens() :
+                    0;
+        }
+        if (!stop()) {
+            lease.committed = true;
+        }
+        token("", 0, user);  // Existing single-response API includes one empty terminal chunk.
     });
-    if (server) { std::lock_guard<std::mutex> lock(server->mutex); server->jobs.erase(id); }
+    if (server) {
+        std::lock_guard<std::mutex> lock(server->mutex);
+        server->jobs.erase(id);
+        server->pause_options.erase(id);
+    }
     return status;
 }
 
-int qvac_fabric_server_count_tokens(qvac_fabric_server * server, const char * payload, size_t size, int64_t * count, char * error, size_t error_size) {
+int qvac_fabric_server_count_tokens(qvac_fabric_server * server,
+                                    const char *         payload,
+                                    size_t               size,
+                                    int64_t *            count,
+                                    char *               error,
+                                    size_t               error_size) {
     return guarded(error, error_size, [&] {
-        if (!server || !count) throw std::invalid_argument("invalid token count arguments");
-        const json input = parse(payload, size);
-        const std::function<bool()> stop = [] { return false; };
-        if (input.contains("tools") && !json::parse(input.at("tools").get<std::string>()).empty()) {
-            throw std::invalid_argument("server PoC: tool token counting is not implemented");
+        if (!server || !count) {
+            throw std::invalid_argument("invalid token count arguments");
         }
+        std::shared_lock<std::shared_mutex> engine_lock(server->engine_mutex);
+        const json                          input = parse(payload, size);
+        const std::function<bool()>         stop  = [] {
+            return false;
+        };
         server_http_res_ptr response;
-        if (input.contains("history")) {
-            json messages = json::parse(input.at("history").get<std::string>());
-            if (input.contains("text")) messages.push_back({{"role", "user"}, {"content", input.at("text")}});
-            const json body = chat_body(json::array({{{"type", "text"}, {"input", messages.dump()}}}));
-            auto req = request(body, stop);
-            response = server->routes->post_chat_completions_tok(req);
+        if (input.contains("history") || input.contains("tools")) {
+            json messages =
+                input.contains("history") ? json::parse(input.at("history").get<std::string>()) : json::array();
+            if (input.contains("tools")) {
+                const auto tools = json::parse(input.at("tools").get<std::string>());
+                if (!tools.is_array()) {
+                    throw std::invalid_argument("tools must be an array of function definitions");
+                }
+                for (const auto & tool : tools) {
+                    if (json_value(tool, "type", std::string()) != "function") {
+                        throw std::invalid_argument("tools must contain function definitions");
+                    }
+                    messages.push_back(tool);
+                }
+            }
+            if (input.contains("text")) {
+                messages.push_back({
+                    { "role",    "user"           },
+                    { "content", input.at("text") }
+                });
+            }
+            const json body = chat_body(json::array({
+                                            { { "type", "text" }, { "input", messages.dump() } }
+            }))
+                                  .body;
+            auto       req  = request(body, stop);
+            response        = server->routes->post_chat_completions_tok(req);
         } else {
-            auto req = request({{"content", input.at("text")}, {"add_special", false}}, stop);
+            auto req = request(
+                {
+                    { "content",     input.at("text") },
+                    { "add_special", false            }
+            },
+                stop);
             response = server->routes->post_tokenize(req);
         }
         check_response(*response);
         const json result = json::parse(response->data);
-        *count = input.contains("history") ? result.at("input_tokens").get<int64_t>() : int64_t(result.at("tokens").size());
+        *count = input.contains("history") || input.contains("tools") ? result.at("input_tokens").get<int64_t>() :
+                                                                        int64_t(result.at("tokens").size());
     });
+}
+
+int qvac_fabric_server_assess_fit(const char *                payload,
+                                  size_t                      size,
+                                  qvac_fabric_server_token_cb callback,
+                                  void *                      user,
+                                  char *                      error,
+                                  size_t                      error_size) {
+    return guarded(error, error_size, [&] {
+        if (!callback) {
+            throw std::invalid_argument("missing fit result callback");
+        }
+        // ggml no-allocation probes temporarily register buffers process-wide.
+        static std::mutex           fit_mutex;
+        std::lock_guard<std::mutex> fit_lock(fit_mutex);
+        const json                  request = parse(payload, size);
+        const std::string           path    = request.at("modelPath").get<std::string>();
+        if (!std::filesystem::is_regular_file(utf8_path(path))) {
+            throw std::invalid_argument("assessFit: cannot open the model file");
+        }
+        qvac_fabric_server instance;
+        configure(instance, {
+                                { "path", path },
+                                { "config", request.value("config", json::object()) }
+        });
+        auto &     params  = instance.params;
+        const auto min_ctx = request.value("minCtxSize", double(uint32_t(params.fit_params_min_ctx)));
+        const auto margin  = request.value("marginBytes", 0.0);
+        if (!std::isfinite(min_ctx) || min_ctx < 0 || min_ctx > UINT32_MAX || !std::isfinite(margin) || margin < 0 ||
+            margin >= double(SIZE_MAX)) {
+            throw std::invalid_argument("assessFit: invalid minimum context or memory margin");
+        }
+        json result = {
+            { "status",  "unknown"      },
+            { "devices", json::array()  },
+            { "stats",   json::object() }
+        };
+        auto unknown = [&](const char * reason) {
+            result["reason"] = reason;
+        };
+        if (request.value("config", json::object()).value("device", std::string()) == "cpu") {
+            unknown("cpu-load");
+        } else if (!params.lora_adapters.empty()) {
+            unknown("lora-adapter");
+        } else if (!params.mmproj.path.empty()) {
+            unknown("projector");
+        } else if (!params.fit_params) {
+            unknown("fit-disabled");
+        } else {
+            auto       mparams       = common_model_params_to_llama(params);
+            auto       cparams       = common_context_params_to_llama(params);
+            const bool mtp           = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                                 COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+            const bool has_draft     = params.speculative.has_dft();
+            auto       draft_params  = common_base_params_to_speculative(params);
+            auto       draft_model   = common_model_params_to_llama(draft_params);
+            auto       draft_context = common_context_params_to_llama(draft_params);
+            draft_context.n_rs_seq   = 0;
+            if (mtp) {
+                draft_context.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            }
+            const common_fit_extra_model extra{ draft_params.model.get_paths(), &draft_model, &draft_context,
+                                                !has_draft };
+            std::vector<float>           split(params.tensor_split, params.tensor_split + llama_max_devices());
+            std::vector<llama_model_tensor_buft_override> overrides(llama_max_tensor_buft_overrides());
+            if (params.tensor_buft_overrides.size() > overrides.size()) {
+                throw std::invalid_argument("too many tensor buffer overrides");
+            }
+            std::copy(params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(), overrides.begin());
+            auto margins = params.fit_params_target;
+            for (auto & value : margins) {
+                value = std::max(value, static_cast<size_t>(margin));
+            }
+            const auto status =
+                common_fit_params({ path }, &mparams, &cparams, split.data(), overrides.data(), margins.data(),
+                                  static_cast<uint32_t>(min_ctx), mtp || has_draft ? &extra : nullptr, false,
+                                  GGML_LOG_LEVEL_INFO, params.moe_cache_auto_explicit);
+            if (status == COMMON_PARAMS_FIT_STATUS_ERROR) {
+                throw std::invalid_argument("assessFit: the model cannot be read");
+            }
+            std::vector<ggml_backend_dev_t> devices;
+            uint32_t                        layers = 0, skipped = 0, train_ctx = 0, experts = 0;
+            common_device_memory_data_vec   breakdown;
+            try {
+                breakdown = common_get_device_memory_data({ path }, &mparams, &cparams, devices, layers, skipped,
+                                                          train_ctx, experts, GGML_LOG_LEVEL_INFO);
+            } catch (const std::exception &) {
+                unknown("measurement-failed");
+            }
+            if (!result.contains("reason") && (mtp || has_draft)) {
+                auto target_context = cparams;
+                if (!target_context.n_ctx) {
+                    target_context.n_ctx = train_ctx;
+                }
+                std::vector<ggml_backend_dev_t> draft_devices;
+                common_device_memory_data_vec   measured;
+                uint32_t                        draft_layers = 0, draft_skipped = 0, draft_train = 0, draft_experts = 0;
+                try {
+                    measured = common_get_extra_device_memory_data(&extra, { path }, &mparams, &target_context,
+                                                                   draft_devices, draft_layers, draft_skipped,
+                                                                   draft_train, draft_experts, GGML_LOG_LEVEL_INFO);
+                } catch (const std::exception &) {
+                }
+                if (measured.size() != draft_devices.size() + 1 || breakdown.size() != devices.size() + 1) {
+                    if (mtp) {
+                        throw std::invalid_argument("assessFit: the MTP draft cannot be measured");
+                    }
+                } else {
+                    auto add = [has_draft](auto & into, const auto & from) {
+                        if (has_draft) {
+                            into.model += from.model;
+                        }
+                        into.context += from.context;
+                        into.compute += from.compute;
+                    };
+                    add(breakdown.back(), measured.back());
+                    for (size_t i = 0; i < draft_devices.size(); ++i) {
+                        const auto target = std::find(devices.begin(), devices.end(), draft_devices[i]);
+                        if (target != devices.end()) {
+                            add(breakdown[size_t(target - devices.begin())], measured[i]);
+                        }
+                    }
+                }
+            }
+            const auto host = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (!result.contains("reason") && (!host || breakdown.size() <= devices.size())) {
+                unknown("host-device-unavailable");
+            }
+            if (!result.contains("reason")) {
+                result["status"] = status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "fits" : "does-not-fit";
+                for (size_t i = 0; i < breakdown.size(); ++i) {
+                    const bool             host_row = i >= devices.size();
+                    auto                   device   = host_row ? host : devices[i];
+                    ggml_backend_dev_props props{};
+                    ggml_backend_dev_get_props(device, &props);
+                    const auto & row  = breakdown[i];
+                    size_t       free = row.free, total = row.total;
+                    if (total == 0) {
+                        ggml_backend_dev_memory(host, &free, &total);
+                    }
+                    const bool   unified = props.memory_unified || props.type == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                                           props.type == GGML_BACKEND_DEVICE_TYPE_IGPU || row.total == 0;
+                    const size_t model   = host_row && mparams.load_mode == LLAMA_LOAD_MODE_MMAP ? 0 : row.model;
+                    result["devices"].push_back({
+                        { "id",         props.device_id ? props.device_id : props.name },
+                        { "name",       props.name                                     },
+                        { "unified",    unified                                        },
+                        { "usedBytes",  model + row.context + row.compute              },
+                        { "freeBytes",  free                                           },
+                        { "totalBytes", total                                          }
+                    });
+                }
+                result["stats"] = {
+                    { "ctxSize",   cparams.n_ctx ? cparams.n_ctx : train_ctx                                     },
+                    { "gpuLayers", mparams.n_gpu_layers >= 0 ? mparams.n_gpu_layers :
+                                   devices.empty()           ? 0 :
+                                                               int(layers + 1) }
+                };
+            }
+        }
+        const auto encoded = result.dump();
+        callback(encoded.data(), encoded.size(), user);
+    });
+}
+
+int qvac_fabric_server_cache(qvac_fabric_server * server,
+                             const char *         key_data,
+                             size_t               key_size,
+                             int                  discard,
+                             char *               error,
+                             size_t               error_size) {
+    return guarded(error, error_size, [&] {
+        if (!server || !key_data || !key_size) {
+            throw std::invalid_argument("cacheKey must be a non-empty string");
+        }
+        std::shared_lock<std::shared_mutex> engine_lock(server->engine_mutex);
+        const std::string                   key(key_data, key_size);
+        std::unique_lock<std::mutex>        lock(server->cache_mutex);
+        int                                 index;
+        for (;;) {
+            index = -1;
+            for (size_t i = 0; i < server->slots.size(); ++i) {
+                if (server->slots[i].key == key) {
+                    index = int(i);
+                    break;
+                }
+            }
+            if (index < 0 || !server->slots[index].busy) {
+                break;
+            }
+            server->cache_ready.wait(lock);
+        }
+        if (index < 0) {
+            if (discard) {
+                return;
+            }
+            if (server->saved_keys.count(key) && std::filesystem::exists(utf8_path(key))) {
+                return;
+            }
+            throw std::invalid_argument("saveCache: no conversation is cached under '" + key + "'");
+        }
+        if (discard) {
+            restore(*server, index, {});
+            server->slots[index] = {};
+            server->saved_keys.erase(key);
+        } else {
+            save_slot(*server, index, true);
+        }
+    });
+}
+
+namespace {
+class training_host final : public qvac_training_host {
+    qvac_fabric_server &              server;
+    ModelMetaData                     metadata_;
+    load_fit_normalization::ConfigMap config_;
+    common_init_result_ptr            training;
+    int64_t                           backend_;
+  public:
+    explicit training_host(qvac_fabric_server & engine) : server(engine), backend_(engine.backend_device) {
+        metadata_.parse(server.params.model.path, "llm-llamacpp");
+        for (const auto & item : server.configuration.at("config").items()) {
+            config_[item.key()] = scalar(item.value());
+        }
+        config_.try_emplace("device", "auto");
+        config_.try_emplace("parallel", "1");
+        // These configure the service's cache and bounded media reader, not model placement.
+        for (auto it = config_.begin(); it != config_.end();) {
+            auto key = it->first;
+            std::replace(key.begin(), key.end(), '_', '-');
+            if ((key.rfind("cache-", 0) == 0 && key != "cache-type-k" && key != "cache-type-v") ||
+                key.rfind("spec-", 0) == 0 || key == "verbosity" || key == "image-max-megapixels") {
+                it = config_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    ~training_host() override {
+        if (!server.context) {
+            try {
+                reload({});
+            } catch (const std::exception & e) {
+                LOG_ERR("server recovery after training failed: %s\n", e.what());
+            }
+        }
+    }
+
+    void prepareTraining() override {
+        for (size_t i = 0; i < server.slots.size(); ++i) {
+            save_slot(server, int(i));
+        }
+    }
+
+    void reload(const FinetuneConfigOverrides & overrides) override {
+        if (server.worker.joinable()) {
+            server.context->terminate();
+            server.worker.join();
+        }
+        server.routes.reset();
+        server.context.reset();
+        training.reset();
+        server.slots.assign(server.slots.size(), {});
+        if (overrides.active) {
+            auto normalized = load_fit_normalization::normalizeLoadForFit(
+                server.params.model.path, config_, metadata_, overrides,
+                load_fit_normalization::productionDependencies([](ggml_log_level level, const char * text, void *) {
+                    common_log_add(common_log_main(), level, "%s", text);
+                }));
+            training = common_init_from_params(normalized.params);
+            if (!training || !training->context()) {
+                throw std::runtime_error("training model load failed");
+            }
+        } else {
+            server.context = std::make_unique<server_context>();
+            server.routes  = std::make_unique<server_routes>(server.params, *server.context);
+            if (!server.context->load_model(server.params)) {
+                throw std::runtime_error("server reload after training failed");
+            }
+            server.context->qvac_set_media_limits(server.max_image_pixels, 0);
+            server.routes->update_meta(*server.context);
+            auto * engine = &server;
+            server.worker = std::thread([engine] { engine->context->start_loop(); });
+        }
+    }
+
+    llama_context * getContext() override { return training ? training->context() : nullptr; }
+
+    llama_model * getModel() override { return training ? training->model() : nullptr; }
+
+    void closeFinetuneCancellationWindow() override {}
+
+    const ModelMetaData & metadata() const override { return metadata_; }
+
+    int64_t runtimeBackendDevice() const override { return backend_; }
+
+    const load_fit_normalization::ConfigMap & config() const override { return config_; }
+};
+}  // namespace
+
+int qvac_fabric_server_finetune(qvac_fabric_server *        server,
+                                uint64_t                    id,
+                                const char *                payload,
+                                size_t                      size,
+                                qvac_fabric_server_token_cb callback,
+                                void *                      user,
+                                char *                      error,
+                                size_t                      error_size) {
+    const auto status = guarded(error, error_size, [&] {
+        if (!server || !callback) {
+            throw std::invalid_argument("invalid finetune arguments");
+        }
+        std::unique_lock<std::shared_mutex>        exclusive(server->engine_mutex);
+        const auto                                 input = parse(payload, size);
+        qvac_service_compat::LlamaFinetuningParams params;
+        params.outputParametersDir = input.at("outputParametersDir").get<std::string>();
+        params.numberOfEpochs      = input.value("numberOfEpochs", params.numberOfEpochs);
+        params.learningRate        = input.value("learningRate", params.learningRate);
+        params.trainDatasetDir     = input.at("trainDatasetDir").get<std::string>();
+        params.evalDatasetPath     = input.value("evalDatasetPath", params.evalDatasetPath);
+        params.contextLength       = input.value("contextLength", params.contextLength);
+        params.microBatchSize      = input.value("microBatchSize", params.microBatchSize);
+        params.assistantLossOnly   = input.value("assistantLossOnly", params.assistantLossOnly);
+        params.checkpointSaveDir   = input.value("checkpointSaveDir", params.checkpointSaveDir);
+        params.loraModules         = input.value("loraModules", params.loraModules);
+        params.loraRank            = input.value("loraRank", params.loraRank);
+        params.loraAlpha           = input.value("loraAlpha", params.loraAlpha);
+        params.loraInitStd         = input.value("loraInitStd", params.loraInitStd);
+        params.loraSeed            = input.value("loraSeed", params.loraSeed);
+        params.chatTemplatePath    = input.value("chatTemplatePath", params.chatTemplatePath);
+        params.checkpointSaveSteps = input.value("checkpointSaveSteps", params.checkpointSaveSteps);
+        params.lrMin               = input.value("lrMin", params.lrMin);
+        params.lrScheduler         = input.value("lrScheduler", params.lrScheduler);
+        params.warmupRatio         = input.value("warmupRatio", params.warmupRatio);
+        params.batchSize           = input.value("batchSize", params.batchSize);
+        params.weightDecay         = input.value("weightDecay", params.weightDecay);
+        params.warmupStepsSet      = input.value("warmupStepsSet", params.warmupStepsSet);
+        params.warmupSteps         = input.value("warmupSteps", params.warmupSteps);
+        params.warmupRatioSet      = input.value("warmupRatioSet", params.warmupRatioSet);
+        params.validationSplit     = input.value("validationSplit", params.validationSplit);
+        params.useEvalDatasetForValidation =
+            input.value("useEvalDatasetForValidation", params.useEvalDatasetForValidation);
+        params.flashAttn = input.value("flashAttn", params.flashAttn);
+        training_host  host(*server);
+        LlamaFinetuner finetuner(host);
+        {
+            std::lock_guard<std::mutex> lock(server->mutex);
+            const auto                  cancelled = server->jobs.at(id);
+            server->active_training               = &finetuner;
+            server->training_id                   = id;
+            if (cancelled->load()) {
+                finetuner.requestPause(server->pause_options.count(id) ? server->pause_options.at(id) : false);
+            }
+        }
+        struct publication {
+            qvac_fabric_server & server;
+            ~publication() {
+                std::lock_guard<std::mutex> lock(server.mutex);
+                server.active_training = nullptr;
+            }
+        } registration{ *server };
+        FinetuneTerminalResult::Stats stats;
+        const auto                    result   = finetuner.finetune(params, &stats, [&](const auto & progress) {
+            const auto event = json({
+                                        { "type",  "finetune_progress"     },
+                                        { "stats",
+                                         { { "is_train", progress.isTrain },
+                                            { "loss", progress.loss },
+                                            { "loss_uncertainty", progress.lossUncertainty },
+                                            { "accuracy", progress.accuracy },
+                                            { "accuracy_uncertainty", progress.accuracyUncertainty },
+                                            { "global_steps", progress.globalSteps },
+                                            { "current_epoch", progress.currentEpoch },
+                                            { "current_batch", progress.currentBatch },
+                                            { "total_batches", progress.totalBatches },
+                                            { "elapsed_ms", progress.elapsedMs },
+                                            { "eta_ms", progress.etaMs } } }
+            })
+                                   .dump();
+            callback(event.data(), event.size(), user);
+        });
+        json                          terminal = {
+            { "op",     "finetune"                              },
+            { "status", result                                  },
+            { "stats",
+             { { "train_loss", stats.trainLoss },
+                { "train_loss_uncertainty", stats.trainLossUncertainty },
+                { "val_loss", stats.valLoss },
+                { "val_loss_uncertainty", stats.valLossUncertainty },
+                { "train_accuracy", stats.trainAccuracy },
+                { "train_accuracy_uncertainty", stats.trainAccuracyUncertainty },
+                { "val_accuracy", stats.valAccuracy },
+                { "val_accuracy_uncertainty", stats.valAccuracyUncertainty },
+                { "learning_rate", stats.learningRate },
+                { "global_steps", stats.globalSteps },
+                { "epochs_completed", stats.epochsCompleted } } }
+        };
+        const auto event = terminal.dump();
+        callback(event.data(), event.size(), user);
+    });
+    if (server) {
+        std::lock_guard<std::mutex> lock(server->mutex);
+        server->jobs.erase(id);
+        server->pause_options.erase(id);
+    }
+    return status;
 }

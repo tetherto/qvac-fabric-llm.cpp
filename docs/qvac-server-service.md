@@ -13,10 +13,13 @@ keeping the same C boundary and server execution implementation.
 
 ## Ownership
 
-Call `qvac_fabric_server_abi()` before use. ABI 1 accepts length-delimited JSON
-matching the existing addon configuration and text-message payload. Supported
-load settings are explicitly enumerated in `configure()`; unsupported settings
-and request fields fail with an error rather than being ignored.
+Call `qvac_fabric_server_abi()` before use. ABI 2 accepts length-delimited JSON
+matching the existing addon configuration and input envelopes, with media bytes
+passed separately as borrowed buffers. Configuration and backend policy live in
+`tools/server/qvac-compat`; server-common/server-context own inference. The
+compatibility policy is adapted from the existing addon and keeps its platform
+placement restrictions. Invalid configurations return status -2; execution errors
+return -1. `create_ex` also returns that status for asynchronous addon loading.
 
 Create and destroy engines on a host worker, not the JS thread. Each engine owns
 one server context and its loop. The host loads Fabric's matching backends before
@@ -36,16 +39,27 @@ inside Fabric. No STL object or server-internal type is part of the C ABI.
 
 ## Current scope
 
-Implemented: text history, chat-template application, streaming, independent
-concurrent requests, per-job cancellation including cancel-before-run, basic
-generation overrides, raw/history token counting and basic runtime statistics.
+The implementation covers text and image input (buffers, paths and ordered
+parts), tools and structured generation, batch groups, prefill and named cache
+operations, fit preflight and an exclusive LoRA training entry point. Training
+and configuration compatibility code is owned by this package; the addon only
+marshals arguments and events. All generation is scheduled and decoded by
+server-context, including draft-model inference.
 
-Not yet implemented: batch groups, QVAC named/persistent cache semantics,
-prefill, media input, tools, structured output, fit preflight, fine-tuning,
-complete stop/concurrency/speculative metrics and a cooperative Wasm driver.
-These remain required before replacing the production addon on all platforms.
-The PoC rejects unsupported calls. GPU/backend selection and mobile packaging
-need their own validation; the first model-backed conformance run is CPU/Linux.
+Cache snapshot, restore and file operations run as tasks on the context owner
+thread. A service lease binds a conversation key to a slot while a request is
+live. Prefill cancellation restores its prior snapshot, including draft context
+and speculative state. Training takes an exclusive engine gate, flushes named
+caches, releases the inference context, owns the training context and restores
+the inference service before returning. Callers must still enforce exclusive
+job admission so another request cannot enter while training is queued.
+
+Validation is in progress. Cache-file interoperability, extended checkpoint and
+RAM policies, GPU performance, all platform builds and a cooperative Wasm driver
+remain production cutover gates. Passing the small C conformance test alone is
+not feature or platform parity. The QVAC PoC CI lane additionally runs unchanged
+integration suites and local release validation compares published same-version
+packages.
 
 ## Model-backed conformance test
 

@@ -110,12 +110,20 @@ install(FILES ${_qvac_sc_headers}
 if(NOT QVAC_FABRIC_SERVER_SERVICE)
     return()
 endif()
-add_library(qvac-server-service STATIC tools/server/qvac-server.cpp)
+add_library(qvac-server-service STATIC tools/server/qvac-server.cpp
+    tools/server/qvac-compat/model-interface/LoadFitNormalization.cpp
+    tools/server/qvac-compat/model-interface/ModelMetadata.cpp
+    tools/server/qvac-compat/utils/BackendSelection.cpp
+    tools/server/qvac-compat/handlers/LoadConfigHandlers.cpp
+    tools/server/qvac-compat/handlers/LlmParsers.cpp
+    tools/server/qvac-compat/model-interface/LlamaFinetuner.cpp
+    tools/server/qvac-compat/model-interface/LlamaFinetuningHelpers.cpp)
+target_compile_features(qvac-server-service PRIVATE cxx_std_20)
 set_target_properties(qvac-server-service PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_compile_definitions(qvac-server-service PRIVATE QVAC_SERVER_BUILD)
 target_include_directories(qvac-server-service PRIVATE
-    tools/server common tools/mtmd ${PROJECT_SOURCE_DIR})
+    tools/server tools/server/qvac-compat common tools/mtmd ${PROJECT_SOURCE_DIR})
 target_link_libraries(qvac-server-service PRIVATE server-context)
 install(TARGETS qvac-server-service EXPORT llama-targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

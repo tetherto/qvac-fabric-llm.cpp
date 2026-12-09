@@ -893,7 +893,7 @@ struct server_slot {
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, double & encode_ms, int64_t & encode_tiles) {
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
@@ -920,7 +920,10 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    const auto encode_start = ggml_time_us();
     res = mtmd_batch_encode(mbatch.get());
+    encode_ms += (ggml_time_us() - encode_start) / 1000.0;
+    if (res == 0) encode_tiles += n_added;
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -934,7 +937,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out, double & encode_ms, int64_t & encode_tiles) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
@@ -1001,7 +1004,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
     // otherwise, the batch is either uninitialized or is used up
     // we need to create & encode a new batch
-    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+    if (encode_mtmd_chunk(slot, mbatch, idx, encode_ms, encode_tiles) != 0) {
         return -1;
     }
 
@@ -1133,6 +1136,7 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+    std::vector<uint64_t> qvac_decode_counts;
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -2345,6 +2349,7 @@ private:
         res->n_decoded             = slot.stats.n_gen;
         res->n_prompt_tokens       = slot.task->n_tokens();
         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
+        res->n_tokens_cached       = slot.prompt.n_tokens();
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
 
         res->verbose           = slot.task->params.verbose;
@@ -2358,7 +2363,7 @@ private:
         }
 
         // populate timings if this is final response or timings_per_token is enabled
-        if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
+        if (slot.stop != STOP_TYPE_NONE || slot.stats.n_gen == 1 || slot.task->params.timings_per_token) {
             res->stats = slot.stats;
         }
 
@@ -3191,6 +3196,39 @@ private:
 
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_QVAC_CACHE:
+                {
+                    auto * slot = get_slot_by_id(task.id_slot);
+                    if (!slot) { send_error(task, "Invalid cache slot", ERROR_TYPE_INVALID_REQUEST); break; }
+                    if (slot->is_processing()) { queue_tasks.defer(std::move(task)); break; }
+                    auto result = std::make_unique<server_task_result_qvac_cache>();
+                    result->id = task.id;
+                    try {
+                        if (task.qvac_restore) {
+                            slot->prompt_clear();
+                            const auto & state = task.qvac_state;
+                            if (state && state->prompt.n_tokens()) {
+                                const auto & main = state->data.main;
+                                if (llama_state_seq_set_data_ext(ctx_tgt, main.data(), main.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) != main.size()) throw std::runtime_error("unable to restore cache snapshot");
+                                if (ctx_dft) {
+                                    const auto & draft = state->data.drft;
+                                    if (llama_state_seq_set_data_ext(ctx_dft, draft.data(), draft.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) != draft.size()) throw std::runtime_error("unable to restore draft cache snapshot");
+                                }
+                                slot->prompt = state->prompt.clone();
+                                common_speculative_set_state(spec.get(), slot->id, state->qvac_spec);
+                            }
+                        } else {
+                            server_prompt_cache snapshot(0, 0);
+                            if (slot->prompt.n_tokens()) {
+                                if (!slot->prompt_save(snapshot)) throw std::runtime_error("unable to snapshot cache");
+                                auto state = std::make_shared<server_prompt_cache_state>(std::move(snapshot.states.back()));
+                                common_speculative_get_state(spec.get(), slot->id, state->qvac_spec);
+                                result->state = std::move(state);
+                            }
+                        }
+                    } catch (const std::exception & e) { send_error(task, e.what(), ERROR_TYPE_SERVER); break; }
+                    queue_results.send(std::move(result));
+                } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
                     const int id_slot = task.slot_action.id_slot;
@@ -3280,6 +3318,17 @@ private:
                         nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
                         if (nread != 0) {
                             packed.resize(std::max<size_t>(1, n_packed));
+                            if (task.params.qvac_contract) {
+                                // Validate the token metadata before changing KV state. A file
+                                // from a larger context must fail at load, even if the pool has room.
+                                std::ifstream input(filepath, std::ios::binary);
+                                input.seekg(nread);
+                                input.read(reinterpret_cast<char *>(packed.data()), n_packed * sizeof(llama_token));
+                                if (!input) throw std::runtime_error("Truncated cache token metadata");
+                                auto saved = server_tokens::deserialize(llama_tokens(packed.begin(), packed.begin() + n_packed), mctx != nullptr);
+                                if (saved.size() > size_t(slot->n_ctx)) throw std::runtime_error(string_format(
+                                    "cached prompt (%zu tokens) exceeds the context limit of %d tokens", saved.size(), slot->n_ctx));
+                            }
                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
                         }
                         if (nread == 0) {
@@ -4106,7 +4155,11 @@ private:
                         } else {
                             if (slot.task->n_tokens() >= slot.n_ctx) {
                                 send_error(slot,
-                                           string_format("request (%d tokens) exceeds the available context size (%d "
+                                           slot.task->params.qvac_contract ? [&] {
+                                               const auto cached = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                               if (cached > 0 && slot.task->params.qvac_restored_conversation) return string_format("context overflow: cached tokens %d plus prompt tokens %d exceeds the max context tokens %d", int(cached), slot.task->n_tokens() - int(cached), slot.n_ctx);
+                                               return string_format("context overflow: prompt tokens %d, max context tokens %d", slot.task->n_tokens(), slot.n_ctx);
+                                           }() : string_format("request (%d tokens) exceeds the available context size (%d "
                                                          "tokens), try increasing it",
                                                          slot.task->n_tokens(), slot.n_ctx),
                                            ERROR_TYPE_EXCEED_CONTEXT_SIZE);
@@ -4432,9 +4485,11 @@ private:
 
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
+                        double encode_ms = 0;
+                        int64_t encode_tiles = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out, encode_ms, encode_tiles);
                         });
 
                         if (res != 0) {
@@ -4444,6 +4499,9 @@ private:
                             return; // the slot is done, skip it entirely
                         }
 
+                        slot.stats.qvac_vision_encode_ms += encode_ms;
+                        slot.stats.qvac_vision_encode_tiles += encode_tiles;
+                        slot.stats.qvac_prompt_ms += (ggml_time_us() - t_decode_start) / 1000.0;
                         metrics_queue_prompt(n_tokens_out);
                         slot.stats.n_prompt_processed += n_tokens_out;
                         slot.stats.update_prompt_last();
@@ -4635,9 +4693,14 @@ private:
             if (!embd) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
+                double encode_ms = 0;
+                int64_t encode_tiles = 0;
                 queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx, encode_ms, encode_tiles);
                 });
+                slot.stats.qvac_vision_encode_ms += encode_ms;
+                slot.stats.qvac_vision_encode_tiles += encode_tiles;
+                slot.stats.qvac_prompt_ms += encode_ms;
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
 
@@ -4748,7 +4811,19 @@ private:
 
             return false; // retry with the updated n_batch
         } else {
-            // success, apply batch metrics
+            // Count only successful decode work, weighted by each sequence's tokens.
+            qvac_decode_counts.assign(slots.size(), 0);
+            auto & tokens_per_slot = qvac_decode_counts;
+            size_t active = 0;
+            for (int i = off; i < off + batch.view.size(); ++i) {
+                const auto index = batch.tokens[i].id_slot;
+                if (index < 0 || size_t(index) >= tokens_per_slot.size()) throw std::logic_error("invalid batch slot");
+                if (tokens_per_slot[index]++ == 0) ++active;
+            }
+            for (auto & slot : slots) {
+                slot.stats.qvac_concurrency_weight += tokens_per_slot[slot.id] * active;
+                slot.stats.qvac_token_weight += tokens_per_slot[slot.id];
+            }
             metrics_post_decode(off, batch.view.size(), has_output);
         }
 
@@ -4868,7 +4943,7 @@ private:
                 if (!is_inside_view(slot.i_batch) || (slot.can_speculate() && !slot.spec_draft.empty())) {
                     continue;
                 }
-                const bool done_prompt = slot.state == SLOT_STATE_DONE_PROMPT && slot.task->need_sampling();
+                const bool done_prompt = slot.state == SLOT_STATE_DONE_PROMPT && slot.task->need_sampling() && slot.task->params.n_predict != 0;
                 if (done_prompt || slot.state == SLOT_STATE_GENERATING) {
                     to_sample.push_back(&slot);
                 }
@@ -4890,6 +4965,16 @@ private:
             }
 
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                if (slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.n_predict == 0) {
+                    llama_synchronize(ctx_tgt);
+                    slot.stats.update_prompt_last();
+                    slot.stats.update_gen_last();
+                    slot.stop = STOP_TYPE_LIMIT;
+                    send_final_response(slot);
+                    slot.release();
+                    slot.i_batch = -1;
+                    return;
+                }
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch.view);
@@ -5218,9 +5303,13 @@ private:
         // advance the prompt timing of the slots that had tokens in this batch
         // note: a second pass, it must run after the sync to reflect the compute
         const int64_t t_now = ggml_time_us();
+        const double token_ms = n_tokens > 0 ? double(t_now - t_decode_start) / (1000.0 * n_tokens) : 0;
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
             auto & slot = slots[t.id_slot];
+            if (slot.stats.is_set()) {
+                (t.is_prompt ? slot.stats.qvac_prompt_ms : slot.stats.qvac_decode_ms) += token_ms;
+            }
             if (t.is_prompt && slot.stats.is_set()) {
                 slot.stats.set_prompt_last(t_now);
             }
@@ -5405,6 +5494,26 @@ void server_context::qvac_set_media_limits(uint64_t max_image_pixels, uint64_t m
 // server_routes
 //
 
+server_http_res_ptr server_routes::qvac_chat(const server_http_req & req, std::vector<raw_buffer> files) {
+    if (!files.empty() && !meta->has_inp_image && !meta->has_inp_audio && !meta->has_inp_video) {
+        throw std::invalid_argument("media input requires a multimodal projector");
+    }
+    json body = json::parse(req.body);
+    common_chat_session session;
+    json prepared = oaicompat_chat_params_parse(ctx_server.vocab, body, meta->chat_params, files, session, true);
+    prepared["qvac_contract"] = true;
+    prepared["qvac_restored_conversation"] = json_value(body, "qvac_restored_conversation", false);
+    if (params.verbosity >= 3) {
+        auto display = prepared.at("prompt").get<std::string>();
+        const std::string marker = get_media_marker();
+        for (size_t at = 0; (at = display.find(marker, at)) != std::string::npos; at += 11) {
+            display.replace(at, marker.size(), "<__media__>");
+        }
+        LOG_DBG("formatted prompt: %s\n", display.c_str());
+    }
+    return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -5448,7 +5557,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (ctx_server.mctx != nullptr && (res_type != TASK_RESPONSE_TYPE_NONE || !files.empty())) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -5469,6 +5578,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     params,
                     meta->logit_bias_eog,
                     data);
+            task.params.qvac_contract = json_value(data, "qvac_contract", false);
+            task.params.qvac_restored_conversation = json_value(data, "qvac_restored_conversation", false);
 
             task.apply_chat_session(chat_session);
 

@@ -146,6 +146,11 @@ json format_error_response(const std::string & message, const enum error_type ty
 json server_slot_stats::to_json() const {
     json base = {
         {"cache_n",                n_prompt_cached},
+        {"qvac_prompt_ms",          qvac_prompt_ms},
+        {"qvac_decode_ms",          qvac_decode_ms},
+        {"vision_encode_ms",        qvac_vision_encode_ms},
+        {"vision_encode_tiles",     qvac_vision_encode_tiles},
+        {"avg_concurrent_seq",     qvac_token_weight ? double(qvac_concurrency_weight) / qvac_token_weight : 1.0},
 
         {"prompt_n",               n_prompt_processed},
         {"prompt_ms",              t_prompt_ms()},
@@ -1454,7 +1459,7 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, bool preloaded_media = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "image_url") {
@@ -1501,6 +1506,8 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             p.erase("input_video");
             p.erase("video_url");
 
+        } else if (type == "media_marker" && preloaded_media) {
+            p["text"] = get_media_marker();
         } else if (type != "text" && type != "tool_reference") {
             throw std::invalid_argument("unsupported content[].type");
         }
@@ -1533,7 +1540,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    bool preloaded_media)
 {
     json llama_params;
 
@@ -1619,7 +1627,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files);
+        oaicompat_content_load_media(content, opt, out_files, preloaded_media);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
