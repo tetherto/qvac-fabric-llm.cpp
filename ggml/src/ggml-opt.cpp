@@ -50,6 +50,12 @@ struct ggml_opt_context {
     struct ggml_tensor * labels  = nullptr;
     struct ggml_tensor * masks   = nullptr;
 
+    // labels_from_ids: small inputs that labels and masks are built from in the graph
+    bool                 labels_from_ids = false;
+    struct ggml_tensor * label_idx       = nullptr;
+    struct ggml_tensor * mask_idx        = nullptr;
+    struct ggml_tensor * mask_val        = nullptr;
+
     struct ggml_tensor * loss     = nullptr;
     struct ggml_tensor * pred     = nullptr;
     struct ggml_tensor * ncorrect = nullptr;
@@ -333,6 +339,7 @@ struct ggml_opt_params ggml_opt_default_params(
         /*get_opt_pars_ud =*/ nullptr,
         /*optimizer       =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
         /*loss_scale      =*/ 1.0f,
+        /*labels_from_ids =*/ false,
     };
 }
 
@@ -394,6 +401,18 @@ static ggml_cgraph * dup_graph(ggml_context * ctx, ggml_cgraph * src) {
     }
 
     return dst;
+}
+
+// labels_from_ids: a tensor shaped `like`, zero except vals[i] written at flat index idx[i]
+static ggml_tensor * ggml_opt_build_sparse(ggml_context * ctx, const ggml_tensor * like, ggml_tensor * idx, ggml_tensor * vals, bool output) {
+    ggml_tensor * base = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, like->ne);
+    if (output) {
+        ggml_set_output(base);
+    }
+    ggml_tensor * t = ggml_fill_inplace(ctx, base, 0.0f);
+    t = ggml_reshape_2d(ctx, t, 1, ggml_nelements(t));
+    t = ggml_set_rows(ctx, t, vals, idx);
+    return ggml_reshape_4d(ctx, t, like->ne[0], like->ne[1], like->ne[2], like->ne[3]);
 }
 
 static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
@@ -460,6 +479,21 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
 
     struct ggml_context * ctx_results = opt_ctx->static_graphs ? opt_ctx->ctx_static : opt_ctx->ctx_compute;
 
+    if (opt_ctx->labels_from_ids) {
+        const int64_t nrows = ggml_nrows(opt_ctx->outputs);
+        opt_ctx->label_idx = ggml_new_tensor_1d(ctx_results, GGML_TYPE_I64, nrows);
+        ggml_set_input(opt_ctx->label_idx);
+        ggml_set_name(opt_ctx->label_idx, "label_idx");
+        if (opt_ctx->loss_type == GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_MASKED) {
+            opt_ctx->mask_idx = ggml_new_tensor_1d(ctx_results, GGML_TYPE_I64, nrows);
+            ggml_set_input(opt_ctx->mask_idx);
+            ggml_set_name(opt_ctx->mask_idx, "mask_idx");
+            opt_ctx->mask_val = ggml_new_tensor_2d(ctx_results, GGML_TYPE_F32, 1, nrows);
+            ggml_set_input(opt_ctx->mask_val);
+            ggml_set_name(opt_ctx->mask_val, "mask_val");
+        }
+    }
+
     switch (opt_ctx->loss_type) {
         case GGML_OPT_LOSS_TYPE_MEAN: {
             opt_ctx->loss = ggml_sum(ctx_results, opt_ctx->outputs);
@@ -477,8 +511,14 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
             break;
         }
         case GGML_OPT_LOSS_TYPE_CROSS_ENTROPY: {
-            opt_ctx->labels = ggml_dup_tensor(ctx_results, opt_ctx->outputs);
-            ggml_set_input(opt_ctx->labels);
+            if (opt_ctx->labels_from_ids) {
+                ggml_tensor * ones = ggml_fill_inplace(ctx_results,
+                    ggml_new_tensor_2d(ctx_results, GGML_TYPE_F32, 1, ggml_nrows(opt_ctx->outputs)), 1.0f);
+                opt_ctx->labels = ggml_opt_build_sparse(ctx_results, opt_ctx->outputs, opt_ctx->label_idx, ones, false);
+            } else {
+                opt_ctx->labels = ggml_dup_tensor(ctx_results, opt_ctx->outputs);
+                ggml_set_input(opt_ctx->labels);
+            }
             ggml_set_name(opt_ctx->labels, "labels");
             opt_ctx->loss = ggml_cross_entropy_loss(ctx_results, opt_ctx->outputs, opt_ctx->labels);
             ggml_set_name(opt_ctx->loss, "loss_cross_entropy");
@@ -490,12 +530,17 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
             break;
         }
         case GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_MASKED: {
-            opt_ctx->labels = ggml_dup_tensor(ctx_results, opt_ctx->outputs);
-            ggml_set_input(opt_ctx->labels);
-            ggml_set_name(opt_ctx->labels, "labels");
-            opt_ctx->masks = ggml_new_tensor(ctx_results, GGML_TYPE_F32, GGML_MAX_DIMS, opt_ctx->outputs->ne);
-            ggml_set_input(opt_ctx->masks);
+            if (opt_ctx->labels_from_ids) {
+                opt_ctx->labels = ggml_opt_build_sparse(ctx_results, opt_ctx->outputs, opt_ctx->label_idx, opt_ctx->mask_val, false);
+                opt_ctx->masks  = ggml_opt_build_sparse(ctx_results, opt_ctx->outputs, opt_ctx->mask_idx,  opt_ctx->mask_val, true);
+            } else {
+                opt_ctx->labels = ggml_dup_tensor(ctx_results, opt_ctx->outputs);
+                ggml_set_input(opt_ctx->labels);
+                opt_ctx->masks = ggml_new_tensor(ctx_results, GGML_TYPE_F32, GGML_MAX_DIMS, opt_ctx->outputs->ne);
+                ggml_set_input(opt_ctx->masks);
+            }
             ggml_set_output(opt_ctx->masks);
+            ggml_set_name(opt_ctx->labels, "labels");
             ggml_set_name(opt_ctx->masks, "masks");
             opt_ctx->loss = ggml_cross_entropy_loss_masked(ctx_results, opt_ctx->outputs, opt_ctx->labels, opt_ctx->masks);
             ggml_set_name(opt_ctx->loss, "loss_cross_entropy_masked");
@@ -705,9 +750,14 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
 
     result->loss_scale = params.loss_scale > 0.0f ? params.loss_scale : 1.0f;
 
+    result->labels_from_ids = params.labels_from_ids;
+
     GGML_ASSERT(result->opt_period >= 1);
 
     result->static_graphs = result->ctx_compute;
+
+    GGML_ASSERT(!result->labels_from_ids || (!result->static_graphs &&
+        (result->loss_type == GGML_OPT_LOSS_TYPE_CROSS_ENTROPY || result->loss_type == GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_MASKED)));
 
     if (!result->static_graphs) {
         GGML_ASSERT(!result->inputs);
@@ -771,6 +821,18 @@ struct ggml_tensor * ggml_opt_labels(ggml_opt_context_t opt_ctx) {
 
 struct ggml_tensor * ggml_opt_masks(ggml_opt_context_t opt_ctx) {
     return opt_ctx->masks;
+}
+
+struct ggml_tensor * ggml_opt_label_idx(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->label_idx;
+}
+
+struct ggml_tensor * ggml_opt_mask_idx(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->mask_idx;
+}
+
+struct ggml_tensor * ggml_opt_mask_val(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->mask_val;
 }
 
 struct ggml_tensor * ggml_opt_loss(ggml_opt_context_t opt_ctx) {
@@ -1074,13 +1136,11 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
         int64_t total_valid = 0;
         const int64_t nr = opt_ctx->masks->ne[1];
 
-        const size_t mask_size = ggml_nbytes(opt_ctx->masks);
-        std::vector<float> mask_data(mask_size / sizeof(float));
-        ggml_backend_tensor_get(opt_ctx->masks, mask_data.data(), 0, mask_size);
+        // only the first value of each row is used, so do not copy the whole mask
+        std::vector<float> mask_data(nr);
+        ggml_backend_tensor_get_2d(opt_ctx->masks, mask_data.data(), 0, sizeof(float), nr, opt_ctx->masks->nb[1], sizeof(float));
 
-        for (int64_t i1 = 0; i1 < nr; i1++) {
-            const size_t idx = i1 * (opt_ctx->masks->ne[0]);
-            const float mask_value = mask_data[idx];
+        for (const float mask_value : mask_data) {
             if (mask_value > 0.5f) {
                 total_valid++;
             }
