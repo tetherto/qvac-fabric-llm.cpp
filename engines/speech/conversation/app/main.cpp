@@ -20,12 +20,18 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 
 namespace qvac::conversation::app {
 namespace {
 constexpr float microphone_visual_gain = 8.0f;
 constexpr int milliseconds_per_second = 1000;
+
+TerminalDisplay & terminal_display() {
+    static TerminalDisplay display(std::cout);
+    return display;
+}
 
 LiveRecognitionOptions live_recognition_options(const Options & options) {
     LiveRecognitionOptions live;
@@ -34,11 +40,13 @@ LiveRecognitionOptions live_recognition_options(const Options & options) {
     return live;
 }
 
+void publish_partial_transcript(EventWriter & events, int turn, const std::string & text) {
+    events.text("transcript_partial", text, turn);
+    if (!events.enabled()) terminal_display().preview(turn, text);
+}
+
 LiveRecognition::PartialCallback partial_transcripts(EventWriter & events) {
-    return [&events](int turn, const std::string & text) {
-        events.text("transcript_partial", text, turn);
-        if (!events.enabled() && !text.empty()) std::cout << "\nYou (live): " << escape_terminal_text(text) << '\n' << std::flush;
-    };
+    return [&events](int turn, const std::string & text) { publish_partial_transcript(events, turn, text); };
 }
 
 class SpeechProgressBinding {
@@ -102,7 +110,7 @@ class UnusedRecognizer final : public Recognizer {
 void report_state(EventWriter & events, const std::string & state,
                   const std::string & message = {}, int turn = 0) {
     events.state(state, message, turn);
-    if (!events.enabled() && !message.empty()) std::cout << escape_terminal_text(message) << '\n' << std::flush;
+    if (!events.enabled() && !message.empty()) terminal_display().write(escape_terminal_text(message) + '\n');
 }
 
 TurnCallbacks callbacks_for(AudioOutput & output, const std::atomic<bool> & stop,
@@ -116,14 +124,14 @@ TurnCallbacks callbacks_for(AudioOutput & output, const std::atomic<bool> & stop
         if (activity->cancellation.cancelled()) return;
         events.text("transcript", text, turn);
         events.state(will_reply ? "thinking" : "listening", {}, turn);
-        if (!events.enabled()) std::cout << "You: " << escape_terminal_text(text) << '\n';
+        if (!events.enabled()) terminal_display().transcript(turn, text);
     };
     callbacks.on_text = [&events, turn, activity](const std::string & text) {
         std::lock_guard<std::mutex> lock(activity->events_mutex);
         if (activity->cancellation.cancelled()) return;
         events.state("answering", {}, turn);
         events.text("assistant_text", text, turn);
-        if (!events.enabled()) std::cout << escape_terminal_text(text) << ' ' << std::flush;
+        if (!events.enabled()) terminal_display().write(escape_terminal_text(text) + ' ');
     };
     callbacks.on_audio = [&output, &stop, &events, turn, activity](const float * samples, std::size_t count, int rate) {
         {
@@ -153,7 +161,7 @@ Audio capture_user_turn(const Options & options, const std::atomic<bool> & stop,
             const auto message = "That turn exceeded " + std::to_string(options.capture.maximum_utterance_ms / 1000) +
                 " seconds and was discarded. Please repeat in a shorter turn. Listening.";
             events.notice(message, /*actionable=*/true);
-            if (!events.enabled()) std::cout << '\n' << message << '\n' << std::flush;
+            if (!events.enabled()) terminal_display().write('\n' + message + '\n');
         },
         [&events](float rms) { events.input_level(rms * microphone_visual_gain); },
         [&transcription](const CaptureUpdate & update) { return transcription.observe(update); });
@@ -168,17 +176,19 @@ void report_turn(EventWriter & events, int turn, std::int64_t milliseconds,
     if (result.speech_failed) {
         constexpr auto message = "Speech synthesis stopped before the answer finished. You can continue the conversation.";
         events.notice(message, /*actionable=*/true);
-        if (!events.enabled()) std::cout << '\n' << message << "\n" << escape_terminal_text(result.speech_error) << '\n';
+        if (!events.enabled()) terminal_display().write(std::string("\n") + message + '\n' + escape_terminal_text(result.speech_error) + '\n');
     }
     events.turn_end(turn, milliseconds, pipeline.history().size(), result);
     events.state(result.interrupted ? "listening" : "idle", {}, turn);
     if (events.enabled()) return;
-    std::cout << "\n[turn " << turn << ", " << milliseconds << " ms, history " << pipeline.history().size() << " messages";
-    if (result.output_limited) std::cout << ", reply limit reached";
-    if (result.cancelled) std::cout << ", cancelled";
-    if (result.interrupted) std::cout << ", interrupted";
-    if (result.speech_failed) std::cout << ", speech failed";
-    std::cout << "]\n";
+    std::ostringstream summary;
+    summary << "\n[turn " << turn << ", " << milliseconds << " ms, history " << pipeline.history().size() << " messages";
+    if (result.output_limited) summary << ", reply limit reached";
+    if (result.cancelled) summary << ", cancelled";
+    if (result.interrupted) summary << ", interrupted";
+    if (result.speech_failed) summary << ", speech failed";
+    summary << "]\n";
+    terminal_display().write(summary.str());
 }
 
 void refine_playback_feedback(PlaybackFeedback & feedback, Pipeline & pipeline,
@@ -226,7 +236,7 @@ void run_turns(const Options & options, Pipeline & pipeline, AudioOutput & outpu
         output.drain();
         progress.finish(pipeline, result, activity->cancellation, options.play);
         if (options.playback_feedback == "word") playback_feedback.remember(output.take_played_speech(), result, turn);
-        if (transcription && result.transcript.empty()) events.text("transcript_partial", {}, turn);
+        if (transcription && result.transcript.empty()) publish_partial_transcript(events, turn, {});
         const auto elapsed = std::chrono::steady_clock::now() - start;
         report_turn(events, turn, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), pipeline, result);
         if (result.cancelled) break;
@@ -236,7 +246,7 @@ void run_turns(const Options & options, Pipeline & pipeline, AudioOutput & outpu
 void report_unrecognized(EventWriter & events) {
     constexpr auto message = "I heard audio but could not transcribe clear words. Please try again.";
     events.notice(message);
-    if (!events.enabled()) std::cout << '\n' << message << '\n' << std::flush;
+    if (!events.enabled()) terminal_display().write(std::string("\n") + message + '\n');
 }
 
 void install_interruption(PersistentAudioInput & input, AudioOutput & output,
@@ -341,7 +351,7 @@ private:
     void trace(int turn, const std::string & message) {
         if (!diagnostics_enabled_) return;
         std::lock_guard<std::mutex> lock(trace_mutex_);
-        std::cerr << "[interjection turn=" << turn << "] " << message << '\n';
+        terminal_display().diagnostic(std::cerr, "[interjection turn=" + std::to_string(turn) + "] " + message + '\n');
     }
 
     std::optional<ListeningTurn> deliver(PersistentAudioInput & input, const InterjectionDecision & decision,
@@ -352,7 +362,7 @@ private:
             accepted();
             constexpr auto message = "The assistant is joining the conversation.";
             events.notice(message);
-            if (!events.enabled()) std::cout << '\n' << message << '\n' << std::flush;
+            if (!events.enabled()) terminal_display().write(std::string("\n") + message + '\n');
             trace(turn, "accepted");
         });
         if (delivered && delivered->interjection.empty()) trace(turn, "delivery=ordinary_reply_after_endpoint");
@@ -387,7 +397,7 @@ private:
     void disable(EventWriter & events, const std::exception & error) {
         enabled_ = false;
         events.notice("Interjection checks stopped after an inference error. Normal conversation continues.");
-        std::cerr << "Interjection check failed: " << escape_terminal_text(error.what()) << '\n';
+        terminal_display().diagnostic(std::cerr, "Interjection check failed: " + escape_terminal_text(error.what()) + '\n');
     }
 
     InterjectionDecision decide(const Pipeline & pipeline, const InterjectionCandidate & candidate,
@@ -439,12 +449,12 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, int pla
         [&events] {
             constexpr auto message = "That turn exceeded the recording limit and was discarded. Please repeat in a shorter turn.";
             events.notice(message, /*actionable=*/true);
-            if (!events.enabled()) std::cout << '\n' << message << '\n';
+            if (!events.enabled()) terminal_display().write(std::string("\n") + message + '\n');
         },
         [&events](float rms) { events.input_level(rms * microphone_visual_gain); },
         [&events](const std::string & message) {
             events.notice(message);
-            if (!events.enabled()) std::cout << '\n' << message << '\n' << std::flush;
+            if (!events.enabled()) terminal_display().write('\n' + message + '\n');
         },
         [&transcription, &interjections](const CaptureUpdate & update) {
             const auto accepted = transcription.observe(update);
@@ -477,8 +487,8 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, int pla
         input.set_interrupt_handler({});
         progress.finish(pipeline, result, activity->cancellation, options.play);
         if (options.playback_feedback == "word") playback_feedback.remember(output.take_played_speech(), result, turn);
+        if (result.transcript.empty()) publish_partial(turn, {});
         if (result.transcript.empty() && !result.cancelled) report_unrecognized(events);
-        if (result.transcript.empty()) events.text("transcript_partial", {}, turn);
         const auto elapsed = std::chrono::steady_clock::now() - start;
         report_turn(events, turn, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), pipeline, result);
         if (result.cancelled && !result.interrupted) break;
@@ -529,6 +539,7 @@ int run_session(Options options, EventWriter & events) {
         AudioOutput output(options.play, options.playback_device, options.output_wav, controls.stop());
         run_turns(options, pipeline, output, controls, cancellation, events, *recognizer);
     }
+    if (!events.enabled()) terminal_display().clear_preview();
     events.state("stopped");
     return controls.stop().load() ? 130 : 0;
 }
@@ -560,6 +571,7 @@ int main(int argc, char ** argv) {
         qvac::conversation::configure_runtime_logging(options.verbose);
         return run_session(options, events);
     } catch (const std::exception & error) {
+        if (!events.enabled()) terminal_display().clear_preview();
         try { events.state("error", error.what()); }
         catch (...) { /* The event sink may be the source of the failure. */ }
         std::cerr << "Error: " << escape_terminal_text(error.what()) << "\nUse --help for usage.\n";

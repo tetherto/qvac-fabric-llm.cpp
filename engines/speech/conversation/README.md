@@ -353,9 +353,10 @@ hearing or capability acknowledgement does not pass.
 
 ### Live transcripts and user interruption
 
-Microphone input now publishes live transcript hypotheses while the user speaks,
-including with `--no-interruption`. Each hypothesis replaces the previous preview;
-the final transcript is committed only after turn detection finds the endpoint.
+Microphone input publishes live transcript hypotheses while the user speaks,
+including with `--no-interruption`. In the native terminal, each hypothesis
+updates the same preview line, and the final transcript replaces it when turn
+detection finds the endpoint. Redirected output logs each update on its own line.
 The LLM waits for that final transcript before answering. File and supplied-text
 input retain their existing one-shot behavior. Preview decoding runs on a bounded
 worker queue, so capture and noise/echo detection continue during ASR inference.
