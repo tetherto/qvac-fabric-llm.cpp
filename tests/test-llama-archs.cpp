@@ -1713,40 +1713,40 @@ static void decode_qsa_rows_step(llama_context * ctx, common_batch & batch, cons
     GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
 }
 
-// a ubatch size and the bound on its pruned output rows, relative to the row's largest logit: 0 for byte-equal
-struct qsa_rows_case {
-    uint32_t n_ubatch;
-    float    max_rel_diff;
-};
+// pruning changes the row count, which can change a GEMM's reduction order (ARM: 3.7e-8 of the row's peak) and the
+// flash attention kernel; a pruned logit may differ from its full-graph logit by this much of the reference row's peak
+static constexpr float qsa_rows_max_rel_diff = 1e-6f;
 
-static float max_abs(const float * x, uint32_t n) {
-    float m = 0.0f;
+static float finite_abs_peak(const float * x, uint32_t n) {
+    float peak = 0.0f;
     for (uint32_t i = 0; i < n; ++i) {
-        m = std::max(m, std::fabs(x[i]));
+        GGML_ASSERT(std::isfinite(x[i]));
+        peak = std::max(peak, std::fabs(x[i]));
     }
-    return m;
+    return peak;
 }
 
-static float max_abs_diff(const float * a, const float * b, uint32_t n) {
-    float m = 0.0f;
+// false if a difference exceeds the bound or is NaN
+static bool all_within(const float * a, const float * b, uint32_t n, float bound) {
     for (uint32_t i = 0; i < n; ++i) {
-        m = std::max(m, std::fabs(a[i] - b[i]));
+        if (!(std::fabs(a[i] - b[i]) <= bound)) {
+            return false;
+        }
     }
-    return m;
+    return true;
 }
 
-// every QSA kernel computes a query row from that row alone, so a pruned output row equals its full-graph row when both
-// graphs take the same kernels
-static void assert_qsa_rows_logits(llama_context * pruned, llama_context * full, const qsa_rows_step & st, uint32_t n_vocab,
-        float max_rel_diff) {
+// a step whose rows are all outputs runs both graphs at the same width, so their logits must be byte-equal
+static void assert_qsa_rows_logits(llama_context * pruned, llama_context * full, const qsa_rows_step & st, uint32_t n_vocab) {
     for (const uint32_t i : st.outputs) {
         const float * actual   = llama_get_logits_ith(pruned, i - st.begin);
         const float * expected = llama_get_logits_ith(full,   i - st.begin);
         GGML_ASSERT(actual && expected);
-        if (max_rel_diff == 0.0f) {
+        const float peak = finite_abs_peak(expected, n_vocab);
+        if (st.outputs.size() == st.end - st.begin) {
             GGML_ASSERT(std::memcmp(actual, expected, n_vocab*sizeof(float)) == 0);
         } else {
-            GGML_ASSERT(max_abs_diff(actual, expected, n_vocab) <= max_rel_diff*max_abs(expected, n_vocab));
+            GGML_ASSERT(all_within(actual, expected, n_vocab, qsa_rows_max_rel_diff*peak));
         }
     }
 }
@@ -1759,7 +1759,7 @@ struct qsa_rows_pair {
 };
 
 static void run_qsa_rows_steps(const qsa_rows_pair & ctx, const std::vector<llama_token> & tokens,
-        const std::vector<qsa_rows_step> & steps, uint32_t n_vocab, float max_rel_diff) {
+        const std::vector<qsa_rows_step> & steps, uint32_t n_vocab) {
     common_batch pruned_batch(ctx.pruned), full_batch(ctx.full);
     for (const qsa_rows_step & st : steps) {
         ctx.pruned_rows->rows = ctx.full_rows->rows = -1;
@@ -1772,7 +1772,7 @@ static void run_qsa_rows_steps(const qsa_rows_pair & ctx, const std::vector<llam
         GGML_ASSERT(ctx.full_rows->rows == n_tokens);
         GGML_ASSERT(ctx.pruned_rows->rows == std::max<int64_t>(n_outputs, 1));
         GGML_ASSERT(qsa_seq_state(ctx.pruned) == qsa_seq_state(ctx.full));
-        assert_qsa_rows_logits(ctx.pruned, ctx.full, st, n_vocab, max_rel_diff);
+        assert_qsa_rows_logits(ctx.pruned, ctx.full, st, n_vocab);
     }
 }
 
@@ -1788,14 +1788,14 @@ static std::vector<qsa_rows_step> qsa_rows_steps(uint32_t n_ubatch) {
     };
 }
 
-static void test_qsa_rows_selection(llama_model * model, const qsa_rows_case & tc, ggml_op selection,
+static void test_qsa_rows_selection(llama_model * model, uint32_t n_ubatch, ggml_op selection,
         const std::vector<llama_token> & tokens, const std::string & last_attn, uint32_t n_vocab) {
     set_env_var("LLAMA_KV_ROWS_DISABLE", selection == GGML_OP_TOP_K_ROWS ? nullptr : "1");
     set_env_var("LLAMA_TOP_K_MASK_DISABLE", selection == GGML_OP_CONT ? "1" : nullptr);
 
     llama_context_params params = llama_context_default_params();
-    params.n_ctx = 4*tc.n_ubatch;
-    params.n_batch = params.n_ubatch = tc.n_ubatch;
+    params.n_ctx = 4*n_ubatch;
+    params.n_batch = params.n_ubatch = n_ubatch;
     params.n_threads = params.n_threads_batch = 2;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     params.cb_eval = observe_qsa_output_rows;
@@ -1810,8 +1810,7 @@ static void test_qsa_rows_selection(llama_model * model, const qsa_rows_case & t
     set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
     GGML_ASSERT(pruned && full);
 
-    run_qsa_rows_steps({ pruned.get(), full.get(), &pruned_rows, &full_rows }, tokens, qsa_rows_steps(tc.n_ubatch), n_vocab,
-            tc.max_rel_diff);
+    run_qsa_rows_steps({ pruned.get(), full.get(), &pruned_rows, &full_rows }, tokens, qsa_rows_steps(n_ubatch), n_vocab);
 }
 
 // The last QSA layer attends for the output rows only: a ubatch without outputs leaves the same state, and the output
@@ -1830,13 +1829,11 @@ static int test_qsa_output_rows(size_t seed, float stdev) {
     const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     const std::string last_attn = "attn_pregate-" + std::to_string(llama_model_n_layer(model.get()) - 1);
 
-    // under GGML_FA_TILE_Q (64) query rows both graphs take the same CPU flash attention kernel; from there the full
-    // graph takes the tiled one, which keeps Q in F32 where the pruned rows round it to F16 (3.7e-9 at most on x86)
-    const qsa_rows_case cases[] = { { 32, 0.0f }, { 64, 1e-6f } };
-    const auto tokens = get_tokens(3*cases[1].n_ubatch, n_vocab, seed);
-    for (const qsa_rows_case & tc : cases) {
+    const uint32_t ubatches[] = { 32, 64 };
+    const auto tokens = get_tokens(3*ubatches[1], n_vocab, seed);
+    for (const uint32_t n_ubatch : ubatches) {
         for (ggml_op selection : { GGML_OP_TOP_K_ROWS, GGML_OP_TOP_K_MASK, GGML_OP_CONT }) {
-            test_qsa_rows_selection(model.get(), tc, selection, tokens, last_attn, n_vocab);
+            test_qsa_rows_selection(model.get(), n_ubatch, selection, tokens, last_attn, n_vocab);
         }
     }
     printf("QSA output rows test passed\n");
