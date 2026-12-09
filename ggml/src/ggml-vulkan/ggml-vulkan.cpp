@@ -5635,6 +5635,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_rope_f32_f32[i], "rms_norm_mul_rope_f32_f32" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f32), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1, 0, block_size}, 1, true, rms_subgroups);
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_rope_f32_f16[i], "rms_norm_mul_rope_f32_f16" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f16), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1, 0, block_size}, 1, true, rms_subgroups);
         }
+        if (ggml_vk_is_radv_rdna3(device) && device->pipeline_rms_norm_small_f32 && device->subgroup_size_control) {
+            const uint32_t sg = device->subgroup_size;
+            ggml_vk_create_pipeline(device, device->pipeline_norm_imrope_short_f32, "norm_imrope_short_f32", rms_norm_mul_imrope_f32_f32_len, rms_norm_mul_imrope_f32_f32_data, "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1}, 1, true, false, sg);
+            ggml_vk_create_pipeline(device, device->pipeline_norm_imrope_short_f16, "norm_imrope_short_f16", rms_norm_mul_imrope_f32_f16_len, rms_norm_mul_imrope_f32_f16_data, "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1}, 1, true, false, sg);
+        }
     }
 #undef RMS_SHADER
 
@@ -19065,6 +19070,12 @@ static bool ggml_vk_rms_norm_small_ok(const ggml_backend_vk_context * ctx, const
            !ctx->do_add_rms_partials;
 }
 
+static std::array<uint32_t, 3> ggml_vk_rms_norm_small_grid(const vk_device & device, const ggml_tensor * src) {
+    const uint32_t rows_per_wg = 256 / device->subgroup_size;
+    const uint64_t nrows = ggml_nrows(src);
+    return { (uint32_t)std::min<uint64_t>(CEIL_DIV(nrows, rows_per_wg), 65535), 1, 1 };
+}
+
 static void ggml_vk_rms_norm_small(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, float eps) {
     ggml_tensor * rms = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = rms->src[0];
@@ -19102,11 +19113,6 @@ static void ggml_vk_rms_norm_small(ggml_backend_vk_context * ctx, vk_context& su
     pc.param2 = post_scale;
     init_pushconst_tensor_offsets(ctx, pc, src0, src1, nullptr, nullptr, dst);
 
-    const uint32_t rows_per_wg = 256 / ctx->device->subgroup_size;
-    const uint64_t nrows = (uint64_t)src0->ne[1] * src0->ne[2] * src0->ne[3];
-    // the shader strides over rows, so capping the grid only costs parallelism
-    const uint32_t wgs = (uint32_t)std::min<uint64_t>(CEIL_DIV(nrows, rows_per_wg), 65535);
-
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {
@@ -19114,7 +19120,7 @@ static void ggml_vk_rms_norm_small(ggml_backend_vk_context * ctx, vk_context& su
             ggml_vk_tensor_subbuffer(ctx, src1, true),
             ggml_vk_tensor_subbuffer(ctx, dst, true),
             ggml_vk_tensor_subbuffer(ctx, src2, true),
-        }, pc, { wgs, 1, 1 });
+        }, pc, ggml_vk_rms_norm_small_grid(ctx->device, src0));
 }
 
 // SIGMOID_RMS_NORM_MUL_MUL (see ggml_vk_can_fuse_sigmoid_gated_norm): the gated short-row norm reads z in place of
@@ -19367,85 +19373,49 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
 
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
         ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
-        static constexpr uint32_t max_tensors = 7;
-        const ggml_tensor *tensors[max_tensors] {};
-
-        ggml_tensor *rms = cgraph->nodes[node_idx + 0];
         ggml_tensor *mul = cgraph->nodes[node_idx + 1];
         ggml_tensor *rope = cgraph->nodes[node_idx + 2];
 
-        ggml_tensor *other_src = mul->src[0] == rms ? mul->src[1] : mul->src[0];
-
+        const bool imrope = ggml_get_op_params_i32(rope, 2) == GGML_ROPE_TYPE_IMROPE;
         bool do_set_rows = ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS;
         GGML_ASSERT(ctx->num_additional_fused_ops == (do_set_rows ? 4 : 2));
 
-        tensors[0] = rms->src[0];
-        tensors[1] = other_src;
-        tensors[2] = mul;
-        tensors[3] = rope->src[1]; // pos
-        tensors[4] = rope->src[2]; // ff
-        tensors[5] = cgraph->nodes[node_idx + ctx->num_additional_fused_ops]; // dst
-        tensors[6] = do_set_rows ? tensors[5]->src[1] : nullptr;
-        const uint32_t set_rows_stride = do_set_rows ? tensors[5]->nb[1] / ggml_type_size(tensors[5]->type) : 0;
+        ggml_tensor *out = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+        const ggml_tensor *ff = rope->src[2];
+        const uint32_t set_rows_stride = do_set_rows ? out->nb[1] / ggml_type_size(out->type) : 0;
 
         vk_op_rms_norm_mul_rope_push_constants pc;
         pc.bin = bin;
-        pc.rope = ggml_vk_make_rope_constants(rope, rope->src[0], tensors[4] != nullptr, false, set_rows_stride);
+        init_pushconst_tensor_offsets(ctx, pc.bin, src0, src1, nullptr, nullptr, mul);
+        pc.rope = ggml_vk_make_rope_constants(rope, mul, ff != nullptr, false, set_rows_stride);
+        pc.rope.d_offset = get_misalign_bytes(ctx, out) / ggml_type_size(out->type);
 
-        const auto & pipelines = tensors[5]->type == GGML_TYPE_F16 ? ctx->device->pipeline_rms_norm_mul_rope_f32_f16 : ctx->device->pipeline_rms_norm_mul_rope_f32_f32;
-        vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(pipelines, src0->ne[0]);
+        const bool half = out->type == GGML_TYPE_F16;
+        const auto & pipelines = half ? ctx->device->pipeline_rms_norm_mul_rope_f32_f16 : ctx->device->pipeline_rms_norm_mul_rope_f32_f32;
+        vk_pipeline pipeline = imrope ? (half ? ctx->device->pipeline_norm_imrope_short_f16 : ctx->device->pipeline_norm_imrope_short_f32) :
+                                           ggml_vk_rms_norm_pipeline(pipelines, src0->ne[0]);
 
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-        ggml_backend_vk_buffer_context * buf_ctx[max_tensors];
-        vk_buffer buf[max_tensors];
-        size_t offset[max_tensors];
-        bool uma[max_tensors];
+        const vk_subbuffer in = ggml_vk_tensor_subbuffer(ctx, src0, true);
 
-        for (uint32_t i = 0; i < max_tensors; ++i) {
-            if (!tensors[i]) {
-                // If any remaining descriptors are unused, just point them at src[0]
-                buf[i] = buf[0];
-                offset[i] = 0;
-                continue;
-            }
-            buf_ctx[i] = (ggml_backend_vk_buffer_context *)tensors[i]->buffer->context;
-            buf[i] = nullptr;
-            offset[i] = 0;
-            uma[i] = false;
+        const auto & limits = ctx->device->properties.limits;
+        const auto elements = imrope ? ggml_vk_rms_norm_small_grid(ctx->device, src0) : std::array<uint32_t, 3>{
+            (uint32_t)src0->ne[1],
+            std::min((uint32_t)src0->ne[2], limits.maxComputeWorkGroupCount[1]),
+            std::min((uint32_t)src0->ne[3], limits.maxComputeWorkGroupCount[2]),
+        };
 
-            if (ctx->device->uma) {
-                ggml_vk_host_get(ctx->device, tensors[i]->data, buf[i], offset[i]);
-                uma[i] = buf[i] != nullptr;
-            }
-            if (!uma[i]) {
-                buf[i] = buf_ctx[i]->dev_buffer;
-                offset[i] = vk_tensor_offset(tensors[i]) + tensors[i]->view_offs;
-            }
-            GGML_ASSERT(buf[i] != nullptr);
-        }
-
-        // a_offset is unused (the fused path reads from shared memory), but the rope/set_rows dst can be misaligned.
-        // Round the binding offset down to the storage buffer alignment; the in-element shift goes in pc.rope.d_offset.
-        pc.rope.d_offset = get_misalign_bytes(ctx, tensors[5]) / ggml_type_size(tensors[5]->type);
-        offset[5] &= ~(size_t(ctx->device->properties.limits.minStorageBufferOffsetAlignment) - 1);
-
-        std::array<uint32_t, 3> elements;
-        elements = { (uint32_t)rms->src[0]->ne[1], (uint32_t)rms->src[0]->ne[2], (uint32_t)rms->src[0]->ne[3] };
-        elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
-        elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
-
-        static_assert(max_tensors == 7);
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-            {
-                ggml_vk_subbuffer(ctx, buf[0], offset[0]),
-                ggml_vk_subbuffer(ctx, buf[1], offset[1]),
-                ggml_vk_subbuffer(ctx, buf[2], offset[2]),
-                ggml_vk_subbuffer(ctx, buf[3], offset[3]),
-                ggml_vk_subbuffer(ctx, buf[4], offset[4]),
-                ggml_vk_subbuffer(ctx, buf[5], offset[5]),
-                ggml_vk_subbuffer(ctx, buf[6], offset[6]),
-            }, pc, elements);
+            { in, ggml_vk_tensor_subbuffer(ctx, src1, true), in, ggml_vk_tensor_subbuffer(ctx, rope->src[1]),
+              ff ? ggml_vk_tensor_subbuffer(ctx, ff) : in, ggml_vk_tensor_subbuffer(ctx, out, true),
+              do_set_rows ? ggml_vk_tensor_subbuffer(ctx, out->src[1]) : in }, pc, elements);
+        if (imrope) {
+            ctx->norm_imrope_count.fetch_add(1, std::memory_order_relaxed);
+            if (do_set_rows) {
+                ctx->norm_imrope_set_rows_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     } else {
         GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
         ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
@@ -26163,15 +26133,28 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
 
     const int mode = ((const int32_t *) rope->op_params)[2];
 
-    // noncontig tensors aren't tested, and don't seem common in practice
-    if (!ggml_is_contiguous(rms) ||
+    const ggml_tensor *x = rms->src[0];
+    const ggml_tensor *weight = mul->src[mul->src[0] == rms ? 1 : 0];
+    // Only the columns of an input row must be dense; the norm indexes the head/token/sample strides.
+    if (x->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(weight) ||
+        !ggml_are_same_shape(rms, mul) || !ggml_is_contiguous(rms) ||
         !ggml_is_contiguous(mul) ||
         !ggml_is_contiguous(rope)) {
         return false;
     }
 
-    // only norm/neox are handled in the shader
-    if (mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_NORMAL) {
+    if (!ggml_is_contiguous(rope->src[1]) || get_misalign_bytes(ctx, rope->src[1]) ||
+        (rope->src[2] && (!ggml_is_contiguous(rope->src[2]) || get_misalign_bytes(ctx, rope->src[2])))) {
+        return false;
+    }
+    if (mode == GGML_ROPE_TYPE_IMROPE) {
+        const char *sw = getenv("GGML_VK_FUSE_NORM_IMROPE");
+        if ((sw && strcmp(sw, "0") == 0) || !ctx->device->pipeline_norm_imrope_short_f32 ||
+            (mul->ne[0] & 1) || !ggml_vk_rms_norm_small_ok(ctx, x, mul)) {
+            return false;
+        }
+    } else if (mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_NORMAL) {
         return false;
     }
 
@@ -30833,6 +30816,22 @@ static bool ggml_backend_vk_glue_fusions_supported(ggml_backend_t backend) {
     return ggml_vk_glue_fusions_enabled(static_cast<const ggml_backend_vk_context *>(backend->context)->device);
 }
 
+static bool ggml_backend_vk_norm_imrope_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const auto &dev = static_cast<ggml_backend_vk_context *>(backend->context)->device;
+    return !dev->disable_fusion && ggml_vk_norm_small_enabled() && dev->pipeline_norm_imrope_short_f32 != nullptr;
+}
+
+static uint64_t ggml_backend_vk_norm_imrope_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->norm_imrope_count.load(std::memory_order_relaxed);
+}
+
+static uint64_t ggml_backend_vk_norm_imrope_set_rows_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->norm_imrope_set_rows_count.load(std::memory_order_relaxed);
+}
+
 static bool ggml_backend_vk_glu_matvec_supported(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ggml_vk_is_radv_rdna3(((ggml_backend_vk_context *) backend->context)->device);
@@ -31394,6 +31393,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_glue_fusions_supported") == 0) {
         return (void *) ggml_backend_vk_glue_fusions_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_norm_imrope_supported") == 0) {
+        return (void *) ggml_backend_vk_norm_imrope_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_norm_imrope_count") == 0) {
+        return (void *) ggml_backend_vk_norm_imrope_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_norm_imrope_set_rows_count") == 0) {
+        return (void *) ggml_backend_vk_norm_imrope_set_rows_count;
     }
     if (strcmp(name, "ggml_backend_vk_glu_matvec_supported") == 0) {
         return (void *) ggml_backend_vk_glu_matvec_supported;

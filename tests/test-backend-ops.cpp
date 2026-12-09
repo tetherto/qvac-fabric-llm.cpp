@@ -3727,6 +3727,137 @@ struct test_rms_norm_mul_rope : public test_case {
     }
 };
 
+struct test_rms_norm_mul_imrope : test_vk_glue_fusion {
+    enum variant { strided_q, contiguous_k, cache_k, cache_k_f32, q_mul_reader, q_mrope, cache_k_i32, wide_k };
+    const variant kind;
+    const int64_t tokens;
+    ggml_tensor * src, * gamma, * pos, * rms, * weighted, * rope, * out;
+    ggml_tensor * reader = nullptr, * ids = nullptr;
+    backend_supported_fn device_support = nullptr;
+    backend_dispatch_counter scatter_count{"ggml_backend_vk_norm_imrope_set_rows_count"};
+    static constexpr uint8_t cache_fill = 0x38;
+
+    test_rms_norm_mul_imrope(variant kind, int64_t tokens) :
+        test_vk_glue_fusion("GGML_VK_FUSE_NORM_IMROPE", "ggml_backend_vk_norm_imrope_count",
+                            kind != q_mul_reader && kind != q_mrope && kind != wide_k), kind(kind), tokens(tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "RMS_NORM_MUL_IMROPE"; }
+    std::string vars() override {
+        static const char * names[] = {"strided_q", "contiguous_k", "cache_k", "cache_k_f32", "q_mul_reader", "q_mrope", "cache_k_i32", "wide_k"};
+        return VAR_TO_STR(tokens) + ",case=" + names[kind];
+    }
+    bool use_host_reference() override { return false; } // compare the whole graph against the CPU backend
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t dim = kind == wide_k ? 384 : 256;
+        const bool q = kind == strided_q || kind == q_mul_reader || kind == q_mrope;
+        const int64_t heads = q ? 16 : 2;
+        src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (q ? 2 : 1)*dim*heads, tokens);
+        auto * x = q ? ggml_view_3d(ctx, src, dim, heads, tokens, 2*dim*sizeof(float), src->nb[1], 0) :
+                       ggml_reshape_3d(ctx, src, dim, heads, tokens);
+        gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dim);
+        rms = ggml_rms_norm(ctx, x, 1e-6f);
+        weighted = ggml_mul(ctx, rms, gamma);
+        pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*tokens);
+        int sections[] = {11, 11, 10, 0};
+        rope = ggml_rope_multi(ctx, weighted, pos, nullptr, 64, sections,
+                              kind == q_mrope ? GGML_ROPE_TYPE_MROPE : GGML_ROPE_TYPE_IMROPE,
+                              262144, 1e7f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        out = rope;
+        if (kind == cache_k || kind == cache_k_f32 || kind == cache_k_i32) {
+            auto * view = ggml_view_2d(ctx, rope, dim*heads, tokens, rope->nb[2], 0);
+            auto * cache = ggml_new_tensor_2d(ctx, kind == cache_k_f32 ? GGML_TYPE_F32 : GGML_TYPE_F16, dim*heads, tokens + 2);
+            ids = ggml_new_tensor_1d(ctx, kind == cache_k_i32 ? GGML_TYPE_I32 : GGML_TYPE_I64, tokens);
+            out = ggml_set_rows(ctx, cache, view, ids);
+        }
+        ggml_set_name(out, "imrope_output");
+        if (kind == q_mul_reader) {
+            reader = ggml_sqr(ctx, weighted);
+            ggml_set_name(reader, "weighted_reader");
+        }
+        return out;
+    }
+
+    void prepare_graph(ggml_cgraph * g) override {
+        if (reader) { ggml_build_forward_expand(g, reader); }
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (reader) { return {out, reader}; }
+        return {out};
+    }
+
+    template <typename I> void init_ids() {
+        std::vector<I> rows(tokens);
+        std::iota(rows.rbegin(), rows.rend(), I{1}); // reverse order, leaving both end rows untouched
+        ggml_backend_tensor_set(ids, rows.data(), 0, ggml_nbytes(ids));
+    }
+    void reset_intermediates() {
+        for (auto * t : {rms, weighted}) {
+            ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
+        }
+        if (out != rope) { ggml_backend_tensor_memset(rope, 0xff, 0, ggml_nbytes(rope)); }
+    }
+    void reset_for_replay(const std::vector<ggml_tensor *> & outputs) override {
+        // SET_ROWS aliases the input cache: restore the guard rows as well as invalidating every written row.
+        for (auto * t : outputs) {
+            ggml_backend_tensor_memset(t, t->op == GGML_OP_SET_ROWS ? cache_fill : 0xff, 0, ggml_nbytes(t));
+        }
+    }
+    void initialize_tensors(ggml_context *) override {
+        init_tensor_offset_pattern(src, -0.749f, 0.0151f);
+        init_tensor_offset_pattern(gamma, 0.513f, 0.0091f);
+        std::vector<int32_t> positions(4*tokens);
+        for (int p = 0; p < 4; ++p) {
+            for (int64_t i = 0; i < tokens; ++i) {
+                positions[p*tokens + i] = int32_t(i + 1 + 37*p);
+            }
+        }
+        ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
+        if (ids) {
+            if (ids->type == GGML_TYPE_I32) { init_ids<int32_t>(); }
+            else                            { init_ids<int64_t>(); }
+        }
+        reset_intermediates();
+        reset_for_replay(fusion_test_nodes());
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        device_support = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_norm_imrope_supported");
+        supported = device_support && device_support(backend);
+        counter.sample(backend);
+        scatter_count.sample(backend);
+        return counter.before;
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!device_support) { return "missing proc: ggml_backend_vk_norm_imrope_supported"; }
+        if (!scatter_count.read) { return std::string("missing counter: ") + scatter_count.name; }
+        const char * value = getenv(switch_name);
+        const bool enabled = !value || strcmp(value, "0") != 0;
+        const auto check_scatter = [&](bool on) {
+            const uint64_t expected = on && supported && (kind == cache_k || kind == cache_k_f32);
+            const uint64_t actual = scatter_count.read(backend) - scatter_count.before;
+            return expected == actual ? std::string() : std::string(scatter_count.name) + " delta " +
+                    std::to_string(actual) + ", expected " + std::to_string(expected);
+        };
+        auto error = check_scatter(enabled);
+        if (!error.empty()) { return error; }
+        reset_intermediates();
+        scatter_count.sample(backend);
+        error = test_vk_glue_fusion::check_outputs(backend);
+        if (!error.empty()) { return error; }
+        if (ids) {
+            std::vector<uint8_t> guard(out->nb[1]);
+            for (int64_t row : {int64_t(0), tokens + 1}) {
+                ggml_backend_tensor_get(out, guard.data(), row*out->nb[1], guard.size());
+                if (!std::all_of(guard.begin(), guard.end(), [](uint8_t b) { return b == cache_fill; })) {
+                    return "cache guard overwritten at row " + std::to_string(row);
+                }
+            }
+        }
+        return check_scatter(!enabled);
+    }
+};
+
 // GGML_OP_ARGMAX
 struct test_argmax : public test_case {
     const ggml_type type;
@@ -25478,6 +25609,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_l2_clip({128, 8, 7, 1}, true, true, 22.6f, true, l2_clip_variant::scale_bias));
     test_cases.emplace_back(new test_l2_clip({128, 24, 3, 1}, true, true, 22.6f, true, l2_clip_variant::scale_bias));
     test_cases.emplace_back(new test_l2_clip({130, 8, 3, 1}, false, false, 22.6f, true, l2_clip_variant::scale_bias));
+
+    using imrope = test_rms_norm_mul_imrope;
+    for (int tokens : {1, 8, 257, 1033, 4096}) {
+        for (auto kind : {imrope::strided_q, imrope::contiguous_k, imrope::cache_k}) {
+            test_cases.emplace_back(new imrope(kind, tokens));
+        }
+    }
+    for (auto kind : {imrope::cache_k_f32, imrope::q_mul_reader, imrope::q_mrope, imrope::cache_k_i32, imrope::wide_k}) {
+        test_cases.emplace_back(new imrope(kind, 8));
+    }
 
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));

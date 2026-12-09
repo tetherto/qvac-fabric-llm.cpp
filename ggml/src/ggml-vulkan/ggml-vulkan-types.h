@@ -1135,6 +1135,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
+    vk_pipeline pipeline_norm_imrope_short_f32, pipeline_norm_imrope_short_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
@@ -2072,6 +2073,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> hc_norm_f16_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
     std::atomic<uint64_t> gdn_gated_norm_count {};
+    std::atomic<uint64_t> norm_imrope_count {};
+    std::atomic<uint64_t> norm_imrope_set_rows_count {};
     std::atomic<uint64_t> gdn_wide_count {};
     std::atomic<uint64_t> control_mix_fusion_count {};
     std::atomic<uint64_t> depth_mix_fusion_count {};

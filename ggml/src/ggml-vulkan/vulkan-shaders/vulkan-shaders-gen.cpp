@@ -1248,6 +1248,9 @@ void process_shaders() {
     }
     string_to_spv("rms_norm_mul_add_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_ADD_FUSION", "1"}}));
     string_to_spv("rms_norm_small_f32", "rms_norm_small.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    const auto imrope_dict = merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_ROPE_FUSION", "1"}});
+    string_to_spv("rms_norm_mul_imrope_f32_f32", "rms_norm_small.comp", merge_maps(imrope_dict, {{"ROPE_D_TYPE", "float"}}));
+    string_to_spv("rms_norm_mul_imrope_f32_f16", "rms_norm_small.comp", merge_maps(imrope_dict, {{"ROPE_D_TYPE", "float16_t"}}));
     string_to_spv("rms_norm_mul_mul_sigmoid_small_f32", "rms_norm_small.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"SIGMOID_GATE", "1"}}));
     string_to_spv("rms_norm_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("rms_norm_back_f32", "rms_norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
