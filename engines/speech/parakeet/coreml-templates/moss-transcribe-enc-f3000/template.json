@@ -40,7 +40,7 @@
   "memory": {
     "runtime_weight_bytes": 624952768,
     "workspace_bytes": 0,
-    "compile_peak_bytes": 176160768,
+    "compile_peak_bytes": 184549376,
     "ane_compile_reserve_bytes": 1862270976,
     "load_peak_bytes": {
       "cpu_and_ane": null,
@@ -64,7 +64,7 @@
     ],
     "measured": {
       "margin": 1.25,
-      "runs": 55,
+      "runs": 59,
       "resident_bytes": 627448768,
       "basis": "Each constant is 1.25 x the largest value measured over every overlapped generated-schedule run on the validated_for hosts, rounded up to 8 MiB, so the envelope's own margin is 1.0: the prepare charge (generation_peak_bytes + 8 MiB + compile_peak_bytes) covers the prepare from the start of the encoder's generation to the end of its compile; load_peak_bytes.all the load and warm increment; the resident part (runtime_weight_bytes, the weights' size, + 2 x I/O + workspace_bytes) the step in the process's settled footprint once the encoder is ready, which the weights and I/O already cover (workspace_bytes 0 when they do); and ane_compile_reserve_bytes ANECompilerService's largest absolute size while loading (few runs start from a clean baseline)"
     }

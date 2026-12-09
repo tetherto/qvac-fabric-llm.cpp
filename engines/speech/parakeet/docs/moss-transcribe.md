@@ -359,16 +359,16 @@ template's constants follow the runtime's convention
 ([measured memory constants](../../coreml/README.md#measured-memory-constants)):
 each is 1.25 times the largest value over every run on every host in
 `validated_for`, rounded up to 8 MiB, and the envelope's own margin is 1.0.
-Measured on the q8_0 GGUF with the `all` compute units (55 runs: 7 on an M2,
-macOS 27.2.1; 48 on the M4 Max CI runners, macOS 26.7.2):
+Measured on the q8_0 GGUF with the `all` compute units (59 runs: 7 on an M2,
+macOS 27.2.1; 52 on the M4 Max CI runners, macOS 26.7.2):
 
 | Measurement | M2 | M4 Max | Constant |
 |---|---:|---:|---:|
-| Prepare (generate and compile), over the footprint before it | 10.7–140.6 MiB | 128.8–159.1 MiB | 200 MiB (`compile_peak_bytes` 168 MiB + generation 24 MiB + 8 MiB) |
+| Prepare (generate and compile), over the footprint before it | 10.7–140.6 MiB | 128.8–161.0 MiB | 208 MiB (`compile_peak_bytes` 176 MiB + generation 24 MiB + 8 MiB) |
 | Load and warm, over the footprint before it | 6.7–66.0 MiB | 580.6–652.0 MiB | `load_peak_bytes.all` 816 MiB |
 | Settled footprint once ready, over the ggml-only run | 0 | 0–403.9 MiB | resident 598.4 MiB (the weights and twice the I/O; `workspace_bytes` 0) |
 | `ANECompilerService` while loading | 744.7–1150.3 MiB (growth 594–755 MiB; 2 clean baselines) | 633.2–1418.9 MiB (1 clean baseline) | `ane_compile_reserve_bytes` 1776 MiB |
-| Peak increment over the ggml-only run | up to 83.9 MiB | up to 658.8 MiB | fit charges 1414 MiB |
+| Peak increment over the ggml-only run | up to 83.9 MiB | up to 660.6 MiB | fit charges 1414 MiB |
 
 The two chips place `all` differently. On the M2 all 564 operations run on
 the Neural Engine and the load adds little to the process. On the M4 Max the
