@@ -9090,22 +9090,23 @@ struct test_ssm_conv_tree : public test_case {
     const int64_t dil;
     const std::vector<int32_t> parents;
     const bool silu;
+    const int64_t n_s; // sequences, a tree (the same parents) each
 
     std::string vars() override {
-        return VARS_TO_STR5(d_inner, d_conv, dil, parents, silu);
+        return VARS_TO_STR6(d_inner, d_conv, dil, parents, silu, n_s);
     }
 
     test_ssm_conv_tree(int64_t d_inner = 256, int64_t d_conv = 4, int64_t dil = 1,
-            std::vector<int32_t> parents = {-1, 0, 0, 1, 1, 2, 3, 5, 6, 8}, bool silu = true)
-        : d_inner(d_inner), d_conv(d_conv), dil(dil), parents(std::move(parents)), silu(silu) {}
+            std::vector<int32_t> parents = {-1, 0, 0, 1, 1, 2, 3, 5, 6, 8}, bool silu = true, int64_t n_s = 1)
+        : d_inner(d_inner), d_conv(d_conv), dil(dil), parents(std::move(parents)), silu(silu), n_s(n_s) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_t    = parents.size();
         const int64_t n_hist = dil*(d_conv - 1);
 
-        ggml_tensor * sx  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_hist + n_t, d_inner, 1);
+        ggml_tensor * sx  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_hist + n_t, d_inner, n_s);
         ggml_tensor * c   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, d_inner);
-        ggml_tensor * win = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, d_conv - 1, n_t);
+        ggml_tensor * win = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, d_conv - 1, n_t, n_s);
         ggml_set_name(sx, "sx");
         ggml_set_name(c, "c");
         ggml_set_name(win, "win");
@@ -9123,9 +9124,11 @@ struct test_ssm_conv_tree : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "win") == 0) {
                 std::vector<int32_t> data;
-                for (int64_t i = 0; i < (int64_t) parents.size(); ++i) {
-                    for (int64_t l = 0; l < d_conv - 1; ++l) {
-                        data.push_back(tree_col_back(parents, n_hist, i, (int32_t) (dil*(d_conv - 1 - l))));
+                for (int64_t is = 0; is < n_s; ++is) {
+                    for (int64_t i = 0; i < (int64_t) parents.size(); ++i) {
+                        for (int64_t l = 0; l < d_conv - 1; ++l) {
+                            data.push_back(tree_col_back(parents, n_hist, i, (int32_t) (dil*(d_conv - 1 - l))));
+                        }
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
@@ -25085,6 +25088,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             {-1, 0, 0, 1, 1, 2, 3, 5, 6, 8}, {-1, 0, 1, 2, 3, 4, 5, 6}, {-1, 0, 0, 0, 0, 0}, {-1, 0, 1, 1, 3, 2, 2, 6, 7, 4, 9, 10, 11, 0, 13, 5}}) {
         test_cases.emplace_back(new test_ssm_conv_tree(8192, 4, 1, par, true));
         test_cases.emplace_back(new test_ssm_conv_tree(256,  4, 3, par, false));
+        // a tree per sequence (tree verify of several requests)
+        test_cases.emplace_back(new test_ssm_conv_tree(8192, 4, 1, par, true,  2));
+        test_cases.emplace_back(new test_ssm_conv_tree(256,  4, 3, par, false, 3));
         test_cases.emplace_back(new test_gated_delta_net_tree(32, 128, par, 16));
     }
     test_cases.emplace_back(new test_gated_delta_net_tree(4, 64, {-1, 0, 0, 1}, 4));
