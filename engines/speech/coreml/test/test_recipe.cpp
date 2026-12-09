@@ -826,6 +826,130 @@ void case_op_lut() {
     CHECK(!v.pass && v.blobs[1].lut_worst_ratio > 20.0);
 }
 
+// The group that failed the verify rule on the CTC 0.6B template's twin Q
+// (seed 3, q8_0): encoder.blk.1.conv.dw.weight x bn.scale, channels 336-351,
+// 144 fp16 values of mixed magnitude in one 6-bit group of 16 channels, with
+// coremltools' LUT and indices (scikit-learn's k-means++). kmeans1d's
+// optimum with its centroids rounded to fp16 reconstructs it with 1.00396 x
+// coremltools' error, over the rule's 1 + 2^-10; fp16_kmeans() never exceeds it.
+void case_op_lut_mixed_magnitude_group() {
+    static const uint16_t X[144] = {
+        0x0077, 0x057e, 0x18e5, 0x11e1, 0x9d06, 0x1505, 0x9742, 0x9d2c, 0x1aab, 0xb72e, 0xc19d, 0x4975,
+        0x4c18, 0x483e, 0xc8bf, 0xcc9e, 0xc58d, 0x4743, 0x197a, 0x993d, 0x82c8, 0x9496, 0x0be7, 0x1a88,
+        0x9db6, 0x193e, 0x1e56, 0xc833, 0xc761, 0xc30a, 0x48d0, 0x4045, 0xcade, 0xbad9, 0x4b36, 0x4903,
+        0x9b12, 0x9c30, 0x19d2, 0x97e5, 0x1c4c, 0x1c84, 0x1b7c, 0x1670, 0x1f23, 0x1a3c, 0x9adf, 0x9cb6,
+        0x2057, 0x1c7a, 0xa031, 0x9ca1, 0x1c0d, 0x1921, 0x3aba, 0xba75, 0xa245, 0x3db6, 0x4813, 0xc0bc,
+        0x3f72, 0xc4aa, 0xc6aa, 0x9c00, 0x9732, 0xa1a4, 0x9b2b, 0x0de5, 0x2229, 0x9438, 0x9931, 0x9cda,
+        0x1ade, 0x1da8, 0x9321, 0x1c6c, 0x1ca8, 0x1f11, 0x0b21, 0x9e21, 0x9045, 0x3661, 0x37ee, 0x32aa,
+        0xb9a5, 0x395c, 0xb58b, 0x3866, 0xb46d, 0x38a2, 0x3bcf, 0xb63f, 0x4142, 0xb0bf, 0x3f6a, 0xbb50,
+        0x3994, 0xb81f, 0x3296, 0xb8c3, 0xc116, 0x4032, 0xc01a, 0xc019, 0x34a7, 0x3922, 0xbf79, 0xc140,
+        0x30bb, 0x32e2, 0xba37, 0x2df2, 0xa87a, 0xb014, 0xb4b0, 0x353f, 0xb229, 0x18a5, 0x9465, 0x932b,
+        0xa135, 0x985c, 0x1a08, 0x206c, 0x113d, 0x204a, 0x481c, 0xc6ce, 0x4bb1, 0x49a8, 0xc057, 0xc0d3,
+        0x3723, 0xc7b7, 0x4c1b, 0xc241, 0xbe0e, 0x48ae, 0x288a, 0xc8b2, 0x2d31, 0x44fb, 0xc485, 0xc44a,
+    };
+    static const uint16_t REF_LUT[64] = {
+        0x9c51, 0x4903, 0xc8b2, 0x4c18, 0xc241, 0xcc9e, 0x403c, 0xcade, 0xc761, 0x4743, 0xbb50, 0xc4aa,
+        0x44fb, 0xc01a, 0x3884, 0x4b36, 0x481c, 0x49a8, 0xc833, 0x4bb1, 0xc6aa, 0xb5e5, 0xc58d, 0xc116,
+        0x48ae, 0xbe0e, 0x4142, 0x3bcf, 0x32b6, 0x4975, 0x3db6, 0xc30a, 0x3f6e, 0xc44a, 0xb9a5, 0xc7b7,
+        0x48d0, 0xb229, 0x483e, 0xc19d, 0xc0c8, 0xbf79, 0xb8c3, 0xc485, 0x36c2, 0x395b, 0x2d92, 0xc6ce,
+        0x3aba, 0xb48e, 0xba56, 0xc8bf, 0xc057, 0x34f3, 0xb72e, 0xb06a, 0x30bb, 0x4813, 0xc140, 0xb81f,
+        0x1d64, 0x4c1b, 0x37ee, 0xbad9,
+    };
+    static const uint8_t REF_IDX[144] = {
+        0, 0, 60, 60, 0, 60, 0, 0, 60, 54, 39, 29, 3, 38, 51, 5, 22, 9, 60, 0, 0, 0, 0, 60,
+        0, 60, 60, 18, 8, 31, 36, 6, 7, 63, 15, 1, 0, 0, 60, 0, 60, 60, 60, 60, 60, 60, 0, 0,
+        60, 60, 0, 0, 60, 60, 48, 50, 0, 30, 57, 40, 32, 11, 20, 0, 0, 0, 0, 0, 60, 0, 0, 0,
+        60, 60, 0, 60, 60, 60, 0, 0, 0, 44, 62, 28, 34, 45, 21, 14, 49, 14, 27, 21, 26, 55, 32, 10,
+        45, 59, 28, 42, 23, 6, 13, 13, 53, 45, 41, 58, 56, 28, 50, 46, 0, 55, 49, 53, 37, 60, 0, 0,
+        0, 0, 60, 60, 60, 60, 16, 47, 19, 17, 52, 40, 44, 35, 61, 4, 25, 24, 60, 2, 46, 12, 43, 33,
+    };
+    const size_t n = 144;
+    auto sse_of = [&](const uint16_t * lut, const uint8_t * idx) {
+        double s = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double d = static_cast<double>(recipe::f16_to_f32(lut[idx[i]])) - recipe::f16_to_f32(X[i]);
+            s += d * d;
+        }
+        return s;
+    };
+    const double sse_ref = sse_of(REF_LUT, REF_IDX);
+    // kmeans1d's clustering with its centroids rounded to fp16.
+    std::vector<uint16_t> codes;
+    for (size_t i = 0; i < n; ++i) codes.push_back(X[i] == 0x8000u ? 0 : X[i]);
+    std::vector<uint16_t> distinct = codes;
+    std::sort(distinct.begin(), distinct.end(),
+              [](uint16_t a, uint16_t b) { return recipe::f16_to_f32(a) < recipe::f16_to_f32(b); });
+    distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+    std::vector<double> v, w;
+    for (uint16_t h : distinct) {
+        v.push_back(recipe::f16_to_f32(h));
+        w.push_back(static_cast<double>(std::count(codes.begin(), codes.end(), h)));
+    }
+    const size_t k = std::min<size_t>(v.size(), 64);
+    std::vector<uint32_t> cl(v.size());
+    std::vector<double> ce(k);
+    palettize::kmeans1d(v.data(), w.data(), v.size(), k, cl.data(), ce.data());
+    std::vector<uint16_t> old_lut(64, 0);
+    for (size_t c = 0; c < k; ++c) old_lut[c] = recipe::f32_to_f16(static_cast<float>(ce[c]));
+    std::vector<uint8_t> old_idx(n);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t at = static_cast<size_t>(std::find(distinct.begin(), distinct.end(), codes[i]) - distinct.begin());
+        old_idx[i] = static_cast<uint8_t>(cl[at]);
+    }
+    const double sse_old = sse_of(old_lut.data(), old_idx.data());
+    CHECK_MSG(sse_old > sse_ref * (1 + recipe::LUT_SSE_RTOL) + recipe::LUT_SSE_ATOL,
+              "kmeans1d " + std::to_string(sse_old) + " vs coremltools " + std::to_string(sse_ref));
+    // The generator's clustering of the group.
+    std::vector<uint16_t> half(X, X + n);
+    palettize::Geometry g;
+    g.shape = {16, 1, 9};
+    g.axis = 0;
+    g.group = 16;
+    g.nbits = 6;
+    palettize::Result ours;
+    CHECK(palettize::run(half.data(), g, 1, ours).ok());
+    const double sse_ours = sse_of(ours.lut.data(), ours.indices.data());
+    CHECK_MSG(sse_ours <= sse_ref, "ours " + std::to_string(sse_ours) + " vs coremltools " + std::to_string(sse_ref));
+    // verify_weight_bin() on the recipe's weight.bin against one holding
+    // coremltools' bytes: ours passes, kmeans1d's fails.
+    std::vector<float> xf(n);
+    for (size_t i = 0; i < n; ++i) xf[i] = recipe::f16_to_f32(X[i]);
+    MemSource s({TT{"w", T_F32, {16, 1, 9}, xf}}, {});
+    const recipe::Recipe r = recipe::parse(
+        recipe_text("t", zeros64(), "source \"w\" f32 [16,1,9]\n",
+                    {let_("w = t(\"w\")"), blob("uint6", n, "lut_indices(w, 6, 16, 0)"),
+                     blob("fp16", 64, "f16(lut_values(w, 6, 16, 0))")}));
+    std::vector<uint8_t> file;
+    milblob::Writer wr(r.blob_count, r.weight_bin_size, [&](const uint8_t * p, size_t len) {
+        file.insert(file.end(), p, p + len);
+        return Error{};
+    });
+    CHECK(wr.begin().ok());
+    CHECK(recipe::evaluate(r, s, [&](const recipe::BlobOut & b) {
+              return wr.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
+          }).ok());
+    CHECK(wr.finish().ok());
+    const uint64_t idx_at = r.items[1].offset + 64, lut_at = r.items[2].offset + 64;
+    auto with = [&](const uint16_t * lut, const uint8_t * idx) {
+        std::vector<uint8_t> f = file;
+        std::fill(f.begin() + static_cast<ptrdiff_t>(idx_at), f.begin() + static_cast<ptrdiff_t>(idx_at + 108), 0);
+        for (size_t e = 0; e < n; ++e) {
+            for (unsigned b = 0; b < 6; ++b) {
+                const size_t bit = e * 6 + b;
+                if ((idx[e] >> b) & 1u) f[idx_at + (bit >> 3)] |= static_cast<uint8_t>(1u << (bit & 7));
+            }
+        }
+        std::memcpy(f.data() + lut_at, lut, 128);
+        return f;
+    };
+    const std::vector<uint8_t> ref = with(REF_LUT, REF_IDX), old = with(old_lut.data(), old_idx.data());
+    auto chk = recipe::verify_weight_bin(r, file.data(), file.size(), ref.data(), ref.size(), &s);
+    CHECK_MSG(chk.pass && chk.blobs[0].lut_worst_ratio <= 1.0, "ratio " + std::to_string(chk.blobs[0].lut_worst_ratio));
+    chk = recipe::verify_weight_bin(r, old.data(), old.size(), ref.data(), ref.size(), &s);
+    CHECK_MSG(!chk.pass && chk.blobs[0].lut_worst_ratio > 1.0 + recipe::LUT_SSE_RTOL,
+              "kmeans1d ratio " + std::to_string(chk.blobs[0].lut_worst_ratio));
+}
+
 // A stop predicate ends a palettization between groups and an evaluation
 // between blobs, with a transient interruption; it is asked on the calling
 // thread only, and a predicate that never says yes changes nothing.
@@ -2649,6 +2773,7 @@ int main(int argc, char ** argv) {
                          {"op-l2norm", case_op_l2norm},
                          {"op-lut", case_op_lut},
                          {"op-lut-small-groups", case_op_lut_small_groups},
+                         {"op-lut-mixed-magnitude-group", case_op_lut_mixed_magnitude_group},
                          {"stop", case_stop},
                          {"palettize-failures", case_palettize_failures},
                          {"palettize-qos", case_palettize_qos},
