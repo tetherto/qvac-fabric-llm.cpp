@@ -771,11 +771,12 @@ public:
     // the attention is the dense causal one. one sequence only: the dense mask spans the cells of every sequence in
     // the cache, where the row lists read a sequence's own. not for embeddings input: cells sharing an M-RoPE
     // position (images) are ordered by rank in QSA, while the dense mask compares positions
-    static bool use_dense(const llama_memory_hybrid_idx_context * mctx, const llama_cparams & cparams,
-            const llama_ubatch & ubatch, uint32_t n_top_pool_max) {
+    bool use_dense(const llama_memory_hybrid_idx_context * mctx, const llama_cparams & cparams,
+            const llama_ubatch & ubatch, uint32_t n_top_pool_max) const {
         static const bool disabled = getenv("LLAMA_QSA_DENSE_DISABLE") != nullptr;
         return !disabled && cparams.flash_attn && !cparams.training && ubatch.token != nullptr &&
-            ubatch.n_seqs_unq == 1 && mctx->get_n_kpool_ub() <= n_top_pool_max;
+            ubatch.n_seqs_unq == 1 && mctx->get_n_kpool_ub() <= n_top_pool_max &&
+            (!cparams.kv_unified || mctx->get_attn()->get_n_kv() <= std::max<uint64_t>(256, (uint64_t(mctx->get_n_kpool_ub()) + 1)*kpool*3/2));
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -854,7 +855,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_top_pool_max = hparams.indexer_top_k / kpool;
     inp->causal_attn    = cparams.causal_attn;
 
-    if (llm_graph_input_kpool::use_dense(mctx_hyb, cparams, ubatch, inp->n_top_pool_max)) {
+    if (inp->use_dense(mctx_hyb, cparams, ubatch, inp->n_top_pool_max)) {
         // laid out like the KV cache's own mask, which fills it
         const auto * mctx_attn = mctx_hyb->get_attn();
         const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
