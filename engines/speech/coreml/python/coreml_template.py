@@ -296,20 +296,31 @@ def spec_summary(spec):
 
 
 def blob_counts(spec):
-    """{blob metadata offset: element count} of an ML program's weight.bin constants, from their shapes."""
+    """{blob metadata offset: element count} of an ML program's weight.bin constants, from their shapes.
+
+    A constant is an op attribute (a `const` op's "val") or a value bound to
+    an op input: coremltools writes the packed indices of a palettized weight
+    as constexpr_lut_to_dense's "indices" input, not as an attribute.
+    """
     out = {}
     if spec.WhichOneof("Type") != "mlProgram":
         return out
 
+    def count(v):
+        if v.WhichOneof("value") != "blobFileValue" or v.type.WhichOneof("type") != "tensorType":
+            return
+        dims = v.type.tensorType.dimensions
+        if all(d.WhichOneof("dimension") == "constant" for d in dims):
+            out[v.blobFileValue.offset] = int(np.prod([d.constant.size for d in dims], dtype=np.int64))
+
     def walk(block):
         for op in block.operations:
             for k in op.attributes:
-                v = op.attributes[k]
-                if v.WhichOneof("value") != "blobFileValue" or v.type.WhichOneof("type") != "tensorType":
-                    continue
-                dims = v.type.tensorType.dimensions
-                if all(d.WhichOneof("dimension") == "constant" for d in dims):
-                    out[v.blobFileValue.offset] = int(np.prod([d.constant.size for d in dims], dtype=np.int64))
+                count(op.attributes[k])
+            for k in op.inputs:
+                for binding in op.inputs[k].arguments:
+                    if binding.WhichOneof("binding") == "value":
+                        count(binding.value)
             for b in op.blocks:
                 walk(b)
 
