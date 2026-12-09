@@ -330,7 +330,9 @@ At runtime, `GGML_CUDA_H3_FLASH_ATTN=1` enables the specialized 56-head,
 128-channel attention kernel and matching scale/cast fusions. Unsupported
 layouts, masked or indexed attention, other GPUs and unavailable workspace
 use the existing CUDA path. Graphs containing supported Spark attention
-execute without CUDA graph capture.
+execute without CUDA graph capture. Attention output stays in FP32 through
+rescaling to preserve small nonzero values. Scratch is capped at 768 MiB;
+the kernel tile is selected using its FP32 output shared-memory requirement.
 
 `GGML_CUDA_H3_BF16_PROJECTIONS=1` separately enables BF16 cuBLAS computation
 for the four supported MiniMax-H3 Q4_K projection shapes with at least 1024

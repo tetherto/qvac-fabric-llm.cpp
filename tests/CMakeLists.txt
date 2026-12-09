@@ -985,9 +985,9 @@ if (TARGET ggml-cuda AND "GGML_CUDA_H3_FLASH_ATTN" IN_LIST ggml_cuda_definitions
     if (GGML_CUDA_CUTLASS AND NOT GGML_CUDA_FORCE_MMQ AND NOT GGML_CUDA_FORCE_CUBLAS)
         add_test(NAME test-cuda-h3-cutlass
             COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_H3_FLASH_ATTN
-                $<TARGET_FILE:test-backend-ops> -b CUDA0 -o MUL_MAT_CUTLASS -p "m=260,n=256,k=576")
+                $<TARGET_FILE:test-cuda-h3-attention> --cutlass $<TARGET_FILE:test-backend-ops>)
         set_tests_properties(test-cuda-h3-cutlass PROPERTIES
-            FAIL_REGULAR_EXPRESSION "not supported;can_implement failed;initialize failed")
+            FAIL_REGULAR_EXPRESSION "not supported;can_implement failed;initialize failed" SKIP_RETURN_CODE 77)
     endif()
     add_executable(test-cuda-h3-attention test-cuda-h3-attention.cpp)
     target_link_libraries(test-cuda-h3-attention PRIVATE ggml)
@@ -1006,6 +1006,10 @@ if (TARGET ggml-cuda AND "GGML_CUDA_H3_FLASH_ATTN" IN_LIST ggml_cuda_definitions
             $<TARGET_FILE:test-cuda-h3-attention> --flash)
     set_tests_properties(test-cuda-h3-attention-flash PROPERTIES
         ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1" SKIP_RETURN_CODE 77)
+    add_test(NAME test-cuda-h3-attention-near-zero-unfused
+        COMMAND ${CMAKE_COMMAND} -E env GGML_CUDA_DISABLE_FUSION=1 GGML_CUDA_H3_FLASH_ATTN=1
+            $<TARGET_FILE:test-cuda-h3-attention> --near-zero)
+    set_tests_properties(test-cuda-h3-attention-near-zero-unfused PROPERTIES SKIP_RETURN_CODE 77)
     if (GGML_CUDA_GRAPHS)
         add_test(NAME test-cuda-h3-attention-graphs
             COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_DISABLE_GRAPHS --unset=GGML_CUDA_DISABLE_FUSION
