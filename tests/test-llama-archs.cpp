@@ -3488,7 +3488,7 @@ static int test_tree_verify_batches() {
     const test_case cases[] = {
         { "more tokens than rollback slots + 1", 2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 5, 0, 0 }, { 7, 6, 0, 1 } } },
         { "an entry without a parent",           2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 6, 0, -2 } } },
-        { "two sequences",                       2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 4, 1, -1 } } },
+        { "a parent of another sequence",        2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, 0 }, { 6, 5, 1, 0 } } },
         { "a child not one past its parent",     2, 64, { { 4, 4, 0, -1 }, { 5, 6, 0, 0 } } },
         { "roots at two positions",              2, 64, { { 4, 4, 0, -1 }, { 5, 5, 0, -1 } } },
     };

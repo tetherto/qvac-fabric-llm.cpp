@@ -2827,10 +2827,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             LLAMA_LOG_ERROR("%s: a tree of %u tokens does not fit in one ubatch (n_ubatch = %u)\n", __func__, n_tokens_all, cparams.n_ubatch);
             return -1;
         }
-        if (cparams.n_rs_seq > 0 && n_tokens_all > cparams.n_rs_seq + 1) {
-            LLAMA_LOG_ERROR("%s: a tree of %u tokens needs %u rollback slots (n_rs_seq = %u)\n", __func__, n_tokens_all,
-                    n_tokens_all - 1, cparams.n_rs_seq);
-            return -1;
+        if (cparams.n_rs_seq > 0) {
+            // one tree a sequence (llama_batch_allocr::init), the rollback slots are per sequence
+            const llama_batch & b = balloc->get_batch();
+            std::vector<std::pair<llama_seq_id, uint32_t>> n_tree;
+            for (uint32_t i = 0; i < n_tokens_all; ++i) {
+                auto it = std::find_if(n_tree.begin(), n_tree.end(), [&](const auto & e) { return e.first == b.seq_id[i][0]; });
+                if (it == n_tree.end()) {
+                    n_tree.emplace_back(b.seq_id[i][0], 1);
+                } else {
+                    ++it->second;
+                }
+            }
+            for (const auto & [seq, n] : n_tree) {
+                if (n > cparams.n_rs_seq + 1) {
+                    LLAMA_LOG_ERROR("%s: the tree of %u tokens of sequence %d needs %u rollback slots (n_rs_seq = %u)\n",
+                            __func__, n, seq, n - 1, cparams.n_rs_seq);
+                    return -1;
+                }
+            }
         }
     }
 
