@@ -358,8 +358,11 @@ coremltools clusters with scikit-learn, the fp16 centroids with the least
 reconstruction error, never more than the exporter's). Its capacity is 15 s (1501 mel frames; longer inputs stay on ggml),
 its default units are `cpu_and_ane`, where the M2 places 1439 of its 1449
 operations on the Neural Engine and 10 on the CPU, and the k-means makes its
-generation take about 7 minutes on an M2 before the compile. Its memory
-envelope is validated for `cpu_and_ane` on an M2 and on the M4 Max CI
+generation take about 7 minutes on an M2 before the compile. Keep the engine
+loaded until the encoder is ready: releasing or evicting the last engine that
+waits for it stops the generation and discards its progress, so the next load
+starts again from the beginning. Its memory envelope is validated for
+`cpu_and_ane` on an M2 and on the M4 Max CI
 runners: 720 MiB, the 440 MiB palettized weights as resident (the schema's
 convention, not a measurement: the settled footprint grew by at most 43 MiB)
 plus a 280 MiB preparation allowance. See

@@ -799,6 +799,14 @@ work loads the CPU (13 to 30 minutes to ready in the M2 schedule runs below,
 4 to 9 on the M4 Max), once per GGUF and cache directory, before the
 on-device compile. The bundle takes 440 MB in the cache.
 
+Keep the engine loaded until its encoder is ready. A generation runs only
+while an engine waits for it: when the last one is released or evicted, or
+the process exits, the generation stops within a second (before the compile
+if it had finished) and removes what it wrote. Its progress is not kept, so
+the next load generates from the start again. An app that loads the model,
+transcribes a short clip and unloads within those minutes therefore keeps
+its encoder on ggml, however often it does so.
+
 Its default compute units are `cpu_and_ane`. On an M2 (macOS 27.2.1) the
 generated bundle places 1439 of its 1449 operations on the Neural Engine and
 10 on the CPU under both `cpu_and_ane` and `all`, the same as the exporter's
