@@ -1,6 +1,7 @@
 #include "../convert.cuh"
 #include "../fattn.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -16,12 +17,16 @@ constexpr int channels = 128;
 constexpr int row_size = heads * channels;
 constexpr int large_tile_min_tokens = 8192;
 constexpr float kv_scale = 1.0f / 128.0f;
-constexpr size_t scratch_bytes_per_token = 2 * row_size * sizeof(half) + heads * sizeof(float);
-constexpr size_t max_scratch_bytes = 512 * 1024 * 1024;
+constexpr size_t scratch_bytes_per_token = row_size * (sizeof(half) + sizeof(float)) + heads * sizeof(float);
+constexpr size_t max_scratch_bytes = 768 * 1024 * 1024;
 
 using ggml_spark_flash::Flash_fwd_params;
 using large_kernel_traits = Flash_fwd_kernel_traits<channels, 256, 64, 8, false, false, cutlass::half_t>;
 using kernel_traits = Flash_fwd_kernel_traits<channels, 128, 64, 4, false, false, cutlass::half_t>;
+
+template <typename Traits>
+constexpr size_t shared_memory_bytes = std::max(size_t(Traits::kSmemSize),
+                                               size_t(Traits::kBlockM) * channels * sizeof(float));
 
 template <typename Traits>
 __global__ void flash_forward(
@@ -30,17 +35,15 @@ __global__ void flash_forward(
 #endif
         const Flash_fwd_params params) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // Dropout, causal/local masks, ALiBi, aligned sequence lengths, softcap,
-    // and returning softmax are disabled. The head dimension is tile-aligned.
-    ggml_spark_flash::compute_attn<Traits, false, false, false, false, false, true, false, false>(params);
+    ggml_spark_flash::compute_attn_splitkv<Traits, false, false, false, false, true, false, true, false>(params);
 #endif
 }
 
 template <typename Traits>
 void launch_flash(const Flash_fwd_params & params, cudaStream_t stream) {
-    CUDA_CHECK(cudaFuncSetAttribute(flash_forward<Traits>, cudaFuncAttributeMaxDynamicSharedMemorySize, Traits::kSmemSize));
+    CUDA_CHECK(cudaFuncSetAttribute(flash_forward<Traits>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory_bytes<Traits>));
     const dim3 grid((params.seqlen_q + Traits::kBlockM - 1) / Traits::kBlockM, 1, heads);
-    flash_forward<Traits><<<grid, Traits::kNThreads, Traits::kSmemSize, stream>>>(params);
+    flash_forward<Traits><<<grid, Traits::kNThreads, shared_memory_bytes<Traits>, stream>>>(params);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -72,11 +75,12 @@ __global__ void scale_cast_f16(const float2 * source, half2 * output, int tokens
         __fmaf_rn(value.y, kv_scale, 0.0f));
 }
 
-__global__ void unpack_scaled_output(const half2 * source, float2 * output, int count) {
+__global__ void unpack_output(const float * source, float * output, int tokens, float scale) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index < count) {
-        const float2 value = __half22float2(source[index]);
-        output[index] = make_float2(__fmaf_rn(value.x, 1.0f / kv_scale, 0.0f), __fmaf_rn(value.y, 1.0f / kv_scale, 0.0f));
+    if (index < tokens * row_size) {
+        const int token = index / row_size;
+        const int head = index / channels % heads;
+        output[index] = source[(head * tokens + token) * channels + index % channels] * scale;
     }
 }
 
@@ -149,7 +153,7 @@ bool supports_flash_attn(int device, const ggml_tensor * dst) {
     std::memcpy(op_params, dst->op_params, sizeof(op_params));
     const float scale_log2 = op_params[0] * 1.4426950408889634f;
     return op_params[0] > 0.0f && std::isnormal(scale_log2) && op_params[1] == 0.0f && op_params[2] == 0.0f &&
-           kernel_traits::kSmemSize <= ggml_cuda_info().devices[device].smpbo;
+           shared_memory_bytes<kernel_traits> <= ggml_cuda_info().devices[device].smpbo;
 }
 
 bool try_flash_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scaled) {
@@ -169,14 +173,14 @@ bool try_flash_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_ten
     float scale;
     std::memcpy(&scale, dst->op_params, sizeof(scale));
     const auto shared_memory_limit = ggml_cuda_info().devices[ctx.device].smpbo;
-    const bool large_tile = tokens >= large_tile_min_tokens && large_kernel_traits::kSmemSize <= shared_memory_limit;
+    const bool large_tile = tokens >= large_tile_min_tokens && shared_memory_bytes<large_kernel_traits> <= shared_memory_limit;
     if (!ensure_workspace(ctx, tokens * scratch_bytes_per_token)) {
         return false;
     }
 
     const int64_t count = tokens * row_size;
     auto * q_half = static_cast<half *>(ctx.h3_flash_workspace);
-    auto * output = q_half + count;
+    auto * output = reinterpret_cast<float *>(q_half + count);
     constexpr int threads = 256;
     pack_q<<<(count + threads - 1) / threads, threads, 0, stream>>>(
         static_cast<const float *>(q->data), q_half, count, q->nb[1] / sizeof(float), q->nb[2] / sizeof(float));
@@ -186,8 +190,8 @@ bool try_flash_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_ten
     params.q_ptr = q_half;
     params.k_ptr = k->data;
     params.v_ptr = v->data;
-    params.o_ptr = output;
-    params.softmax_lse_ptr = output + count;
+    params.oaccum_ptr = output;
+    params.softmax_lseaccum_ptr = output + count;
     params.q_row_stride = params.o_row_stride = row_size;
     params.q_head_stride = params.o_head_stride = channels;
     params.k_row_stride = k->nb[1] / sizeof(half);
@@ -211,19 +215,14 @@ bool try_flash_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_ten
     } else {
         launch_flash<kernel_traits>(params, stream);
     }
-    if (scaled) {
-        const int pairs = count / 2;
-        unpack_scaled_output<<<(pairs + threads - 1) / threads, threads, 0, stream>>>(
-            reinterpret_cast<const half2 *>(output), static_cast<float2 *>(scaled->data), pairs);
-    } else {
-        ggml_get_to_fp32_cuda(GGML_TYPE_F16)(output, static_cast<float *>(dst->data), count, stream);
-    }
+    unpack_output<<<(count + threads - 1) / threads, threads, 0, stream>>>(
+        output, static_cast<float *>(scaled ? scaled->data : dst->data), tokens, scaled ? 1.0f / kv_scale : 1.0f);
     CUDA_CHECK(cudaGetLastError());
     if (tokens >= large_tile_min_tokens) {
         static std::once_flag tile_reported;
         std::call_once(tile_reported, [large_tile, shared_memory_limit] {
             GGML_LOG_DEBUG("H3 Spark FlashAttention long tile shared memory: available=%zu required=%zu\n",
-                size_t(shared_memory_limit), size_t(large_kernel_traits::kSmemSize));
+                size_t(shared_memory_limit), shared_memory_bytes<large_kernel_traits>);
             if (large_tile) {
                 GGML_LOG_INFO("H3 Spark FlashAttention using 256x64, eight warps\n");
             }

@@ -11,6 +11,12 @@
 #include <memory>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 constexpr int heads = 56, dim = 128;
 constexpr float kv_scale = 1.0f / 128.0f;
@@ -240,6 +246,75 @@ bool run_fused_layout(ggml_backend_t backend) {
     }
     return true;
 }
+constexpr float near_zero_contribution = 0x1p-19f;
+
+std::vector<ggml_fp16_t> near_zero_values(int tokens) {
+    std::vector<ggml_fp16_t> values(dim * tokens * heads, ggml_fp32_to_fp16(0));
+    for (int i = 0; i < heads * dim; ++i) {
+        const int h = i / dim;
+        const int d = i % dim;
+        values[h * tokens * dim + d] = ggml_fp32_to_fp16(near_zero_contribution * ((h + d) % 3 - 1));
+    }
+    return values;
+}
+
+bool check_near_zero(const std::vector<float> & actual, int tokens) {
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const int h = i / dim % heads;
+        const int d = i % dim;
+        const float expected = near_zero_contribution / tokens / kv_scale * ((h + d) % 3 - 1);
+        if (actual[i] != expected) {
+            std::fprintf(stderr, "near-zero attention mismatch at element=%zu: got %.9g expected %.9g\n",
+                         i, actual[i], expected);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool run_near_zero(ggml_backend_t backend) {
+    constexpr int tokens = 256;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({8 * ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true}), ggml_free);
+    if (!ctx) {
+        return false;
+    }
+    auto * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, tokens, heads);
+    auto * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, dim, tokens, heads);
+    auto * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, dim, tokens, heads);
+    auto * attention = ggml_flash_attn_ext(ctx.get(), q, k, v, nullptr, scale, 0, 0);
+    ggml_prec_set_acc(attention, GGML_PREC_F32);
+    auto * output = ggml_scale(ctx.get(), attention, 1.0f / kv_scale);
+    auto * graph = ggml_new_graph_custom(ctx.get(), 8, false);
+    ggml_build_forward_expand(graph, output);
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+        ggml_backend_alloc_ctx_tensors(ctx.get(), backend), ggml_backend_buffer_free);
+    if (!buffer) {
+        return false;
+    }
+    ggml_backend_buffer_clear(buffer.get(), 0);
+    const auto values = near_zero_values(tokens);
+    ggml_backend_tensor_set(v, values.data(), 0, ggml_nbytes(v));
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    std::vector<float> actual(ggml_nelements(output));
+    ggml_backend_tensor_get(output, actual.data(), 0, ggml_nbytes(output));
+    return check_near_zero(actual, tokens);
+}
+
+int run_cutlass(const char * executable, ggml_backend_dev_t dev) {
+    const char * arguments[] = { executable, "-b", ggml_backend_dev_name(dev), "-o", "MUL_MAT_CUTLASS",
+                                "-p", "m=260,n=256,k=576", nullptr };
+#ifdef _WIN32
+    const intptr_t result = _spawnv(_P_WAIT, executable, arguments);
+    return result < 0 ? 1 : int(result);
+#else
+    execv(executable, const_cast<char * const *>(arguments));
+    std::perror("execv test-backend-ops");
+    return 1;
+#endif
+}
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -257,7 +332,13 @@ int main(int argc, char ** argv) {
     if (!dev) {
         return 77;
     }
+    if (argc == 3 && std::strcmp(argv[1], "--cutlass") == 0) {
+        return run_cutlass(argv[2], dev);
+    }
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_dev_init(dev, nullptr), ggml_backend_free);
+    if (argc > 1 && std::strcmp(argv[1], "--near-zero") == 0) {
+        return backend && run_near_zero(backend.get()) && flash_activations == 1 ? 0 : 1;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--graphs") == 0) {
         if (!backend || !run(backend.get(), 256, true, false) || graph_captures == 0 || flash_activations) {
             return 1;
@@ -272,7 +353,7 @@ int main(int argc, char ** argv) {
         !run(backend.get(), 5912, false, flash) || long_tile_checked ||
         !run(backend.get(), 15435, false, flash) ||
         (flash && (!long_tile_checked || long_tile_fits != wide_tile_selected)) ||
-        (flash && !run_fused_layout(backend.get()))) {
+        (flash && (!run_fused_layout(backend.get()) || !run_near_zero(backend.get())))) {
         return 1;
     }
     return 0;
