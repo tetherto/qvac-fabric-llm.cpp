@@ -1154,6 +1154,38 @@ private:
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
     server_spec_n_auto spec_n_auto;
     int32_t spec_n_auto_rows = 0;
+
+    // tree drafts with --spec-draft-n-auto: per count of tree slots, the last tree size picked (-1: none yet) and the steps
+    // taken, for the probes; per tree size, the tokens that a tree of that many nodes is expected to verify, a slot's
+    // mean over the steps (decay spec_tree_e_decay a step)
+    std::vector<int32_t> spec_tree_k_last;
+    std::vector<int64_t> spec_tree_steps;
+    std::vector<int32_t> spec_tree_probe_k;    // the size being probed, -1: none
+    std::vector<int32_t> spec_tree_probe_left; // its steps left
+    std::vector<double>  spec_tree_e;
+    static constexpr double spec_tree_e_decay = 0.95;
+
+    // the tree size of n_gen tree slots: the last one picked, else that of the nearest count of tree slots, else 3 nodes
+    int32_t spec_tree_plan(int32_t n_gen) {
+        if (spec_tree_k_last.size() < slots.size() + 1) {
+            spec_tree_k_last    .assign(slots.size() + 1, -1);
+            spec_tree_steps     .assign(slots.size() + 1, 0);
+            spec_tree_probe_k   .assign(slots.size() + 1, -1);
+            spec_tree_probe_left.assign(slots.size() + 1, 0);
+        }
+        int32_t & k = spec_tree_k_last[n_gen];
+        for (int32_t d = 1; k < 0 && d <= (int32_t) slots.size(); ++d) {
+            for (const int32_t g : { n_gen - d, n_gen + d }) {
+                if (k < 0 && g >= 1 && g <= (int32_t) slots.size() && spec_tree_k_last[g] >= 0) {
+                    k = spec_tree_k_last[g];
+                }
+            }
+        }
+        if (k < 0) {
+            k = 3;
+        }
+        return k;
+    }
     int32_t spec_n_auto_gen  = 0; // the generating slots of the timed step
 
     bool add_bos_token = true;
@@ -3901,26 +3933,36 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // a lone greedy slot drafts a tree (the tree verify graph holds one sequence) where the target verifies trees
-        // (spec_tree_tgt): LLAMA_SPEC_TREE=1 always, 0 never; unset, when the drafter grows trees (DFlash2) and the deferred
-        // gdn commit verifies them (qwen4exp on Metal: on an M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto, 162 -> 170 t/s
-        // at one request)
+        // greedy slots draft trees, all of them or none: a tree verify ubatch holds a tree per seq and nothing else (a prompt
+        // token there would read as the root of a tree). Only where the target verifies trees (spec_tree_tgt):
+        // LLAMA_SPEC_TREE=1 always, 0 never; unset, when the drafter grows trees (DFlash2) and the deferred gdn commit
+        // verifies them (qwen4exp on Metal: on an M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto, 162 -> 170 t/s at one request)
+        // LLAMA_SPEC_TREE_MULTI=0: a lone slot only
+        static const bool spec_tree_multi = !getenv("LLAMA_SPEC_TREE_MULTI") || atoi(getenv("LLAMA_SPEC_TREE_MULTI")) != 0;
         const int  spec_tree_env = common_spec_tree_env_get().mode;
         const bool spec_gdn_tree = llama_memory_gdn_tree(llama_get_memory(ctx_tgt));
         const bool spec_tree     = spec_tree_env < 0 ? spec_gdn_tree && common_speculative_drafts_trees(spec.get()) : spec_tree_env != 0;
-        server_slot * tree_slot = nullptr;
+        std::vector<server_slot *> tree_slots;
         if (spec && spec_tree_tgt && spec_tree) {
-            int32_t n_active = 0;
+            bool all_trees = true;
             for (auto & slot : slots) {
-                if (slot.state != SLOT_STATE_IDLE) {
-                    n_active++;
-                    tree_slot = slot.state == SLOT_STATE_GENERATING && !slot.use_spec_rejection() ? &slot : nullptr;
+                if (slot.state == SLOT_STATE_IDLE) {
+                    continue;
+                }
+                if (slot.state == SLOT_STATE_GENERATING && !slot.use_spec_rejection() && slot.can_speculate() &&
+                        slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
+                    tree_slots.push_back(&slot);
+                } else {
+                    all_trees = false;
                 }
             }
-            if (n_active != 1) {
-                tree_slot = nullptr;
+            if (!all_trees || (tree_slots.size() > 1 && !spec_tree_multi)) {
+                tree_slots.clear();
             }
         }
+        const auto is_tree_slot = [&](const server_slot * slot) {
+            return std::find(tree_slots.begin(), tree_slots.end(), slot) != tree_slots.end();
+        };
 
         // --spec-draft-n-auto: one draft length for all generating slots
         int32_t n_draft_cap = -1;
@@ -3940,10 +3982,13 @@ private:
                 timed = timed && (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING);
             }
 
-            if (!seqs.empty() && tree_slot) {
-                // a tree's draft takes the whole block, and the step keeps the nodes worth their time once it is drafted
+            if (!seqs.empty() && !tree_slots.empty()) {
+                // the trees are drafted one node deeper than their planned size (its neighbors and the probes fit), and the
+                // step keeps the nodes worth their time once they are drafted: a full 8-token block a tree at 8 slots cost
+                // ~2 ms a step of drafter rows that the 3-node trees never used
+                n_draft_cap       = std::min(common_speculative_n_max(spec.get()), spec_tree_plan((int32_t) tree_slots.size()) + 1);
                 spec_n_auto_timed = timed;
-                spec_n_auto_gen   = 1;
+                spec_n_auto_gen   = (int32_t) tree_slots.size();
             } else if (!seqs.empty()) {
                 n_draft_cap      = spec_n_auto.pick(seqs);
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
@@ -4027,7 +4072,7 @@ private:
                         // greedy only: the tree accept walk below takes the target's argmax at each node
                         slot.spec_draft_parents.clear();
                         slot.spec_draft_est.clear();
-                        if (&slot == tree_slot) {
+                        if (is_tree_slot(&slot)) {
                             common_speculative_get_draft_params(spec.get(), slot.id).result_parents = &slot.spec_draft_parents;
                             common_speculative_get_draft_params(spec.get(), slot.id).result_est     = &slot.spec_draft_est;
                         }
@@ -4048,63 +4093,155 @@ private:
         // --spec-draft-n-auto with a tree: keep the k nodes of the largest estimates (a tree, since a node's estimate is at
         // most its parent's) with the most expected tokens per second, (1 + their estimates) / T(k + 1 rows), from the
         // step times of n-auto. A k not yet timed is tried first, as n-auto does
-        if (tree_slot && params_base.speculative.draft.n_auto && spec_n_auto.ready()) {
-            auto & slot = *tree_slot;
-            const int32_t n = (int32_t) slot.spec_draft_parents.size();
-            if (n > 0 && slot.spec_draft_est.size() == (size_t) n && slot.spec_draft.size() == (size_t) n) {
-                std::vector<int32_t> order(n);
-                for (int32_t i = 0; i < n; ++i) {
-                    order[i] = i;
-                }
-                std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
+        // the trees of the slots verify in one ubatch as a tree per seq of one size (the equal split, which never cuts a tree
+        // then): every tree keeps its k nodes of the largest estimates (a tree, since a node's estimate is at most its
+        // parent's), one k for all, at most the smallest tree, 0 when a slot drafted nothing this step (the end of its
+        // budget: every slot then verifies its sampled token alone). With --spec-draft-n-auto, the k with the most expected
+        // tokens per second, sum over the trees of (1 + their estimates) / T(n trees, k + 1 rows each), from the step times
+        // of n-auto; a k not yet timed is tried first, as n-auto does
+        if (!tree_slots.empty()) {
+            const int32_t n_gen = (int32_t) tree_slots.size();
 
-                int32_t k_best = -1;
-                for (int32_t k = 0; k <= n && k_best < 0; ++k) {
-                    if (spec_n_auto.allowed(k) && spec_n_auto.t_meas_gk(1, k) <= 0.0) {
+            int32_t n_min = INT32_MAX;
+            std::vector<std::vector<int32_t>> order(n_gen);
+            for (int32_t g = 0; g < n_gen; ++g) {
+                auto &        slot = *tree_slots[g];
+                const int32_t n    = (int32_t) slot.spec_draft.size();
+
+                // a draft that came back as a chain is the tree of one path, its prefixes kept first
+                if (slot.spec_draft_parents.size() != (size_t) n || slot.spec_draft_est.size() != (size_t) n) {
+                    slot.spec_draft_parents.resize(n);
+                    slot.spec_draft_est.assign(n, 1.0f);
+                    for (int32_t i = 0; i < n; ++i) {
+                        slot.spec_draft_parents[i] = i - 1;
+                    }
+                }
+
+                n_min = std::min(n_min, n);
+                order[g].resize(n);
+                for (int32_t i = 0; i < n; ++i) {
+                    order[g][i] = i;
+                }
+                std::stable_sort(order[g].begin(), order[g].end(), [&](int32_t a, int32_t b) { return slot.spec_draft_est[a] > slot.spec_draft_est[b]; });
+            }
+
+            int32_t k_best = n_min;
+            const bool auto_k = params_base.speculative.draft.n_auto && spec_n_auto.ready() && n_min > 0;
+            if (auto_k) {
+                // one size for many steps: the drafter's estimates of the kept nodes predict a step's tokens well (M5 Ultra, 3-7
+                // nodes: 2-7% low), but a step's own estimates swing 2-5x, and sizing each step from them lost to a fixed size
+                // at every load (2-7%). So the estimates are averaged over the steps, per slot, and the size moves by a node
+                // at a time from the last size of this many trees, to a neighbor 2% better that has two timed steps. The
+                // neighbors are timed by a probe every probe_every steps, as n-auto does: timing every size first cost 16
+                // steps for each count of trees, up to 64-row steps at 8 slots, and rating a size not timed yet at the time
+                // of a smaller one kept the size climbing
+                spec_tree_plan(n_gen);
+                int32_t & k_prev = spec_tree_k_last[n_gen];
+
+                // this step's expected tokens a slot with k nodes a tree, into the means
+                if (spec_tree_e.size() < (size_t) n_min + 1) {
+                    spec_tree_e.resize(n_min + 1, 0.0);
+                }
+                double e_step = 1.0;
+                for (int32_t k = 0; k <= n_min; ++k) {
+                    if (k > 0) {
+                        double sum = 0.0;
+                        for (int32_t g = 0; g < n_gen; ++g) {
+                            sum += tree_slots[g]->spec_draft_est[order[g][k - 1]];
+                        }
+                        e_step += sum / n_gen;
+                    }
+                    spec_tree_e[k] = spec_tree_e[k] > 0.0 ? spec_tree_e_decay*spec_tree_e[k] + (1.0 - spec_tree_e_decay)*e_step : e_step;
+                }
+
+                const auto t_of = [&](int32_t k) {
+                    return spec_n_auto.n_meas_gk(n_gen, k) >= 2 ? spec_n_auto.t_meas_gk(n_gen, k) : 0.0;
+                };
+                const auto rate = [&](int32_t k) {
+                    const double t = t_of(k);
+                    return spec_n_auto.allowed(k) && t > 0.0 && k < (int32_t) spec_tree_e.size() ? n_gen*spec_tree_e[k] / t : -1.0;
+                };
+
+                // a slot at the end of its budget can make all the trees smaller for a step (n_min): that does not move the size
+                const int32_t k0 = k_prev;
+                k_best = k0;
+                double r_best = rate(k0);
+                for (const int32_t k : { k0 - 1, k0 + 1 }) {
+                    if (k < 0 || k > n_min) {
+                        continue;
+                    }
+                    const double r = rate(k);
+                    if (r > 0.0 && r_best > 0.0 && r_best < server_spec_n_auto::r_keep * r) {
+                        r_best = r;
                         k_best = k;
                     }
                 }
-                if (k_best < 0) {
-                    double r_best = -1.0;
-                    double e      = 1.0;
-                    for (int32_t k = 0; k <= n; ++k) {
-                        if (k > 0) {
-                            e += slot.spec_draft_est[order[k - 1]];
-                        }
-                        const double t = spec_n_auto.t_est_gk(1, k);
-                        if (spec_n_auto.allowed(k) && t > 0.0 && e / t > r_best) {
-                            r_best = e / t;
-                            k_best = k;
-                        }
-                    }
+                if (k_best != k_prev) {
+                    SRV_INF("tree size for %d tree slots: %d (%.2f tokens per step in %.1f ms)\n",
+                            n_gen, k_best, n_gen*spec_tree_e[k_best], 1e3 * t_of(k_best));
                 }
-                k_best = std::max(k_best, 0);
+                k_prev = k_best;
+                k_best = std::min(k_best, n_min);
 
-                if (k_best < n) {
-                    std::vector<char> keep(n, 0);
-                    for (int32_t i = 0; i < k_best; ++i) {
-                        keep[order[i]] = 1;
+                // a probe of a size with fewer than two timed steps lasts three steps (the first of a shape is not timed), and
+                // comes every 8 steps until both neighbors have them
+                int32_t & probe_k    = spec_tree_probe_k[n_gen];
+                int32_t & probe_left = spec_tree_probe_left[n_gen];
+                if (probe_left > 0 && probe_k >= 0 && probe_k <= n_min && spec_n_auto.allowed(probe_k)) {
+                    k_best = probe_k;
+                    --probe_left;
+                } else {
+                    probe_left = 0;
+
+                    bool fresh = false;
+                    for (const int32_t k : { k_prev - 1, k_prev + 1 }) {
+                        fresh = fresh || (k >= 0 && k <= n_min && spec_n_auto.allowed(k) && spec_n_auto.n_meas_gk(n_gen, k) < 2);
                     }
-                    std::vector<int32_t> new_idx(n, -1);
-                    llama_tokens         draft;
-                    std::vector<int32_t> parents;
-                    std::vector<float>   est;
-                    for (int32_t i = 0; i < n; ++i) {
-                        if (!keep[i]) {
-                            continue;
+                    const int64_t every = fresh ? 8 : server_spec_n_auto::probe_every;
+
+                    const int64_t i = spec_tree_steps[n_gen]++;
+                    if (i % every == every - 1) {
+                        const int32_t kp = k_prev + ((i / every) % 2 == 0 ? 1 : -1);
+                        if (kp >= 0 && kp <= n_min && spec_n_auto.allowed(kp)) {
+                            k_best     = kp;
+                            probe_k    = kp;
+                            probe_left = spec_n_auto.n_meas_gk(n_gen, kp) < 2 ? 2 : 0;
                         }
-                        const int32_t p = slot.spec_draft_parents[i];
-                        GGML_ASSERT(p < 0 || keep[p]);
-                        new_idx[i] = (int32_t) draft.size();
-                        draft  .push_back(slot.spec_draft[i]);
-                        parents.push_back(p < 0 ? -1 : new_idx[p]);
-                        est    .push_back(slot.spec_draft_est[i]);
                     }
-                    slot.spec_draft         = std::move(draft);
-                    slot.spec_draft_parents = std::move(parents);
-                    slot.spec_draft_est     = std::move(est);
                 }
-                spec_n_auto_rows = spec_n_auto_timed ? k_best + 1 : 0;
+            }
+
+            for (int32_t g = 0; g < n_gen; ++g) {
+                auto &        slot = *tree_slots[g];
+                const int32_t n    = (int32_t) slot.spec_draft.size();
+                if (k_best >= n) {
+                    continue;
+                }
+                std::vector<char> keep(n, 0);
+                for (int32_t i = 0; i < k_best; ++i) {
+                    keep[order[g][i]] = 1;
+                }
+                std::vector<int32_t> new_idx(n, -1);
+                llama_tokens         draft;
+                std::vector<int32_t> parents;
+                std::vector<float>   est;
+                for (int32_t i = 0; i < n; ++i) {
+                    if (!keep[i]) {
+                        continue;
+                    }
+                    const int32_t p = slot.spec_draft_parents[i];
+                    GGML_ASSERT(p < 0 || keep[p]);
+                    new_idx[i] = (int32_t) draft.size();
+                    draft  .push_back(slot.spec_draft[i]);
+                    parents.push_back(p < 0 ? -1 : new_idx[p]);
+                    est    .push_back(slot.spec_draft_est[i]);
+                }
+                slot.spec_draft         = std::move(draft);
+                slot.spec_draft_parents = std::move(parents);
+                slot.spec_draft_est     = std::move(est);
+            }
+            if (params_base.speculative.draft.n_auto) {
+                spec_n_auto_rows = spec_n_auto_timed && auto_k ? n_gen*(k_best + 1) : 0;
             }
         }
 
