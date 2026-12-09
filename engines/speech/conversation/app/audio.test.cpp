@@ -245,6 +245,15 @@ void test_cancelled_capture() {
     require(audio.empty() && !ready, "Cancelled capture must not open or announce the microphone");
 }
 
+void test_voice_processing_requires_default_devices_and_rate() {
+    require(!open_voice_processing_audio(0, -1, capture_sample_rate),
+        "Explicit capture devices use the regular audio path");
+    require(!open_voice_processing_audio(-1, 0, capture_sample_rate),
+        "Explicit playback devices use the regular audio path");
+    require(!open_voice_processing_audio(-1, -1, 0),
+        "Voice processing requires a known playback rate");
+}
+
 void test_interrupted_recording_recovery() {
     TemporaryFile file;
     std::atomic<bool> stop{false};
@@ -266,22 +275,37 @@ void test_interrupted_recording_recovery() {
     require(recorded.front() == first.front() && recorded.back() == resumed.back(), "Next response is recorded without replaying interrupted PCM");
 }
 
-void test_live_playback_interrupt() {
-    if (!std::getenv("CONVERSATION_TEST_PLAYBACK")) return;
+void test_live_playback_interrupt(bool voice_processing) {
+    if (!std::getenv(voice_processing ? "CONVERSATION_TEST_VOICE_PROCESSING" : "CONVERSATION_TEST_PLAYBACK")) return;
     std::atomic<bool> stop{false};
     std::atomic<int> phase{0};
     std::atomic<bool> first_played{false}, stale_played{false}, resumed_played{false};
     std::atomic<std::size_t> spoken{0}, speaking{0};
     constexpr std::size_t first_text_end = 15;
     constexpr std::size_t resumed_text_end = 9;
-    AudioOutput output(true, -1, {}, stop);
+    constexpr int voice_processing_rate = 24000;
+    const int rate = voice_processing ? voice_processing_rate : capture_sample_rate;
+    std::shared_ptr<DuplexAudioDevice> duplex;
+    std::atomic<unsigned> levels{0};
+    std::unique_ptr<PersistentAudioInput> input;
+    if (voice_processing) {
+        duplex = open_voice_processing_audio(-1, -1, rate, [](const std::string & message) {
+            throw std::runtime_error(message);
+        });
+        require(bool(duplex), "Expected a duplex voice-processing device");
+        input = std::make_unique<PersistentAudioInput>(CaptureOptions{}, stop,
+            std::function<void()>{}, std::function<void()>{}, [&](float) { ++levels; },
+            std::function<void(const std::string &)>{}, CaptureObserver{}, duplex);
+        input->wait_ready();
+    }
+    AudioOutput output(true, -1, {}, stop, duplex);
     const auto progress = [&](std::size_t completed, std::size_t current) {
         spoken.store(completed);
         speaking.store(current);
     };
     output.set_speech_progress(progress);
-    output.set_playback_reference([&](const float * samples, std::size_t count, int rate) {
-        require(rate == capture_sample_rate, "Playback reference preserves sample rate");
+    output.set_playback_reference([&](const float * samples, std::size_t count, int reference_rate) {
+        require(reference_rate == rate, "Playback reference preserves sample rate");
         for (std::size_t index = 0; index < count; ++index) {
             if (samples[index] > 0.01f) {
                 if (phase.load() == 0) first_played.store(true);
@@ -290,9 +314,9 @@ void test_live_playback_interrupt() {
             if (phase.load() == 1 && samples[index] < -0.01f) resumed_played.store(true);
         }
     });
-    const std::vector<float> first(capture_sample_rate, 0.02f);
+    const std::vector<float> first(rate, 0.02f);
     output.mark_speech_boundary(first_text_end, false);
-    output.write(first.data(), first.size(), capture_sample_rate);
+    output.write(first.data(), first.size(), rate);
     output.mark_speech_boundary(first_text_end, true);
     for (int elapsed = 0; elapsed < 1000 && (!first_played.load() || speaking.load() != first_text_end); elapsed += 10) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -303,13 +327,20 @@ void test_live_playback_interrupt() {
     output.interrupt();
     require(spoken.load() == 0 && speaking.load() == 0,
             "Interrupted playback must clear its current segment without completing it");
+    if (voice_processing) {
+        const auto interrupted_levels = levels.load();
+        for (int elapsed = 0; elapsed < 1000 && levels.load() <= interrupted_levels + 1; elapsed += 10) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(levels.load() > interrupted_levels + 1, "Voice-processed capture must continue after playback interruption");
+    }
     phase.store(1);
     output.set_speech_progress({});
     output.reset_interrupt();
     output.set_speech_progress(progress);
-    const std::vector<float> resumed(capture_sample_rate / 10, -0.02f);
+    const std::vector<float> resumed(rate / 10, -0.02f);
     output.mark_speech_boundary(resumed_text_end, false);
-    output.write(resumed.data(), resumed.size(), capture_sample_rate);
+    output.write(resumed.data(), resumed.size(), rate);
     output.mark_speech_boundary(resumed_text_end, true);
     output.drain();
     output.set_speech_progress({});
@@ -372,9 +403,11 @@ int main() {
         test_speech_outcome_tracks_interrupted_playback();
         test_playback_progress_boundaries();
         test_cancelled_capture();
+        test_voice_processing_requires_default_devices_and_rate();
         test_interrupted_recording_recovery();
         test_live_capture_readiness();
-        test_live_playback_interrupt();
+        test_live_playback_interrupt(false);
+        test_live_playback_interrupt(true);
         test_persistent_microphone_readiness();
         std::cout << "Audio I/O tests passed\n";
     }

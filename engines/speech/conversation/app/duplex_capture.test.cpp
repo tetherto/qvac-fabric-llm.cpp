@@ -271,6 +271,27 @@ void test_echo_rejection_and_double_talk() {
     require(interruptions == 1, "Real new speech remains detectable on top of louder echo");
 }
 
+void test_voice_processed_input_is_not_filtered_again() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.minimum_speech_ms = 60;
+    options.adaptive_threshold = false;
+    DuplexCaptureProcessor processor(options, true);
+    const std::vector<float> silence(frame_samples);
+    feed(processor, silence, 1);
+    processor.set_responding(true);
+    const auto speech = tone(0.1f, 211);
+    CaptureUpdate update;
+    for (int frame = 0; frame < 3; ++frame) {
+        processor.record_playback(speech.data(), speech.size(), capture_sample_rate);
+        update = processor.push(speech.data(), speech.size());
+    }
+    require(update.interrupted, "Voice-processed speech must still interrupt");
+    require(update.live_samples.size() >= speech.size() &&
+        std::equal(speech.begin(), speech.end(), update.live_samples.end() - speech.size()),
+        "Voice-processed speech must reach recognition without reference subtraction");
+}
+
 void test_noise_and_explicit_fixed_threshold() {
     CaptureOptions options;
     options.priming_ms = 100;
@@ -711,6 +732,7 @@ int main() {
         test_delayed_echo_after_audible_playback_ends();
         test_interrupt_preserves_the_new_turn();
         test_echo_rejection_and_double_talk();
+        test_voice_processed_input_is_not_filtered_again();
         test_noise_and_explicit_fixed_threshold();
         test_playback_tail_is_not_a_new_user_turn();
         test_neural_gate_rejects_loud_non_speech();
