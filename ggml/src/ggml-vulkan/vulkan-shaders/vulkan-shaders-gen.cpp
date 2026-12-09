@@ -891,6 +891,8 @@ void process_shaders() {
 #endif
     string_to_spv("ssm_in_conv", "ssm_in_conv.comp", {}, true, true);
     string_to_spv("ssm_in_conv_boundary", "ssm_in_conv_boundary.comp", {});
+    string_to_spv("ssm_in_conv_l2", "ssm_in_conv.comp", {{"GDN_L2", "1"}}, true, true);
+    string_to_spv("ssm_in_conv_boundary_l2", "ssm_in_conv_boundary.comp", {{"GDN_L2", "1"}});
     for (const std::string t : {"q4_k", "q5_k", "q6_k"}) {
         string_to_spv("matmul_id_subgroup_" + t + "_f16_routed", "mul_mm_id_routed.comp",
                       {{"DATA_A_" + to_uppercase(t), "1"}}, true, true, false, false);

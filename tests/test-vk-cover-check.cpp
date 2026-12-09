@@ -263,9 +263,55 @@ bool check_cast_lifetime(decltype(&ggml_vk_test_hc_pair_lifetime) lifetime) {
     return ok;
 }
 
+// The input projection and live conv history cannot be recycled for either early SCALE store.
+bool check_gdn_l2_lifetime(const ggml_vk_cover_test_device & d, int tokens, bool other_reader) {
+    planted_graph g;
+    constexpr int dim = 128, heads = 2, width = dim * heads, channels = 3 * width, k = 64;
+    auto * x = f32(g.ctx, k, tokens);
+    auto * mm = ggml_mul_mat(g.ctx, ggml_new_tensor_2d(g.ctx, GGML_TYPE_Q8_0, k, channels + width), x);
+    auto * qkv = ggml_view_2d(g.ctx, mm, channels, tokens, mm->nb[1], 0);
+    auto * past = f32(g.ctx, 3, channels);
+    auto * cc = ggml_concat(g.ctx, past, ggml_transpose(g.ctx, qkv), 0);
+    auto * su = ggml_silu(g.ctx, ggml_ssm_conv(g.ctx, cc, f32(g.ctx, 4, channels)));
+    ggml_build_forward_expand(g.graph, su);
+    auto * tail = ggml_view_2d(g.ctx, cc, 3, channels, cc->nb[1], tokens * sizeof(float));
+    ggml_build_forward_expand(g.graph, ggml_cpy(g.ctx, tail, past));
+    const auto head = [&](int h) {
+        return ggml_view_4d(g.ctx, su, dim, heads, tokens, 1, dim * sizeof(float), su->nb[1], su->nb[2],
+                            h * width * sizeof(float));
+    };
+    const auto norm = [&](int h) {
+        return ggml_scale(g.ctx, ggml_rms_norm(g.ctx, head(h), 1e-6f / dim), 1.0f / std::sqrt(float(dim)));
+    };
+    auto * q = norm(0), * key = norm(1);
+    auto * core = ggml_gated_delta_net(g.ctx, q, key, head(2), f32(g.ctx, 1, heads, tokens),
+                                       f32(g.ctx, 1, heads, tokens), f32(g.ctx, dim, dim, heads), 1);
+    ggml_build_forward_expand(g.graph, core);
+    if (other_reader) { ggml_build_forward_expand(g.graph, ggml_sqr(g.ctx, q)); }
+    struct lifetimes { ggml_tensor * x, * past, * until; bool x_live, past_live; } deps {x, past, key, false, false};
+    ggml_backend_graph_optimize_params params { [](void * data, ggml_tensor * t, ggml_tensor * until) {
+        auto & dep = *static_cast<lifetimes *>(data);
+        if (until == dep.until) {
+            dep.x_live |= t == dep.x;
+            dep.past_live |= t == dep.past;
+        }
+    }, &deps };
+    d.backend->iface.graph_optimize(d.backend, g.graph, &params);
+    bool packed = false;
+    for (int i = 0; i + 11 < ggml_graph_n_nodes(g.graph); ++i) {
+        if (ggml_graph_node(g.graph, i) == mm && ggml_graph_node(g.graph, i+5) == su &&
+            ggml_graph_node(g.graph, i+8) == q && ggml_graph_node(g.graph, i+11) == key) { packed = true; }
+    }
+    const bool ok = other_reader ? !deps.x_live && !deps.past_live : packed && deps.x_live && deps.past_live;
+    std::printf("  GDN L2 allocation at %d tokens, extra Q reader %d: %s\n", tokens, other_reader, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int test_cover(const ggml_vk_cover_test_device & d) {
     bool ok = check_hc_act_order(d, false);
     ok &= check_hc_act_order(d, true);
+    for (int n : {1, 8, 257, 1033, 4096}) { ok &= check_gdn_l2_lifetime(d, n, false); }
+    ok &= check_gdn_l2_lifetime(d, 257, true);
     for (const planted_pattern & p : planted_patterns) {
         ok &= check_pattern(d, p);
     }

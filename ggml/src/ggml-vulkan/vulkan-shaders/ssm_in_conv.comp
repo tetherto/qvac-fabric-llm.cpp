@@ -6,6 +6,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
 
+#define GDN_L2_BINDING 6
 #include "ssm_in_conv.glsl"
 
 layout(local_size_x = 256) in;
@@ -121,6 +122,47 @@ void wave_barrier() {
     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 }
 
+#ifdef GDN_L2
+vec4 head_projection(uint base, uint t) {
+    vec4 x;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        x[i] = uintBitsToFloat(slab[base + (i * TILE_T + t) * OUT_STRIDE][gl_SubgroupInvocationID % 4]);
+    }
+    return x;
+}
+
+void head_epilogue(uint t0, uint head, mat4 taps) {
+    const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    // Four wave slabs supply one head; each of its waves slides over eight different tokens.
+    const uint base = (wave / 4 * 4) * TILE_T * OUT_STRIDE + lane / 4;
+    const uint first_t = wave % 4 * 8;
+    vec4 x0 = vec4(0), x1 = vec4(0), x2 = vec4(0);
+    if (first_t != 0) {
+        x0 = head_projection(base, first_t - 3);
+        x1 = head_projection(base, first_t - 2);
+        x2 = head_projection(base, first_t - 1);
+    }
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const uint local_t = first_t + i, t = t0 + local_t;
+        if (t >= p.N) { break; }
+        const vec4 x = head_projection(base, local_t);
+        [[unroll]] for (uint e = 0; e < 4; ++e) {
+            const uint c = head + lane + 32 * e;
+            if (local_t < 3 || local_t >= TILE_T - 3 || t + 3 >= p.N) {
+                raw[t * (p.M / 4) + c / 4][c % 4] = x[e];
+            }
+            if (t + 3 >= p.tail_from) {
+                concat_data[c * (p.N + 3) + t + 3] = x[e];
+            }
+        }
+        if (local_t >= 3) { store_l2(t, head, conv_silu(taps, x0, x1, x2, x)); }
+        x0 = x1;
+        x1 = x2;
+        x2 = x;
+    }
+}
+#endif
+
 void epilogue(uint m0, uint n0) {
     const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
     const uint scratch = wave * TILE_T * OUT_STRIDE;
@@ -128,6 +170,18 @@ void epilogue(uint m0, uint n0) {
     const uint first_t = (lane / 8) * 8;
     const bool qkv = m0 < p.C;  // C is a multiple of BM, so the entire workgroup agrees
     mat4 taps;
+#ifdef GDN_L2
+    const bool qk = m0 < 2 * p.qk_width;
+    const uint head = m0 + (wave / 4) * 128;
+    if (qk) {
+        mat4 w;
+        [[unroll]] for (uint e = 0; e < 4; ++e) {
+            const uint c = head + lane + 32 * e;
+            w[e] = filter4[c / 4][c % 4];
+        }
+        taps = transpose(w);
+    } else
+#endif
     if (qkv) { taps = transpose(filter4[c4]); }
     [[unroll]] for (uint j = 0; j < NF; j += TILE_T / F) {
         const uint t0 = n0 + j * F;
@@ -140,6 +194,15 @@ void epilogue(uint m0, uint n0) {
                              OUT_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
             }
         }
+#ifdef GDN_L2
+        // A Q/K tile exchanges projection data across waves; both barriers are workgroup-uniform.
+        if (qk) {
+            barrier();
+            head_epilogue(t0, head, taps);
+            barrier();
+            continue;
+        }
+#endif
         wave_barrier();
         // Eight lanes span a complete token. Each lane slides four channels'
         // history across eight consecutive tokens without reloading each tap.

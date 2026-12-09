@@ -2902,27 +2902,34 @@ struct test_vk_glue_fusion : test_case {
         return !supported || (value && strcmp(value, "0") == 0) ? 0 : hits;
     }
 
-    static std::vector<uint8_t> snapshot(ggml_tensor * t) {
+    virtual std::vector<uint8_t> snapshot(ggml_tensor * t) {
         std::vector<uint8_t> bytes(ggml_nbytes(t));
         ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
         return bytes;
     }
 
     // 0 requires the same bytes from both routes; a fusion that rounds differently bounds the F32 replay error instead
-    virtual double replay_max_nmse() { return 0.0; }
+    virtual double replay_max_nmse(ggml_tensor *) { return 0.0; }
+
+    virtual void reset_for_replay(const std::vector<ggml_tensor *> & outputs) {
+        for (auto * t : outputs) {
+            ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
+        }
+    }
 
     std::string replay_mismatch(ggml_tensor * t, const std::vector<uint8_t> & expected) {
         const auto actual = snapshot(t);
-        if (replay_max_nmse() == 0.0 || t->type != GGML_TYPE_F32) {
+        const double bound = replay_max_nmse(t);
+        if (bound == 0.0 || t->type != GGML_TYPE_F32) {
             return actual == expected ? std::string() : std::string("fusion byte mismatch: ") + t->name;
         }
         const double err = nmse(reinterpret_cast<const float *>(expected.data()),
                                 reinterpret_cast<const float *>(actual.data()), expected.size() / sizeof(float));
-        if (err <= replay_max_nmse()) {
+        if (err <= bound) {
             return {};
         }
         char msg[96];
-        snprintf(msg, sizeof(msg), "fusion replay NMSE %.3e above bound %.1e: ", err, replay_max_nmse());
+        snprintf(msg, sizeof(msg), "fusion replay NMSE %.3e above bound %.1e: ", err, bound);
         return std::string(msg) + t->name;
     }
 
@@ -2937,14 +2944,15 @@ struct test_vk_glue_fusion : test_case {
         std::vector<std::vector<uint8_t>> first;
         for (auto * t : outputs) {
             first.push_back(snapshot(t));
-            ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
         }
+        reset_for_replay(outputs);
         counter.sample(backend);
         if (set_test_env(switch_name, enable_replay ? "1" : "0")) { return "cannot toggle fusion"; }
+        const int expected = expected_fusion_delta();
         const auto status = ggml_backend_graph_compute(backend, gf);
         if (set_test_env(switch_name, was_set ? original.c_str() : nullptr)) { return "cannot restore fusion switch"; }
         if (status != GGML_STATUS_SUCCESS) { return "fusion replay failed"; }
-        if (fusion_count(backend) - counter.before != uint64_t(enable_replay ? hits : 0)) {
+        if (fusion_count(backend) - counter.before != uint64_t(expected)) {
             return std::string("incorrect replay counter: ") + counter.name;
         }
         for (size_t i = 0; i < outputs.size(); ++i) {
@@ -9862,7 +9870,7 @@ struct test_gdn_gated_norm : test_vk_glue_fusion {
     std::string vars() override { return VARS_TO_STR6(n_tokens, k_heads, slots, extra_reader, misaligned_z, gate_reads_scores); }
     // RADV rounds the fused norm differently from the separate pass (NMSE up to 1.8e-15 on gfx1151), so only rounding may differ
     static constexpr double rounding_nmse = 1e-12;
-    double replay_max_nmse() override { return hits ? rounding_nmse : 0.0; }
+    double replay_max_nmse(ggml_tensor *) override { return hits ? rounding_nmse : 0.0; }
     bool skip_backend(ggml_backend_t backend) override {
         return test_vk_glue_fusion::skip_backend(backend) || (misaligned_z && binding_alignment(backend) <= sizeof(float));
     }
@@ -10614,6 +10622,7 @@ struct test_ssm_in_conv : public test_case {
     const bool misaligned; // the conv taps start misalign_bytes into their allocation
     static constexpr size_t misalign_bytes = sizeof(float);
     ggml_tensor * w = nullptr, * x = nullptr, * kernel = nullptr, * cache = nullptr;
+    ggml_tensor * silu = nullptr, * history = nullptr;
     ggml_tensor * read_index = nullptr, * slot_order = nullptr;
     std::vector<ggml_tensor *> verify;
     backend_dispatch_counter count{"ggml_backend_vk_ssm_in_conv_count"};
@@ -10660,12 +10669,11 @@ struct test_ssm_in_conv : public test_case {
         ggml_tensor * rows = read_index ? ggml_get_rows(ctx, cache, read_index) : cell();
         ggml_tensor * past = ggml_reshape_3d(ctx, rows, h, c, 1);
         ggml_tensor * cc = ggml_concat(ctx, past, ggml_transpose(ctx, qkv), 0);
-        ggml_tensor * silu = ggml_silu(ctx, ggml_ssm_conv(ctx, cc, kernel));
+        silu = ggml_silu(ctx, ggml_ssm_conv(ctx, cc, kernel));
         ggml_set_name(silu, "convolved_qkv_silu");
         if (gf) {
             ggml_build_forward_expand(gf, silu);
         }
-        ggml_tensor * history;
         slot_order = nullptr;
         if (slots == 1) {
             ggml_tensor * tail = ggml_view_3d(ctx, cc, h, c, 1, cc->nb[1], cc->nb[2], n * sizeof(float));
@@ -10699,7 +10707,9 @@ struct test_ssm_in_conv : public test_case {
         return reader;
     }
 
-    void initialize_tensors(ggml_context * ctx) override {
+    void initialize_tensors(ggml_context * ctx) override { initialize_inputs(ctx, false); }
+
+    void initialize_inputs(ggml_context * ctx, bool exact_activation) {
         // Fixed inputs across both switch arms. Scale the activation to keep projected values and history comparable.
         std::vector<uint8_t> weights(ggml_nbytes(w));
         init_quantized_rows(w->type, k, m, w->nb[1], weights, 349);
@@ -10708,7 +10718,15 @@ struct test_ssm_in_conv : public test_case {
         const float range = 1.0f / sqrtf((float) k);
         std::uniform_real_distribution<float> dist(-range, range);
         std::vector<float> activation(ggml_nelements(x));
-        std::generate(activation.begin(), activation.end(), [&] { return dist(rng); });
+        if (exact_activation) {
+            // A fixed maximum per Q8_0 block makes the CPU's activation quantization exact as well.
+            std::uniform_int_distribution<int> code(-127, 127);
+            for (size_t i = 0; i < activation.size(); ++i) {
+                activation[i] = (i % 32 == 0 ? 127 : code(rng)) / 1024.0f;
+            }
+        } else {
+            std::generate(activation.begin(), activation.end(), [&] { return dist(rng); });
+        }
         ggml_backend_tensor_set(x, activation.data(), 0, ggml_nbytes(x));
         init_tensor_offset_pattern(cache, -0.963f, 0.0193f);
         init_tensor_offset_pattern(kernel, -0.873f, 0.0179f);
@@ -10719,6 +10737,10 @@ struct test_ssm_in_conv : public test_case {
             const int32_t index = 1;
             ggml_backend_tensor_set(read_index, &index, 0, sizeof(index));
         }
+        poison_results(ctx);
+    }
+
+    static void poison_results(ggml_context * ctx) {
         // Poison non-view results: a skipped store in the last tile must not compare equal by accident.
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             if (!t->view_src && t->op != GGML_OP_NONE) {
@@ -10759,6 +10781,118 @@ struct test_ssm_in_conv : public test_case {
         }
         const char * require = getenv("GGML_TEST_VK_REQUIRE_SSM_IN_CONV");
         return require && atoi(require) != 0 && !capable ? "SSM_IN_CONV capability required but unavailable" : "";
+    }
+};
+
+struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
+    static constexpr int64_t dim = 128, heads = 2, width = dim * heads;
+    test_ssm_in_conv conv;
+    const bool extra_q_reader;
+    ggml_tensor * q, * k, * v, * g, * beta, * state, * gdn, * z, * reader;
+    ggml_context * tensor_ctx = nullptr;
+    std::vector<uint8_t> initial_history;
+    uint32_t reference_width = 0;
+    bool have_procs = false;
+
+    test_ssm_in_conv_l2(int64_t n, bool extra_q_reader = false) :
+        test_vk_glue_fusion("GGML_VK_FUSE_GDN_L2", "ggml_backend_vk_gdn_l2_count", 0),
+        conv(n, 4 * width, 3 * width, 64), extra_q_reader(extra_q_reader) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SSM_IN_CONV_L2"; }
+    std::string vars() override {
+        const int64_t n = conv.n;
+        return VARS_TO_STR2(n, extra_q_reader);
+    }
+    bool use_host_reference() override { return false; } // run the whole graph on the CPU too
+    double max_nmse_err() override { return conv.max_nmse_err(); }
+    double err(const float * got, const float * ref, size_t size) override { return conv.err(got, ref, size); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        conv.gf = gf;
+        z = conv.build_graph(ctx);
+        const size_t row = conv.silu->nb[1];
+        auto slice = [&](int i) {
+            return ggml_view_4d(ctx, conv.silu, dim, heads, conv.n, 1, dim * sizeof(float),
+                                row, row * conv.n, i * width * sizeof(float));
+        };
+        auto norm = [&](int i) {
+            return ggml_scale(ctx, ggml_rms_norm(ctx, slice(i), 1e-6f / dim), 1.0f / sqrtf(dim));
+        };
+        q = norm(0);
+        k = norm(1);
+        v = slice(2);
+        g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, heads, conv.n);
+        beta = ggml_dup_tensor(ctx, g);
+        state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, dim, heads);
+        gdn = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, 1);
+        ggml_set_name(q, "normalized_q");
+        ggml_set_name(k, "normalized_k");
+        ggml_set_name(v, "unscaled_v");
+        ggml_set_name(gdn, "gdn_scores_and_state");
+        reader = extra_q_reader ? ggml_scale(ctx, q, -0.5f) : nullptr;
+        return gdn;
+    }
+    void prepare_graph(ggml_cgraph * graph) override {
+        ggml_build_forward_expand(graph, z);
+        if (reader) { ggml_build_forward_expand(graph, reader); }
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        // Backend readback adds neither graph edges nor OUTPUT flags to the private Q/K paths.
+        std::vector<ggml_tensor *> outputs = {q, k, v, gdn, conv.history, z};
+        if (reader) { outputs.push_back(reader); }
+        return outputs;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        tensor_ctx = ctx;
+        conv.initialize_inputs(ctx, true);
+        init_tensor_offset_pattern(g, -0.125f, 0.0009f);
+        init_tensor_offset_pattern(beta, 0.127f, 0.0073f);
+        init_tensor_offset_pattern(state, -0.501f, 0.0099f);
+        initial_history = snapshot(conv.cache);
+    }
+    std::vector<uint8_t> snapshot(ggml_tensor * t) override {
+        if (t != v) { return test_vk_glue_fusion::snapshot(t); }
+        // The holes in V are raw Q/K on the baseline but need not be materialized by the fused shader.
+        constexpr size_t row = width * sizeof(float);
+        std::vector<uint8_t> data(conv.n * row);
+        ggml_backend_tensor_get_2d(v, data.data(), 0, row, conv.n, v->nb[2], row);
+        return data;
+    }
+    void reset_for_replay(const std::vector<ggml_tensor *> &) override {
+        ggml_backend_tensor_set(conv.cache, initial_history.data(), 0, initial_history.size());
+        conv.poison_results(tensor_ctx); // invalidate the raw GEMM and every compact or interleaved result
+    }
+    double replay_max_nmse(ggml_tensor * t) override {
+        const bool rounded = supported && hits && reference_width == 64 && (t == q || t == k || t == gdn);
+        return rounded ? 1e-12 : 0.0;
+    }
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        conv.begin_fusion_check(backend);
+        const auto has = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_gdn_l2_supported");
+        const auto width_fn = backend_proc<uint32_t (*)(ggml_backend_t)>(backend, "ggml_backend_vk_gdn_l2_reference_width");
+        have_procs = has && width_fn && backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
+        supported = has && has(backend) && getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE") == nullptr;
+        reference_width = width_fn ? width_fn(backend) : 0;
+        hits = conv.expected_fusion_delta() && !extra_q_reader;
+        counter.sample(backend);
+        return counter.before;
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        auto error = conv.check_outputs(backend);
+        if (!error.empty()) { return error; }
+        if (!have_procs || !counter.read) { return "missing Vulkan GDN L2 capability, subgroup width or counter"; }
+        if (supported && reference_width != 32 && reference_width != 64) { return "unexpected GDN L2 subgroup width"; }
+        const char * require = getenv("GGML_TEST_VK_REQUIRE_SSM_IN_CONV");
+        if (require && atoi(require) && !supported) { return "SSM_IN_CONV_L2 required but unavailable"; }
+        auto check_parent = [&]() -> std::string {
+            return conv.fusion_count(backend) - conv.count.before == uint64_t(conv.expected_fusion_delta()) ?
+                   "" : "incorrect parent SSM_IN_CONV dispatch count";
+        };
+        error = check_parent();
+        if (!error.empty()) { return error; }
+        conv.count.sample(backend);
+        error = test_vk_glue_fusion::check_outputs(backend);
+        return error.empty() ? check_parent() : error;
     }
 };
 
@@ -28590,6 +28724,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_in_conv(257, 768, 384, 64)); // ragged channel split
     test_cases.emplace_back(new test_ssm_in_conv(257, 768, 256, 64, 1, false, true)); // taps 4 bytes into their buffer
     test_cases.emplace_back(new test_ssm_in_conv(257, 768, 256, 96)); // half a K tile
+    for (int64_t n : {1, 8, 257, 1033, 4096}) {
+        test_cases.emplace_back(new test_ssm_in_conv_l2(n));
+    }
+    test_cases.emplace_back(new test_ssm_in_conv_l2(257, true));
 
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {1, 1, 1, 2}, false));
