@@ -25639,6 +25639,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // the projections of a Qwen4-35B-A3B prompt ubatch of 2048 tokens (qkvz, mixer out, hc down and up), with f32 and
+    // f16 activations
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (auto mk : std::vector<std::pair<int, int>>{{12288, 2048}, {2048, 4096}, {260, 8192}, {8192, 256}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, type_b, mk.first, 2048, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+
     // FFN down (M 4096, K 14336) and gate/up (M 14336, K 4096) of a 4096-hidden, 14336-FFN model at few columns.
     for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 14336, {1, 1}, {1, 1}));

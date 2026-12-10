@@ -136,7 +136,9 @@
 #define GGML_METAL_MMID_SRT_MIN   16
 #define GGML_METAL_MMID_SRT_SHORT_K   512
 #define GGML_METAL_MMID_SRT_MIN_SHORT 6
-#define GGML_METAL_MMID_SRT_MAX   1024
+// up to 8192 tokens: at 2048 the sorted path (repacked q8_0, half src1 rows, gate+up+GLU+down fused) beat mul_mm_id by
+// 4-5% of a prompt (Qwen4-35B-A3B Q8_0, M5 Ultra), with its entry map built by the whole GPU from 256 tokens
+#define GGML_METAL_MMID_SRT_MAX   8192
 // q8_0 experts from GGML_METAL_MMID_SRT_MIN_Q8_0 tokens at every K: below it kernel_mul_mv_q8_0_f32_rows_impl and the
 // fused gate/up mat-vec are faster
 #define GGML_METAL_MMID_SRT_MIN_Q8_0 12
@@ -892,7 +894,21 @@ typedef struct {
     int32_t  ne20; // n_expert_used
     int32_t  ne21; // n_tokens
     uint64_t nb21;
+    // the indirect grids of the sorted passes after the tile list, as in ggml_metal_kargs_mul_mm_id_map0
+    int32_t  ig_off;
+    int32_t  ig_x0;
+    int32_t  ig_x1;
 } ggml_metal_kargs_mul_mm_id_map;
+
+// the half copy of a mat-mul's f32 src1 (kernel_mul_mm_cvt_f16)
+typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+} ggml_metal_kargs_mul_mm_cvt_f16;
 
 // kernel_mul_mm_id_in_half: rows of ne10 f32 values nb_src bytes apart as dense half rows
 typedef struct {

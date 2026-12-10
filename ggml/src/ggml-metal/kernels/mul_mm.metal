@@ -602,7 +602,7 @@ kernel void kernel_mul_mm_id_map_tiles(
         threadgroup uint32_t * shmem [[threadgroup(0)]],
         ushort tpitg[[thread_position_in_threadgroup]],
         ushort   ntg[[threads_per_threadgroup]]) {
-    constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+    const uint32_t NTILE = FC_mul_mm_id_map0_ntile; // NR1 of kernel_mul_mm_id, or NC of the sorted grouped kernel
 
     const uint32_t n  = cnt[tpitg];
     const uint32_t nt = (n + NTILE - 1)/NTILE;
@@ -641,6 +641,16 @@ kernel void kernel_mul_mm_id_map_tiles(
 
     if (tpitg == ntg - 1) {
         tpe[0] = st[tpitg];
+        if (args.ig_x0 > 0) {
+            tpe[args.ig_off + 0] = args.ig_x0;
+            tpe[args.ig_off + 1] = 1;
+            tpe[args.ig_off + 2] = st[tpitg];
+        }
+        if (args.ig_x1 > 0) {
+            tpe[args.ig_off + 3] = args.ig_x1;
+            tpe[args.ig_off + 4] = 1;
+            tpe[args.ig_off + 5] = st[tpitg];
+        }
     }
 }
 
@@ -664,6 +674,27 @@ kernel void kernel_mul_mm_id_map_scatter(
     }
 
     hids[base[id] + rank[tpig]] = (int32_t) (i21*args.ne20 + i20);
+}
+
+// the half copy of a mat-mul's f32 src1 rows that the tensor-path kernels take as their left operand
+// (kernel_mul_mm_*_f16): a threadgroup a row, a thread 4 values a step
+kernel void kernel_mul_mm_cvt_f16(
+        constant ggml_metal_kargs_mul_mm_cvt_f16 & args,
+        device const char  * src1,
+        device       half4 * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort  tiitg [[thread_index_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    const int i11 = tgpig.x;
+    const int i12 = tgpig.y;
+    const int i13 = tgpig.z;
+
+    device const float4 * src = (device const float4 *) (src1 + i11*args.nb11 + i12*args.nb12 + i13*args.nb13);
+    device       half4  * d   = dst + (((int64_t) i13*args.ne12 + i12)*args.ne11 + i11)*(args.ne10/4);
+
+    for (int i = tiitg; i < args.ne10/4; i += ntg.x) {
+        d[i] = (half4) src[i];
+    }
 }
 
 // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here

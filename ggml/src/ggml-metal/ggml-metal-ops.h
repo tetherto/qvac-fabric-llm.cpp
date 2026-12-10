@@ -45,6 +45,10 @@ int ggml_metal_op_mul_mat_splitk(const struct ggml_tensor * op, bool has_tensor)
 size_t ggml_metal_op_mul_mat_extra_splitk(const struct ggml_tensor * op, bool has_tensor);
 // the partial sums of the skinny mat-mul's K slices after dst (kernel_mul_mm_sk), for any src1 row count up to 64
 size_t ggml_metal_op_mul_mat_extra_sk(const struct ggml_tensor * op, bool has_tensor_mmid);
+// the scratch after a MUL_MAT's dst for the partial sums of its K slices (the largest of the paths')
+size_t ggml_metal_op_mul_mat_extra(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
+// the half copy of an f32 src1 that the tensor-path kernels take, after that scratch (0 = none)
+size_t ggml_metal_op_mul_mat_extra_f16(const struct ggml_tensor * op, bool has_tensor);
 // the half copy of a sorted MoE gate/up pass's src1 rows after the GLU output's tile list (GGML_METAL_FUSION_MOE_SRT)
 size_t ggml_metal_op_mul_mat_id_extra_in_half(const struct ggml_tensor * op);
 
