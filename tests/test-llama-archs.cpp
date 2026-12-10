@@ -19,7 +19,7 @@
 #include "../src/llama-memory-hybrid-idx.h"
 #ifdef LLAMA_TEST_VK_QWEN4_ORDER
 int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module);
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, const char * module);
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, int layers, int rows_max, const char * module);
 int test_vk_qwen4_hc_gemm(ggml_cgraph * graph, int n_tokens, const char * module);
 int test_vk_order_identity(ggml_cgraph * graph, const char * fixture, int width, bool require_deps, const char * module);
 int test_vk_alloc_dep_nodes(ggml_cgraph * graph, const char * label, const char * module, std::vector<ggml_op> & order);
@@ -4625,7 +4625,11 @@ static int test_qwen4_vk_output_deps(const char * module) {
 }
 
 static constexpr uint32_t WIDTH_ORDER_N_TOKENS = 2048;
-static constexpr uint32_t WIDTH_ORDER_SHORT[]    = { 1, 8, 64, 255 };
+// the largest query count for which the indexer reads its pooled keys through the row list, see build_qsa_sel
+static constexpr uint32_t INDEXER_ROWS_MAX_QUERIES = 63;
+static constexpr uint32_t WIDTH_ORDER_ROWS[]   = { 1, 8, INDEXER_ROWS_MAX_QUERIES };
+static constexpr uint32_t WIDTH_ORDER_GATHER[] = { INDEXER_ROWS_MAX_QUERIES + 1, 255 };
+static constexpr uint32_t WIDTH_ORDER_ALL[]    = { 1, 8, INDEXER_ROWS_MAX_QUERIES, INDEXER_ROWS_MAX_QUERIES + 1, 255 };
 
 static int prompt_order(llama_context * ctx, const llama_memory_context_i * mctx, uint32_t n_tokens, const char * module,
                         std::vector<ggml_op> & ops) {
@@ -4634,19 +4638,49 @@ static int prompt_order(llama_context * ctx, const llama_memory_context_i * mctx
     return test_vk_alloc_dep_nodes(graph, "width order", module, ops) < 0 ? 1 : 0;
 }
 
-static int compare_short_orders(llama_context * ctx, const llama_memory_context_i * mctx, const char * kind, const char * module) {
-    std::vector<ggml_op> full, part;
-    int status = prompt_order(ctx, mctx, WIDTH_ORDER_N_TOKENS, module, full);
-    for (uint32_t n : WIDTH_ORDER_SHORT) {
-        status |= prompt_order(ctx, mctx, n, module, part);
-        const bool same = part == full;
-        printf("%s prompt graph of %u tokens: same op order as %u tokens: %s\n", kind, n, WIDTH_ORDER_N_TOKENS, same ? "PASS" : "FAIL");
+static int compare_orders_against(llama_context * ctx, const llama_memory_context_i * mctx, const char * kind, const char * module,
+                                  uint32_t base_tokens, const uint32_t * widths, size_t n_widths) {
+    std::vector<ggml_op> base, part;
+    int status = prompt_order(ctx, mctx, base_tokens, module, base);
+    for (size_t i = 0; i < n_widths; ++i) {
+        status |= prompt_order(ctx, mctx, widths[i], module, part);
+        const bool same = part == base;
+        printf("%s prompt graph of %u tokens: same op order as %u tokens: %s\n", kind, widths[i], base_tokens, same ? "PASS" : "FAIL");
         status |= same ? 0 : 1;
     }
     return status;
 }
 
-// The allocator plans the full-width graph and reuses it by node position, so a short ubatch must not get another order
+// Up to INDEXER_ROWS_MAX_QUERIES tokens the indexer reads its keys through the row list: one GET_ROWS fewer per indexer layer
+static int compare_scoring_orders(llama_context * ctx, const llama_memory_context_i * mctx, const char * module, uint32_t n_token_wide_layers) {
+    std::vector<ggml_op> rows, gather;
+    int status = prompt_order(ctx, mctx, INDEXER_ROWS_MAX_QUERIES, module, rows);
+    status |= prompt_order(ctx, mctx, WIDTH_ORDER_N_TOKENS, module, gather);
+    const auto delta = std::count(gather.begin(), gather.end(), GGML_OP_GET_ROWS) - std::count(rows.begin(), rows.end(), GGML_OP_GET_ROWS);
+    const bool exact = delta == (std::ptrdiff_t) n_token_wide_layers;
+    printf("scoring GET_ROWS of %u minus %u tokens: %td, token-wide indexer layers %u: %s\n", WIDTH_ORDER_N_TOKENS, INDEXER_ROWS_MAX_QUERIES, (ptrdiff_t) delta,
+            n_token_wide_layers, exact ? "PASS" : "FAIL");
+    status |= exact ? 0 : 1;
+    status |= compare_orders_against(ctx, mctx, "scoring", module, INDEXER_ROWS_MAX_QUERIES, WIDTH_ORDER_ROWS, std::size(WIDTH_ORDER_ROWS));
+    return status | compare_orders_against(ctx, mctx, "scoring", module, WIDTH_ORDER_N_TOKENS, WIDTH_ORDER_GATHER, std::size(WIDTH_ORDER_GATHER));
+}
+
+static uint32_t count_indexer_layers(const llama_model & model, uint32_t n_scanned) {
+    const auto & hp = model.hparams;
+    uint32_t n = 0;
+    for (uint32_t il = 0; il < n_scanned; ++il) {
+        n += !hp.is_recr(il) && hp.dsv4_compress_ratios[il] > 0 ? 1 : 0;
+    }
+    printf("test model: n_layer %u, n_layer_all %u, indexer layers among the first %u: %u\n", hp.n_layer(), hp.n_layer_all, n_scanned, n);
+    return n;
+}
+
+// The last layer attends for the output rows alone, so its query width does not follow the token count
+static uint32_t count_token_wide_indexer_layers(const llama_model & model) {
+    return count_indexer_layers(model, model.hparams.n_layer() - 1);
+}
+
+// Order classes: scoring graphs of up to 63 tokens form their own class, all others match the 2048-token order
 static int test_qwen4_vk_width_order(const char * module) {
     set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
     set_env_var("LLAMA_TOP_K_MASK_DISABLE", nullptr);
@@ -4662,8 +4696,8 @@ static int test_qwen4_vk_width_order(const char * module) {
     auto * mem = static_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx.get()));
     const auto scoring    = mem->init_full();
     const auto select_all = mem->init_full_select_all();
-    return compare_short_orders(ctx.get(), scoring.get(), "scoring", module) |
-           compare_short_orders(ctx.get(), select_all.get(), "select-all", module);
+    return compare_scoring_orders(ctx.get(), scoring.get(), module, count_token_wide_indexer_layers(*model)) |
+           compare_orders_against(ctx.get(), select_all.get(), "select-all", module, WIDTH_ORDER_N_TOKENS, WIDTH_ORDER_ALL, std::size(WIDTH_ORDER_ALL));
 }
 
 static int test_qwen4_indexer_graphs(const char * module) {
@@ -4675,7 +4709,7 @@ static int test_qwen4_indexer_graphs(const char * module) {
     auto model = qwen4_vk_model(40, GGML_TYPE_BF16); // ten QSA layers, H=4 D=128
     GGML_ASSERT(model && model->no_alloc());
     auto cp = llama_context_default_params();
-    cp.n_ctx = 36864; // the cases below end at 35986 live cells
+    cp.n_ctx = 36864; // the cases below end at 36050 live cells
     cp.n_batch = cp.n_ubatch = 2048;
     cp.n_threads = cp.n_threads_batch = 1;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -4694,8 +4728,9 @@ static int test_qwen4_indexer_graphs(const char * module) {
         auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, std::min(2048, prefix - next_pos));
         GGML_ASSERT(!mctx->next());
     }
-    constexpr std::pair<int, bool> cases[] = {{512, true}, {2048, true}, {1033, true}, {65, true}, {1, false}, {8, false}, {63, false}};
+    constexpr std::pair<int, bool> cases[] = {{512, true}, {2048, true}, {1033, true}, {65, true}, {64, true}, {1, false}, {8, false}, {63, false}};
     constexpr int n_out = 1; // one requested logit
+    const int n_indexer_layers = count_indexer_layers(*model, model->hparams.n_layer());
     for (auto [n, expect_fast] : cases) {
         auto mctx = qwen4_prepare_batch(ctx.get(), batch, balloc, next_pos, n);
         const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
@@ -4705,7 +4740,7 @@ static int test_qwen4_indexer_graphs(const char * module) {
         // Split only: the optimizer and both shape predicates need tensor headers, not activations.
         auto * graph = ctx->graph_reserve(n, 1, n_out, mctx.get(), true);
         GGML_ASSERT(graph);
-        status |= test_vk_qwen4_indexer_shape(graph, n, expect_fast, n_out, module);
+        status |= test_vk_qwen4_indexer_shape(graph, n, expect_fast, n_out, n_indexer_layers, INDEXER_ROWS_MAX_QUERIES, module);
         GGML_ASSERT(!mctx->next());
     }
     return status;

@@ -433,7 +433,7 @@ int test_vk_qwen4_order(ggml_cgraph * graph, int kv, const char * module) {
 #endif
 }
 
-static bool check_indexer_shape(const ggml_tensor * score, int n, bool expect_fast, bool first,
+static bool check_indexer_shape(const ggml_tensor * score, int n, bool expect_fast, bool rows_route, bool first,
                                 decltype(&ggml_vk_test_indexer_fast_shape) shape) {
     const auto * q = score->src[0];
     const auto * k = score->src[1];
@@ -444,7 +444,9 @@ static bool check_indexer_shape(const ggml_tensor * score, int n, bool expect_fa
     const bool fast_static = model_qk && n_tile && p_tile && stride16;
     const bool eligible = shape(score);
     const bool gathered = k->op == GGML_OP_RESHAPE && k->src[0]->op == GGML_OP_GET_ROWS;
-    const bool pass = gathered && model_qk && q->ne[2] == n && eligible == expect_fast;
+    const bool q_ok = q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] == n;
+    const bool k_ok = rows_route ? k->op == GGML_OP_VIEW && k->ne[0] == 128 : gathered && model_qk;
+    const bool pass = q_ok && k_ok && eligible == expect_fast;
     if (!first && pass) {
         return true;
     }
@@ -461,10 +463,11 @@ static bool check_indexer_shape(const ggml_tensor * score, int n, bool expect_fa
     return pass;
 }
 
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, const char * module);
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, int layers, int rows_max, const char * module);
 
-// the last QSA layer attends for the n_out output rows only, the other layers for all n; one row is never on the fast shape
-int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, const char * module) {
+// The last QSA layer attends for the n_out output rows only, the other layers for all n; one row is never on the fast shape.
+// A layer of at most rows_max queries reads its keys through the row list, the others through a gather.
+int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, int n_out, int layers, int rows_max, const char * module) {
 #ifdef GGML_BACKEND_DL
     dl_handle_ptr handle { dl_load_library(module) };
     if (!handle) {
@@ -492,7 +495,6 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, in
     }, nullptr };
     order(graph, true, &params);
 
-    constexpr int layers = 10;
     int indexers = 0, masks = 0, matched = 0, enabled_by_size = 0;
     bool shapes_ok = true;
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
@@ -503,13 +505,18 @@ int test_vk_qwen4_indexer_shape(ggml_cgraph * graph, int n, bool expect_fast, in
         }
         const auto * score = node->src[2];
         const auto * top_k = node->src[1];
-        if (!score || score->op != GGML_OP_LIGHTNING_INDEXER || score->src[4] ||
-            top_k->op != GGML_OP_TOP_K || top_k->src[0] != score) {
-            std::fprintf(stderr, "N=%d %s: expected plain LIGHTNING_INDEXER -> TOP_K -> TOP_K_MASK\n", n, ggml_get_name(node));
+        if (!score || score->op != GGML_OP_LIGHTNING_INDEXER || top_k->op != GGML_OP_TOP_K || top_k->src[0] != score) {
+            std::fprintf(stderr, "N=%d %s: expected LIGHTNING_INDEXER -> TOP_K -> TOP_K_MASK\n", n, ggml_get_name(node));
             return 1;
         }
         const bool last = masks == layers - 1;
-        shapes_ok &= check_indexer_shape(score, last ? n_out : n, expect_fast && !last, masks == 0 || last, shape);
+        const int n_q = last ? n_out : n;
+        const bool rows_route = n_q <= rows_max;
+        if ((score->src[4] != nullptr) != rows_route) {
+            std::fprintf(stderr, "N=%d %s: %d queries expected the %s route\n", n, ggml_get_name(node), n_q, rows_route ? "rows" : "gather");
+            return 1;
+        }
+        shapes_ok &= check_indexer_shape(score, n_q, expect_fast && !last, rows_route, masks == 0 || last, shape);
         ++masks;
         bool profitable = false;
         if (i > 0 && select_mask(graph, i - 1, &profitable)) {
