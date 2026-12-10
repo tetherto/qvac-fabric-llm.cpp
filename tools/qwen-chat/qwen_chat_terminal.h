@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <clocale>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
@@ -16,6 +18,12 @@
 #include <vector>
 
 namespace qwen_chat {
+
+inline bool set_utf8_locale() {
+    return std::setlocale(LC_CTYPE, "en_US.UTF-8") ||
+           std::setlocale(LC_CTYPE, "C.UTF-8") ||
+           std::setlocale(LC_CTYPE, "UTF-8");
+}
 
 template <typename... Args>
 std::string formatted(const char * format, Args... args) {
@@ -41,18 +49,18 @@ struct Metrics {
     double                visible_decode_seconds = 0;
     double                setup_seconds          = 0;
     double                model_load_seconds     = 0;
-    double                provider_seconds       = 0;
     std::optional<double> first;
-    uint64_t              footprint      = 0;
-    uint64_t              peak_footprint = 0;
-    uint64_t              rss            = 0;
+    std::optional<uint64_t> footprint;
+    std::optional<uint64_t> peak_footprint;
+    std::optional<uint64_t> rss;
+    std::optional<uint64_t> ssd;
     uint64_t              cache          = 0;
     uint64_t              budget         = 0;
-    uint64_t              ssd            = 0;
-    uint64_t              aligned_io     = 0;
-    uint64_t              requests       = 0;
+    uint64_t              cache_fill     = 0;
+    uint64_t              direct_read    = 0;
     uint64_t              hits           = 0;
     uint64_t              misses         = 0;
+    bool                  direct_io      = false;
     std::string           status         = "Prefill";
 
     double throughput() const {
@@ -73,16 +81,16 @@ struct Metrics {
             formatted("Decode        %d steps · %.2f s", decode_steps, decode_seconds),
             formatted("Context       %d/%d tok", position, context),
             formatted("Threads       %d CPU", threads),
-            formatted("RAM footprint %.2f GiB", footprint / gib),
-            formatted("RAM peak turn %.2f GiB", peak_footprint / gib),
-            formatted("RSS           %.2f GiB", rss / gib),
-            formatted("Expert cache  %.2f/%g GiB", cache / gib, budget / gib),
+            footprint ? formatted("RAM footprint %.2f GiB", *footprint / gib) : "RAM footprint —",
+            peak_footprint ? formatted("RAM peak sampled %.2f GiB", *peak_footprint / gib) : "RAM peak sampled —",
+            rss ? formatted("RSS           %.2f GiB", *rss / gib) : "RSS           —",
+            budget ? formatted("Expert cache  %.2f/%g GiB", cache / gib, budget / gib) : "Expert cache  —",
             routes ? formatted("Cache hits    %.1f%% · %llu/%llu", 100.0 * hits / routes,
                                static_cast<unsigned long long>(hits), static_cast<unsigned long long>(routes)) :
                      "Cache hits    —",
-            formatted("SSD reads     %.1f MiB", ssd / mib),
-            formatted("Expert I/O    %.1f MiB · %llu reads", aligned_io / mib, static_cast<unsigned long long>(requests)),
-            formatted("Expert supply %.2f s", provider_seconds),
+            ssd ? formatted("Process reads %.1f MiB", *ssd / mib) : "Process reads —",
+            formatted("Cache fill    %.1f MiB", cache_fill / mib),
+            formatted("Direct reads  %.1f MiB · %s", direct_read / mib, direct_io ? "active" : "off"),
             formatted("Setup / load  %.2f s / %.2f s", setup_seconds, model_load_seconds),
         };
     }
@@ -129,7 +137,7 @@ inline std::vector<wrapped_line> wrap(std::string_view text, size_t width) {
         if (cells < 0 || static_cast<size_t>(cells) > width) {
             continue;
         }
-        if (line.columns + static_cast<size_t>(cells) > width) {
+        while (line.columns + static_cast<size_t>(cells) > width) {
             if (last_space) {
                 result.push_back({ line.text.substr(0, last_space), space_columns });
                 line.text.erase(0, last_space);

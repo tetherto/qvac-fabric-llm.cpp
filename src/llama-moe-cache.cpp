@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 
+#include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -1513,6 +1514,21 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
         pimpl->reader->upload(backend, pimpl->uploads);
         pimpl->uploads.clear();
     }
+}
+
+llama_moe_cache_stats llama_moe_cache::get_stats() const {
+    llama_moe_cache_stats stats;
+    for (const auto & device : pimpl->devices) {
+        stats.cache_bytes += device.buf_size;
+    }
+    stats.hits = pimpl->stats_small.hits + pimpl->stats_large.hits;
+    stats.misses = pimpl->stats_small.misses + pimpl->stats_large.misses;
+    stats.cache_fill_bytes = pimpl->stats_small.bytes + pimpl->stats_large.bytes;
+    if (pimpl->reader) {
+        stats.direct_read_bytes = pimpl->reader->bytes;
+        stats.direct_io = pimpl->reader->ok;
+    }
+    return stats;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

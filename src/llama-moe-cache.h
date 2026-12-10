@@ -7,6 +7,7 @@
 #include <vector>
 
 struct llama_model;
+struct llama_moe_cache_stats;
 struct llm_graph_context;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
@@ -69,6 +70,7 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    llama_moe_cache_stats get_stats() const;
 
 private:
     struct impl;

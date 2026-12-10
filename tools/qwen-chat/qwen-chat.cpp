@@ -1,14 +1,22 @@
 #include "qwen_chat_terminal.h"
 #include "session.h"
 
+#ifdef __APPLE__
 #include <libproc.h>
+#endif
 #include <sys/resource.h>
 
+#include <charconv>
+#include <chrono>
 #include <clocale>
+#include <fstream>
 #include <csignal>
 #include <iomanip>
 
 namespace qwen_chat {
+
+namespace fs = std::filesystem;
+constexpr uint64_t mib = 1024 * 1024;
 
 using clock_type                       = std::chrono::steady_clock;
 volatile std::sig_atomic_t interrupted = 0;
@@ -23,23 +31,30 @@ double seconds_since(clock_type::time_point start) {
 
 double process_seconds() {
     struct rusage usage{};
-    require_system(getrusage(RUSAGE_SELF, &usage) == 0, "Read CPU time");
+    require(getrusage(RUSAGE_SELF, &usage) == 0, "Read CPU time");
     return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000000.0;
 }
 
 struct chat_options {
-    fs::path                   expert_pack;
     fs::path                   model;
     fs::path                   metrics_path;
     std::optional<std::string> prompt;
     std::optional<int>         max_tokens;
-    std::string                layout       = "gguf";
     std::string                backend      = "stream";
     int                        cache_mib    = 8192;
     int                        context      = 4096;
+    std::optional<int>         max_context;
     int                        threads      = 4;
     int                        metal_layers = 2;
+    bool                       verbose      = false;
     bool                       help         = false;
+
+    int gpu_layers() const {
+        if (backend == "stream") {
+            return -2;
+        }
+        return backend == "metal" ? metal_layers : 0;
+    }
 };
 
 int option_int(std::string_view value) {
@@ -57,6 +72,10 @@ chat_options options(int argc, char ** argv) {
             opts.help = true;
             return opts;
         }
+        if (flag == "--verbose") {
+            opts.verbose = true;
+            continue;
+        }
         require(++i < argc, "A command-line option is missing its value");
         const std::string_view value = argv[i];
         if (flag == "--prompt") {
@@ -65,14 +84,12 @@ chat_options options(int argc, char ** argv) {
             opts.max_tokens = option_int(value);
         } else if (flag == "--context") {
             opts.context = option_int(value);
+        } else if (flag == "--max-context") {
+            opts.max_context = option_int(value);
         } else if (flag == "--cache-mib") {
             opts.cache_mib = option_int(value);
         } else if (flag == "--threads") {
             opts.threads = option_int(value);
-        } else if (flag == "--layout") {
-            opts.layout = value;
-        } else if (flag == "--expert-pack") {
-            opts.expert_pack = value;
         } else if (flag == "--metrics-jsonl") {
             opts.metrics_path = value;
         } else if (flag == "--model") {
@@ -88,52 +105,82 @@ chat_options options(int argc, char ** argv) {
     require(!opts.model.empty(), "Choose a Qwen4 GGUF with --model");
     opts.model = fs::absolute(opts.model).lexically_normal();
     require(opts.backend == "stream" || opts.backend == "cpu" || opts.backend == "metal", "Choose stream, cpu or metal");
-    require((opts.layout == "gguf" && opts.expert_pack.empty()) ||
-                (opts.layout == "packed" && opts.backend == "stream" && !opts.expert_pack.empty()),
-            "Packed streaming requires --layout packed and --expert-pack PATH");
-    require(opts.context >= 128 && opts.context <= 8192 && opts.threads > 0 && opts.cache_mib >= 0 &&
-                (!opts.max_tokens || (*opts.max_tokens > 0 && *opts.max_tokens <= opts.context)),
-            "Use positive threads and output limits, context 128–8192, and a nonnegative cache budget");
-    require(opts.metal_layers >= 1 && opts.metal_layers <= 40, "Use 1–40 layers for partial Metal offload");
+    require(opts.context >= 128 && opts.threads > 0 && opts.cache_mib >= 0 &&
+                (!opts.max_tokens || *opts.max_tokens > 0),
+            "Use positive threads and output limits, an initial context of at least 128, and a nonnegative cache budget");
+    require(!opts.max_context || *opts.max_context >= opts.context, "--max-context must be at least --context");
+    require(opts.backend != "stream" || opts.cache_mib > 0, "Native GPU streaming requires a positive --cache-mib");
+    require(opts.metal_layers >= 1, "--metal-layers must be positive");
     return opts;
 }
 
 void print_help() {
     std::cout << "Native C++ Qwen4 terminal chat\n\n"
                  "  --model PATH         Path to the Qwen4 GGUF\n"
-                 "  --backend MODE       stream, cpu, or metal (default stream)\n"
+                 "  --backend MODE       Fabric streaming GPU, CPU mmap, or Metal (stream, cpu, metal)\n"
                  "  --metal-layers N     Layers to offload with --backend metal (default 2)\n"
                  "  --threads N          CPU inference threads (default 4)\n"
-                 "  --context N          Conversation capacity (default 4096 tokens)\n"
+                 "  --context N          Initial context capacity (default 4096 tokens)\n"
+                 "  --max-context N      Context growth limit (default at least 8192 tokens)\n"
                  "  --cache-mib N        Expert cache budget (default 8192 MiB)\n"
-                 "  --layout MODE        packed or gguf (default gguf)\n"
-                 "  --expert-pack PATH   Expert pack to use with --layout packed\n"
                  "  --max-tokens N       Optional per-response cap\n"
+                 "  --verbose            Show Fabric diagnostics\n"
                  "  --prompt TEXT        Run one turn and exit\n"
                  "  --metrics-jsonl PATH Append per-turn metrics without chat text\n";
 }
 
 struct runtime_snapshot {
-    ExpertStreamStats experts{};
-    rusage_info_v2    system{};
-    size_t            cache = 0;
+    llama_moe_cache_stats experts{};
+    std::optional<uint64_t> rss;
+    std::optional<uint64_t> footprint;
+    std::optional<uint64_t> ssd;
 };
+
+void read_process_metrics(runtime_snapshot & snapshot) {
+#ifdef __APPLE__
+    rusage_info_v2 usage{};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&usage)) == 0) {
+        snapshot.rss = usage.ri_resident_size;
+        snapshot.footprint = usage.ri_phys_footprint;
+        snapshot.ssd = usage.ri_diskio_bytesread;
+    }
+#elif defined(__linux__)
+    uint64_t size, resident;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size > 0 && std::ifstream("/proc/self/statm") >> size >> resident) {
+        snapshot.rss = resident * static_cast<uint64_t>(page_size);
+    }
+    std::ifstream io("/proc/self/io");
+    for (std::string key; io >> key >> size;) {
+        if (key == "read_bytes:") {
+            snapshot.ssd = size;
+            break;
+        }
+    }
+#else
+    (void) snapshot;
+#endif
+}
 
 class chat_engine {
   public:
-    chat_engine(const chat_options & opts, const inventory & inventory, const fs::path & model, const fs::path & weights) : context(opts.context), streaming(opts.backend == "stream"), budget(streaming ? size_t(opts.cache_mib) * mib : 0) {
+    explicit chat_engine(const chat_options & opts)
+        : context(opts.context), budget(opts.backend == "stream" ? uint64_t(opts.cache_mib) * mib : 0) {
         const auto start = clock_type::now();
-        if (streaming) {
-            const expert_stream_config config{ weights.c_str(), inventory.tensors.data(), inventory.tensors.size(),
-                                               inventory.pack.empty() ? nullptr : inventory.pack.data(), inventory.layers,
-                                               budget, 8, 64.0, 8.0, 1 };
-            session = std::make_unique<inference_session>(model, &config, context, opts.threads, 0);
-        } else {
-            const int layers = opts.backend == "metal" ? opts.metal_layers : 0;
-            session          = std::make_unique<inference_session>(model, nullptr, context, opts.threads, layers);
+        ggml_backend_dev_t device = nullptr;
+        if (opts.backend == "metal") {
+            device = ggml_backend_dev_by_name("MTL0");
+            require(device != nullptr, "The runtime does not expose the MTL0 Metal device");
+        } else if (opts.backend == "stream") {
+            require(llama_supports_gpu_offload(), "Native streaming requires a Fabric GPU backend. Use --backend cpu for mmap inference.");
+            require(budget <= SIZE_MAX, "Expert cache budget is too large for this platform");
         }
+        session = std::make_unique<inference_session>(opts.model, context, opts.threads, opts.gpu_layers(), budget, device);
+        const int trained_context = session->context_limit();
+        max_context = std::min(opts.max_context.value_or(std::max(context, 8192)), trained_context);
+        require(context <= max_context, "The initial context exceeds the model's context limit");
         load_seconds = seconds_since(start);
-        threads      = session->threads();
+        threads = session->threads();
     }
 
     std::vector<int32_t> tokenize(const std::string & text, bool first = false, bool special = false) const {
@@ -150,8 +197,8 @@ class chat_engine {
         return tokens;
     }
 
-    int32_t predict(int32_t token, int32_t position, bool decode) {
-        return session->predict(token, position, decode);
+    int32_t predict(std::span<const int32_t> tokens, int32_t position) {
+        return session->predict(tokens, position);
     }
 
     std::string piece(int32_t token) const {
@@ -174,21 +221,36 @@ class chat_engine {
         session->reset();
     }
 
+    bool ensure_context(int required, int position) {
+        if (required <= context) {
+            return true;
+        }
+        if (required > max_context) {
+            return false;
+        }
+        const auto doubled = std::min<int64_t>(int64_t(context) * 2, max_context);
+        const auto target = std::max(required, static_cast<int>(doubled));
+        try {
+            if (!session->grow_context(target, position > 0)) {
+                return false;
+            }
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        context = target;
+        return true;
+    }
+
     runtime_snapshot snapshot() const {
         runtime_snapshot result;
-        require_system(proc_pid_rusage(getpid(), RUSAGE_INFO_V2,
-                                       reinterpret_cast<rusage_info_t *>(&result.system)) == 0,
-                       "Read RAM and SSD metrics");
-        if (streaming) {
-            result.experts = session->stats();
-            result.cache   = session->cache_bytes();
-        }
+        result.experts = session->stats();
+        read_process_metrics(result);
         return result;
     }
 
-    const int    context;
-    const bool   streaming;
-    const size_t budget;
+    int            context;
+    int            max_context = 0;
+    const uint64_t budget;
     double       load_seconds = 0;
     int          threads      = 0;
 
@@ -200,16 +262,20 @@ void sample(Metrics & metrics, const runtime_snapshot & before, const runtime_sn
     metrics.wall_seconds     = seconds_since(start);
     metrics.cpu_seconds      = process_seconds() - cpu_start;
     metrics.position         = position;
-    metrics.rss              = now.system.ri_resident_size;
-    metrics.footprint        = now.system.ri_phys_footprint;
-    metrics.peak_footprint   = std::max(metrics.peak_footprint, metrics.footprint);
-    metrics.cache            = now.cache;
-    metrics.ssd              = now.system.ri_diskio_bytesread - before.system.ri_diskio_bytesread;
-    metrics.aligned_io       = now.experts.aligned_bytes - before.experts.aligned_bytes;
-    metrics.requests         = now.experts.read_requests - before.experts.read_requests;
-    metrics.hits             = now.experts.hits - before.experts.hits;
-    metrics.misses           = now.experts.misses - before.experts.misses;
-    metrics.provider_seconds = now.experts.provider_seconds - before.experts.provider_seconds;
+    metrics.rss = now.rss;
+    metrics.footprint = now.footprint;
+    if (now.footprint) {
+        metrics.peak_footprint = std::max(metrics.peak_footprint.value_or(0), *now.footprint);
+    }
+    metrics.cache = now.experts.cache_bytes;
+    if (before.ssd && now.ssd && *now.ssd >= *before.ssd) {
+        metrics.ssd = *now.ssd - *before.ssd;
+    }
+    metrics.cache_fill = now.experts.cache_fill_bytes - before.experts.cache_fill_bytes;
+    metrics.direct_read = now.experts.direct_read_bytes - before.experts.direct_read_bytes;
+    metrics.direct_io = now.experts.direct_io;
+    metrics.hits = now.experts.hits - before.experts.hits;
+    metrics.misses = now.experts.misses - before.experts.misses;
 }
 
 struct chat_turn {
@@ -225,6 +291,7 @@ struct turn_progress {
     double                 cpu_start;
 
     void publish(chat_turn & turn, int position) const {
+        turn.metrics.context = engine.context;
         sample(turn.metrics, baseline, engine.snapshot(), start, cpu_start, position);
         terminal.show(turn.response, turn.metrics);
     }
@@ -245,12 +312,11 @@ class conversation {
         const auto start     = clock_type::now();
         const auto cpu_start = process_seconds();
         const auto tokens    = encode_prompt(message);
-        const int  available = engine.context - position - static_cast<int>(tokens.size()) + 1;
-        if (available < 1) {
-            throw std::invalid_argument("The prompt does not fit. Use /reset or a larger --context.");
-        }
-        const int           limit = std::min(maximum.value_or(available), available);
         const turn_progress progress{ engine, terminal, engine.snapshot(), start, cpu_start };
+        if (tokens.size() > static_cast<size_t>(engine.max_context - position) ||
+            !engine.ensure_context(position + static_cast<int>(tokens.size()), position)) {
+            throw std::invalid_argument("The prompt does not fit. Use /reset or a larger --max-context.");
+        }
         chat_turn           turn;
         auto &              metrics = turn.metrics;
         metrics.context             = engine.context;
@@ -262,12 +328,13 @@ class conversation {
         pending.reset();
         const auto prediction = prefill(tokens, turn, progress);
         if (!interrupted) {
-            decode(prediction, limit, available, turn, progress);
+            decode(prediction, maximum, turn, progress);
         }
         if (interrupted) {
             metrics.status = "Interrupted · context reset";
             reset();
         }
+        metrics.context = engine.context;
         sample(metrics, progress.baseline, engine.snapshot(), start, cpu_start, position);
         return turn;
     }
@@ -275,23 +342,23 @@ class conversation {
   private:
     int32_t prefill(const std::vector<int32_t> & tokens, chat_turn & turn, const turn_progress & progress) {
         int32_t prediction = 0;
-        for (auto token : tokens) {
-            if (interrupted) {
-                break;
-            }
+        for (auto remaining = std::span(tokens); !remaining.empty() && !interrupted;) {
+            const auto count = std::min<size_t>(remaining.size(), inference_session::batch_size);
             const auto step = clock_type::now();
-            prediction      = engine.predict(token, position++, false);
+            prediction = engine.predict(remaining.first(count), position);
+            position += count;
+            remaining = remaining.subspan(count);
             turn.metrics.prefill_seconds += seconds_since(step);
-            ++turn.metrics.prefill;
+            turn.metrics.prefill += count;
             progress.publish(turn, position);
         }
         return prediction;
     }
 
-    void decode(int32_t prediction, int limit, int available, chat_turn & turn, const turn_progress & progress) {
+    void decode(int32_t prediction, std::optional<int> maximum, chat_turn & turn, const turn_progress & progress) {
         auto & metrics = turn.metrics;
         metrics.status = "Decoding";
-        for (int index = 0; index < limit && !interrupted; ++index) {
+        while (!interrupted) {
             if (engine.end(prediction)) {
                 metrics.status = "End of response";
                 break;
@@ -303,15 +370,20 @@ class conversation {
             ++metrics.output;
             pending = prediction;
             progress.publish(turn, position);
-            if (index + 1 == limit) {
-                metrics.status = limit == available ? "Context full · use /reset or a larger --context" : "Token limit";
+            if (maximum && metrics.output >= *maximum) {
+                metrics.status = "Token limit";
                 break;
             }
             if (interrupted) {
                 break;
             }
             const auto step = clock_type::now();
-            prediction      = engine.predict(prediction, position++, true);
+            if (position == engine.max_context || !engine.ensure_context(position + 1, position)) {
+                metrics.status = position == engine.max_context ? "Context limit · response incomplete" :
+                    "Context growth failed · response incomplete";
+                break;
+            }
+            prediction      = engine.predict(std::span(&prediction, 1), position++);
             pending.reset();
             ++metrics.decode_steps;
             const auto elapsed = seconds_since(step);
@@ -361,11 +433,10 @@ void save_metrics(std::ostream & out, const chat_options & opts, const Metrics &
     json_string(out, opts.model.filename().string());
     out << ",\"backend\":";
     json_string(out, opts.backend);
-    out << ",\"layout\":";
-    json_string(out, opts.layout);
+    out << ",\"layout\":\"gguf\"";
     out << ",\"status\":";
     json_string(out, m.status);
-    out << ",\"metal_layers_requested\":" << (opts.backend == "metal" ? opts.metal_layers : 0)
+    out << ",\"gpu_layers_requested\":" << opts.gpu_layers()
         << ",\"inference_threads\":" << m.threads << ",\"prefill_tokens\":" << m.prefill
         << ",\"output_tokens\":" << m.output << ",\"context_tokens\":" << m.position
         << ",\"context_capacity\":" << m.context << ",\"decode_steps\":" << m.decode_steps
@@ -373,12 +444,25 @@ void save_metrics(std::ostream & out, const chat_options & opts, const Metrics &
         << ",\"prefill_seconds\":" << m.prefill_seconds << ",\"decode_seconds\":" << m.decode_seconds
         << ",\"visible_decode_seconds\":" << m.visible_decode_seconds
         << ",\"setup_seconds\":" << m.setup_seconds << ",\"model_load_seconds\":" << m.model_load_seconds
-        << ",\"rss_bytes\":" << m.rss << ",\"footprint_bytes\":" << m.footprint
-        << ",\"peak_turn_footprint_bytes\":" << m.peak_footprint << ",\"cache_bytes\":" << m.cache
-        << ",\"cache_budget_bytes\":" << m.budget << ",\"ssd_bytes\":" << m.ssd
-        << ",\"aligned_expert_io_bytes\":" << m.aligned_io << ",\"expert_read_requests\":" << m.requests
-        << ",\"expert_hits\":" << m.hits << ",\"expert_misses\":" << m.misses
-        << ",\"expert_provider_seconds\":" << m.provider_seconds << ",\"first_token_seconds\":";
+        << ",\"rss_bytes\":";
+    auto number_or_null = [&out](std::optional<uint64_t> number) {
+        if (number) {
+            out << *number;
+        } else {
+            out << "null";
+        }
+    };
+    number_or_null(m.rss);
+    out << ",\"footprint_bytes\":";
+    number_or_null(m.footprint);
+    out << ",\"sampled_peak_turn_footprint_bytes\":";
+    number_or_null(m.peak_footprint);
+    out << ",\"ssd_bytes\":";
+    number_or_null(m.ssd);
+    out << ",\"cache_bytes\":" << m.cache << ",\"cache_budget_bytes\":" << m.budget
+        << ",\"expert_cache_fill_bytes\":" << m.cache_fill << ",\"expert_direct_read_bytes\":" << m.direct_read
+        << ",\"direct_io_active\":" << (m.direct_io ? "true" : "false")
+        << ",\"expert_hits\":" << m.hits << ",\"expert_misses\":" << m.misses << ",\"first_token_seconds\":";
     if (m.first) {
         out << *m.first;
     } else {
@@ -450,72 +534,44 @@ void chat(chat_engine & engine, const chat_options & opts, double setup_seconds)
     }
 }
 
-void log_to_file(ggml_log_level, const char * message, void * data) {
-    std::fputs(message, static_cast<FILE *>(data));
+void log_warnings(ggml_log_level level, const char * message, void *) {
+    if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) {
+        std::fputs(message, stderr);
+    }
 }
 
 }  // namespace qwen_chat
 
 int main(int argc, char ** argv) {
     using namespace qwen_chat;
-    std::setlocale(LC_CTYPE, "en_US.UTF-8");
-    std::string log_path;
     try {
         const auto opts = options(argc, argv);
         if (opts.help) {
             print_help();
             return 0;
         }
+        require(set_utf8_locale(), "qwen-chat requires an installed UTF-8 locale");
         struct sigaction sig{};
         sig.sa_handler = interrupt;
         sigemptyset(&sig.sa_mask);
-        require_system(sigaction(SIGINT, &sig, nullptr) == 0, "Set the interrupt handler");
+        require(sigaction(SIGINT, &sig, nullptr) == 0, "Set the interrupt handler");
+
+        std::cout << "Preparing " << opts.model.filename().string() << " · Fabric " << opts.backend << " · GGUF\n"
+                  << std::flush;
         const auto start = clock_type::now();
-        std::cout << "Preparing " << opts.model.filename().string() << " · " << opts.backend
-                  << " · " << opts.layout << '\n'
-                  << std::flush;
-        inventory           inventory(opts.model);
-        auto                model = opts.model;
-        fs::path            source;
-        temporary_directory scratch;
-        if (opts.backend == "stream") {
-            const auto weights = opts.layout == "packed" ? opts.expert_pack : opts.model;
-            if (opts.layout == "packed") {
-                inventory.attach_pack(weights);
-            }
-            scratch.create(opts.model.parent_path());
-            model  = scratch.path / "sparse.gguf";
-            source = scratch.path / "expert-weights";
-            create_sparse_shadow(inventory, model);
-            require_system(clonefile(weights.c_str(), source.c_str(), 0) == 0, "Clone expert weights on APFS");
+        if (!opts.verbose) {
+            llama_log_set(log_warnings, nullptr);
         }
-        const double setup_seconds = seconds_since(start);
-        std::cout << "Loading Qwen4 model…\n"
-                  << std::flush;
-        log_path     = (fs::temp_directory_path() / "qwen-chat-XXXXXXXX").string();
-        const int fd = mkstemp(log_path.data());
-        require_system(fd >= 0, "Create the native model log");
-        std::unique_ptr<FILE, decltype(&fclose)> native_log(fdopen(fd, "w"), fclose);
-        if (!native_log) {
-            close(fd);
-        }
-        require_system(bool(native_log), "Open the native model log");
-        llama_log_set(log_to_file, native_log.get());
+        ggml_backend_load_all();
         llama_backend_init();
+        const auto setup_seconds = seconds_since(start);
         {
-            chat_engine engine(opts, inventory, model, source);
+            chat_engine engine(opts);
             chat(engine, opts, setup_seconds);
         }
-        llama_log_set(nullptr, nullptr);
-        native_log.reset();
-        std::error_code ignored;
-        fs::remove(log_path, ignored);
+        llama_backend_free();
     } catch (const std::exception & error) {
-        llama_log_set(nullptr, nullptr);
         std::cerr << error.what() << '\n';
-        if (!log_path.empty()) {
-            std::cerr << "Native log " << log_path << '\n';
-        }
         return 1;
     }
 }

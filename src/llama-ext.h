@@ -129,6 +129,17 @@ LLAMA_API size_t  llama_model_mapped_shared_size(const struct llama_model * mode
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+struct llama_moe_cache_stats {
+    size_t cache_bytes = 0;
+    size_t hits = 0;
+    size_t misses = 0;
+    size_t cache_fill_bytes = 0;
+    size_t direct_read_bytes = 0;
+    bool direct_io = false;
+};
+
+LLAMA_API llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx);
+
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 

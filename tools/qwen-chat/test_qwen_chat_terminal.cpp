@@ -5,7 +5,8 @@
 #include <clocale>
 
 int main() {
-    std::setlocale(LC_CTYPE, "en_US.UTF-8");
+    std::setlocale(LC_CTYPE, "C");
+    assert(qwen_chat::set_utf8_locale());
     std::string response;
     for (int i = 1; i <= 50; ++i) {
         if (!response.empty()) response += '\n';
@@ -23,6 +24,13 @@ int main() {
     assert(std::any_of(rows.begin(), rows.end(), [](const auto &row) { return row.find("8 CPU") != std::string::npos; }));
     const auto wide = qwen_chat::wrap("日本語", 4);
     assert(wide.size() == 2 && wide[0].columns == 4 && wide[1].columns == 2);
+    const auto wide_after_break = qwen_chat::wrap(" abc日", 4);
+    std::string joined;
+    for (const auto & line : wide_after_break) {
+        assert(line.columns <= 4);
+        joined += line.text;
+    }
+    assert(joined == " abc日");
     const auto sanitized = qwen_chat::wrap("hola\x1b[31m\0", 20);
     assert(sanitized[0].text.find('\x1b') == std::string::npos);
     assert(qwen_chat::wrap("\tcode", 20)[0].text == "    code");
