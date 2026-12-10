@@ -950,6 +950,8 @@ void process_shaders() {
                     // its group-list route with staged V, built apart so the other multi-row variants keep their code
                     string_to_spv("flash_attn_f32_f16_mr_lb", "flash_attn_cm1_mr.comp",
                         merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}, {"MR_LB", "1"}}), fp16, true, false, f16acc);
+                    string_to_spv("flash_attn_f32_f16_mr_prep", "flash_attn_cm1_mr.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}, {"MR_LB", "1"}, {"MR_PREP", "1"}}), fp16, true, false, f16acc);
                 }
 #endif
             }

@@ -20176,20 +20176,28 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
         return holes && (g % hole_period == hole_period - 2 || (g % hole_period == hole_period - 1 && q % group == hole_row));
     }
 
-    static void keep_cells(std::vector<ggml_fp16_t> & data, int64_t kv, int64_t q, int64_t c0, int64_t n) {
+    void keep_cells(std::vector<ggml_fp16_t> & data, int64_t q, int64_t pool_id, int64_t n, bool mixed) const {
+        const int64_t c0 = pool_id*pool;
+        if (mixed && pool_id % 4 != 0) {
+            // Odd pools use only +0/-inf. One row of every fourth pool can introduce a noncanonical -0.
+            const ggml_fp16_t value = pool_id % 4 == 2 && q % group == group - 1 ? 0x8000 : 0;
+            std::fill_n(data.data() + q*kv + c0, n, value);
+            return;
+        }
         for (int64_t c = c0; c < c0 + n; ++c) {
             data[q*kv + c] = ggml_fp32_to_fp16(-0.03125f*((c + q) % 7));
         }
     }
 
     // each row keeps n_kv_max / pool pools of its group's candidates, plus tail cells of the last pool
-    void init_mask(ggml_tensor * t) const {
+    void init_mask(ggml_tensor * t, bool mixed = false) const {
         const int64_t n_pools = kv/pool;
-        const int64_t n_cand  = std::min(n_pools, 2*(n_kv_max/pool));
+        const int64_t full_pool_candidates = n_pools - (mixed ? 1 : 0); // reserve the mixed case's partial tail
+        const int64_t n_cand  = std::min(full_pool_candidates, 2*(n_kv_max/pool));
         const int64_t n_keep  = std::min(n_cand, n_kv_max/pool);
         std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
-        std::vector<int32_t> cand(n_pools);
-        std::mt19937 gen(0x95A);
+        std::vector<int32_t> cand(full_pool_candidates);
+        std::mt19937 gen(mixed ? uint32_t(nb) : 0x95A);
         for (int64_t q = 0; q < nb; ++q) {
             if (q % group == 0) {
                 std::iota(cand.begin(), cand.end(), 0);
@@ -20200,9 +20208,9 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
                 continue;
             }
             for (int64_t i = 0; i < n_keep; ++i) {
-                keep_cells(data, kv, q, cand[i]*pool, pool);
+                keep_cells(data, q, cand[i], pool, mixed);
             }
-            keep_cells(data, kv, q, (n_pools - 1)*pool, tail);
+            keep_cells(data, q, n_pools - 1, mixed ? 1 + q % tail : tail, mixed);
         }
         ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
     }
@@ -20393,6 +20401,69 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     bool expect_no_fusion() override { return !lists && has_route_counter && route_expected; }
 };
 
+struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
+    using switch_fn = bool (*)(ggml_backend_t, bool);
+    switch_fn set_fuse = nullptr;
+    backend_dispatch_counter prep{"ggml_backend_vk_fa_prep_fuse_count"};
+
+    // 320 pools span more than one 256-lane scan; each live row keeps 5 pools plus 1-3 tail keys.
+    explicit test_fa_prep_fuse(int64_t nb) : test_flash_attn_ext_qsa_prefill(1280, nb, 23, GGML_TYPE_F16, true) {}
+
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT_PREP_FUSE"; }
+    bool serial_test() override { return true; }
+    bool use_host_reference() override { return true; } // the independent reference is the old MR_LB on the same device
+    bool skip_backend(ggml_backend_t backend) override {
+        const auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_prep_fuse_supported");
+        return !supported || !supported(backend);
+    }
+
+    void initialize_tensors(ggml_context *) override {
+        init_mask(out_node->src[3], true);
+        init_tensor_offset_pattern(out_node->src[0]->view_src, -0.5f, 1.0f/100);
+        for (int i : {1, 2}) {
+            ggml_tensor * cache = out_node->src[i]->view_src;
+            std::vector<ggml_fp16_t> data(ggml_nelements(cache));
+            for (size_t j = 0; j < data.size(); ++j) {
+                data[j] = ggml_fp32_to_fp16((int((j * (2*i + 1)) % 257) - 128) / 128.0f);
+            }
+            ggml_backend_tensor_set(cache, data.data(), 0, ggml_nbytes(cache));
+        }
+    }
+
+    ggml_status compute_route(ggml_backend_t backend, bool fused) {
+        const bool previous = set_fuse(backend, fused);
+        const ggml_status status = ggml_backend_graph_compute(backend, gf);
+        set_fuse(backend, previous);
+        return status;
+    }
+
+    ggml_status compute_test_graph(ggml_backend_t backend) override {
+        set_fuse = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_prep_fuse");
+        prep.sample(backend);
+        if (!set_fuse || !prep.read) { return GGML_STATUS_FAILED; }
+        // Run fused first so it cannot reuse a matching list just produced by the reference.
+        return compute_route(backend, true);
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        const uint64_t after_fused = prep.read(backend);
+        if (after_fused - prep.before != 1 || lb_end - lb_start != 1) {
+            return "fused run expected one MR_LB and one fused prep";
+        }
+        std::vector<uint8_t> fused(ggml_nbytes(out_node));
+        ggml_backend_tensor_get(out_node, fused.data(), 0, fused.size());
+        ggml_backend_tensor_memset(out_node, 0xff, 0, fused.size());
+        if (compute_route(backend, false) != GGML_STATUS_SUCCESS) { return "baseline MR_LB replay failed"; }
+        if (prep.read(backend) != after_fused || lb_count(backend) - lb_end != 1) {
+            return "baseline run expected one MR_LB and no fused prep";
+        }
+        std::vector<uint8_t> baseline(fused.size());
+        ggml_backend_tensor_get(out_node, baseline.data(), 0, baseline.size());
+        const auto diff = std::mismatch(fused.begin(), fused.end(), baseline.begin()).first;
+        return diff == fused.end() ? "" : "MR_LB prep changed output byte " + std::to_string(diff - fused.begin());
+    }
+};
+
 // 512 pools + a 3-cell tail; {kv, nb}: the d16384 ubatch, a short ubatch whose last 8-token block is partial, and the
 // smallest multi-row batch
 static constexpr int64_t qsa_prefill_n_kv_max = 2051;
@@ -20408,6 +20479,9 @@ static void add_qsa_prefill_tests(std::vector<std::unique_ptr<test_case>> & case
         cases.emplace_back(new test_flash_attn_ext_qsa_prefill(full_ubatch[0], full_ubatch[1], qsa_prefill_n_kv_max,
                                                                GGML_TYPE_F16, false, true, false));
         return;
+    }
+    for (int nb : {512, 1033, 2048, 4096}) {
+        cases.emplace_back(new test_fa_prep_fuse(nb));
     }
     const auto & short_ubatch = qsa_prefill_eval_shapes[1];
     for (const auto & shape : qsa_prefill_eval_shapes) {

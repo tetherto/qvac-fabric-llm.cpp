@@ -3695,7 +3695,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     spv_data = flash_attn_f32_f16_mr_cm1_data;
                     spv_size = flash_attn_f32_f16_mr_cm1_len;
                     name = "flash_attn_f32_f16_mr_cm1";
-                    if (fa.first.flags & FA_FLAG_MR_LB) {
+                    if (fa.first.flags & FA_FLAG_MR_PREP) {
+                        spv_data = flash_attn_f32_f16_mr_prep_cm1_data;
+                        spv_size = flash_attn_f32_f16_mr_prep_cm1_len;
+                        name = "flash_attn_f32_f16_mr_prep_cm1";
+                    } else if (fa.first.flags & FA_FLAG_MR_LB) {
                         spv_data = flash_attn_f32_f16_mr_lb_cm1_data;
                         spv_size = flash_attn_f32_f16_mr_lb_cm1_len;
                         name = "flash_attn_f32_f16_mr_lb_cm1";
@@ -14340,6 +14344,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool use_mr_vstage = use_mr_groups && HSV == 256 && ctx->fa_mr_vstage_enabled && ggml_vk_fa_mr_vstage_env() &&
                                (v_stride % 8) == 0 && (nbv2_eff % 16) == 0 && (nbv3_eff % 16) == 0;
     const bool use_mr_lb = use_mr_vstage && ctx->fa_mr_lb_enabled && ggml_vk_fa_mr_lb_env();
+    // Each head tile scans the same mask. Limit replication to two workgroups per token tile.
+    const bool use_mr_prep = ctx->fa_prep_fuse_enabled && use_mr_lb && radv_rdna3 && neq3 == 1 &&
+                             neq2 <= 2 * mr_h && nem0 == KV && nem1 == N && KV <= 65536;
+    const bool external_mr_groups = use_mr_groups && !use_mr_prep;
     const bool use_vt = vt_ok && (use_mr || fa_vt_env > 0 || radv_rdna3);
     const bool use_vt_pass = use_vt && !use_mr_vstage;
     if (use_vt && tuning_params.flip) {
@@ -14399,6 +14407,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (use_mr_lb) {
         fa_pipeline_state.flags |= FA_FLAG_MR_LB;
         ctx->fa_mr_lb_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (use_mr_prep) {
+        fa_pipeline_state.flags |= FA_FLAG_MR_PREP;
     }
     if (bias_subtrahend) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_SUB;
@@ -14694,8 +14705,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // the group lists, one per multi-row workgroup of tokens (see flash_attn_mr_groups.comp)
     const uint32_t mr_list_stride = KV / FA_SHARED_MR_GROUP_KEYS + FA_SHARED_MR_GROUPS_HEADER;
     const uint32_t mr_n_lists = CEIL_DIV((uint32_t)neq1, Br);
-    const uint64_t mr_groups_size = use_mr_groups ? sizeof(int32_t) * (uint64_t)mr_list_stride * mr_n_lists : 0;
-    if (use_mr_groups) {
+    const uint64_t mr_groups_size = external_mr_groups ? sizeof(int32_t) * (uint64_t)mr_list_stride * mr_n_lists : 0;
+    if (external_mr_groups) {
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_mr_groups, 1);
         if (ctx->prealloc_size_y < mr_groups_size) {
             ctx->prealloc_size_y = mr_groups_size;
@@ -14737,8 +14748,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // multi-row group lists
     vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) :
                               kv_rows_in_shader ? vk_subbuffer{ ctx->prealloc_y, kv_rows_scratch_offset, kv_rows_scratch_size } :
-                              use_mr_groups ? vk_subbuffer{ ctx->prealloc_y, 0, mr_groups_size } : q_buf;
-    if (use_mask_opt || use_sparse || kv_rows_in_shader || use_mr_groups) {
+                              external_mr_groups ? vk_subbuffer{ ctx->prealloc_y, 0, mr_groups_size } : q_buf;
+    if (use_mask_opt || use_sparse || kv_rows_in_shader || external_mr_groups) {
         // the mask opt bits, the sparse index list and the group lists overwrite a matmul input converted into prealloc_y
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
@@ -14906,7 +14917,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    if (use_mr_groups)
+    if (external_mr_groups)
     {
         const vk_op_flash_attn_mr_groups_push_constants g_pc = {
             KV / FA_SHARED_MR_GROUP_KEYS, Br, nem1,
@@ -15041,13 +15052,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, sparse_buf, bias_table_buf, bias_idx_buf, bias_sub_buf, bias_fold_buf},
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
+        if (use_mr_prep) {
+            ctx->fa_prep_fuse_count.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     // this FA read the K/V copy and V^T in prealloc_x, after any barrier above cleared the flag
     if (use_dequant_kv || use_vt) {
         ctx->prealloc_x_need_sync = true;
     }
-    if (use_mask_opt || use_sparse || kv_rows_in_shader || use_mr_groups) {
+    if (use_mask_opt || use_sparse || kv_rows_in_shader || external_mr_groups) {
         ctx->prealloc_y_need_sync = true;
     }
 }
@@ -29340,6 +29354,8 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
     const char * select_mask = getenv("GGML_VK_FUSE_SELECT_MASK");
     ctx->select_mask_enabled = !select_mask || strcmp(select_mask, "0") != 0;
+    const char * fa_prep_fuse = getenv("GGML_VK_FA_PREP_FUSE");
+    ctx->fa_prep_fuse_enabled = !fa_prep_fuse || strcmp(fa_prep_fuse, "0") != 0;
     ggml_vk_init(ctx, dev_num);
     ggml_vk_start_keepalive(ctx);
 
@@ -30946,6 +30962,11 @@ static bool ggml_backend_vk_hc_producer_q8_supported(ggml_backend_t backend, boo
                  dev->pipeline_hc_producer_rms && dev->pipeline_hc_producer_post;
 }
 
+static uint64_t ggml_backend_vk_fa_prep_fuse_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->fa_prep_fuse_count.load(std::memory_order_relaxed);
+}
+
 #ifdef GGML_VULKAN_TEST_HOOKS
 static void ggml_backend_vk_test_force_mmid_gemm(ggml_backend_t backend, bool force) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
@@ -31458,6 +31479,20 @@ static bool ggml_backend_vk_set_fa_mr_lb(ggml_backend_t backend, bool enabled) {
     return std::exchange(((ggml_backend_vk_context *) backend->context)->fa_mr_lb_enabled, enabled);
 }
 
+static bool ggml_backend_vk_fa_prep_fuse_supported(ggml_backend_t backend) {
+    if (!ggml_backend_vk_fa_mr_groups_supported(backend)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    return ctx->device->driver_id == vk::DriverId::eMesaRadv && ctx->device->architecture == vk_device_architecture::AMD_RDNA3 &&
+           ctx->fa_mr_vstage_enabled && ggml_vk_fa_mr_vstage_env() && ctx->fa_mr_lb_enabled && ggml_vk_fa_mr_lb_env();
+}
+
+static bool ggml_backend_vk_set_fa_prep_fuse(ggml_backend_t backend, bool enabled) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return std::exchange(static_cast<ggml_backend_vk_context *>(backend->context)->fa_prep_fuse_enabled, enabled);
+}
+
 static bool ggml_backend_vk_set_fa_mr_groups(ggml_backend_t backend, bool enabled) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     auto * ctx = (ggml_backend_vk_context *) backend->context;
@@ -31623,6 +31658,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_hc_producer_q8_supported") == 0) {
         return (void *) ggml_backend_vk_hc_producer_q8_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_prep_fuse_count") == 0) {
+        return (void *) ggml_backend_vk_fa_prep_fuse_count;
     }
 #ifdef GGML_VULKAN_TEST_HOOKS
     if (strcmp(name, "ggml_backend_vk_test_force_mmid_gemm") == 0) {
@@ -31878,6 +31916,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_set_fa_mr_lb") == 0) {
         return (void *) ggml_backend_vk_set_fa_mr_lb;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_prep_fuse_supported") == 0) {
+        return (void *) ggml_backend_vk_fa_prep_fuse_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_fa_prep_fuse") == 0) {
+        return (void *) ggml_backend_vk_set_fa_prep_fuse;
     }
     if (strcmp(name, "ggml_backend_vk_set_fa_mr_groups") == 0) {
         return (void *) ggml_backend_vk_set_fa_mr_groups;

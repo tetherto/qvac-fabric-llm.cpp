@@ -236,12 +236,100 @@ vec4 mr_add_tile_bias(vec4 m, const ivec4 bv, const uint32_t row, const uint32_t
     return m;
 }
 
+#ifdef MR_PREP
+// The mask base need only be dword-aligned; read each four-key group as two packed f16 pairs.
+layout (binding = 3) readonly buffer MP {uint32_t data_mp[];};
+const uint32_t PREP_WIDTH = 256;
+const uint32_t GROUPS_PER_TILE = FA_SHARED_MR_GROUPS_PER_TILE;
+shared uint32_t prep_keys_sh[PREP_WIDTH + GROUPS_PER_TILE];
+shared uint32_t prep_members_sh[PREP_WIDTH + GROUPS_PER_TILE];
+shared uint32_t prep_counts_sh[NSG];
+
+uint32_t mr_prepare_batch(const uint32_t tok0, const uint32_t base, const uint32_t prev_count) {
+    const uint32_t lane = gl_SubgroupInvocationID;
+    const uint32_t sg = gl_SubgroupID;
+    const uint32_t tid = sg * gl_SubgroupSize + lane;
+    const uint32_t g = base + tid;
+    const uint32_t n_groups = p.KV / GK;
+    bool live = false;
+    uint32_t members = 0u;
+    uint32_t noncanonical = 0u;
+    if (g < n_groups) {
+        [[unroll]] for (uint32_t r = 0; r < FA_SHARED_MR_LIST_ROWS; ++r) {
+            if (tok0 + r < p.nem1) {
+                const uint32_t o = (tok0 + r) * (p.KV / 2) + g * 2;
+                const uvec2 raw = uvec2(data_mp[o], data_mp[o + 1]);
+                const vec4 m = vec4(unpackFloat2x16(raw.x), unpackFloat2x16(raw.y));
+                live = live || any(greaterThan(m, vec4(FA_MASK_DEAD)));
+                // A canonical half is +0 or -inf: its sign bit alone reproduces its raw bits.
+                const uvec2 signs = (raw >> 15u) & uvec2(0x00010001u);
+                const uvec2 diff = raw ^ (signs * 0xfc00u);
+                noncanonical |= diff.x | diff.y;
+                const uint32_t striped = signs.x | (signs.y << 2);
+                const uint32_t nibble = ~(striped | (striped >> 15)) & 0xfu;
+                members |= nibble << (GK * r);
+            }
+        }
+    }
+    const uint32_t incl = subgroupInclusiveAdd(live ? 1u : 0u);
+    if (lane == gl_SubgroupSize - 1) {
+        prep_counts_sh[sg] = incl;
+    }
+    // Save the previous batch's incomplete tile before any subgroup overwrites the list.
+    const uint32_t carry = prev_count % GROUPS_PER_TILE;
+    const uint32_t saved = tid < carry ? prep_keys_sh[prev_count - carry + tid] : 0u;
+    const uint32_t saved_members = tid < carry ? prep_members_sh[prev_count - carry + tid] : 0u;
+    barrier();
+    uint32_t start = carry;
+    uint32_t count = carry;
+    [[unroll]] for (uint32_t s = 0; s < NSG; ++s) {
+        const uint32_t n = prep_counts_sh[s];
+        start += s < sg ? n : 0u;
+        count += n;
+    }
+    if (tid < carry) {
+        prep_keys_sh[tid] = saved;
+        prep_members_sh[tid] = saved_members;
+    }
+    if (live) {
+        const uint32_t slot = start + incl - 1;
+        prep_keys_sh[slot] = g * GK;
+        // Every live canonical group contains a +0, so zero unambiguously requests the original mask.
+        prep_members_sh[slot] = noncanonical == 0u ? members : 0u;
+    }
+    if (base + PREP_WIDTH >= n_groups) {
+        const uint32_t padded = CEIL_DIV(count, GROUPS_PER_TILE) * GROUPS_PER_TILE;
+        if (count + tid < padded) {
+            prep_keys_sh[count + tid] = MR_NO_KEY;
+            prep_members_sh[count + tid] = 0u;
+        }
+        count = padded;
+    }
+    barrier();
+    return count;
+}
+
+vec4 mr_prepared_mask(const uint32_t slot, const uint32_t row, const uint32_t mo, const bool pad) {
+    const uint32_t members = prep_members_sh[slot];
+    if (members == 0u && !pad) {
+        return vec4(data_m[mo], data_m[mo + 1], data_m[mo + 2], data_m[mo + 3]);
+    }
+    const uint32_t nibble = members >> (GK * row);
+    const bvec4 kept = notEqual(uvec4(nibble) & uvec4(1u, 2u, 4u, 8u), uvec4(0u));
+    return mix(vec4(MR_NEG_INF), vec4(0.0), kept);
+}
+#endif
+
 // first keys of the four groups of tile j of the list at list0, MR_NO_KEY for padding
 uvec4 mr_tile_groups(const uint32_t list0, const uint32_t j) {
     uvec4 keys;
     [[unroll]] for (uint32_t q = 0; q < FA_SHARED_MR_GROUPS_PER_TILE; ++q) {
+#ifdef MR_PREP
+        keys[q] = prep_keys_sh[j * FA_SHARED_MR_GROUPS_PER_TILE + q];
+#else
         const int32_t g = data_sparse[list0 + j * FA_SHARED_MR_GROUPS_PER_TILE + q];
         keys[q] = g < 0 ? MR_NO_KEY : uint32_t(g) * GK;
+#endif
     }
     return keys;
 }
@@ -282,8 +370,17 @@ void main() {
     const uint32_t tid = gl_LocalInvocationIndex;
     const uint32_t sg = gl_SubgroupID;
 
-    const uint32_t tok0 = gl_WorkGroupID.x * TOKS;
-    const uint32_t head0 = gl_WorkGroupID.y * H;
+#ifdef MR_PREP
+    // Adjacent workgroups scan the same mask rows for different KV heads, allowing cache reuse.
+    const uint32_t linear_wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+#define MR_TOKEN_TILE (linear_wg / gl_NumWorkGroups.y)
+#define MR_HEAD_TILE  (linear_wg % gl_NumWorkGroups.y)
+#else
+#define MR_TOKEN_TILE gl_WorkGroupID.x
+#define MR_HEAD_TILE  gl_WorkGroupID.y
+#endif
+    const uint32_t tok0 = MR_TOKEN_TILE * TOKS;
+    const uint32_t head0 = MR_HEAD_TILE * H;
     const uint32_t iq3 = gl_WorkGroupID.z;
     const uint32_t N = p.N;
     const uint32_t KV = p.KV;
@@ -384,7 +481,7 @@ void main() {
     }
 
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
-    const uint32_t mo_offset = mo_stride * gl_WorkGroupID.x;
+    const uint32_t mo_offset = mo_stride * MR_TOKEN_TILE;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> OAcc[RB][OT];
     [[unroll]] for (uint32_t rb = 0; rb < RB; ++rb) {
@@ -393,10 +490,15 @@ void main() {
         }
     }
 
+#ifdef MR_PREP
+    const uint32_t list0 = 0u;
+    uint32_t base = 0u, count = 0u, end_j = 0u;
+#else
     const uint32_t list_stride = KV / GK + FA_SHARED_MR_GROUPS_HEADER;
     const uint32_t list0 = gl_WorkGroupID.x * list_stride + FA_SHARED_MR_GROUPS_HEADER;
     const uint32_t end_j = MR_GROUPS ? uint32_t(data_sparse[list0 - FA_SHARED_MR_GROUPS_HEADER]) / FA_SHARED_MR_GROUPS_PER_TILE
                                      : KV / Bc;
+#endif
 
     uint32_t j = next_block(0xFFFFFFFFu, end_j, mo_offset);
     uint32_t key0 = j * Bc;
@@ -429,7 +531,22 @@ void main() {
     const uint32_t st_dim0 = (tid / KT) * VPT;
 
     [[dont_unroll]]
+#ifdef MR_PREP
+    while (j < end_j || base < KV / GK) {
+        if (j == end_j) {
+            count = mr_prepare_batch(tok0, base, count);
+            base += PREP_WIDTH;
+            end_j = count / GROUPS_PER_TILE;
+            j = 0u;
+            if (end_j == 0u) {
+                continue;
+            }
+            key0 = 0u;
+            tile_g = mr_tile_groups(list0, j);
+        }
+#else
     while (j < end_j) {
+#endif
         const uint32_t kt = (key0 / KT) % (Bc / KT);
         if (kt == 0) {
             read_mask = MASK_ENABLE && (!USE_MASK_OPT || block_bits(j, mo_offset) != MASK_OPT_ALL_ZERO);
@@ -563,7 +680,11 @@ void main() {
                     }
                 } else if (read_mask && m_row_ok) {
                     const uint32_t mo = MR_GROUPS ? m_row_off + tile_g[sm_seg] : m_row_off + key0 + sm_seg * 4;
+#ifdef MR_PREP
+                    const vec4 m = mr_prepared_mask(j * GROUPS_PER_TILE + sm_seg, sm_tok - tok0, mo, sm_pad);
+#else
                     const vec4 m = sm_pad ? vec4(MR_NEG_INF) : vec4(data_m[mo], data_m[mo + 1], data_m[mo + 2], data_m[mo + 3]);
+#endif
 #ifdef MR_LB
                     m_vis = m;
 #endif
