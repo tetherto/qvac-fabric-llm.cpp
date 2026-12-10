@@ -1501,6 +1501,16 @@ static ggml_backend_feature * ggml_backend_metal_get_features(ggml_backend_reg_t
     GGML_UNUSED(reg);
 }
 
+// whether a FLASH_ATTN_EXT op over kv_rows lists takes the matrix-unit kernel on this device, reached via proc_address:
+// llama shares a list between 8 tokens of a prompt only where it does (on the vec kernel a shared list costs as much
+// as 8 lists of their own)
+static bool ggml_backend_metal_fa_rows_tensor(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    return op->op == GGML_OP_FLASH_ATTN_EXT &&
+        ggml_metal_op_flash_attn_ext_use_rows_tensor(op, ggml_metal_device_get_props(ctx_dev)->has_tensor);
+}
+
 // test/tune-only override for the FA vec (Q, NE) selection, reached via proc_address.
 static void ggml_backend_metal_tuning_set_fa_vec_override(int Q, int NE) {
     ggml_metal_tuning::fa_vec_set_override({ (int8_t) Q, (int8_t) NE });
@@ -1647,6 +1657,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_enable_conv_1d_mm") == 0) {
         return (void *)ggml_backend_metal_enable_conv_1d_mm;
+    }
+    if (strcmp(name, "ggml_backend_metal_fa_rows_tensor") == 0) {
+        return (void *)ggml_backend_metal_fa_rows_tensor;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;
