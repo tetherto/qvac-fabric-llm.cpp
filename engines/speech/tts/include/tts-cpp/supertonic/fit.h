@@ -17,37 +17,43 @@
 //              second copy of the matmul set)
 //   compute -- the resident per-stage graph-cache arenas, which all stay
 //              alive across the whole synthesis and across calls, so they
-//              SUM.  Each stage is priced through the ONE-GRAPH builder the
-//              runtime dispatches off the CPU backend, so the priced graph is
-//              the executed graph by construction: the one-graph text encoder
-//              (embedding + convnext chain + relpos attn/ffn stack + speech-
-//              prompted tail; its persistent L x L rel_band makes it
-//              quadratic in the text length), the one-graph duration sentence
-//              encoder, the vector estimator's all-steps-in-one [C, T] loop
-//              graph (the dominant arena; CFG batches cond | uncond along
-//              time, roughly doubling it on supertonic3), and the vocoder
-//              graph (dual-path priced: its CPU-fallback portion lands in
-//              host extras)
+//              SUM.  Each stage is priced through the builders of the route
+//              the runtime dispatches, so the priced graphs are the executed
+//              graphs by construction.  On the fused route: the one-graph
+//              text encoder (embedding + convnext chain + relpos attn/ffn
+//              stack + speech-prompted tail; its persistent L x L rel_band
+//              makes it quadratic in the text length), the one-graph duration
+//              sentence encoder, and the vector estimator's all-steps-in-one
+//              [C, T] loop graph (the dominant arena; CFG batches cond |
+//              uncond along time, roughly doubling it on supertonic3).  On
+//              the CPU Accelerate/CBLAS pointwise route: the text encoder's
+//              per-island caches, the duration hybrid's convnext + QKV graph,
+//              and the vector estimator's per-step caches with their input
+//              scratchpads.  On both, the vocoder graph (dual-path priced:
+//              its CPU-fallback portion lands in host extras)
 //
 // Host extras cover the persistent host caches a load keeps (unicode
 // indexer, RoPE theta, layer-norm/tanh_k pre-downloads, the ~5 MiB scalar
 // weight cache) and the synthesis working set (text embedding, encoder
-// scratch, latents, the waveform); the LOAD TRANSIENT -- gguf_init's full
+// scratch, latents, the vector estimator's per-step host vectors on the
+// pointwise route, the waveform); the LOAD TRANSIENT -- gguf_init's full
 // host copy of the tensor data plus the conversion staging, which often IS
 // the process peak -- is projected separately and the verdict takes the
 // larger of load-time and synth-time host pressure.
 //
 // COVERAGE / REFUSALS (honest partial coverage; a wrong FITS is never
 // emitted):
-//   * The fused one-graph dispatch paths are modelled: GPU backends and CPU
-//     builds without Accelerate/CBLAS pointwise kernels. When the resolved
-//     CPU backend uses those pointwise kernels, or a one-graph path is env-disabled
-//     (SUPERTONIC_DISABLE_LOOP_GRAPH / SUPERTONIC_DISABLE_ONE_GRAPH /
-//     SUPERTONIC_DISABLE_TEXT_ONE_GRAPH /
-//     SUPERTONIC_DISABLE_DURATION_ONE_GRAPH), fit_params returns
-//     Error / "compute-path-not-supported": the pointwise path runs per-island
-//     multi-cache sets this projection does not model yet (follow-up under
-//     QVAC-24283).
+//   * Every stage is priced on the route it dispatches to: the fused
+//     one-graph caches on GPU backends and CPU builds without Accelerate/CBLAS
+//     pointwise kernels, and the per-island and per-step multi-cache sets
+//     (with their input scratchpads) when the resolved CPU backend uses those
+//     kernels or the duration one-graph path is env-disabled. Off the
+//     pointwise kernels, an env-disabled text-encoder one-graph
+//     (SUPERTONIC_DISABLE_TEXT_ONE_GRAPH) or vector loop graph
+//     (SUPERTONIC_DISABLE_LOOP_GRAPH / SUPERTONIC_DISABLE_ONE_GRAPH) is not
+//     modelled, nor is a multi-cache set that would run through the
+//     scheduler; fit_params returns Error / "compute-path-not-supported" for
+//     those.
 //   * The projection covers the batch path; streaming runs the same stages
 //     per chunk at smaller shapes, so the batch projection at the same text
 //     length bounds it.
@@ -86,9 +92,9 @@ struct FitOptions {
 
     // Same semantics as the EngineOptions fields of the same name (so
     // vulkan_device -1 selects the Vulkan adapter automatically, as the
-    // loader does). The resolved dispatch must use the fused graph path (see
-    // coverage above): a validated GPU, or CPU without Accelerate/CBLAS
-    // pointwise kernels.
+    // loader does). The resolved dispatch must be a modelled route (see
+    // coverage above): a validated GPU, or the CPU with or without the
+    // Accelerate/CBLAS pointwise kernels.
     int         n_gpu_layers  = 0;
     int         vulkan_device = 0;
     std::string backend;
