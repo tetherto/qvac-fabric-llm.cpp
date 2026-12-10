@@ -1071,7 +1071,10 @@ jobs:
       # code-signing identity and exits at a different point of the load. The
       # control sweep turns the exit wait off (the behaviour before it
       # existed) and only reports how often this runner crashes without it;
-      # the second sweep must not crash, hang or fail a load. Run directly:
+      # the second sweep must not crash, hang or fail a load. A load still in
+      # flight after the wait's whole bound (a busy runner) is let go by
+      # design: such a run is reported as having outlasted the exit wait, and
+      # fails the sweep only past one run in ten. Run directly:
       # ctest registers the test DISABLED, since the model is staged after
       # configure.
       - name: Test (Core ML exit during a load, on device)

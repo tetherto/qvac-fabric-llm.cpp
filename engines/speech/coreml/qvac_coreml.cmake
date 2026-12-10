@@ -437,6 +437,10 @@ function(qvac_coreml_add_tests)
         if (NOT QVAC_COREML_TEST_EXIT_MODEL OR NOT EXISTS "${QVAC_COREML_TEST_EXIT_MODEL}")
             set_property(TEST test-coreml-exit-load PROPERTY DISABLED TRUE)
         endif()
+        # How it classifies each run (a load that outlasted the exit wait, a
+        # wait that ended early), with no model.
+        add_test(NAME test-coreml-exit-load-self-test COMMAND test-coreml-exit-load --self-test)
+        set_tests_properties(test-coreml-exit-load-self-test PROPERTIES LABELS "unit;coreml-runtime" TIMEOUT 60)
     endif()
 
     if (APPLE)

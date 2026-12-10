@@ -351,7 +351,13 @@ cache of that run's own, and starts a child process that exits at a different
 point of that load. Every child must get its load in flight, exit 0 within
 20 s (the exit wait's bound is 15 s) in the state ready, loading or warming,
 and, where the wait applies, show that its in-flight load returned before any
-destructor registered during the load had run. A control child must first
+destructor registered during the load had run. The wait is bounded, so a load
+still in flight after the whole bound (a busy host) is let go: each child
+reports how long its exit wait ran, and a run whose wait ran the whole bound
+is reported as having outlasted the exit wait instead of failing, as long as
+it exited 0 with no signal and no hang. A wait that ended before its bound
+with the load in flight fails, and more than one run in ten (and more than
+one) outlasting the wait fails the sweep. A control child must first
 load the model to ready, and at least half of the runs must exit with the load
 in flight. Point it at a compiled model whose cold load takes about a second
 or more and includes dilated convolutions, for example an exported Supertonic
@@ -368,7 +374,10 @@ Without that option the test is registered DISABLED; the macOS tts CI job
 runs the binary directly on the vocoder it stages. Options for measurements:
 `--engine-thread worker` (the engine is made off the main thread, as in the
 addons), `--arm`, `--drain-ms D`, `--no-scribble`, `--exit-wait-ms 0` (no
-wait: the behaviour before it existed) and `--report-only`.
+wait: the behaviour before it existed), `--max-outlasted K` (runs that may
+outlast the wait) and `--report-only`. `test-coreml-exit-load --self-test`
+(the unit test `test-coreml-exit-load-self-test`, label `coreml-runtime`)
+checks how runs are classified, with no model.
 
 The tool and the generator are compiled with `-ffp-contract=off`, so no
 floating-point expression is fused into an FMA and the output does not
