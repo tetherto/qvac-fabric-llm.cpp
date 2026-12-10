@@ -1612,9 +1612,15 @@ void process_shaders() {
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 
+    string_to_spv("zero_skipped_expert_rows", "zero_skipped_expert_rows.comp", {});
+    string_to_spv("zero_skipped_expert_rows_f16", "zero_skipped_expert_rows.comp", {{"DST_F16", "1"}});
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"USE_SUBGROUPS", "1"}}));
     string_to_spv("count_experts_f16", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"DST_F16", "1"}}));
+    string_to_spv("count_experts_hist", "count_experts_wg.comp", {{"HISTOGRAM", "1"}});
+    string_to_spv("count_experts_scan", "count_experts_wg.comp", {{"SCAN", "1"}});
+    string_to_spv("count_experts_scatter", "count_experts_wg.comp", {});
+    string_to_spv("count_experts_scatter_f16", "count_experts_wg.comp", {{"DST_F16", "1"}});
 
     for (std::string dim_str : {"", "_3d"}) {
         for (bool bda : {false, true}) {

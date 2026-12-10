@@ -1024,6 +1024,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_mmid_routed_slots[GGML_TYPE_COUNT]; // unweighted packed f16 for HC combine
     vk_pipeline pipeline_mmid_routed_pair[GGML_TYPE_COUNT][2]; // output f32, staged f16
     vk_pipeline pipeline_count_experts_f16;
+    vk_pipeline pipeline_zero_skipped_expert_rows[2]; // f32, packed HC f16
     matmul_tile_selector_t matmul_tile_selector;
     matmul_tile_selector_t matmul_id_tile_selector;
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f16acc;
@@ -1362,6 +1363,9 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
+    vk_pipeline pipeline_count_experts_hist;
+    vk_pipeline pipeline_count_experts_scan;
+    vk_pipeline pipeline_count_experts_scatter[2]; // f32 / f16 skipped rows
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -2036,6 +2040,13 @@ struct ggml_backend_vk_context {
     ggml_tensor * fused_glu_q8_1 {};
     bool fused_glu_matvec {};
     ggml_type routed_pair_output = GGML_TYPE_COUNT;
+    const ggml_tensor * routed_map_down {};
+    uint32_t routed_map_row_ids_offset {};
+    std::atomic<uint64_t> routed_map_reuse_count {};
+    std::atomic<uint64_t> count_experts_wg_count {};
+#ifdef GGML_VULKAN_TEST_HOOKS
+    bool test_force_mmid_gemm {};
+#endif
     std::atomic<uint64_t> ssm_conv_silu_state_fusion_count {};
     bool moe_hc_write_slots {};
     struct moe_hc_match {
