@@ -157,6 +157,7 @@ pcm::PlanInput plan_input(const SidecarRequest & request, const pcm::Resolved & 
     if (request.generated != nullptr) {
         in.template_available = request.generated->available;
         in.template_matched = request.generated->matched;
+        in.template_reason = request.generated->reason;
         in.validated_units = request.generated->memory.validated_units;
     }
     in.units = resolved.units_or(request.stage_default);

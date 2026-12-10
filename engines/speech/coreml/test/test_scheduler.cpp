@@ -3701,7 +3701,15 @@ void case_plan_route() {
     p = with([](PlanInput & x, Resolved &) { x.template_available = false; });
     CHECK(p.none_state == SlotState::absent);
     p = with([](PlanInput & x, Resolved &) { x.template_matched = false; });
-    CHECK(p.none_state == SlotState::no_template);
+    CHECK(p.none_state == SlotState::no_template && p.reason == "template does not match the GGUF");
+    // The template's own reason is carried to the slot (its status and a
+    // strict acquisition's error).
+    p = with([](PlanInput & x, Resolved &) {
+        x.template_matched = false;
+        x.template_reason = "metadata parakeet.ctc.vocab_size";
+    });
+    CHECK(p.none_state == SlotState::no_template &&
+          p.reason == "template does not match the GGUF: metadata parakeet.ctc.vocab_size");
     p = with([](PlanInput &, Resolved & y) { y.generate = Generate::never; });
     CHECK(p.none_state == SlotState::disabled && p.reason == "generate=never");
     p = with([](PlanInput &, Resolved & y) { y.cache_dir.clear(); });

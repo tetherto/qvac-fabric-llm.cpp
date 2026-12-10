@@ -511,7 +511,13 @@ Plan plan(const PlanInput & in, const Resolved & r) {
         return p;
     }
     if (!in.generation_built || !in.template_available) return none(SlotState::absent, "no sidecar");
-    if (!in.template_matched) return none(SlotState::no_template, "template does not match the GGUF");
+    if (!in.template_matched) {
+        // The template's own reason (e.g. "metadata <key>") reaches the
+        // slot's status and a strict acquisition's error.
+        std::string reason = "template does not match the GGUF";
+        if (!in.template_reason.empty()) reason += ": " + in.template_reason;
+        return none(SlotState::no_template, std::move(reason));
+    }
     if (r.generate == Generate::never) return none(SlotState::disabled, "generate=never");
     if (r.cache_dir.empty()) return none(SlotState::unsupported, "no_cache_dir");
     if (in.platform != Platform::macos) return none(SlotState::unsupported, "os");  // first deliverable: macOS
