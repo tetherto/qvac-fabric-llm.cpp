@@ -146,6 +146,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state    (ggml_metal_library_t lib, bool norm);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate            (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_post_norm          (ggml_metal_library_t lib, bool xh, bool xh_only);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state_prefill(ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_state_resid(ggml_metal_library_t lib, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_verify     (ggml_metal_library_t lib, bool tree);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_pre_mm           (ggml_metal_library_t lib, enum ggml_type type, int nt);
