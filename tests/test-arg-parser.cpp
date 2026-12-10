@@ -6,6 +6,9 @@
 #include "speculative.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <limits>
 #include <string>
 #include <vector>
@@ -437,18 +440,38 @@ static void test(void) {
     }
 
     {
-        // presets still accept the deprecated LLAMA_COREML key, as a positive key of --coreml-ffn
+        // presets read the deprecated LLAMA_COREML key with the variable's rule
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("test-arg-parser-coreml-" + std::to_string(std::random_device{}()) + ".ini");
+        struct remove_on_exit {
+            std::filesystem::path file;
+            ~remove_on_exit() { std::error_code ec; std::filesystem::remove(file, ec); }
+        } cleanup{path};
+        {
+            std::ofstream ini(path);
+            ini << "[legacy]\nLLAMA_COREML = 1\n"
+                   "[legacy-off]\nLLAMA_COREML = 0\n"
+                   "[legacy-caps]\nLLAMA_COREML = ON\n"
+                   "[new-env]\nLLAMA_ARG_COREML_FFN = false\nLLAMA_COREML = 1\n"
+                   "[new-arg]\nno-coreml-ffn = true\nLLAMA_COREML = 1\n";
+        }
         common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
-        assert(ctx.key_to_opt.count("LLAMA_COREML") == 1);
-        const common_arg & opt = ctx.key_to_opt.at("LLAMA_COREML");
-        assert(opt.env != nullptr && std::string(opt.env) == "LLAMA_ARG_COREML_FFN");
+        common_preset global;
+        const common_presets presets = ctx.load_from_ini(path, global);
 
-        common_preset legacy;
-        legacy.options[opt] = "true";
-        common_params legacy_params;
-        legacy.apply_to_params(legacy_params);
-        assert(legacy_params.coreml_ffn == true);
-        assert(legacy.to_args("") == std::vector<std::string>{"--coreml-ffn"});
+        auto coreml_ffn = [&](const char * name) {
+            common_params preset_params;
+            presets.at(name).apply_to_params(preset_params);
+            return preset_params.coreml_ffn;
+        };
+        const std::vector<std::string> none;
+        assert(coreml_ffn("legacy") == true);
+        assert(presets.at("legacy").to_args("") == std::vector<std::string>{"--coreml-ffn"});
+        assert(coreml_ffn("legacy-off") == false && presets.at("legacy-off").to_args("") == none);
+        assert(coreml_ffn("legacy-caps") == false && presets.at("legacy-caps").to_args("") == none);
+        // any other key for --coreml-ffn in the section wins, whatever the key order
+        assert(presets.at("new-env").to_args("") == std::vector<std::string>{"--no-coreml-ffn"});
+        assert(presets.at("new-arg").to_args("") == std::vector<std::string>{"--no-coreml-ffn"});
     }
 
     argv = {"binary_name", "--spec-draft-vocab", "0:98304,248032:248320"};

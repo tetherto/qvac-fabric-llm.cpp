@@ -4,7 +4,7 @@ Opt-in Core ML sidecar for Qwen3.5-0.8B, 2B, 4B and 9B and Qwen3.8-27B prefill, 
 
 ## Command line
 
-The sidecar is off by default. Build with `-DLLAMA_COREML=ON` (macOS 15 or later, Metal backend linked) and add `--coreml-ffn` (or set `LLAMA_ARG_COREML_FFN=1`) to `llama-server`, `llama-cli` or any other tool that uses `common`. `--no-coreml-ffn` (or `LLAMA_ARG_COREML_FFN=0`) turns it off again. `LLAMA_ARG_COREML_FFN` takes `true`, `1`, `on` or `enabled` and `false`, `0`, `off` or `disabled`; any other value stops the tool at startup. The older `LLAMA_COREML=1` still works when neither `LLAMA_ARG_COREML_FFN` nor `LLAMA_ARG_NO_COREML_FFN` is set, but is deprecated:
+The sidecar is off by default. Build with `-DLLAMA_COREML=ON` (macOS 15 or later, Metal backend linked) and add `--coreml-ffn` (or set `LLAMA_ARG_COREML_FFN=1`) to `llama-server`, `llama-cli` or any other tool that uses `common`. `--no-coreml-ffn` (or `LLAMA_ARG_COREML_FFN=0`) turns it off again. `LLAMA_ARG_COREML_FFN` takes `true`, `1`, `on` or `enabled` and `false`, `0`, `off` or `disabled`; in the environment, any other value stops the tool at startup. The older `LLAMA_COREML=1` still works but is deprecated: in the environment when neither `LLAMA_ARG_COREML_FFN` nor `LLAMA_ARG_NO_COREML_FFN` is set, and in a preset or `config.ini` section with no other key for `--coreml-ffn`:
 
 ```sh
 cmake -S . -B build -DLLAMA_COREML=ON
