@@ -942,9 +942,20 @@ struct llama_mmap::impl {
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
-            LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
-                    strerror(errno));
+        int file_advice = POSIX_FADV_SEQUENTIAL;
+#if defined(__ANDROID__)
+        if (prefetch != 0 && !numa && lazy_ranges.empty()) {
+            const char * mmap_normal = std::getenv("LLAMA_MMAP_NORMAL");
+            if (mmap_normal && std::strcmp(mmap_normal, "1") == 0) {
+                prefetch = 0;
+                file_advice = POSIX_FADV_NORMAL;
+                LLAMA_LOG_INFO("llama_mmap: normal advice and no startup prefetch for %zu-byte mapping\n", size);
+            }
+        }
+#endif
+        if (const int err = posix_fadvise(fd, 0, 0, file_advice)) {
+            LLAMA_LOG_WARN("warning: posix_fadvise(.., %s) failed: %s\n",
+                    file_advice == POSIX_FADV_NORMAL ? "POSIX_FADV_NORMAL" : "POSIX_FADV_SEQUENTIAL", strerror(err));
         }
         // MAP_POPULATE would fault in the lazy ranges too
         if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
