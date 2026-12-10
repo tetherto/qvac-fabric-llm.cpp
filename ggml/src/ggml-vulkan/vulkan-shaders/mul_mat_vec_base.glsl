@@ -6,9 +6,6 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
-#ifdef SMALL_K
-#extension GL_KHR_shader_subgroup_shuffle : require
-#endif
 
 #ifdef MUL_MAT_ID
 #define EXPERT_COUNT 8

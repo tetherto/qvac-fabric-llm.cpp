@@ -2612,20 +2612,6 @@ static bool ggml_vk_is_radv_rdna3(const vk_device & device) {
            device->architecture == vk_device_architecture::AMD_RDNA3;
 }
 
-static constexpr uint32_t kquant_block_lanes = 16;
-static constexpr uint32_t kquant_block_elements = 256;
-
-static void ggml_vk_select_small_k_matvec(const vk_device & device, uint64_t k, vk_pipeline & pipe) {
-    const uint64_t blocks = k / kquant_block_elements;
-    if (blocks != 0 && blocks <= device->small_k_matvec.size()) {
-        const auto & variants = device->small_k_matvec[blocks - 1];
-        const auto it = variants.find(pipe.get());
-        if (it != variants.end()) {
-            pipe = it->second;
-        }
-    }
-}
-
 // RDNA4 without VK_EXT_shader_float8 is classified as RDNA3; the device name tells GFX11 apart.
 static bool ggml_vk_submit_ramp_device(const vk_device & device) {
     return ggml_vk_is_radv_rdna3(device);
@@ -5455,44 +5441,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
 
-    for (uint32_t blocks = 1; blocks <= device->small_k_matvec.size(); ++blocks) {
-        auto & variants = device->small_k_matvec[blocks - 1];
-        const uint32_t groups = subgroup_size / kquant_block_lanes;
-        const uint32_t rows = groups / std::gcd(groups, blocks);
-        const auto create = [&](const vk_pipeline & base, uint32_t cols, const char * name, size_t len, const void * data) {
-            vk_pipeline & pipe = requested ? variants.at(base.get()) : variants[base.get()];
-            ggml_vk_create_pipeline(device, pipe, name, len, data, "main", base->parameter_count, base->push_constant_size,
-                                    {rows, 1, 1}, {subgroup_size, rows, cols, blocks}, 1, true, true, subgroup_size);
-        };
-        constexpr auto w = DMMV_WG_SIZE_SUBGROUP;
-#define SMALL_K(BASE, COLS, NAME) create(BASE, COLS, #NAME "_small_k", NAME ## _small_k_len, NAME ## _small_k_data)
-#define SMALL_K_FLOAT(TYPE, T) \
-        SMALL_K(device->pipeline_dequant_mul_mat_vec_id_f32[w][TYPE], 1, mul_mat_vec_id_ ## T ## _f32_f32); \
-        for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) { \
-            SMALL_K(device->pipeline_dequant_mul_mat_vec_f32_f32[w][TYPE][i], i+1, mul_mat_vec_ ## T ## _f32_f32); \
-            SMALL_K(device->pipeline_dequant_mul_mat_vec_f16_f32[w][TYPE][i], i+1, mul_mat_vec_ ## T ## _f16_f32); \
-        }
-        SMALL_K_FLOAT(GGML_TYPE_Q4_K, q4_k)
-        SMALL_K_FLOAT(GGML_TYPE_Q5_K, q5_k)
-        SMALL_K_FLOAT(GGML_TYPE_Q6_K, q6_k)
-#undef SMALL_K_FLOAT
-        SMALL_K(device->pipeline_swiglu_matvec_id_q5_k[w], 1, mul_mat_vec_id_q5_k_f32_f32_swiglu);
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        if (device->integer_dot_product) {
-#define SMALL_K_INT(TYPE, T) \
-            SMALL_K(device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][TYPE], 1, mul_mat_vec_id_ ## T ## _q8_1_f32); \
-            for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) { \
-                SMALL_K(device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][TYPE][i], i+1, mul_mat_vec_ ## T ## _q8_1_f32); \
-            }
-            SMALL_K_INT(GGML_TYPE_Q4_K, q4_k)
-            SMALL_K_INT(GGML_TYPE_Q5_K, q5_k)
-            SMALL_K_INT(GGML_TYPE_Q6_K, q6_k)
-#undef SMALL_K_INT
-        }
-#endif
-#undef SMALL_K
-    }
-
 #if !defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     GGML_UNUSED(rm_stdq_int);
     GGML_UNUSED(rm_kq_int);
@@ -7940,11 +7888,6 @@ vk_device ggml_vk_get_device(size_t idx) {
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
 
-        if (ggml_vk_is_radv_gfx11(device) && device->subgroup_arithmetic && device->subgroup_shuffle &&
-            device->subgroup_size_control && device->subgroup_require_full_support &&
-            (device->subgroup_size == 32 || device->subgroup_size == 64) && !getenv("GGML_VK_DISABLE_SMALL_K_MATVEC")) {
-            device->small_k_matvec.resize(device->subgroup_size / kquant_block_lanes - 1);
-        }
         ggml_vk_load_shaders_big_stack(device);
 
         // Prefer a dedicated transfer queue on AMD dGPUs (non-GCN) when graphics queue use is disabled.
@@ -11131,7 +11074,6 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         to_q8_1 = swiglu ? ctx->device->pipeline_swiglu_quantize_q8_1_x4 : ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
     }
 
-    ggml_vk_select_small_k_matvec(ctx->device, ne00, dmmv);
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         dmmv = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv);
     }
@@ -13478,7 +13420,6 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool qx_needs_dequant = x_non_contig;
     const bool qy_needs_dequant = !quantize_y && ((src1->type != GGML_TYPE_F16 && !f16_f32_kernel) || y_non_contig);
 
-    ggml_vk_select_small_k_matvec(ctx->device, ne00, dmmv);
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         dmmv = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv);
     }

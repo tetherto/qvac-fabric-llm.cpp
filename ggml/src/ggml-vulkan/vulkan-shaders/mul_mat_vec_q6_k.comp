@@ -84,15 +84,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     }
 }
 
-#ifdef SMALL_K
-void small_k_dot(uint a_offset, uint b_offset, uint first_row, uint num_blocks_per_row, uint block) {
-#else
 void compute_outputs(const uint first_row, const uint num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
-#endif
 
     // 16 threads are used to process each block
     const uint it_size = gl_WorkGroupSize.x/16;
@@ -111,10 +107,6 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     const uint s_offset  =  8*v_im + is;
     const uint y_offset = 128*v_im + l0;
 
-#ifdef SMALL_K
-    calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, block, num_blocks_per_row, first_row, 1, true);
-}
-#else
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
             temp[j][i] = FLOAT_TYPE(0);
@@ -144,5 +136,3 @@ void main() {
         compute_outputs(first_row, p.stride_d - first_row);
     }
 }
-#endif
-#include "mul_mat_vec_small_k.glsl"
