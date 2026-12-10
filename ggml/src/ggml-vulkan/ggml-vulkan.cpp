@@ -1186,11 +1186,33 @@ static void ggml_vk_load_shaders_big_stack(vk_device & device, vk_pipeline reque
 #endif
 }
 
+// compiles a registered pipeline from its stored arguments; one that is not registered yet falls back to the table walk
+static void ggml_vk_compile_pipeline(vk_device & device, vk_pipeline & pipeline) {
+    std::unique_lock<std::mutex> lock(device->compile_mutex);
+    if (pipeline->compiled) {
+        return;
+    }
+    if (!pipeline->creation) {
+        lock.unlock();
+        ggml_vk_load_shaders_big_stack(device, pipeline);
+        return;
+    }
+    if (pipeline->compile_pending) {
+        device->compile_cv.wait(lock, [&] { return pipeline->compiled.load(); });
+        return;
+    }
+    pipeline->compile_pending = true;
+    const vk_pipeline_creation & c = *pipeline->creation;
+    lock.unlock();
+    ggml_vk_create_pipeline_func(device, pipeline, c.spv_size, c.spv_data, c.entrypoint, c.parameter_count, c.wg_denoms,
+                                 c.specialization_constants, c.disable_robustness, c.require_full_subgroups, c.required_subgroup_size);
+}
+
 void ggml_pipeline_request_descriptor_sets(ggml_backend_vk_context *ctx, vk_pipeline& pipeline, uint32_t n) {
     VK_LOG_DEBUG("ggml_pipeline_request_descriptor_sets(" << pipeline->name << ", " << n << ")");
     ctx->pipeline_descriptor_set_requirements += n;
     if (!pipeline->compiled) {
-        ggml_vk_load_shaders_big_stack(ctx->device, pipeline);
+        ggml_vk_compile_pipeline(ctx->device, pipeline);
     }
     ggml_pipeline_allocate_descriptor_sets(ctx);
 }
@@ -3022,7 +3044,7 @@ static bool ggml_vk_mm_xl_ok(const vk_device & device, uint32_t m, uint32_t n, u
 // Whether the XL pipeline spills depends on the GPU and the compiler; where it does, the L tile is kept.
 static bool ggml_vk_mm_xl_spills(vk_device device, vk_pipeline & pipeline) {
     if (!pipeline->compiled) {
-        ggml_vk_load_shaders_big_stack(device, pipeline);
+        ggml_vk_compile_pipeline(device, pipeline);
     }
     const bool spills = pipeline->spilled_regs > 0 || pipeline->scratch_size > 0;
     static std::atomic<bool> logged {false};
@@ -3537,11 +3559,28 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 pipeline->push_constant_size = push_constant_size;
                 pipeline->wg_denoms = wg_denoms;
                 pipeline->align = align;
+                pipeline->creation.reset(new vk_pipeline_creation{spv_size, spv_data, entrypoint, parameter_count, wg_denoms,
+                                                                  specialization_constants, disable_robustness,
+                                                                  require_full_subgroups, required_subgroup_size});
                 pipeline->initialized = true;
 #if defined(VK_EXT_shader_64bit_indexing)
                 pipeline->is_64b_indexing = (i == 1);
 #endif
             }
+
+#ifdef GGML_VULKAN_TEST_HOOKS
+            if (device->task_verify) {
+                const auto * cr = pipeline->creation.get();
+                std::array<uint32_t, 3> walked_wg_denoms = wg_denoms;
+                walked_wg_denoms[0] += device->task_verify->perturb ? 1 : 0; // the red control: one walked field made wrong
+                const bool same = cr && cr->spv_size == spv_size && cr->spv_data == spv_data && cr->entrypoint == entrypoint &&
+                                  cr->parameter_count == parameter_count && cr->wg_denoms == walked_wg_denoms &&
+                                  cr->specialization_constants == specialization_constants && cr->disable_robustness == disable_robustness &&
+                                  cr->require_full_subgroups == require_full_subgroups && cr->required_subgroup_size == required_subgroup_size;
+                device->task_verify->checked++;
+                device->task_verify->mismatched += same ? 0 : 1;
+            }
+#endif
 
             // We only care about the pipeline this call asked for; the rest
             // (including the 64-bit indexing variant) are handled by their
@@ -31070,6 +31109,20 @@ static bool ggml_backend_vk_test_read_pair_f16(ggml_backend_t backend, void * ds
     return true;
 }
 
+// re-walks the registration table and counts the pipelines whose stored creation arguments differ from the walk's
+static bool ggml_backend_vk_test_verify_pipeline_creation(ggml_backend_t backend, uint64_t * checked, uint64_t * mismatched, bool perturb) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    auto & device = static_cast<ggml_backend_vk_context *>(backend->context)->device;
+    vk_device_struct::task_verify_state state;
+    state.perturb = perturb;
+    device->task_verify = &state;
+    ggml_vk_load_shaders_big_stack(device);
+    device->task_verify = nullptr;
+    *checked = state.checked;
+    *mismatched = state.mismatched;
+    return true;
+}
+
 static bool ggml_backend_vk_test_count_experts(ggml_backend_t backend, const ggml_tensor * ids, ggml_tensor * dst,
                                                uint32_t experts, uint32_t bn, uint32_t * host_map, size_t words) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
@@ -31769,6 +31822,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_test_read_pair_f16") == 0) {
         return (void *) ggml_backend_vk_test_read_pair_f16;
+    }
+    if (strcmp(name, "ggml_backend_vk_test_verify_pipeline_creation") == 0) {
+        return (void *) ggml_backend_vk_test_verify_pipeline_creation;
     }
     if (strcmp(name, "ggml_backend_vk_test_count_experts") == 0) {
         return (void *) ggml_backend_vk_test_count_experts;

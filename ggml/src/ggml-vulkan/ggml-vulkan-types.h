@@ -253,6 +253,19 @@ struct vk_pipeline_struct;
 
 typedef std::shared_ptr<struct vk_pipeline_struct> vk_pipeline;
 
+// the arguments ggml_vk_create_pipeline_func compiles from, kept so a lazy compile skips the registration walk
+struct vk_pipeline_creation {
+    size_t spv_size;
+    const void * spv_data;
+    std::string entrypoint;
+    uint32_t parameter_count;
+    std::array<uint32_t, 3> wg_denoms;
+    std::vector<uint32_t> specialization_constants;
+    bool disable_robustness;
+    bool require_full_subgroups;
+    uint32_t required_subgroup_size;
+};
+
 struct vk_pipeline_struct {
     std::string name;
     vk::ShaderModule shader_module;
@@ -264,6 +277,8 @@ struct vk_pipeline_struct {
     uint32_t align;
     // true if fields have been set by ggml_vk_create_pipeline
     bool initialized {};
+    // set once under device->compile_mutex when the pipeline is registered, immutable afterwards
+    std::unique_ptr<const vk_pipeline_creation> creation;
     // true while a compile is in flight, used to dedupe concurrent claims.
     // Protected by device->compile_mutex.
     bool compile_pending {};
@@ -869,6 +884,11 @@ struct vk_device_struct {
     // Lock order is device->mutex -> compile_mutex, never the reverse.
     std::mutex compile_mutex;
     std::condition_variable compile_cv;
+#ifdef GGML_VULKAN_TEST_HOOKS
+    // set by the creation identity test while it re-walks the registration table
+    struct task_verify_state { uint64_t checked {}; uint64_t mismatched {}; bool perturb {}; };
+    task_verify_state * task_verify {};
+#endif
 
     uint32_t debug_cmdbuf_idx {};
 
