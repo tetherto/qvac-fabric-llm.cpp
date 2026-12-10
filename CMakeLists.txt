@@ -281,13 +281,6 @@ if (FABRIC_BUILD_DIFFUSION)
     add_subdirectory(engines/diffusion)
 endif()
 
-if (FABRIC_BUILD_SPEECH)
-    if (SPEECH_BUILD_TESTS)
-        enable_testing()
-    endif()
-    add_subdirectory(engines/speech)
-endif()
-
 if (FABRIC_BUILD_TRANSLATION)
     if (LLAMA_BUILD_TESTS)
         enable_testing()
@@ -308,6 +301,16 @@ if (LLAMA_COREML)
     enable_testing()
     add_subdirectory(examples/embedding-coreml)
 endif()
+endif() # BUILD_LLAMA core
+
+if (FABRIC_BUILD_SPEECH)
+    if (SPEECH_BUILD_TESTS OR SPEECH_BUILD_CONVERSATION)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/speech)
+endif()
+
+if (BUILD_LLAMA)
 
 #
 # utils, programs, examples and tests
@@ -369,7 +372,7 @@ if (QVAC_FABRIC_SERVER_CONTEXT)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/qvac-server-context.cmake)
 endif()
 
-endif() # NOT BUILD_LLAMA
+endif() # BUILD_LLAMA utilities
 
 # Automatically add all files from the 'licenses' directory
 file(GLOB EXTRA_LICENSES "${CMAKE_SOURCE_DIR}/licenses/LICENSE-*")

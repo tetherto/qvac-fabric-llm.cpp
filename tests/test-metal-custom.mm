@@ -7,8 +7,10 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 
 static void start_tag(ggml_tensor *, int, int, void *) { GGML_ABORT("Metal required"); }
 static void finish_tag(ggml_tensor *, int, int, void *) { GGML_ABORT("Metal required"); }
@@ -84,21 +86,56 @@ static bool run(ggml_backend_dev_t dev) {
     return ok;
 }
 
+// the buffer type query agrees with the storage of a tensor allocated from that type
+static bool alloc_matches(ggml_backend_buffer_type_t buft) {
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, 256);
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    const bool ok = buffer && ggml_backend_tensor_alloc(buffer, tensor, ggml_backend_buffer_get_base(buffer)) == GGML_STATUS_SUCCESS &&
+        ggml_backend_metal_buft_is_shared(buft) == ggml_backend_metal_tensor_is_shared(tensor);
+    ggml_free(ctx);
+    if (buffer) { ggml_backend_buffer_free(buffer); }
+    return ok;
+}
+
+// the default type and the mapped type of a buffer that wraps host memory
+static bool buft_shared_matches(ggml_backend_dev_t dev, bool forced_private) {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    const size_t page = getpagesize();
+    void * host = nullptr;
+    bool ok = posix_memalign(&host, page, page) == 0;
+    ggml_backend_buffer_t wrapped = ok ? ggml_backend_dev_buffer_from_host_ptr(dev, host, page, page) : nullptr;
+    ok = ok && wrapped && alloc_matches(buft) && alloc_matches(ggml_backend_buffer_get_type(wrapped)) &&
+        (!forced_private || !ggml_backend_metal_buft_is_shared(buft)) &&
+        !ggml_backend_metal_buft_is_shared(nullptr) && !ggml_backend_metal_buft_is_shared(ggml_backend_cpu_buffer_type());
+    if (wrapped) { ggml_backend_buffer_free(wrapped); }
+    free(host);
+    return ok;
+}
+
 int main() {
     @autoreleasepool {
         ggml_backend_load_all();
         auto * dev = ggml_backend_dev_by_name("MTL0");
         if (!dev) { fprintf(stderr, "Metal unavailable\n"); return 77; }
-        ggml_backend_metal_set_custom_serial(start_tag, execute_start);
-        ggml_backend_metal_set_custom_serial(finish_tag, execute_finish);
-        bool first = false, second = false;
-        std::thread a([&] { @autoreleasepool { first = run(dev); } });
-        std::thread b([&] { @autoreleasepool { second = run(dev); } });
-        a.join();
-        b.join();
-        ggml_backend_metal_set_custom_serial(start_tag, nullptr);
-        ggml_backend_metal_set_custom_serial(finish_tag, nullptr);
-        printf("Metal custom-op registration, identity waits and independent workers: %s\n", first && second ? "passed" : "FAILED");
-        return first && second ? 0 : 1;
+        // the device reads these once at init; _ENABLE wins over _DISABLE
+        const bool forced_private = getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") && !getenv("GGML_METAL_SHARED_BUFFERS_ENABLE");
+        // also private without unified memory; run() reads Metal buffers on the CPU, which needs shared storage
+        const bool private_buffers = !ggml_backend_metal_buft_is_shared(ggml_backend_dev_buffer_type(dev));
+        bool first = true, second = true;
+        if (!private_buffers) {
+            ggml_backend_metal_set_custom_serial(start_tag, execute_start);
+            ggml_backend_metal_set_custom_serial(finish_tag, execute_finish);
+            std::thread a([&] { @autoreleasepool { first = run(dev); } });
+            std::thread b([&] { @autoreleasepool { second = run(dev); } });
+            a.join();
+            b.join();
+            ggml_backend_metal_set_custom_serial(start_tag, nullptr);
+            ggml_backend_metal_set_custom_serial(finish_tag, nullptr);
+            printf("Metal custom-op registration, identity waits and independent workers: %s\n", first && second ? "passed" : "FAILED");
+        }
+        const bool buft = buft_shared_matches(dev, forced_private);
+        printf("Metal buffer type storage query%s: %s\n", private_buffers ? " (private buffers)" : "", buft ? "passed" : "FAILED");
+        return first && second && buft ? 0 : 1;
     }
 }

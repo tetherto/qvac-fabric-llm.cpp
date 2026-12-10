@@ -77,8 +77,9 @@ tested public checkpoint rejects that path.
 
 `EngineOptions.backend = "opencl"` (CLI: `--backend opencl`) explicitly
 selects OpenCL; `"webgpu"` explicitly selects the WebGPU (Dawn) backend;
-`"cpu"` explicitly selects CPU. Empty/`"auto"` follows `use_gpu`.
-Explicit OpenCL or WebGPU requests fail if that backend is unavailable. Automatic GPU selection
+`"vulkan"` explicitly selects Vulkan; `"cpu"` explicitly selects CPU.
+Empty/`"auto"` follows `use_gpu`.
+Explicit Vulkan, OpenCL or WebGPU requests fail if that backend is unavailable. Automatic GPU selection
 also supports Metal, CUDA and Vulkan, retaining the registry's Adreno tier
 policy. Hexagon is selected explicitly as described below. Both FlowLM and Mimi
 use the same selected device, retaining
