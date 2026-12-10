@@ -3836,7 +3836,10 @@ static void ggml_metal_op_gated_delta_net_encode(
 
     const int nsg = pipeline.nsg;
 
-    if (pipeline.gdn_c8) {
+    if (pipeline.gdn_scan) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne20/pipeline.nr0, ne21, ne23, 32, nsg, 1);
+    } else if (pipeline.gdn_c8) {
         // the state-independent part of every chunk, then the sequential pass over the chunks
         ggml_metal_buffer_id bid_prep = ggml_metal_get_buffer_id(op);
         bid_prep.offs += GGML_PAD(ggml_nbytes(op), 256);

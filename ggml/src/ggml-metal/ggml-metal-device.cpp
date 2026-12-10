@@ -1071,6 +1071,30 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     const bool use_mlx_c8 = !raw_gates && !tree &&
         ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_simdgroup_mm &&
         ggml_metal_gdn_c8_ok(op);
+    // the same prompt batches as a sequential scan with the state in registers (kernel_gated_delta_net_scan), unless
+    // GGML_METAL_GDN_SCAN=0
+    static const bool use_scan = getenv("GGML_METAL_GDN_SCAN") == nullptr || atoi(getenv("GGML_METAL_GDN_SCAN")) != 0;
+    // GGML_METAL_GDN_SCAN_NT: threads of a threadgroup (128, 256, 512), NT/8 state rows that share its staged keys
+    static const int scan_nt = getenv("GGML_METAL_GDN_SCAN_NT") ? atoi(getenv("GGML_METAL_GDN_SCAN_NT")) : 128;
+    if (use_mlx_c8 && use_scan && (scan_nt == 128 || scan_nt == 256 || scan_nt == 512) &&
+        ggml_get_op_params_i32(op, 0) == 1 && op->src[3]->ne[0] == 1) {
+        char name[64];
+        snprintf(name, sizeof(name), "kernel_gated_delta_net_scan_%d", scan_nt);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        }
+        if (res.pipeline) {
+            const int rows = scan_nt/8;
+
+            res.nsg      = scan_nt/32;
+            res.nr0      = rows;
+            res.gdn_scan = true;
+            res.smem     = (2*16*128 + 16*rows + 2*16)*sizeof(float);
+            return res;
+        }
+    }
     if (use_mlx_c8) {
         ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_mlx_c8p");
         if (!res.pipeline) {
