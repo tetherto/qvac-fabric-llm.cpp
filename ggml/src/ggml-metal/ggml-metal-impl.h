@@ -1654,6 +1654,7 @@ typedef struct {
     uint64_t nbz2;
     uint64_t nbo1;     // the normed output: bytes between heads and between tokens
     uint64_t nbo2;
+    int32_t  tree_q;   // 1 => a tree block from the base takes each token's output from its query carried up its path
 } ggml_metal_kargs_gated_delta_net_deferred;
 
 // the zeroed counts of the deferred GDN's gated norm (the last threadgroup of a head to finish makes it), owned by the

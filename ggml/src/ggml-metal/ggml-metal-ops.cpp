@@ -3977,6 +3977,11 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net_deferred(lib, op, n_norm > 0);
 
+    // GGML_METAL_GDN_TREE_Q=1: tree verify blocks from their queries carried up their paths, see
+    // kernel_gated_delta_net_deferred_impl. Off by default: the kernel is 8% faster (Qwen4-35B-A3B on an M5 Ultra, 1 x 8 rows
+    // 26.9 -> 24.6 us, 8 x 4 61.6 -> 56.4) but client t/s stayed within noise at 1/4/8 requests and greedy texts move
+    static const bool gdn_tree_q = getenv("GGML_METAL_GDN_TREE_Q") != nullptr && atoi(getenv("GGML_METAL_GDN_TREE_Q")) != 0;
+
     ggml_metal_kargs_gated_delta_net_deferred args = {
         /*.ne01  =*/ (int32_t) q->ne[1],
         /*.ne11  =*/ (int32_t) k->ne[1],
@@ -4015,6 +4020,7 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         /*.nbz2     =*/ nrm_z   ? nrm_z->nb[2]   : 0,
         /*.nbo1     =*/ nrm_out ? nrm_out->nb[1] : 0,
         /*.nbo2     =*/ nrm_out ? nrm_out->nb[2] : 0,
+        /*.tree_q   =*/ gdn_tree_q ? 1 : 0,
     };
 
     int ida = 0;
