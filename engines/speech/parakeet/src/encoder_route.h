@@ -355,6 +355,15 @@ struct EncoderBackendTally {
     bool all_coreml() const { return coreml > 0 && ggml == 0; }
 };
 
+// The encoder backend of a push stream from the tally of its segments
+// (each segment's encoder_used_coreml): "ggml" when none ran on Core ML,
+// "mixed" when some did, and `coreml_label` (the label of the sidecar that
+// served them) when all did.
+inline std::string stream_segments_backend(const EncoderBackendTally & segments, const std::string & coreml_label) {
+    if (!segments.all_coreml()) return segments.label();
+    return coreml_label.empty() ? segments.label() : coreml_label;
+}
+
 // The label of a call whose every dispatch ran on Core ML. A model that picks
 // its program per dispatch (TranscribePsy EU) passes the program that ran as
 // `dispatch_label`; otherwise the held route's label is used. Never empty:

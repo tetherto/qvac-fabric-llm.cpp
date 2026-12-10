@@ -90,7 +90,8 @@
 //                         long-form window with its trailing zero frame (on
 //                         Core ML); the same rule before acquisition (no wait);
 //                         push-stream windows pad only under require or on
-//                         an owner route, for CTC and RNN-T
+//                         an owner route, for CTC and RNN-T; the stream
+//                         backend label comes from where the segments ran
 //   encoder-slot-capacity the capacity each encoder template is traced at
 //                         (its template.json `mel` input); a slot generates
 //                         from it only on route generate: a bundle present
@@ -2021,6 +2022,21 @@ void case_short_input_rule() {
     CHECK(!generated_short_input_on_ggml(require, true, true, kSub, 1300, 1301) &&
               route_fits_capacity(require, 1301),
           "require: a default CTC push window of a generated encoder is served on Core ML");
+
+    // The CLI's push-stream backend: where the segments ran.
+    EncoderBackendTally segments;
+    CHECK(stream_segments_backend(segments, "coreml-ane") == "ggml", "no segment: ggml");
+    segments.add(false, "");
+    segments.add(false, "");
+    CHECK(stream_segments_backend(segments, "coreml-ane") == "ggml",
+          "every segment on ggml with the sidecar ready: ggml, not the sidecar's label");
+    segments.add(true, "");
+    CHECK(stream_segments_backend(segments, "coreml-ane") == "mixed", "some on Core ML: mixed");
+    EncoderBackendTally all;
+    all.add(true, "");
+    all.add(true, "");
+    CHECK(stream_segments_backend(all, "coreml-ane") == "coreml-ane", "all on Core ML: the sidecar's label");
+    CHECK(stream_segments_backend(all, "") == "coreml", "all on Core ML, no label: coreml");
 }
 
 // A stream window whose last mel frame is zero is a full Core ML call only
