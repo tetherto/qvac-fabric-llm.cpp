@@ -139,6 +139,7 @@
 #include <cmath>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1955,7 +1956,8 @@ void case_short_input_rule() {
     CHECK(on_ggml(automatic, true, 1400, 1496), "automatic: padded to the threshold, still on ggml");
     CHECK(on_ggml(automatic, true, 1494, 1495), "automatic: one frame below the threshold runs on ggml");
     CHECK(on_ggml(automatic, true, 1495, 1495), "automatic: 1495 valid frames, none zeroed, run on ggml");
-    CHECK(!on_ggml(automatic, true, 1495, 1496), "automatic: at the threshold (1495 valid + its zero frame) on Core ML");
+    CHECK(!on_ggml(automatic, true, 1495, 1496),
+          "automatic: at the threshold (1495 valid + its zero frame) on Core ML");
     CHECK(!on_ggml(automatic, true, 1496, 1496), "automatic: 1496 valid frames on Core ML");
     CHECK(!on_ggml(automatic, true, 1500, capacity), "automatic: a full 15 s engine clip (1500 of 1501) on Core ML");
     CHECK(!on_ggml(automatic, true, capacity, capacity), "automatic: the capacity, every frame valid, on Core ML");
@@ -2019,8 +2021,7 @@ void case_short_input_rule() {
     CHECK(!stream_window_pads(failed, true), "a failed route: never padded");
     // What run_encoder then decides for a 1301-row window, 1300 valid: the
     // shape check passes padded calls only, and the capacity fits.
-    CHECK(!generated_short_input_on_ggml(require, true, true, kSub, 1300, 1301) &&
-              route_fits_capacity(require, 1301),
+    CHECK(!generated_short_input_on_ggml(require, true, true, kSub, 1300, 1301) && route_fits_capacity(require, 1301),
           "require: a default CTC push window of a generated encoder is served on Core ML");
 
     // The CLI's push-stream backend: where the segments ran.

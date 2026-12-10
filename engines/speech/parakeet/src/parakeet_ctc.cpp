@@ -5610,10 +5610,9 @@ static bool coreml_encoder_takes_shape(const ParakeetCtcModel & model,
 static bool generated_encoder_leaves_on_ggml(const ParakeetCtcModel & model, const EncoderRoute & route,
                                              int mel_valid, int n_mel_frames) {
 #ifdef PARAKEET_USE_COREML
-    return model.impl &&
-           generated_short_input_on_ggml(route, model.impl->encoder_generated_mel_frames > 0,
-                                         unmasked_generated_family(model), model.encoder_cfg.subsampling_factor,
-                                         mel_valid, n_mel_frames);
+    return model.impl && generated_short_input_on_ggml(route, model.impl->encoder_generated_mel_frames > 0,
+                                                       unmasked_generated_family(model),
+                                                       model.encoder_cfg.subsampling_factor, mel_valid, n_mel_frames);
 #else
     (void) model;
     (void) route;
@@ -5644,8 +5643,7 @@ static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & mo
 }
 
 bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route) {
-    const bool padded_window_family =
-        m.model_type == ParakeetModelType::CTC || m.model_type == ParakeetModelType::RNNT;
+    const bool padded_window_family = m.model_type == ParakeetModelType::CTC || m.model_type == ParakeetModelType::RNNT;
     return stream_window_pads(route, padded_window_family);
 }
 
@@ -5662,9 +5660,9 @@ void model_coreml_check_stream_window(ParakeetCtcModel & m, int window_mel_frame
     // padding contract process_window applies (model_stream_window_pads): a
     // CTC or RNN-T window that runs padded is checked by its length alone;
     // another family's window as a full all-valid window, as before.
-    const EncoderEligibility eligibility = coreml_encoder_eligibility(
-        m, route, window_mel_frames, window_mel_frames, /*all_valid=*/true,
-        /*capture_intermediates=*/false, model_stream_window_pads(m, route));
+    const EncoderEligibility eligibility =
+        coreml_encoder_eligibility(m, route, window_mel_frames, window_mel_frames, /*all_valid=*/true,
+                                   /*capture_intermediates=*/false, model_stream_window_pads(m, route));
     const std::string reason = strict_stream_window_refusal(route, eligibility, window_mel_frames);
     if (!reason.empty()) route.refuse("Engine::stream_start: " + reason, false);
 #else

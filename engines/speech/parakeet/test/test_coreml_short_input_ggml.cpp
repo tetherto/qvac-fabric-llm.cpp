@@ -44,6 +44,7 @@
 //        (internal: --child <kind> <gguf> <wav> <start-seconds> <seconds>, payload on fd 3)
 
 #include "coreml_test_options.h"
+#include "ggml.h"
 #include "parakeet/cli.h"
 #include "parakeet/engine.h"
 #include "parakeet/log.h"
@@ -62,11 +63,13 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -280,7 +283,9 @@ Payload child_push_stream(const std::string & gguf, const std::string & wav, dou
 std::mutex g_log_mutex;
 std::string g_log;
 
-void capture_log(ggml_log_level, const char * text, void *) {
+void capture_log(ggml_log_level level, const char * text, void * user_data) {
+    (void) level;
+    (void) user_data;
     if (text == nullptr) return;
     std::lock_guard<std::mutex> lock(g_log_mutex);
     g_log += text;
@@ -326,11 +331,12 @@ Payload child_cli(const std::string & gguf, const std::string & wav, double star
     for (const bool duplex : {false, true}) {
         const std::string key = duplex ? "duplex_" : "stream_";
         const std::string status_path = dir + "/" + key + "status.json";
-        std::vector<std::string> args = {"parakeet",      "--model",     gguf,           "--wav",
-                                         span_wav,        "--n-gpu-layers", "999",       "--stream",
-                                         "--coreml-wait", "construct",   "--coreml-status-json", status_path};
+        std::vector<std::string> args = {"parakeet", "--model", gguf, "--wav", span_wav, "--n-gpu-layers", "999",
+                                         "--stream", "--coreml-wait", "construct", "--coreml-status-json",
+                                         status_path};
         if (duplex) args.emplace_back("--stream-duplex");
         std::vector<char *> argv;
+        argv.reserve(args.size());
         for (std::string & a : args) argv.push_back(a.data());
         {
             std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -343,8 +349,7 @@ Payload child_cli(const std::string & gguf, const std::string & wav, double star
         const std::string status((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         std::lock_guard<std::mutex> lock(g_log_mutex);
         p[key + "rc"] = std::to_string(rc);
-        p[key + "line"] =
-            log_line(g_log, duplex ? "[stream-duplex] encoder_backend=" : "[stream] encoder_backend=");
+        p[key + "line"] = log_line(g_log, duplex ? "[stream-duplex] encoder_backend=" : "[stream] encoder_backend=");
         p[key + "state"] = encoder_state(status);
     }
     std::error_code ec;
@@ -440,8 +445,8 @@ std::string get(const Payload & p, const std::string & key) {
 // at all (skip).
 int check_active(const Payload & p) {
     if (!flag(p, "available") && flag(p, "planned")) {
-        std::fprintf(stderr, "%s FAIL: a Core ML encoder is planned but was not active after waiting at "
-                             "construction\n", kTag);
+        std::fprintf(stderr, "%s FAIL: a Core ML encoder is planned but was not active after waiting at construction\n",
+                     kTag);
         return 1;
     }
     if (!flag(p, "available")) {
@@ -461,8 +466,8 @@ int mode_automatic(Gate & g) {
              "the forced-ggml reference ran on ggml");
     std::printf("%s Core ML engine (%s): %s\n%s ggml engine:    %s\n", kTag, get(coreml, "backend").c_str(),
                 get(coreml, "text").c_str(), kTag, get(ggml, "text").c_str());
-    g.expect(!flag(coreml, "used"), "the " + std::string(g.seconds) + " s span ran on ggml, not the encoder (" +
-                                        get(coreml, "backend") + ")");
+    g.expect(!flag(coreml, "used"),
+             "the " + std::string(g.seconds) + " s span ran on ggml, not the encoder (" + get(coreml, "backend") + ")");
     g.expect(!flag(coreml, "pending"), "with the encoder ready the short call does not report coreml_pending");
     g.expect(!get(coreml, "tokens").empty(), "the transcript is not empty");
     g.expect(get(coreml, "tokens") == get(ggml, "tokens"), "the tokens equal ggml's");
@@ -509,8 +514,8 @@ int mode_padded_mel(Gate & g) {
                 get(coreml, "text").c_str(), kTag, get(ggml, "text").c_str());
     std::printf("%s tokens: %zu characters (Core ML engine) against %zu (ggml engine)\n", kTag,
                 get(coreml, "tokens").size(), get(ggml, "tokens").size());
-    g.expect(!flag(coreml, "used"), "the caller-padded short mel ran on ggml, not the encoder (" +
-                                        get(coreml, "backend") + ")");
+    g.expect(!flag(coreml, "used"),
+             "the caller-padded short mel ran on ggml, not the encoder (" + get(coreml, "backend") + ")");
     g.expect(!get(coreml, "tokens").empty(), "the transcript is not empty");
     g.expect(get(coreml, "tokens") == get(ggml, "tokens"), "the tokens equal ggml's on the same buffer");
     std::printf("%s full span: %s mel frames on %s: %s\n", kTag, get(coreml, "full_frames").c_str(),
@@ -543,8 +548,7 @@ int mode_pending(Gate & g) {
     std::printf("%s wait = none: the 15 s call ran on %s, coreml_pending=%s (encoder %s after it)\n", kTag,
                 get(p, "none_full_backend").c_str(), get(p, "none_full_pending").c_str(),
                 get(p, "none_state_full").c_str());
-    g.expect(get(p, "none_state_full") == "ready" ||
-                 (flag(p, "none_full_pending") && !flag(p, "none_full_used")),
+    g.expect(get(p, "none_state_full") == "ready" || (flag(p, "none_full_pending") && !flag(p, "none_full_used")),
              "wait = none: a 15 s call during generation runs on ggml with coreml_pending");
     return g.verdict("pending");
 }

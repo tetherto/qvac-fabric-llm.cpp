@@ -1659,8 +1659,7 @@ static int parakeet_cli_run(int argc, char ** argv) {
             [&](const StreamingSegment & seg) {
                 emit_segment(seg, emit_fmt);
             });
-        PARAKEET_LOG_INFO("[stream] encoder_backend=%s decoder_backend=native\n",
-                          result.encoder_backend.c_str());
+        PARAKEET_LOG_INFO("[stream] encoder_backend=%s decoder_backend=native\n", result.encoder_backend.c_str());
         if (extra.require_coreml && !result.encoder_used_coreml) return 31;
 
         const double stream_ms = ms_since(t_stream);
