@@ -257,6 +257,10 @@ static std::map<std::string, common_arg> get_map_key_opt(common_params_context &
         for (const auto & arg : opt.get_args()) {
             mapping[rm_leading_dashes(arg)] = opt;
         }
+        // deprecated name of --coreml-ffn's variable, still accepted as a positive key
+        if (opt.env && std::string(opt.env) == "LLAMA_ARG_COREML_FFN") {
+            mapping["LLAMA_COREML"] = opt;
+        }
     }
     return mapping;
 }

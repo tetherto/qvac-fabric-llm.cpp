@@ -833,9 +833,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
-    // --coreml-ffn read LLAMA_COREML until it became negatable
-    if (std::getenv("LLAMA_COREML") && !std::getenv("LLAMA_ARG_COREML_FFN") && !std::getenv("LLAMA_ARG_NO_COREML_FFN")) {
-        LOG_WRN("LLAMA_COREML is no longer read, set LLAMA_ARG_COREML_FFN=1 to enable the Core ML FFN sidecar\n");
+    // deprecated name of --coreml-ffn's variable, read when neither new variable is set; only a true value
+    // enables it. It cannot be the option's env: for a name without LLAMA_ARG_, the NO_ form is the name itself
+    const char * coreml_legacy = std::getenv("LLAMA_COREML");
+    if (coreml_legacy && !std::getenv("LLAMA_ARG_COREML_FFN") && !std::getenv("LLAMA_ARG_NO_COREML_FFN")) {
+        LOG_WRN("LLAMA_COREML is deprecated, use LLAMA_ARG_COREML_FFN\n");
+        if (is_truthy(coreml_legacy)) {
+            params.coreml_ffn = true;
+        }
     }
 
     // handle environment variables

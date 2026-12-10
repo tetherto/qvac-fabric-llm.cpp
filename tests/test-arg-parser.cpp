@@ -2,6 +2,7 @@
 #include "common.h"
 #include "download.h"
 #include "llama.h"
+#include "preset.h"
 #include "speculative.h"
 
 #include <cmath>
@@ -435,6 +436,21 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), coreml_params, LLAMA_EXAMPLE_COMMON));
     }
 
+    {
+        // presets still accept the deprecated LLAMA_COREML key, as a positive key of --coreml-ffn
+        common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        assert(ctx.key_to_opt.count("LLAMA_COREML") == 1);
+        const common_arg & opt = ctx.key_to_opt.at("LLAMA_COREML");
+        assert(opt.env != nullptr && std::string(opt.env) == "LLAMA_ARG_COREML_FFN");
+
+        common_preset legacy;
+        legacy.options[opt] = "true";
+        common_params legacy_params;
+        legacy.apply_to_params(legacy_params);
+        assert(legacy_params.coreml_ffn == true);
+        assert(legacy.to_args("") == std::vector<std::string>{"--coreml-ffn"});
+    }
+
     argv = {"binary_name", "--spec-draft-vocab", "0:98304,248032:248320"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
     assert((params.speculative.draft.vocab_ranges == std::vector<int32_t>{0, 98304, 248032, 248320}));
@@ -541,6 +557,33 @@ static void test(void) {
         unsetenv("LLAMA_ARG_NO_COREML_FFN");
         unsetenv("LLAMA_ARG_COREML_FFN_VISION");
         unsetenv("LLAMA_ARG_NO_COREML_FFN_VISION");
+    }
+
+    {
+        // the deprecated LLAMA_COREML: only a true value enables, the new variables and the command line override it
+        argv = {"binary_name"};
+        auto legacy_coreml_ffn = [&](const char * value) {
+            common_params legacy_params;
+            setenv("LLAMA_COREML", value, true);
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy_params, LLAMA_EXAMPLE_SERVER));
+            return legacy_params.coreml_ffn;
+        };
+        assert(legacy_coreml_ffn("1")   == true);
+        assert(legacy_coreml_ffn("0")   == false);
+        assert(legacy_coreml_ffn("yes") == false);
+
+        setenv("LLAMA_ARG_COREML_FFN", "0", true);
+        assert(legacy_coreml_ffn("1") == false);
+        unsetenv("LLAMA_ARG_COREML_FFN");
+
+        setenv("LLAMA_ARG_NO_COREML_FFN", "1", true);
+        assert(legacy_coreml_ffn("1") == false);
+        unsetenv("LLAMA_ARG_NO_COREML_FFN");
+
+        argv = {"binary_name", "--no-coreml-ffn"};
+        assert(legacy_coreml_ffn("1") == false);
+
+        unsetenv("LLAMA_COREML");
     }
 
     setenv("LLAMA_ARG_THREADS", "blah", true);
