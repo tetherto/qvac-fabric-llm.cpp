@@ -4051,7 +4051,7 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
-        bool ragged) {
+        bool ragged, bool keep_cache) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for %subatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__,
             ragged ? "ragged " : "", n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
@@ -4063,11 +4063,21 @@ ggml_cgraph * llama_context::graph_reserve(
 
     ggml_backend_sched_reset(sched.get());
 
-    // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    graph_res_prev_reset();
+    if (keep_cache) {
+        // the graphs of the main scheduler only: the cache entries and the embd stream plan their own allocations
+        for (auto & res : gf_res_prev) {
+            if (res) {
+                res->reset();
+            }
+        }
+        gf_res_prev_active = nullptr;
+    } else {
+        // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+        graph_res_prev_reset();
 
-    // the reserve may grow the main buffers, which the cache entries would keep alive
-    graph_cache_clear();
+        // the reserve may grow the main buffers, which the cache entries would keep alive
+        graph_cache_clear();
+    }
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4142,17 +4152,23 @@ bool llama_context::sched_plan_kind(bool ragged, bool lists) {
         sizes_prev[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
     }
 
+    // the cached decode graphs survive: with buffers the reserve did not grow, their allocations hold. Dropping them at
+    // each change of kind rebuilt every cached shape after it (Qwen4-35B-A3B at 8 requests on an M5 Ultra: a round's
+    // first prompts change kind 3 times, then every decode shape rebuilt, ~3 ms each)
     const auto mctx = memory->init_full();
-    if (!mctx || !graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, ragged)) {
+    if (!mctx || !graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false, nullptr, ragged, /*keep_cache =*/ true)) {
         return false;
     }
 
     sched_ragged = ragged;
     sched_lists  = lists;
 
-    // sched_reserve sized the buffers for each kind; if they grew anyway, the contexts that share them must re-plan
+    // sched_reserve sized the buffers for each kind; if they grew anyway, the cached graphs and the contexts that share
+    // them must re-plan
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > sizes_prev[i]) {
+            graph_res_prev_reset();
+            graph_cache_clear();
             ++compute_state->generation;
             break;
         }

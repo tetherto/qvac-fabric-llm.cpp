@@ -332,9 +332,11 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_gf = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
+    // keep_cache: only the main scheduler's previous graphs are dropped; the graph cache and the embd stream keep theirs,
+    // which stay valid while the shared compute buffers do not grow (the caller checks)
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
-        bool ragged = false);
+        bool ragged = false, bool keep_cache = false);
 
     // plan the compute buffers for the worst-case graph of ragged (or equal-split) ubatches, of those that take the QSA
     // row lists (or the others)
@@ -624,7 +626,7 @@ private:
     std::vector<graph_cache_entry> graph_cache;
 
     uint32_t graph_cache_tokens = 0;
-    uint32_t graph_cache_n      = 8;
+    uint32_t graph_cache_n      = 16; // decode shapes at 8 requests: 5 tree sizes, ragged or not, fewer slots near a round's end
     uint64_t graph_cache_tick   = 0;
 
     // the scheduler of the cache entry that computed the last ubatch, nullptr for the main scheduler or the embd stream
