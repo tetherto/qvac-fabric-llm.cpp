@@ -364,9 +364,9 @@ take about 7 minutes on an M2 before the compile. Keep the engine loaded
 until the encoder is ready: releasing or evicting the last engine that waits
 for it stops the generation and discards its progress, so the next load
 starts again from the beginning. Its memory envelope is validated for
-`cpu_and_ane` on an M2 and on the M4 Max CI runners: 720 MiB, the 440 MiB
+`cpu_and_ane` on an M2 and on the M4 Max CI runners: 728 MiB, the 440 MiB
 palettized weights as resident (the schema's convention, not a measurement:
-the settled footprint grew by at most 43 MiB) plus a 280 MiB preparation
+the settled footprint grew by at most 43 MiB) plus a 288 MiB preparation
 allowance. See
 [docs/backends.md](docs/backends.md#tdt-06b-v3-encoder-6-bit-palettized).
 
