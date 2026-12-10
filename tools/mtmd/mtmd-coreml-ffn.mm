@@ -38,6 +38,9 @@ struct encoder_shape {
     ffn_gelu_##S##_Manifest_json, sizeof(ffn_gelu_##S##_Manifest_json), \
     ffn_gelu_##S##_layout_txt, sizeof(ffn_gelu_##S##_layout_txt)
 
+// splits chosen by measured encode speed and embedding error. Metal takes a column view of ffn_down, so its
+// channel count only has to be a multiple of that weight's block size, not of 256: 9B's 4304-column ffn_down
+// can only be F16, BF16 or F32
 const encoder_shape encoder_shapes[] = {
     // Qwen3.5-0.8B
     {12, 768, 3072, 2304, "gelu-f16-h768-c2304", FFN_TEMPLATE(h768_c2304)},
