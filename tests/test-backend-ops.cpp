@@ -40,6 +40,7 @@
 #include <random>
 #include <regex>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1159,6 +1160,8 @@ struct console_printer : public printer {
 
         if (result.passed) {
             printf("\033[1;32mOK\033[0m\n");
+        } else if (!result.error_message.empty()) {
+            printf("\033[1;31mFAIL\033[0m [%s]\n", result.error_message.c_str());
         } else {
             printf("\033[1;31mFAIL\033[0m\n");
         }
@@ -1397,6 +1400,11 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) 
     return false;
 }
 
+// test_case::eval holds it shared, or alone when the test reads the fusion counters of the device
+static std::shared_mutex device_fusion_counters_mutex;
+// a test waiting to run alone holds it, so no new test takes the shared lock before it
+static std::mutex        device_fusion_counters_turnstile;
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1522,7 +1530,13 @@ struct test_case {
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual std::pair<ggml_tensor *, ggml_tensor *> backend_self_compare_nodes() { return {nullptr, nullptr}; }
     virtual void prepare_graph(ggml_cgraph * graph) { GGML_UNUSED(graph); }
-    virtual uint64_t fusion_count(ggml_backend_t backend) { GGML_UNUSED(backend); return 0; }
+    // set by the default fusion_count: the test reads no fusion counters
+    bool default_fusion_count = false;
+    virtual uint64_t fusion_count(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        default_fusion_count = true;
+        return 0;
+    }
     virtual bool expect_fusion() { return false; }
     virtual bool expect_no_fusion() { return false; }
     virtual bool use_weight_context() { return false; }
@@ -1821,7 +1835,19 @@ struct test_case {
             fused_nodes_to_verify.push_back(out);
         }
         bool cmp_ok = true;
-        const uint64_t initial_fusion_count = fusion_count(backend1);
+        // the fusion counters belong to the device, which the parallel workers share: a test that reads them runs alone
+        default_fusion_count = false;
+        uint64_t initial_fusion_count = fusion_count(backend1);
+        std::shared_lock<std::shared_mutex> shared_guard(device_fusion_counters_mutex, std::defer_lock);
+        std::unique_lock<std::shared_mutex> unique_guard(device_fusion_counters_mutex, std::defer_lock);
+        if (default_fusion_count) {
+            { std::lock_guard<std::mutex> turnstile(device_fusion_counters_turnstile); }
+            shared_guard.lock();
+        } else {
+            std::lock_guard<std::mutex> turnstile(device_fusion_counters_turnstile);
+            unique_guard.lock();
+            initial_fusion_count = fusion_count(backend1);
+        }
         if (self_compare_nodes.first != nullptr) {
             cmp_ok = ggml_backend_graph_compute(backend1, gf) == GGML_STATUS_SUCCESS;
             if (cmp_ok) {
