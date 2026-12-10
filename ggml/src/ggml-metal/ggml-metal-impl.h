@@ -887,6 +887,13 @@ typedef struct {
     int32_t  ig_x1;
 } ggml_metal_kargs_mul_mm_id_map0;
 
+// the four passes of the whole-GPU entry map (kernel_mul_mm_id_map_*)
+typedef struct {
+    int32_t  ne20; // n_expert_used
+    int32_t  ne21; // n_tokens
+    uint64_t nb21;
+} ggml_metal_kargs_mul_mm_id_map;
+
 // kernel_mul_mm_id_in_half: rows of ne10 f32 values nb_src bytes apart as dense half rows
 typedef struct {
     int32_t  ne10;

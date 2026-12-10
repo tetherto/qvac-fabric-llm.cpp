@@ -562,6 +562,110 @@ kernel void kernel_mul_mm_id_in_half(
     *((device half4 *) (dst + (uint64_t) tgpig.y*args.ne10 + i)) = half4(v);
 }
 
+// the entry map of kernel_mul_mm_id for large batches, in four passes over the whole GPU (from qvac-fabric PR #685):
+// zero the per-expert counters, rank every (token, slot) entry within its expert, scan the counts into the slice
+// offsets and tile descriptors, then scatter the entries into their slices. kernel_mul_mm_id_map0 runs it in one
+// threadgroup, which scans all the ids (~0.5 ms a call at 2048 tokens of 8 experts)
+
+kernel void kernel_mul_mm_id_map_zero(
+        constant ggml_metal_kargs_mul_mm_id_map & args,
+        device uint32_t * cnt,
+        ushort tpitg[[thread_position_in_threadgroup]]) {
+    cnt[tpitg] = 0;
+}
+
+kernel void kernel_mul_mm_id_map_count(
+        constant ggml_metal_kargs_mul_mm_id_map & args,
+        device const char  * src2,
+        device atomic_uint * cnt,
+        device uint32_t    * rank,
+        uint tpig[[thread_position_in_grid]]) {
+    if (tpig >= (uint) args.ne20*(uint) args.ne21) {
+        return;
+    }
+
+    const uint i21 = tpig / args.ne20;
+    const uint i20 = tpig - i21*args.ne20;
+
+    // -1 marks a skipped slot: it is not an entry
+    const int32_t id = ((device const int32_t *) (src2 + (uint64_t) i21*args.nb21))[i20];
+
+    rank[tpig] = id < 0 ? 0xFFFFFFFFu : atomic_fetch_add_explicit(&cnt[id], 1u, memory_order_relaxed);
+}
+
+// one threadgroup, one thread per expert: the counts become the slice offsets, each slice padded by one
+// entry, and every expert writes the (expert, first entry, valid rows) descriptors of its tiles
+kernel void kernel_mul_mm_id_map_tiles(
+        constant ggml_metal_kargs_mul_mm_id_map & args,
+        device uint32_t * cnt,
+        device uint32_t * tpe,
+        threadgroup uint32_t * shmem [[threadgroup(0)]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+
+    const uint32_t n  = cnt[tpitg];
+    const uint32_t nt = (n + NTILE - 1)/NTILE;
+
+    threadgroup uint32_t * sn = shmem;
+    threadgroup uint32_t * st = shmem + ntg;
+
+    sn[tpitg] = n + 1;
+    st[tpitg] = nt;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // inclusive scans of the padded counts and of the tile counts
+    for (ushort off = 1; off < ntg; off <<= 1) {
+        const uint32_t dn = tpitg >= off ? sn[tpitg - off] : 0;
+        const uint32_t dt = tpitg >= off ? st[tpitg - off] : 0;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        sn[tpitg] += dn;
+        st[tpitg] += dt;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint32_t base = sn[tpitg] - (n + 1);
+    const uint32_t t0   = st[tpitg] - nt;
+
+    cnt[tpitg] = base;
+
+    for (uint32_t k = 0; k < nt; ++k) {
+        tpe[1 + 3*(t0 + k)    ] = tpitg;
+        tpe[1 + 3*(t0 + k) + 1] = base + k*NTILE;
+        tpe[1 + 3*(t0 + k) + 2] = n - k*NTILE < NTILE ? n - k*NTILE : NTILE;
+    }
+
+    if (tpitg == ntg - 1) {
+        tpe[0] = st[tpitg];
+    }
+}
+
+kernel void kernel_mul_mm_id_map_scatter(
+        constant ggml_metal_kargs_mul_mm_id_map & args,
+        device const char     * src2,
+        device const uint32_t * base,
+        device const uint32_t * rank,
+        device       int32_t  * hids,
+        uint tpig[[thread_position_in_grid]]) {
+    if (tpig >= (uint) args.ne20*(uint) args.ne21) {
+        return;
+    }
+
+    const uint i21 = tpig / args.ne20;
+    const uint i20 = tpig - i21*args.ne20;
+
+    const int32_t id = ((device const int32_t *) (src2 + (uint64_t) i21*args.nb21))[i20];
+    if (id < 0) {
+        return;
+    }
+
+    hids[base[id] + rank[tpig]] = (int32_t) (i21*args.ne20 + i20);
+}
+
 // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here
 kernel void kernel_mul_mm_id_zero(
         constant ggml_metal_kargs_mul_mm_id_zero & args,
