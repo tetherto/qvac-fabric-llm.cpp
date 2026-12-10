@@ -427,6 +427,7 @@ llama_context::llama_context(
         cparams.fused_kv_rows     = false;
         cparams.fused_kv_rows_grp = false;
         cparams.qsa_lists_reserve = -1;
+        cparams.kv_view_all       = false;
 
         // a one-sequence cache has a single stream like a unified one. qwen4exp attends only through the QSA row
         // lists, which read the selected cells instead of the whole cache, so it takes them there too. a dense model
@@ -870,13 +871,24 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         // of 2560 rows takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a
         // prompt is faster over the dense mask. a device with any Metal layer keeps the lists to decode-size ubatches
         cparams.fused_kv_rows_grp = cparams.fused_kv_rows;
-        for (int32_t il = 0; cparams.fused_kv_rows_grp && il < (int32_t) model.hparams.n_layer(); ++il) {
+        bool has_mtl = false;
+        for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
             ggml_backend_dev_t dev = model.dev_layer(il);
             ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            if (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) {
-                cparams.fused_kv_rows_grp = false;
-                LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
-            }
+            has_mtl = has_mtl || (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0);
+        }
+        if (cparams.fused_kv_rows_grp && has_mtl) {
+            cparams.fused_kv_rows_grp = false;
+            LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
+        }
+
+        // lists that view the whole cache keep a graph's shape as the cache grows: each 256 cells of growth otherwise
+        // rebuilt every cached graph (Qwen4-35B-A3B tree verify on an M5 Ultra: 2.5-4.5 ms each). The reserve already
+        // sizes the attention for a view of the whole cache, and the result is bit-identical. Measured on Metal only,
+        // where the vec kernel loops over the list. LLAMA_KV_VIEW_ALL=0/1 overrides
+        cparams.kv_view_all = cparams.fused_kv_rows && has_mtl;
+        if (const char * e = getenv("LLAMA_KV_VIEW_ALL")) {
+            cparams.kv_view_all = cparams.fused_kv_rows && atoi(e) != 0;
         }
     }
 
@@ -5437,6 +5449,7 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     }
     cparams.fused_kv_rows     = false;
     cparams.fused_kv_rows_grp = false;
+    cparams.kv_view_all       = false;
     cparams.auto_fkvr         = false;
 
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && !model->training()) {

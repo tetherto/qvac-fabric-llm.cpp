@@ -752,7 +752,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, n_kv);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -763,18 +763,26 @@ public:
             return false;
         }
 
+        const uint32_t n_group_cur = sel_group(params.cparams, params.ubatch);
+
         bool res = true;
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
-        // the scatter mask shape follows n_kv
-        res &= n_kv              == idx->get_n_kv();
+        // the scatter mask shape follows n_kv, the lists of a whole-cache view do not (graph_n_kv)
+        res &= n_kv              == graph_n_kv(params.cparams, idx, n_group_cur);
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == n_group_cur;
 
         return res;
+    }
+
+    // the n_kv of the selection: the cells of the dense mask, or with per-token lists over a view of the whole cache
+    // (kv_view_all, the decode-size ubatches) the cache size, the sentinel of the padded and absent cells
+    static uint32_t graph_n_kv(const llama_cparams & cparams, const llama_kv_cache_context * idx, uint32_t n_group) {
+        return n_group == 1 && cparams.kv_view_all ? idx->get_size() : idx->get_n_kv();
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -829,6 +837,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const uint32_t kpool  = hparams.indexer_kpool;
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
 
+    // the lists of the indexer cells address the attention cache cell for cell
+    GGML_ASSERT(mctx_idx->get_size() == mctx_hyb->get_attn()->get_size());
+
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
@@ -847,11 +858,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
-    inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_kv  = llm_graph_input_kpool::graph_n_kv(cparams, mctx_idx, inp->n_group);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1096,9 +1107,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
+    // per-token lists name cells of the whole cache with kv_view_all (llm_graph_input_kpool::graph_n_kv)
+    const bool view_all = sel_rows != nullptr && cparams.kv_view_all && sel->ne[1] == sel_rows->ne[1];
+
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k = view_all ? mctx_cur->get_k_all(ctx0, il) : mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = view_all ? mctx_cur->get_v_all(ctx0, il) : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = nullptr;
     if (sel_rows) {

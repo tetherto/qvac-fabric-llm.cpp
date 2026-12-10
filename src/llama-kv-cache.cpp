@@ -3427,6 +3427,10 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_size() const {
+    return kv->get_size();
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3441,6 +3445,14 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_all(ggml_context * ctx, int32_t il) const {
+    return kv->get_k(ctx, il, kv->get_size(), sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_all(ggml_context * ctx, int32_t il) const {
+    return kv->get_v(ctx, il, kv->get_size(), sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

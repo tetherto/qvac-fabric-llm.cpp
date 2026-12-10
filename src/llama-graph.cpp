@@ -1355,7 +1355,13 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    // a mask that no layer reads stays unallocated (qwen4exp: every attention layer attends through its QSA lists),
+    // and its shape, which follows n_kv, would rebuild the graph each 256 cells for nothing
+    const auto & mask = inp_attn->self_attn_mask;
+    const bool mask_unused = mask.raw->buffer == nullptr && (mask.rows == nullptr || mask.rows->buffer == nullptr);
+    if (!mask_unused) {
+        res &= can_reuse_attn_mask(mask, mctx->get_attn(), params.ubatch, params.cparams);
+    }
 
     res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 

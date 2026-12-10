@@ -7108,6 +7108,12 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     //    return 0;
     //}
 
+    // except for K/V row lists on the vec kernel (no KV split with lists), which reads the listed rows in place and
+    // dequantizes inline: K/V views of the whole cache (llama's kv_view_all) would reserve every cell here
+    if (op->src[5] != nullptr && ggml_metal_op_flash_attn_ext_use_vec(op)) {
+        return 0;
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
     const size_t k_size = ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
@@ -7148,7 +7154,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_tensor * kv_rows = op->src[5];
 
-    if (!kv_rows) {
+    // the vec kernel reads the listed rows in place (the gather is for the non-vec kernel)
+    if (!kv_rows || ggml_metal_op_flash_attn_ext_use_vec(op)) {
         return 0;
     }
 
@@ -7951,13 +7958,15 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     } else {
         // half4x4 kernel
         // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
+        // tuned by the KV length the kernel loops over: with K/V row lists that is the list, not the view of the cache,
+        // which a list op may take of the whole cache (llama's kv_view_all: the >16k-cell config for 2304-entry lists)
         auto cfg = use_sparse
                 ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
                 : ggml_metal_tuning::fa_vec_pick(
                           props_dev->gpu_family,
                           (int) op->src[1]->type,
                           (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
-                          ne11, ne01);
+                          ne11_attn, ne01);
 
         int nqptg = cfg.Q; // queries per threadgroup
 

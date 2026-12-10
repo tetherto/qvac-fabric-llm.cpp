@@ -65,6 +65,8 @@ struct llama_cparams {
                              // those take the dense mask (Metal: its vec kernel is compute-bound at 8 queries a list)
     int8_t qsa_lists_reserve; // -1, else a graph reserve forces the kind of the lists (1) or of the dense mask (0)
                               // whatever its shape (see llama_qsa_lists_shape, llama_context::graph_reserve)
+    bool kv_view_all;        // with fused_kv_rows: attention over cell lists views the whole cache, so its graph keeps
+                             // its shape as the cache grows (llama_kv_cache_context::get_k_all)
     bool auto_fkvr;
     bool fused_fa_idx_bias;  // relative-position bias as an indexed bias of flash attention (ggml_flash_attn_ext_add_indexed_bias)
     bool auto_ffib;
