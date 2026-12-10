@@ -22,11 +22,14 @@ struct stack_config {
 struct linear_weights {
     ggml_tensor * weight;
     ggml_tensor * bias;
+    float input_multiplier = 0.0f;
+    float output_scale = 1.0f;
 };
 
 struct norm_weights {
     ggml_tensor * gain;
     ggml_tensor * bias;
+    float epsilon = 1e-5f;
 };
 
 struct attention_weights {
@@ -57,6 +60,7 @@ struct decoder_layer {
 struct embedding_weights {
     ggml_tensor * tokens;
     ggml_tensor * positions;
+    float value_scale = 1.0f;
 };
 
 struct encoder_weights {
@@ -69,6 +73,38 @@ struct decoder_weights {
     std::vector<decoder_layer> layers;
     linear_weights lm_head;
 };
+
+struct ssru_weights {
+    linear_weights projection;
+    linear_weights forget;
+};
+
+struct ssru_state {
+    ggml_tensor * cell;
+    ggml_tensor * output;
+};
+
+ssru_state build_ssru_step(
+        ggml_context * ctx, const ssru_weights & weights, ggml_tensor * input, ggml_tensor * previous_cell);
+
+struct ssru_decoder_layer {
+    ssru_weights recurrent;
+    norm_weights recurrent_norm;
+    attention_weights cross_attn;
+    ffn_weights ffn;
+};
+
+struct ssru_decoder_weights {
+    embedding_weights embedding;
+    std::vector<ssru_decoder_layer> layers;
+    linear_weights lm_head;
+};
+
+// Each cell has one column per hypothesis. Null tokens select the zero start embedding.
+ggml_tensor * build_ssru_decoder_step(
+        ggml_context * ctx, const stack_config & config, const ssru_decoder_weights & weights,
+        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * encoder_output,
+        std::vector<ggml_tensor *> & cells);
 
 // The optional source mask is a contiguous F16 or F32 vector with one entry per source token.
 // In both builders, 0 allows a source key and -infinity blocks it. At least one key must be allowed.

@@ -384,7 +384,8 @@ static ggml_backend_t nmt_backend_init_gpu(const nmt_context_params& params) {
       params.gpu_device,
       "nmt_backend_init_gpu",
       params.main_gpu,
-      params.legacy_gpu_selection);
+      params.legacy_gpu_selection,
+      params.allow_default_opencl);
 
   if (dev == nullptr) {
     nmt_log(

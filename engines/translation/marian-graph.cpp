@@ -2,32 +2,56 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace fabric::marian {
 namespace {
 
-constexpr float norm_epsilon = 1e-5f;
+void quantize_shifted(ggml_tensor * dst, const ggml_tensor * src, int task, int tasks, void *) {
+    const auto * input = static_cast<const float *>(src->data);
+    auto * output = static_cast<float *>(dst->data);
+    const int64_t elements = ggml_nelements(src);
+    const int64_t chunk = (elements + tasks - 1) / tasks;
+    for (int64_t i = task * chunk; i < std::min(int64_t(task + 1) * chunk, elements); ++i) {
+        output[i] = std::clamp(std::nearbyint(input[i]), -127.0f, 127.0f) + 127.0f;
+    }
+}
 
 ggml_tensor * build_linear(ggml_context * ctx, const linear_weights & weights, ggml_tensor * input) {
-    return ggml_add(ctx, ggml_mul_mat(ctx, weights.weight, input), weights.bias);
+    if (weights.input_multiplier > 0.0f) {
+        input = ggml_scale(ctx, input, weights.input_multiplier);
+        input = ggml_map_custom1_inplace(ctx, input, quantize_shifted, GGML_N_TASKS_MAX, nullptr);
+    }
+    ggml_tensor * output = ggml_mul_mat(ctx, weights.weight, input);
+    if (weights.input_multiplier > 0.0f) {
+        output = ggml_scale(ctx, output, weights.output_scale);
+    }
+    return weights.bias ? ggml_add(ctx, output, weights.bias) : output;
 }
 
 ggml_tensor * build_residual_norm(
         ggml_context * ctx, const norm_weights & weights, ggml_tensor * residual, ggml_tensor * update) {
-    ggml_tensor * normalized = ggml_norm(ctx, ggml_add(ctx, residual, update), norm_epsilon);
+    ggml_tensor * normalized = ggml_norm(ctx, ggml_add(ctx, residual, update), weights.epsilon);
     return ggml_add(ctx, ggml_mul(ctx, normalized, weights.gain), weights.bias);
 }
 
 ggml_tensor * build_embedding(
         ggml_context * ctx, const embedding_weights & weights,
         ggml_tensor * tokens, ggml_tensor * positions, bool scale) {
+    ggml_tensor * position_embedding = weights.positions ? ggml_get_rows(ctx, weights.positions, positions) : positions;
+    if (!tokens) {
+        return position_embedding;
+    }
     ggml_tensor * token_embedding = ggml_get_rows(ctx, weights.tokens, tokens);
+    if (weights.value_scale != 1.0f) {
+        token_embedding = ggml_scale(ctx, token_embedding, weights.value_scale);
+    }
     if (scale) {
         token_embedding = ggml_scale(ctx, token_embedding, std::sqrt(static_cast<float>(token_embedding->ne[0])));
     }
 
-    return ggml_add(ctx, token_embedding, ggml_get_rows(ctx, weights.positions, positions));
+    return ggml_add(ctx, token_embedding, position_embedding);
 }
 
 ggml_tensor * split_heads(ggml_context * ctx, ggml_tensor * projection, int64_t head_count) {
@@ -74,6 +98,31 @@ ggml_tensor * build_ffn(ggml_context * ctx, const ffn_weights & weights, ggml_te
     return build_residual_norm(ctx, weights.norm, input, build_linear(ctx, weights.down, hidden));
 }
 
+}
+
+ssru_state build_ssru_step(
+        ggml_context * ctx, const ssru_weights & weights, ggml_tensor * input, ggml_tensor * previous_cell) {
+    ggml_tensor * projection = build_linear(ctx, weights.projection, input);
+    ggml_tensor * forget = ggml_sigmoid(ctx, build_linear(ctx, weights.forget, input));
+    ggml_tensor * cell = ggml_add(ctx, ggml_mul(ctx, forget, previous_cell),
+            ggml_mul(ctx, ggml_scale_bias(ctx, forget, -1.0f, 1.0f), projection));
+    return { cell, ggml_relu(ctx, cell) };
+}
+
+ggml_tensor * build_ssru_decoder_step(
+        ggml_context * ctx, const stack_config & config, const ssru_decoder_weights & weights,
+        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * encoder_output,
+        std::vector<ggml_tensor *> & cells) {
+    ggml_tensor * hidden = build_embedding(ctx, weights.embedding, tokens, positions, config.scale_embeddings);
+    for (size_t i = 0; i < weights.layers.size(); ++i) {
+        const auto & layer = weights.layers[i];
+        const auto state = build_ssru_step(ctx, layer.recurrent, hidden, cells[i]);
+        cells[i] = state.cell;
+        hidden = build_residual_norm(ctx, layer.recurrent_norm, hidden, state.output);
+        hidden = build_attention(ctx, layer.cross_attn, hidden, encoder_output, config.head_count, nullptr);
+        hidden = build_ffn(ctx, layer.ffn, hidden, config.ffn_activation);
+    }
+    return build_linear(ctx, weights.lm_head, hidden);
 }
 
 ggml_tensor * build_encoder(
