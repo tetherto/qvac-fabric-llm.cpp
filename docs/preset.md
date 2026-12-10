@@ -106,6 +106,6 @@ The config file is applied first, then its options are overridden by ENV variabl
 
 Note:
 - Only the `[*]` and default sections are used; options written before any section header belong to "default. Named sections are ignored
-- Every section is still read, so a negated key (`no-<x>` or `LLAMA_ARG_NO_<X>`) whose value is neither true nor false stops startup, even in a named section; the error names the section
+- Every section is still read, so a negated key (a negated argument such as `no-kv-offload`, or the option's environment variable with `LLAMA_ARG_` replaced by `LLAMA_ARG_NO_`) whose value is neither true nor false stops every program that supports that option, even in a named section; the error names the section
 - Tool-specific options can be specified, but will be ignored (with a warning) if the example doesn't support it<br/>Example: if you specify `port = 1234`, only `llama-server` will use it, other examples will ignore it
 - `model` or `hf-repo` are not recommended to be configured system-level, because it may introduce conflicts<br/>Example: a `hf-repo` in the config file still takes effect when you pass `-m` on the command line, so you may load a different model than expected
