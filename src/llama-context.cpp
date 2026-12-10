@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -3751,6 +3752,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
     if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
+    }
+
+    static const unsigned long hexagon_stream_min_tokens = [] {
+        const char * value = std::getenv("GGML_HEXAGON_STREAM_EXPERTS_MIN_TOKENS");
+        return value ? std::strtoul(value, nullptr, 10) : 0ul;
+    }();
+    if (hexagon_stream_min_tokens > 0 && (uint64_t) node->ne[2] >= hexagon_stream_min_tokens &&
+        (src->type == GGML_TYPE_IQ2_XXS || src->type == GGML_TYPE_Q2_K)) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "HTP") == 0) {
+            // Hexagon's tiled upload can pack the complete tensor directly.
+            return false;
+        }
     }
 
     const ggml_tensor * ids = node->src[2];
