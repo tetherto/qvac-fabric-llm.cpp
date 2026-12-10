@@ -152,6 +152,197 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 
+// prompt batches of the delta net (the c8 conditions: heads of 128, scalar gates, one final state) as a sequential scan
+// with the state in registers, after Splash's prefill_gdn_scan: a threadgroup carries 16 rows (value dims) of a head's
+// 128 x 128 state through all the tokens; a lane holds 16 key columns of one row, 8 lanes a row, so a dot product over
+// the keys takes 3 shuffles. Blocks of 16 tokens of k, q, v and the gates are staged in threadgroup memory while the
+// next block is loaded into registers, so the dependent per-token chain reads threadgroup memory only. The arithmetic
+// is kernel_gated_delta_net_impl's with the decay applied before the dot with k
+// grid: (128/ROWS row groups, H_v, n_seqs), NT threads: ROWS = NT/8 state rows a threadgroup, whose staged keys and
+// queries serve them all
+template<short NT>
+kernel void kernel_gated_delta_net_scan_impl(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * dst,
+        device       char * dst_fuse,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short D    = 128;          // key and value dims of a head
+    constexpr short NCOL = 16;           // key columns of a lane
+    constexpr short LPR  = D/NCOL;       // lanes of a row
+    constexpr short ROWS = (NT/32)*(32/LPR);
+    constexpr short BLK  = 16;           // tokens of a staged block
+    constexpr short NKQ  = BLK*D/(4*NT); // float4 of keys (and of queries) a thread stages a block
+
+    static_assert(BLK*D % (4*NT) == 0, "the keys and queries of a block split evenly over the threads");
+    static_assert(BLK*ROWS <= NT*4, "the values of a block take at most a float4 a thread");
+
+    const int i23 = tgpig.z; // sequence
+    const int i21 = tgpig.y; // value head
+    const int rg  = tgpig.x; // row group
+
+    const int row = sgitg*(32/LPR) + tiisg/LPR;
+    const int col = (tiisg%LPR)*NCOL;
+    const int i20 = rg*ROWS + row;
+
+    const int i01 = i21 % args.ne01;
+    const int i11 = i21 % args.ne11;
+    const int iq3 = i23 / (args.ne23 / args.ne03);
+    const int ik3 = i23 / (args.ne23 / args.ne13);
+
+    const float scale = 1.0f/sqrt((float) D);
+
+    threadgroup float * sk = (threadgroup float *) shmem; // [BLK, D]    keys
+    threadgroup float * sq = sk + BLK*D;                   // [BLK, D]    queries
+    threadgroup float * sv = sq + BLK*D;                   // [BLK, ROWS] values of the rows
+    threadgroup float * sg = sv + BLK*ROWS;                // [BLK]       exp(g)
+    threadgroup float * sb = sg + BLK;                     // [BLK]       beta
+
+    // the state is stored transposed: M[i20][is] = S[is][i20], so a row is contiguous
+    const uint64_t st_off = ((uint64_t) (i23*args.ne21 + i21)*D + i20)*D + col;
+
+    float4 st[NCOL/4];
+    FOR_UNROLL (short c = 0; c < NCOL/4; ++c) {
+        st[c] = ((device const float4 *) ((device const float *) s + st_off))[c];
+    }
+
+    device const float * q_ptr = (device const float *) (q + iq3*args.nb03 + i01*args.nb01);
+    device const float * k_ptr = (device const float *) (k + ik3*args.nb13 + i11*args.nb11);
+    device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21) + rg*ROWS;
+    device const float * g_ptr = (device const float *) (g) + i23*args.ng2  + i21;
+    device const float * b_ptr = (device const float *) (b) + i23*args.nbt2 + i21;
+
+    const int T = args.ne22;
+
+    float4 kf[NKQ];
+    float4 qf[NKQ];
+    float4 vf = 0.0f;
+    float  gf = 0.0f;
+    float  bf = 0.0f;
+
+    // registers of tokens past T keep stale values: they are staged but never read
+    auto fetch = [&](int t0) {
+        FOR_UNROLL (short n = 0; n < NKQ; ++n) {
+            const int e = (n*NT + tiitg)*4;
+            const int t = t0 + e/D;
+            if (t < T) {
+                kf[n] = *((device const float4 *) (k_ptr + (int64_t) t*args.ns12 + e%D));
+                qf[n] = *((device const float4 *) (q_ptr + (int64_t) t*args.ns02 + e%D));
+            }
+        }
+        if (tiitg < BLK*ROWS/4) {
+            const int e = tiitg*4;
+            const int t = t0 + e/ROWS;
+            if (t < T) {
+                vf = *((device const float4 *) (v_ptr + (int64_t) t*args.ns22 + e%ROWS));
+            }
+        }
+        if (tiitg < BLK) {
+            const int t = t0 + tiitg;
+            if (t < T) {
+                gf = exp(g_ptr[(int64_t) t*args.ng1]);
+                bf = b_ptr[(int64_t) t*args.nbt1];
+            }
+        }
+    };
+
+    auto stage = [&]() {
+        FOR_UNROLL (short n = 0; n < NKQ; ++n) {
+            const int e = (n*NT + tiitg)*4;
+            *((threadgroup float4 *) (sk + e)) = kf[n];
+            *((threadgroup float4 *) (sq + e)) = qf[n];
+        }
+        if (tiitg < BLK*ROWS/4) {
+            *((threadgroup float4 *) (sv + tiitg*4)) = vf;
+        }
+        if (tiitg < BLK) {
+            sg[tiitg] = gf;
+            sb[tiitg] = bf;
+        }
+    };
+
+    device float * dst_attn = (device float *) (dst) + ((int64_t) i23*args.ne22*args.ne21 + i21)*D + i20;
+
+    fetch(0);
+    stage();
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int t0 = 0; t0 < T; t0 += BLK) {
+        const bool more = t0 + BLK < T;
+        if (more) {
+            fetch(t0 + BLK);
+        }
+
+        const int cnt = min((int) BLK, T - t0);
+
+        for (int t = 0; t < cnt; ++t) {
+            const float gd = sg[t];
+            const float bb = sb[t];
+
+            threadgroup const float4 * kk = (threadgroup const float4 *) (sk + t*D + col);
+            threadgroup const float4 * qq = (threadgroup const float4 *) (sq + t*D + col);
+
+            float4 p = 0.0f;
+            FOR_UNROLL (short c = 0; c < NCOL/4; ++c) {
+                st[c] *= gd;
+                p = fma(st[c], kk[c], p);
+            }
+
+            float m = (p.x + p.y) + (p.z + p.w);
+            m += simd_shuffle_xor(m, 1);
+            m += simd_shuffle_xor(m, 2);
+            m += simd_shuffle_xor(m, 4);
+
+            const float dl = (sv[t*ROWS + row] - m)*bb;
+
+            p = 0.0f;
+            FOR_UNROLL (short c = 0; c < NCOL/4; ++c) {
+                st[c] = fma(kk[c], dl, st[c]);
+                p = fma(st[c], qq[c], p);
+            }
+
+            float y = (p.x + p.y) + (p.z + p.w);
+            y += simd_shuffle_xor(y, 1);
+            y += simd_shuffle_xor(y, 2);
+            y += simd_shuffle_xor(y, 4);
+
+            if (tiisg % LPR == 0) {
+                dst_attn[(int64_t) (t0 + t)*args.ne21*D] = y*scale;
+            }
+        }
+
+        if (more) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            stage();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint64_t attn_size = (uint64_t) args.ne22*args.ne21*D*args.ne23;
+
+    device float * state_base = args.nb_out > 0 ? (device float *) dst_fuse : (device float *) dst + attn_size;
+
+    FOR_UNROLL (short c = 0; c < NCOL/4; ++c) {
+        ((device float4 *) (state_base + st_off))[c] = st[c];
+    }
+}
+
+typedef decltype(kernel_gated_delta_net_scan_impl<128>) kernel_gated_delta_net_scan_t;
+
+template [[host_name("kernel_gated_delta_net_scan_128")]] kernel kernel_gated_delta_net_scan_t kernel_gated_delta_net_scan_impl<128>;
+template [[host_name("kernel_gated_delta_net_scan_256")]] kernel kernel_gated_delta_net_scan_t kernel_gated_delta_net_scan_impl<256>;
+template [[host_name("kernel_gated_delta_net_scan_512")]] kernel kernel_gated_delta_net_scan_t kernel_gated_delta_net_scan_impl<512>;
+
 constant short FC_gdn_deferred_S_v [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 0)]];
 constant short FC_gdn_deferred_G   [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 1)]];
 constant short FC_gdn_deferred_K   [[function_constant(FC_GATED_DELTA_NET_DEFERRED + 2)]];
