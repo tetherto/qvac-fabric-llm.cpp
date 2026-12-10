@@ -7103,6 +7103,43 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     return k_size + v_size;
 }
 
+// kv_rows lists of the few query rows that take the vec kernel, on the matrix units (kernel_flash_attn_ext_rows_tensor):
+// a threadgroup takes the GQA query heads of one KV head for 1-2 query rows of a list, so that they share each K/V row
+// it gathers. F16 K/V, heads of 256, a GQA of 8 and no sinks, ALiBi, softcap or indexed bias (Qwen4-35B-A3B's QSA:
+// 82.5 -> 45.7 us a call at 8 sequences x 4 verify rows on an M5 Ultra). GGML_METAL_FA_ROWS_TENSOR=0 keeps the vec kernel
+static bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const ggml_tensor * op, bool has_tensor) {
+    static const bool enabled = getenv("GGML_METAL_FA_ROWS_TENSOR") == nullptr || atoi(getenv("GGML_METAL_FA_ROWS_TENSOR")) != 0;
+
+    if (!enabled || !has_tensor || op->src[5] == nullptr || op->src[3] == nullptr || op->src[4] != nullptr ||
+        ggml_flash_attn_ext_has_indexed_bias(op) || !ggml_metal_op_flash_attn_ext_use_vec(op)) {
+        return false;
+    }
+
+    float max_bias;
+    float logit_softcap;
+    memcpy(&max_bias,      ((const int32_t *) op->op_params) + 1, sizeof(max_bias));
+    memcpy(&logit_softcap, ((const int32_t *) op->op_params) + 2, sizeof(logit_softcap));
+
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = op->src[1];
+    const ggml_tensor * v    = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    const ggml_tensor * rows = op->src[5];
+
+    return max_bias == 0.0f && logit_softcap == 0.0f &&
+        k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+        k->ne[0] == 256 && v->ne[0] == 256 && q->ne[0] == 256 &&
+        k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) &&
+        k->nb[1] % 16 == 0 && v->nb[1] % 16 == 0 && k->nb[2] % 16 == 0 && v->nb[2] % 16 == 0 &&
+        q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 &&
+        k->ne[3] == 1 && v->ne[3] == 1 &&
+        q->ne[2] % k->ne[2] == 0 && q->ne[2]/k->ne[2] == 8 &&
+        (q->ne[1] == 1 || q->ne[1] % 2 == 0) &&
+        rows->ne[0] % OP_FLASH_ATTN_EXT_ROWS_TENSOR_C == 0 &&
+        mask->ne[2] == 1 && q->ne[3] % mask->ne[3] == 0 &&
+        op->type == GGML_TYPE_F32;
+}
+
 // grouping the heads pays off when the K/V reads dominate: a single tile of query rows over an F16 cache
 // the sparse index lists live past a head's shared memory, so they rule it out
 // with kv_rows lists of several slices only for heads of 256 or more: concurrent sequences decode into interleaved cells,
@@ -7884,6 +7921,112 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             n_gate = ggml_metal_op_flash_attn_ext_gate(ctx, idx, op, &gate, &gout);
             ggml_metal_op_flash_attn_ext_reduce(ctx, op, bid_tmp, bid_dst, nwg, gate, gout);
         }
+    } else if (ggml_metal_op_flash_attn_ext_use_rows_tensor(op, props_dev->has_tensor)) {
+        // kv_rows on the matrix units (kernel_flash_attn_ext_rows_tensor), then the reduce of its workgroups
+        const int32_t gqa = ne02/ne12;
+        const int32_t nrt = ne01 % 2 == 0 ? 2 : 1; // query rows of a threadgroup
+        const int32_t nrb = ne01/nrt;
+        const int32_t m   = nrt*gqa;
+        const int32_t c   = OP_FLASH_ATTN_EXT_ROWS_TENSOR_C;
+        const int32_t nsg = OP_FLASH_ATTN_EXT_ROWS_TENSOR_NSG;
+
+        // workgroups: about GGML_METAL_FA_ROWS_TENSOR_TG threadgroups (256), at most 32 and one step each
+        static const int64_t tg_target = getenv("GGML_METAL_FA_ROWS_TENSOR_TG") ? atoi(getenv("GGML_METAL_FA_ROWS_TENSOR_TG")) : 256;
+
+        const int64_t n_steps = ne11_attn/c;
+        const int64_t n_base  = (int64_t) ne12*nrb*ne03;
+        const int32_t nwg     = (int32_t) std::max<int64_t>(1, std::min<int64_t>({32, n_steps, (tg_target + n_base - 1)/n_base}));
+
+        GGML_ASSERT(nb10_attn == sizeof(ggml_fp16_t) && nb20_attn == sizeof(ggml_fp16_t));
+
+        ggml_metal_kargs_flash_attn_ext_vec args = {
+            /*.ne01          =*/ ne01,
+            /*.ne02          =*/ ne02,
+            /*.ne03          =*/ ne03,
+            /*.nb01          =*/ nb01,
+            /*.nb02          =*/ nb02,
+            /*.nb03          =*/ nb03,
+            /*.ne11          =*/ (int32_t) ne11_attn,
+            /*.ne_12_2       =*/ ne12,
+            /*.ne_12_3       =*/ ne13,
+            /*.ns10          =*/ (int32_t) (nb11_attn/nb10_attn),
+            /*.nb11          =*/ nb11_attn,
+            /*.nb12          =*/ nb12_attn,
+            /*.nb13          =*/ nb13_attn,
+            /*.ns20          =*/ (int32_t) (nb21_attn/nb20_attn),
+            /*.nb21          =*/ nb21_attn,
+            /*.nb22          =*/ nb22_attn,
+            /*.nb23          =*/ nb23_attn,
+            /*.ne31          =*/ ne31,
+            /*.ne32          =*/ ne32,
+            /*.ne33          =*/ ne33,
+            /*.nb31          =*/ nb31,
+            /*.nb32          =*/ nb32,
+            /*.nb33          =*/ nb33,
+            /*.ne1           =*/ ne1,
+            /*.ne2           =*/ ne2,
+            /*.ne3           =*/ ne3,
+            /*.scale         =*/ scale,
+            /*.max_bias      =*/ max_bias,
+            /*.m0            =*/ m0,
+            /*.m1            =*/ m1,
+            /*.n_head_log2   =*/ n_head_log2,
+            /*.logit_softcap =*/ logit_softcap,
+            /*.n_kv_max_padded =*/ 0,
+            /*.bias_n_bins       =*/ 0,
+            /*.bias_n_keys       =*/ 0,
+            /*.bias_query_stride =*/ 0,
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_rows_tensor(lib, op, nrt, gqa, nwg);
+
+        // queries, the stage of C rows, scores, probabilities, masks, cells, row scales, flag
+        const size_t smem = GGML_PAD((size_t) (m*ne00 + c*std::max(ne00, ne20))*sizeof(ggml_fp16_t) +
+                (size_t) m*c*(sizeof(float) + sizeof(ggml_fp16_t)) + (size_t) nrt*c*sizeof(ggml_fp16_t) +
+                (size_t) c*sizeof(int32_t) + (size_t) m*sizeof(float) + 16, 16);
+
+        GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+        GGML_ASSERT(ggml_metal_op_flash_attn_ext_extra_tmp(op) >= (size_t) ne01*ne02*ne03*nwg*(ne20 + 2)*sizeof(float));
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+        ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
+        ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows), 5);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  6);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, nwg, ne12*nrb, ne03, 32, nsg, 1);
+
+        const ggml_tensor * gate = nullptr;
+        const ggml_tensor * gout = nullptr;
+        n_gate = ggml_metal_op_flash_attn_ext_gate(ctx, idx, op, &gate, &gout);
+
+        // sync with the kernel that wrote the temp buffer
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_metal_kargs_flash_attn_ext_rows_reduce args_r = {
+            /*.nrows =*/ ne1*ne2*ne3,
+            /*.ne01  =*/ ne01,
+            /*.ne02  =*/ ne02,
+            /*.gqa   =*/ gqa,
+            /*.nbg1  =*/ gate ? gate->nb[1] : 0,
+            /*.nbg2  =*/ gate ? gate->nb[2] : 0,
+        };
+
+        auto pipeline_r = ggml_metal_library_get_pipeline_flash_attn_ext_rows_reduce(lib, op, ne20, nwg, gate != nullptr);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline_r);
+        ggml_metal_encoder_set_bytes   (enc, &args_r, sizeof(args_r), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+        ggml_metal_encoder_set_buffer  (enc, gate ? ggml_metal_get_buffer_id(gate) : bid_dst, 3);
+        ggml_metal_encoder_set_buffer  (enc, gout ? ggml_metal_get_buffer_id(gout) : bid_dst, 4);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne1*ne2*ne3, 1, 1, ne20/4, 1, 1);
     } else {
         // half4x4 kernel
         // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
