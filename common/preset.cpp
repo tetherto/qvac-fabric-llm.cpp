@@ -275,10 +275,16 @@ static std::string parse_bool_arg(const common_arg & arg, const std::string & ke
     for (const auto & env : arg.get_env()) {
         negated = negated || (env == key && env != arg.env);
     }
-    // a negated key disables the option unless its value is falsey
-    // (unlike the LLAMA_ARG_NO_ variable, which disables it whenever set)
+    // a negated key takes the inverse of its value (unlike the LLAMA_ARG_NO_ variable, which disables
+    // the option whenever set); other values are rejected, as parse_bool_value does for the CLI and env
     if (negated) {
-        return common_arg_utils::is_falsey(value) ? "true" : "false";
+        if (common_arg_utils::is_truthy(value)) {
+            return "false";
+        }
+        if (common_arg_utils::is_falsey(value)) {
+            return "true";
+        }
+        throw std::runtime_error(string_format("invalid boolean value '%s' for '%s'", value.c_str(), key.c_str()));
     }
     return value;
 }
