@@ -1,11 +1,14 @@
 // fit_params on a GGUF whose encoder the engine generates (no encoder bundle
-// beside it; EOU 120M) charges the generated encoder's Core ML envelope and
+// beside it; EOU 120M, CTC 0.6B) charges the generated encoder's Core ML envelope and
 // reports the generate route, and the charge never depends on the cache:
 // an empty cache, a cache holding the generated encoder, and that encoder's
 // warm hint fresh or stale all give the same Core ML bytes, validation and
 // verdicts at free-memory readings at the Core ML-inclusive total and one
 // byte under it. The charge is exactly the template's envelope under its
-// default units (`all`), recomputed here from template.json.
+// default units (`all` for EOU, `cpu_and_ane` for the 0.6B encoders),
+// recomputed here from template.json. The engine's family check and the
+// fit's copy of it (coreml_generated_encoder_fit_charge) must agree for the
+// charge to appear at all.
 //
 // An Engine whose memory budget lies between the ggml-only total and the Core
 // ML-inclusive total (one byte under the latter, or half the envelope above
@@ -73,10 +76,11 @@ void print(const char * what, const parakeet::FitResult & r) {
                 (unsigned long long) r.device_free_bytes);
 }
 
-// The template's envelope under `all`, as the runtime computes it: resident
-// (runtime_weight_bytes + 2 x I/O + state + workspace) plus one transient,
-// max(generation_peak_bytes + 8 MiB + compile_peak_bytes, load_peak_bytes.all),
-// times the margin (1.0: the measured constants carry the 1.25).
+// The template's envelope under its default units, as the runtime computes
+// it: resident (runtime_weight_bytes + 2 x I/O + state + workspace) plus one
+// transient, max(generation_peak_bytes + 8 MiB + compile_peak_bytes,
+// load_peak_bytes.<units>), times the margin (1.0: the measured constants
+// carry the 1.25).
 struct Envelope {
     uint64_t bytes = 0;
     double   margin = 0;
@@ -100,8 +104,9 @@ Envelope template_envelope() {
                               j.value("state_bytes", uint64_t{0}) + m.value("workspace_bytes", uint64_t{0});
     const uint64_t prepare =
         j.at("generation_peak_bytes").get<uint64_t>() + 8ull * 1024 * 1024 + m.at("compile_peak_bytes").get<uint64_t>();
+    const std::string units = j.at("default_compute_units").get<std::string>();
     Envelope e;
-    e.bytes = resident + std::max(prepare, m.at("load_peak_bytes").at("all").get<uint64_t>());
+    e.bytes = resident + std::max(prepare, m.at("load_peak_bytes").at(units).get<uint64_t>());
     e.margin = m.at("margin").get<double>();
     return e;
 }

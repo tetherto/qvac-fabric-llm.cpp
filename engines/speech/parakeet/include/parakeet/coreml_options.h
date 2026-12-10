@@ -28,6 +28,10 @@ struct CoremlOptions {
     enum class Prewarm  { unset, none, minimal, predicted, all };
 
     // automatic: Core ML sidecars run when they are ready, ggml until then.
+    // An encoder generated from a CTC or Unified RNN-T GGUF does not run an
+    // input shorter than its 15 s capacity (under 1496 of its 1501 mel
+    // frames): such a call stays on ggml and does not wait for the encoder
+    // (see Engine::encoder_on_coreml).
     // off: ggml only. require: like wait = call, but a sidecar that cannot
     // serve a call throws (an exception derived from std::runtime_error)
     // instead of falling back to ggml: a sidecar that failed to load or timed
@@ -35,11 +39,13 @@ struct CoremlOptions {
     // long-form windowing disabled, or a standard TDT input past the
     // sidecar's capacity, which is never split into Core ML windows), a
     // shape the sidecar rejects, or a failed prediction (which also retires
-    // the sidecar). Engine::stream_start refuses a push stream whose windows
-    // are longer than a fixed-capacity encoder (every offline TDT push
-    // stream with a 15 s standard sidecar). A diarization pass throws when
-    // every diarizer capacity that covers it failed, and when it is longer
-    // than every capacity. Calls the engine keeps on ggml by design
+    // the sidecar). It runs a shorter input of a CTC, RNN-T or TDT encoder on
+    // Core ML zero-padded to the capacity, and every window of a CTC or RNN-T
+    // push stream the same way. Engine::stream_start refuses a push stream
+    // whose windows are longer than a fixed-capacity encoder (every offline
+    // TDT push stream with a 15 s standard sidecar). A diarization pass
+    // throws when every diarizer capacity that covers it failed, and when it
+    // is longer than every capacity. Calls the engine keeps on ggml by design
     // (per-stage capture harnesses, model families or shapes with no
     // sidecar) still run on ggml.
     Use use = Use::unset;

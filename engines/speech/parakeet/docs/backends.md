@@ -524,8 +524,11 @@ python parakeet/scripts/bench-encoder-coreml.py \
 
 The default export uses Float16 input, output, weights, and intermediates.
 CTC/IndicConformer, Unified RNN-T, and TDT shorter inputs are zero-padded to the
-exported mel-frame capacity. Longer CTC and Unified RNN-T offline inputs use
-overlapping windows. Standard TDT sidecars fall back to ggml beyond capacity:
+exported mel-frame capacity. A CTC or Unified RNN-T encoder generated from the
+GGUF is the exception: under `use = automatic` an input that leaves most of its
+capacity as padding runs on ggml (see
+[CTC 0.6B and Unified RNN-T 0.6B encoders](#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized)). Longer CTC and Unified RNN-T
+offline inputs use overlapping windows. Standard TDT sidecars fall back to ggml beyond capacity:
 forcing their 15-second windows can truncate or corrupt the transcript. TDT
 Core ML windowing requires an export with a validated seam-context policy,
 such as the masked Neural Engine export described below. EOU uses exact-shape
@@ -621,7 +624,8 @@ validate accuracy on representative long recordings before production use.
 ### Generated encoders
 
 With no `<model>-encoder.mlmodelc` beside the GGUF, the encoder slot of an
-EOU model probes the library's encoder templates against the GGUF. A matching
+EOU, TDT, CTC or RNN-T model probes the library's encoder templates against
+the GGUF. A matching
 template gives the slot route
 `generate`: the runtime writes the bundle's weights from the GGUF's tensors
 (dequantised by ggml, cast to fp16), compiles it on the device and publishes
@@ -632,12 +636,12 @@ charges a generated encoder its template's memory envelope in the Core
 ML-inclusive verdict and reports `encoder_route: "generate"`; the route never
 reads the cache, so fit is the same before and after generation.
 
-The library embeds two encoder templates: the EOU encoder at its stream
-window (fp16) and the TDT 0.6B v3 encoder at 15 s with 6-bit palettized
-weights. Another TDT GGUF (TDT 1.1B) reports `no_template` and runs its
-encoder on ggml unless a bundle sits beside it. The encoder of an offline CTC
-or RNN-T GGUF is not probed, keeps the status it had before generation
-(`absent` with no bundle beside it) and runs on ggml.
+The library embeds four encoder templates: the EOU encoder at its stream
+window (fp16), and at 15 s with 6-bit palettized weights the TDT 0.6B v3, CTC
+0.6B (English) and Unified RNN-T 0.6B encoders. Another GGUF of those
+families (TDT 1.1B, IndicConformer) reports `no_template` and runs its
+encoder on ggml unless a bundle sits beside it. TranscribePsy EU, which loads
+its own encoder programs, is not probed.
 
 A full fp16 encoder of the 0.6B and 1.1B families does not place on the
 Neural Engine: on an M2 (macOS 27.2.1) the fixed-window Neural Engine export
@@ -848,10 +852,145 @@ on `jfk.wav` (tokens, segments and the streaming result equal to ggml's) and
 ggml encoder alone, with the ggml tokens) run on it in CI, with the real-weights gate and the memory
 schedule.
 
-On the same M2, the exporter's 6-bit bundles of the other 0.6B families place
-every operation on the Neural Engine as well: CTC 0.6B 1264 of 1264, and the
-published Unified 0.6B sidecar 1264 of 1264 (`cpu_and_ane` and `all`). Their
-templates are not in the library yet.
+#### CTC 0.6B and Unified RNN-T 0.6B encoders (6-bit palettized)
+
+The templates `parakeet-ctc-600m-f1501-p6` (CTC 0.6B, English, 80 mel bins)
+and `parakeet-unified-600m-f1501-p6` (Unified RNN-T 0.6B, 128 mel bins) are
+made from the TDT template's exporter arguments, `--n-mel-frames 1501
+--precision fp16 --palettize-bits 6 --palettize-group-size 16`, on each
+family's GGUF:
+
+- the capacity is 15 s (1501 mel frames). As with an exporter bundle of
+  those families (see [Core ML family routing](#core-ml-family-routing)), a
+  longer offline input is split into overlapping 15 s windows, each of which
+  runs on the generated encoder; every window covers the capacity's 187 whole
+  encoder frames (1496 of its 1501 mel frames). The CTC and RNN-T exports take
+  no `mel_valid_mask`, so a shorter input would be zero-padded, which changes
+  some transcripts (see the accuracy below). Under `use = automatic` an input
+  shorter than 1496 mel frames runs on ggml instead, so generating these
+  encoders never changes a short transcript. The rule counts an input's valid
+  frames, the rows before its trailing zero rows plus the one zero frame the
+  engine's preprocessing ends hop-aligned audio with: a mel the caller
+  zero-padded to 1501 rows runs on ggml too, while a 15 s clip (1500 valid of
+  1501) and the last window of a long input (1495 valid of 1496) run on Core
+  ML. Such a call does not wait for the encoder under `wait = call` and does
+  not report `coreml_pending`: it runs on ggml whether or not the encoder is
+  ready, and the encoder is still generated and loaded for later calls. A host
+  that only sends clips under 15 s still pays for the generation and the fit
+  charge (728 MiB for CTC, 729 MiB for Unified) and can set
+  `generate = never`. `use = require` runs a short input on the generated
+  encoder, zero-padded, and so does a CTC push stream with each of its
+  windows (under `use = automatic` push-stream windows run on ggml); a
+  bundle beside the GGUF keeps its padded calls. Unified RNN-T's cache-aware
+  streaming stays on ggml;
+- the weights are written as for the TDT template: 6-bit grouped-channel
+  palettization with the same k-means, and each layer's relative positional
+  projection computed by the recipe. Both graphs x-scale their input and add
+  the linear and convolution biases, so a GGUF without one of those biases
+  gets `no_template`;
+- the match records the traced checkpoint's settings: model type, 24 layers of
+  width 1024, mel bins, x-scaling, biases, the non-causal downsampling and
+  convolution context (`conv_context_size` `None` or `default`, as for the
+  TDT template; a causal one gets `no_template`, since the offline encoder
+  route requires both), and the
+  attention and convolution styles (Unified records the chunked-limited attention and dynamic-chunked
+  convolution its checkpoint streams with; the offline trace runs full
+  context). The CTC template also records the 1025-token vocabulary, so
+  IndicConformer, with the same encoder geometry and 5633 tokens, gets
+  `no_template`;
+- matrices may be f32, f16, bf16, the legacy types (q4_0, q4_1, q5_0, q5_1,
+  q8_0), the K-quants (q2_K to q6_K), the nine IQ types (iq1_s, iq1_m,
+  iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs) or the ternary
+  TQ1_0 and TQ2_0, and no other type (MXFP4 and NVFP4, for example, are
+  not among them); the subsampling and depthwise convolution weights f32, f16
+  or bf16; norms and biases f32.
+
+Generation takes 6 to 9 minutes on an M2 (k-means on four threads, longer
+when other work loads the CPU) before the compile; each bundle takes about
+440 MB in the cache. The default units are `cpu_and_ane`. On an M2 (macOS
+27.2.1) both generated bundles place all 1264 of their operations on the
+Neural Engine under `cpu_and_ane` and `all`, as the exporter's 6-bit bundles
+do.
+
+Accuracy on the M2, q8_0 GGUFs, with each clip zero-padded on the encoder
+(`use = require`; under `use = automatic` these clips run on ggml). The clips
+are the 34 clips of 14 s used for the TDT template (`jfk`, `sample-16k`, `abcba`, `abcdba` and a 60 s English
+recording). The whole files are `diarization-sample-16k` (27 s), the 60 s
+recording, `abcba` (161 s) and `abcdba` (191 s), each transcribed whole with
+the Core ML encoder on 15 s windows against ggml's single pass. Word
+differences:
+
+| Template | Clips: generated vs exporter | Clips: generated vs ggml | Clips: exporter vs ggml | Whole files: generated vs ggml | Whole files: exporter vs ggml | `jfk.wav` vs reference |
+|---|---:|---:|---:|---:|---:|---:|
+| CTC 0.6B | 1 of 976 | 28 of 965 | 28 of 965 | 4 of 948 | 4 of 948 | 0 of 22 |
+| Unified RNN-T 0.6B | 29 of 950 | 45 of 959 | 16 of 959 | 3 of 948 | 3 of 948 | 0 of 22 |
+
+On the whole files the generated encoders give the exporter's bundles' text.
+The one CTC clip word is the last, cut-off word of a clip. The 29 Unified
+words are one clip (`abcba`, 112 to 126 s), on which the generated encoder
+gives no text while the exporter's bundle gives ggml's 29 words; on the other
+33 clips the two bundles' text is identical. Their encoder outputs on that
+clip agree to a cosine similarity of at least 0.999, and the RNN-T greedy
+decode of a zero-padded 14 s window is on a knife-edge for both: shifted by
+160 ms, the clip gives both bundles 17 words (ggml 29), while at shifts of 10,
+20, 40, 80, 320 and 640 ms the generated encoder's text is the exporter's. The
+clips differ from ggml more than the whole files do because a 14 s clip leaves
+about a second of zero padding in the unmasked window, which ggml's encoder of
+the clip alone does not see: cut into 15 s clips, which fill the window, the
+same recordings give the CTC exporter's bundle 3 of 955 words differing from
+ggml (28 of 31 clips identical). `jfk.wav` tiled to 60 s
+(`test-rnnt-coreml-long-form`, eight windows) gives a token similarity to
+ggml's single pass of 1.0 for CTC and 0.937 for Unified, as for the exporter's
+bundles.
+
+The memory envelopes are validated for `cpu_and_ane` on the M2 (macOS
+27.2.1) and the M4 Max CI runner (macOS 26.7.2); other units report
+`unsupported(unvalidated_units)` and keep the encoder on ggml. The table below
+gives the cold overlapped schedule runs (`diarizer-coreml-memory
+--deadline-minutes 30` on the q8_0 GGUF, as for the TDT template) per
+template: three on the M2 and two on the M4 Max. Folded per template (1.25 x
+the largest value over both hosts, rounded up to 8 MiB), they would charge
+232 MiB of preparation for each, and 24 MiB (CTC) or 32 MiB (Unified) of
+load. The templates do not charge that fold: they keep the TDT template's
+288 MiB of preparation and 64 MiB of load as a ceiling, since that encoder
+(the same 24 layers of width 1024, exporter arguments and 6-bit k-means) has
+peaked at 226.2 MiB of preparation and 45.7 MiB of load on the M4 Max CI
+runners, above these templates' runs so far. They keep its compiler reserve
+too (below). As for the TDT template, the resident part is not a
+measurement: by the schema's convention it is the palettized `weight.bin`,
+and the settled footprint did not grow when the encoder became ready.
+
+| Template | Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| CTC 0.6B | M2 | 3 | 177.8 | 15.5 | 2.1 | 0.0 (440) | 478.2 | 167.4 (728) |
+| CTC 0.6B | M4 Max | 2 | 183.5 | 17.8 | 2.2 | 0.0 (440) | 469.5 | 167.3 (728) |
+| Unified RNN-T 0.6B | M2 | 3 | 176.6 | 15.7 | 0.8 | 0.0 (441) | 465.7 | 164.8 (729) |
+| Unified RNN-T 0.6B | M4 Max | 2 | 184.4 | 19.5 | 0.8 | 0.0 (441) | 474.0 | 170.7 (729) |
+
+ANECompilerService already held 668 to 699 MiB on the M2 and 574 to 587 MiB
+on the M4 Max when these runs' loads began (a clean start needs root), so
+their compiler growth understates a cold compile, as the TDT template's
+dirty-start M2 runs did (472 to 741 MiB against 798.2 MiB from a clean
+start). The compiler reserve therefore
+keeps the TDT template's 1000 MiB, which covers that encoder geometry's
+clean-start growth on the M2 (798.2 MiB) and the M4 Max (775.8 MiB), until a
+clean-start run measures these templates.
+
+The CI macOS runner runs both schedules on every change and fails when a
+measurement times 1.25 exceeds a constant. In CI each generated encoder runs
+the long-form token gate on `jfk.wav` tiled to 16 s (two windows, at least
+0.95) and to 60 s (at least 0.95 for CTC, 0.90 for Unified), and
+`test-coreml-short-input-ggml` on `abcba.wav` from 112 to 126 s, the clip the
+padded Unified encoder emptied: the call must run on ggml with ggml's tokens
+while the generated encoder is active, and the CLI's `--stream` and
+`--stream-duplex` lines must report ggml. The same gate checks that the
+span's mel zero-padded by the caller to 1501 rows runs on ggml with ggml's
+tokens on that buffer while a full 15 s span runs on Core ML, that the span
+runs on Core ML under `use = require`, and that while the encoder is still
+being generated the span neither waits for it under `wait = call` nor reports
+`coreml_pending`; for CTC, that a push stream with the default options runs
+every window on Core ML under `use = require` and on ggml under
+`use = automatic`. Both templates run their real-weights gates.
 
 ## Neural Engine fixed-window encoder and TDT decoder sidecars
 
@@ -970,7 +1109,7 @@ TranscribePsy EU keep their existing ownership behavior.
 
 | Family | Contract | Inputs the sidecar does not take |
 |---|---|---|
-| CTC (English, IndicConformer), Unified RNN-T | fixed capacity: shorter inputs are zero-padded to the compiled shape, longer offline inputs are split into overlapping windows | Unified RNN-T cache-aware streaming runs on ggml |
+| CTC (English, IndicConformer), Unified RNN-T | fixed capacity: shorter inputs are zero-padded to the compiled shape, longer offline inputs are split into overlapping windows; an encoder generated from the GGUF runs an input under 1496 of its 1501 mel frames on ggml under `use = automatic` ([details](#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized)) | Unified RNN-T cache-aware streaming runs on ggml; CTC push-stream windows run on ggml under `use = automatic` and zero-padded on Core ML under `use = require` |
 | TDT 0.6B-v3 / 1.1B | fixed capacity: shorter inputs are zero-padded; oversized inputs use ggml to preserve encoder context | standard TDT push streams require at least 30000 ms chunks; small PCM writes remain supported |
 | Full TranscribePsy EU | fixed ANE English/adapted/gate programs for offline encoding; native-context FP32 CPU/GPU programs for streaming and true unwindowed calls | all public transcription modes execute Core ML with the matching sidecar family; iOS precise programs use Core ML CPU; optional decoder batches offline calls only |
 | TDT with a fixed-window Neural Engine encoder (TranscribePsy EU-sub) | fixed window with padding masks: shorter inputs are padded and masked, longer offline inputs are split into overlapping windows with 16 frames of seam context, or into pause-cut independent segments when the TDT decoder sidecar is present | streaming runs on ggml; the decoder sidecar serves only the engine's offline transcribe path |

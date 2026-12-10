@@ -116,6 +116,8 @@ nlohmann::json slot_json(const SlotStatus & s) {
     const bool has_error = s.state == SlotState::failed || s.state == SlotState::retired;
     j["error"] = has_error ? str_or_null(s.error.empty() ? s.reason : s.error) : nlohmann::json(nullptr);
     j["error_class"] = s.error_class == ErrorClass::none ? nlohmann::json(nullptr) : nlohmann::json(to_string(s.error_class));
+    // A no_template stage says why its template refused the GGUF.
+    if (s.state == SlotState::no_template && !s.reason.empty()) j["reason"] = s.reason;
     if (!s.wait.empty()) j["wait"] = s.wait;
     if (s.state == SlotState::deferred_memory) j["deferred_ms"] = s.deferred_ms < 0 ? 0 : s.deferred_ms;
     return j;

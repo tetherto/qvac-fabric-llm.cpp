@@ -733,6 +733,19 @@ EncoderRoute acquire_encoder_route(ParakeetCtcModel & m,
 // model (encoder windows, diarizer passes, AOSC steps), so a cancelled call
 // stops waiting for a sidecar that is still loading.
 void model_set_cancel_flag(ParakeetCtcModel & m, const std::atomic<bool> * cancel);
+// acquire_encoder_route for a call whose whole input is `mel` (`n_mel_frames`
+// rows of n_mels; null acquires as acquire_encoder_route). A short input that
+// a generated CTC or Unified RNN-T encoder leaves on ggml in automatic mode
+// (short_input_skips_encoder_wait) gets the ggml route without waiting and
+// without coreml_pending, whatever the wait mode, and requests the encoder so
+// it is prepared for later calls.
+EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float * mel, int n_mel_frames,
+                                             const std::atomic<bool> * cancel = nullptr);
+// Whether this model's push-stream windows run on Core ML zero-padded on
+// `route` (stream_window_pads): under use = require or on an encoder Core ML
+// owns, for CTC and RNN-T. Engine::stream_start checks the windows with the
+// same contract (model_coreml_check_stream_window).
+bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route);
 // The route only if the sidecar is ready now; requests nothing, never waits
 // (the ggml prewarm pass).
 EncoderRoute encoder_route_if_ready(ParakeetCtcModel & m);
@@ -889,6 +902,11 @@ struct EncoderOutputs {
 using EncoderOutputConsumer = std::function<int(ggml_tensor *, ggml_backend_t)>;
 constexpr int kEncoderOutputHost = 0;
 constexpr int kEncoderOutputConsumed = 1;
+
+// The valid frames of `n_mel_frames` mel rows (`n_mels` wide): everything
+// before the trailing all-zero rows, or every row when all are zero. The mel
+// preprocessor zeroes the frames past the audio's length (signal_mel_frames).
+int valid_mel_frames(const float * mel, int n_mel_frames, int n_mels);
 
 // `route` is required (no default): the unit's acquired route. Pass
 // EncoderRoute::ggml() for paths that always run on ggml (per-stage parity

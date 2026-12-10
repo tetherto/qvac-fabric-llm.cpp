@@ -157,6 +157,7 @@ pcm::PlanInput plan_input(const SidecarRequest & request, const pcm::Resolved & 
     if (request.generated != nullptr) {
         in.template_available = request.generated->available;
         in.template_matched = request.generated->matched;
+        in.template_reason = request.generated->reason;
         in.validated_units = request.generated->memory.validated_units;
     }
     in.units = resolved.units_or(request.stage_default);
@@ -290,12 +291,49 @@ std::vector<std::shared_ptr<pcm::Slot>> CoremlSidecars::slots() const {
 
 // ---- Encoder templates ---------------------------------------------------
 
+namespace {
+
+struct EncoderTemplate {
+    const char * id;
+    const char * model_type;  // the GGUF parakeet.model.type its template.json matches
+    int mel_frames;           // the mel frames its graph is traced at (its `mel` input)
+};
+
+const EncoderTemplate kEncoderTemplates[] = {
+    {"parakeet-eou-120m-f1301", "eou", 1301},          // EOU 120M, the steady-state streaming window
+    {"parakeet-tdt-600m-f1501-p6", "tdt", 1501},       // TDT 0.6B v3 at 15 s, 6-bit palettized weights
+    {"parakeet-ctc-600m-f1501-p6", "ctc", 1501},       // CTC 0.6B (English) at 15 s, 6-bit palettized weights
+    {"parakeet-unified-600m-f1501-p6", "rnnt", 1501},  // Unified RNN-T 0.6B at 15 s, 6-bit palettized weights
+};
+
+}  // namespace
+
 const std::vector<std::string> & encoder_template_ids() {
-    static const std::vector<std::string> ids = {
-        "parakeet-eou-120m-f1301",     // EOU 120M, the steady-state streaming window
-        "parakeet-tdt-600m-f1501-p6",  // TDT 0.6B v3 at 15 s, 6-bit palettized weights
-    };
+    static const std::vector<std::string> ids = [] {
+        std::vector<std::string> out;
+        for (const EncoderTemplate & t : kEncoderTemplates) out.emplace_back(t.id);
+        return out;
+    }();
     return ids;
+}
+
+std::string encoder_template_model_type(const std::string & id) {
+    for (const EncoderTemplate & t : kEncoderTemplates) {
+        if (id == t.id) return t.model_type;
+    }
+    return {};
+}
+
+int encoder_template_mel_frames(const std::string & id) {
+    for (const EncoderTemplate & t : kEncoderTemplates) {
+        if (id == t.id) return t.mel_frames;
+    }
+    return 0;
+}
+
+int generated_encoder_mel_frames(const SidecarRequest & request, pcm::Route route) {
+    if (route != pcm::Route::generate || request.present || request.generated == nullptr) return 0;
+    return encoder_template_mel_frames(request.generated->template_id);
 }
 
 std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSidecars & sidecars,
@@ -303,9 +341,15 @@ std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSide
     return probe_diarizer_templates(sidecars, gguf_path, encoder_template_ids());
 }
 
-const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed) {
+const pcm::generation::Candidate * pick_encoder_template(const std::vector<pcm::generation::Candidate> & probed,
+                                                         const std::string & model_type) {
     for (const pcm::generation::Candidate & c : probed) {
         if (c.available && c.matched) return &c;
+    }
+    if (!model_type.empty()) {
+        for (const pcm::generation::Candidate & c : probed) {
+            if (c.available && encoder_template_model_type(c.template_id) == model_type) return &c;
+        }
     }
     for (const pcm::generation::Candidate & c : probed) {
         if (c.available) return &c;
