@@ -23,6 +23,11 @@ constexpr int hidden_size = 1024;
 constexpr int ffn_channels = 4096;
 constexpr int coreml_channels = 3072;
 constexpr int metal_channels = ffn_channels - coreml_channels;
+// larger encodes keep the normal FFN: their speed with the sidecar is not measured, and a layer's GPU wait lasts all
+// of its chunks
+constexpr int max_chunks = 32;
+// upper bound on waiting for the GPU to reach a layer: a stall fails the encode instead of hanging
+constexpr uint64_t input_wait_ms = 60000;
 std::mutex registry_mutex;
 size_t registered_runtimes = 0;
 
@@ -123,7 +128,7 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
                 require(!layer.started.empty(), "Core ML FFN finish without start");
                 const uint64_t value = layer.started.front();
                 // a GPU wait committed long before its event fires hits the GPU timeout: commit it once the GPU reaches this layer
-                require([state.ready waitUntilSignaledValue:value timeoutMS:60000], "Core ML FFN input wait timed out");
+                require([state.ready waitUntilSignaledValue:value timeoutMS:input_wait_ms], "Core ML FFN input wait timed out");
                 ggml_backend_metal_shared_event(backend, (__bridge void *) state.done, value, true);
                 layer.started.pop_front();
                 return true;
@@ -155,9 +160,12 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
             dispatch_async(state.queue, ^{
                 @autoreleasepool {
                     try {
-                        require([owner->ready waitUntilSignaledValue:value timeoutMS:60000], "Core ML FFN input wait timed out");
+                        require([owner->ready waitUntilSignaledValue:value timeoutMS:input_wait_ms], "Core ML FFN input wait timed out");
                         for (int64_t c = 0; c < chunks; ++c) {
-                            predict(worker->model, inputs[NSUInteger(c)], reinterpret_cast<float *>(output + c * stride), hidden);
+                            // drain each prediction's temporaries before the next chunk
+                            @autoreleasepool {
+                                predict(worker->model, inputs[NSUInteger(c)], reinterpret_cast<float *>(output + c * stride), hidden);
+                            }
                         }
                     } catch (const std::exception & e) { owner->fail(e.what()); }
                     owner->done.signaledValue = value;
@@ -301,7 +309,7 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
     const int64_t n = ggml_nrows(input);
     const int64_t full = n / rows;
     const int64_t chunks = full + (n % rows >= min_tokens ? 1 : 0);
-    if (n < min_tokens) {
+    if (n < min_tokens || chunks > max_chunks) {
         return nullptr;
     }
     input = ggml_reshape_2d(ctx, input, hidden, n);

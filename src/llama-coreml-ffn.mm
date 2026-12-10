@@ -17,6 +17,8 @@
 
 namespace {
 constexpr int rows = 512;
+// upper bound on waiting for the GPU to reach a layer: a stall fails the request instead of hanging
+constexpr uint64_t input_wait_ms = 60000;
 std::mutex registry_mutex;
 size_t registered_contexts = 0;
 
@@ -119,7 +121,7 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
                 require(!layer.started.empty(), "Core ML FFN finish without start");
                 const uint64_t value = layer.started.front();
                 // a GPU wait committed long before its event fires hits the GPU timeout: commit it once the GPU reaches this layer
-                require([state.ready waitUntilSignaledValue:value timeoutMS:60000], "Core ML FFN input wait timed out");
+                require([state.ready waitUntilSignaledValue:value timeoutMS:input_wait_ms], "Core ML FFN input wait timed out");
                 ggml_backend_metal_shared_event(backend, (__bridge void *) state.done, value, true);
                 layer.started.pop_front();
                 return true;
@@ -153,28 +155,31 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
             dispatch_async(state.queue, ^{
                 @autoreleasepool {
                     try {
-                        require([owner->ready waitUntilSignaledValue:value timeoutMS:60000], "Core ML FFN input wait timed out");
+                        require([owner->ready waitUntilSignaledValue:value timeoutMS:input_wait_ms], "Core ML FFN input wait timed out");
                         for (int64_t c = 0; c < chunks; ++c) {
-                            MLDictionaryFeatureProvider * features = inputs[NSUInteger(c)];
-                            float * first = reinterpret_cast<float *>(output + c * stride);
-                            if (owner->packages == 2) {
-                                float * second = reinterpret_cast<float *>(output + package_stride + c * stride);
-                                __block std::string second_error;
-                                dispatch_group_t group = dispatch_group_create();
-                                dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                                    @autoreleasepool {
-                                        try { predict(worker->model[1], features, second, hidden); }
-                                        catch (const std::exception & e) { second_error = e.what(); }
-                                    }
-                                });
-                                std::string first_error;
-                                try { predict(worker->model[0], features, first, hidden); }
-                                catch (const std::exception & e) { first_error = e.what(); }
-                                dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-                                require(first_error.empty(), first_error);
-                                require(second_error.empty(), second_error);
-                            } else {
-                                predict(worker->model[0], features, first, hidden);
+                            // drain each prediction's temporaries before the next chunk
+                            @autoreleasepool {
+                                MLDictionaryFeatureProvider * features = inputs[NSUInteger(c)];
+                                float * first = reinterpret_cast<float *>(output + c * stride);
+                                if (owner->packages == 2) {
+                                    float * second = reinterpret_cast<float *>(output + package_stride + c * stride);
+                                    __block std::string second_error;
+                                    dispatch_group_t group = dispatch_group_create();
+                                    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                                        @autoreleasepool {
+                                            try { predict(worker->model[1], features, second, hidden); }
+                                            catch (const std::exception & e) { second_error = e.what(); }
+                                        }
+                                    });
+                                    std::string first_error;
+                                    try { predict(worker->model[0], features, first, hidden); }
+                                    catch (const std::exception & e) { first_error = e.what(); }
+                                    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+                                    require(first_error.empty(), first_error);
+                                    require(second_error.empty(), second_error);
+                                } else {
+                                    predict(worker->model[0], features, first, hidden);
+                                }
                             }
                         }
                     } catch (const std::exception & e) { owner->fail(e.what()); }
