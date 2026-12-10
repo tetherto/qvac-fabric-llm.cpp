@@ -24402,6 +24402,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 8, 2, 4096, 1280, nb, n_slices));
         }
     }
+    // the GQA tiles of 1-2 query rows over row lists (Metal: kernel_flash_attn_ext_rows_tensor), and a QSA-shaped
+    // list of 2304 cells that pads past the live ones
+    for (int64_t nb : {2, 4, 6}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 3));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2304, 1, 8, GGML_TYPE_F16, 4));
     // lists that cover the whole cache, so that the mask has as many columns as K has rows
     for (int64_t hs : {128, 256}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 2, 4, 1024, 1024, 256, 1));

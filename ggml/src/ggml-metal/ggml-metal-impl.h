@@ -188,6 +188,7 @@
 #define FC_MUL_MM_SK                   3100
 #define FC_HC_POST_NORM                3200
 #define FC_MUL_MM_ID_GRP               3300
+#define FC_FLASH_ATTN_EXT_ROWS_TENSOR  3400
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -729,6 +730,22 @@ typedef struct {
     uint64_t nbg1;
     uint64_t nbg2;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
+
+// GGML_OP_FLASH_ATTN_EXT with kv_rows on the matrix units (kernel_flash_attn_ext_rows_tensor): a threadgroup takes the
+// GQA query heads of one KV head for every query row of a list slice, the M = ne01*gqa fused rows of one tile, and a
+// strided share of the list's steps of C cells; its partials go to kernel_flash_attn_ext_rows_reduce
+#define OP_FLASH_ATTN_EXT_ROWS_TENSOR_C   32
+#define OP_FLASH_ATTN_EXT_ROWS_TENSOR_NSG 4
+
+typedef struct {
+    int32_t  nrows; // output rows, ne01*ne02*ne03
+    int32_t  ne01;  // query rows of a slice
+    int32_t  ne02;  // query heads
+    int32_t  gqa;   // query heads per KV head
+    // the attention gate, as in ggml_metal_kargs_flash_attn_ext_vec_reduce
+    uint64_t nbg1;
+    uint64_t nbg2;
+} ggml_metal_kargs_flash_attn_ext_rows_reduce;
 
 typedef struct {
     int32_t  ne00;
