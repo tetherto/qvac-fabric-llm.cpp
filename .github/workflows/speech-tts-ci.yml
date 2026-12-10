@@ -1246,7 +1246,9 @@ jobs:
       # measured (the prepare, the load and warm-up, the steady state,
       # ANECompilerService's absolute size while loading) fits the template
       # constant that charges it, and the whole run fits the envelope; a failed
-      # probe, or a call that fails or runs on another backend, fails it too.
+      # probe, or a call that fails or runs on another backend, fails it too
+      # (an ANECompilerService query is retried once, and an isolated failed
+      # one is skipped: coreml/test/memory_probe.h).
       # The constants are 1.25 x the largest value of every run on every
       # validated host, so a run that sets a new maximum fails until they are
       # recomputed (docs/supertonic.md). Each run also prints the service's

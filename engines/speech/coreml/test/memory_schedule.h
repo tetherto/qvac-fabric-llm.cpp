@@ -50,8 +50,11 @@ namespace qvac_coreml_memory {
 //               see qvac_coreml_memory::ane_compiler_growth) and labels that
 //               baseline clean, dirty or unknown (no sample before the load).
 // A run whose probes failed (no baseline, failed footprint samples, or on the
-// Neural Engine no successful ANECompilerService query while loading) fails
-// instead of counting the missing readings as 0 (probe_failures).
+// Neural Engine no successful ANECompilerService query while loading, or
+// compiler queries that failed twice in a row or in more than one query in
+// ten, each after a retry) fails instead of counting the missing readings as
+// 0 (probe_failures). An isolated failed compiler query is skipped, like one
+// that crossed the load's start or end (ane_compiler_query_failure).
 // generate, compile, load and warm are also reported on their own, each over
 // the footprint just before that state began.
 // `digest` is charged with the generation (one prepare charge) but is not
@@ -193,7 +196,8 @@ inline schedule_call classify_call(bool ok, const std::string & backend, const s
 }
 
 // What the probes failed to measure: the baseline, footprint samples, or (on
-// the Neural Engine) ANECompilerService while loading. A run with any of them
+// the Neural Engine) ANECompilerService while loading, or for longer than an
+// isolated failed query (ane_compiler_query_failure). A run with any of them
 // fails instead of counting the missing readings as 0.
 inline std::vector<std::string> probe_failures(bool base_ok, size_t footprint_failures, bool ane_units,
                                                const AneGrowth & ane) {
@@ -203,8 +207,8 @@ inline std::vector<std::string> probe_failures(bool base_ok, size_t footprint_fa
     if (ane_units && !ane_compiler_measured(ane)) {
         out.push_back("no successful ANECompilerService query while loading or warming");
     }
-    if (ane_units && ane.failed_samples > 0) {
-        out.push_back(std::to_string(ane.failed_samples) + " ANECompilerService query(ies) failed");
+    if (ane_units) {
+        if (std::optional<std::string> lost = ane_compiler_query_failure(ane)) out.push_back(*lost);
     }
     return out;
 }
