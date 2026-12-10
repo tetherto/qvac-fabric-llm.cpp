@@ -23023,6 +23023,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh_kv, {24 / nh_kv, 1}, 1024, 35, true, true, 0, 0, GGML_PREC_F32,
             GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0, 0, 24));
     }
+    // With 320 KiB of VTCM and four HVX workers, only the non-pipelined HMX layout fits.
+    test_cases.emplace_back(new test_flash_attn_ext(192, 192, 8, {3, 1}, 1024, 35, true, false, 0, 0, GGML_PREC_F32,
+        GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0, 0, 24));
 
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

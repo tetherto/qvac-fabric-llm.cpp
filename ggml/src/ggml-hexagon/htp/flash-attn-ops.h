@@ -327,25 +327,15 @@ static inline bool hmx_fa_runs_threaded(size_t kv_blocks, size_t q_rows, size_t 
     return n_hvx >= 2 && (kv_blocks >= FA_MIN_KV_BLOCKS || q_rows >= FA_MIN_THREADED_Q_ROWS);
 }
 
-// Cost-based (Br, Bc) search for flash attention with pipeline constraint.
-static inline int hmx_fa_find_chunk_size(size_t * Br_out,
-                                         size_t * Bc_out,
-                                         size_t   gqa_factor,
-                                         size_t   DK,
-                                         size_t   DV,
-                                         size_t   qo_len,
-                                         size_t   kv_len,
-                                         size_t   vtcm_budget,
-                                         size_t   n_hvx,
-                                         bool     is_q_fp32,
-                                         bool     has_sinks,
-                                         size_t   n_heads,
-                                         size_t   q_split,
-                                         bool     mask_per_head) {
+// Cost-based (Br, Bc) search for a given HMX layout.
+static inline int hmx_fa_find_chunk_size_for_layout(size_t * Br_out, size_t * Bc_out,
+                                                    size_t gqa_factor, size_t DK, size_t DV,
+                                                    size_t qo_len, size_t kv_len, size_t vtcm_budget, size_t n_hvx,
+                                                    bool pipeline, bool is_q_fp32, bool has_sinks,
+                                                    size_t n_heads, size_t q_split, bool mask_per_head) {
     const size_t T       = HMX_FP16_TILE_N_ROWS;  // 32
     const size_t br_unit = hmx_ceil_div(T, gqa_factor);
     const size_t bc_unit = HMX_FP16_TILE_N_COLS * 2;  // 64
-    const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
     // The DSP reserves one scratch entry for each KV block.
     const size_t Bc_min = hex_smax(bc_unit, hex_align_up(hmx_ceil_div(kv_len, FA_MAX_KV_BLOCKS), bc_unit));
 
@@ -353,9 +343,8 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
 
     // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
-    // Only relax when kv_len is too short to form enough blocks.
-    size_t Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
-                                         (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
+    size_t Bc_limit = pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
+                                 hex_smax(bc_unit, hex_align_down(kv_len, bc_unit));
     // For small-Q SWA-sized KV caches (qo_len <= 16, kv_len <= 2048), cap Bc at 256 for block-skipping granularity
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;
@@ -373,12 +362,12 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
 
     for (size_t Br = Br_max; Br >= br_unit; Br -= br_unit) {
         for (size_t Bc = Bc_limit; Bc >= Bc_min; Bc -= bc_unit) {
-            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_hvx, can_pipeline, is_q_fp32, has_sinks, n_heads, mask_per_head);
+            const size_t kv_blocks = hmx_ceil_div(kv_len, Bc);
+            const size_t actual_hvx = hmx_fa_runs_threaded(kv_blocks, gqa_factor * qo_len, n_hvx) ? n_hvx : 1;
+            const size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, actual_hvx, pipeline, is_q_fp32, has_sinks, n_heads, mask_per_head);
             if (vtcm_needed <= vtcm_budget) {
                 // This Bc fits for this Br!
                 const size_t q_blocks       = (qo_len + Br - 1) / Br;
-                const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_hvx     = hmx_fa_runs_threaded(kv_blocks, gqa_factor * qo_len, n_hvx) ? n_hvx : 1;
                 const size_t n_rows_g       = Br * gqa_factor;
                 const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
                 const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;
@@ -413,6 +402,24 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     *Br_out = best_Br;
     *Bc_out = best_Bc;
     return 0;
+}
+
+static inline int hmx_fa_find_chunk_size(size_t * Br_out, size_t * Bc_out, bool * pipeline_out,
+                                         size_t gqa_factor, size_t DK, size_t DV,
+                                         size_t qo_len, size_t kv_len, size_t vtcm_budget, size_t n_hvx,
+                                         bool is_q_fp32, bool has_sinks, size_t n_heads, size_t q_split, bool mask_per_head) {
+    const bool can_pipeline = kv_len >= FA_MIN_KV_BLOCKS * HMX_FP16_TILE_N_COLS * 2 && n_hvx >= 2;
+    if (can_pipeline && hmx_fa_find_chunk_size_for_layout(Br_out, Bc_out, gqa_factor, DK, DV, qo_len, kv_len,
+                                                          vtcm_budget, n_hvx, true, is_q_fp32, has_sinks,
+                                                          n_heads, q_split, mask_per_head) == 0) {
+        *pipeline_out = true;
+        return 0;
+    }
+
+    *pipeline_out = false;
+    return hmx_fa_find_chunk_size_for_layout(Br_out, Bc_out, gqa_factor, DK, DV, qo_len, kv_len,
+                                             vtcm_budget, n_hvx, false, is_q_fp32, has_sinks,
+                                             n_heads, q_split, mask_per_head);
 }
 
 #ifdef __cplusplus

@@ -122,7 +122,7 @@ struct hmx_fa_context {
     const struct htp_tensor *      sinks;  // attention sinks (src[4]), NULL if absent
     const struct htp_tensor *      k;
     const struct htp_tensor *      v;
-    bool         pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2
+    bool         pipeline;  // use the double-buffered HMX layout
     uint32_t     n_hvx;
 
     // Op parameters
