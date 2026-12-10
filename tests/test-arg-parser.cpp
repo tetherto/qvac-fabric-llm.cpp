@@ -2,9 +2,13 @@
 #include "common.h"
 #include "download.h"
 #include "llama.h"
+#include "preset.h"
 #include "speculative.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <limits>
 #include <string>
 #include <vector>
@@ -457,6 +461,61 @@ static void test(void) {
             assert(cache_params.moe_cache_auto == automatic);
             assert(cache_params.moe_cache_auto_explicit == automatic);
             assert(cache_params.moe_cache_size == (std::string(value) == "128" ? 128 * 1024 * 1024 : 0));
+        }
+    }
+
+    {
+        printf("test-arg-parser: test negated keys in presets\n\n");
+        // a unique name, so concurrent runs on one host do not share the file
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("test-arg-parser-preset-" + std::to_string(std::random_device{}()) + ".ini");
+        // removes the file on every exit, including an exception that main() catches
+        struct remove_on_exit {
+            std::filesystem::path file;
+            ~remove_on_exit() { std::error_code ec; std::filesystem::remove(file, ec); }
+        } cleanup{path};
+        auto write_ini = [&](const std::string & contents) {
+            std::ofstream ini(path);
+            ini << contents;
+        };
+        write_ini("[neg-arg]\nno-kv-offload = true\n"
+                  "[neg-arg-false]\nno-kv-offload = false\n"
+                  "[neg-env]\nLLAMA_ARG_NO_KV_OFFLOAD = true\n"
+                  "[neg-env-false]\nLLAMA_ARG_NO_KV_OFFLOAD = false\n"
+                  "[pos-env]\nLLAMA_ARG_KV_OFFLOAD = false\n");
+        common_preset_context ctx(LLAMA_EXAMPLE_COMMON);
+        common_preset global;
+        const common_presets presets = ctx.load_from_ini(path, global);
+
+        auto kv_offload = [&](const char * name) {
+            common_params preset_params;
+            presets.at(name).apply_to_params(preset_params);
+            return !preset_params.no_kv_offload;
+        };
+        assert(kv_offload("neg-arg")       == false);
+        assert(kv_offload("neg-arg-false") == true);
+        assert(kv_offload("neg-env")       == false);
+        assert(kv_offload("neg-env-false") == true);
+        assert(kv_offload("pos-env")       == false);
+        // router mode starts child servers from to_args(); it also shows the *-false keys are applied,
+        // since KV offload is on by default
+        assert(presets.at("neg-env").to_args("")       == std::vector<std::string>{"--no-kv-offload"});
+        assert(presets.at("neg-arg-false").to_args("") == std::vector<std::string>{"--kv-offload"});
+        assert(presets.at("neg-env-false").to_args("") == std::vector<std::string>{"--kv-offload"});
+
+        // a negated key with a value that is neither true nor false is rejected
+        for (const char * line : {"no-kv-offload = yes", "no-kv-offload = False", "LLAMA_ARG_NO_KV_OFFLOAD = no"}) {
+            write_ini(std::string("[bad]\n") + line + "\n");
+            bool rejected = false;
+            try {
+                common_preset bad_global;
+                ctx.load_from_ini(path, bad_global);
+            } catch (const std::runtime_error & e) {
+                const std::string msg = e.what();
+                rejected = msg.find("invalid boolean value") != std::string::npos &&
+                           msg.find("in preset 'bad'") != std::string::npos;
+            }
+            assert(rejected);
         }
     }
 
