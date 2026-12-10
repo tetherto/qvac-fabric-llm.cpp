@@ -13958,6 +13958,78 @@ static void init_routed_weights(ggml_tensor * w, bool diagonal, Sample sample) {
     }
 }
 
+// Q6_K expert mat-vec on the small-K pipeline: routes spread over a bank of at least 2 * n * used experts
+struct test_small_k_matvec : test_case {
+    const ggml_type type = GGML_TYPE_Q6_K;
+    const int m, n, k, used, experts;
+    ggml_tensor * w, * b, * ids;
+    std::vector<int32_t> routes;
+    int cursor = 0;
+
+    test_small_k_matvec(int m, int n, int k, int experts, int used = 8) : m(m), n(n), k(k), used(used), experts(experts) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID"; }
+    std::string vars() override { return "small_k=1," + VARS_TO_STR6(type, m, n, k, used, experts); }
+    double max_nmse_err() override { return 5e-4; } // CPU quantizes B to Q8_K.
+    uint64_t op_flops(ggml_tensor *) override { return 2ULL * m * n * k * used; }
+    bool skip_backend(ggml_backend_t bkend) override {
+        auto dev = ggml_backend_get_device(bkend);
+        return ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+               strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") != 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w = ggml_new_tensor_3d(ctx, type, k, m, experts);
+        b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, used, n);
+        ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, n);
+        return ggml_mul_mat_id(ctx, w, b, ids);
+    }
+
+    void set_routes() {
+        for (int i = 0; i < n * used; ++i) {
+            routes[i] = (37 * (cursor + i) + i / used) % experts;
+        }
+        ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+    }
+    void reinit_perf_iter(ggml_context *) override {
+        // The bank streams new weights between iterations
+        cursor = (cursor + n * used) % experts;
+        set_routes();
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        routes.resize(n * used);
+        set_routes();
+        std::minstd_rand rng(391);
+        const auto sample = [&]() { return (int(rng() & 65535) - 32768) / 32768.f; };
+        init_routed_weights(w, false, sample);
+        std::vector<float> v(ggml_nelements(b));
+        std::generate(v.begin(), v.end(), sample);
+        ggml_backend_tensor_set(b, v.data(), 0, ggml_nbytes(b));
+        if (mode == MODE_TEST) {
+            for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->op != GGML_OP_NONE && !ggml_is_view_op(t->op)) {
+                    ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
+                }
+            }
+            for (auto * s : sentinels) { ggml_backend_tensor_memset(s, 0x3c, 0, ggml_nbytes(s)); }
+        }
+    }
+};
+
+// Banks at the largest token counts the small-K route takes (tokens * used * 2 <= experts), and 8 experts, which keep the old route
+static void add_small_k_matvec_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    using test = test_small_k_matvec;
+    struct bank { int experts, used, max_tokens; };
+    for (int k : {256, 512, 768}) {
+        for (const bank & b : {bank{256, 8, 16}, bank{256, 4, 16}, bank{160, 8, 10}, bank{96, 8, 6}, bank{8, 8, 2}}) {
+            for (int n = 1; n <= b.max_tokens; ++n) {
+                cases.emplace_back(new test(perf ? 2048 : 17, n, k, b.experts, b.used));
+            }
+        }
+    }
+}
+
 // Split routed gate/up -> SwiGLU -> routed down. The CPU reference checks the graph, then Vulkan
 // replays the same inputs with the pair switch flipped and compares every output bit.
 struct test_mmid_routed_pair : public test_case {
@@ -24472,6 +24544,7 @@ static test_mul_mat_id_fusion * with_vec_scale_check(test_mul_mat_id_fusion * tc
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_mmid_routed_pair_cases(test_cases, false);
+    add_small_k_matvec_cases(test_cases, false);
     {
         using test = test_moe_gate_add;
         for (int tokens : {1, 3, 8, 16, 17}) { // decode, verify and the device's mat-vec boundary
@@ -29824,6 +29897,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_mmid_routed_pair_cases(test_cases, true);
+    add_small_k_matvec_cases(test_cases, true);
     add_single_query_softmax_tests(test_cases, true);
     add_qsa_prefill_tests(test_cases, true);
     // the Qwen4 QSA indexer selection around the radix-select width threshold

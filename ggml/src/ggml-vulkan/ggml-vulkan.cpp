@@ -2612,6 +2612,28 @@ static bool ggml_vk_is_radv_rdna3(const vk_device & device) {
            device->architecture == vk_device_architecture::AMD_RDNA3;
 }
 
+static constexpr uint32_t kquant_block_lanes = 16;
+static constexpr uint32_t kquant_block_elements = 256;
+// Q6_K expert mat-vecs lose past this many pair reads per expert (tokens * used / experts)
+static constexpr uint64_t small_k_max_reuse_num = 1;
+static constexpr uint64_t small_k_max_reuse_den = 2;
+
+static bool ggml_vk_small_k_id_selected(ggml_type type, uint64_t tokens, uint64_t used, uint64_t experts) {
+    return type == GGML_TYPE_Q6_K && experts != 0 && tokens * used * small_k_max_reuse_den <= experts * small_k_max_reuse_num;
+}
+
+static void ggml_vk_select_small_k_matvec(const vk_device & device, ggml_type type, uint64_t k, uint64_t tokens, uint64_t used, uint64_t experts, vk_pipeline & pipe) {
+    const uint64_t blocks = k / kquant_block_elements;
+    if (!ggml_vk_small_k_id_selected(type, tokens, used, experts) || blocks == 0 || blocks > device->small_k_matvec.size()) {
+        return;
+    }
+    const auto & variants = device->small_k_matvec[blocks - 1];
+    const auto it = variants.find(pipe.get());
+    if (it != variants.end()) {
+        pipe = it->second;
+    }
+}
+
 // RDNA4 without VK_EXT_shader_float8 is classified as RDNA3; the device name tells GFX11 apart.
 static bool ggml_vk_submit_ramp_device(const vk_device & device) {
     return ggml_vk_is_radv_rdna3(device);
@@ -5441,6 +5463,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
 
+    for (uint32_t blocks = 1; blocks <= device->small_k_matvec.size(); ++blocks) {
+        auto & variants = device->small_k_matvec[blocks - 1];
+        const uint32_t groups = subgroup_size / kquant_block_lanes;
+        const uint32_t rows = groups / std::gcd(groups, blocks);
+        const auto create = [&](const vk_pipeline & base, uint32_t cols, const char * name, size_t len, const void * data) {
+            vk_pipeline & pipe = requested ? variants.at(base.get()) : variants[base.get()];
+            ggml_vk_create_pipeline(device, pipe, name, len, data, "main", base->parameter_count, base->push_constant_size,
+                                    {rows, 1, 1}, {subgroup_size, rows, cols, blocks}, 1, true, true, subgroup_size);
+        };
+        constexpr auto w = DMMV_WG_SIZE_SUBGROUP;
+        create(device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q6_K], 1, "mul_mat_vec_id_q6_k_f32_f32_small_k",
+               mul_mat_vec_id_q6_k_f32_f32_small_k_len, mul_mat_vec_id_q6_k_f32_f32_small_k_data);
+    }
+
 #if !defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     GGML_UNUSED(rm_stdq_int);
     GGML_UNUSED(rm_kq_int);
@@ -7888,6 +7924,11 @@ vk_device ggml_vk_get_device(size_t idx) {
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
 
+        if (ggml_vk_is_radv_gfx11(device) && device->subgroup_arithmetic && device->subgroup_shuffle &&
+            device->subgroup_size_control && device->subgroup_require_full_support &&
+            (device->subgroup_size == 32 || device->subgroup_size == 64) && !getenv("GGML_VK_DISABLE_SMALL_K_MATVEC")) {
+            device->small_k_matvec.resize(device->subgroup_size / kquant_block_lanes - 1);
+        }
         ggml_vk_load_shaders_big_stack(device);
 
         // Prefer a dedicated transfer queue on AMD dGPUs (non-GCN) when graphics queue use is disabled.
@@ -13420,6 +13461,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool qx_needs_dequant = x_non_contig;
     const bool qy_needs_dequant = !quantize_y && ((src1->type != GGML_TYPE_F16 && !f16_f32_kernel) || y_non_contig);
 
+    ggml_vk_select_small_k_matvec(ctx->device, src0->type, ne00, nei1, nei0, src0->ne[2], dmmv);
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         dmmv = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv);
     }
@@ -32245,6 +32287,10 @@ GGML_BACKEND_DL_IMPL(ggml_backend_vk_reg)
 
 bool ggml_vk_test_hc_gemm_shape(const ggml_tensor * mm) {
     return ggml_vk_hc_gemm_shape(mm);
+}
+
+bool ggml_vk_test_small_k_id_selected(ggml_type type, uint64_t tokens, uint64_t used, uint64_t experts) {
+    return ggml_vk_small_k_id_selected(type, tokens, used, experts);
 }
 
 const ggml_tensor * ggml_vk_test_hc_producer_down(const ggml_cgraph * graph, int mul_idx) {

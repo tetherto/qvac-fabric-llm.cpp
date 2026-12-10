@@ -46,6 +46,8 @@ GGML_BACKEND_API bool ggml_vk_test_indexer_fast_shape(const ggml_tensor * node);
 GGML_BACKEND_API bool ggml_vk_test_select_mask(const ggml_cgraph * graph, int i, bool * profitable);
 // Production HC GEMM geometry/precision gate; independent of a device, allocation addresses and the env switch.
 GGML_BACKEND_API bool ggml_vk_test_hc_gemm_shape(const ggml_tensor * mm);
+// Whether a MUL_MAT_ID of this expert type and shape reads its K-quant weights through the small-K pipeline.
+GGML_BACKEND_API bool ggml_vk_test_small_k_id_selected(ggml_type type, uint64_t tokens, uint64_t used, uint64_t experts);
 // Return the HC GEMM down fed by the grouped RMS/gamma MUL, or null if the producer cannot side-pack.
 GGML_BACKEND_API const ggml_tensor * ggml_vk_test_hc_producer_down(const ggml_cgraph * graph, int mul_idx);
 // Run the scheduler/allocator and planner on metadata only. Leaves the graph in Vulkan order;

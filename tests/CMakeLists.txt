@@ -766,6 +766,10 @@ if (GGML_VULKAN AND GGML_VULKAN_TEST_HOOKS)
         endif()
     endfunction()
 
+    llama_build(test-vk-small-k-select.cpp LINK ggml-base)
+    llama_link_vk_test_device(test-vk-small-k-select)
+    llama_test(test-vk-small-k-select ARGS $<TARGET_FILE:ggml-vulkan>)
+
     llama_build(test-vk-cover-check.cpp LINK ggml-base)
     llama_link_vk_test_device(test-vk-cover-check)
     llama_test(test-vk-cover-check ARGS $<TARGET_FILE:ggml-vulkan>)
