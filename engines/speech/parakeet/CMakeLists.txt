@@ -655,7 +655,7 @@ if (PARAKEET_BUILD_TESTS)
             QVAC_COREML_TOY_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../coreml/test/toy-templates"
             PARAKEET_COREML_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates")
         target_include_directories(test-parakeet-coreml-route PRIVATE
-            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include)
+            src include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/include ${CMAKE_CURRENT_SOURCE_DIR}/../coreml/third_party)
         target_compile_features(test-parakeet-coreml-route PRIVATE cxx_std_17)
         target_link_libraries(test-parakeet-coreml-route PRIVATE qvac-coreml-test-runtime)
         parakeet_apply_ccache(test-parakeet-coreml-route)
@@ -2677,7 +2677,14 @@ if (PARAKEET_BUILD_TESTS)
         # 0.95 as for the published Unified sidecar); the short-input gate then
         # transcribes abcba.wav from 112 to 126 s, where the padded Unified
         # encoder returned an empty transcript, and checks the call ran on
-        # ggml with ggml's tokens; the 60 s gate tiles jfk.wav to 60 s, every
+        # ggml with ggml's tokens and that the CLI's stream lines report ggml;
+        # its other modes check that use = require runs the same span on Core
+        # ML, that the span's mel padded by the caller to 1501 rows runs on
+        # ggml (a full 15 s span on Core ML), and that while the encoder is
+        # still being generated (a cache of its own) the span neither waits
+        # for it nor reports coreml_pending. For CTC, a push stream with the
+        # default options runs every window on Core ML under use = require and
+        # on ggml under automatic. The 60 s gate tiles jfk.wav to 60 s, every
         # window on Core ML. A skip fails each gate: the encoder must have been
         # generated and active. On the M2, CTC measures 1.0 at 60 s (floor
         # 0.95); Unified 0.981 at 16 s and 0.937 at 60 s (floor 0.90), as the
@@ -2716,6 +2723,20 @@ if (PARAKEET_BUILD_TESTS)
                     LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
                     DEPENDS ${_qvp_gen_first}
                     ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
+                set(_qvp_gen_short_modes require padded-mel pending)
+                if (_qvp_gen_family STREQUAL "ctc")
+                    list(APPEND _qvp_gen_short_modes push-stream)
+                endif()
+                foreach (_qvp_gen_mode IN LISTS _qvp_gen_short_modes)
+                    set(_qvp_gen_mode_test test-parakeet-coreml-short-input-${_qvp_gen_mode}-generated-${_qvp_gen_family})
+                    add_test(NAME ${_qvp_gen_mode_test}
+                        COMMAND test-coreml-short-input-ggml "${_qvp_gen_family_gguf}"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/test/samples/abcba.wav" 112 14 ${_qvp_gen_mode})
+                    set_tests_properties(${_qvp_gen_mode_test} PROPERTIES
+                        LABELS "fixture;coreml;coreml-generated" TIMEOUT 2400 FAIL_REGULAR_EXPRESSION "SKIP: "
+                        DEPENDS ${_qvp_gen_first}
+                        ENVIRONMENT "QVAC_COREML_CACHE_DIR=${_qvp_gen_family_cache}")
+                endforeach()
                 add_test(NAME test-parakeet-coreml-long-form-generated-${_qvp_gen_family}
                     COMMAND test-rnnt-coreml-long-form "${_qvp_gen_family_gguf}" "${_qvp_jfk_wav}"
                             1501 60 ${_qvp_gen_60s_floor} windowed-coreml)

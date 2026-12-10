@@ -82,6 +82,10 @@
 //                         (a generated CTC or Unified RNN-T encoder runs it
 //                         on ggml in automatic mode); every long-form window
 //                         fills it; a masked or flexible encoder never is
+//   template-diagnostic   a CTC GGUF whose vocabulary is IndicConformer's
+//                         (5633, not 1025) gets the CTC template's reason, and
+//                         that metadata key reaches the status JSON and the
+//                         error of a use = require acquisition
 //   eou-full-window       a stream window whose last mel frame is zero is a
 //                         full Core ML call only for an EOU model with
 //                         causal downsampling whose valid prefix gives the
@@ -112,6 +116,7 @@
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "ggml.h"
 #include "gguf.h"
+#include "nlohmann/json.hpp"
 #endif
 
 #include <algorithm>
@@ -1741,6 +1746,94 @@ void case_offline_encoder_templates() {
     }
 }
 
+// A GGUF of the CTC model type whose vocabulary the CTC template does not
+// accept (IndicConformer's 5633 tokens, not 1025): its no_template reason
+// names that metadata key in the status JSON and in a strict acquisition's
+// error, the two diagnostics a caller sees.
+void case_template_diagnostic() {
+    const fs::path dir = make_temp_dir("template-diagnostic");
+    const std::string id = "parakeet-ctc-600m-f1501-p6";
+    const std::string key = "parakeet.ctc.vocab_size";
+    std::ifstream manifest_in(std::string(PARAKEET_COREML_TEMPLATES) + "/" + id + "/reference-gguf.json");
+    const nlohmann::json manifest = nlohmann::json::parse(manifest_in, nullptr, false);
+    CHECK(manifest.is_object() && manifest.contains("metadata"), "the CTC template's reference GGUF manifest");
+    if (!manifest.is_object() || !manifest.contains("metadata")) return;
+
+    // The reference GGUF's scalar metadata (what the match reads) with the
+    // vocabulary changed; no tensors, as the match refuses on metadata first.
+    const fs::path twin = dir / "indic-vocab.gguf";
+    {
+        gguf_context * g = gguf_init_empty();
+        bool vocab_set = false;
+        for (const auto & e : manifest["metadata"]) {
+            const std::string k = e["key"].get<std::string>();
+            const char * kc = k.c_str();
+            switch (e["gguf_type"].get<int>()) {
+                case GGUF_TYPE_UINT32:
+                    gguf_set_val_u32(g, kc, k == key ? 5633u : e["value"].get<uint32_t>());
+                    vocab_set = vocab_set || k == key;
+                    break;
+                case GGUF_TYPE_INT32: gguf_set_val_i32(g, kc, e["value"].get<int32_t>()); break;
+                case GGUF_TYPE_FLOAT32: gguf_set_val_f32(g, kc, e["value"].get<float>()); break;
+                case GGUF_TYPE_BOOL: gguf_set_val_bool(g, kc, e["value"].get<bool>()); break;
+                case GGUF_TYPE_STRING: gguf_set_val_str(g, kc, e["value"].get<std::string>().c_str()); break;
+                default: break;  // arrays: the tokenizer, which the match does not read
+            }
+        }
+        CHECK(vocab_set, "the reference records the CTC vocabulary as a uint32");
+        gguf_write_to_file(g, twin.c_str(), false);
+        gguf_free(g);
+    }
+
+    ::setenv("QVAC_COREML_TEMPLATE_DIR", PARAKEET_COREML_TEMPLATES, 1);
+    pcm::Config cfg = fast_config();
+    cfg.platform = pcm::Platform::macos;
+    cfg.os = pcm::OsVersion{15, 7, 0};
+    auto m = pcm::Manager::create(cfg);
+    CoremlOptions opts;
+    opts.cache_dir = (dir / "cache").string();
+    const std::string bundle = (dir / "indic-vocab-encoder.mlmodelc").string();  // absent
+
+    CoremlSidecars sidecars(opts, m);
+    const std::vector<pcm::generation::Candidate> probed = probe_encoder_templates(sidecars, twin.string());
+    const pcm::generation::Candidate * picked = pick_encoder_template(probed, "ctc");
+    CHECK(picked != nullptr && picked->template_id == id && picked->available && !picked->matched,
+          "the CTC template is picked and does not match");
+    if (picked == nullptr || picked->matched) {
+        ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
+        return;
+    }
+    std::printf("       template-diagnostic: probe reason: %s\n", picked->reason.c_str());
+    CHECK(picked->reason.find(key) != std::string::npos, "the probe names the vocabulary key");
+    const SidecarRequest request =
+        encoder_request("encoder", bundle, false, false, true, &generated_load, picked, pcm::SourceStat{});
+    const pcm::Plan plan = sidecars.plan(request);
+    CHECK(plan.none_state == pcm::SlotState::no_template && plan.reason.find(key) != std::string::npos,
+          "the plan's no_template reason names the vocabulary key");
+    auto slot = sidecars.add(request);
+    CHECK(slot->status().reason.find(key) != std::string::npos, "the slot keeps that reason");
+    const std::string status = sidecars.status_json();
+    std::printf("       template-diagnostic: status: %.400s\n", status.c_str());
+    CHECK(status.find("\"state\":\"no_template\"") != std::string::npos && status.find(key) != std::string::npos,
+          "the status JSON reports no_template and names the vocabulary key");
+
+    CoremlOptions strict = opts;
+    strict.use = CoremlOptions::Use::require;
+    CoremlSidecars strict_sidecars(strict, m);
+    auto strict_slot = strict_sidecars.add(request);
+    std::string error;
+    try {
+        (void) strict_slot->acquire(pcm::Demand::now);
+    } catch (const pcm::CoremlError & e) {
+        error = e.what();
+    }
+    std::printf("       template-diagnostic: require: %s\n", error.c_str());
+    CHECK(error.find("no_template") != std::string::npos && error.find(key) != std::string::npos,
+          "use = require: the acquisition's error names the vocabulary key");
+    ::unsetenv("QVAC_COREML_TEMPLATE_DIR");
+    fs::remove_all(dir);
+}
+
 // An unmasked fixed-capacity encoder is under-filled by an input that leaves
 // a whole encoder frame of its capacity as padding. The long-form plan's
 // windows (whole encoder frames of the capacity) fill it; a masked encoder, a
@@ -2231,6 +2324,7 @@ int main() {
     case_generated_encoder();
     case_eou_window();
     case_offline_encoder_templates();
+    case_template_diagnostic();
     case_diarizer_capacities();
     case_diarizer_loaded_source();
 #endif

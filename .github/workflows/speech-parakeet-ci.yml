@@ -499,13 +499,15 @@ jobs:
       # with the ggml tokens. The generated CTC 0.6B and Unified RNN-T 0.6B
       # encoders: a 16 s input on two 15 s Core ML windows with tokens close to
       # ggml's single pass; a 14 s span of abcba.wav (the padded Unified
-      # encoder emptied its transcript) that runs on ggml with ggml's tokens;
-      # a 60 s input whose every 15 s window runs on Core ML with tokens
-      # close to ggml's. Each test fails (never skips) unless every
-      # sidecar was generated. The fit tests check the generated charge is the
-      # same with an empty and a full cache and with fresh and stale hints, the
-      # memory-degrade near the budget, and the status of compute units the
-      # templates were not validated for.
+      # encoder emptied its transcript) that runs on ggml with ggml's tokens,
+      # also when its mel is padded by the caller and while the encoder is
+      # still being generated, and on Core ML under use = require (for CTC,
+      # a push stream too); a 60 s input whose every 15 s window runs on
+      # Core ML with tokens close to ggml's. Each test fails (never skips)
+      # unless every sidecar was generated. The fit tests check the generated
+      # charge is the same with an empty and a full cache and with fresh and
+      # stale hints, the memory-degrade near the budget, and the status of
+      # compute units the templates were not validated for.
       - name: Test (generated diarizers on the device, no skips)
         run: |
           ctest --test-dir build-coreml -L coreml-generated --no-tests=error \
@@ -526,10 +528,17 @@ jobs:
             --require test-parakeet-coreml-long-form-gate-generated-tdt \
             --require test-parakeet-coreml-long-form-generated-ctc-16s \
             --require test-parakeet-coreml-short-input-generated-ctc \
+            --require test-parakeet-coreml-short-input-require-generated-ctc \
+            --require test-parakeet-coreml-short-input-padded-mel-generated-ctc \
+            --require test-parakeet-coreml-short-input-pending-generated-ctc \
+            --require test-parakeet-coreml-short-input-push-stream-generated-ctc \
             --require test-parakeet-coreml-long-form-generated-ctc \
             --require test-fit-coreml-generated-ctc-encoder \
             --require test-parakeet-coreml-long-form-generated-unified-16s \
             --require test-parakeet-coreml-short-input-generated-unified \
+            --require test-parakeet-coreml-short-input-require-generated-unified \
+            --require test-parakeet-coreml-short-input-padded-mel-generated-unified \
+            --require test-parakeet-coreml-short-input-pending-generated-unified \
             --require test-parakeet-coreml-long-form-generated-unified
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on
