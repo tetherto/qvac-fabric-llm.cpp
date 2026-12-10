@@ -458,6 +458,11 @@ static void test(void) {
         // a unique name, so concurrent runs on one host do not share the file
         const auto path = std::filesystem::temp_directory_path() /
                           ("test-arg-parser-preset-" + std::to_string(std::random_device{}()) + ".ini");
+        // removes the file on every exit, including an exception that main() catches
+        struct remove_on_exit {
+            std::filesystem::path file;
+            ~remove_on_exit() { std::error_code ec; std::filesystem::remove(file, ec); }
+        } cleanup{path};
         {
             std::ofstream ini(path);
             ini << "[neg-arg]\nno-kv-offload = true\n"
@@ -471,8 +476,6 @@ static void test(void) {
         common_preset_context ctx(LLAMA_EXAMPLE_COMMON);
         common_preset global;
         const common_presets presets = ctx.load_from_ini(path, global);
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
 
         auto kv_offload = [&](const char * name) {
             common_params preset_params;
@@ -486,8 +489,11 @@ static void test(void) {
         assert(kv_offload("neg-env-yes")   == false);
         assert(kv_offload("neg-env-false") == true);
         assert(kv_offload("pos-env")       == false);
-        // router mode starts child servers from to_args()
-        assert(presets.at("neg-env-yes").to_args("") == std::vector<std::string>{"--no-kv-offload"});
+        // router mode starts child servers from to_args(); it also shows the *-false keys are applied,
+        // since KV offload is on by default
+        assert(presets.at("neg-env-yes").to_args("")   == std::vector<std::string>{"--no-kv-offload"});
+        assert(presets.at("neg-arg-false").to_args("") == std::vector<std::string>{"--kv-offload"});
+        assert(presets.at("neg-env-false").to_args("") == std::vector<std::string>{"--kv-offload"});
     }
 
     // multi-value args (CSV)
