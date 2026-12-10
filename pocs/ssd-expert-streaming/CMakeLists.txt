@@ -1,6 +1,6 @@
 find_package(Threads REQUIRED)
 
-add_executable(qwen-chat qwen_chat.cpp)
+add_executable(qwen-chat qwen-chat.cpp)
 target_link_libraries(qwen-chat PRIVATE llama Threads::Threads)
 target_compile_features(qwen-chat PRIVATE cxx_std_20)
 
