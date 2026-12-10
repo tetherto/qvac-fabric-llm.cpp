@@ -306,10 +306,12 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
                 const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx_dev);
-                const size_t extra = std::max({ ggml_metal_op_mul_mat_extra_splitk(tensor, props->has_tensor),
-                        props->has_simdgroup_mm ? ggml_metal_op_mul_mat_extra_splitk_mma(tensor, props->gpu_family) : 0,
-                        ggml_metal_op_mul_mat_extra_sk(tensor, props->has_tensor_mmid) });
-                if (extra > 0) {
+                // the partial sums of the K slices, then the half copy of an f32 src1 (see ggml_metal_op_mul_mat)
+                const size_t extra     = ggml_metal_op_mul_mat_extra(tensor, props);
+                const size_t extra_f16 = ggml_metal_op_mul_mat_extra_f16(tensor, props->has_tensor);
+                if (extra_f16 > 0) {
+                    res = GGML_PAD(res, 256) + GGML_PAD(extra, 256) + extra_f16;
+                } else if (extra > 0) {
                     res = GGML_PAD(res, 256) + extra;
                 }
             } break;

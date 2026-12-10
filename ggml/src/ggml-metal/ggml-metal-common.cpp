@@ -315,13 +315,16 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
     // 15.96 -> 15.70; from 4 tokens 4-token steps lose 2%. q8_0 (ggml-org Q8_0) with 8 simdgroups for its 2048-input
     // experts (see GGML_METAL_MM_ID_GRP_NSG_LONG_K): 14 tokens 22.3 -> 21.7 ms, 16 tokens 24.2 -> 23.5, ties at 12; from
     // 8 tokens it loses 4.6% at 8 and 1.5% at 10
+    // GGML_METAL_MMID_SRT_MAX: the most tokens of the sorted path (1024)
+    static const int64_t srt_max = getenv("GGML_METAL_MMID_SRT_MAX") ? atoi(getenv("GGML_METAL_MMID_SRT_MAX")) : GGML_METAL_MMID_SRT_MAX;
+
     const int64_t min_tokens =
         src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
         src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
 
     return ggml_metal_has_tensor_mmid() && type_ok && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
         src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
-        src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= GGML_METAL_MMID_SRT_MAX &&
+        src0->ne[2] <= 1024 && ne21 >= min_tokens && ne21 <= srt_max &&
         ids->nb[0] == sizeof(int32_t) &&
         src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 &&
         op->ne[0] % 4 == 0 && op->nb[1] == op->ne[0]*sizeof(float) && op->nb[2] == op->ne[1]*op->nb[1];
