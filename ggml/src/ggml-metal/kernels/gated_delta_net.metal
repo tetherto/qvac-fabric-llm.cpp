@@ -315,6 +315,13 @@ kernel void kernel_gated_delta_net_deferred_impl(
     device const char * b0 = (device const char *) b_ptr;
     device const char * g0 = (device const char *) g_ptr;
 
+    // a tree block that starts at the base (a verify block, t_base == 0): each token's output from its query carried up
+    // its path to the base, as Splash's tree verify does. A step S' = g S (I - beta k k^T) + beta v k^T gives
+    // S' z = S (g (z - c k)) + c v with c = beta (k . z), so S_t q_t = S_base z + sum_u c_u v_u over the path's tokens u,
+    // and the state is never advanced: no re-run of the ancestors' updates on every state row for each branch token.
+    // Not bit-identical to the scan (args.tree_q = 0 keeps the scan)
+    const bool tree_q = tree && args.tree_q && t_base == 0;
+
     for (int t = 0; t < ntok; t++) {
         if (t == t_base) {
             for (short r = 0; r < RPS; ++r) {
@@ -324,7 +331,7 @@ kernel void kernel_gated_delta_net_deferred_impl(
 
         // a tree token whose parent is not the previous token: the base, then its ancestors from the root on
         const int par = tree && t < (int) K ? idx[3 + K + t] : t - 1;
-        if (par != t - 1) {
+        if (par != t - 1 && !tree_q) {
             for (short r = 0; r < RPS; ++r) {
                 ls[r] = ls_base[r];
             }
@@ -401,21 +408,63 @@ kernel void kernel_gated_delta_net_deferred_impl(
             }
         }
 
-        if (G == 1) {
-            const float g_exp = exp(gv);
+        float y[GDN_DEFERRED_RPS_MAX];
+        if (tree_q) {
+            // the token's own step, then its ancestors' up to the root of the block
+            T     z = qt;
+            float acc[GDN_DEFERRED_RPS_MAX];
+            {
+                const float c = bv * simd_sum(gdn_dot(kt, z));
+                for (short r = 0; r < RPS; ++r) {
+                    acc[r] = c * vv[r];
+                }
+                if (G == 1) {
+                    z = exp(gv) * (z - c * kt);
+                } else {
+                    z = exp(((device const T *) g_ptr)[tx]) * (z - c * kt);
+                }
+            }
+            for (int u = par; u >= 0; u = u < (int) K ? idx[3 + K + u] : u - 1) {
+                const T ku = *((device const T *) (k0 + (uint64_t) u*args.nb12) + tx);
+                device const float * vu = (device const float *) (v0 + (uint64_t) u*args.nb22);
+                device const float * gu = (device const float *) (g0 + (uint64_t) u*args.nb32);
+                float gvu = G == 1 ? gu[0] : 0.0f;
+                float bvu = *((device const float *) (b0 + (uint64_t) u*args.nb42));
+                if (args.gates) {
+                    const float x = gvu + dt_h;
+                    gvu = ((x > 20.0f) ? x : log(1.0f + exp(x))) * a_h;
+                    bvu = 1.0f/(1.0f + exp(-bvu));
+                }
+                const float c = bvu * simd_sum(gdn_dot(ku, z));
+                for (short r = 0; r < RPS; ++r) {
+                    acc[r] += c * vu[r];
+                }
+                if (G == 1) {
+                    z = exp(gvu) * (z - c * ku);
+                } else {
+                    z = exp(((device const T *) gu)[tx]) * (z - c * ku);
+                }
+            }
+            // the base: the rows after the replay, which this mode never advances
             for (short r = 0; r < RPS; ++r) {
-                gdn_deferred_step_1(ls[r], kt, vv[r], g_exp, bv);
+                y[r] = simd_sum(gdn_dot(ls[r], z)) + acc[r];
             }
         } else {
-            const T ge = exp(((device const T *) g_ptr)[tx]);
-            for (short r = 0; r < RPS; ++r) {
-                gdn_deferred_step_g(ls[r], kt, vv[r], ge, bv);
+            if (G == 1) {
+                const float g_exp = exp(gv);
+                for (short r = 0; r < RPS; ++r) {
+                    gdn_deferred_step_1(ls[r], kt, vv[r], g_exp, bv);
+                }
+            } else {
+                const T ge = exp(((device const T *) g_ptr)[tx]);
+                for (short r = 0; r < RPS; ++r) {
+                    gdn_deferred_step_g(ls[r], kt, vv[r], ge, bv);
+                }
             }
-        }
 
-        float y[GDN_DEFERRED_RPS_MAX];
-        for (short r = 0; r < RPS; ++r) {
-            y[r] = simd_sum(gdn_dot(ls[r], qt));
+            for (short r = 0; r < RPS; ++r) {
+                y[r] = simd_sum(gdn_dot(ls[r], qt));
+            }
         }
 
         if (tx == 0) {
