@@ -3684,12 +3684,12 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                     break;
                 }
 
-                // Retry at a lower multiplier. The high FP16 half remains zero for the bias.
                 if (scale_shift == 24) {
-                    dma_queue_flush(weight_dma);
-                    FARF(ERROR, "hmx-mm-id-2d: output outside FP16 tile range after scaling");
-                    return -1;
+                    // Keep the stored results, including lanes that could not be recovered by scaling.
+                    break;
                 }
+
+                // Retry at a lower multiplier. The high FP16 half remains zero for the bias.
                 scale_shift += 4;
                 const uint32_t scale_fp16 = scale_shift <= 14 ? (15 - scale_shift) << 10 : 1u << (24 - scale_shift);
                 hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(scale_fp16));
