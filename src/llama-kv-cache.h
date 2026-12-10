@@ -443,12 +443,20 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // cells a stream
+    uint32_t get_size() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    // views of all get_size() cells of the ubatch's streams, for attention that reads its cells through lists: the
+    // shape does not follow n_kv, so the graph stays reusable while the cache grows
+    ggml_tensor * get_k_all(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v_all(ggml_context * ctx, int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

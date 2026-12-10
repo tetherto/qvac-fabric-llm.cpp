@@ -53,6 +53,8 @@ struct llama_cparams {
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool fused_kv_rows_grp;  // with fused_kv_rows: lists shared by groups of 8 tokens for prompt-size ubatches, else
                              // those take the dense mask (Metal: its vec kernel is compute-bound at 8 queries a list)
+    bool kv_view_all;        // with fused_kv_rows: attention over cell lists views the whole cache, so its graph keeps
+                             // its shape as the cache grows (llama_kv_cache_context::get_k_all)
     bool auto_fkvr;
     bool fused_fa_idx_bias;  // relative-position bias as an indexed bias of flash attention (ggml_flash_attn_ext_add_indexed_bias)
     bool auto_ffib;
