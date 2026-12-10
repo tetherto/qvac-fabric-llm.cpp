@@ -365,13 +365,42 @@ jobs:
             echo "::error::a Core ML bundle sits beside the staged GGUF"; exit 1
           fi
 
+      # The TDT 0.6B v3 q8_0 GGUF (750 MB) the SDK stages, from the QVAC model
+      # registry at a pinned key and sha256, alone in its directory, so the
+      # engine generates its 6-bit palettized encoder from the GGUF.
+      - name: Cache the TDT 0.6B v3 q8_0 GGUF
+        id: tdt-cache
+        uses: actions/cache@v4
+        with:
+          path: engines/speech/tdt-generated
+          key: parakeet-tdt-0.6b-v3-q8_0-fe3013294baaa39e77615d39ec75c627496c60b95e72b1097674db64eebf9aaf
+
+      - name: Stage the TDT 0.6B v3 q8_0 GGUF
+        if: steps.tdt-cache.outputs.cache-hit != 'true'
+        run: |
+          client="$RUNNER_TEMP/qvac-registry-client"
+          rm -rf "$client"
+          mkdir -p "$client" tdt-generated
+          echo '{"name": "parakeet-ci-registry-client", "private": true}' > "$client/package.json"
+          npm install --prefix "$client" --silent --no-audit --no-fund --ignore-scripts @qvac/registry-client@0.7.0
+          REGISTRY_CLIENT="$client/node_modules/@qvac/registry-client" \
+            node scripts/benchmarks/desktop-weekly/fetch-registry.js tdt-generated \
+            parakeet/2026-09-30/parakeet-tdt-0.6b-v3.q8_0.gguf
+
+      - name: Verify the TDT 0.6B v3 q8_0 GGUF
+        run: |
+          echo "fe3013294baaa39e77615d39ec75c627496c60b95e72b1097674db64eebf9aaf  tdt-generated/parakeet-tdt-0.6b-v3.q8_0.gguf" | shasum -a 256 -c -
+          if ls tdt-generated | grep -q -- '\.mlmodelc'; then
+            echo "::error::a Core ML bundle sits beside the staged GGUF"; exit 1
+          fi
+
       - name: Configure (PARAKEET_COREML=ON)
         env:
           FIXTURE_ROOT: ${{ inputs.fixture_root }}
         run: |
           fixture_options=("-DPARAKEET_TEST_NEMOTRON_GENERATED_GGUF=$PWD/nemotron-generated/Nemotron-3-Diarization.q8_0.gguf"
                            "-DPARAKEET_TEST_SORTFORMER_GENERATED_GGUF=$PWD/sortformer-generated/diar_streaming_sortformer_4spk-v2.1.q8_0.gguf"
-                           "-DPARAKEET_TEST_GENERATED_ENCODER_GGUFS=eou=$PWD/eou-generated/parakeet-eou-120m-v1.f16.gguf")
+                           "-DPARAKEET_TEST_GENERATED_ENCODER_GGUFS=eou=$PWD/eou-generated/parakeet-eou-120m-v1.f16.gguf;tdt=$PWD/tdt-generated/parakeet-tdt-0.6b-v3.q8_0.gguf")
           if [ -n "$FIXTURE_ROOT" ]; then
             fixture_options+=("-DPARAKEET_TEST_MODEL_DIR=$FIXTURE_ROOT/models"
                               "-DPARAKEET_TEST_AUDIO_DIR=$FIXTURE_ROOT/audio"
@@ -395,7 +424,8 @@ jobs:
             --require test-coreml-scheduler --require test-parakeet-coreml-route \
             --require test-coreml-encoder-owner-stub-tdt \
             --require test-sortformer-diarizer-template-match \
-            --require test-parakeet-eou-encoder-template-match
+            --require test-parakeet-eou-encoder-template-match \
+            --require test-parakeet-tdt-encoder-template-match
 
       # The generated diarizers on the device (Nemotron 3 Diarization and
       # Sortformer v2.1): an empty cache, the staged GGUF alone, and the
@@ -403,11 +433,14 @@ jobs:
       # generated EOU encoder: an empty cache, the staged GGUF alone, and live
       # streams (160 s, and the pinned WER clip played three times) whose
       # every full window runs on Core ML with the tokens of a ggml stream,
-      # its end-of-utterance chunks and a WER within 0.1 of ggml's. Each test
-      # fails (never skips) unless every sidecar was generated. The fit tests
-      # check the generated charge is the same with an empty and a full cache
-      # and with fresh and stale hints, the memory-degrade near the budget,
-      # and the status of compute units the templates were not validated for.
+      # its end-of-utterance chunks and a WER within 0.1 of ggml's. The
+      # generated TDT 0.6B encoder (6-bit palettized weights): transcript
+      # parity with ggml on a short clip, and a 60 s input that stays on ggml
+      # with the ggml tokens. Each test fails (never skips) unless every
+      # sidecar was generated. The fit tests check the generated charge is the
+      # same with an empty and a full cache and with fresh and stale hints, the
+      # memory-degrade near the budget, and the status of compute units the
+      # templates were not validated for.
       - name: Test (generated diarizers on the device, no skips)
         run: |
           ctest --test-dir build-coreml -L coreml-generated --no-tests=error \
@@ -423,7 +456,9 @@ jobs:
             --require test-sortformer-diarizer-coreml-require \
             --require test-parakeet-coreml-stream-window-gate-generated-eou \
             --require test-parakeet-coreml-stream-wer-generated-eou \
-            --require test-fit-coreml-generated-eou-encoder
+            --require test-fit-coreml-generated-eou-encoder \
+            --require test-transcribe-coreml-parity-generated-tdt \
+            --require test-parakeet-coreml-long-form-gate-generated-tdt
 
       # Real-weights gate: for each Nemotron template, the unchanged exporter on
       # the staged GGUF dequantised by ggml against the C++ generator on the
@@ -473,6 +508,19 @@ jobs:
             --gguf eou-generated/parakeet-eou-120m-v1.f16.gguf \
             --template-dir parakeet/coreml-templates/parakeet-eou-120m-f1301 \
             --json eou-real-gate.json
+
+      # The exporter palettizes with coremltools' k-means in parallel worker
+      # processes (coreml_template.py), the same package in a few minutes.
+      - name: Real-weights gate (TDT 0.6B template on the staged q8_0)
+        if: ${{ !cancelled() && steps.coreml-venv.outcome == 'success' }}
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          .venv-coreml-templates/bin/python -B coreml/python/coreml_template.py \
+            --tool build-coreml/qvac-coreml-tool real \
+            --gguf tdt-generated/parakeet-tdt-0.6b-v3.q8_0.gguf \
+            --template-dir parakeet/coreml-templates/parakeet-tdt-600m-f1501-p6 \
+            --json tdt-real-gate.json
 
       # The memory validation behind the Nemotron templates' memory envelope,
       # on this runner's chip: diarizer passes run while the engine generates,
@@ -603,6 +651,44 @@ jobs:
         with:
           name: eou-memory-schedule
           path: engines/speech/eou-memory/*.json
+          if-no-files-found: warn
+
+      # The same validation for the TDT 0.6B encoder template (cpu_and_ane):
+      # encoder passes over its 15 s capacity (the sample's mel frames tiled
+      # to 1501) while the engine generates (6-bit palettization included),
+      # compiles, loads and warms the encoder in the background.
+      - name: Memory schedule (generated TDT 0.6B encoder, overlapped, this runner)
+        id: tdt-memory
+        if: ${{ !cancelled() && steps.coreml-build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          tool=build-coreml/diarizer-coreml-memory
+          gguf=tdt-generated/parakeet-tdt-0.6b-v3.q8_0.gguf
+          wav=parakeet/test/samples/jfk.wav
+          rm -rf tdt-memory
+          mkdir -p tdt-memory
+          "$tool" --ggml-only --gguf "$gguf" --wav "$wav" --ggml-passes 60 --json tdt-memory/ggml.json
+          base=$(python3 -c "import json; print(json.load(open('tdt-memory/ggml.json'))['peak_footprint'])")
+          status=0
+          for i in 1 2; do
+            id="qvac-memory-$(uuidgen)"
+            cp "$tool" "tdt-memory/$id"
+            codesign -s - -f -i "$id" "tdt-memory/$id"
+            "tdt-memory/$id" --gguf "$gguf" --wav "$wav" --cache-dir "$PWD/tdt-memory/cache-$i" \
+              --baseline-bytes "$base" --deadline-minutes 30 --json "tdt-memory/run-$i.json" || status=1
+            rm -rf "tdt-memory/cache-$i" "tdt-memory/$id" "$HOME/Library/Caches/$id"
+          done
+          python3 parakeet/scripts/check-coreml-memory-schedule.py \
+            --template-dir parakeet/coreml-templates/parakeet-tdt-600m-f1501-p6 \
+            tdt-memory/run-*.json || status=1
+          exit "$status"
+
+      - name: Upload the TDT memory schedule reports
+        if: ${{ !cancelled() && steps.tdt-memory.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdt-memory-schedule
+          path: engines/speech/tdt-memory/*.json
           if-no-files-found: warn
 
       - name: Test (background sidecars on the device, no skips)

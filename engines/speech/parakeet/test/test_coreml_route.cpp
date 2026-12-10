@@ -1679,6 +1679,16 @@ void case_eou_window() {
           "the EOU encoder template is traced at that window");
 }
 
+// The offline encoder templates are traced at 15 s, the capacity the TDT
+// route serves in one pass (1 + 240000 / 160 mel frames).
+void case_offline_encoder_templates() {
+    const int window_mel = 1 + 16000 * 15 / 160;
+    CHECK(window_mel == 1501, "15 s is 1501 mel frames");
+    const std::vector<std::string> & ids = encoder_template_ids();
+    CHECK(std::find(ids.begin(), ids.end(), "parakeet-tdt-600m-f" + std::to_string(window_mel) + "-p6") != ids.end(),
+          "the TDT 0.6B template is traced at 15 s with 6-bit weights");
+}
+
 // A stream window whose last mel frame is zero is a full Core ML call only
 // where both backends give the same encoder output: an EOU model with causal
 // downsampling, and a valid prefix with the same first-stage length as the
@@ -2131,6 +2141,7 @@ int main() {
     case_generated_sidecar();
     case_generated_encoder();
     case_eou_window();
+    case_offline_encoder_templates();
     case_diarizer_capacities();
     case_diarizer_loaded_source();
 #endif

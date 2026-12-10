@@ -74,6 +74,10 @@ import numpy as np
 SEED_A, SEED_B, SEED_Q = 1, 2, 3
 SCHEMA = 1
 MIL_FP16, MIL_FP32 = 1, 2
+# Palettization index blobs (lut_indices): MILBlob unsigned sub-byte types and
+# their bits per element.
+MIL_UINT_BITS = {3: 8, 9: 1, 10: 2, 11: 4, 12: 3, 13: 6}
+MIL_INT32 = 14
 REQUIRED_FILES = ("Manifest.json", "model.mlmodel", "recipe.txt", "template.json")
 # Keys of template.json that `extract` recomputes; everything else is the author's.
 COMPUTED_KEYS = ("schema", "id", "exporter", "toolchain", "functions", "stateful", "weight_bin_size",
@@ -93,20 +97,35 @@ class TemplateError(RuntimeError):
 @dataclass
 class Blob:
     offset: int        # metadata offset (the recipe's blob offset)
-    dtype: int         # MIL_FP16 | MIL_FP32
+    dtype: int         # MIL_FP16 | MIL_FP32 | a MIL_UINT_BITS key (palettization indices)
     nbytes: int
     data_offset: int
     raw: bytes = field(repr=False, default=b"")
 
     @property
     def dtype_name(self):
+        if self.dtype in MIL_UINT_BITS:
+            return f"uint{MIL_UINT_BITS[self.dtype]}"
+        if self.dtype == MIL_INT32:
+            return "int32"
         return "fp16" if self.dtype == MIL_FP16 else "fp32"
 
     @property
+    def packed(self):
+        return self.dtype in MIL_UINT_BITS
+
+    @property
     def count(self):
-        return self.nbytes // (2 if self.dtype == MIL_FP16 else 4)
+        # Packed indices: the most elements the payload can hold. The last
+        # byte's padding bits make that an upper bound (3 uint6 indices take 3
+        # bytes, which could hold 4); blob_counts() has the spec's count.
+        if self.packed:
+            return self.nbytes * 8 // MIL_UINT_BITS[self.dtype]
+        return self.nbytes // (2 if self.dtype == MIL_FP16 else 4)  # fp32 and int32: 4 bytes
 
     def array(self):
+        if self.dtype in MIL_UINT_BITS or self.dtype == MIL_INT32:
+            return None  # packed indices or integers: no value array (suggest leaves them unexplained)
         return np.frombuffer(self.raw, dtype="<f2" if self.dtype == MIL_FP16 else "<f4")
 
 
@@ -126,8 +145,9 @@ def read_weight_bin(data):
             raise TemplateError(f"weight.bin: bad sentinel at {off}")
         if doff != off + 64 or doff + nbytes > len(data):
             raise TemplateError(f"weight.bin: blob at {off} has data offset {doff} and {nbytes} bytes")
-        if dtype not in (MIL_FP16, MIL_FP32):
-            raise TemplateError(f"weight.bin: blob at {off} has MIL dtype {dtype} (only fp16 and fp32 are generated)")
+        if dtype not in (MIL_FP16, MIL_FP32, MIL_INT32) and dtype not in MIL_UINT_BITS:
+            raise TemplateError(f"weight.bin: blob at {off} has MIL dtype {dtype} (the generator writes fp16, fp32, "
+                                "int32 and the unsigned 1- to 8-bit palettization indices)")
         blobs.append(Blob(off, dtype, nbytes, doff, bytes(data[doff:doff + nbytes])))
         off = (doff + nbytes + 63) // 64 * 64
     return blobs
@@ -273,6 +293,41 @@ def spec_summary(spec):
 
 
 # ---- inline constants and patch sites ------------------------------------------------------
+
+
+def blob_counts(spec):
+    """{blob metadata offset: element count} of an ML program's weight.bin constants, from their shapes.
+
+    A constant is an op attribute (a `const` op's "val") or a value bound to
+    an op input: coremltools writes the packed indices of a palettized weight
+    as constexpr_lut_to_dense's "indices" input, not as an attribute.
+    """
+    out = {}
+    if spec.WhichOneof("Type") != "mlProgram":
+        return out
+
+    def count(v):
+        if v.WhichOneof("value") != "blobFileValue" or v.type.WhichOneof("type") != "tensorType":
+            return
+        dims = v.type.tensorType.dimensions
+        if all(d.WhichOneof("dimension") == "constant" for d in dims):
+            out[v.blobFileValue.offset] = int(np.prod([d.constant.size for d in dims], dtype=np.int64))
+
+    def walk(block):
+        for op in block.operations:
+            for k in op.attributes:
+                count(op.attributes[k])
+            for k in op.inputs:
+                for binding in op.inputs[k].arguments:
+                    if binding.WhichOneof("binding") == "value":
+                        count(binding.value)
+            for b in op.blocks:
+                walk(b)
+
+    for fn in spec.mlProgram.functions.values():
+        for block in fn.block_specializations.values():
+            walk(block)
+    return out
 
 
 def inline_constants(spec):
@@ -671,6 +726,19 @@ def coinciding_tensors(twin_a, twin_b):
     return sorted(n for n in a if n in b and a[n] == b[n])
 
 
+def tensor_digests(path):
+    """name -> sha256 of each tensor's bytes, so twins can be compared after they are deleted."""
+    import gguf
+
+    return {t.name: hashlib.sha256(np.asarray(t.data).tobytes()).hexdigest()
+            for t in gguf.GGUFReader(str(path)).tensors}
+
+
+def coinciding_digests(a, b):
+    """coinciding_tensors() of two twins from their tensor_digests()."""
+    return sorted(n for n in a if n in b and a[n] == b[n])
+
+
 def check_twins_differ(twin_a, twin_b, what):
     same = coinciding_tensors(twin_a, twin_b)
     if same:
@@ -695,8 +763,42 @@ def expand_args(args, gguf, out):
     return res
 
 
+# Runs an exporter script (argv[1], then its own arguments) with every
+# OpPalettizerConfig it makes defaulting to QVAC_COREML_KMEANS_WORKERS k-means
+# worker processes. coremltools clusters each channel group of a palettized
+# weight on its own, with the same function in one process or in a pool, so
+# the workers change the exporter's run time (about half an hour for a 0.6B
+# encoder in one process), not its output.
+KMEANS_BOOTSTRAP = """
+import os, runpy, sys
+import coremltools.optimize.coreml as cto_coreml
+_config = cto_coreml.OpPalettizerConfig
+def _with_workers(*args, **kwargs):
+    kwargs.setdefault("num_kmeans_workers", int(os.environ["QVAC_COREML_KMEANS_WORKERS"]))
+    return _config(*args, **kwargs)
+cto_coreml.OpPalettizerConfig = _with_workers
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+# The exporter flag that turns on coremltools k-means palettization.
+PALETTIZE_FLAGS = ("--palettize-bits",)
+
+
+def kmeans_workers():
+    """Worker processes for a palettizing exporter: $QVAC_COREML_KMEANS_WORKERS, else up to 8."""
+    env = os.environ.get("QVAC_COREML_KMEANS_WORKERS")
+    if env:
+        return max(1, int(env))
+    return max(1, min(8, os.cpu_count() or 1))
+
+
 def run_exporter(exporter, gguf, out_dir, python=None, root=None):
-    """Runs template.json-style `exporter` {path, args[, gguf_name]} on `gguf`; returns the .mlpackage."""
+    """Runs template.json-style `exporter` {path, args[, gguf_name]} on `gguf`; returns the .mlpackage.
+
+    An exporter whose args palettize weights runs under KMEANS_BOOTSTRAP with
+    kmeans_workers() worker processes (the same package, sooner)."""
     root = Path(root or repo_root())
     script = Path(exporter["path"])
     if not script.is_absolute():
@@ -716,8 +818,15 @@ def run_exporter(exporter, gguf, out_dir, python=None, root=None):
             feed.unlink()
         feed.symlink_to(Path(gguf).resolve())
         gguf = feed
-    cmd = [python or sys.executable, str(script)] + expand_args(exporter.get("args", []), gguf, out_dir)
-    run(cmd, f"exporter {script.name}")
+    args = expand_args(exporter.get("args", []), gguf, out_dir)
+    env = None
+    workers = kmeans_workers()
+    if workers > 1 and any(a in PALETTIZE_FLAGS for a in args):
+        cmd = [python or sys.executable, "-c", KMEANS_BOOTSTRAP, str(script)] + args
+        env = dict(os.environ, QVAC_COREML_KMEANS_WORKERS=str(workers))
+    else:
+        cmd = [python or sys.executable, str(script)] + args
+    run(cmd, f"exporter {script.name}", env=env)
     pkgs = sorted(p for p in out_dir.rglob("*.mlpackage") if p.is_dir())
     if len(pkgs) != 1:
         raise TemplateError(f"exporter {script.name} left {len(pkgs)} .mlpackage under {out_dir}, expected 1")
@@ -836,19 +945,29 @@ def explain_blob(blob, tensors, max_candidates=8):
     return out
 
 
-def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=None):
-    """Draft recipe.txt text and the list of unexplained blob offsets."""
+def draft_recipe(template_id, spec_sha256, weight_bin, blobs, tensors, manifest=None, counts=None):
+    """Draft recipe.txt text and the list of unexplained blob offsets.
+
+    `counts` ({offset: elements}, blob_counts() of the spec) gives packed
+    blobs their element count; without it a packed blob's count is the upper
+    bound its bytes allow, flagged for the author to check against the shape.
+    """
+    counts = counts or {}
     ref_types = {}
     if manifest:
         for t in manifest.get("tensors", []):
             ref_types[t["name"]] = t["type"]
     body, used, flagged, ambiguous = [], [], [], []
     for b in blobs:
-        cands = explain_blob(b, tensors)
+        cands = explain_blob(b, tensors) if b.array() is not None else []
         if not cands:
             flagged.append(b.offset)
             body.append(f"# UNEXPLAINED: complete this blob by hand (see the recipe language in include/qvac_coreml/recipe.h)")
-            body.append(f"blob {b.offset} {b.dtype_name} {b.count} ???")
+            count = counts.get(b.offset, b.count)
+            if b.packed and b.offset not in counts:
+                body.append(f"# COUNT: at most {b.count} (the last byte may hold padding bits): "
+                            "use the element count of the weight's shape")
+            body.append(f"blob {b.offset} {b.dtype_name} {count} ???")
             continue
         if len(cands) > 1:
             ambiguous.append(b.offset)
@@ -961,8 +1080,10 @@ def cmd_suggest(a):
         parts = package_parts(pkg)
         data = parts["weights"].read_bytes()
         blobs = read_weight_bin(data)
-        spec_sha = hashlib.sha256(canonical_spec_bytes(parts["spec"])).hexdigest()
-        text, flagged, ambiguous = draft_recipe(a.id, spec_sha, len(data), blobs, gguf_tensors(twin), manifest)
+        spec = load_spec(parts["spec"])
+        spec_sha = hashlib.sha256(spec.SerializeToString(deterministic=True)).hexdigest()
+        text, flagged, ambiguous = draft_recipe(a.id, spec_sha, len(data), blobs, gguf_tensors(twin), manifest,
+                                                blob_counts(spec))
     Path(a.output).write_text(text)
     print(f"suggest: {len(blobs)} blobs, {len(flagged)} unexplained, {len(ambiguous)} ambiguous -> {a.output}",
           file=sys.stderr)
@@ -977,6 +1098,15 @@ def _export_twin(tool, tdir_manifest, exporter, seed, types, work, python, root,
         run([tool, "f32", twin, "-o", feed], f"f32 of twin {label}")
     pkg = run_exporter(exporter, feed, work / f"export-{label}", python, root)
     return twin, pkg
+
+
+def free_twin(work, label):
+    """Deletes what _export_twin() and compare_packages() wrote for twin `label` under `work`."""
+    work = Path(work)
+    for f in (work / f"twin-{label}.gguf", work / f"twin-{label}-f32.gguf"):
+        f.unlink(missing_ok=True)
+    for d in (work / f"export-{label}", work / f"export-{label}-input", work / f"gen-{label}.mlpackage"):
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def extract_literals(declared, blobs_a, blobs_b):
@@ -1167,6 +1297,8 @@ def cmd_extract(a):
             # parse and match; the generator's peak memory goes into template.json.
             gen = json.loads(run([tool, "generate", "--template", stage, "--gguf", work / "twin-a.gguf",
                                   "-o", work / "gen-a.mlpackage"], "generate (twin A)"))
+            for w in gen.get("warnings", []):
+                print(f"extract: warning: {w}", file=sys.stderr)
             j["generation_peak_bytes"] = int(gen["generation_peak_bytes"])
             writes["template.json"] = (json.dumps(j, indent=2) + "\n").encode()
         # Every check has passed: write the template.
@@ -1181,8 +1313,9 @@ def cmd_extract(a):
     return 0
 
 
-def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=None):
-    """The extraction (A) and cross-seed (B, Q) gates for one template. Returns result dicts."""
+def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=None, on_result=None):
+    """The extraction (A) and cross-seed (B, Q) gates for one template. Returns result dicts;
+    `on_result`, when given, also gets each one as soon as its twin is checked."""
     tdir = Path(tdir)
     for f in REQUIRED_FILES + ("reference-gguf.json",):
         if not (tdir / f).is_file():
@@ -1206,13 +1339,12 @@ def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=
     owned = work is None
     work = Path(work or tempfile.mkdtemp(prefix="qvac-coreml-report-"))
     try:
-        twins = {}
+        digests = {}
         for label, seed, types in cases:
             r = {"template": tj.get("id", tdir.name), "twin": label, "seed": seed, "types": types}
             forced = q_types if label == "Q" else None
             twin, pkg = _export_twin(tool, tdir / "reference-gguf.json", exporter, seed, types, work, python, root,
                                      label.lower(), twin_sets(manifest, str_keys, label.lower()), forced)
-            twins[label] = twin
             # The types the twin really holds, checked against the plan: a
             # gate that claims a precision must have exercised it.
             held = verified_types(twin)
@@ -1224,12 +1356,19 @@ def check_template(tool, tdir, python=None, root=None, quant_types="q8_0", work=
             if wrong:
                 r["wrong_types"] = wrong
                 r["pass"] = False
+            if label in ("A", "B"):
+                digests[label] = tensor_digests(twin)
             if label == "B":
                 # A tensor equal in twins A and B is one these gates cannot
                 # check (the exporter may fold it into the program).
-                r["coinciding"] = coinciding_tensors(twins["A"], twin)
+                r["coinciding"] = coinciding_digests(digests["A"], digests["B"])
                 r["pass"] = r["pass"] and not r["coinciding"]
             results.append(r)
+            if on_result:
+                on_result(r)
+            # A 0.6B encoder's f32 twin alone is 2.4 GB: free each twin's
+            # files before the next one is made.
+            free_twin(work, label.lower())
     finally:
         if owned:
             shutil.rmtree(work, ignore_errors=True)
@@ -1243,8 +1382,9 @@ def compare_packages(tool, tdir, gguf, pkg, work, label):
     run([tool, "generate", "--template", tdir, "--gguf", gguf, "-o", gen], f"generate ({label})")
     gen_parts = package_parts(gen)
     r = {"spec_diff": spec_diff(load_spec(gen_parts["spec"]), load_spec(parts["spec"]))}
+    # --gguf: the source a palettized pair's SSE rule reads when its bytes differ.
     p = subprocess.run([tool, "verify", "--template", str(tdir), "--ours", str(gen_parts["weights"]),
-                        "--ref", str(parts["weights"])], capture_output=True, text=True)
+                        "--gguf", str(gguf), "--ref", str(parts["weights"])], capture_output=True, text=True)
     r["verify_exit"] = p.returncode
     r["verify"] = p.stdout.strip().splitlines()
     r["verify_stderr"] = p.stderr.strip()
@@ -1307,26 +1447,32 @@ def cmd_report(a):
     if not dirs and not a.allow_empty:
         raise TemplateError("report: no templates (pass --template-dir or --all)")
     all_results, ok = [], True
+
+    def show(r):
+        status = "PASS" if r["pass"] else "FAIL"
+        extra = r.get("error") or (f"tensors not in their planned type: {r['wrong_types'][:5]}"
+                                   if r.get("wrong_types") else
+                                   f"spec differs at {r['spec_diff'][:3]}" if r.get("spec_diff") else
+                                   f"tensors equal in twins A and B: {r['coinciding'][:5]}"
+                                   if r.get("coinciding") else
+                                   (r["verify"][-1] if r.get("verify") else r.get("verify_stderr", "")))
+        held = f"; holds {r['verified_types']}" if r.get("verified_types") else ""
+        print(f"{status} {r['template']} twin {r['twin']} ({r.get('types', '-')}{held}): {extra}", flush=True)
+        if not r["pass"] and r.get("verify"):
+            for line in r["verify"]:
+                if "FAIL" in line or "error" in line.lower():
+                    print(f"    {line}", flush=True)
+
     for d in dirs:
+        # Each twin's line is printed as soon as it is checked, so a stopped
+        # run (a 6-bit 0.6B template takes an hour) still shows what passed.
         try:
-            res = check_template(tool, d, a.python, root, a.quant_types)
+            res = check_template(tool, d, a.python, root, a.quant_types, on_result=show)
         except TemplateError as e:
             res = [{"template": d.name, "twin": "-", "pass": False, "error": str(e)}]
+            show(res[0])
         for r in res:
             ok &= r["pass"]
-            status = "PASS" if r["pass"] else "FAIL"
-            extra = r.get("error") or (f"tensors not in their planned type: {r['wrong_types'][:5]}"
-                                       if r.get("wrong_types") else
-                                       f"spec differs at {r['spec_diff'][:3]}" if r.get("spec_diff") else
-                                       f"tensors equal in twins A and B: {r['coinciding'][:5]}"
-                                       if r.get("coinciding") else
-                                       (r["verify"][-1] if r.get("verify") else r.get("verify_stderr", "")))
-            held = f"; holds {r['verified_types']}" if r.get("verified_types") else ""
-            print(f"{status} {r['template']} twin {r['twin']} ({r.get('types', '-')}{held}): {extra}")
-            if not r["pass"] and r.get("verify"):
-                for line in r["verify"]:
-                    if "FAIL" in line or "error" in line.lower():
-                        print(f"    {line}")
         all_results += res
     if a.json:
         Path(a.json).write_text(json.dumps(all_results, indent=1) + "\n")

@@ -1,6 +1,6 @@
 // Memory validation of the generated Core ML diarizers (Nemotron 3
 // Diarization, Sortformer v2.1) and generated encoders (EOU at its stream
-// window) under overlapped schedules: diarizer passes,
+// window, the offline encoders at their 15 s capacity) under overlapped schedules: diarizer passes,
 // one pass size per capacity of the model's templates (the clip alone for
 // the smallest capacity, then the clip after cache rows that fill each larger
 // capacity exactly), or encoder passes over one window (the clip's mel
@@ -215,13 +215,17 @@ bool load_model(const std::string & gguf, const parakeet::CoremlOptions & option
 // True when the model's generated stage is its encoder (an encoder
 // template), not a set of diarizers.
 bool encoder_mode(const parakeet::ParakeetCtcModel & model) {
-    return model.model_type == parakeet::ParakeetModelType::EOU;
+    return model.model_type == parakeet::ParakeetModelType::EOU ||
+           model.model_type == parakeet::ParakeetModelType::TDT ||
+           model.model_type == parakeet::ParakeetModelType::CTC ||
+           model.model_type == parakeet::ParakeetModelType::RNNT;
 }
 
 // The capacities of the model's embedded diarizer templates, ascending:
 // Nemotron 3 Diarization's three, or the Sortformer v2.1 AOSC variant's one.
 // For an encoder template, its one window in mel frames: EOU's default
-// stream window, 1 + (10 s left context + 1 s chunk + 2 s lookahead) / 10 ms.
+// stream window, 1 + (10 s left context + 1 s chunk + 2 s lookahead) / 10 ms,
+// or an offline encoder's 15 s capacity.
 std::vector<int> template_capacities(const parakeet::ParakeetCtcModel & model) {
     if (model.model_type == parakeet::ParakeetModelType::NEMOTRON_DIARIZATION) return {358, 745, 1125};
     if (model.model_type == parakeet::ParakeetModelType::SORTFORMER &&
@@ -229,6 +233,8 @@ std::vector<int> template_capacities(const parakeet::ParakeetCtcModel & model) {
         return {410};
     }
     if (model.model_type == parakeet::ParakeetModelType::EOU) return {1301};
+    // The offline encoders' templates: 15 s, 1 + 240000 / 160 = 1501 mel frames.
+    if (encoder_mode(model)) return {1501};
     return {};
 }
 
@@ -320,6 +326,9 @@ int main(int argc, char ** argv) {
     uint64_t baseline = 0;
     int passes_after_ready = 6;
     int ggml_passes = 30;
+    // How long the stages may take to become ready. A 6-bit palettized 0.6B
+    // encoder spends minutes in k-means before its compile.
+    int deadline_minutes = 10;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -331,6 +340,7 @@ int main(int argc, char ** argv) {
         else if (a == "--baseline-bytes") baseline = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == "--passes-after-ready") passes_after_ready = std::atoi(next().c_str());
         else if (a == "--ggml-passes") ggml_passes = std::atoi(next().c_str());
+        else if (a == "--deadline-minutes") deadline_minutes = std::atoi(next().c_str());
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -338,7 +348,8 @@ int main(int argc, char ** argv) {
     }
     if (gguf.empty() || wav.empty() || (!ggml_only && cache_dir.empty())) {
         std::fprintf(stderr, "usage: %s --gguf M.gguf --wav A.wav --cache-dir DIR [--ggml-only] "
-                             "[--baseline-bytes N] [--passes-after-ready N] [--ggml-passes N] [--json OUT]\n",
+                             "[--baseline-bytes N] [--passes-after-ready N] [--ggml-passes N] "
+                             "[--deadline-minutes N] [--json OUT]\n",
                      argv[0]);
         return 2;
     }
@@ -454,7 +465,7 @@ int main(int argc, char ** argv) {
     std::map<int, int> coreml_by_capacity;
     std::vector<PassInterval> intervals;
     double t_all_ready = -1;
-    const auto deadline = Clock::now() + std::chrono::minutes(10);
+    const auto deadline = Clock::now() + std::chrono::minutes(std::max(1, deadline_minutes));
     for (;;) {
         const int size = sizes[passes % sizes.size()];
         bool used_coreml = false;

@@ -35,8 +35,20 @@ constexpr uint64_t METADATA_BYTES = 64;
 constexpr uint32_t VERSION = 2;
 constexpr uint32_t SENTINEL = 0xDEADBEEFu;
 
-// MILBlob BlobDataType values.
-enum MilDtype : uint32_t { FLOAT16 = 1, FLOAT32 = 2 };
+// MILBlob BlobDataType values. The unsigned sub-byte types hold palettization
+// indices, packed from the least significant bit of each byte upward; INT32
+// holds integer constants (an index range).
+enum MilDtype : uint32_t {
+    FLOAT16 = 1,
+    FLOAT32 = 2,
+    UINT8 = 3,
+    UINT1 = 9,
+    UINT2 = 10,
+    UINT4 = 11,
+    UINT3 = 12,
+    UINT6 = 13,
+    INT32 = 14,
+};
 
 inline uint64_t align_up(uint64_t v) { return (v + ALIGN - 1) / ALIGN * ALIGN; }
 // The metadata offset of the blob after one at `meta_offset` with `data_bytes`.

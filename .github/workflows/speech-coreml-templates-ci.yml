@@ -63,7 +63,9 @@ jobs:
     needs: [runner_names, authorize]
     if: needs.authorize.outputs.allowed == 'true'
     runs-on: ${{ needs.runner_names.outputs.macos_arm64_gpu }}
-    timeout-minutes: 90
+    # The 6-bit TDT 0.6B template's three twins each run a palettizing
+    # export (k-means in parallel workers) and its generation.
+    timeout-minutes: 150
     steps:
       - name: Manual Workspace Cleanup
         run: rm -rf "$GITHUB_WORKSPACE" && mkdir -p "$GITHUB_WORKSPACE"

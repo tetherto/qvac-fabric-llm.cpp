@@ -24,7 +24,7 @@
 //            Runs the C++ interpreter and MILBlob writer (no compile).
 //   digest   --template <dir> --gguf <file> [--options out=fp16]
 //            template_sha256, source_digest, artifact_key and memo_id.
-//   verify   --template <dir> (--gguf <file> | --ours <weight.bin>) --ref <weight.bin>
+//   verify   --template <dir> [--gguf <file>] [--ours <weight.bin>] --ref <weight.bin>
 //            Per blob: offset, exact|ulp, differing elements, max ulp distance.
 //            Exit 1 when any blob fails.
 //
@@ -675,11 +675,16 @@ int cmd_f32(const Args & a) {
 // ---- generate / digest / verify --------------------------------------------------------
 
 std::shared_ptr<const recipe::Template> load_template(const Args & a) {
+    std::shared_ptr<const recipe::Template> t;
     try {
-        return recipe::Template::from_dir(a.need("--template"));
+        t = recipe::Template::from_dir(a.need("--template"));
     } catch (const std::exception & e) {
         die(e.what());
     }
+    for (const std::string & w : t->recipe().warnings) {
+        std::fprintf(stderr, "qvac-coreml-tool: warning: %s\n", w.c_str());
+    }
+    return t;
 }
 
 void require_match(const recipe::Template & t, const recipe::TensorSource & src) {
@@ -720,6 +725,7 @@ int cmd_generate(const Args & a) {
     j["weight_bin_size"] = bytes.size();
     j["generation_peak_bytes"] = stats.peak_bytes;
     j["generator_version"] = GENERATOR_VERSION;
+    j["warnings"] = t->recipe().warnings;
     write_text("-", j.dump(1));
     return 0;
 }
@@ -760,11 +766,17 @@ std::vector<uint8_t> read_bytes(const std::string & path) {
 int cmd_verify(const Args & a) {
     auto t = load_template(a);
     std::vector<uint8_t> ours;
+    // The GGUF, when given: generates ours (without --ours) and is the source
+    // the `lut` class reads for a palettized pair whose bytes differ.
+    std::unique_ptr<OpenSource> src;
+    if (!a.get("--gguf").empty()) {
+        src = open_for(*t, a.get("--gguf"));
+        require_match(*t, *src);
+    }
     if (!a.get("--ours").empty()) {
         ours = read_bytes(a.get("--ours"));
     } else {
-        auto src = open_for(*t, a.need("--gguf"));
-        require_match(*t, *src);
+        if (!src) a.need("--gguf");
         const recipe::Recipe & r = t->recipe();
         milblob::Writer w(r.blob_count, r.weight_bin_size, [&](const uint8_t * p, size_t n) -> Error {
             ours.insert(ours.end(), p, p + n);
@@ -773,8 +785,7 @@ int cmd_verify(const Args & a) {
         Error e = w.begin();
         if (e.ok()) {
             e = recipe::evaluate(r, *src, [&](const recipe::BlobOut & b) {
-                return w.blob(b.offset, b.dtype == recipe::BlobType::fp16 ? milblob::FLOAT16 : milblob::FLOAT32, b.data,
-                              b.bytes);
+                return w.blob(b.offset, recipe::blob_mil_dtype(b.dtype), b.data, b.bytes);
             });
         }
         if (e.ok()) e = w.finish();
@@ -782,22 +793,45 @@ int cmd_verify(const Args & a) {
     }
     const std::vector<uint8_t> ref = read_bytes(a.need("--ref"));
     const recipe::WeightBinCheck v =
-        recipe::verify_weight_bin(t->recipe(), ours.data(), ours.size(), ref.data(), ref.size());
+        recipe::verify_weight_bin(t->recipe(), ours.data(), ours.size(), ref.data(), ref.size(), src.get());
     for (const std::string & e : v.errors) std::printf("FAIL %s\n", e.c_str());
     std::printf("%-12s %-5s %-6s %10s %8s %s\n", "offset", "class", "dtype", "differing", "max_ulp", "result");
     size_t bi = 0;
+    uint64_t lut_pairs = 0, lut_groups = 0, lut_differing = 0;
+    double lut_worst = 0.0;
     for (const recipe::Item & it : t->recipe().items) {
         if (it.kind != recipe::Item::Kind::blob) continue;
         const recipe::BlobCheck & b = v.blobs[bi++];
+        const char * cls = it.lut != recipe::LutPart::none ? "lut" : it.ulp ? "ulp" : "exact";
         if (!b.layout.empty()) {
             std::printf("%-12llu %-5s %-6s %10s %8s FAIL (layout: %s)\n", static_cast<unsigned long long>(it.offset),
-                        it.ulp ? "ulp" : "exact", recipe::to_string(it.dtype), "-", "-", b.layout.c_str());
+                        cls, recipe::to_string(it.dtype), "-", "-", b.layout.c_str());
             continue;
         }
-        std::printf("%-12llu %-5s %-6s %10llu %8lld %s\n", static_cast<unsigned long long>(it.offset),
-                    it.ulp ? "ulp" : "exact", recipe::to_string(it.dtype),
-                    static_cast<unsigned long long>(b.cmp.differing), static_cast<long long>(b.cmp.max_ulp),
-                    b.cmp.pass ? "ok" : "FAIL");
+        if (it.lut != recipe::LutPart::none) {
+            // One line per blob: the pair's differing groups and worst SSE ratio.
+            if (it.lut == recipe::LutPart::values) {
+                ++lut_pairs;
+                lut_groups += b.lut_groups;
+                lut_differing += b.lut_groups_differing;
+                lut_worst = std::max(lut_worst, b.lut_worst_ratio);
+            }
+            std::printf("%-12llu %-5s %-6s %10llu %8s %s (groups %llu/%llu differ, worst SSE ratio %.6f)%s%s\n",
+                        static_cast<unsigned long long>(it.offset), cls, recipe::to_string(it.dtype),
+                        static_cast<unsigned long long>(b.lut_groups_differing), "-", b.cmp.pass ? "ok" : "FAIL",
+                        static_cast<unsigned long long>(b.lut_groups_differing),
+                        static_cast<unsigned long long>(b.lut_groups), b.lut_worst_ratio,
+                        b.lut_note.empty() ? "" : ": ", b.lut_note.c_str());
+            continue;
+        }
+        std::printf("%-12llu %-5s %-6s %10llu %8lld %s\n", static_cast<unsigned long long>(it.offset), cls,
+                    recipe::to_string(it.dtype), static_cast<unsigned long long>(b.cmp.differing),
+                    static_cast<long long>(b.cmp.max_ulp), b.cmp.pass ? "ok" : "FAIL");
+    }
+    if (lut_pairs > 0) {
+        std::printf("lut: %llu palettized weights, %llu of %llu groups differ, worst SSE ratio %.6f\n",
+                    static_cast<unsigned long long>(lut_pairs), static_cast<unsigned long long>(lut_differing),
+                    static_cast<unsigned long long>(lut_groups), lut_worst);
     }
     const bool ok = v.pass;
     std::printf("%s\n", ok ? "PASS" : "FAIL");

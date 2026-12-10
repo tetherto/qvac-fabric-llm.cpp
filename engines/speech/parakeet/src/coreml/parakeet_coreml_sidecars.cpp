@@ -292,7 +292,8 @@ std::vector<std::shared_ptr<pcm::Slot>> CoremlSidecars::slots() const {
 
 const std::vector<std::string> & encoder_template_ids() {
     static const std::vector<std::string> ids = {
-        "parakeet-eou-120m-f1301",  // EOU 120M, the steady-state streaming window
+        "parakeet-eou-120m-f1301",     // EOU 120M, the steady-state streaming window
+        "parakeet-tdt-600m-f1501-p6",  // TDT 0.6B v3 at 15 s, 6-bit palettized weights
     };
     return ids;
 }

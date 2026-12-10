@@ -145,11 +145,12 @@ the full GGUF.
 On a Core ML build, `PARAKEET_TEST_GENERATED_ENCODER_GGUFS` names GGUFs whose
 encoder the device tests generate from the GGUF alone: semicolon-separated
 `<family>=<path>` entries, each GGUF in a directory with no
-`-encoder.mlmodelc` beside it. The only family this library has an encoder
-template for is `eou` (the EOU 120M GGUF; CI stages the registry's f16 one).
-Configure fails on an entry that is not `<family>=<path>` with a lower-case
-identifier as the family, or that names another family. The `eou` entry
-registers (label `coreml-generated`, never skipped):
+`-encoder.mlmodelc` beside it. This library has encoder templates for two
+families: `eou` (the EOU 120M GGUF; CI stages the registry's f16 one) and
+`tdt` (the TDT 0.6B v3 GGUF; CI stages its q8_0 one). Configure fails on an
+entry that is not `<family>=<path>` with a lower-case identifier as the
+family, or that names another family. The `eou` entry registers (label
+`coreml-generated`, never skipped):
 
 - `test-parakeet-coreml-stream-window-gate-generated-eou`: a default
   StreamSession over the 160 s `abcba.wav` runs every full window on the
@@ -168,8 +169,22 @@ registers (label `coreml-generated`, never skipped):
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
   charge nothing.
 
+The `tdt` entry registers (label `coreml-generated`, never skipped):
+
+- `test-transcribe-coreml-parity-generated-tdt`: from an empty cache, the
+  encoder is generated from `parakeet-tdt-600m-f1501-p6` and `jfk.wav` gives
+  ggml's tokens, segments and streaming result on it, batch and streaming;
+- `test-parakeet-coreml-long-form-gate-generated-tdt`: on the encoder that run
+  generated, `jfk.wav` runs on Core ML and the 160 s `abcba.wav` (over the
+  15 s capacity) runs on the ggml encoder alone (no Core ML dispatch) with
+  the ggml tokens.
+
 Each gate removes and recreates its own cache directory under the build tree
-(`coreml-generated-encoder-cache/`) before it runs.
+(`coreml-generated-encoder-cache/`) before it runs, except the TDT long-form
+gate, which reuses the parity gate's. The gates that compare
+Core ML with ggml run each Engine in a child that re-executes the test binary
+(`posix_spawn`): a child that only forked cannot compile Metal pipelines, and
+ggml aborts there. A child that fails reports its exit status or signal.
 `test-parakeet-eou-encoder-template-match` (`-L coreml-runtime`, model-free)
 checks the template's match on twins of its reference GGUF: the reference
 geometry, mixed q8_0 / q4_0 matrices and the registry's recorded
@@ -177,6 +192,11 @@ geometry, mixed q8_0 / q4_0 matrices and the registry's recorded
 0.6B-shaped GGUF, or an EOU GGUF holding an optional encoder bias get
 `no_template`; every matrix source accepts each block type ggml reads. With
 the `eou` entry set, the staged GGUF itself must match too.
+`test-parakeet-tdt-encoder-template-match` checks the TDT 0.6B v3 template the
+same way: the reference geometry and mixed q8_0 / q4_0 matrices match; another
+model type, depth, width, mel-bin count, bias or attention setting, causal
+downsampling, a causal convolution, or a GGUF holding an optional encoder bias
+get `no_template`. With the `tdt` entry set, the staged GGUF must match too.
 
 ### Hexagon NPU tests
 

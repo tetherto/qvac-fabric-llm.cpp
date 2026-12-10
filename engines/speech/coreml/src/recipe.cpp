@@ -3,6 +3,7 @@
 #include "qvac_coreml/recipe.h"
 
 #include "milblob.h"
+#include "palettize.h"
 #include "sha256.h"
 #include "shape.h"
 
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <string>
 #include <tuple>
 
 namespace QVAC_COREML_NS {
@@ -35,9 +37,71 @@ const char * to_string(DType d) {
     return "?";
 }
 
-const char * to_string(BlobType b) { return b == BlobType::fp16 ? "fp16" : "fp32"; }
+const char * to_string(BlobType b) {
+    switch (b) {
+        case BlobType::fp16: return "fp16";
+        case BlobType::fp32: return "fp32";
+        case BlobType::uint1: return "uint1";
+        case BlobType::uint2: return "uint2";
+        case BlobType::uint3: return "uint3";
+        case BlobType::uint4: return "uint4";
+        case BlobType::uint6: return "uint6";
+        case BlobType::uint8: return "uint8";
+        case BlobType::int32: return "int32";
+    }
+    return "?";
+}
 
 size_t blob_type_size(BlobType b) { return b == BlobType::fp16 ? 2 : 4; }
+
+uint32_t blob_type_bits(BlobType b) {
+    switch (b) {
+        case BlobType::fp16: return 16;
+        case BlobType::fp32: return 32;
+        case BlobType::uint1: return 1;
+        case BlobType::uint2: return 2;
+        case BlobType::uint3: return 3;
+        case BlobType::uint4: return 4;
+        case BlobType::uint6: return 6;
+        case BlobType::uint8: return 8;
+        case BlobType::int32: return 32;
+    }
+    return 0;
+}
+
+uint64_t blob_bytes(BlobType b, uint64_t count) {
+    // Without forming count x bits, which overflows for the largest counts.
+    const uint64_t bits = blob_type_bits(b);
+    if (bits % 8 == 0) return count * (bits / 8);
+    return count / 8 * bits + (count % 8 * bits + 7) / 8;
+}
+
+uint32_t blob_mil_dtype(BlobType b) {
+    switch (b) {
+        case BlobType::fp16: return milblob::FLOAT16;
+        case BlobType::fp32: return milblob::FLOAT32;
+        case BlobType::uint1: return milblob::UINT1;
+        case BlobType::uint2: return milblob::UINT2;
+        case BlobType::uint3: return milblob::UINT3;
+        case BlobType::uint4: return milblob::UINT4;
+        case BlobType::uint6: return milblob::UINT6;
+        case BlobType::uint8: return milblob::UINT8;
+        case BlobType::int32: return milblob::INT32;
+    }
+    return 0;
+}
+
+std::optional<BlobType> index_blob_type(int64_t nbits) {
+    switch (nbits) {
+        case 1: return BlobType::uint1;
+        case 2: return BlobType::uint2;
+        case 3: return BlobType::uint3;
+        case 4: return BlobType::uint4;
+        case 6: return BlobType::uint6;
+        case 8: return BlobType::uint8;
+        default: return std::nullopt;
+    }
+}
 
 const Source * Recipe::find_source(std::string_view name) const {
     for (const Source & s : sources) {
@@ -415,9 +479,9 @@ ExprP parse_expr(Cursor & c, int depth = 0) {
 const std::set<std::string> kOps = {"t",    "f32",   "f64",  "f16",  "add",   "mul", "div",   "recip", "clip",
                                     "reshape", "permute", "take", "concat", "slice", "neg", "zeros", "ones", "lit",
                                     "sub", "sqrt", "meta_f", "meta_s", "provided", "tile", "exp", "l2norm",
-                                    "sin",  "cos"};
+                                    "sin",  "cos", "lut_indices", "lut_values", "i32", "matmul"};
 // Ops that exist in the language but belong to a later generator version.
-const std::set<std::string> kLaterOps = {"full", "matmul"};
+const std::set<std::string> kLaterOps = {"full"};
 
 std::string shape_str(const std::vector<int64_t> & s) {
     std::string o = "[";
@@ -469,8 +533,38 @@ public:
         }
     }
 
-    // The top cast of a blob: f16(f32 array) for fp16, f32(x) for fp32.
-    void blob_top(Expr & e, BlobType dt) {
+    // The top cast of a blob: f16(f32 array) for fp16, f32(x) for fp32, and
+    // lut_indices(x, nbits, ...) for a uint<nbits> blob. `allow_lut`: a blob
+    // line (a patch line takes no palettized weight); lut_part() then tells
+    // whether the blob is half of a palettized weight.
+    void blob_top(Expr & e, BlobType dt, bool allow_lut = false) {
+        lut_part_ = LutPart::none;
+        lut_key_.clear();
+        if (dt == BlobType::int32) {
+            // i32(x): x's values as int32; each must be an integer in range
+            // (checked when evaluated).
+            if (e.kind != Expr::Kind::call || e.text != "i32") {
+                throw RecipeError(e.line, "an int32 blob must end in i32(...)");
+            }
+            arity(e, 1);
+            array(*e.args[0], "i32");
+            e.dtype = DType::f32;  // nominal; the blob dtype carries int32
+            e.shape = e.args[0]->shape;
+            e.ulp = e.args[0]->ulp;
+            return;
+        }
+        if (dt != BlobType::fp16 && dt != BlobType::fp32) {
+            if (!allow_lut || e.kind != Expr::Kind::call || e.text != "lut_indices") {
+                throw RecipeError(e.line, std::string("a ") + to_string(dt) + " blob must be lut_indices(...)");
+            }
+            lut(e, LutPart::indices);
+            if (blob_type_bits(dt) != static_cast<uint32_t>(e.args[1]->number)) {
+                throw RecipeError(e.line, std::string("a ") + to_string(dt) + " blob holds " +
+                                              std::to_string(blob_type_bits(dt)) + "-bit indices, lut_indices() has nbits " +
+                                              std::to_string(static_cast<int64_t>(e.args[1]->number)));
+            }
+            return;
+        }
         const char * want = dt == BlobType::fp16 ? "f16" : "f32";
         if (e.kind != Expr::Kind::call || e.text != want) {
             throw RecipeError(e.line, std::string("a ") + to_string(dt) + " blob must end in " + want + "(...)");
@@ -480,7 +574,12 @@ public:
             return;
         }
         arity(e, 1);
-        value(*e.args[0]);
+        Expr & inner = *e.args[0];
+        if (allow_lut && inner.kind == Expr::Kind::call && inner.text == "lut_values") {
+            lut(inner, LutPart::values);
+        } else {
+            value(inner);
+        }
         if (e.args[0]->dtype != DType::f32) {
             throw RecipeError(e.line, std::string("f16() takes f32, not ") + to_string(e.args[0]->dtype) +
                                           " (cast explicitly, e.g. f16(f32(x)))");
@@ -490,7 +589,50 @@ public:
         e.ulp = e.args[0]->ulp;
     }
 
+    // The palettized part blob_top() last checked (none for any other blob)
+    // and its pair key.
+    LutPart lut_part() const { return lut_part_; }
+    const std::string & lut_key() const { return lut_key_; }
+
 private:
+    // lut_indices / lut_values(x, nbits, group, axis): `x` a let of f32
+    // values; nbits 1, 2, 3, 4, 6 or 8; `group` channels per LUT along `axis`
+    // (0: the whole axis), dividing the axis.
+    void lut(Expr & e, LutPart part) {
+        arity(e, 4);
+        const Expr & x = *e.args[0];
+        if (x.kind != Expr::Kind::name) throw RecipeError(e.line, e.text + "() takes a let name as its weight");
+        value(*e.args[0]);
+        if (x.dtype != DType::f32 || x.shape.empty()) {
+            throw RecipeError(e.line, e.text + "() needs an f32 array (cast explicitly, e.g. f32(x))");
+        }
+        const int64_t nbits = integer(*e.args[1], "lut nbits");
+        if (!index_blob_type(nbits)) throw RecipeError(e.line, e.text + "() nbits must be 1, 2, 3, 4, 6 or 8");
+        const int64_t group = integer(*e.args[2], "lut group");
+        const int64_t axis = integer(*e.args[3], "lut axis");
+        const int64_t rank = static_cast<int64_t>(x.shape.size());
+        if (axis < 0 || axis >= rank) throw RecipeError(e.line, e.text + "() axis out of range");
+        const int64_t channels = x.shape[static_cast<size_t>(axis)];
+        const int64_t size = group == 0 ? channels : group;
+        if (group < 0 || channels % size != 0) {
+            throw RecipeError(e.line, e.text + "() group " + std::to_string(group) + " does not divide the " +
+                                          std::to_string(channels) + " channels of axis " + std::to_string(axis));
+        }
+        e.dtype = DType::f32;
+        e.ulp = false;
+        if (part == LutPart::indices) {
+            e.shape = x.shape;
+        } else {
+            // coremltools' LUT shape: the groups on `axis`, the palette, then
+            // the cluster dimension (1).
+            e.shape.assign(static_cast<size_t>(rank) + 2, 1);
+            e.shape[static_cast<size_t>(axis)] = channels / size;
+            e.shape[static_cast<size_t>(rank)] = int64_t{1} << nbits;
+        }
+        lut_part_ = part;
+        lut_key_ = x.text + "|" + std::to_string(nbits) + "|" + std::to_string(size) + "|" + std::to_string(axis);
+    }
+
     static void arity(const Expr & e, size_t n) {
         if (e.args.size() != n) {
             throw RecipeError(e.line, e.text + "() takes " + std::to_string(n) + " argument(s), got " +
@@ -789,6 +931,22 @@ private:
             e.ulp = e.args[0]->ulp;
             return;
         }
+        if (op == "matmul") {
+            // [m, k] x [k, n] -> [m, n], each output summed over k in order in f64.
+            arity(e, 2);
+            array(*e.args[0], "matmul");
+            array(*e.args[1], "matmul");
+            const std::vector<int64_t> & a = e.args[0]->shape;
+            const std::vector<int64_t> & b = e.args[1]->shape;
+            if (a.size() != 2 || b.size() != 2) throw RecipeError(e.line, "matmul() takes two 2-D arrays");
+            if (a[1] != b[0]) {
+                throw RecipeError(e.line, "matmul() " + shape_str(a) + " x " + shape_str(b) + ": inner dims differ");
+            }
+            e.dtype = promote(e.args[0]->dtype, e.args[1]->dtype);
+            e.shape = {a[0], b[1]};
+            e.ulp = true;  // a reduction: the exporter may sum in another order or precision
+            return;
+        }
         if (op == "exp" || op == "sin" || op == "cos") {
             arity(e, 1);
             value(*e.args[0]);
@@ -816,6 +974,11 @@ private:
             e.dtype = e.args[0]->dtype;
             e.ulp = true;  // a reduction: the exporter may sum in another order or precision
             return;
+        }
+        if (op == "i32") throw RecipeError(e.line, "i32() is only the top cast of an int32 blob");
+        if (op == "lut_indices" || op == "lut_values") {
+            throw RecipeError(e.line, op + "() is only the value of a blob line (lut_indices of a uint<nbits> blob, "
+                                           "f16(lut_values(...)) of an fp16 one)");
         }
         if (op == "meta_f") {
             const Meta * m = meta_arg(e);
@@ -893,6 +1056,8 @@ public:
 private:
     const Recipe & r_;
     std::map<std::string, ExprP> lets_;
+    LutPart lut_part_ = LutPart::none;
+    std::string lut_key_;
 };
 
 bool is_hex64(const std::string & s) {
@@ -997,6 +1162,7 @@ Recipe parse(std::string_view text, const ParseContext & ctx) {
     std::set<std::string> source_names;
     std::set<std::string> meta_keys;
     Checker checker(r);
+    std::map<std::string, std::pair<bool, bool>> lut_pairs;  // key -> (indices, values) seen
     bool seen_meta = false;
     bool seen_item = false;
     bool ended = false;
@@ -1096,16 +1262,51 @@ Recipe parse(std::string_view text, const ParseContext & ctx) {
                 it.dtype = BlobType::fp16;
             } else if (dt == "fp32") {
                 it.dtype = BlobType::fp32;
+            } else if (dt == "int32") {
+                it.dtype = BlobType::int32;
+            } else if (dt.rfind("uint", 0) == 0 && dt.size() == 5 && dt[4] >= '1' && dt[4] <= '8' &&
+                       index_blob_type(dt[4] - '0')) {
+                it.dtype = *index_blob_type(dt[4] - '0');
             } else {
-                c.fail("blob dtype must be fp16 or fp32, got '" + dt + "'");
+                c.fail("blob dtype must be fp16, fp32, int32 or uint1/2/3/4/6/8, got '" + dt + "'");
             }
             c.sp();
             it.count = c.uint();
             c.sp();
             it.expr = parse_expr(c);
             c.end();
-            checker.blob_top(*it.expr, it.dtype);
+            checker.blob_top(*it.expr, it.dtype, true);
             it.ulp = it.expr->ulp;
+            it.lut = checker.lut_part();
+            it.lut_key = checker.lut_key();
+            if (it.lut == LutPart::indices) {
+                // fp16_kmeans() costs O(k n^2): seconds per group from a few
+                // thousand values below the kmeans1d size (README.md).
+                const Expr & x = *it.expr->args[0];
+                const size_t axis = static_cast<size_t>(it.expr->args[3]->number);
+                const int64_t channels = x.shape[axis];
+                const int64_t group = static_cast<int64_t>(it.expr->args[2]->number);
+                const int64_t size = group == 0 ? channels : group;
+                const uint64_t values = channels <= 0 ? 0
+                                                      : static_cast<uint64_t>(elements(x.shape, it.line) / channels) *
+                                                            static_cast<uint64_t>(size);
+                if (values >= palettize::SLOW_FP16_KMEANS_VALUES && values < palettize::KMEANS1D_MIN_VALUES) {
+                    r.warnings.push_back("recipe:" + std::to_string(it.line) + ": lut_indices() makes " +
+                                         std::to_string(channels / size) + " groups of " + std::to_string(values) +
+                                         " values; a group under " + std::to_string(palettize::KMEANS1D_MIN_VALUES) +
+                                         " values is clustered by the exhaustive fp16 search, O(k n^2), which "
+                                         "takes seconds per group at this size (README.md)");
+                }
+            }
+            if (it.lut != LutPart::none) {
+                auto & seen = lut_pairs[it.lut_key];
+                bool & part = it.lut == LutPart::indices ? seen.first : seen.second;
+                if (part) {
+                    c.fail(std::string("a second ") + (it.lut == LutPart::indices ? "lut_indices" : "lut_values") +
+                           " blob of the same weight and arguments");
+                }
+                part = true;
+            }
             const int64_t n = elements(it.expr->shape, it.line);
             if (static_cast<uint64_t>(n) != it.count) {
                 c.fail("blob declares " + std::to_string(it.count) + " elements, its expression has " +
@@ -1120,7 +1321,7 @@ Recipe parse(std::string_view text, const ParseContext & ctx) {
             static_assert(MAX_UINT_LITERAL <= std::numeric_limits<uint64_t>::max() - milblob::METADATA_BYTES -
                                                   4 * detail::MAX_ELEMENTS - milblob::ALIGN,
                           "a blob's end offset must fit in uint64_t");
-            data_end = it.offset + milblob::METADATA_BYTES + it.count * blob_type_size(it.dtype);
+            data_end = it.offset + milblob::METADATA_BYTES + blob_bytes(it.dtype, it.count);
             running = milblob::align_up(data_end);
             ++blobs;
             r.items.push_back(std::move(it));
@@ -1197,6 +1398,12 @@ Recipe parse(std::string_view text, const ParseContext & ctx) {
         c.fail("unknown line '" + kw + "'");
     }
     if (!ended) throw RecipeError(0, "missing 'end'");
+    for (const auto & [key, parts] : lut_pairs) {
+        if (!parts.first || !parts.second) {
+            throw RecipeError(0, "palettized weight " + key + " has no " +
+                                     (parts.first ? "lut_values" : "lut_indices") + " blob");
+        }
+    }
     if (blobs != r.blob_count) {
         throw RecipeError(0, "header declares " + std::to_string(r.blob_count) + " blobs, the recipe has " +
                                  std::to_string(blobs));
@@ -1327,6 +1534,17 @@ void Template::init(bool hash_files) {
         if (auto a = it->find("architecture"); a != it->end() && a->is_string()) info_.match_architecture = *a;
         if (auto m = it->find("metadata"); m != it->end()) {
             if (!m->is_object()) throw std::runtime_error("template.json: match.metadata must be an object");
+            // A value is the one the GGUF must hold, or {"one_of": [...]}:
+            // any of those (a GGUF value is never an object).
+            for (auto v = m->begin(); v != m->end(); ++v) {
+                if (!v->is_object()) continue;
+                const auto one = v->find("one_of");
+                if (v->size() != 1 || one == v->end() || !one->is_array() || one->empty() ||
+                    std::any_of(one->begin(), one->end(), [](const nlohmann::json & x) { return x.is_object(); })) {
+                    throw std::runtime_error("template.json: match.metadata " + v.key() +
+                                             " must be a value or {\"one_of\": [values]}");
+                }
+            }
             info_.match_metadata_json = m->dump();
         }
         if (auto a = it->find("absent_tensors"); a != it->end()) {
@@ -1492,8 +1710,15 @@ MatchResult match(const Template & t, const TensorSource & src) {
                 return m;
             }
             const nlohmann::json g = nlohmann::json::parse(got, nullptr, false);
-            if (g != it.value()) {
-                m.reason = "metadata " + it.key() + " is " + got + ", the template needs " + it.value().dump();
+            const nlohmann::json & v = it.value();
+            if (v.is_object()) {
+                const nlohmann::json & one = v.at("one_of");
+                if (std::find(one.begin(), one.end(), g) == one.end()) {
+                    m.reason = "metadata " + it.key() + " is " + got + ", the template needs one of " + one.dump();
+                    return m;
+                }
+            } else if (g != v) {
+                m.reason = "metadata " + it.key() + " is " + got + ", the template needs " + v.dump();
                 return m;
             }
         }
