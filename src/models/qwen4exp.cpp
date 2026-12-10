@@ -785,11 +785,11 @@ public:
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
     // sequences of a unified cache cost nothing
-    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
-    // the query tile of the flash attention kernels
+    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per
+    // kv_rows_grp_n tokens: 8, the query tile of the flash attention kernels, or 2 on Metal's matrix-unit kernel
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
-    // without fused_kv_rows_grp (Metal) the prompt-size ubatches take the dense mask
+    // without fused_kv_rows_grp (Metal without the matrix-unit kernel) the prompt-size ubatches take the dense mask
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
@@ -797,7 +797,12 @@ public:
         if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
             return 1;
         }
-        return cparams.fused_kv_rows_grp ? 8 : 0;
+        // LLAMA_QSA_SEL_GROUP=0/1/2/4/8: the prompt-size ubatches take the dense mask, or a list per that many tokens
+        static const int forced = getenv("LLAMA_QSA_SEL_GROUP") ? atoi(getenv("LLAMA_QSA_SEL_GROUP")) : -1;
+        if (forced == 0 || forced == 1 || forced == 2 || forced == 4 || forced == 8) {
+            return forced > 1 && !cparams.fused_kv_rows_grp ? 0 : (uint32_t) forced;
+        }
+        return cparams.fused_kv_rows_grp ? cparams.kv_rows_grp_n : 0;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
