@@ -265,7 +265,8 @@ static bool is_bool_arg(const common_arg & arg) {
     return !arg.args_neg.empty();
 }
 
-static std::string parse_bool_arg(const common_arg & arg, const std::string & key, const std::string & value) {
+static std::string parse_bool_arg(const common_arg & arg, const std::string & key, const std::string & value,
+                                  const std::string & preset_name) {
     bool negated = false;
     for (const auto & neg_arg : arg.args_neg) {
         negated = negated || rm_leading_dashes(neg_arg) == key;
@@ -276,7 +277,7 @@ static std::string parse_bool_arg(const common_arg & arg, const std::string & ke
         negated = negated || (env == key && env != arg.env);
     }
     // a negated key takes the inverse of its value (unlike the LLAMA_ARG_NO_ variable, which disables
-    // the option whenever set); other values are rejected, as parse_bool_value does for the CLI and env
+    // the option whenever set); other values are rejected, as for environment variables (parse_bool_value)
     if (negated) {
         if (common_arg_utils::is_truthy(value)) {
             return "false";
@@ -284,7 +285,9 @@ static std::string parse_bool_arg(const common_arg & arg, const std::string & ke
         if (common_arg_utils::is_falsey(value)) {
             return "true";
         }
-        throw std::runtime_error(string_format("invalid boolean value '%s' for '%s'", value.c_str(), key.c_str()));
+        throw std::runtime_error(string_format(
+            "invalid boolean value for '%s' in preset '%s' (expected true, 1, on, enabled, false, 0, off or disabled)",
+            key.c_str(), preset_name.c_str()));
     }
     return value;
 }
@@ -330,7 +333,7 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
             if (key_to_opt.find(key) != key_to_opt.end()) {
                 const auto & opt = key_to_opt.at(key);
                 if (is_bool_arg(opt)) {
-                    preset.options[opt] = parse_bool_arg(opt, key, value);
+                    preset.options[opt] = parse_bool_arg(opt, key, value, preset.name);
                 } else {
                     preset.options[opt] = value;
                 }

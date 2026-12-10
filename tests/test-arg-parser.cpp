@@ -500,7 +500,9 @@ static void test(void) {
                 common_preset bad_global;
                 ctx.load_from_ini(path, bad_global);
             } catch (const std::runtime_error & e) {
-                rejected = std::string(e.what()).find("invalid boolean value") != std::string::npos;
+                const std::string msg = e.what();
+                rejected = msg.find("invalid boolean value") != std::string::npos &&
+                           msg.find("in preset 'bad'") != std::string::npos;
             }
             assert(rejected);
         }
