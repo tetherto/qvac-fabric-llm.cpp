@@ -14204,6 +14204,8 @@ static void add_mmid_routed_pair_cases(std::vector<std::unique_ptr<test_case>> &
                 cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, rows));
             }
             cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, 137, 4, 2, 512, 256, true));
+            cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, 137, 4, 2, 1024, 256, true));
+            cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_F32,  137, 4, 2, 1024,  67, true));
             cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_F32,  137, 4, 2, 256,  67, true));
             cases.emplace_back(new test_mmid_routed_pair(type, GGML_TYPE_Q6_K, 137, 4, 2, 256, 256, true, true));
         }

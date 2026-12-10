@@ -86,9 +86,21 @@ struct WeightRaw {
 #endif
 };
 
+#if defined(ROUTED_PAIR_BITS) && !defined(DATA_A_Q6_K)
+#define HDR_HOIST
+struct HdrRaw {
+    uvec4 head;
+#if defined(DATA_A_Q5_K)
+    uvec4 high;
+#endif
+};
+#endif
+
 #include "mul_mm_id_routed_fetch.glsl"
 #ifdef ROUTED_PAIR_BITS
 #define fetch_weight fetch_up_weight
+#define fetch_codes fetch_up_codes
+#define fetch_hdr fetch_up_hdr
 #define data_a data_up
 #define data_a16 data_up16
 #define data_a4 data_up4
@@ -97,6 +109,23 @@ struct WeightRaw {
 #undef data_a16
 #undef data_a
 #undef fetch_weight
+#undef fetch_codes
+#undef fetch_hdr
+
+#ifdef HDR_HOIST
+uvec4 fetch_pair_codes(uint block, uint k0, uint half_k) {
+    [[dont_flatten]] if (gl_SubgroupID < PAIR_WAVES) {
+        return fetch_codes(block, k0, half_k);
+    }
+    return fetch_up_codes(block, k0, half_k);
+}
+HdrRaw fetch_pair_hdr(uint block, uint k0, uint half_k) {
+    [[dont_flatten]] if (gl_SubgroupID < PAIR_WAVES) {
+        return fetch_hdr(block, k0, half_k);
+    }
+    return fetch_up_hdr(block, k0, half_k);
+}
+#endif
 
 // A wave fetches only its projection; its partner wave has exactly the same weight offsets.
 WeightRaw fetch_pair_weight(uint block, uint k0, uint half_k) {
@@ -106,6 +135,10 @@ WeightRaw fetch_pair_weight(uint block, uint k0, uint half_k) {
     return fetch_up_weight(block, k0, half_k);
 }
 #define fetch_weight fetch_pair_weight
+#ifdef HDR_HOIST
+#define fetch_codes fetch_pair_codes
+#define fetch_hdr fetch_pair_hdr
+#endif
 #endif
 
 uvec2 decode_word(uint word, vec2 dm) {
@@ -270,7 +303,13 @@ void scatter_fragment(ACC_FRAG sum, uint wave, uint m0, uint n0, uint live_rows)
 // one K loop per tile kind, so the full-tile accumulate has no per-fragment branch
 void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B_LOADS], uint b_dst, uint live_rows,
             inout ACC_FRAG sums[NF]) {
+#ifdef HDR_HOIST
+    HdrRaw hdr_cur = fetch_hdr(weight, 0, a_half);
+    HdrRaw hdr_next = hdr_cur;
+    uvec4 codes_a = fetch_codes(weight, 0, a_half);
+#else
     WeightRaw raw_a = fetch_weight(weight, 0, a_half);
+#endif
     uvec4 raw_b[B_LOADS];
     [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
         raw_b[i] = data_b[b_off[i]];
@@ -279,12 +318,33 @@ void k_loop(const bool full, uint weight, uint a_half, bool live_m, uint b_off[B
         [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
             lds_b[b_dst + i * B_LOAD_ROWS * LDS_STRIDE] = raw_b[i];
         }
+#ifdef HDR_HOIST
+        const uint HDR_STAGES = QUANT_K / BK;
+        const uint stage = (k0 / BK) % HDR_STAGES;
+        if (stage == 0 && k0 != 0) {
+            hdr_cur = hdr_next;
+        }
+        WeightRaw cur;
+        cur.head = hdr_cur.head;
+        cur.codes = codes_a;
+#if defined(DATA_A_Q5_K)
+        cur.high = hdr_cur.high;
+#endif
+#else
         const WeightRaw cur = raw_a;
+#endif
         barrier();
 
         const uint next_k = k0 + BK;
         if (next_k < p.K) {
+#ifdef HDR_HOIST
+            codes_a = fetch_codes(weight, next_k, a_half);
+            if (stage == HDR_STAGES - 1) {
+                hdr_next = fetch_hdr(weight, next_k, a_half);
+            }
+#else
             raw_a = fetch_weight(weight, next_k, a_half);
+#endif
             [[unroll]] for (uint i = 0; i < B_LOADS; ++i) {
                 raw_b[i] = data_b[b_off[i] + next_k / VEC_K];
             }

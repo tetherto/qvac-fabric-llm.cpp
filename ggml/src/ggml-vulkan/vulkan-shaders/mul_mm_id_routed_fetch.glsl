@@ -32,3 +32,32 @@ WeightRaw fetch_weight(uint block, uint k0, uint half_k) {
 #endif
     return raw;
 }
+
+#if defined(HDR_HOIST)
+// The header and the Q5 high bits sit at the same addresses for all four stages of a superblock.
+HdrRaw fetch_hdr(uint block, uint k0, uint half_k) {
+    block += k0 / QUANT_K;
+#if defined(DATA_A_Q4_K)
+    const uint base = block * 36;
+#else
+    const uint base = block * 44;
+#endif
+    HdrRaw h;
+    h.head = data_a4[base / 4];
+#if defined(DATA_A_Q5_K)
+    h.high = data_a4[(base + 4 + half_k * (F / 4)) / 4];
+#endif
+    return h;
+}
+
+uvec4 fetch_codes(uint block, uint k0, uint half_k) {
+    const uint group = (k0 % QUANT_K) / GROUP_K;
+    block += k0 / QUANT_K;
+#if defined(DATA_A_Q4_K)
+    const uint base = block * 36, qs_offset = 4;
+#else
+    const uint base = block * 44, qs_offset = 12;
+#endif
+    return data_a4[(base + qs_offset + 8 * (group / 2) + half_k * (F / 4)) / 4];
+}
+#endif
