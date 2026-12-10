@@ -1902,6 +1902,7 @@ struct ggml_backend_vk_context {
     bool fa_mr_groups_enabled = true; // test switch: off runs the row-sparse multi-row kernel over 16-key tiles
     bool select_mask_enabled = true;
     bool fa_mr_vstage_enabled = true; // test switch: off makes the group-list kernel read the V^T scratch
+    bool fa_mr_list4_enabled = true;  // test switch: off keeps 8-token lists at every KV length
     bool fa_mr_lb_enabled = true;     // test switch: off runs the staged-V group-list route from the shared module
     bool fa_prep_fuse_enabled = true;
     vk::Fence fence, almost_ready_fence;
@@ -2119,6 +2120,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> dense_n_chunk_wide_count {}; // wide GEMMs of a small weight run as column chunks
     std::atomic<uint64_t> fa_mr_groups_count {}; // multi-row FA dispatches over the kept 4-key group lists
     std::atomic<uint64_t> fa_mr_vstage_count {}; // group-list FA dispatches that stage V rows in LDS
+    std::atomic<uint64_t> fa_mr_list4_count {};  // group-list FA dispatches over 4-token lists
     std::atomic<uint64_t> fa_mr_lb_count {};     // staged-V group-list FA dispatches from the MR_LB module
     std::atomic<uint64_t> fa_prep_fuse_count {};
     std::atomic<uint64_t> indexer_fast_count {};

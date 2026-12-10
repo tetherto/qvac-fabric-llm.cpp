@@ -1986,6 +1986,9 @@ static constexpr uint32_t GGML_VK_FA_VT_TILE = 64;
 // multi-row FA over a row-sparse mask: all eight heads of a GQA group per workgroup, so a mask_opt row block is
 // 8 tokens, and one mask_opt block per 16-key tile
 static constexpr uint32_t GGML_VK_FA_MR_SPARSE_H  = 8;
+// 4-token key lists: all sixteen heads of two KV heads per workgroup, so a list covers 4 tokens instead of 8
+static constexpr uint32_t GGML_VK_FA_MR_LIST4_H   = 16;
+static constexpr uint32_t GGML_VK_FA_MR_LIST4_MIN_KV_DEFAULT = 8192;
 static constexpr uint32_t GGML_VK_FA_MR_SPARSE_BC = FA_SHARED_MR_GROUP_KEYS * FA_SHARED_MR_GROUPS_PER_TILE;
 static constexpr uint32_t GGML_VK_FA_MR_BC        = 64;
 static_assert(64 / GGML_VK_FA_MR_SPARSE_H == FA_SHARED_MR_LIST_ROWS, "a group list covers one workgroup's tokens");
@@ -13926,6 +13929,16 @@ static int ggml_vk_fa_mr_h_env() {
     return env;
 }
 
+// GGML_VK_FA_MR_LIST4_MIN_KV, read once: the smallest KV length at which a sparse prefill with 16 heads over 2 KV heads
+// takes 4-token key lists; unset = GGML_VK_FA_MR_LIST4_MIN_KV_DEFAULT, 0 = never
+static uint32_t ggml_vk_fa_mr_list4_min_kv() {
+    static const uint32_t env = [] {
+        const char * e = getenv("GGML_VK_FA_MR_LIST4_MIN_KV");
+        return e != nullptr ? (uint32_t) atoll(e) : GGML_VK_FA_MR_LIST4_MIN_KV_DEFAULT;
+    }();
+    return env;
+}
+
 // GGML_VK_FA_VT, read once: unset = default routing, 1 = on everywhere, 0 = off (see ggml_vk_flash_attn)
 static int ggml_vk_fa_vt_env() {
     static const int env = [] {
@@ -14344,6 +14357,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool use_mr_vstage = use_mr_groups && HSV == 256 && ctx->fa_mr_vstage_enabled && ggml_vk_fa_mr_vstage_env() &&
                                (v_stride % 8) == 0 && (nbv2_eff % 16) == 0 && (nbv3_eff % 16) == 0;
     const bool use_mr_lb = use_mr_vstage && ctx->fa_mr_lb_enabled && ggml_vk_fa_mr_lb_env();
+    const uint32_t list4_min_kv = ggml_vk_fa_mr_list4_min_kv();
+    // 4-token lists: the staged-V group-list route over sixteen heads of two KV heads, once the cache is long enough that the 8-token union has outgrown the 4-token one
+    const bool use_mr_list4 = use_mr_vstage && mr_h == GGML_VK_FA_MR_SPARSE_H && fa_mr_h_env <= 0 && ctx->fa_mr_list4_enabled &&
+                              list4_min_kv != 0 && nek1 >= (int64_t) list4_min_kv && qk_ratio_mr == GGML_VK_FA_MR_SPARSE_H &&
+                              neq2 == (int64_t)GGML_VK_FA_MR_LIST4_H && nek2 == 2;
     // Each head tile scans the same mask. Limit replication to two workgroups per token tile.
     const bool use_mr_prep = ctx->fa_prep_fuse_enabled && use_mr_lb && radv_rdna3 && neq3 == 1 &&
                              neq2 <= 2 * mr_h && nem0 == KV && nem1 == N && KV <= 65536;
@@ -14364,24 +14382,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         use_mask_opt = false;
     }
     if (use_mr) {
-        tuning_params.block_rows = 64 / mr_h;
+        const uint32_t mr_h_eff = use_mr_list4 ? GGML_VK_FA_MR_LIST4_H : mr_h;
+        tuning_params.block_rows = 64 / mr_h_eff;
         tuning_params.block_cols = mr_sparse_rows ? GGML_VK_FA_MR_SPARSE_BC : GGML_VK_FA_MR_BC;
-        tuning_params.row_split = mr_h;
+        tuning_params.row_split = mr_h_eff;
         tuning_params.subgroup_size = 32;
         tuning_params.workgroup_size = 256;
         tuning_params.shmem_staging = 0;
         tuning_params.disable_subgroups = false;
         tuning_params.limit_occupancy_shmem = 0;
         tuning_params.q_in_regs = false;
-        workgroups_y = (uint32_t)neq2 / mr_h;
+        workgroups_y = (uint32_t)neq2 / mr_h_eff;
         static const bool fa_mr_log = [] {
             const char * e = getenv("GGML_VK_FA_MR_LOG");
             return e != nullptr && atoi(e) != 0;
         }();
         if (fa_mr_log) {
-            GGML_LOG_INFO("ggml_vulkan: multi-row FA N=%u KV=%u hs=%u heads=%u H=%u gqa=%u mask=%d mask_opt=%d contig=%d bias=%d groups=%d vstage=%d lb=%d\n",
-                          N, KV, HSK, (uint32_t)neq2, mr_h, qk_ratio_mr, mask != nullptr, (int)use_mask_opt, (int)use_dequant_kv,
-                          (int)has_bias, (int)use_mr_groups, (int)use_mr_vstage, (int)use_mr_lb);
+            GGML_LOG_INFO("ggml_vulkan: multi-row FA N=%u KV=%u hs=%u heads=%u H=%u gqa=%u mask=%d mask_opt=%d contig=%d bias=%d groups=%d vstage=%d lb=%d list4=%d\n",
+                          N, KV, HSK, (uint32_t)neq2, mr_h_eff, qk_ratio_mr, mask != nullptr, (int)use_mask_opt, (int)use_dequant_kv,
+                          (int)has_bias, (int)use_mr_groups, (int)use_mr_vstage, (int)use_mr_lb, (int)use_mr_list4);
         }
     }
 
@@ -14403,6 +14422,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (use_mr_vstage) {
         fa_pipeline_state.flags |= FA_FLAG_MR_VSTAGE;
         ctx->fa_mr_vstage_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (use_mr_list4) {
+        ctx->fa_mr_list4_count.fetch_add(1, std::memory_order_relaxed);
     }
     if (use_mr_lb) {
         fa_pipeline_state.flags |= FA_FLAG_MR_LB;
@@ -31415,6 +31437,26 @@ static bool ggml_backend_vk_fa_mr_groups_supported(ggml_backend_t backend) {
            !ggml_vk_fa_force_f16acc() && device->pipeline_dequant_f16_transpose_vt != nullptr && ctx->fa_mr_groups_enabled;
 }
 
+// whether the 4-token key lists are enabled in this process (GGML_VK_FA_MR_LIST4_MIN_KV not 0) on a device that takes the list route
+static bool ggml_backend_vk_fa_mr_list4_supported(ggml_backend_t backend) {
+    return ggml_vk_fa_mr_list4_min_kv() != 0 && ggml_backend_vk_fa_mr_groups_supported(backend) && ggml_vk_fa_mr_vstage_env();
+}
+
+// the smallest KV length that takes the 4-token key lists
+static uint32_t ggml_backend_vk_fa_mr_list4_min_kv(ggml_backend_t) {
+    return ggml_vk_fa_mr_list4_min_kv();
+}
+
+static uint64_t ggml_backend_vk_fa_mr_list4_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->fa_mr_list4_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_set_fa_mr_list4(ggml_backend_t backend, bool enabled) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return std::exchange(((ggml_backend_vk_context *) backend->context)->fa_mr_list4_enabled, enabled);
+}
+
 static uint64_t ggml_backend_vk_fa_mr_groups_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     const auto * ctx = (ggml_backend_vk_context *) backend->context;
@@ -31880,6 +31922,18 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_fa_mr_groups_supported") == 0) {
         return (void *) ggml_backend_vk_fa_mr_groups_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_mr_list4_supported") == 0) {
+        return (void *) ggml_backend_vk_fa_mr_list4_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_mr_list4_min_kv") == 0) {
+        return (void *) ggml_backend_vk_fa_mr_list4_min_kv;
+    }
+    if (strcmp(name, "ggml_backend_vk_fa_mr_list4_count") == 0) {
+        return (void *) ggml_backend_vk_fa_mr_list4_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_set_fa_mr_list4") == 0) {
+        return (void *) ggml_backend_vk_set_fa_mr_list4;
     }
     if (strcmp(name, "ggml_backend_vk_fa_mr_groups_count") == 0) {
         return (void *) ggml_backend_vk_fa_mr_groups_count;

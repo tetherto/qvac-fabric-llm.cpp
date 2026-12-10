@@ -20111,9 +20111,17 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     const bool vstage; // false makes the Vulkan list kernel read the V^T scratch instead of staging V rows in LDS
     enum class v_layout { cache, shifted, padded };
     const v_layout layout;
+    // true takes the 4-token key lists once the cache reaches the length threshold, false pins the 8-token lists
+    const bool list4;
     static constexpr size_t  shifted_v_bytes = 4; // the shifted layout starts V this far into its cache row
     static constexpr int64_t padded_v_elems  = 4; // the padded layout widens each V head row by this many elements
 
+    bool has_list4_hooks   = false;
+    bool list4_expected    = false;
+    bool list4_switched    = false;
+    bool list4_before      = false;
+    uint64_t list4_start   = 0;
+    uint64_t list4_end     = 0;
     bool has_route_counter = false;
     bool route_expected    = false;
     bool lists_switched    = false;
@@ -20129,12 +20137,14 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     ggml_tensor * out_node = nullptr;
 
     test_flash_attn_ext_qsa_prefill(int64_t kv, int64_t nb, int64_t n_kv_max, ggml_type type_KV = GGML_TYPE_F16,
-                                    bool holes = false, bool lists = true, bool vstage = true, v_layout layout = v_layout::cache)
-        : kv(kv), nb(nb), n_kv_max(n_kv_max), type_KV(type_KV), holes(holes), lists(lists), vstage(vstage), layout(layout) {}
+                                    bool holes = false, bool lists = true, bool vstage = true, v_layout layout = v_layout::cache,
+                                    bool list4 = false)
+        : kv(kv), nb(nb), n_kv_max(n_kv_max), type_KV(type_KV), holes(holes), lists(lists), vstage(vstage), layout(layout), list4(list4) {}
 
     std::string vars() override {
         return VARS_TO_STR6(kv, nb, n_kv_max, type_KV, holes, lists) + (vstage ? "" : ",vstage=0") +
-               (layout == v_layout::shifted ? ",misaligned=1" : layout == v_layout::padded ? ",v_head_pad=4" : "");
+               (layout == v_layout::shifted ? ",misaligned=1" : layout == v_layout::padded ? ",v_head_pad=4" : "") +
+               (list4 ? ",list4=1" : "");
     }
 
     double max_nmse_err() override { return 5e-4; }
@@ -20171,16 +20181,16 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
         return out;
     }
 
-    bool keeps_nothing(int64_t q) const {
-        const int64_t g = q/group;
-        return holes && (g % hole_period == hole_period - 2 || (g % hole_period == hole_period - 1 && q % group == hole_row));
+    bool keeps_nothing(int64_t q, int64_t rows = group) const {
+        const int64_t g = q/rows;
+        return holes && (g % hole_period == hole_period - 2 || (g % hole_period == hole_period - 1 && q % rows == hole_row % rows));
     }
 
     void keep_cells(std::vector<ggml_fp16_t> & data, int64_t q, int64_t pool_id, int64_t n, bool mixed) const {
         const int64_t c0 = pool_id*pool;
         if (mixed && pool_id % 4 != 0) {
-            // Odd pools use only +0/-inf. One row of every fourth pool can introduce a noncanonical -0.
-            const ggml_fp16_t value = pool_id % 4 == 2 && q % group == group - 1 ? 0x8000 : 0;
+            // Exercise the raw-mask fallback even for a group containing only signed zeros and -inf.
+            const ggml_fp16_t value = pool_id % 4 == 2 && q % (group/2) == group/2 - 1 ? 0x8000 : 0;
             std::fill_n(data.data() + q*kv + c0, n, value);
             return;
         }
@@ -20192,7 +20202,9 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     // each row keeps n_kv_max / pool pools of its group's candidates, plus tail cells of the last pool
     void init_mask(ggml_tensor * t, bool mixed = false) const {
         const int64_t n_pools = kv/pool;
-        const int64_t full_pool_candidates = n_pools - (mixed ? 1 : 0); // reserve the mixed case's partial tail
+        // In the mixed-mask replay adjacent four-row tiles keep disjoint, interleaved pools, including their tails.
+        const int64_t stride = mixed ? 2 : 1;
+        const int64_t full_pool_candidates = n_pools/stride - (mixed ? 1 : 0);
         const int64_t n_cand  = std::min(full_pool_candidates, 2*(n_kv_max/pool));
         const int64_t n_keep  = std::min(n_cand, n_kv_max/pool);
         std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
@@ -20204,13 +20216,14 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
                 std::shuffle(cand.begin(), cand.end(), gen);
             }
             std::shuffle(cand.begin(), cand.begin() + n_cand, gen);
-            if (keeps_nothing(q)) {
+            const int64_t half = (q % group)/(group/stride);
+            if (keeps_nothing(q, group/stride) || (mixed && q/group == hole_period - 2)) {
                 continue;
             }
             for (int64_t i = 0; i < n_keep; ++i) {
-                keep_cells(data, q, cand[i], pool, mixed);
+                keep_cells(data, q, cand[i]*stride + half, pool, mixed);
             }
-            keep_cells(data, q, n_pools - 1, mixed ? 1 + q % tail : tail, mixed);
+            keep_cells(data, q, n_pools - stride + half, mixed ? 1 + q % tail : tail, mixed);
         }
         ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
     }
@@ -20241,6 +20254,11 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
         return counter ? counter(backend) : 0;
     }
 
+    uint64_t list4_count(ggml_backend_t backend) {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_fa_mr_list4_count");
+        return counter ? counter(backend) : 0;
+    }
+
     // assert the list route on Vulkan devices that take it, for the f16 cache it reads in place
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_mr_groups_supported");
@@ -20262,6 +20280,19 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
         has_lb_hooks = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_lb") != nullptr &&
                        backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_fa_mr_lb_count") != nullptr;
         lb_start = lb_count(backend);
+        // every case pins its list width, so the 8-token cases hold when the process enables the 4-token lists
+        auto set_list4 = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_list4");
+        auto list4_supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_mr_list4_supported");
+        has_list4_hooks = set_list4 != nullptr && list4_supported != nullptr &&
+                          backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_fa_mr_list4_count") != nullptr;
+        const auto list4_min_kv = backend_proc<uint32_t (*)(ggml_backend_t)>(backend, "ggml_backend_vk_fa_mr_list4_min_kv");
+        list4_expected = has_list4_hooks && list4_min_kv != nullptr && list4_supported(backend) && route_expected && lists && vstage &&
+                         layout == v_layout::cache && kv >= (int64_t) list4_min_kv(backend);
+        list4_switched = has_list4_hooks;
+        if (list4_switched) {
+            list4_before = set_list4(backend, list4);
+        }
+        list4_start = list4_count(backend);
         return route_count(backend);
     }
 
@@ -20270,6 +20301,7 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
         const uint64_t count = route_count(backend);
         vstage_end = vstage_count(backend);
         lb_end = lb_count(backend);
+        list4_end = list4_count(backend);
         using switch_fn = bool (*)(ggml_backend_t, bool);
         if (lists_switched) {
             backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_groups")(backend, lists_before);
@@ -20283,8 +20315,22 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
     }
 
     // The list kernel stages V rows unless the case switches that off. A replay on the other V route over the same
-    // inputs must give the same output bytes.
+    // inputs must give the same output bytes. The replays run on the list width this case pinned; the switch goes back afterwards.
     std::string check_outputs(ggml_backend_t backend) override {
+        const std::string result = check_routes(backend);
+        restore_list4(backend);
+        return result;
+    }
+
+    void restore_list4(ggml_backend_t backend) {
+        if (list4_switched) {
+            using switch_fn = bool (*)(ggml_backend_t, bool);
+            backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_mr_list4")(backend, list4_before);
+            list4_switched = false;
+        }
+    }
+
+    std::string check_routes(ggml_backend_t backend) {
         if (layout == v_layout::cache && decides_alignment_from_views(backend) && !supports_with_placeholder_data(backend)) {
             return "support changed when K/V carry placeholder data pointers";
         }
@@ -20296,6 +20342,16 @@ struct test_flash_attn_ext_qsa_prefill : public test_case {
                     return std::string("incorrect support for a shifted ") + (src == 1 ? "K" : "V") + " cache view";
                 }
             }
+        }
+        if (has_list4_hooks) {
+            const bool took = list4_end > list4_start;
+            if (took != (list4 && list4_expected)) {
+                return std::string("4-token list route ") + (took ? "taken" : "not taken") + ", expected the other";
+            }
+        }
+        // the 4-token lists differ from the V^T and shared-module routes in summation order, so their replays do not compare bytes
+        if (list4_end > list4_start) {
+            return {};
         }
         if (!lists || !route_expected || !has_vstage_hooks) {
             return {};
@@ -20405,16 +20461,22 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
     using switch_fn = bool (*)(ggml_backend_t, bool);
     switch_fn set_fuse = nullptr;
     backend_dispatch_counter prep{"ggml_backend_vk_fa_prep_fuse_count"};
+    uint64_t groups_before = 0;
+    uint64_t groups_after  = 0;
 
-    // 320 pools span more than one 256-lane scan; each live row keeps 5 pools plus 1-3 tail keys.
-    explicit test_fa_prep_fuse(int64_t nb) : test_flash_attn_ext_qsa_prefill(1280, nb, 23, GGML_TYPE_F16, true) {}
+    test_fa_prep_fuse(int64_t kv, int64_t nb, bool list4)
+        : test_flash_attn_ext_qsa_prefill(kv, nb, 23, GGML_TYPE_F16, true, true, true, v_layout::cache, list4) {}
+
+    std::string vars() override { return test_flash_attn_ext_qsa_prefill::vars() + (list4 ? "" : ",list4=0"); }
 
     std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT_PREP_FUSE"; }
     bool serial_test() override { return true; }
     bool use_host_reference() override { return true; } // the independent reference is the old MR_LB on the same device
     bool skip_backend(ggml_backend_t backend) override {
         const auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fa_prep_fuse_supported");
-        return !supported || !supported(backend);
+        if (!supported || !supported(backend)) { return true; }
+        const auto min_kv = backend_proc<uint32_t (*)(ggml_backend_t)>(backend, "ggml_backend_vk_fa_mr_list4_min_kv");
+        return list4 && min_kv && (min_kv(backend) == 0 || kv < min_kv(backend));
     }
 
     void initialize_tensors(ggml_context *) override {
@@ -20430,6 +20492,18 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
         }
     }
 
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        prep.sample(backend);
+        groups_before = test_flash_attn_ext_qsa_prefill::begin_fusion_check(backend);
+        return groups_before;
+    }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        groups_after = test_flash_attn_ext_qsa_prefill::fusion_count(backend);
+        restore_list4(backend); // also restore after a failed dispatch, when check_outputs is not called
+        return groups_after;
+    }
+
     ggml_status compute_route(ggml_backend_t backend, bool fused) {
         const bool previous = set_fuse(backend, fused);
         const ggml_status status = ggml_backend_graph_compute(backend, gf);
@@ -20439,28 +20513,55 @@ struct test_fa_prep_fuse : public test_flash_attn_ext_qsa_prefill {
 
     ggml_status compute_test_graph(ggml_backend_t backend) override {
         set_fuse = backend_proc<switch_fn>(backend, "ggml_backend_vk_set_fa_prep_fuse");
-        prep.sample(backend);
-        if (!set_fuse || !prep.read) { return GGML_STATUS_FAILED; }
+        if (!set_fuse || !prep.read || !has_route_counter || !has_lb_hooks || !has_list4_hooks) {
+            fprintf(stderr, "missing Vulkan MR prep, group-list, MR_LB or list4 test hook\n");
+            return GGML_STATUS_FAILED;
+        }
+        ggml_backend_tensor_memset(out_node, 0x55, 0, ggml_nbytes(out_node));
         // Run fused first so it cannot reuse a matching list just produced by the reference.
         return compute_route(backend, true);
     }
 
-    std::string check_outputs(ggml_backend_t backend) override {
-        const uint64_t after_fused = prep.read(backend);
-        if (after_fused - prep.before != 1 || lb_end - lb_start != 1) {
-            return "fused run expected one MR_LB and one fused prep";
+    std::string check_run(ggml_backend_t backend, bool fused) const {
+        const uint64_t groups = groups_after - groups_before;
+        const uint64_t lb = lb_end - lb_start;
+        const uint64_t width = list4_end - list4_start;
+        const uint64_t fuse = prep.read(backend) - prep.before;
+        fprintf(stderr, "FA_PREP kv=%" PRId64 " nb=%" PRId64 " rows=%d %s: groups=%" PRIu64
+                        " lb=%" PRIu64 " list4=%" PRIu64 " fused_prep=%" PRIu64 "\n",
+                kv, nb, list4 ? 4 : 8, fused ? "fused" : "separate", groups, lb, width, fuse);
+        if (groups != 1 || lb != 1 || width != uint64_t(list4) || fuse != uint64_t(fused)) {
+            return fused ? "wrong fused route" : "wrong separate route";
         }
+        return {};
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        std::string error = check_run(backend, true);
+        if (!error.empty()) { return error; }
         std::vector<uint8_t> fused(ggml_nbytes(out_node));
         ggml_backend_tensor_get(out_node, fused.data(), 0, fused.size());
         ggml_backend_tensor_memset(out_node, 0xff, 0, fused.size());
-        if (compute_route(backend, false) != GGML_STATUS_SUCCESS) { return "baseline MR_LB replay failed"; }
-        if (prep.read(backend) != after_fused || lb_count(backend) - lb_end != 1) {
-            return "baseline run expected one MR_LB and no fused prep";
-        }
+        begin_fusion_check(backend);
+        const auto status = compute_route(backend, false);
+        fusion_count(backend);
+        if (status != GGML_STATUS_SUCCESS) { return "baseline MR_LB replay failed"; }
+        error = check_run(backend, false);
+        if (!error.empty()) { return error; }
         std::vector<uint8_t> baseline(fused.size());
         ggml_backend_tensor_get(out_node, baseline.data(), 0, baseline.size());
         const auto diff = std::mismatch(fused.begin(), fused.end(), baseline.begin()).first;
-        return diff == fused.end() ? "" : "MR_LB prep changed output byte " + std::to_string(diff - fused.begin());
+        if (diff != fused.end()) { return "MR_LB prep changed output byte " + std::to_string(diff - fused.begin()); }
+        // Compare these exact bytes with the same fixture linked to a pinned backend in a fresh process.
+        if (const char * dir = getenv("GGML_TEST_FA_PREP_DUMP")) {
+            const std::string path = std::string(dir) + "/kv" + std::to_string(kv) + "-nb" + std::to_string(nb) +
+                                     (list4 ? "-list4.bin" : "-list8.bin");
+            std::ofstream file(path, std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char *>(fused.data()), fused.size());
+            file.close();
+            if (!file) { return "cannot write " + path; }
+        }
+        return {};
     }
 };
 
@@ -20478,10 +20579,18 @@ static void add_qsa_prefill_tests(std::vector<std::unique_ptr<test_case>> & case
         const auto & full_ubatch = qsa_prefill_perf_shapes[0];
         cases.emplace_back(new test_flash_attn_ext_qsa_prefill(full_ubatch[0], full_ubatch[1], qsa_prefill_n_kv_max,
                                                                GGML_TYPE_F16, false, true, false));
+        cases.emplace_back(new test_flash_attn_ext_qsa_prefill(full_ubatch[0], full_ubatch[1], qsa_prefill_n_kv_max,
+                                                               GGML_TYPE_F16, false, true, true,
+                                                               test_flash_attn_ext_qsa_prefill::v_layout::cache, true));
         return;
     }
     for (int nb : {512, 1033, 2048, 4096}) {
-        cases.emplace_back(new test_fa_prep_fuse(nb));
+        cases.emplace_back(new test_fa_prep_fuse(1280, nb, false));
+    }
+    for (int kv : {8192, 16896}) {
+        for (bool list4 : {false, true}) {
+            cases.emplace_back(new test_fa_prep_fuse(kv, 65, list4));
+        }
     }
     const auto & short_ubatch = qsa_prefill_eval_shapes[1];
     for (const auto & shape : qsa_prefill_eval_shapes) {
@@ -20501,6 +20610,20 @@ static void add_qsa_prefill_tests(std::vector<std::unique_ptr<test_case>> & case
                                                            GGML_TYPE_F16, true, false));
     cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
                                                            GGML_TYPE_Q8_0));
+    // 4-token key lists, taken from the KV length threshold up: a full ubatch, one whose last 4-token block holds one row,
+    // the smallest batch (the 4608-key shapes stay on 8-token lists), and holes
+    for (const auto & shape : qsa_prefill_eval_shapes) {
+        cases.emplace_back(new test_flash_attn_ext_qsa_prefill(shape[0], shape[1], qsa_prefill_n_kv_max, GGML_TYPE_F16,
+                                                               false, true, true,
+                                                               test_flash_attn_ext_qsa_prefill::v_layout::cache, true));
+    }
+    cases.emplace_back(new test_flash_attn_ext_qsa_prefill(short_ubatch[0], short_ubatch[1], qsa_prefill_n_kv_max,
+                                                           GGML_TYPE_F16, true, true, true,
+                                                           test_flash_attn_ext_qsa_prefill::v_layout::cache, true));
+    const auto & long_small_ubatch = qsa_prefill_perf_shapes[1];
+    cases.emplace_back(new test_flash_attn_ext_qsa_prefill(long_small_ubatch[0], long_small_ubatch[1], qsa_prefill_n_kv_max,
+                                                           GGML_TYPE_F16, true, true, true,
+                                                           test_flash_attn_ext_qsa_prefill::v_layout::cache, true));
 }
 
 // Changing values masked in every query must not change the output on the same backend.
