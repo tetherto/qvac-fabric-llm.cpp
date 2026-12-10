@@ -8,7 +8,9 @@
 //
 // The child writes its payload to PAYLOAD_FD; its stdout and stderr stay the
 // test's, so its logs show in the test output. The parent gets the payload and
-// how the child ended (its exit status or the signal that killed it).
+// how the child ended (its exit status or the signal that killed it). A child
+// whose status could not be collected (waitpid failed, e.g. with SIGCHLD
+// ignored) never counts as a clean exit.
 
 #ifndef _WIN32
 
@@ -30,14 +32,16 @@ constexpr int PAYLOAD_FD = 3;
 struct ChildRun {
     bool spawned = false;
     int spawn_error = 0;  // errno of a failed pipe or spawn
-    int status = 0;       // waitpid status
+    int wait_error = 0;   // errno of a waitpid that did not return the child
+    int status = 0;       // waitpid status; meaningful only when wait_error is 0
     std::string payload;
 
-    bool exited_cleanly() const { return spawned && WIFEXITED(status) && WEXITSTATUS(status) == 0; }
+    bool exited_cleanly() const { return spawned && wait_error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0; }
 
     // "exited with status 0", "was killed by signal 6 (Abort trap: 6)", ...
     std::string how() const {
         if (!spawned) return std::string("could not be started: ") + std::strerror(spawn_error);
+        if (wait_error != 0) return std::string("could not be waited for: ") + std::strerror(wait_error);
         if (WIFEXITED(status)) return "exited with status " + std::to_string(WEXITSTATUS(status));
         if (WIFSIGNALED(status)) {
             const int sig = WTERMSIG(status);
@@ -97,8 +101,11 @@ inline ChildRun run_child_process(const std::vector<std::string> & args) {
         }
     }
     close(fds[0]);
-    while (waitpid(pid, &r.status, 0) < 0 && errno == EINTR) {
-    }
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &r.status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid) r.wait_error = waited < 0 ? errno : ECHILD;
     return r;
 }
 

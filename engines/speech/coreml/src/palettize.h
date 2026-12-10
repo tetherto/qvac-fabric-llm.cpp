@@ -42,19 +42,28 @@ struct Result {
     std::vector<uint16_t> lut;     // groups x 2^nbits fp16 bit patterns, non-decreasing, zero padded
 };
 
-// Asked on the calling thread before each group it takes: true stops the run.
+// True stops the run. Asked by every worker (the calling thread and the
+// helpers, possibly at once) before each group it takes, and every
+// STOP_EVERY_ENDS ends within a group clustered by fp16_kmeans(): it must be
+// thread-safe (recipe::Stop's contract).
 using Stop = std::function<bool()>;
+
+// How often a worker asks `stop` within an fp16_kmeans() group: every this
+// many ends of its scan. On an M2 at 64 clusters that is on average every 3
+// to 27 ms of scan for groups of 4096 to 9984 values.
+constexpr size_t STOP_EVERY_ENDS = 1024;
 
 // Palettizes `half` (the weight's fp16 bit patterns, row-major, every value
 // finite) on the calling thread and up to `threads` - 1 helper threads at
 // its QoS class (Apple); the result does not depend on the thread count, and
-// a helper that cannot be
-// started leaves its groups to the others. Errors (`out` is then
+// a helper that cannot be started leaves its groups to the others (the run
+// completes with fewer workers and the same bytes). Errors (`out` is then
 // incomplete): a geometry the recipe checker would have rejected
 // (deterministic); `stop` returned true (transient, failed::INTERRUPTED); an
 // exception in any worker, `stop` included (transient; out of memory is
-// failed::OUT_OF_MEMORY), after which no worker takes another group and
-// every started thread is joined before the first is reported.
+// failed::OUT_OF_MEMORY), after which no worker takes another group, a
+// worker inside a group leaves it within STOP_EVERY_ENDS ends of its scan,
+// and every started thread is joined before the first is reported.
 Error run(const uint16_t * half, const Geometry & g, unsigned threads, Result & out, const Stop & stop = nullptr);
 
 // Test seam: called with a helper's number (1 .. threads - 1) on the calling
@@ -72,6 +81,10 @@ void kmeans1d(const double * values, const double * weights, size_t n, size_t k,
 // The size from which coremltools clusters a group with kmeans1d.
 constexpr size_t KMEANS1D_MIN_VALUES = 10000;
 
+// Groups of this many values up to KMEANS1D_MIN_VALUES - 1 take fp16_kmeans()
+// seconds each at 64 clusters: recipe::parse() warns about them.
+constexpr size_t SLOW_FP16_KMEANS_VALUES = 4097;
+
 // Weighted 1-D k-means over `n` ascending distinct fp16 values (as doubles)
 // with positive weights, k <= n clusters, scored with the centroids rounded
 // to fp16: each value's cluster (ascending) and the clusters' fp16 centroids
@@ -79,9 +92,13 @@ constexpr size_t KMEANS1D_MIN_VALUES = 10000;
 // That is the least error of any k fp16 values and any assignment: for a
 // fixed LUT the nearest entry is best, which splits the sorted values into
 // contiguous clusters, and for a fixed cluster the best entry is the fp16
-// value nearest its mean. Exposed for tests.
-void fp16_kmeans(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters,
-                 uint16_t * lut);
+// value nearest its mean. Every start of every cluster is scored, so it costs
+// up to O(k n^2): milliseconds for a few hundred values, seconds from a few
+// thousand (coreml/README.md). `interrupted`, when given, is asked at every
+// end of the scan (at most k x n times); true abandons the clustering and
+// returns false, the outputs then incomplete. Exposed for tests.
+bool fp16_kmeans(const double * values, const double * weights, size_t n, size_t k, uint32_t * clusters, uint16_t * lut,
+                 const std::function<bool()> & interrupted = nullptr);
 
 // Bytes one worker holds at most, for groups of up to `distinct` distinct
 // values and k clusters (generation_peak_bytes accounting).

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -743,7 +744,8 @@ struct Job {
             }
             return {};
         };
-        // A generation nobody waits for any more stops between blobs and groups.
+        // A generation nobody waits for any more stops between blobs, between
+        // and within groups, and before the compile.
         recipe::Stop stop;
         if (ctx) stop = [c = ctx] { return c->abandoned(); };
         Error e = write_package(t, src, pkg, &stats, observer, stop);
@@ -757,6 +759,23 @@ struct Job {
         }
         out.write_ms = ms_since(t0);
         if (!e.ok()) return {e, failed::Stage::prepare};
+        // The last subscriber may have left after the last blob's question,
+        // during the final write or fsync: the compile starts only for a
+        // generation somebody still waits for. An exception from the question
+        // is reported as evaluate() reports one.
+        if (stop) {
+            bool gone = false;
+            try {
+                gone = stop();
+            } catch (...) {
+                return {failed::exception_error(std::current_exception(), "prepare: stop"), failed::Stage::prepare};
+            }
+            if (gone) {
+                return {
+                    Error::transient("prepare: stopped before the compile", failed::ERROR_DOMAIN, failed::INTERRUPTED),
+                    failed::Stage::prepare};
+            }
+        }
 
         // Step 6: compile into staging/.../publish/model.mlmodelc.
         phase(PreparePhase::compiling);

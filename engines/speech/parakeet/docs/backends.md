@@ -784,9 +784,11 @@ of the examples above with a `mel_valid_mask` input:
   bf16; norms and biases f32;
 - the match records the reference geometry and its offline settings: no
   x-scaling, full-context attention, non-causal downsampling and a non-causal
-  convolution (`conv_context_size` `None`). A causal TDT checkpoint gets
-  `no_template`, since the engine runs a causal encoder on ggml only and a
-  generated bundle would never serve it. As for the EOU template, the layers
+  convolution (`conv_context_size` `None` or `default`: the converter writes
+  `None` for a null value in the NeMo config and `default` when the config
+  has none, and the engine treats both as non-causal). A causal TDT
+  checkpoint gets `no_template`, since the engine runs a causal encoder on
+  ggml only and a generated bundle would never serve it. As for the EOU template, the layers
   have no linear or convolution biases, so a GGUF holding one of the optional
   biases the ggml encoder adds (`ff1`/`ff2` linear, `attn.q`/`k`/`v`/`qkv`/`out`,
   `conv.pw1`/`dw`/`pw2`) gets `no_template` (`match.absent_tensors`) and keeps
@@ -797,6 +799,14 @@ generate` takes about 7 minutes on an M2 (25 CPU-minutes), longer when other
 work loads the CPU (13 to 30 minutes to ready in the M2 schedule runs below,
 4 to 9 on the M4 Max), once per GGUF and cache directory, before the
 on-device compile. The bundle takes 440 MB in the cache.
+
+Keep the engine loaded until its encoder is ready. A generation runs only
+while an engine waits for it: when the last one is released or evicted, or
+the process exits, the generation stops within a second (before the compile
+if it had finished) and removes what it wrote. Its progress is not kept, so
+the next load generates from the start again. An app that loads the model,
+transcribes a short clip and unloads within those minutes therefore keeps
+its encoder on ggml, however often it does so.
 
 Its default compute units are `cpu_and_ane`. On an M2 (macOS 27.2.1) the
 generated bundle places 1439 of its 1449 operations on the Neural Engine and

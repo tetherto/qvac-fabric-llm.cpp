@@ -194,6 +194,9 @@ struct Recipe {
     std::vector<Item> items;  // let, blob and patch lines, in file order
     std::vector<Literal> literals;  // from the ParseContext
     std::vector<ProvidedDecl> provided;  // from the ParseContext
+    // What parse() notes about a valid recipe, "recipe:<line>: ...": a
+    // palettized weight whose groups make generation slow.
+    std::vector<std::string> warnings;
 
     const Source * find_source(std::string_view name) const;
     const Meta * find_meta(std::string_view key) const;
@@ -318,16 +321,21 @@ struct EvalStats {
 // digested. A non-ok result aborts the evaluation.
 using ReadObserver = std::function<Error(const std::string & name, const std::array<uint8_t, 32> & raw_sha256)>;
 
-// Asked on the evaluating thread before each blob and before each group of a
-// palettization: true stops the evaluation (a generation nobody waits for any
-// more, or a process that is exiting).
+// True stops the evaluation (a generation nobody waits for any more, or a
+// process that is exiting). Asked on the evaluating thread before each blob,
+// and by every palettization worker (the evaluating thread and its helper
+// threads, possibly at once) before each group it takes and periodically
+// inside a group of thousands of values: it must be thread-safe. evaluate()
+// asks the very object it was given, never a copy.
 using Stop = std::function<bool()>;
 
 // Evaluates every blob in file order. `let` bindings are evaluated on first use
 // and freed after their last use. Errors: a non-finite fp16/fp32 output, NaN in
 // clip() or a source that no longer matches its `source` line are
 // deterministic; source read failures carry the source's class; `stop`
-// returning true is transient (domain qvac.coreml, the cache's INTERRUPTED code).
+// returning true is transient (domain qvac.coreml, the cache's INTERRUPTED
+// code); an exception from `stop`, before a blob or a group, is transient
+// too (the cache's OUT_OF_MEMORY code for a failed allocation).
 Error evaluate(const Recipe & r, TensorSource & src, const std::function<Error(const BlobOut &)> & sink,
                EvalStats * stats = nullptr, const ReadObserver & observer = nullptr, const Stop & stop = nullptr);
 
@@ -533,9 +541,10 @@ struct MatchResult {
 };
 
 // template.json `match`: general.architecture, the required metadata
-// values, every recipe `source` (name, allowed type, shape), every `meta`
-// declaration (present, declared type) and, for each provided() key the
-// recipe uses, a registered implementation.
+// values (each the value itself, or {"one_of": [values]} for several
+// equivalent spellings), every recipe `source` (name, allowed type, shape),
+// every `meta` declaration (present, declared type) and, for each provided()
+// key the recipe uses, a registered implementation.
 MatchResult match(const Template & t, const TensorSource & src);
 
 }  // namespace recipe

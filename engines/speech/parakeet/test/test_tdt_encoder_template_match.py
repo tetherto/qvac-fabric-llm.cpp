@@ -12,6 +12,9 @@ template does not match with "no_template: <reason>". Checked here:
   setting gets no_template, and so does one with causal downsampling or a
   causal convolution (the engine runs a causal encoder on ggml only, so a
   generated sidecar would never be used);
+- the converter writes a non-causal convolution as "None" (a null
+  conv_context_size) or "default" (none in the config); the engine and the
+  exporter treat both alike, and so does the match;
 - a GGUF that holds an optional encoder bias (an FF, attention or convolution
   bias the ggml encoder adds when present) gets no_template: the traced graph
   has none, so generating from it would silently drop the bias;
@@ -126,9 +129,17 @@ class TdtTemplateMatch(unittest.TestCase):
                 self.assert_refused(self.digest(self.twin(name, self.with_meta(**values), tensors=False)), reason)
 
     def test_match_records_the_offline_convolution(self):
-        self.assertEqual(self.template["match"]["metadata"].get("parakeet.encoder.conv_context_size"), "None")
+        self.assertEqual(self.template["match"]["metadata"].get("parakeet.encoder.conv_context_size"),
+                         {"one_of": ["None", "default"]})
         ref = {e["key"]: e["value"] for e in self.manifest["metadata"]}
         self.assertEqual(ref.get("parakeet.encoder.conv_context_size"), "None")
+
+    def test_default_convolution_matches(self):
+        # A config without conv_context_size converts to "default", which
+        # the engine and the exporter treat as non-causal like "None"; the
+        # causal twin in test_other_models_refused changes the same key.
+        self.assert_matches(self.digest(self.twin(
+            "default-convolution", self.with_meta(**{"parakeet.encoder.conv_context_size": "default"}))))
 
     def test_absent_tensors_list_every_optional_bias(self):
         want = sorted(f"encoder.blk.{i}.{b}" for i in range(N_LAYERS) for b in OPTIONAL_LAYER_BIASES)

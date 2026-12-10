@@ -189,6 +189,42 @@ class DraftTest(unittest.TestCase):
         self.assertEqual(ctpl.blob_counts(m), {64: 3, 192: 64, 384: 16384})
         self.assertEqual(ctpl.blob_counts(Model_pb2.Model()), {})
 
+    @needs(HAVE_CT, "coremltools")
+    def test_blob_counts_of_op_inputs(self):
+        # coremltools keeps a palettized weight's packed indices as the
+        # "indices" input of constexpr_lut_to_dense (the LUT too, on newer
+        # opsets): three uint6 indices in 3 bytes, which could hold 4.
+        from coremltools.proto import Model_pb2
+
+        m = Model_pb2.Model()
+        m.specificationVersion = 9
+        block = m.mlProgram.functions["main"].block_specializations["CoreML8"]
+        op = block.operations.add()
+        op.type = "constexpr_lut_to_dense"
+        op.outputs.add().name = "w"
+        for name, offset, dims, dtype in (("indices", 64, [3], 38), ("lut", 192, [1, 1, 64, 1], 10)):
+            v = op.inputs[name].arguments.add().value
+            v.type.tensorType.dataType = dtype
+            v.type.tensorType.rank = len(dims)
+            for d in dims:
+                v.type.tensorType.dimensions.add().constant.size = d
+            v.blobFileValue.fileName = "@model_path/weights/weight.bin"
+            v.blobFileValue.offset = offset
+        op.inputs["shape"].arguments.add().name = "a_name_binding_is_no_constant"
+        counts = ctpl.blob_counts(m)
+        self.assertEqual(counts, {64: 3, 192: 64})
+        # Through the draft: the count is the shape's, with no bound note.
+        out = bytearray(64)
+        struct.pack_into("<II", out, 0, 1, 2)
+        hdr = bytearray(64)
+        struct.pack_into("<IIQQ", hdr, 0, 0xDEADBEEF, 13, 3, 128)
+        data = bytes(out + hdr + bytes([0x41, 0x20, 0x0c]) + bytes(61))
+        blobs = ctpl.read_weight_bin(data)
+        text, flagged, _ = ctpl.draft_recipe("toy", "ab" * 32, len(data), blobs, {}, None, counts)
+        self.assertEqual(flagged, [64])
+        self.assertIn("blob 64 uint6 3 ???", text.splitlines())
+        self.assertNotIn("# COUNT", text)
+
     def test_refresh_header(self):
         text = ("mlrecipe 1\ntemplate old\nspec_sha256 00\nweight_bin_size 1\nblobs 1\n"
                 'source "a" f32 [2]\n# blobs follow\nblob 64 fp16 2 f16(t("a"))\nend\n')

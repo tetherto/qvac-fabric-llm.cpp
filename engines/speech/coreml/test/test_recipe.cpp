@@ -11,13 +11,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
 
@@ -950,9 +954,26 @@ void case_op_lut_mixed_magnitude_group() {
               "kmeans1d ratio " + std::to_string(chk.blobs[0].lut_worst_ratio));
 }
 
+// The groups of `out` that hold `plain`'s LUT (clustered), out of `groups`
+// of `palette` entries; the others are still zero.
+size_t groups_done(const palettize::Result & out, const palettize::Result & plain, size_t groups, size_t palette) {
+    size_t done = 0;
+    for (size_t g = 0; g < groups; ++g) {
+        const auto a = out.lut.begin() + static_cast<std::ptrdiff_t>(g * palette);
+        const auto b = plain.lut.begin() + static_cast<std::ptrdiff_t>(g * palette);
+        if (std::equal(a, a + static_cast<std::ptrdiff_t>(palette), b)) {
+            ++done;
+        } else {
+            CHECK_MSG(std::all_of(a, a + static_cast<std::ptrdiff_t>(palette), [](uint16_t h) { return h == 0; }),
+                      "group " + std::to_string(g) + " holds neither its LUT nor zeros");
+        }
+    }
+    return done;
+}
+
 // A stop predicate ends a palettization between groups and an evaluation
-// between blobs, with a transient interruption; it is asked on the calling
-// thread only, and a predicate that never says yes changes nothing.
+// between blobs, with a transient interruption; every worker asks it before
+// each group it takes, and a predicate that never says yes changes nothing.
 void case_stop() {
     auto interrupted = [](const Error & e) {
         return e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::INTERRUPTED;
@@ -968,11 +989,18 @@ void case_stop() {
     g.nbits = 2;
     palettize::Result plain, never;
     CHECK(palettize::run(half.data(), g, 1, plain).ok());
-    int asked = 0;
+    // Every group's LUT holds a non-zero entry, so a group still all zero was never clustered.
+    for (size_t grp = 0; grp < 64; ++grp) {
+        CHECK(std::any_of(plain.lut.begin() + static_cast<std::ptrdiff_t>(grp * 4),
+                          plain.lut.begin() + static_cast<std::ptrdiff_t>(grp * 4 + 4),
+                          [](uint16_t h) { return h != 0; }));
+    }
+    std::atomic<int> asked{0};
     CHECK(palettize::run(half.data(), g, 4, never, [&] { return ++asked < 0; }).ok());
-    CHECK(asked > 0 && never.indices == plain.indices && never.lut == plain.lut);
-    // Asked before each group the calling thread takes: the fourth question
-    // stops it (one thread: after three groups).
+    CHECK(asked >= 64 && never.indices == plain.indices && never.lut == plain.lut);
+    // Asked before each group any worker takes: the fourth question stops the
+    // run, and no group is taken without a question that said no (one
+    // thread: groups 0-2 done, the rest untouched).
     for (unsigned threads : {1u, 4u}) {
         palettize::Result out;
         std::mutex mu;
@@ -983,14 +1011,13 @@ void case_stop() {
             askers.insert(std::this_thread::get_id());
             return ++n > 3;
         });
-        // (With helpers, the groups may all be taken before a fourth question.)
-        CHECK_MSG(interrupted(e) ? n == 4 : threads > 1 && e.ok() && n < 4, e.message);
-        CHECK(askers.size() == 1 && *askers.begin() == std::this_thread::get_id());
-        if (threads == 1) {
-            // Groups 0-2 done, the rest untouched.
-            CHECK(std::equal(out.lut.begin(), out.lut.begin() + 3 * 4, plain.lut.begin()));
-            CHECK(std::all_of(out.lut.begin() + 3 * 4, out.lut.end(), [](uint16_t h) { return h == 0; }));
-        }
+        CHECK_MSG(interrupted(e), e.message);
+        // A worker that saw no halt yet may still ask once after the fourth.
+        CHECK_MSG(n >= 4 && n <= 3 + static_cast<int>(threads), std::to_string(n) + " questions");
+        CHECK(askers.size() <= threads && (threads > 1 || askers.count(std::this_thread::get_id()) == 1));
+        const size_t done = groups_done(out, plain, 64, 4);
+        CHECK_MSG(threads == 1 ? done == 3 : done <= 3, std::to_string(done) + " groups done");
+        if (threads == 1) CHECK(std::equal(out.lut.begin(), out.lut.begin() + 3 * 4, plain.lut.begin()));
     }
     // evaluate(): asked before each blob (and each group of a palettization).
     int sunk = 0, n = 0;
@@ -1009,16 +1036,70 @@ void case_stop() {
     e = recipe::evaluate(r, s, sink, nullptr, nullptr, [&] { return ++n < 0; });
     CHECK(e.ok() && sunk == 3 && n == 3);
     // The palettization inside a blob: the first question is the blob's, the
-    // second the first group's.
+    // second a group's (each of its two workers may ask once).
     MemSource s4({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
     const recipe::Recipe rl = recipe::parse(
         recipe_text("t", zeros64(), "source \"w\" f32 [4,3]\n",
                     {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 2, 0)"),
                      blob("fp16", 8, "f16(lut_values(w, 2, 2, 0))")}));
-    n = sunk = 0;
-    e = recipe::evaluate(rl, s4, sink, nullptr, nullptr, [&] { return ++n > 1; });
+    sunk = 0;
+    std::atomic<int> q{0};
+    e = recipe::evaluate(rl, s4, sink, nullptr, nullptr, [&] { return ++q > 1; });
     CHECK_MSG(interrupted(e), e.message);
-    CHECK(sunk == 0 && n == 2);
+    CHECK_MSG(sunk == 0 && q >= 2 && q <= 3, std::to_string(q) + " questions");
+}
+
+// Every worker asks `stop` before it takes a group: a helper about to take
+// another group while the calling thread is busy (here inside its own
+// question, as it would be inside a slow group) sees the abandonment and
+// takes none.
+void case_stop_every_worker() {
+    auto interrupted = [](const Error & e) {
+        return e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::INTERRUPTED;
+    };
+    const std::vector<float> w = lcg_values(64 * 40);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {64, 40};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 2;
+    palettize::Result plain, out;
+    CHECK(palettize::run(half.data(), g, 1, plain).ok());
+    const std::thread::id caller = std::this_thread::get_id();
+    std::mutex mu;
+    std::condition_variable cv;
+    bool gone = false, helper_told = false;
+    int caller_asks = 0, helper_asks = 0;  // under mu
+    const Error e = palettize::run(half.data(), g, 2, out, [&] {
+        std::unique_lock<std::mutex> lk(mu);
+        if (std::this_thread::get_id() == caller) {
+            if (++caller_asks == 1) {
+                // Each worker takes one group first.
+                cv.wait_for(lk, std::chrono::seconds(10), [&] { return helper_asks >= 1; });
+                return false;
+            }
+            // Before the caller's second group the last subscriber leaves,
+            // and the caller stays busy until the helper has asked again.
+            gone = true;
+            cv.notify_all();
+            cv.wait_for(lk, std::chrono::seconds(10), [&] { return helper_told; });
+            return true;
+        }
+        if (++helper_asks == 1) {
+            cv.notify_all();
+            return false;
+        }
+        cv.wait_for(lk, std::chrono::seconds(10), [&] { return gone; });
+        helper_told = gone;
+        cv.notify_all();
+        return gone;
+    });
+    CHECK_MSG(interrupted(e), e.message);
+    CHECK(helper_told && caller_asks == 2 && helper_asks == 2);
+    const size_t done = groups_done(out, plain, 64, 4);
+    CHECK_MSG(done == 2, std::to_string(done) + " groups done, want the caller's and the helper's first");
 }
 
 // A helper that cannot be started leaves its groups to the others; an
@@ -1066,27 +1147,175 @@ void case_palettize_failures() {
               e.message);
     g_hook_mode = 0;
     palettize::set_thread_hook_for_tests(nullptr);
-    // The calling thread's `stop` throws: the helpers stop too.
-    int asked = 0;
+    // `stop` throws: every worker stops (each may have asked once).
+    std::atomic<int> asked{0};
     e = palettize::run(half.data(), g, 4, out, [&]() -> bool {
         ++asked;
         throw std::runtime_error("stop failed");
     });
     CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("stop failed") != std::string::npos, e.message);
-    CHECK(asked == 1);
+    CHECK_MSG(asked >= 1 && asked <= 4, std::to_string(asked) + " questions");
     // Through evaluate(): the error ends the evaluation.
     MemSource s4({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
     const recipe::Recipe rl = recipe::parse(
         recipe_text("t", zeros64(), "source \"w\" f32 [4,3]\n",
                     {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 2, 0)"),
                      blob("fp16", 8, "f16(lut_values(w, 2, 2, 0))")}));
-    int n = 0;
+    std::atomic<int> n{0};
     e = recipe::evaluate(
         rl, s4, [](const recipe::BlobOut &) { return Error{}; }, nullptr, nullptr, [&]() -> bool {
             if (++n == 2) throw std::runtime_error("stop failed");
             return false;
         });
     CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("stop failed") != std::string::npos, e.message);
+}
+
+// evaluate() asks the predicate it was given, never a copy, before blobs and
+// groups alike, and reports an exception from it the same way at both: as a
+// transient error, out of memory as OUT_OF_MEMORY.
+void case_stop_one_callable() {
+    auto interrupted = [](const Error & e) {
+        return e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::INTERRUPTED;
+    };
+    // One group (the whole axis), so one worker: the questions come in the
+    // order first blob, the group, second blob.
+    MemSource s4({TT{"w", T_F32, {4, 3}, {0, 0, 0, 1, 1, 1, -1, -0.0f, 2, 2, 3, 5}}}, {});
+    const recipe::Recipe rl =
+        recipe::parse(recipe_text("t", zeros64(), "source \"w\" f32 [4,3]\n",
+                                  {let_("w = t(\"w\")"), blob("uint2", 12, "lut_indices(w, 2, 0, 0)"),
+                                   blob("fp16", 4, "f16(lut_values(w, 2, 0, 0))")}));
+    int sunk = 0, calls = 0;
+    auto sink = [&](const recipe::BlobOut &) {
+        ++sunk;
+        return Error{};
+    };
+    // A predicate with its own count says yes on its third question: the
+    // second blob's. A copy for the groups would count apart and never stop.
+    Error e = recipe::evaluate(rl, s4, sink, nullptr, nullptr, [&calls, seen = 0]() mutable {
+        ++calls;
+        return ++seen >= 3;
+    });
+    CHECK_MSG(interrupted(e), e.message);
+    CHECK_MSG(sunk == 1 && calls == 3, std::to_string(sunk) + " blobs, " + std::to_string(calls) + " questions");
+    // An exception at the first blob's question (1) or the group's (2).
+    for (int at : {1, 2}) {
+        for (bool oom : {false, true}) {
+            int q = 0;
+            sunk = 0;
+            bool escaped = false;
+            try {
+                e = recipe::evaluate(rl, s4, sink, nullptr, nullptr, [&]() -> bool {
+                    if (++q == at) {
+                        if (oom) throw std::bad_alloc();
+                        throw std::runtime_error("stop failed");
+                    }
+                    return false;
+                });
+            } catch (...) {
+                escaped = true;
+            }
+            const std::string where = "question " + std::to_string(at) + (oom ? ", out of memory" : "");
+            CHECK_MSG(!escaped, "an exception from stop escaped evaluate(): " + where);
+            if (escaped) continue;
+            CHECK_MSG(e.cls == ErrorClass::transient && sunk == 0, where + ": " + e.message);
+            if (oom) {
+                CHECK_MSG(e.domain == failed::ERROR_DOMAIN && e.code == failed::OUT_OF_MEMORY,
+                          where + ": " + e.message);
+            } else {
+                CHECK_MSG(e.message.find("stop failed") != std::string::npos && e.code != failed::INTERRUPTED,
+                          where + ": " + e.message);
+            }
+        }
+    }
+}
+
+// Inside a group fp16_kmeans clusters (thousands of values take seconds), a
+// stop or another worker's failure ends the work within STOP_EVERY_ENDS ends
+// of the scan, not at the end of the group; the checks change no result.
+std::atomic<bool> g_caller_in_group{false};
+std::atomic<bool> g_helper_throwing{false};
+void late_failure_hook(unsigned helper, bool started) {
+    if (!started || helper != 1) return;
+    for (int i = 0; i < 10000 && !g_caller_in_group.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_helper_throwing = true;
+    throw std::runtime_error("helper failed late");
+}
+
+void case_stop_inside_group() {
+    auto interrupted = [](const Error & e) {
+        return e.cls == ErrorClass::transient && e.domain == failed::ERROR_DOMAIN && e.code == failed::INTERRUPTED;
+    };
+    // fp16_kmeans' own seam: asked at every end; true abandons the clustering.
+    {
+        std::vector<double> v, w;
+        for (uint16_t h = 0x3c00; h < 0x3c00 + 300; ++h) {
+            v.push_back(recipe::f16_to_f32(h));
+            w.push_back(static_cast<double>(1 + h % 7));
+        }
+        const size_t n = v.size(), k = 16;
+        std::vector<uint32_t> cl0(n), cl1(n);
+        std::vector<uint16_t> lut0(k), lut1(k);
+        CHECK(palettize::fp16_kmeans(v.data(), w.data(), n, k, cl0.data(), lut0.data()));
+        int ends = 0;
+        CHECK(palettize::fp16_kmeans(v.data(), w.data(), n, k, cl1.data(), lut1.data(), [&] {
+            ++ends;
+            return false;
+        }));
+        CHECK(cl1 == cl0 && lut1 == lut0);
+        CHECK_MSG(static_cast<size_t>(ends) == n + (k - 1) * n - k * (k - 1) / 2, std::to_string(ends) + " ends");
+        int asked = 0;
+        const bool done =
+            palettize::fp16_kmeans(v.data(), w.data(), n, k, cl1.data(), lut1.data(), [&] { return ++asked == 100; });
+        CHECK(!done);
+        CHECK(asked == 100);
+    }
+    // One group of 1024 values at 64 clusters: tens of thousands of ends.
+    const std::vector<float> w = lcg_values(2 * 1024);
+    std::vector<uint16_t> half(w.size());
+    for (size_t i = 0; i < w.size(); ++i) half[i] = recipe::f32_to_f16(w[i]);
+    palettize::Geometry g;
+    g.shape = {2, 1024};
+    g.axis = 0;
+    g.group = 1;
+    g.nbits = 6;
+    palettize::Result plain, out;
+    CHECK(palettize::run(half.data(), g, 1, plain).ok());
+    CHECK(plain.lut[63] != 0 && plain.lut[127] != 0);  // each group's largest centroid: not zero
+    // A predicate that never says yes is asked about every STOP_EVERY_ENDS
+    // ends besides once per group, and changes nothing.
+    int asked = 0;
+    CHECK(palettize::run(half.data(), g, 1, out, [&] { return ++asked < 0; }).ok());
+    CHECK(out.indices == plain.indices && out.lut == plain.lut);
+    CHECK_MSG(asked > 2 + 2 * 10, std::to_string(asked) + " questions");
+    // Yes on the third question: the first group's, then two inside it.
+    asked = 0;
+    out = palettize::Result{};
+    Error e = palettize::run(half.data(), g, 1, out, [&] { return ++asked == 3; });
+    CHECK_MSG(interrupted(e) && asked == 3, e.message + ", " + std::to_string(asked) + " questions");
+    CHECK(groups_done(out, plain, 2, 64) == 0);
+    // A helper fails while the calling thread is inside its group: the caller
+    // leaves the group at its next question (its LUT is never written).
+    palettize::set_thread_hook_for_tests(&late_failure_hook);
+    g_caller_in_group = false;
+    g_helper_throwing = false;
+    std::atomic<int> q{0};
+    out = palettize::Result{};
+    e = palettize::run(half.data(), g, 2, out, [&] {
+        if (++q == 2) {
+            // The caller's first question inside group 0: let the helper fail now.
+            g_caller_in_group = true;
+            for (int i = 0; i < 10000 && !g_helper_throwing.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        return false;
+    });
+    palettize::set_thread_hook_for_tests(nullptr);
+    CHECK_MSG(e.cls == ErrorClass::transient && e.message.find("helper failed late") != std::string::npos, e.message);
+    CHECK_MSG(g_caller_in_group && groups_done(out, plain, 2, 64) == 0,
+              "the calling thread finished its group after the helper failed");
 }
 
 // The helpers run at the calling thread's QoS class (Apple): a utility
@@ -2413,6 +2642,69 @@ void case_match() {
         }
         CHECK_MSG(threw, "match.absent_tensors " + bad.dump() + " is refused");
     }
+
+    // A metadata value {"one_of": [...]}: the equivalent spellings a
+    // converter writes, any of which matches.
+    TemplateSpec spelled = toy_spec();
+    spelled.id = "toy-one-of";
+    spelled.match["metadata"]["toy.ctx"] = json{{"one_of", json::array({"None", "default"})}};
+    auto o = make_template(td / "one-of", spelled);
+    auto with_ctx = [&](const std::vector<TM> & extra) {
+        std::vector<TM> mm = meta;
+        mm.insert(mm.end(), extra.begin(), extra.end());
+        MemSource src({TT{"a", T_F32, {2, 3}, six}}, mm);
+        return recipe::match(*o, src);
+    };
+    CHECK(with_ctx({{"toy.ctx", "str", "None"}}).ok);
+    CHECK(with_ctx({{"toy.ctx", "str", "default"}}).ok);
+    m = with_ctx({{"toy.ctx", "str", "causal"}});
+    CHECK_MSG(!m.ok && m.reason == "metadata toy.ctx is \"causal\", the template needs one of [\"None\",\"default\"]",
+              m.reason);
+    m = with_ctx({});
+    CHECK_MSG(!m.ok && m.reason == "metadata toy.ctx is absent", m.reason);
+    // Anything else that is an object is refused when the template loads.
+    for (const json & bad :
+         {json{{"one_of", json::array()}}, json{{"one_of", "None"}},
+          json{{"one_of", json::array({"None"})}, {"also", 1}}, json{{"one_of", json::array({json{{"a", 1}}})}},
+          json{{"any_of", json::array({"None"})}}}) {
+        TemplateSpec sp = toy_spec();
+        sp.id = "toy-bad-one-of";
+        sp.match["metadata"]["toy.ctx"] = bad;
+        const std::string dir = td / "bad-one-of";
+        fs::remove_all(dir);
+        bool threw = false;
+        try {
+            make_template(dir, sp);
+        } catch (const std::exception & x) {
+            threw = std::string(x.what()).find("match.metadata toy.ctx must be a value or") != std::string::npos;
+        }
+        CHECK_MSG(threw, "match.metadata " + bad.dump() + " is refused");
+    }
+}
+
+// parse() warns about a palettized weight whose groups hold 4097 to 9999
+// values: fp16_kmeans clusters each in seconds. Smaller groups, and groups
+// from 10000 values (kmeans1d), get no warning.
+void case_slow_group_warning() {
+    auto warnings = [](int64_t rows, int64_t cols, int64_t group) {
+        const std::string dims = "[" + std::to_string(rows) + "," + std::to_string(cols) + "]";
+        const std::string elems = std::to_string(rows * cols);
+        const std::string g = std::to_string(group), groups = std::to_string(rows / (group ? group : rows) * 4);
+        return recipe::parse(recipe_text("t", zeros64(), "source \"w\" f32 " + dims + "\n",
+                                         {let_("w = t(\"w\")"),
+                                          blob("uint2", std::stoull(elems), "lut_indices(w, 2, " + g + ", 0)"),
+                                          blob("fp16", std::stoull(groups), "f16(lut_values(w, 2, " + g + ", 0))")}))
+            .warnings;
+    };
+    CHECK(warnings(8, 512, 8).empty());                           // 4096 values a group
+    CHECK(warnings(8, 1250, 8).empty());                          // 10000: kmeans1d
+    CHECK(warnings(16, 1024, 0).empty());                         // 16384 in the one group
+    const std::vector<std::string> slow = warnings(16, 1024, 8);  // 2 groups of 8192 values
+    CHECK_MSG(slow.size() == 1 && slow[0].rfind("recipe:", 0) == 0 &&
+                  slow[0].find("2 groups of 8192 values") != std::string::npos,
+              slow.empty() ? "no warning" : slow[0]);
+    CHECK(warnings(4097, 1, 4097).size() == 1);  // 4097 values: the first slow size
+    CHECK(warnings(9999, 1, 9999).size() == 1);  // 9999: the last
 }
 
 // ---- template names --------------------------------------------------------------------------
@@ -2775,7 +3067,11 @@ int main(int argc, char ** argv) {
                          {"op-lut-small-groups", case_op_lut_small_groups},
                          {"op-lut-mixed-magnitude-group", case_op_lut_mixed_magnitude_group},
                          {"stop", case_stop},
+                         {"stop-every-worker", case_stop_every_worker},
+                         {"stop-one-callable", case_stop_one_callable},
+                         {"stop-inside-group", case_stop_inside_group},
                          {"palettize-failures", case_palettize_failures},
+                         {"slow-group-warning", case_slow_group_warning},
                          {"palettize-qos", case_palettize_qos},
                          {"palettize-peak", case_palettize_peak},
                          {"op-i32", case_op_i32},

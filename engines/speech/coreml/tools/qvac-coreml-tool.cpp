@@ -675,11 +675,16 @@ int cmd_f32(const Args & a) {
 // ---- generate / digest / verify --------------------------------------------------------
 
 std::shared_ptr<const recipe::Template> load_template(const Args & a) {
+    std::shared_ptr<const recipe::Template> t;
     try {
-        return recipe::Template::from_dir(a.need("--template"));
+        t = recipe::Template::from_dir(a.need("--template"));
     } catch (const std::exception & e) {
         die(e.what());
     }
+    for (const std::string & w : t->recipe().warnings) {
+        std::fprintf(stderr, "qvac-coreml-tool: warning: %s\n", w.c_str());
+    }
+    return t;
 }
 
 void require_match(const recipe::Template & t, const recipe::TensorSource & src) {
@@ -720,6 +725,7 @@ int cmd_generate(const Args & a) {
     j["weight_bin_size"] = bytes.size();
     j["generation_peak_bytes"] = stats.peak_bytes;
     j["generator_version"] = GENERATOR_VERSION;
+    j["warnings"] = t->recipe().warnings;
     write_text("-", j.dump(1));
     return 0;
 }

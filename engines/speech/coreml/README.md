@@ -53,7 +53,8 @@ slot with no model and no running job fails with the reason
 on stderr): a fresh request, and a slot whose job was still queued. A strict
 caller gets an error instead of waiting, also one already waiting. A ready
 model stays usable, and a running job still publishes, except a generation,
-which stops at its next blob or palettized group (step 6 of
+which stops at its next blob or palettized group, partway through a group
+of thousands of values, or before its compile (step 6 of
 [Generating a stage's sidecar in an engine](#generating-a-stages-sidecar-in-an-engine)).
 
 The wait runs from:
@@ -234,7 +235,10 @@ route `generate`:
    and the stage stays on ggml.
 6. A generation nobody waits for any more (every slot of the job dropped or
    evicted, or the process exiting: `PrepareContext::abandoned()`) stops at
-   its next blob or palettized group with a transient `interrupted` failure.
+   its next blob or palettized group, partway through a group of thousands
+   of values (every palettization worker asks), or after its last blob
+   before the compile, with a transient `interrupted` failure. Its progress
+   is discarded.
    It publishes nothing and leaves no failure record, so the next request
    generates at once; a slot that subscribed meanwhile gets the job queued
    again. A compile, load or warm-up that has started runs to its end.
@@ -427,7 +431,9 @@ script).
 3. Complete `recipe.txt` by hand (the recipe language: `include/qvac_coreml/recipe.h`
    and the vocabulary below).
 4. Write `template.json` with the fields only the author knows (`family`,
-   `stage`, `export_kind`, `match.metadata`, `match.absent_tensors` for the
+   `stage`, `export_kind`, `match.metadata` (each key's required value, or
+   `{"one_of": [...]}` when the converter writes several equivalent
+   spellings), `match.absent_tensors` for the
    optional tensors the engine would use but the export folded away (a name the
    recipe reads is refused), `exporter` with `{gguf}` and
    `{out}` in its `args`, `default_compute_units`, `memory`), then extract:
@@ -617,7 +623,31 @@ three helpers (half the host's threads in all, at the calling thread's QoS
 class on Apple platforms), with the same result for any count; an exception
 in any of them ends the clustering with a transient error once every thread
 has stopped, and a helper that cannot be started leaves its groups to the
-others.
+others (the result is the same). Every worker asks the evaluation's stop
+predicate before each group it takes and, inside a small group's search,
+every 1024 ends of its scan, so the predicate must be thread-safe.
+
+That search scores every start of every cluster: a group of n distinct
+values costs up to O(k n^2) at k = 2^`nbits` clusters, where `kmeans1d`
+costs O(k n), and no starting bound shortens the scan (where it stops
+depends only on the best total it settles on). One group at 64 clusters on
+an M2 takes:
+
+| distinct values | small-group search | `kmeans1d` |
+|---:|---:|---:|
+| 144 | 0.9 to 1.6 ms | under 0.5 ms |
+| 4096 | 0.8 to 3.1 s | 12 to 16 ms |
+| 9984 | 4.6 to 16.7 s | 32 to 39 ms |
+
+(one thread, best of one to three runs, from normal weights to a mix of
+three magnitudes; `kmeans1d` takes 52 ms for 16384 distinct values and 98 ms
+for 32768). The TDT 0.6B template's 1616 small groups (1584 of 144 values,
+32 of 4096) add half a CPU-minute to two to its generation. A template whose
+groups hold 4097 to 9999 values spends seconds on each, hours for a large
+model: `parse()` records a warning for such a `lut_indices()` line, which
+`qvac-coreml-tool` prints on stderr and `coreml_template.py extract`
+repeats. Groups of 4096 values or fewer, or of 10000 or more (`kmeans1d`),
+keep generation short.
 
 A `lut` pair passes `verify` group by group: the group's indices and LUT are
 byte-equal, or its reconstruction error (the sum of `(lut[index] - x)^2` over
