@@ -368,15 +368,17 @@ void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
         ++checks;
     }
     std::vector<float> values(256 * 32);
+    const std::vector<float> importance(256, 1.0f);
+    const float * imatrix = ggml_quantize_requires_imatrix(type) ? importance.data() : nullptr;
     std::vector<uint8_t> a(bytes), b(bytes), actual(bytes), expected(bytes);
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = float(int(i % 97) - 48) / 31.0f;
     }
-    check(ggml_quantize_chunk(type, values.data(), a.data(), 0, 32, 256, nullptr) == bytes, "REPACK quantization failed");
+    check(ggml_quantize_chunk(type, values.data(), a.data(), 0, 32, 256, imatrix) == bytes, "REPACK quantization failed");
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = float(int(i % 67) - 33) / 19.0f;
     }
-    check(ggml_quantize_chunk(type, values.data(), b.data(), 0, 32, 256, nullptr) == bytes, "REPACK quantization failed");
+    check(ggml_quantize_chunk(type, values.data(), b.data(), 0, 32, 256, imatrix) == bytes, "REPACK quantization failed");
     check_runtime_repack(backend, type, a, b, checks);
     auto verify = [&](ggml_tensor * tensor, const char * name, bool compute = false) {
         ggml_backend_tensor_get(tensor, actual.data(), 0, bytes);
@@ -415,6 +417,12 @@ void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
         check(std::equal(upper.begin(), upper.end(), b.begin() + half), "REPACK strided readback changed");
         verify(strided, repeat == 0 ? "strided" : "strided-repeat", repeat == 1);
     }
+    std::vector<uint8_t> unaligned(11, 0xff);
+    ggml_backend_tensor_get_2d(strided, unaligned.data(), row - 2, 5, 2, row + 1, 6);
+    check(std::equal(unaligned.begin(), unaligned.begin() + 5, a.begin() + row - 2) &&
+          unaligned[5] == 0xff && std::equal(unaligned.begin() + 6, unaligned.end(), a.begin() + 2 * row - 1),
+          "REPACK unaligned strided readback changed");
+    ++checks;
 
     ggml_backend_tensor_copy_async(backend, backend, overwrite, copied);
     ggml_backend_synchronize(backend);
@@ -471,6 +479,8 @@ void check_repack(const char * name) {
         check_repack_type(backend, type, checks);
     }
     if (std::strncmp(ggml_backend_name(backend), "HTP", 3) == 0) {
+        check_repack_type(backend, GGML_TYPE_Q2_K, checks);
+        check_repack_type(backend, GGML_TYPE_IQ2_XXS, checks);
         Probe probe;
         auto * buft = ggml_backend_dev_buffer_type(dev);
         check(ggml_backend_buft_get_alloc_size(buft, probe.product) == ggml_nbytes(probe.product),
