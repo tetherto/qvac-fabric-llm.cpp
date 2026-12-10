@@ -872,6 +872,9 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             cparams.fused_kv_rows_grp = false;
             LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
         }
+        if (const char * e = getenv("LLAMA_KV_ROWS_GRP")) {
+            cparams.fused_kv_rows_grp = cparams.fused_kv_rows && atoi(e) != 0;
+        }
 
         // lists that view the whole cache keep a graph's shape as the cache grows: each 256 cells of growth otherwise
         // rebuilt every cached graph (Qwen4-35B-A3B tree verify on an M5 Ultra: 2.5-4.5 ms each). The reserve already
