@@ -281,7 +281,7 @@ static void check_android_mmap_normal(testing & t, const std::filesystem::path &
     check("normal advice for a prefetched file", true, test_file_size);
     check("explicit zero prefetch", false, 0);
     check("NUMA mapping", false, test_file_size, true);
-    check("mapping with lazy bytes", false, test_file_size, false,
+    check("mapping with lazy bytes", true, test_file_size, false,
           {{ LLAMA_DIRECT_IO_BUFFER_SIZE - 11, LLAMA_DIRECT_IO_BUFFER_SIZE + 16 }});
 }
 #endif
