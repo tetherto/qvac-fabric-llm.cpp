@@ -542,24 +542,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     @autoreleasepool {
         ctx->gf = gf;
 
-        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
-        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
-        // into and the encoders fuse the same nodes as with a single command buffer
-        {
-            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
-            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
-
-            int i = 0;
-            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
-                while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
-                }
-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
-            }
-            ctx->cb_start[n_cb] = gf->n_nodes;
-        }
-
         if (ctx->capture_compute >= 0) {
             ctx->capture_compute--;
         }
@@ -652,6 +634,26 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
 
             return GGML_STATUS_SUCCESS;
+        }
+
+        // not before the chunked path above, which does not read it: the fusion probes of the first n_main nodes took
+        // 25-33 us between the inputs and the first commit of a Qwen4-35B-A3B tree verify on an M5 Ultra
+        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
+        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
+        // into and the encoders fuse the same nodes as with a single command buffer
+        {
+            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
+            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+
+            int i = 0;
+            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+                while (i < target) {
+                    i += ggml_metal_fusion_max(gf, i);
+                }
+                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+            }
+            ctx->cb_start[n_cb] = gf->n_nodes;
         }
 
         // the main thread commits the first few commands immediately
