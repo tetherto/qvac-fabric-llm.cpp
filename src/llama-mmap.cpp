@@ -944,7 +944,7 @@ struct llama_mmap::impl {
 #ifdef __linux__
         int file_advice = POSIX_FADV_SEQUENTIAL;
 #if defined(__ANDROID__)
-        if (prefetch != 0 && !numa && lazy_ranges.empty()) {
+        if (prefetch != 0 && !numa) {
             const char * mmap_normal = std::getenv("LLAMA_MMAP_NORMAL");
             if (mmap_normal && std::strcmp(mmap_normal, "1") == 0) {
                 prefetch = 0;
