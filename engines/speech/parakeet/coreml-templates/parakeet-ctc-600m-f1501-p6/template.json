@@ -44,7 +44,12 @@
       "parakeet.encoder.pos_emb_max_len": 5000,
       "parakeet.encoder.conv_norm_type": "batch_norm",
       "parakeet.encoder.causal_downsampling": false,
-      "parakeet.encoder.conv_context_size": "None",
+      "parakeet.encoder.conv_context_size": {
+        "one_of": [
+          "None",
+          "default"
+        ]
+      },
       "parakeet.encoder.att_context_style": "regular",
       "parakeet.encoder.att_context_size_left": -1,
       "parakeet.encoder.att_context_size_right": -1,

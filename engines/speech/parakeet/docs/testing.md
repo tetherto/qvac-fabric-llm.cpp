@@ -227,7 +227,8 @@ the reference geometry, mixed q8_0 / q4_0 matrices and ternary TQ1_0 / TQ2_0
 matrices match; another model
 type, layer count, mel-bin count, bias, x-scaling or attention setting, causal
 downsampling or a causal convolution context, and for CTC IndicConformer's
-5633-token vocabulary, get `no_template`, and so does
+5633-token vocabulary, get `no_template` (a `default` convolution context
+matches, as `None` does), and so does
 a GGUF without one of the biases the traced graph adds; every matrix source
 accepts each block type ggml reads; the template is traced at 1501 mel frames
 with no `mel_valid_mask` input. With the `ctc` or `unified` entry set, the

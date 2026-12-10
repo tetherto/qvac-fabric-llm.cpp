@@ -14,7 +14,9 @@ template does not match with "no_template: <reason>". Checked here:
 - a twin of the reference matches, with q8_0 or mixed q8_0 / q4_0 matrices;
 - a GGUF of another model type, layer count, mel-bin count or bias setting,
   or with causal downsampling or a causal convolution context, gets
-  no_template, and so does, for the CTC template, IndicConformer (the same
+  no_template (a non-causal context written "None", a null value in the NeMo
+  config, or "default", none in the config, matches: the engine and the
+  exporter treat both alike), and so does, for the CTC template, IndicConformer (the same
   encoder geometry with a 5633-token vocabulary, not validated with it);
 - a GGUF without one of the biases the traced graph adds gets no_template;
 - every matrix source accepts each block type ggml can read whose block fits
@@ -158,6 +160,17 @@ class OfflineEncoderTemplateMatch(unittest.TestCase):
         for t in forced:
             self.assertRegex(self.recipe, r'source "%s" [a-z0-9_,]*\b%s\b' % tuple(re.escape(x) for x in t.split("=")))
         self.assert_matches(self.digest(self.twin("ternary", tensor_types=forced)))
+
+    def test_non_causal_convolution_spellings_match(self):
+        # The converter writes "None" for a null conv_context_size and
+        # "default" when the config has none; the causal twin in
+        # test_other_models_refused changes the same key.
+        self.assertEqual(self.template["match"]["metadata"].get("parakeet.encoder.conv_context_size"),
+                         {"one_of": ["None", "default"]})
+        ref = {e["key"]: e["value"] for e in self.manifest["metadata"]}
+        self.assertEqual(ref.get("parakeet.encoder.conv_context_size"), "None")
+        self.assert_matches(self.digest(self.twin(
+            "default-convolution", self.with_meta(**{"parakeet.encoder.conv_context_size": "default"}))))
 
     def test_other_models_refused(self):
         cases = dict(COMMON_REFUSED)
