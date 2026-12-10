@@ -330,6 +330,25 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
                     key.c_str()
                 ));
             }
+            if (key == "LLAMA_COREML") {
+                // deprecated name of --coreml-ffn's variable, with the variable's rule: used only when no other
+                // key of the section sets --coreml-ffn, and only a true value enables it
+                LOG_WRN("option 'LLAMA_COREML' in preset '%s' is deprecated, use LLAMA_ARG_COREML_FFN\n", preset.name.c_str());
+                const auto coreml_ffn = key_to_opt.find("LLAMA_ARG_COREML_FFN");
+                if (coreml_ffn == key_to_opt.end() || !common_arg_utils::is_truthy(value)) {
+                    continue;
+                }
+                bool set_by_other_key = false;
+                for (const auto & other : section.second) {
+                    const auto it = key_to_opt.find(other.first);
+                    set_by_other_key = set_by_other_key ||
+                        (it != key_to_opt.end() && it->second.env && std::string(it->second.env) == "LLAMA_ARG_COREML_FFN");
+                }
+                if (!set_by_other_key) {
+                    preset.options[coreml_ffn->second] = "true";
+                }
+                continue;
+            }
             if (key_to_opt.find(key) != key_to_opt.end()) {
                 const auto & opt = key_to_opt.at(key);
                 if (is_bool_arg(opt)) {
