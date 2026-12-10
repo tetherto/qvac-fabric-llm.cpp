@@ -385,15 +385,16 @@ load 0.9-1.0 s, warm-up 5 ms).
 1.25 times the largest value measured over the overlapped memory schedule
 (`test-supertonic-coreml-parity --memory-schedule`: ggml vocoder calls while
 the sidecar is generated, compiled, loaded and warmed in the background) on
-every validated host, rounded up to 1 MiB, with no further envelope margin.
-Hosts: an M2 (macOS 27.2.1, 14 runs) and the M4 Max CI runner (macOS 26.7.2,
-60 runs). Both templates compile the same program with the same weights, so
+every validated host, rounded up to 1 MiB (the `supertonic-vocoder-w64`
+prepare to 8 MiB), with no further envelope margin. Hosts: an M2 (macOS
+27.2.1, 14 runs) and the M4 Max CI runner (macOS 26.7.2, 60 runs, and 9 later
+runs of `supertonic-vocoder-w64`). Both templates compile the same program with the same weights, so
 the load, resident and compiler-reserve charges are taken over both
 templates' runs; the prepare is each template's own.
 
 | Largest measured (MiB) | M2 | M4 Max | charged |
 |---|---:|---:|---:|
-| prepare, `supertonic-vocoder-w64` | 23.3 | 27.0 | 34 |
+| prepare, `supertonic-vocoder-w64` | 23.3 | 32.4 | 48 |
 | prepare, `supertonic-vocoder-pw2d-w64` | 37.7 | 52.5 | 66 |
 | load and warm-up | 6.1 | 51.5 | 65 |
 | steady state from the load start | 6.5 | 52.0 | 66 (resident) |
