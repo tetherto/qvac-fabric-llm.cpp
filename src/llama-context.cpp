@@ -858,9 +858,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
 
-        // the lists of 8 tokens run on the Metal vec kernel, which is compute-bound there: shared by 8 queries a list
-        // of 2560 rows takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a
-        // prompt is faster over the dense mask. a device with any Metal layer keeps the lists to decode-size ubatches
+        // the lists of 8 tokens on the Metal vec kernel are compute-bound: shared by 8 queries a list of 2560 rows
+        // takes 94 us against 54 for 8 per-token lists of 2048 (M5 Ultra, Qwen4-35B-A3B's QSA), and a prompt is faster
+        // over the dense mask. on the matrix-unit kernel they win: QSA attention over a 128k prompt 59.2 -> 40.2 ms a
+        // 512-token ubatch, whole prompts of 32k-128k +12-14% (M5 Ultra). a Metal device keeps the lists to decode-size
+        // ubatches unless its backend runs the probe's row-list attention on that kernel. LLAMA_KV_ROWS_GRP=0/1 overrides
         cparams.fused_kv_rows_grp = cparams.fused_kv_rows;
         bool has_mtl = false;
         for (int32_t il = 0; il < (int32_t) model.hparams.n_layer(); ++il) {
@@ -869,8 +871,28 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             has_mtl = has_mtl || (reg != nullptr && strcmp(ggml_backend_reg_name(reg), "MTL") == 0);
         }
         if (cparams.fused_kv_rows_grp && has_mtl) {
-            cparams.fused_kv_rows_grp = false;
-            LLAMA_LOG_INFO("%s: kv_rows lists for decode-size ubatches only (Metal)\n", func);
+            // the probe's graph is still the reserved one
+            bool mtl_rows_tensor = false;
+            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                if (node.op != LLM_FUSED_OP_FLASH_ATTN_KV_ROWS || node.tensor->op != GGML_OP_FLASH_ATTN_EXT) {
+                    continue;
+                }
+                ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
+                ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "MTL") != 0) {
+                    continue;
+                }
+                using fa_rows_tensor_t = bool (*)(ggml_backend_dev_t, const ggml_tensor *);
+                auto * fa_rows_tensor = (fa_rows_tensor_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_fa_rows_tensor");
+                mtl_rows_tensor = fa_rows_tensor != nullptr && fa_rows_tensor(dev, node.tensor);
+                if (!mtl_rows_tensor) {
+                    break;
+                }
+            }
+            cparams.fused_kv_rows_grp = mtl_rows_tensor;
+            LLAMA_LOG_INFO("%s: kv_rows lists %s (Metal)\n", func,
+                    mtl_rows_tensor ? "of 8 tokens for prompt-size ubatches" : "for decode-size ubatches only");
         }
         if (const char * e = getenv("LLAMA_KV_ROWS_GRP")) {
             cparams.fused_kv_rows_grp = cparams.fused_kv_rows && atoi(e) != 0;
