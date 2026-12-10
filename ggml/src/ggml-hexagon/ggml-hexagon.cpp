@@ -927,17 +927,15 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
         return;
     }
 
-    size_t temp_size      = n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0;
-    size_t slice_size     = tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
-    size_t slice_offset   = offset % slice_size;
-    size_t row_size_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
-
-    GGML_ASSERT((slice_offset % row_size_bytes) == 0 && "offset must be aligned to row boundary");
-    GGML_ASSERT((temp_size % row_size_bytes)    == 0 && "temp_size must be a multiple of row size");
-    GGML_ASSERT((offset + temp_size) <= ggml_nbytes(tensor));
-
+    if (n_copies == 0 || size == 0) {
+        return;
+    }
+    const size_t tensor_size = ggml_nbytes(tensor);
+    GGML_ASSERT(offset <= tensor_size && size <= tensor_size - offset);
+    GGML_ASSERT(stride_tensor == 0 || n_copies - 1 <= (tensor_size - offset - size) / stride_tensor);
+    const size_t temp_size = (n_copies - 1) * stride_tensor + size;
     std::vector<uint8_t> temp_buf(temp_size);
-    htp_unpack_tensor_tiled(temp_buf.data(), tensor, offset, temp_size);
+    ggml_hexagon_unpack_canonical_range(temp_buf.data(), tensor, offset, temp_size);
 
     for (size_t i = 0; i < n_copies; i++) {
         memcpy((uint8_t *) data + i * stride_data, temp_buf.data() + i * stride_tensor, size);
