@@ -13958,6 +13958,190 @@ static void init_routed_weights(ggml_tensor * w, bool diagonal, Sample sample) {
     }
 }
 
+struct test_small_k_matvec : test_case {
+    enum route { dense, indexed, fused };
+    const route path;
+    const ggml_type type;
+    const int m, n, k, used, experts;
+    const bool sentinel;
+    ggml_tensor * w, * b, * up, * ids, * scale, * result;
+    backend_dispatch_counter glu_count {"ggml_backend_vk_glu_matvec_fusion_count"};
+    backend_dispatch_counter scale_count {"ggml_backend_vk_mmid_vec_scale_fusion_count"};
+    std::vector<int32_t> routes;
+    int cursor = 0;
+
+    test_small_k_matvec(route path, ggml_type type, int m, int n, int k, int bank, bool sentinel = false) :
+        path(path), type(type), m(m), n(n), k(k), used(path == dense ? 1 : 8),
+        experts(path == dense ? 1 : bank), sentinel(sentinel) {}
+
+    std::string op_desc(ggml_tensor *) override {
+        return path == dense ? "MUL_MAT" : path == indexed ? "MUL_MAT_ID" : "GLU_MATVEC_ID_MUL";
+    }
+    std::string vars() override { return "small_k=1," + VARS_TO_STR7(type, m, n, k, used, experts, sentinel); }
+    double max_nmse_err() override { return 5e-4; } // CPU quantizes B to Q8_K.
+    bool run_whole_graph() override { return path == fused; }
+    bool repeat_perf_output() override { return path == dense; }
+    uint64_t op_flops(ggml_tensor *) override { return 2ULL * m * n * k * used; }
+    bool skip_backend(ggml_backend_t bkend) override {
+        auto dev = ggml_backend_get_device(bkend);
+        return ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+               strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") != 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w = ggml_new_tensor_3d(ctx, type, k, m, experts);
+        b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, path == dense ? n : used, path == dense ? 1 : n);
+        ids = path == dense ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, n);
+        up = path == fused ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, used, n) : nullptr;
+        scale = path == fused ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, used, n) : nullptr;
+        auto * x = up ? ggml_swiglu_split(ctx, b, up) : b;
+        result = ids ? ggml_mul_mat_id(ctx, w, x, ids) : ggml_mul_mat(ctx, w, x);
+        if (!scale) { return result; }
+        result = ggml_mul(ctx, result, scale);
+        // A graph ending at the projection is a callback boundary and cannot fuse.
+        return ggml_scale(ctx, ggml_view_1d(ctx, result, 1, 0), 0.5f);
+    }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return path == fused ? std::vector<ggml_tensor *>{result} : std::vector<ggml_tensor *>{};
+    }
+
+    void set_routes() {
+        for (int i = 0; i < n * used; ++i) {
+            routes[i] = (37 * (cursor + i) + i / used) % experts;
+        }
+        ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+    }
+    void reinit_perf_iter(ggml_context *) override {
+        if (ids) {
+            // The larger bank streams new weights; the eight-expert control permutes just its resident set.
+            cursor = (cursor + n * used + (experts == used)) % experts;
+            set_routes();
+        }
+    }
+
+    void init_signatures() {
+        const int blocks = k / QK_K;
+        GGML_ASSERT(type == GGML_TYPE_Q6_K && experts * m <= 127 && n * used < 127);
+        std::vector<block_q6_K> bank(experts * m * blocks);
+        for (int r = 0; r < experts * m; ++r) {
+            for (int j = 0; j < blocks; ++j) {
+                // Zero ql/qh decodes to -32; scales tag row/expert at K[0] and route at K[16].
+                auto & block = bank[r * blocks + j];
+                block.d = ggml_fp32_to_fp16((j + 1) / 32.f);
+                block.scales[0] = -(r + 1);
+                block.scales[1] = -1;
+            }
+        }
+        ggml_backend_tensor_set(w, bank.data(), 0, ggml_nbytes(w));
+        std::vector<float> values(ggml_nelements(b));
+        for (int i = 0; i < n * used; ++i) {
+            for (int j = 0; j < blocks; ++j) {
+                values[i * k + j * QK_K] = 127.f;
+                values[i * k + j * QK_K + 16] = float(i + 1);
+            }
+        }
+        ggml_backend_tensor_set(b, values.data(), 0, ggml_nbytes(b));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (ids) {
+            routes.resize(n * used);
+            set_routes();
+        }
+        if (sentinel) {
+            init_signatures();
+        } else {
+            std::minstd_rand rng(391);
+            const auto sample = [&]() { return (int(rng() & 65535) - 32768) / 32768.f; };
+            init_routed_weights(w, false, sample);
+            for (auto * t : {b, up, scale}) {
+                if (!t) { continue; }
+                std::vector<float> v(ggml_nelements(t));
+                std::generate(v.begin(), v.end(), sample);
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            }
+        }
+        if (mode == MODE_TEST) {
+            for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->op != GGML_OP_NONE && !ggml_is_view_op(t->op)) {
+                    ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t));
+                }
+            }
+            for (auto * s : sentinels) { ggml_backend_tensor_memset(s, 0x3c, 0, ggml_nbytes(s)); }
+        }
+    }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        if (path == fused) {
+            glu_count.sample(backend);
+            scale_count.sample(backend);
+        }
+        return 0;
+    }
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (path == fused && ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            const auto radv = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_glu_matvec_supported");
+            const auto enabled = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_fusion_enabled");
+            if (!radv || !enabled) { return "missing Vulkan fusion capability query"; }
+            const char * opt = getenv("GGML_VK_FUSE_GLU_MATVEC");
+            if (radv(backend) && enabled(backend) && (!opt || atoi(opt) != 0)) {
+                for (const auto * c : {&glu_count, &scale_count}) {
+                    const auto error = c->check_delta(backend, 1);
+                    if (!error.empty()) { return error; }
+                }
+            }
+        }
+        const char * dir = getenv("GGML_TEST_SMALL_K_DUMP");
+        if (!dir && !sentinel) { return {}; }
+        std::vector<float> output(ggml_nelements(result));
+        ggml_backend_tensor_get(result, output.data(), 0, ggml_nbytes(result));
+        if (sentinel) {
+            const int blocks = k / QK_K, sum = blocks * (blocks + 1) / 2;
+            for (int i = 0; i < n * used; ++i) {
+                for (int r = 0; r < m; ++r) {
+                    const float expected = float(sum * (127 * (routes[i] * m + r + 1) + i + 1));
+                    if (output[i * m + r] != expected) {
+                        return "wrong row " + std::to_string(r) + " of expert " + std::to_string(routes[i]) +
+                               " at slot/token index " + std::to_string(i);
+                    }
+                }
+            }
+        }
+        if (dir) {
+            const auto name = std::string(dir) + "/" + op_desc(result) + "." + vars() + ".bin";
+            std::ofstream f(name, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char *>(output.data()), ggml_nbytes(result));
+            f.close();
+            if (!f) { return "cannot write " + name; }
+        }
+        return {};
+    }
+};
+
+static void add_small_k_matvec_cases(std::vector<std::unique_ptr<test_case>> & cases, bool perf) {
+    using test = test_small_k_matvec;
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int k : {256, 512, 768, 1024, 2048}) {
+            for (int n = 1; n <= 8; ++n) {
+                const bool down = k == 512 && type != GGML_TYPE_Q4_K && (n == 1 || n == 5);
+                if (perf && !down && (k < 1024 || (n != 1 && n != 5))) { continue; }
+                for (auto route : {test::dense, test::indexed, test::fused}) {
+                    if (route == test::fused && type != GGML_TYPE_Q5_K) { continue; }
+                    cases.emplace_back(new test(route, type, perf ? 2048 : 17, n, k, perf ? 256 : 8));
+                    if (down && route != test::dense) {
+                        cases.emplace_back(new test(route, type, 2048, n, k, 8));
+                    }
+                }
+            }
+        }
+    }
+    if (!perf) {
+        for (int k : {256, 512}) {
+            cases.emplace_back(new test(test::indexed, GGML_TYPE_Q6_K, 15, 5, k, 8, true));
+        }
+    }
+}
+
 // Split routed gate/up -> SwiGLU -> routed down. The CPU reference checks the graph, then Vulkan
 // replays the same inputs with the pair switch flipped and compares every output bit.
 struct test_mmid_routed_pair : public test_case {
@@ -24472,6 +24656,7 @@ static test_mul_mat_id_fusion * with_vec_scale_check(test_mul_mat_id_fusion * tc
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_mmid_routed_pair_cases(test_cases, false);
+    add_small_k_matvec_cases(test_cases, false);
     {
         using test = test_moe_gate_add;
         for (int tokens : {1, 3, 8, 16, 17}) { // decode, verify and the device's mat-vec boundary
@@ -29824,6 +30009,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     add_mmid_routed_pair_cases(test_cases, true);
+    add_small_k_matvec_cases(test_cases, true);
     add_single_query_softmax_tests(test_cases, true);
     add_qsa_prefill_tests(test_cases, true);
     // the Qwen4 QSA indexer selection around the radix-select width threshold

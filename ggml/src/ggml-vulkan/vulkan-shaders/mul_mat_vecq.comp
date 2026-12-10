@@ -80,6 +80,16 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     }
 }
 
+#ifdef SMALL_K
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void small_k_dot(uint a, uint b, uint first_row, uint num_blocks_per_row, uint block) {
+    a_offset = a * (QUANT_K / QUANT_K_Q8_1);
+    b_offset = b / QUANT_K_Q8_1;
+    const uint lane = gl_LocalInvocationID.x % 16;
+    iter(temp, first_row, 1, block * QUANT_K + lane * K_PER_ITER, lane % (32 / K_PER_ITER));
+}
+#else
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;
 
@@ -146,3 +156,5 @@ void main() {
         compute_outputs(first_row, p.stride_d - first_row);
     }
 }
+#endif
+#include "mul_mat_vec_small_k.glsl"
