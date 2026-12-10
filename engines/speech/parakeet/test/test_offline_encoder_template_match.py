@@ -19,11 +19,15 @@ template does not match with "no_template: <reason>". Checked here:
   exporter treat both alike), and so does, for the CTC template, IndicConformer (the same
   encoder geometry with a 5633-token vocabulary, not validated with it);
 - a GGUF without one of the biases the traced graph adds gets no_template;
-- every matrix source accepts each block type ggml can read whose block fits
-  the row: the legacy and K-quant types, all nine IQ types and the ternary
-  TQ1_0 and TQ2_0, and a twin with TQ1_0 and TQ2_0 matrices matches;
+- every matrix source accepts exactly the supported types: f32, f16, bf16,
+  the legacy q4_0, q4_1, q5_0, q5_1 and q8_0, the K-quants q2_K, q3_K, q4_K,
+  q5_K and q6_K, the nine IQ types (iq1_s, iq1_m, iq2_xxs, iq2_xs, iq2_s,
+  iq3_xxs, iq3_s, iq4_nl, iq4_xs) and the ternary TQ1_0 and TQ2_0; a twin
+  with TQ1_0 and TQ2_0 matrices matches;
 - the template is traced at 15 s (mel x 1501 in, 188 x 1024 out) and has no
-  mel_valid_mask input (shorter inputs are zero-padded, longer ones tiled);
+  mel_valid_mask input: under use = automatic the engine runs an input that
+  would leave it mostly zero padding on ggml (use = require pads it), and a
+  longer input runs on overlapping 15 s windows;
 - with --gguf, the shipped GGUF matches.
 
 Usage: test_offline_encoder_template_match.py --tool <qvac-coreml-tool>
@@ -81,8 +85,10 @@ COMMON_REFUSED = {
                     "metadata parakeet.encoder.conv_context_size"),
 }
 
-# Every block type ggml reads (to_float) whose 32- or 256-wide block divides
-# the matrices' rows (all multiples of 256), besides f32 / f16 / bf16.
+# The matrix types the templates accept, and no others (MXFP4 and NVFP4, for
+# example, are not among them): f32, f16, bf16, the legacy types, the
+# K-quants, the nine IQ types and the ternary TQ1_0 and TQ2_0. Each block is
+# 32 or 256 wide and divides the matrices' rows (all multiples of 256).
 MATRIX_TYPES = {
     "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1",
     "q2_k", "q3_k", "q4_k", "q5_k", "q6_k",
@@ -189,7 +195,7 @@ class OfflineEncoderTemplateMatch(unittest.TestCase):
                 m["tensors"] = [t for t in m["tensors"] if t["name"] != name]
                 self.assert_refused(self.digest(self.twin("no-bias", m, types="q4_0")), f"tensor {name} is absent")
 
-    def test_matrix_sources_accept_every_readable_block_type(self):
+    def test_matrix_sources_accept_the_supported_types(self):
         matrices = 0
         for line in self.recipe.splitlines():
             m = re.fullmatch(r'source "([^"]+)" ([a-z0-9_,]+) \[([0-9,]+)\]', line)

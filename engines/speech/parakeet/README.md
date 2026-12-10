@@ -380,9 +380,18 @@ encoders differ from ggml in 28 of 965 (CTC) and 45 of 959 (Unified) words,
 and the Unified one gives no text on one clip (`abcba.wav`, 112 to 126 s)
 where ggml gives 29 words. Under the default `use = automatic`, an input
 shorter than the capacity therefore runs on ggml, so generating these
-encoders never changes a short transcript; `use = require` still runs it on
-the generated encoder, zero-padded, and a bundle beside the GGUF keeps its
-padded calls. The M2 places all 1264 operations of each on the Neural Engine.
+encoders never changes a short transcript. The rule counts the input's
+signal, not its stored rows: a mel the caller zero-padded to 15 s runs on
+ggml too, while a 15 s clip and the last window of a long input run on Core
+ML. Such a call runs on ggml whether or not the encoder is ready, so it does
+not wait for it under `wait = call` and does not report `coreml_pending`. A
+host that only sends clips under 15 s still pays for the generation and the
+fit charge (about 728 MiB) for an encoder its calls do not use, and can set
+`generate = never`. `use = require` still runs a short input on the
+generated encoder, zero-padded, and so does each window of a CTC push stream
+(under `use = automatic` push-stream windows run on ggml); a bundle beside
+the GGUF keeps its padded calls. The M2 places all 1264 operations of each
+on the Neural Engine.
 Their transcripts match the exporter's 6-bit bundles' on whole files, which
 differ from ggml's single pass in 4 (CTC) and 3 (Unified) of 948 words on 15
 s windows. The CTC template records the English 1025-token

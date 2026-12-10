@@ -170,8 +170,8 @@ family, or that names another family. The `eou` entry registers (label
   total generates and loads the encoder; `cpu_and_gpu` and `generate = never`
   charge nothing.
 
-The `tdt` entry registers two gates and the `ctc` and `unified` entries
-three each (label `coreml-generated`; a skip fails them). The first generates
+The `tdt` entry registers two gates, the `ctc` entry seven and the `unified`
+entry six (label `coreml-generated`; a skip fails them). The first generates
 the encoder from an empty cache; the others run after it on the same cache:
 
 - `test-transcribe-coreml-parity-generated-tdt`: from an empty cache, the
@@ -191,7 +191,25 @@ the encoder from an empty cache; the others run after it on the same cache:
   gives 29 words. With the generated encoder active, the call must run on
   ggml (these encoders take no `mel_valid_mask`, so under `use = automatic` an
   input shorter than their capacity stays on ggml) with a non-empty token
-  stream equal to ggml's;
+  stream equal to ggml's, and the CLI's `--stream` and `--stream-duplex`
+  lines must report ggml, where the calls ran;
+- `test-parakeet-coreml-short-input-require-generated-ctc` and `-unified`:
+  the same span under `use = require` runs on the generated encoder,
+  zero-padded;
+- `test-parakeet-coreml-short-input-padded-mel-generated-ctc` and
+  `-unified`: the span's mel zero-padded by the caller to 1501 rows, through
+  `transcribe_mel`, runs on ggml with the tokens of a Core ML-disabled engine
+  on the same buffer (the rule counts valid frames, not stored rows), and a
+  full 15 s span (1500 valid of 1501 frames) runs on Core ML;
+- `test-parakeet-coreml-short-input-pending-generated-ctc` and `-unified`:
+  with a cache of its own, so the encoder is still being generated, the span
+  runs on ggml without `coreml_pending` under `wait = none` and returns under
+  `wait = call` without waiting for the encoder; a 15 s span during the
+  generation reports `coreml_pending`;
+- `test-parakeet-coreml-short-input-push-stream-generated-ctc`: a push
+  stream with the default options (`stream_start`, PCM in 4 KiB pieces,
+  `finalize`) runs every window on the generated encoder, zero-padded, under
+  `use = require`, and every window on ggml under `use = automatic`;
 - `test-parakeet-coreml-long-form-generated-ctc` and `-unified`: `jfk.wav`
   tiled to 60 s runs every encoder window on the generated encoder (CTC and
   RNN-T split a longer input into 15 s windows), with a token similarity to
@@ -230,8 +248,9 @@ downsampling or a causal convolution context, and for CTC IndicConformer's
 5633-token vocabulary, get `no_template` (a `default` convolution context
 matches, as `None` does), and so does
 a GGUF without one of the biases the traced graph adds; every matrix source
-accepts each block type ggml reads; the template is traced at 1501 mel frames
-with no `mel_valid_mask` input. With the `ctc` or `unified` entry set, the
+accepts exactly f32, f16, bf16, the legacy types, the K-quants, the nine IQ
+types and the ternary TQ1_0 and TQ2_0; the template is traced at 1501 mel
+frames with no `mel_valid_mask` input. With the `ctc` or `unified` entry set, the
 staged GGUF must match too.
 
 ### Hexagon NPU tests
