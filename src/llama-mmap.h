@@ -43,6 +43,7 @@ struct llama_file {
     virtual void write_u32(uint32_t val) const = 0;
 
     virtual size_t read_alignment() const { return 1; }
+    virtual const char * path() const { return ""; }
     virtual bool has_direct_io() const { return false; }
 
     /// @return contiguous in-memory contents, or nullptr if not memory-backed
@@ -72,6 +73,7 @@ struct llama_file_disk : public llama_file {
     void write_u32(uint32_t val) const override;
 
     size_t read_alignment() const override;
+    const char * path() const override;
     bool has_direct_io() const override;
 private:
     struct impl;
@@ -156,6 +158,7 @@ struct llama_mmap {
 
     size_t size() const;
     void * addr() const;
+    bool matches_file(const llama_file & file) const;
 
     void unmap_fragment(size_t first, size_t last);
 
