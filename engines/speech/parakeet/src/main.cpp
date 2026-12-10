@@ -1107,7 +1107,7 @@ static int parakeet_cli_run(int argc, char ** argv) {
 
         // One encoder route per top-level call, shared by the plan
         // and every encoder dispatch of this run.
-        const EncoderRoute route = acquire_encoder_route(model);
+        const EncoderRoute route = acquire_encoder_route_for_input(model, mel.data(), n_frames);
         EncoderOutputs enc_out;
         const bool precise_continuity = needs_precise_eu_continuity(
             model.model_variant == "transcribepsy-250m-eu",

@@ -28,6 +28,10 @@ struct CoremlOptions {
     enum class Prewarm  { unset, none, minimal, predicted, all };
 
     // automatic: Core ML sidecars run when they are ready, ggml until then.
+    // An encoder generated from a CTC or Unified RNN-T GGUF does not run an
+    // input shorter than its 15 s capacity (under 1496 of its 1501 mel
+    // frames): such a call stays on ggml and does not wait for the encoder
+    // (see Engine::encoder_on_coreml).
     // off: ggml only. require: like wait = call, but a sidecar that cannot
     // serve a call throws (an exception derived from std::runtime_error)
     // instead of falling back to ggml: a sidecar that failed to load or timed

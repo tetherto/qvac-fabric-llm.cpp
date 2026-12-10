@@ -199,6 +199,19 @@ std::vector<pcm::generation::Candidate> probe_encoder_templates(const CoremlSide
 // (its template.json match), "" for an id encoder_template_ids() does not list.
 std::string encoder_template_model_type(const std::string & id);
 
+// The mel frames the encoder template `id` is traced at (the length of its
+// `mel` input: its fixed capacity), 0 for an id encoder_template_ids() does
+// not list.
+int encoder_template_mel_frames(const std::string & id);
+
+// The capacity in mel frames of the template an encoder slot generates from,
+// from the request and the planned `route` that registered the slot: the
+// route is generate and the request names an encoder template (no bundle was
+// beside the GGUF). 0 otherwise: a prebuilt bundle wins whenever it is present
+// when the slot is registered, even if the probe before found a matching
+// template, and a slot without a route generates nothing.
+int generated_encoder_mel_frames(const SidecarRequest & request, pcm::Route route);
+
 // The encoder template of one GGUF from `probed` (encoder_template_ids()
 // probed against it): the first that matches; else one the library has,
 // whose plan() then reports no_template with that template's reason: the

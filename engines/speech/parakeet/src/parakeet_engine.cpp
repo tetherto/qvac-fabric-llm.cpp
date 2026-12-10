@@ -1200,7 +1200,8 @@ EngineResult Engine::transcribe_mel_impl(PrecomputedMel && precomputed, double p
     // One encoder route for the whole call, acquired at its start:
     // the window plan, the segment cap and the Nemotron switch below all come
     // from it, so a sidecar that becomes ready mid-call never changes them.
-    const EncoderRoute route = acquire_encoder_route(pimpl_->model, &pimpl_->cancel_flag);
+    const EncoderRoute route =
+        acquire_encoder_route_for_input(pimpl_->model, mel.data(), n_mel_frames, &pimpl_->cancel_flag);
 
 #ifdef PARAKEET_USE_COREML
     // An eligible TDT sidecar decodes pause-cut segments in parallel on its
@@ -1565,7 +1566,8 @@ EngineResult Engine::transcribe_samples_stream(const float * samples,
     const double gate_ms = ms_since(t_gate);
 
     // One route for the whole call.
-    const EncoderRoute route = acquire_encoder_route(pimpl_->model, &pimpl_->cancel_flag);
+    const EncoderRoute route =
+        acquire_encoder_route_for_input(pimpl_->model, mel.data(), n_mel_frames, &pimpl_->cancel_flag);
     double encoder_ms = gate_ms;
     EncoderOutputs enc_out;
     const LongFormPlan lf =

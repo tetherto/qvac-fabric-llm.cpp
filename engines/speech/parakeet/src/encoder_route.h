@@ -180,20 +180,65 @@ inline bool route_fits_capacity(const EncoderRoute & route, int n_mel_frames) {
     return capacity <= 0 || n_mel_frames <= capacity;
 }
 
-// Whether an input of `n_mel_frames` leaves much of a fixed-capacity encoder
-// without a valid-frame mask (`masks_mel_padding` false) as zero padding.
-// That encoder pads a shorter input to its capacity, and the padding reaches
-// every valid frame through attention. An input fills the capacity when it
-// covers every whole encoder frame of it (`capacity / subsampling_factor`
+// The mel frames of an input that the fill rules below count: its valid
+// frames (`mel_valid`, everything before its trailing zero rows) and the one
+// trailing frame the engine's preprocessing zeroes when the audio is a whole
+// number of hops (its length is n_samples / hop, one short of the frame
+// count), at most the stored `n_mel_frames`. A 15 s clip (1500 valid of 1501)
+// and the last window of a long input (1495 valid of 1496) count in full; a
+// mel a caller zero-padded further counts only up to its first padded row.
+inline int signal_mel_frames(int mel_valid, int n_mel_frames) {
+    if (mel_valid <= 0 || mel_valid >= n_mel_frames) return n_mel_frames;
+    return mel_valid + 1;
+}
+
+// Whether `filled_mel_frames` (signal_mel_frames) leave much of an encoder of
+// fixed capacity `fixed_mel_frames` as zero padding: they fill it when they
+// cover every whole encoder frame of it (`capacity / subsampling_factor`
 // encoder frames), as each window of the long-form plan does (1496 of 1501
-// mel frames at 15 s): at most part of one encoder frame is padding. A masked
-// encoder, a flexible or unknown capacity and the ggml route are never
-// under-filled.
-inline bool route_underfills_capacity(const EncoderRoute & route, int subsampling_factor, int n_mel_frames) {
-    const EncoderRouteGeometry & g = route.geometry();
-    if (!route.holds() || g.masks_mel_padding || g.fixed_mel_frames <= 0) return false;
+// mel frames at 15 s), so that at most part of one encoder frame is padding.
+// A flexible or unknown capacity (0) is never under-filled.
+inline bool capacity_underfilled(int fixed_mel_frames, int subsampling_factor, int filled_mel_frames) {
+    if (fixed_mel_frames <= 0) return false;
     const int sub = subsampling_factor > 0 ? subsampling_factor : 1;
-    return n_mel_frames < g.fixed_mel_frames / sub * sub;
+    return filled_mel_frames < fixed_mel_frames / sub * sub;
+}
+
+// capacity_underfilled for the held encoder, when it takes no valid-frame
+// mask (`masks_mel_padding` false). Such an encoder pads a shorter input to
+// its capacity, and the padding reaches every valid frame through attention.
+// A masked encoder and the ggml route are never under-filled.
+inline bool route_underfills_capacity(const EncoderRoute & route, int subsampling_factor, int filled_mel_frames) {
+    const EncoderRouteGeometry & g = route.geometry();
+    if (!route.holds() || g.masks_mel_padding) return false;
+    return capacity_underfilled(g.fixed_mel_frames, subsampling_factor, filled_mel_frames);
+}
+
+// The short-input rule of an encoder generated from a template without a
+// valid-frame mask (the CTC and Unified RNN-T 0.6B encoders: `unmasked_family`
+// is the model's family, `generated` that the held route is such an encoder,
+// not a bundle beside the GGUF). Its transcript of an input that leaves its
+// capacity mostly zero padding can differ from ggml's, or come out empty, so
+// in automatic mode that input runs on ggml: generating the encoder never
+// changes a short transcript. use = require (a strict route) keeps it on Core
+// ML, zero-padded, and a prebuilt bundle keeps its padded calls. The input is
+// `n_mel_frames` stored rows, the first `mel_valid` valid (signal_mel_frames).
+inline bool generated_short_input_on_ggml(const EncoderRoute & route, bool generated, bool unmasked_family,
+                                          int subsampling_factor, int mel_valid, int n_mel_frames) {
+    return generated && unmasked_family && !route.strict() &&
+           route_underfills_capacity(route, subsampling_factor, signal_mel_frames(mel_valid, n_mel_frames));
+}
+
+// The same rule before a call acquires its route, from the capacity of the
+// template the encoder slot generates from (`template_mel_frames`, 0 for a
+// prebuilt bundle or no slot) and the resolved policy (`strict`). A call it
+// sends to ggml (one dispatch, at most the capacity) runs on ggml whether or
+// not the encoder is ready, so the call requests the encoder for later calls
+// without waiting for it, and does not report coreml_pending.
+inline bool short_input_skips_encoder_wait(int template_mel_frames, bool unmasked_family, bool strict,
+                                           int subsampling_factor, int mel_valid, int n_mel_frames) {
+    return template_mel_frames > 0 && unmasked_family && !strict && n_mel_frames <= template_mel_frames &&
+           capacity_underfilled(template_mel_frames, subsampling_factor, signal_mel_frames(mel_valid, n_mel_frames));
 }
 
 // One encoder dispatch on a route: Core ML when the route can serve it,
