@@ -796,7 +796,7 @@ of the examples above with a `mel_valid_mask` input:
 Generation runs the k-means on up to four threads: `qvac-coreml-tool
 generate` takes about 7 minutes on an M2 (25 CPU-minutes), longer when other
 work loads the CPU (13 to 30 minutes to ready in the M2 schedule runs below,
-4 to 9 on the M4 Max), once per GGUF and cache directory, before the
+3.6 to 9 on the M4 Max), once per GGUF and cache directory, before the
 on-device compile. The bundle takes 440 MB in the cache.
 
 Keep the engine loaded until its encoder is ready. A generation runs only
@@ -824,15 +824,15 @@ MiB. The resident part is not a measurement: by the schema's convention
 palettized `weight.bin` (439 MiB) and the workspace is 0. It only has to
 cover 1.25 x the measured step in the settled footprint, and does with room
 to spare: that step was at most 42.9 MiB, since on `cpu_and_ane` the Neural
-Engine keeps the weights outside the process. The fit envelope is 720 MiB.
+Engine keeps the weights outside the process. The fit envelope is 728 MiB.
 
-| Host | Runs | Prepare (MiB, charged 280) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit 720) |
+| Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit 728) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Apple M2, macOS 27.2.1 | 6 | 183.7 | 31.7 | 24.8 | 35.2 | 798.2 | 170.9 |
-| Apple M4 Max, macOS 26.7.2 (CI) | 10 | 223.8 | 45.7 | 25.4 | 42.9 | 772.8 | 215.2 |
+| Apple M4 Max, macOS 26.7.2 (CI) | 16 | 226.2 | 45.7 | 25.4 | 42.9 | 775.8 | 216.6 |
 
 The compiler growth is from a clean start on both hosts (four M2 runs began
-on a dirty one and grew 472 to 741 MiB, seven M4 Max runs 461 to 677 MiB).
+on a dirty one and grew 472 to 741 MiB, ten M4 Max runs 458 to 677 MiB).
 An encoder's load has no warm-up prediction, so its first prediction, on the
 first Core ML pass, is held to the load charge; the earliest reports (three
 M2 runs, two M4 Max runs) predate that measurement. The CI macOS runner runs the same
