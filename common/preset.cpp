@@ -266,22 +266,20 @@ static bool is_bool_arg(const common_arg & arg) {
 }
 
 static std::string parse_bool_arg(const common_arg & arg, const std::string & key, const std::string & value) {
-    // a negated key disables the option unless its value is falsey, as the LLAMA_ARG_NO_ variable does when set
+    bool negated = false;
     for (const auto & neg_arg : arg.args_neg) {
-        if (rm_leading_dashes(neg_arg) == key) {
-            return common_arg_utils::is_falsey(value) ? "true" : "false";
-        }
+        negated = negated || rm_leading_dashes(neg_arg) == key;
     }
-    // the LLAMA_ARG_NO_ form of the option's variable is a negated key too (get_map_key_opt registers it);
-    // a variable without the LLAMA_ARG_ prefix has no separate negated form
-    if (arg.env) {
-        std::string neg_env = arg.env;
-        string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (neg_env != arg.env && neg_env == key) {
-            return common_arg_utils::is_falsey(value) ? "true" : "false";
-        }
+    // get_env() also lists the LLAMA_ARG_NO_ form of the variable, as get_map_key_opt registers it;
+    // for a variable without the LLAMA_ARG_ prefix that entry is the variable itself, so not negated
+    for (const auto & env : arg.get_env()) {
+        negated = negated || (env == key && env != arg.env);
     }
-    // otherwise, not negated
+    // a negated key disables the option unless its value is falsey
+    // (unlike the LLAMA_ARG_NO_ variable, which disables it whenever set)
+    if (negated) {
+        return common_arg_utils::is_falsey(value) ? "true" : "false";
+    }
     return value;
 }
 

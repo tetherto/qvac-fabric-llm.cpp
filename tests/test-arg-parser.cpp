@@ -462,6 +462,7 @@ static void test(void) {
             std::ofstream ini(path);
             ini << "[neg-arg]\nno-kv-offload = true\n"
                 << "[neg-arg-yes]\nno-kv-offload = yes\n"
+                << "[neg-arg-false]\nno-kv-offload = false\n"
                 << "[neg-env]\nLLAMA_ARG_NO_KV_OFFLOAD = true\n"
                 << "[neg-env-yes]\nLLAMA_ARG_NO_KV_OFFLOAD = yes\n"
                 << "[neg-env-false]\nLLAMA_ARG_NO_KV_OFFLOAD = false\n"
@@ -480,10 +481,13 @@ static void test(void) {
         };
         assert(kv_offload("neg-arg")       == false);
         assert(kv_offload("neg-arg-yes")   == false);
+        assert(kv_offload("neg-arg-false") == true);
         assert(kv_offload("neg-env")       == false);
         assert(kv_offload("neg-env-yes")   == false);
         assert(kv_offload("neg-env-false") == true);
         assert(kv_offload("pos-env")       == false);
+        // router mode starts child servers from to_args()
+        assert(presets.at("neg-env-yes").to_args("") == std::vector<std::string>{"--no-kv-offload"});
     }
 
     // multi-value args (CSV)
