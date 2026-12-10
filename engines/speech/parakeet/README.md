@@ -387,8 +387,8 @@ Their transcripts match the exporter's 6-bit bundles' on whole files, which
 differ from ggml's single pass in 4 (CTC) and 3 (Unified) of 948 words on 15
 s windows. The CTC template records the English 1025-token
 vocabulary, so IndicConformer keeps its encoder on ggml. Their memory
-envelopes are validated for `cpu_and_ane` on an M2: 720 MiB (CTC) and 721 MiB
-(Unified), the palettized weights as resident plus the TDT template's 280 MiB
+envelopes are validated for `cpu_and_ane` on an M2: 728 MiB (CTC) and 729 MiB
+(Unified), the palettized weights as resident plus the TDT template's 288 MiB
 preparation allowance, which covers the M4 Max CI runners as well, until
 these templates' own M4 Max runs are folded (the M2's alone need 224 MiB; the
 settled footprint did not grow). See
