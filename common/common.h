@@ -367,7 +367,9 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
-    std::vector<int32_t> vocab_ranges; // [begin, end) token id pairs a DFlash2 drafter may propose (empty = all)
+    std::vector<int32_t> vocab_ranges; // [begin, end) token id pairs a DFlash2 drafter may propose (empty = the default:
+                                       // the Qwen subset for a 248320-token vocabulary, else all)
+    bool vocab_full = false;           // --spec-draft-vocab all: the whole vocabulary, no default subset
 
     common_params_model mparams;
 

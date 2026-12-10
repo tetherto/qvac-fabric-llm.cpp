@@ -4134,12 +4134,28 @@ common_speculative_output_limits common_speculative_get_output_limits(
 
 // --spec-draft-vocab restricts a DFlash2 drafter only; it is applied before any speculative state changes, so a rejected value leaves the contexts as they were
 static void common_speculative_apply_draft_vocab(const common_params_speculative & params) {
-    const auto & ranges = params.draft.vocab_ranges;
-    if (ranges.empty()) {
+    const bool has_dflash = std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.types.end();
+
+    // the default for the 248320-token vocabulary of Qwen3.5 and later: tokens [0, 148288) and the special tokens from
+    // 248000, Splash's draft vocabulary (kQwenDraftVocabulary). The head then scores ~60% of the vocabulary: Qwen4-35B-A3B
+    // + DFlash2 on an M5 Ultra +0.8-1.6% client t/s at 4-8 requests. A rejected default keeps the whole vocabulary
+    if (params.draft.vocab_ranges.empty()) {
+        if (params.draft.vocab_full || !has_dflash || params.draft.ctx_dft == nullptr) {
+            return;
+        }
+        const llama_model * model = llama_get_model(params.draft.ctx_dft);
+        if (llama_vocab_n_tokens(llama_model_get_vocab(model)) != 248320) {
+            return;
+        }
+        const int32_t def[4] = { 0, 148288, 248000, 248320 };
+        if (llama_set_draft_vocab(params.draft.ctx_dft, def, 2)) {
+            LOG_INF("%s: draft vocabulary: tokens [0, 148288) and [248000, 248320) (default, --spec-draft-vocab all for every token)\n", __func__);
+        }
         return;
     }
 
-    const bool has_dflash = std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.types.end();
+    const auto & ranges = params.draft.vocab_ranges;
+
     if (!has_dflash || params.draft.ctx_dft == nullptr) {
         throw std::runtime_error("--spec-draft-vocab needs --spec-type draft-dflash and a draft model");
     }

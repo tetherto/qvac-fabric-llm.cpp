@@ -4527,11 +4527,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_LONG_COST"));
     add_opt(common_arg(
-        {"--spec-draft-vocab"}, "B:E[,B:E...]",
+        {"--spec-draft-vocab"}, "B:E[,B:E...]|all",
         "token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary\n"
-        "(default: full vocabulary)",
+        "(default: 0:148288,248000:248320 for the 248320-token Qwen vocabulary, as Splash does, else all; 'all' keeps every token)",
         [](common_params & params, const std::string & value) {
+            if (value == "all") {
+                params.speculative.draft.vocab_ranges.clear();
+                params.speculative.draft.vocab_full = true;
+                return;
+            }
             params.speculative.draft.vocab_ranges = parse_token_ranges(value);
+            params.speculative.draft.vocab_full   = false;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
     add_opt(common_arg(
