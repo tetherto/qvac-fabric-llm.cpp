@@ -396,11 +396,14 @@ Their transcripts match the exporter's 6-bit bundles' on whole files, which
 differ from ggml's single pass in 4 (CTC) and 3 (Unified) of 948 words on 15
 s windows. The CTC template records the English 1025-token
 vocabulary, so IndicConformer keeps its encoder on ggml. Their memory
-envelopes are validated for `cpu_and_ane` on an M2: 728 MiB (CTC) and 729 MiB
-(Unified), the palettized weights as resident plus the TDT template's 288 MiB
-preparation allowance, which covers the M4 Max CI runners as well, until
-these templates' own M4 Max runs are folded (the M2's alone need 224 MiB; the
-settled footprint did not grow). See
+envelopes are validated for `cpu_and_ane` on an M2 and on the M4 Max CI
+runner: 728 MiB (CTC) and 729 MiB (Unified), the palettized weights as
+resident plus the TDT template's 288 MiB preparation and 64 MiB load
+allowances, kept as a ceiling. Folded over their own runs (three on the M2,
+two on the M4 Max, which peaked at 183.5 and 184.4 MiB of preparation) they
+would charge 232 MiB of preparation and 24 MiB (CTC) or 32 MiB (Unified) of
+load; the same-size TDT encoder has peaked at 226.2 MiB of preparation on
+the M4 Max runners. The settled footprint did not grow. See
 [docs/backends.md](docs/backends.md#ctc-06b-and-unified-rnn-t-06b-encoders-6-bit-palettized).
 
 The EOU encoder template's capacity is the window of a default EOU stream

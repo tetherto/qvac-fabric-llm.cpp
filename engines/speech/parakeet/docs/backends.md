@@ -944,29 +944,34 @@ ggml's single pass of 1.0 for CTC and 0.937 for Unified, as for the exporter's
 bundles.
 
 The memory envelopes are validated for `cpu_and_ane` on the M2 (macOS
-27.2.1); other units report `unsupported(unvalidated_units)` and keep the
-encoder on ggml. The table below gives three cold overlapped schedule runs
-(`diarizer-coreml-memory --deadline-minutes 30` on the q8_0 GGUF, as for the
-TDT template) per template. 1.25 x their largest values, rounded up to 8 MiB,
-would charge 224 MiB of preparation and 24 MiB of load, but the TDT template
-(the same 24-layer, 1024-wide encoder with the same exporter arguments and
-6-bit k-means) needs 288 and 64 MiB on the M4 Max CI runners, where its runs
-peaked at 226.2 and 45.7 MiB. Both templates therefore charge the TDT
-template's 288 MiB of preparation and 64 MiB of load until their own M4 Max
-runs are folded, and keep its compiler reserve (below). As for the TDT
-template, the resident part is not a measurement: by the schema's convention
-it is the palettized `weight.bin`, and the settled footprint did not grow
-when the encoder became ready.
+27.2.1) and the M4 Max CI runner (macOS 26.7.2); other units report
+`unsupported(unvalidated_units)` and keep the encoder on ggml. The table below
+gives the cold overlapped schedule runs (`diarizer-coreml-memory
+--deadline-minutes 30` on the q8_0 GGUF, as for the TDT template) per
+template: three on the M2 and two on the M4 Max. Folded per template (1.25 x
+the largest value over both hosts, rounded up to 8 MiB), they would charge
+232 MiB of preparation for each, and 24 MiB (CTC) or 32 MiB (Unified) of
+load. The templates do not charge that fold: they keep the TDT template's
+288 MiB of preparation and 64 MiB of load as a ceiling, since that encoder
+(the same 24 layers of width 1024, exporter arguments and 6-bit k-means) has
+peaked at 226.2 MiB of preparation and 45.7 MiB of load on the M4 Max CI
+runners, above these templates' runs so far. They keep its compiler reserve
+too (below). As for the TDT template, the resident part is not a
+measurement: by the schema's convention it is the palettized `weight.bin`,
+and the settled footprint did not grow when the encoder became ready.
 
-| Template | Runs | Prepare (MiB, charged 288) | Load + first prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit) |
-|---|---:|---:|---:|---:|---:|---:|
-| CTC 0.6B | 3 | 177.8 | 15.5 | 0.0 (440) | 478.2 | 167.4 (728) |
-| Unified RNN-T 0.6B | 3 | 176.6 | 15.7 | 0.0 (441) | 465.7 | 164.8 (729) |
+| Template | Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| CTC 0.6B | M2 | 3 | 177.8 | 15.5 | 2.1 | 0.0 (440) | 478.2 | 167.4 (728) |
+| CTC 0.6B | M4 Max | 2 | 183.5 | 17.8 | 2.2 | 0.0 (440) | 469.5 | 167.3 (728) |
+| Unified RNN-T 0.6B | M2 | 3 | 176.6 | 15.7 | 0.8 | 0.0 (441) | 465.7 | 164.8 (729) |
+| Unified RNN-T 0.6B | M4 Max | 2 | 184.4 | 19.5 | 0.8 | 0.0 (441) | 474.0 | 170.7 (729) |
 
-The M2's ANECompilerService already held 668 to 699 MiB when these runs'
-loads began (a clean start needs root), so their compiler growth understates
-a cold compile, as the TDT template's dirty-start M2 runs did (472 to 741
-MiB against 798.2 MiB from a clean start). The compiler reserve therefore
+ANECompilerService already held 668 to 699 MiB on the M2 and 574 to 587 MiB
+on the M4 Max when these runs' loads began (a clean start needs root), so
+their compiler growth understates a cold compile, as the TDT template's
+dirty-start M2 runs did (472 to 741 MiB against 798.2 MiB from a clean
+start). The compiler reserve therefore
 keeps the TDT template's 1000 MiB, which covers that encoder geometry's
 clean-start growth on the M2 (798.2 MiB) and the M4 Max (775.8 MiB), until a
 clean-start run measures these templates.
