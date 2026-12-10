@@ -22,6 +22,8 @@ bool mtmd_coreml_ffn_check(mtmd_coreml_ffn * runtime);
 // FFN output [n_embd, rows] incl. both biases for a contiguous input of n_embd columns, or nullptr to use the normal FFN
 ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * input,
         ggml_tensor * up, ggml_tensor * up_b, ggml_tensor * down, ggml_tensor * down_b, int il);
+// weight bytes the loaded programs keep in memory for this model, 0 if it is not supported; for memory estimates
+size_t mtmd_coreml_ffn_resident_bytes(const mtmd_model & model);
 #else
 inline mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model &, ggml_backend_t, const std::string &, const std::string &,
         std::string & error) {
@@ -32,4 +34,5 @@ inline void mtmd_coreml_ffn_free(mtmd_coreml_ffn *) {}
 inline bool mtmd_coreml_ffn_check(mtmd_coreml_ffn *) { return true; }
 inline ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn *, ggml_context *, ggml_cgraph *, ggml_tensor *,
         ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, int) { return nullptr; }
+inline size_t mtmd_coreml_ffn_resident_bytes(const mtmd_model &) { return 0; }
 #endif

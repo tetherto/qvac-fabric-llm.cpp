@@ -207,6 +207,20 @@ otf_template builtin_template(const encoder_shape & shape) {
 }
 } // namespace
 
+size_t mtmd_coreml_ffn_resident_bytes(const mtmd_model & model) {
+    const auto & hp = model.hparams;
+    const encoder_shape * shape = find_shape(int(model.layers.size()), hp.n_embd, hp.n_ff);
+    if (model.modality != MTMD_MODALITY_VISION || model.proj_type != PROJECTOR_TYPE_QWEN3VL || !shape || hp.ffn_op != FFN_GELU) {
+        return 0;
+    }
+    for (const auto & layer : model.layers) {
+        if (layer.has_deepstack()) { return 0; }
+    }
+    // FP16 up and down weights and up bias of the Core ML channels, in the layers from first_layer on
+    const size_t per_layer = (2 * size_t(shape->coreml_channels) * shape->hidden + shape->coreml_channels) * sizeof(uint16_t);
+    return per_layer * (model.layers.size() - model.layers.size() / 2);
+}
+
 mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t backend, const std::string & mmproj_path,
         const std::string & cache_dir, std::string & error) {
     @autoreleasepool {
