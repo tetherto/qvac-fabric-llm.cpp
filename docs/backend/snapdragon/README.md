@@ -306,6 +306,11 @@ on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs 
 
 ## Environment variables
 
+- `LLAMA_MMAP_NORMAL=1` (Android, opt-in)
+  Skips startup prefetch for model file mappings with no lazy tensor ranges and lets the kernel read ahead on demand.
+  This can improve decode under memory pressure at the cost of slower prompt processing.
+  Set it in the native command environment, for example `LLAMA_MMAP_NORMAL=1 ./llama-completion ...`.
+
 - `GGML_HEXAGON_DEVICES` (default: not set, defaults to HTP0 session)
   Controls which NPU devices and sessions to allocate. Configurable via `--devices` in `run.py`:
   - `N` (single integer): Allocates `N` virtual sessions named `HTP0`, `HTP1`, ..., `HTP<N-1>` on physical NPU 0.

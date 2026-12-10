@@ -2,6 +2,13 @@
 
 #include "../src/llama-mmap.h"
 
+#if defined(__ANDROID__)
+#include "llama.h"
+
+#include <cstring>
+#include <optional>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -201,13 +208,14 @@ static void check_direct_io_fallback(testing & t, const std::filesystem::path & 
     t.assert_equal(offset + 2 * alignment, file.tell());
 }
 
-static void check_mmap(testing & t, const std::filesystem::path & path) {
+static void check_mmap(testing & t, const std::filesystem::path & path, size_t prefetch = 0, bool numa = false,
+                       const llama_mmap::ranges & lazy_ranges = {}) {
     if (!llama_mmap::SUPPORTED) {
         return;
     }
 
     llama_file_disk file(path.string().c_str(), "rb");
-    llama_mmap mapping(&file, 0, false);
+    llama_mmap mapping(&file, prefetch, numa, lazy_ranges);
     t.assert_equal(test_file_size, mapping.size());
     const auto * data = static_cast<const uint8_t *>(mapping.addr());
     t.assert_true("mapping has an address", data != nullptr);
@@ -217,6 +225,66 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
         t.assert_true("last bytes", matches(data + test_file_size - 31, test_file_size - 31, 31));
     }
 }
+
+#if defined(__ANDROID__)
+static void check_android_mmap_normal(testing & t, const std::filesystem::path & path) {
+    if (!llama_mmap::SUPPORTED) {
+        t.skip("mmap is unavailable");
+        return;
+    }
+
+    struct advice_probe {
+        const char * const name = "LLAMA_MMAP_NORMAL";
+        std::optional<std::string> saved_env;
+        ggml_log_callback saved_callback;
+        void * saved_user_data;
+        bool saw_normal = false;
+
+        advice_probe() {
+            if (const char * value = std::getenv(name)) {
+                saved_env = value;
+            }
+            llama_log_get(&saved_callback, &saved_user_data);
+            llama_log_set([](ggml_log_level, const char * text, void * user_data) {
+                if (std::strstr(text, "llama_mmap: normal advice")) {
+                    static_cast<advice_probe *>(user_data)->saw_normal = true;
+                }
+            }, this);
+        }
+
+        ~advice_probe() {
+            llama_log_set(saved_callback, saved_user_data);
+            if (saved_env) {
+                setenv(name, saved_env->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    } probe;
+
+    // The log records the chosen advice without relying on page-cache timing or occupancy.
+    const auto check = [&](const char * label, bool normal, size_t prefetch, bool numa = false,
+                           const llama_mmap::ranges & lazy_ranges = {}) {
+        probe.saw_normal = false;
+        check_mmap(t, path, prefetch, numa, lazy_ranges);
+        t.assert_equal(label, normal, probe.saw_normal);
+    };
+
+    if (!t.assert_equal("disable normal advice", 0, setenv(probe.name, "0", 1))) {
+        return;
+    }
+    check("normal advice is opt-in", false, test_file_size);
+
+    if (!t.assert_equal("enable normal advice", 0, setenv(probe.name, "1", 1))) {
+        return;
+    }
+    check("normal advice for a prefetched file", true, test_file_size);
+    check("explicit zero prefetch", false, 0);
+    check("NUMA mapping", false, test_file_size, true);
+    check("mapping with lazy bytes", false, test_file_size, false,
+          {{ LLAMA_DIRECT_IO_BUFFER_SIZE - 11, LLAMA_DIRECT_IO_BUFFER_SIZE + 16 }});
+}
+#endif
 
 int main() {
     testing t;
@@ -228,5 +296,8 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+#if defined(__ANDROID__)
+    t.test("llama_mmap.android_normal", [&] (testing & t) { check_android_mmap_normal(t, test_file.path); });
+#endif
     return t.summary();
 }
