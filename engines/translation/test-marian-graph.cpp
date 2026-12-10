@@ -1,9 +1,11 @@
+#include "bergamot-checkpoint.h"
 #include "marian-graph.h"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -255,15 +257,118 @@ bool run_case(ggml_backend_t backend, activation fn, bool scale,
            verify_causal_prefix(backend, graph, target, logits, actual_decoder);
 }
 
+bool run_bergamot_case(ggml_backend_t backend, const char * path) {
+    constexpr int width = 384;
+    constexpr int vocab = 32000;
+    bergamot_checkpoint checkpoint(path);
+    const auto config = checkpoint.read_config();
+    if (config.find("transformer-decoder-autoreg: rnn\n") == std::string::npos ||
+            config.find("dec-cell: ssru\n") == std::string::npos) {
+        std::fprintf(stderr, "Expected the released English-to-Italian Bergamot SSRU checkpoint\n");
+        return false;
+    }
+
+    {
+        const auto embedding = checkpoint.read_tensor("Wemb");
+        constexpr float first_embedding = 0.0127634074f;
+        constexpr float last_embedding = 0.0701987408f;
+        if (embedding.shape != std::vector<int64_t> { vocab, width } ||
+                !matches("first embedding value", embedding.values.data(), &first_embedding, 1) ||
+                !matches("last embedding value", &embedding.values.back(), &last_embedding, 1)) {
+            std::fprintf(stderr, "Unexpected Bergamot embedding data\n");
+            return false;
+        }
+    }
+    const auto projection = checkpoint.read_tensor("decoder_l1_rnn_W");
+    const auto gate = checkpoint.read_tensor("decoder_l1_rnn_Wf");
+    const auto bias = checkpoint.read_tensor("decoder_l1_rnn_bf");
+    const std::vector<int64_t> matrix_shape { width, width };
+    if (projection.shape != matrix_shape || gate.shape != matrix_shape ||
+            bias.shape != std::vector<int64_t> { 1, width }) {
+        std::fprintf(stderr, "Unexpected Bergamot SSRU weight shapes\n");
+        return false;
+    }
+
+    const size_t metadata_size = graph_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_nodes, false);
+    const std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ metadata_size, nullptr, true }), ggml_free);
+    const ssru_weights weights {
+        { ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width), nullptr },
+        { ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width),
+          ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width) },
+    };
+    auto * initial_cell = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
+    auto * input_first = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
+    auto * input_second = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
+    const auto first = build_ssru_step(ctx.get(), weights, input_first, initial_cell);
+    const auto second = build_ssru_step(ctx.get(), weights, input_second, first.cell);
+    auto * graph = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+    ggml_build_forward_expand(graph, first.output);
+    ggml_build_forward_expand(graph, second.output);
+
+    const std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+            ggml_backend_alloc_ctx_tensors(ctx.get(), backend), ggml_backend_buffer_free);
+    if (!buffer) {
+        std::fprintf(stderr, "Could not allocate Bergamot test tensors\n");
+        return false;
+    }
+    std::array<float, width> initial, first_values, second_values;
+    for (int i = 0; i < width; ++i) {
+        initial[i] = (i % 13 - 6) / 8.0f;
+        first_values[i] = (i % 23 - 11) / 16.0f;
+        second_values[i] = ((3 * i + 7) % 31 - 15) / 32.0f;
+    }
+    ggml_backend_tensor_set(weights.projection.weight, projection.values.data(), 0, ggml_nbytes(weights.projection.weight));
+    ggml_backend_tensor_set(weights.forget.weight, gate.values.data(), 0, ggml_nbytes(weights.forget.weight));
+    ggml_backend_tensor_set(weights.forget.bias, bias.values.data(), 0, ggml_nbytes(weights.forget.bias));
+    ggml_backend_tensor_set(initial_cell, initial.data(), 0, sizeof(initial));
+    ggml_backend_tensor_set(input_first, first_values.data(), 0, sizeof(first_values));
+    ggml_backend_tensor_set(input_second, second_values.data(), 0, sizeof(second_values));
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        std::fprintf(stderr, "Could not compute the Bergamot SSRU test graph\n");
+        return false;
+    }
+
+    // Computed with scalar Marian SSRU equations and the checkpoint's raw intgemm weights.
+    constexpr std::array<int, 6> channels = { 0, 34, 68, 153, 306, 383 };
+    constexpr std::array<float, channels.size()> first_expected =
+        { -0.939936651f, 0.159823071f, -0.196841344f, 0.364193843f, -0.295252919f, -0.662537611f };
+    constexpr std::array<float, channels.size()> second_expected =
+        { -0.084346833f, -0.095757704f, 0.080640954f, 0.090969175f, 0.011531652f, -0.329543199f };
+    bool ok = true;
+    for (size_t i = 0; i < channels.size(); ++i) {
+        std::array<float, 4> actual;
+        const size_t offset = channels[i] * sizeof(float);
+        ggml_backend_tensor_get(first.cell, &actual[0], offset, sizeof(float));
+        ggml_backend_tensor_get(first.output, &actual[1], offset, sizeof(float));
+        ggml_backend_tensor_get(second.cell, &actual[2], offset, sizeof(float));
+        ggml_backend_tensor_get(second.output, &actual[3], offset, sizeof(float));
+        const std::array<float, 4> expected = {
+            first_expected[i], std::max(first_expected[i], 0.0f),
+            second_expected[i], std::max(second_expected[i], 0.0f),
+        };
+        ok = matches("Bergamot SSRU state and output", actual.data(), expected.data(), expected.size()) && ok;
+    }
+    return ok;
 }
 
-int main() {
+}
+
+int main(int argc, char ** argv) {
     ggml_backend_load_all();
     const std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(
             ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr), ggml_backend_free);
     if (!backend) {
         std::fprintf(stderr, "No GGML CPU backend available\n");
         return 1;
+    }
+
+    if (argc == 2) {
+        try {
+            return run_bergamot_case(backend.get(), argv[1]) ? 0 : 1;
+        } catch (const std::exception & error) {
+            std::fprintf(stderr, "Cannot test the Bergamot checkpoint: %s\n", error.what());
+            return 1;
+        }
     }
 
     const bool silu = run_case(backend.get(), activation::silu, true, transformers_scaled_silu_encoder,
