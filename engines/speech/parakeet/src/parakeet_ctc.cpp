@@ -5643,6 +5643,12 @@ static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & mo
     return EncoderEligibility::coreml;
 }
 
+bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route) {
+    const bool padded_window_family =
+        m.model_type == ParakeetModelType::CTC || m.model_type == ParakeetModelType::RNNT;
+    return stream_window_pads(route, padded_window_family);
+}
+
 void model_coreml_check_stream_window(ParakeetCtcModel & m, int window_mel_frames,
                                       const std::atomic<bool> * cancel) {
 #ifdef PARAKEET_USE_COREML
@@ -5652,11 +5658,13 @@ void model_coreml_check_stream_window(ParakeetCtcModel & m, int window_mel_frame
     const bool owned = m.impl->ctx_coreml != nullptr && m.impl->coreml_owns_encoder;
     if (!owned && !m.impl->coreml->resolved().strict()) return;
     const EncoderRoute route = acquire_encoder_route(m, cancel);
-    // The same eligibility the window's run_encoder computes (every frame
-    // valid, no capture, no padding).
+    // The eligibility a window's run_encoder computes (no capture), with the
+    // padding contract process_window applies (model_stream_window_pads): a
+    // CTC or RNN-T window that runs padded is checked by its length alone;
+    // another family's window as a full all-valid window, as before.
     const EncoderEligibility eligibility = coreml_encoder_eligibility(
         m, route, window_mel_frames, window_mel_frames, /*all_valid=*/true,
-        /*capture_intermediates=*/false, /*allow_coreml_padded=*/false);
+        /*capture_intermediates=*/false, model_stream_window_pads(m, route));
     const std::string reason = strict_stream_window_refusal(route, eligibility, window_mel_frames);
     if (!reason.empty()) route.refuse("Engine::stream_start: " + reason, false);
 #else

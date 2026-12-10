@@ -741,6 +741,11 @@ void model_set_cancel_flag(ParakeetCtcModel & m, const std::atomic<bool> * cance
 // it is prepared for later calls.
 EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float * mel, int n_mel_frames,
                                              const std::atomic<bool> * cancel = nullptr);
+// Whether this model's push-stream windows run on Core ML zero-padded on
+// `route` (stream_window_pads): under use = require or on an encoder Core ML
+// owns, for CTC and RNN-T. Engine::stream_start checks the windows with the
+// same contract (model_coreml_check_stream_window).
+bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route);
 // The route only if the sidecar is ready now; requests nothing, never waits
 // (the ggml prewarm pass).
 EncoderRoute encoder_route_if_ready(ParakeetCtcModel & m);

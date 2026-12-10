@@ -241,6 +241,19 @@ inline bool short_input_skips_encoder_wait(int template_mel_frames, bool unmaske
            capacity_underfilled(template_mel_frames, subsampling_factor, signal_mel_frames(mel_valid, n_mel_frames));
 }
 
+// Whether a push-stream window may run on Core ML zero-padded to the
+// encoder's capacity, as an offline call does. A window is a whole number of
+// hops, so its last mel frame is zero, and a window that is not padded runs
+// on ggml: push windows stay on ggml in automatic mode. A route that must
+// serve every window on Core ML pads them instead: use = require (a strict
+// route), and an encoder Core ML owns (no ggml weights). Only the offline
+// CTC and RNN-T families pad (`padded_window_family`); TDT windows keep their
+// all-valid rule, and EOU, Nemotron and the AOSC bypass need their exact
+// compiled shape.
+inline bool stream_window_pads(const EncoderRoute & route, bool padded_window_family) {
+    return padded_window_family && route.usable() && (route.strict() || route.owner());
+}
+
 // One encoder dispatch on a route: Core ML when the route can serve it,
 // otherwise ggml. Only a failed prediction retires the sidecar; a call the
 // handle cannot serve runs this dispatch on ggml and leaves the route usable

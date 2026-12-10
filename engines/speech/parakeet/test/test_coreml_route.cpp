@@ -88,7 +88,9 @@
 //                         the threshold, at it, a caller-padded mel (counted
 //                         by its valid frames), a 15 s clip and every
 //                         long-form window with its trailing zero frame (on
-//                         Core ML); the same rule before acquisition (no wait)
+//                         Core ML); the same rule before acquisition (no wait);
+//                         push-stream windows pad only under require or on
+//                         an owner route, for CTC and RNN-T
 //   encoder-slot-capacity the capacity each encoder template is traced at
 //                         (its template.json `mel` input); a slot generates
 //                         from it only on route generate: a bundle present
@@ -2001,6 +2003,24 @@ void case_short_input_rule() {
     CHECK(!skips(capacity, false, 1400, 1601), "more rows than the capacity (a windowed plan): acquires");
     CHECK(!short_input_skips_encoder_wait(capacity, /*unmasked_family=*/false, false, kSub, 1400, 1401),
           "TDT / EOU: acquires");
+
+    // Push-stream windows (1301 rows, the last zeroed) pad only where every
+    // window must run on Core ML.
+    CHECK(!stream_window_pads(automatic, true), "automatic: push windows are not padded (they run on ggml)");
+    CHECK(stream_window_pads(require, true), "require: a CTC / RNN-T push window runs padded on Core ML");
+    CHECK(stream_window_pads(held(false, /*owner=*/true), true),
+          "an encoder Core ML owns: push windows run padded (there is no ggml encoder)");
+    CHECK(!stream_window_pads(require, false),
+          "require, TDT (all-valid windows, as before) / EOU / Nemotron (exact shape): never padded");
+    CHECK(!stream_window_pads(EncoderRoute::ggml(), true), "the ggml route: never padded");
+    const EncoderRoute failed = held(true);
+    failed.fail("test");
+    CHECK(!stream_window_pads(failed, true), "a failed route: never padded");
+    // What run_encoder then decides for a 1301-row window, 1300 valid: the
+    // shape check passes padded calls only, and the capacity fits.
+    CHECK(!generated_short_input_on_ggml(require, true, true, kSub, 1300, 1301) &&
+              route_fits_capacity(require, 1301),
+          "require: a default CTC push window of a generated encoder is served on Core ML");
 }
 
 // A stream window whose last mel frame is zero is a full Core ML call only
