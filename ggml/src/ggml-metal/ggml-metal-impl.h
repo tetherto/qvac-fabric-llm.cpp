@@ -1709,6 +1709,11 @@ typedef struct {
     uint64_t nbo1;     // the normed output: bytes between heads and between tokens
     uint64_t nbo2;
     int32_t  tree_q;   // 1 => a tree block from the base takes each token's output from its query carried up its path
+    // kernel_gated_delta_net_verify
+    int32_t  nt_max;    // the tokens of a seq its threadgroup memory holds (seqs with more are left to the deferred kernel)
+    int32_t  kp_max;    // the pending rows it stages in threadgroup memory (the rest are read from the record)
+    // kernel_gated_delta_net_deferred: seqs of at most this many tokens are left to the verify kernel (0: none)
+    int32_t  skip_ntok;
 } ggml_metal_kargs_gated_delta_net_deferred;
 
 // the zeroed counts of the deferred GDN's gated norm (the last threadgroup of a head to finish makes it), owned by the
