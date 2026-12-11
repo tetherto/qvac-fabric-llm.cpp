@@ -6,11 +6,13 @@
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
 #include "mtmd-coreml-ffn.h"
+#include "mtmd-qwen3tts-coreml.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -19,6 +21,16 @@
 #include <vector>
 
 // !!! Internal header, to be used by mtmd only !!!
+
+template <typename ReleaseCache, typename AllocateGraph>
+bool mtmd_qwen3tts_retry_allocation(bool allocated, bool cache_retained, ReleaseCache release_cache,
+                                    AllocateGraph allocate_graph) {
+    if (!allocated && cache_retained) {
+        release_cache();
+        return allocate_graph();
+    }
+    return allocated;
+}
 
 // runs the graphs of one mtmd_model on the shared backends and scheduler
 
@@ -35,6 +47,8 @@ struct mtmd_subctx_params {
     // vision Core ML FFN sidecar, off when coreml_ffn_cache is empty
     std::string coreml_ffn_cache;
     std::string mmproj_path;
+    std::string audio_code_predictor_coreml_model;
+    bool audio_code_predictor_coreml_required = false;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -54,6 +68,8 @@ struct mtmd_backends {
 
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
 
     // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
     int32_t n_reallocs_unexpected = 0;
@@ -61,16 +77,19 @@ struct mtmd_backends {
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
 
-    // build a graph and allocate it in the buffers reserved by the warmup
+    // build a graph and allocate it in the buffers of scheduler, graph_sig is the signature of the last graph it allocated
+    // the shared scheduler has the buffers reserved by the warmup
     // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
     // the reserve splits the graph in place, so the graph to allocate is built again after it
-    ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
+    static ggml_cgraph * alloc_graph(ggml_backend_sched_t scheduler, uint64_t & graph_sig, const std::function<ggml_cgraph * ()> & build);
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
     ~mtmd_backends();
+
+    ggml_backend_sched_ptr create_scheduler(int max_nodes);
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 
@@ -234,6 +253,9 @@ struct mtmd_subcontext {
 
     // graphs built while it is set hold pointers into it
     std::unique_ptr<mtmd_coreml_ffn, void (*)(mtmd_coreml_ffn *)> coreml_ffn{nullptr, mtmd_coreml_ffn_free};
+    std::unique_ptr<mtmd_qwen3tts_coreml, void (*)(mtmd_qwen3tts_coreml *)> qwen3tts_coreml{nullptr, nullptr};
+    std::atomic<mtmd_audio_code_predictor_coreml_status> qwen3tts_coreml_status{MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF};
+    bool audio_code_predictor_coreml_required = false;
 
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
@@ -254,6 +276,29 @@ struct mtmd_subcontext {
     mtmd_subctx_gen_state * gen_state_init(uint32_t seed);
 
 private:
+    void init_qwen3tts_coreml(const mtmd_subctx_params & params);
+
+    struct qwen3tts_predictor_cache {
+        // Neither the graph metadata nor the allocations may be reset by a codec or reference graph.
+        std::vector<uint8_t> meta;
+        ggml_backend_sched_ptr scheduler;
+        ggml_cgraph * graph = nullptr;
+        ggml_tensor * output = nullptr;
+        uint64_t graph_sig = 0;
+        int top_k = 0;
+        float top_p = 0.0f;
+        float temp = 0.0f;
+        mtmd_flash_attn_type flash_attn = MTMD_FLASH_ATTN_TYPE_AUTO;
+        bool unavailable = false;
+
+        void disable();
+        bool matches(const mtmd_subctx_encode_params & params, mtmd_flash_attn_type attention) const;
+        void remember(ggml_cgraph * allocated_graph, ggml_tensor * allocated_output,
+                      const mtmd_subctx_encode_params & params, mtmd_flash_attn_type attention);
+    } qwen3tts_predictor;
+
+    qwen3tts_predictor_cache * get_qwen3tts_predictor_cache(const mtmd_subctx_encode_params & params);
+
     struct support_info_op {
         ggml_tensor * op;
 

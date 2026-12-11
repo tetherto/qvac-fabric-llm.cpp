@@ -847,6 +847,8 @@ struct common_params {
     // TTS params
     std::string tts_lang = "";
     std::string tts_voice = "";
+    std::string tts_instruct = "";
+    bool tts_interleave_text = false;
     std::string tts_speaker_file = "";
     std::string tts_speaker_text = "";
 

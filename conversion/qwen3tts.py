@@ -213,7 +213,7 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
     _code_head_buffer: dict[int, Tensor] = {}
     _wav_config_cache: dict[str, Any] | None = None
 
-    def __init__(self, dir_model: Path, *args, **kwargs):
+    def __init__(self, dir_model: Path, *args, x_vector_only: bool = False, **kwargs):
         hparams = kwargs.pop("hparams", None)
         if hparams is None:
             hparams = ModelBase.load_hparams(dir_model, is_mistral_format=False)
@@ -222,14 +222,23 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
         # The CustomVoice variant ships no speaker encoder, so its config lacks this key entirely.
         if "speaker_encoder_config" in hparams:
             hparams["speaker_encoder_config"]["n_layers"] = 4
+        self.has_audio_encoder = "speaker_encoder_config" in hparams
+        self.export_reference_encoder = self.has_audio_encoder and not x_vector_only
         super().__init__(dir_model, *args, hparams=hparams, **kwargs)
         self._wav_config_cache = None
 
     def get_audio_config(self) -> dict[str, Any] | None:
-        return self.global_config.get("speaker_encoder_config")
+        if self.has_audio_encoder:
+            return self.global_config["speaker_encoder_config"]
+        return self.global_config["talker_config"]["code_predictor_config"]
 
     def set_gguf_parameters(self):
         self.gguf_writer.add_file_type(self.ftype)
+        if self.has_audio_encoder:
+            self._set_speaker_encoder_parameters()
+        self._set_generation_parameters()
+
+    def _set_speaker_encoder_parameters(self):
         self.gguf_writer.add_clip_has_audio_encoder(True)
         self.gguf_writer.add_clip_audio_projector_type(gguf.VisionProjectorType.QWEN3TTS_SPKENC)
 
@@ -245,10 +254,20 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
         self.gguf_writer.add_audio_feed_forward_length(1536)
         self.gguf_writer.add_audio_attention_layernorm_eps(1e-5)
 
-        # handle code predictor config
+    def _set_generation_parameters(self):
         self.gguf_writer.add_clip_has_gen_audio_encoder(True)
         self.gguf_writer.add_clip_gen_audio_projector_type(gguf.VisionProjectorType.QWEN3TTS_GEN)
-        code_predictor_config = self.global_config["talker_config"]["code_predictor_config"]
+        talker_config = self.global_config["talker_config"]
+        variant = self.global_config["tts_model_type"]
+        supports_instructions = variant == "voice_design" or (
+            variant == "custom_voice" and self.global_config["tts_model_size"] != "0b6"
+        )
+        self.gguf_writer.add_gen_audio_model_variant(variant)
+        self.gguf_writer.add_bool("clip.gen.audio.qwen3tts.supports_instructions", supports_instructions)
+        for speaker, dialect in talker_config.get("spk_is_dialect", {}).items():
+            if dialect:
+                self.gguf_writer.add_string(f"clip.gen.audio.qwen3tts.voice_language.{speaker}", dialect)
+        code_predictor_config = talker_config["code_predictor_config"]
         self.gguf_writer.add_gen_audio_projection_dim(self.n_embd_text)
         self.gguf_writer.add_gen_audio_embedding_length(code_predictor_config["hidden_size"])
         self.gguf_writer.add_gen_audio_feed_forward_length(code_predictor_config["intermediate_size"])
@@ -268,6 +287,8 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
         return self._wav_config_cache
 
     def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name.startswith("voice."):
+            return gguf.GGMLQuantizationType.F32
         # conv1d/conv1d_dw kernels must be F16, ggml_conv_1d(_dw) has no BF16 path
         if new_name.endswith(".weight") and (
             new_name in ("a.gen.wav.pre_conv.weight", "a.gen.wav.dac.entry.weight", "a.gen.wav.dac.post_conv.weight")
@@ -313,6 +334,8 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
 
         # codebook-0 embedding, fed back to the talker backbone (codebooks 1-15 live in code_predictor)
         if name == "talker.model.codec_embedding.weight":
+            for speaker, idx in self.global_config["talker_config"].get("spk_id", {}).items():
+                yield (f"voice.{speaker}", data_torch[idx].float())
             yield (self.format_tensor_name(gguf.MODEL_TENSOR.A_GEN_CODE_OUT_EMBD), data_torch)
             return
 
@@ -364,7 +387,8 @@ class Qwen3TTSSpeakerEncoderModel(MmprojModel):
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         yield from self._generate_code2wav_tensors()
-        yield from self._generate_ref_encoder_tensors()
+        if self.export_reference_encoder:
+            yield from self._generate_ref_encoder_tensors()
 
     # mimi encoder of the speech tokenizer: reference clip -> codes, for voice cloning with a transcript (ICL)
     def _generate_ref_encoder_tensors(self) -> Iterable[tuple[str, Tensor]]:

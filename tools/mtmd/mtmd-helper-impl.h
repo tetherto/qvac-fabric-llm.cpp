@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 // mono pcm at rate resampled to target as torchaudio.functional.resample does, see mtmd_helper_init_opt::audio_resample_sinc
@@ -37,3 +38,10 @@ bool mtmd_helper_fish_dac_decode(mtmd_gen_audio_type type, size_t n_frames, size
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf_impl(const mtmd_context * ctx, int audio_sample_rate,
                                                                  const unsigned char * buf, size_t len, bool placeholder,
                                                                  mtmd_helper_init_opt opt);
+
+inline constexpr size_t MTMD_QWEN3TTS_N_CODEBOOKS = 16;
+MTMD_API size_t mtmd_qwen3tts_reference_frames(const mtmd_context * ctx, const mtmd_bitmap * reference);
+// Copy the speaker row, reference rows and codes into request-local buffers.
+MTMD_API bool mtmd_qwen3tts_encode_reference(mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                             std::vector<float> & embeddings, std::vector<int32_t> & codes,
+                                             const std::function<bool()> & should_abort = {});

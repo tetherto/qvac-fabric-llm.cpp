@@ -1208,7 +1208,7 @@ mtmd_helper_cap mtmd_helper_get_capabilities(const llama_model * model, const mt
     cap.video  = cap.vision && video_builtin_decoder() != nullptr;
     const auto gen_audio_type = mtmd_gen_audio_get_info(mctx).type;
     cap.audio_gen = gen_audio_type != MTMD_GEN_AUDIO_TYPE_NONE;
-    cap.audio_gen_spk_ref = gen_audio_type == MTMD_GEN_AUDIO_TYPE_QWEN3TTS
+    cap.audio_gen_spk_ref = (gen_audio_type == MTMD_GEN_AUDIO_TYPE_QWEN3TTS && cap.audio)
                          || gen_audio_type == MTMD_GEN_AUDIO_TYPE_POCKETTTS;
     cap.audio_duplex = cap.audio_stream && gen_audio_type == MTMD_GEN_AUDIO_TYPE_MOSHI;
 

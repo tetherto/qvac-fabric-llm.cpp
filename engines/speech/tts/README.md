@@ -4,16 +4,13 @@ Native C++17/ggml speech synthesis, voice cloning, sound-effect generation,
 and post-synthesis enhancement for the QVAC speech stack. There is no Python, PyTorch, or ONNX
 Runtime dependency after models have been converted to GGUF.
 
-This package exposes seven public synthesis engine APIs covering eight synthesis
-families and ten model lines: Chatterbox Turbo, Chatterbox Multilingual,
+This package exposes public synthesis engine APIs for Chatterbox Turbo, Chatterbox Multilingual,
 Supertonic 1, 2, and 3, Parler-TTS, CosyVoice3, Audio8, Pocket TTS, and MOSS
-Delay. MOSS-SoundEffect adds a separate text-to-sound-effects API
+Delay. The [Qwen3-TTS engine](docs/qwen3-tts.md) is available in builds with
+`TTS_CPP_QWEN3_TTS=ON`. MOSS-SoundEffect adds a separate text-to-sound-effects API
 (`moss/sound_effect.h`), MOSS-Speech a speech-to-speech API
 (`moss/speech.h`), and LavaSR is a speech-enhancement pipeline; none of the
-three is a TTS synthesizer. The API
-count follows the installed public headers under `include/tts-cpp/`; the two
-Chatterbox families share one engine API, while the Supertonic generations
-share another.
+three is a TTS synthesizer.
 
 Pocket TTS runs on CPU or opt-in Metal, CUDA, Vulkan or OpenCL; cloning requires encoder-enabled weights. MOSS Delay
 and MOSS-TTSD are validated end to end on CPU/Metal and on the
