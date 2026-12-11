@@ -112,6 +112,10 @@ extern "C" {
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((visibility("hidden")))
 #endif
+    void ggml_gallocr_set_detach_hook(struct ggml_gallocr * galloc, void (*hook)(void *), void * user_data);
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
     void ggml_gallocr_set_device_alloc_deps(struct ggml_gallocr * galloc, bool enabled);
     // true if the last ggml_gallocr_alloc_graph found another graph than the planned one, not a planned graph that outgrew it
 #if defined(__GNUC__) || defined(__clang__)

@@ -39,6 +39,7 @@ struct dummy_backend_context {
     std::unordered_map<ggml_backend_buffer_t, dummy_tensor_extra_pool> tensor_extras;
 
     size_t n_alloc = 0;
+    size_t peak_total = 0;
 
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
@@ -63,6 +64,7 @@ static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     ctx->n_alloc++;
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
+    ctx->peak_total                = std::max(ctx->peak_total, ctx->allocated_total());
     return buffer;
 }
 
@@ -1962,6 +1964,78 @@ static void test_shared_sole_owner_grows_one_buffer() {
     GGML_ASSERT(backend_b.context->allocated_total() == total_b);
 }
 
+// While another scheduler holds the shared buffers, the one that grows allocates its new set next to the old one.
+static void test_shared_growth_holds_both_sets() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+
+    auto [ctx_src, graph_src, ctx_src_ptr] = make_context();
+    make_scale_graph(ctx_src, graph_src, 16);
+    ggml_backend_sched_ptr src = dummy_backend_sched_new(backend);
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), graph_src));
+    const size_t old_total = backend.context->allocated_total();
+
+    ggml_backend_sched_ptr sharer = dummy_backend_sched_new(backend);
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(sharer.get(), src.get()));
+
+    auto [ctx_big, graph_big, ctx_big_ptr] = make_context();
+    make_scale_graph(ctx_big, graph_big, 64);
+    backend.context->peak_total = 0;
+    ggml_backend_sched_reset(src.get());
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), graph_big));
+    const size_t new_total = backend.context->allocated_total() - old_total;
+    GGML_ASSERT(new_total > old_total);
+
+    GGML_ASSERT(backend.context->peak_total == old_total + new_total);
+}
+
+struct shared_growth_probe {
+    ggml_backend_sched_ptr sharer;
+    bool                   release = false;
+    int                    n_calls = 0;
+};
+
+static void release_sharer(void * user_data) {
+    auto * probe = static_cast<shared_growth_probe *>(user_data);
+    probe->n_calls++;
+    if (probe->release) {
+        probe->sharer.reset();
+    }
+}
+
+// The scheduler that has to grow shared buffers lets the owner drop the other holders first: with the callback
+// releasing them, the old buffers are freed before the new ones are allocated.
+static void test_shared_growth_callback(bool release) {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+
+    auto [ctx_src, graph_src, ctx_src_ptr] = make_context();
+    make_scale_graph(ctx_src, graph_src, 16);
+    ggml_backend_sched_ptr src = dummy_backend_sched_new(backend);
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), graph_src));
+    const size_t old_total = backend.context->allocated_total();
+
+    shared_growth_probe probe;
+    probe.release = release;
+    probe.sharer  = dummy_backend_sched_new(backend);
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(probe.sharer.get(), src.get()));
+    ggml_backend_sched_set_shared_growth_callback(src.get(), release_sharer, &probe);
+
+    auto [ctx_big, graph_big, ctx_big_ptr] = make_context();
+    make_scale_graph(ctx_big, graph_big, 64);
+    backend.context->peak_total = 0;
+    ggml_backend_sched_reset(src.get());
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), graph_big));
+    GGML_ASSERT(probe.n_calls == 1);
+
+    if (release) {
+        const size_t new_total = backend.context->allocated_total();
+        GGML_ASSERT(new_total > old_total);
+        GGML_ASSERT(backend.context->peak_total == new_total);
+    } else {
+        GGML_ASSERT(backend.context->allocated_total() > old_total);
+        GGML_ASSERT(backend.context->peak_total == backend.context->allocated_total());
+    }
+}
+
 static void test_shared_buffers_tensor_extras(size_t max_buffer_size) {
     dummy_backend backend = dummy_backend_init(max_buffer_size);
     backend.context->buffer_interface.init_tensor = dummy_backend_buffer_init_tensor_extra;
@@ -2098,6 +2172,9 @@ int main() {
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_shared_buffers", test_shared_buffers);
     run("test_shared_sole_owner_grows_one_buffer", test_shared_sole_owner_grows_one_buffer);
+    run("test_shared_growth_callback(release)", []() { test_shared_growth_callback(true); });
+    run("test_shared_growth_callback(no release)", []() { test_shared_growth_callback(false); });
+    run("test_shared_growth_holds_both_sets", test_shared_growth_holds_both_sets);
     run("test_shared_buffers_tensor_extras(SIZE_MAX)", []() { test_shared_buffers_tensor_extras(SIZE_MAX); });
     run("test_shared_buffers_tensor_extras(16)", []() { test_shared_buffers_tensor_extras(16); });
     run("test_device_alloc_deps_fusion_layout", test_device_alloc_deps_fusion_layout);

@@ -917,6 +917,14 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched = sched_create(params);
 
+    // slots share the main scheduler's buffers: growing them next to live slots would keep the old set resident
+    ggml_backend_sched_set_shared_growth_callback(sched.get(), [](void * user_data) {
+        auto * ctx = static_cast<llama_context *>(user_data);
+        LLAMA_LOG_DEBUG("%s: the main scheduler grows its shared compute buffers, releasing %zu graph slots\n",
+                __func__, ctx->graph_slots.size());
+        ctx->graph_slots_clear();
+    }, this);
+
     sched_params_cur = params;
 }
 

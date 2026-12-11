@@ -514,6 +514,8 @@ struct ggml_gallocr {
     struct ggml_gallocr_shared_buffers * shared_buffers;
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
+    void (*detach_hook)(void *);
+    void * detach_hook_data;
     int n_buffers;
 
     struct ggml_hash_set hash_set;
@@ -1191,6 +1193,11 @@ static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
     return false;
 }
 
+void ggml_gallocr_set_detach_hook(ggml_gallocr_t galloc, void (*hook)(void *), void * user_data) {
+    galloc->detach_hook      = hook;
+    galloc->detach_hook_data = user_data;
+}
+
 static void ggml_gallocr_shared_buffers_unwrap(ggml_gallocr_t galloc) {
     struct ggml_gallocr_shared_buffers * shared = galloc->shared_buffers;
     GGML_ASSERT(shared->refs == 1 && galloc->buffers == shared->buffers);
@@ -1303,6 +1310,12 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
+    }
+
+    // Let the owner drop the other holders first, so that the old buffers are freed before the new ones are allocated.
+    if (galloc->shared_buffers != NULL && galloc->shared_buffers->refs > 1 && galloc->detach_hook != NULL &&
+            ggml_gallocr_shared_buffers_need_grow(galloc)) {
+        galloc->detach_hook(galloc->detach_hook_data);
     }
 
     // The last other holder is gone: the buffers are this allocator's own again.

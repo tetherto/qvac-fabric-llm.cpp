@@ -392,6 +392,12 @@ extern "C" {
     // Buffers with reset callbacks are unsupported because reset can invalidate another graph's tensor extras.
     GGML_API bool ggml_backend_sched_share_compute_buffers(ggml_backend_sched_t dst, ggml_backend_sched_t src);
 
+    // Called before the scheduler detaches from shared compute buffers it has to grow, while the other holders are
+    // still alive. If the callback releases them, the scheduler grows the buffers in place and the old ones are freed
+    // before the new ones are allocated. The callback must not use the scheduler.
+    typedef void (*ggml_backend_sched_shared_growth_callback)(void * user_data);
+    GGML_API void ggml_backend_sched_set_shared_growth_callback(ggml_backend_sched_t sched, ggml_backend_sched_shared_growth_callback callback, void * user_data);
+
     // Initialize backend buffers from a measure graph
     GGML_API bool                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success

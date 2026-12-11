@@ -2712,6 +2712,11 @@ bool ggml_backend_sched_share_compute_buffers(ggml_backend_sched_t dst, ggml_bac
     return ggml_gallocr_share_buffers(dst->galloc, src->galloc);
 }
 
+void ggml_backend_sched_set_shared_growth_callback(ggml_backend_sched_t sched, ggml_backend_sched_shared_growth_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_set_detach_hook(sched->galloc, callback, user_data);
+}
+
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run
