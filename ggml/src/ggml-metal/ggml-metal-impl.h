@@ -214,6 +214,8 @@
 #define OP_LIGHTNING_INDEXER_NKPSG   8
 #define OP_LIGHTNING_INDEXER_NSG     8
 #define OP_LIGHTNING_INDEXER_NBPTG   8
+// kernel_lightning_indexer_fh: keys of a threadgroup
+#define OP_LIGHTNING_INDEXER_FH_NK  64
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11

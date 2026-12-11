@@ -597,3 +597,156 @@ template [[host_name("kernel_lightning_indexer_q4_1")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_0, 2, dequantize_q5_0>;
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
+
+// the lightning indexer of few heads (NH of 2, 4 or 8, Qwen4-35B-A3B's QSA has 4) for the prompt-size batches of GPUs
+// without the tensor API. kernel_lightning_indexer pads a token's heads to a tile of 8 and stages each token's queries
+// behind two barriers; here simdgroup s holds the queries of 8/NH tokens (8 rows: token j, head h at j*NH + h) in
+// registers and scores them against the NK keys that the threadgroup stages once for its NSG simdgroups. the ReLU, the
+// head weights and the sum over a token's heads run on the products in registers: the rows of a token are lanes that
+// differ in bits 1, 2 and 4 of their index (fm % NH)
+// grid: (keys/NK, tokens/(NSG*8/NH), streams), NSG simdgroups
+template<
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &),
+    short NSG>
+kernel void kernel_lightning_indexer_fh(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        device const char * krows,
+        threadgroup  half * sk [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short DK   = OP_LIGHTNING_INDEXER_DK;
+    constexpr short DK8  = DK/8;
+    constexpr short DK16 = DK/16;
+    constexpr short NK   = OP_LIGHTNING_INDEXER_FH_NK;
+    constexpr short NTG  = 32*NSG;
+
+    const short NH  = FC_lightning_indexer_nh;
+    const short TPS = 8/NH; // tokens of a simdgroup
+
+    const int i_stream = tgpig.z;
+    const int i_kv_0   = tgpig.x*NK;
+
+    // the K tile [NK, DK], keys past n_kv are zero
+    for (short i = tiitg; i < NK*DK16; i += NTG) {
+        const short ik  = i/DK16;
+        const short i16 = i%DK16;
+
+        half4x4 tmp;
+
+        if (i_kv_0 + ik < args.n_kv) {
+            device const kd4x4_t * kr = FC_lightning_indexer_rows ?
+                (device const kd4x4_t *) (k + (uint64_t) ((device const int32_t *) krows)[i_kv_0 + ik]*args.nbk2) :
+                (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
+
+            deq_k(kr + i16/nl_k, i16%nl_k, tmp);
+        } else {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                tmp[j] = half4(0.0h);
+            }
+        }
+
+        ((threadgroup half4x4 *) sk)[i] = tmp;
+    }
+
+    // an 8x8 simdgroup matrix gives lane tiisg the elements (fm, fn) and (fm, fn + 1)
+    const short fm = (tiisg/4 & 4) + (tiisg/2)%4;
+    const short fn = (tiisg/4 & 2)*2 + (tiisg%2)*2;
+
+    // the queries of row fm: token i_batch, head fm % NH (zero past the batch)
+    const int i_batch = (tgpig.y*NSG + sgitg)*TPS + fm/NH;
+
+    simdgroup_half8x8 mq[DK8];
+    {
+        device const float * pq = (device const float *) (q + i_batch*args.nbq2 + (fm%NH)*args.nbq1 + i_stream*args.nbq3) + fn;
+
+        FOR_UNROLL (short i = 0; i < DK8; ++i) {
+            thread auto & eq = mq[i].thread_elements();
+
+            const float2 x = i_batch < args.n_batch ? *((device const float2 *) (pq + 8*i)) : float2(0.0f);
+
+            eq[0] = (half) x[0];
+            eq[1] = (half) x[1];
+        }
+    }
+
+    const float wh = i_batch < args.n_batch ? ((device const float *) (w + i_batch*args.nbw1 + i_stream*args.nbw3))[fm%NH] : 0.0f;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the products of the 8 rows and the NK keys
+    simdgroup_float8x8 mqk[NK/8];
+
+    FOR_UNROLL (short c = 0; c < NK/8; ++c) {
+        mqk[c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+
+    FOR_UNROLL (short i = 0; i < DK8; ++i) {
+        FOR_UNROLL (short c = 0; c < NK/8; ++c) {
+            simdgroup_half8x8 mk;
+            simdgroup_load(mk, sk + 8*c*DK + 8*i, DK, 0, true);
+            simdgroup_multiply_accumulate(mqk[c], mq[i], mk, mqk[c]);
+        }
+    }
+
+    device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+    device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3);
+
+    FOR_UNROLL (short c = 0; c < NK/8; ++c) {
+        thread auto & e = mqk[c].thread_elements();
+
+        float s0 = max(e[0], 0.0f)*wh;
+        float s1 = max(e[1], 0.0f)*wh;
+
+        if (NH >= 2) {
+            s0 += simd_shuffle_xor(s0, 2);
+            s1 += simd_shuffle_xor(s1, 2);
+        }
+        if (NH >= 4) {
+            s0 += simd_shuffle_xor(s0, 4);
+            s1 += simd_shuffle_xor(s1, 4);
+        }
+        if (NH >= 8) {
+            s0 += simd_shuffle_xor(s0, 16);
+            s1 += simd_shuffle_xor(s1, 16);
+        }
+
+        const int ik = i_kv_0 + 8*c + fn;
+
+        if (fm%NH == 0 && i_batch < args.n_batch) {
+            if (ik < args.n_kv) {
+                pd[ik] = s0 + (float) pm[ik];
+            }
+            if (ik + 1 < args.n_kv) {
+                pd[ik + 1] = s1 + (float) pm[ik + 1];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_fh<half4x4, 1, dequantize_f16, 8>) kernel_lightning_indexer_fh_t;
+
+#define LI_FH(name, kd, nl, deq) \
+template [[host_name("kernel_lightning_indexer_fh_" name "_nsg8" )]] kernel kernel_lightning_indexer_fh_t kernel_lightning_indexer_fh<kd, nl, deq, 8>; \
+template [[host_name("kernel_lightning_indexer_fh_" name "_nsg16")]] kernel kernel_lightning_indexer_fh_t kernel_lightning_indexer_fh<kd, nl, deq, 16>;
+
+LI_FH("f32",  float4x4,   1, dequantize_f32)
+LI_FH("f16",  half4x4,    1, dequantize_f16)
+#if defined(GGML_METAL_HAS_BF16)
+LI_FH("bf16", bfloat4x4,  1, dequantize_bf16)
+#endif
+LI_FH("q4_0", block_q4_0, 2, dequantize_q4_0)
+LI_FH("q4_1", block_q4_1, 2, dequantize_q4_1)
+LI_FH("q5_0", block_q5_0, 2, dequantize_q5_0)
+LI_FH("q5_1", block_q5_1, 2, dequantize_q5_1)
+LI_FH("q8_0", block_q8_0, 2, dequantize_q8_0)
+
+#undef LI_FH
