@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1>qvac-fabric-llm.cpp</h1>
+<h1>qvac-fabric</h1>
 
 <p><strong>On-device AI engines for language, speech and audio, and image and video generation.</strong></p>
 
@@ -11,7 +11,7 @@
 
 </div>
 
-`qvac-fabric-llm.cpp` (Fabric) is a family of C/C++ inference engines for desktop, mobile and server hardware. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
+`qvac-fabric` is a family of C/C++ inference engines for desktop, mobile and server hardware. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
 
 ---
 
@@ -31,8 +31,8 @@ The flags combine: one configure can build any set of engines. Add `-DBUILD_LLAM
 ## Quick Start
 
 ```bash
-git clone https://github.com/tetherto/qvac-fabric-llm.cpp.git
-cd qvac-fabric-llm.cpp
+git clone https://github.com/tetherto/qvac-fabric-llm.cpp.git qvac-fabric
+cd qvac-fabric
 
 # LLM only (CPU, plus Metal on Apple silicon)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -61,7 +61,7 @@ Executables land in `build/bin/`. The per-engine sections below show a first run
 
 ## LLM Engine
 
-The LLM engine is llama.cpp plus Fabric's own extensions. Any GGUF model that llama.cpp supports runs here, and the llama.cpp tools work as usual: `llama-cli`, `llama-server`, `llama-bench`, `llama-mtmd-cli` and the rest.
+The LLM engine is llama.cpp plus qvac-fabric's own extensions. Any GGUF model that llama.cpp supports runs here, and the llama.cpp tools work as usual: `llama-cli`, `llama-server`, `llama-bench`, `llama-mtmd-cli` and the rest.
 
 ### Quick start
 
@@ -73,7 +73,7 @@ The LLM engine is llama.cpp plus Fabric's own extensions. Any GGUF model that ll
 ./build/bin/llama-server -m model.gguf -ngl 99
 ```
 
-The sections below cover the capabilities that are developed and maintained in Fabric.
+The sections below cover the capabilities that are developed and maintained in qvac-fabric.
 
 ### Cluster Inference
 
@@ -111,7 +111,7 @@ Tensor split across a power-of-two number of RPC devices (2, 4, 8, 16) uses a di
 
 ### LoRA Fine-Tuning
 
-`qvac-fabric-llm.cpp` provides native [LoRA](https://arxiv.org/abs/2106.09685) (Low-Rank Adaptation) fine-tuning across CPU, Vulkan, and Metal backends. The training pipeline runs directly on consumer hardware, including mobile phones and integrated GPUs.
+`qvac-fabric` provides native [LoRA](https://arxiv.org/abs/2106.09685) (Low-Rank Adaptation) fine-tuning across CPU, Vulkan, and Metal backends. The training pipeline runs directly on consumer hardware, including mobile phones and integrated GPUs.
 
 - Multi-backend GPU training on CPU, Vulkan (NVIDIA, AMD, Intel, Mali, Adreno), Metal (Apple) and CUDA
 - Backward kernels for GELU/GEGLU/SIGLU, L2-norm, MoE `mul_mat_id`, flash attention, SSM-conv and gated-delta-net, plus quantized `out_prod` on Vulkan
@@ -172,7 +172,7 @@ Requires Linux with an NPU2 device (`/dev/accel/accel0`), XRT 2.25.x under `/opt
 
 Native support for [BitNet](https://arxiv.org/abs/2402.17764) ternary quantized models via the TQ2_0 data type, enabling efficient inference and LoRA fine-tuning of models such as [bitnet_b1_58-xl](https://huggingface.co/gianni-cor/bitnet_b1_58-xl-TQ2_0) on resource-constrained devices.
 
-The official [microsoft/BitNet](https://github.com/microsoft/BitNet) inference framework provides optimized CPU kernels and GPU support limited to CUDA. `qvac-fabric-llm.cpp` **extends** BitNet to all major GPU backends -- Vulkan, Metal, and CPU -- bringing cross-platform GPU-accelerated BitNet inference and on-device fine-tuning to hardware not covered by the upstream framework, including Apple Silicon, mobile GPUs (Adreno, Mali), and AMD/Intel discrete GPUs. Compatible with models such as [bitnet_b1_58-3B](https://huggingface.co/1bitLLM/bitnet_b1_58-3B).
+The official [microsoft/BitNet](https://github.com/microsoft/BitNet) inference framework provides optimized CPU kernels and GPU support limited to CUDA. `qvac-fabric` **extends** BitNet to all major GPU backends -- Vulkan, Metal, and CPU -- bringing cross-platform GPU-accelerated BitNet inference and on-device fine-tuning to hardware not covered by the upstream framework, including Apple Silicon, mobile GPUs (Adreno, Mali), and AMD/Intel discrete GPUs. Compatible with models such as [bitnet_b1_58-3B](https://huggingface.co/1bitLLM/bitnet_b1_58-3B).
 
 - **Backends**: Vulkan, Metal and CPU TQ2_0 quantization support
 - **Training**: LoRA fine-tuning of BitNet models on Vulkan, Metal, and CPU backends
@@ -273,7 +273,7 @@ It includes the native `qvac-conversation-cli` and a Node.js terminal view with 
 
 ## Diffusion Engine
 
-[`engines/diffusion/`](engines/diffusion/README.md) is a port of [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), taken from `tetherto/qvac-ext-stable-diffusion.cpp` at `08a5801475eb6d6adf08c5f214027492b394ffd1` (branch `2026-11-01`), and built against Fabric's ggml.
+[`engines/diffusion/`](engines/diffusion/README.md) is a port of [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), taken from `tetherto/qvac-ext-stable-diffusion.cpp` at `08a5801475eb6d6adf08c5f214027492b394ffd1` (branch `2026-11-01`), and built against qvac-fabric's ggml.
 
 ### What it can do
 
@@ -336,7 +336,7 @@ Model and backend coverage differ between engines; each engine's guide lists wha
 
 ## Relationship with llama.cpp
 
-qvac-fabric-llm.cpp is a maintained fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). The project regularly synchronizes with upstream releases to incorporate improvements, bug fixes, and new model support, while extending the engine with capabilities not present in the upstream project.
+qvac-fabric is a maintained fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). The project regularly synchronizes with upstream releases to incorporate improvements, bug fixes, and new model support, while extending the engine with capabilities not present in the upstream project.
 
 **Current upstream baseline:** llama.cpp b12429
 
@@ -344,7 +344,7 @@ qvac-fabric-llm.cpp is a maintained fork of [llama.cpp](https://github.com/ggml-
 
 All standard llama.cpp functionality, models, and APIs remain fully compatible.
 
-- Any GGUF model supported by llama.cpp is supported by qvac-fabric-llm.cpp
+- Any GGUF model supported by llama.cpp is supported by qvac-fabric
 - Existing llama.cpp documentation applies to shared functionality
 
 ---
@@ -363,7 +363,7 @@ We welcome contributions! Please see our development workflow:
 
 MIT License - see [LICENSE](LICENSE) for details.
 
-qvac-fabric-llm.cpp is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and contributors. The diffusion engine derives from [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (MIT) and the speech engines include [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT); see [engines/diffusion/LICENSE](engines/diffusion/LICENSE) and [engines/speech/LICENSE](engines/speech/LICENSE). Model weights are not shipped and have their own terms, listed in each engine's guide.
+qvac-fabric is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and contributors. The diffusion engine derives from [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (MIT) and the speech engines include [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT); see [engines/diffusion/LICENSE](engines/diffusion/LICENSE) and [engines/speech/LICENSE](engines/speech/LICENSE). Model weights are not shipped and have their own terms, listed in each engine's guide.
 
 ---
 
