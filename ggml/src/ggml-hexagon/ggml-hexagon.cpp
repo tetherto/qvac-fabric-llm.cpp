@@ -3272,8 +3272,8 @@ static void ggml_backend_hexagon_set_tensor_async(ggml_backend_t backend, struct
 }
 
 #if defined(_OPENMP)
-static bool ggml_backend_hexagon_upload_experts_v1(
-        ggml_backend_t backend, const ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count) {
+static bool ggml_backend_hexagon_upload_experts(
+        ggml_backend_t backend, const ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count, bool synchronize) {
     if (!uploads || !ggml_backend_is_hexagon(backend)) {
         return false;
     }
@@ -3328,7 +3328,9 @@ static bool ggml_backend_hexagon_upload_experts_v1(
             madvise(reinterpret_cast<void *>(addr - offset), upload.size + offset, MADV_WILLNEED);
         };
         if (parallel_prefetch) {
-            sess->flush_sync();
+            if (synchronize) {
+                sess->flush_sync();
+            }
             #pragma omp parallel num_threads(n_threads)
             {
                 // Keep the same slices on each worker so it can pack as soon as its hints are sent.
@@ -3351,13 +3353,26 @@ static bool ggml_backend_hexagon_upload_experts_v1(
 #endif
 
     // Wait once for the previous batch before workers write their disjoint slices.
-    sess->flush_sync();
+    if (synchronize) {
+        sess->flush_sync();
+    }
     #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
     for (size_t i = 0; i < count; ++i) {
         const auto & upload = uploads[i];
         ggml_hexagon_set_tiled(upload.tensor, upload.data, upload.offset, upload.size);
     }
     return true;
+}
+
+static bool ggml_backend_hexagon_upload_experts_v1(
+        ggml_backend_t backend, const ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count) {
+    return ggml_backend_hexagon_upload_experts(backend, uploads, count, true);
+}
+
+// The caller has drained earlier work and submitted a prefix that does not access the expert banks.
+static bool ggml_backend_hexagon_pack_experts_v1(
+        ggml_backend_t backend, const ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count) {
+    return ggml_backend_hexagon_upload_experts(backend, uploads, count, false);
 }
 #endif
 
@@ -3942,6 +3957,10 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_hexagon_upload_experts_v1") == 0) {
         const char * enabled = getenv("GGML_HEXAGON_BATCH_EXPERT_UPLOAD");
         return enabled && strcmp(enabled, "1") == 0 ? (void *) ggml_backend_hexagon_upload_experts_v1 : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_pack_experts_v1") == 0) {
+        const char * enabled = getenv("GGML_HEXAGON_EXPERT_OVERLAP");
+        return enabled && strcmp(enabled, "1") == 0 ? (void *) ggml_backend_hexagon_pack_experts_v1 : nullptr;
     }
 #endif
     if (strcmp(name, "ggml_backend_hexagon_stream_pack_v1") == 0) {
