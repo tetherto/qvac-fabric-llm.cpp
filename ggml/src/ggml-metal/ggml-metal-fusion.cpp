@@ -543,13 +543,29 @@ static bool ggml_metal_fusion_check_ssm_conv_verify_tree(
 static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS     = 8;
 static constexpr int64_t GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA = 64;
 
-static bool ggml_metal_fusion_check_hc_pre_mm(
+// the prompt-size mixer (ggml_metal_op_hc_mix_big_encode, after GGML_METAL_FUSION_HC_POST_NORM) takes the whole mixer from
+// GGML_METAL_HC_MIX_BIG_MINT tokens (65); GGML_METAL_HC_MIX_BIG=0 keeps HC_MIX to GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA
+static int64_t ggml_metal_fusion_hc_mix_big_mint() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_METAL_HC_MIX_BIG");
+        if (e != nullptr && atoi(e) == 0) {
+            return INT64_MAX;
+        }
+        const char * m = getenv("GGML_METAL_HC_MIX_BIG_MINT");
+        return (int64_t) std::max(65, m != nullptr ? atoi(m) : 65);
+    }();
+    return v;
+}
+
+// big: the tail of the prompt-size mixer (GGML_METAL_FUSION_HC_MIX), any token count from ggml_metal_fusion_hc_mix_big_mint
+static bool ggml_metal_fusion_check_hc_pre_mm_nt(
         const ggml_metal_fusion      * fusion,
         const ggml_tensor * const    * nodes,
         const ggml_cgraph            * gf,
         const int                    * node_idxs,
               int                      idx,
-              ggml_metal_fusion_mode   mode) {
+              ggml_metal_fusion_mode   mode,
+              bool                     big) {
     GGML_UNUSED(fusion);
 
     const ggml_tensor * sc  = nodes[0];
@@ -566,7 +582,7 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
     const int64_t n_embd = pre->ne[0];
     const int64_t hc     = x->ne[1];
 
-    const int64_t max_nt = hc == 4 && n_embd % 8 == 0 ? GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA : GGML_METAL_HC_PRE_MM_MAX_TOKENS;
+    const int64_t max_nt = hc == 4 && n_embd % 8 == 0 ? (big ? INT64_MAX : GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA) : GGML_METAL_HC_PRE_MM_MAX_TOKENS;
 
     if (sc->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[2] != 1 || r->ne[3] != 1 ||
         !ggml_are_same_shape(sc, r) || sc->nb[0] != sizeof(float) || nt < 1 || nt > max_nt) {
@@ -614,6 +630,16 @@ static bool ggml_metal_fusion_check_hc_pre_mm(
     return true;
 }
 
+static bool ggml_metal_fusion_check_hc_pre_mm(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    return ggml_metal_fusion_check_hc_pre_mm_nt(fusion, nodes, gf, node_idxs, idx, mode, false);
+}
+
 // MUL_MAT + SCALE + UNARY(silu) + MUL_MAT + DSV4_HC_PRE: the whole Qwen4 hyper-connection mixer after its norm. The
 // down projection [hc*n_embd -> 256 + hc] runs few threadgroups (one per 8 output rows), so it splits K over the grid
 // and the tail (kernel_hc_pre_mm_mma) adds the partial sums up as it reads them. The down projection must feed only the
@@ -641,7 +667,12 @@ static bool ggml_metal_fusion_check_hc_mix(
         return false;
     }
 
-    if (!ggml_metal_fusion_check_hc_pre_mm(fusion, nodes + 1, gf, node_idxs, idx + 1, mode)) {
+    const bool big = xd->ne[1] > GGML_METAL_HC_PRE_MM_MAX_TOKENS_MMA;
+    if (big && xd->ne[1] < ggml_metal_fusion_hc_mix_big_mint()) {
+        return false;
+    }
+
+    if (!ggml_metal_fusion_check_hc_pre_mm_nt(fusion, nodes + 1, gf, node_idxs, idx + 1, mode, big)) {
         return false;
     }
 
