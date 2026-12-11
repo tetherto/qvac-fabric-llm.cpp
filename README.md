@@ -209,13 +209,18 @@ Backends: CPU, Metal, Vulkan, OpenCL and CUDA, with opt-in [WebGPU (Dawn)](engin
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_SPEECH=ON -DBUILD_LLAMA=OFF
 cmake --build build --config Release -j
 
-# Transcribe the bundled sample with Whisper
-bash engines/speech/third_party/whisper.cpp/models/download-ggml-model.sh base.en
-./build/bin/whisper-cli -m engines/speech/third_party/whisper.cpp/models/ggml-base.en.bin \
-    -f engines/speech/third_party/whisper.cpp/samples/jfk.wav
+# Transcribe the bundled sample with Parakeet, using TranscribePsy-250M-EU-sub
+# (speech-to-text in eight European languages, ready-made GGUF, ~305 MB)
+mkdir -p models
+curl -L -o models/transcribepsy-250m-eu-sub.gguf \
+    https://huggingface.co/qvac/TranscribePsy-250M-EU-sub-gguf/resolve/main/transcribepsy-250m-eu-sub.gguf
+./build/bin/parakeet --model models/transcribepsy-250m-eu-sub.gguf \
+    --wav engines/speech/parakeet/test/samples/jfk.wav --n-gpu-layers 1
 ```
 
-The other engines have their own command-line tools: `parakeet` and `moss-transcribe` for speech-to-text and diarization; `tts-cli`, `supertonic-cli`, `cosyvoice-cli`, `pocket-cli` and `moss-cli` for speech synthesis; and `music-cli` for music. [engines/speech/docs/CLI.md](engines/speech/docs/CLI.md) lists every tool with examples and where to get each model's weights. [engines/speech/docs/BUILD.md](engines/speech/docs/BUILD.md) covers the per-engine build options (`SPEECH_BUILD_WHISPER`, `SPEECH_BUILD_PARAKEET`, `SPEECH_BUILD_TTS`, `SPEECH_BUILD_AUDIOGEN`).
+`--n-gpu-layers 1` runs the model on the GPU backend in the build; leave it out to stay on the CPU. The [Parakeet guide](engines/speech/parakeet/README.md) lists the other checkpoints (Parakeet TDT and CTC, Nemotron, Sortformer diarization and more) and how to convert them.
+
+The other engines have their own command-line tools: `whisper-cli` for Whisper, `moss-transcribe` for transcription with speakers; `tts-cli`, `supertonic-cli`, `cosyvoice-cli`, `pocket-cli` and `moss-cli` for speech synthesis; and `music-cli` for music. [engines/speech/docs/CLI.md](engines/speech/docs/CLI.md) lists every tool with examples and where to get each model's weights. [engines/speech/docs/BUILD.md](engines/speech/docs/BUILD.md) covers the per-engine build options (`SPEECH_BUILD_WHISPER`, `SPEECH_BUILD_PARAKEET`, `SPEECH_BUILD_TTS`, `SPEECH_BUILD_AUDIOGEN`).
 
 To build the conversation engine, keep the LLM engine on and add `-DSPEECH_BUILD_CONVERSATION=ON`:
 
@@ -248,12 +253,21 @@ It includes the native `qvac-conversation-cli` and a Node.js terminal view with 
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_EXAMPLES=ON
 cmake --build build --config Release -j
 
-# Generate an image with Stable Diffusion 1.5
-curl -L -O https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/main/v1-5-pruned-emaonly.safetensors
-./build/bin/sd-cli -m v1-5-pruned-emaonly.safetensors -p "a lovely cat" -o cat.png
+# Generate an image with FLUX.2 [klein] 4B in four steps
+# (diffusion model, Qwen3-4B text encoder and the FLUX.2 VAE, ~7 GB in total)
+mkdir -p models
+curl -L -o models/flux-2-klein-4b-Q8_0.gguf \
+    https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf
+curl -L -o models/Qwen3-4B-Q4_K_M.gguf \
+    https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+curl -L -o models/flux2-vae.safetensors \
+    https://huggingface.co/black-forest-labs/FLUX.2-small-decoder/resolve/main/full_encoder_small_decoder.safetensors
+./build/bin/sd-cli --diffusion-model models/flux-2-klein-4b-Q8_0.gguf \
+    --llm models/Qwen3-4B-Q4_K_M.gguf --vae models/flux2-vae.safetensors \
+    -p "a lovely cat" --cfg-scale 1.0 --steps 4 -o cat.png
 ```
 
-`sd-server` serves the same pipeline over HTTP. See the [CLI reference](engines/diffusion/examples/cli/README.md) for every option and the [model guides](engines/diffusion/docs/) for each model's files and settings.
+Add `--offload-to-cpu` when GPU memory is short. The [FLUX.2 guide](engines/diffusion/docs/flux2.md) covers the larger klein 9B and FLUX.2-dev models and image editing with `-r`. `sd-server` serves the same pipeline over HTTP. See the [CLI reference](engines/diffusion/examples/cli/README.md) for every option and the [model guides](engines/diffusion/docs/) for each model's files and settings.
 
 Diffusion requires at least 160 bytes for GGML tensor names, so enabling it sets `GGML_MAX_NAME=160` for the whole build. Build GGML and all of its consumers together with the same `GGML_MAX_NAME` setting. To build the engine on its own against an installed compatible GGML, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`. Add `-DSD_BUILD_TESTS=ON` and run `ctest --test-dir build/engines/diffusion -C Release` for the model-free tests.
 
