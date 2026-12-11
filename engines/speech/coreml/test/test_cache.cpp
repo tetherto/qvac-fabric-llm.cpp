@@ -11,6 +11,8 @@
 #if defined(QVAC_COREML_HAVE_GGML)
 #include "generation_internal.h"
 #include "qvac_coreml/generation.h"
+#include "qvac_coreml/host.h"
+#include "toy_gguf.h"
 #endif
 
 #include "qvac_coreml/generation.h"
@@ -18,7 +20,9 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include <poll.h>
@@ -2091,6 +2095,346 @@ void case_generated_unsupported_cache_fs() {
 }
 #endif
 
+#if defined(QVAC_COREML_HAVE_GGML)
+// ---- the host API (qvac_coreml/host.h) -------------------------------------------------
+
+json host_doc(const std::string & text) {
+    json j = json::parse(text, nullptr, false);
+    CHECK_MSG(j.is_object(), text);
+    return j.is_object() ? j : json::object();
+}
+
+std::vector<std::string> names_of(const json & a) {
+    std::vector<std::string> v;
+    if (!a.is_array()) return v;
+    for (const json & x : a) v.push_back(x.is_string() ? x.get<std::string>() : std::string("?"));
+    return v;
+}
+
+bool throws_invalid(const std::function<void()> & f) {
+    try {
+        f();
+    } catch (const std::invalid_argument &) {
+        return true;
+    }
+    return false;
+}
+
+// A prune of this test's cache whose routine sweep stays in the test's temp dir.
+host::PruneRequest prune_req(const Env & env, const std::string & mode) {
+    host::PruneRequest r;
+    r.cache_dir = env.cache;
+    r.mode = mode;
+    r.tmp_dir = env.td / "tmp";
+    return r;
+}
+
+// routine, scoped and all through the host entry, with the library's catalog.
+void case_host_prune_modes() {
+    Env env;
+    const host::Library lib{{env.tpl}, {}};
+    const std::string a = env.source("a.gguf", 1.0f);
+    const std::string b = env.source("b.gguf", 2.0f);
+    const std::string c = env.source("c.gguf", 3.0f);
+    std::string ka, kb, kc;
+    {
+        PrepareOutcome oa = env.prepare(a), ob = env.prepare(b), oc = env.prepare(c);
+        CHECK(ready(oa) && ready(ob) && ready(oc));
+        ka = "toy-dac." + oa.key32;
+        kb = "toy-dac." + ob.key32;
+        kc = "toy-dac." + oc.key32;
+    }  // the leases close here
+    CHECK(env.artifacts() == 3);
+
+    // scoped: the artifact whose only reference is the deleted model.
+    fs::remove(a);
+    host::PruneRequest scoped = prune_req(env, "scoped");
+    scoped.dead_paths = {a};
+    json j = host_doc(host::prune_cache_json(lib, scoped));
+    CHECK(j.value("schema", 0) == 1 && j.value("generation_build", false) && j.value("mode", "") == "scoped");
+    CHECK(names_of(j["deleted"]) == std::vector<std::string>{ka});
+    CHECK(j["busy"].empty() && j["swept"].value("memos", -1) == 1);
+    CHECK(env.artifacts() == 2);
+
+    // routine: an unreferenced artifact goes after the grace period (30 days
+    // by default), never before; a live one stays.
+    fs::remove(c);
+    host::PruneRequest routine = prune_req(env, "routine");
+    routine.now_s = now_s() + 29 * kDay;
+    j = host_doc(host::prune_cache_json(lib, routine));
+    CHECK(j.value("mode", "") == "routine" && j["deleted"].empty());
+    routine.grace_s = 3600;
+    routine.now_s = now_s() + 7200;
+    j = host_doc(host::prune_cache_json(lib, routine));
+    CHECK(names_of(j["deleted"]) == std::vector<std::string>{kc});
+    CHECK(env.artifacts() == 1);
+
+    // all: a leased artifact is reported busy and kept, then deleted once released.
+    {
+        PrepareOutcome held = env.prepare(b);
+        CHECK(ready(held) && held.memo_hit);
+        j = host_doc(host::prune_cache_json(lib, prune_req(env, "all")));
+        CHECK(j["deleted"].empty() && names_of(j["busy"]) == std::vector<std::string>{kb});
+    }
+    j = host_doc(host::prune_cache_json(lib, prune_req(env, "all")));
+    CHECK(names_of(j["deleted"]) == std::vector<std::string>{kb} && j["busy"].empty());
+    CHECK(env.artifacts() == 0 && env.memos() == 0);
+}
+
+// A library prunes only the template ids it embeds or retired; bad requests throw.
+void case_host_prune_ownership() {
+    Env env;
+    const std::string a = env.source("a.gguf");
+    std::string ka;
+    {
+        PrepareOutcome o = env.prepare(a);
+        CHECK(ready(o));
+        ka = "toy-dac." + o.key32;
+    }
+    fs::remove(a);
+    const host::Library other{{}, {"other-tpl"}};
+    host::PruneRequest scoped = prune_req(env, "scoped");
+    scoped.dead_paths = {a};
+    for (const host::PruneRequest & r : {prune_req(env, "routine"), scoped, prune_req(env, "all")}) {
+        host::PruneRequest later = r;
+        later.now_s = now_s() + 365 * kDay;
+        CHECK(host_doc(host::prune_cache_json(other, later))["deleted"].empty());
+    }
+    CHECK(env.artifacts() == 1);
+    const host::Library retired{{}, {"toy-dac"}};
+    json j = host_doc(host::prune_cache_json(retired, prune_req(env, "all")));
+    CHECK(names_of(j["deleted"]) == std::vector<std::string>{ka});
+    CHECK(env.artifacts() == 0);
+
+    // A cache directory that does not exist: nothing deleted, nothing created.
+    host::PruneRequest none = prune_req(env, "all");
+    none.cache_dir = env.td / "none";
+    j = host_doc(host::prune_cache_json(retired, none));
+    CHECK(j["deleted"].empty() && j["busy"].empty() && !fs::exists(none.cache_dir));
+
+    host::PruneRequest bad = prune_req(env, "sometimes");
+    CHECK(throws_invalid([&] { host::prune_cache_json(retired, bad); }));
+    bad = prune_req(env, "all");
+    bad.cache_dir.clear();
+    CHECK(throws_invalid([&] { host::prune_cache_json(retired, bad); }));
+    bad = prune_req(env, "routine");
+    bad.grace_s = -1;
+    CHECK(throws_invalid([&] { host::prune_cache_json(retired, bad); }));
+    bad = prune_req(env, "scoped");
+    CHECK(throws_invalid([&] { host::prune_cache_json(retired, bad); }));
+    bad.dead_paths = {""};
+    CHECK(throws_invalid([&] { host::prune_cache_json(retired, bad); }));
+}
+
+// A copy of toy template `id` named `as_id`, its template.json edited by `edit`.
+std::shared_ptr<const recipe::Template> toy_copy(const TempDir & td, const std::string & id, const std::string & as_id,
+                                                 const std::string & tag, const std::function<void(json &)> & edit) {
+    const std::string dst = td / ("tpl-" + tag) + "/" + as_id;
+    fs::create_directories(dst);
+    fs::copy(std::string(QVAC_COREML_TOY_TEMPLATES) + "/" + id, dst,
+             fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+    json t = json::parse(read_bytes(dst + "/template.json"));
+    t["id"] = as_id;
+    edit(t);
+    write_bytes(dst + "/template.json", t.dump(2));
+    if (as_id != id) {
+        std::string r = read_bytes(dst + "/recipe.txt");
+        const std::string from = "template " + id + "\n";
+        const size_t at = r.find(from);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) r.replace(at, from.size(), "template " + as_id + "\n");
+        write_bytes(dst + "/recipe.txt", r);
+    }
+    return recipe::Template::from_dir(dst);
+}
+
+void validate_for_all(json & t) {
+    t["memory"]["validated_for"] = json::array({{{"units", "all"}, {"os", "test"}, {"chip", "test"}}});
+}
+
+const char * no_env(const char *) { return nullptr; }
+const char * env_disable(const char * name) {
+    return std::string(name) == "QVAC_TOY_COREML_DISABLE" ? "1" : nullptr;
+}
+std::string g_env_cache_dir;
+const char * env_cache_dir(const char * name) {
+    return std::string(name) == "QVAC_COREML_CACHE_DIR" ? g_env_cache_dir.c_str() : nullptr;
+}
+
+host::Facts toy_facts(Platform p = Platform::macos, int major = 15, int minor = 7) {
+    host::Facts f;
+    f.platform = p;
+    f.os.major = major;
+    f.os.minor = minor;
+    f.os_build = "TEST1";
+    f.cache_fs = [](const std::string &, std::string &) { return true; };
+    f.getenv_fn = &no_env;
+    return f;
+}
+
+host::EligibilityRequest elig(const std::string & cache_dir, const std::string & gguf,
+                              const std::string & family = "qvac-toy") {
+    host::EligibilityRequest r;
+    r.cache_dir = cache_dir;
+    r.env_prefix = "QVAC_TOY";
+    r.family = family;
+    r.gguf_path = gguf;
+    return r;
+}
+
+const json * entry(const json & doc, const std::string & id) {
+    for (const json & t : doc["templates"]) {
+        if (t.value("id", "") == id) return &t;
+    }
+    return nullptr;
+}
+
+// Capabilities and eligibility on the toy templates: a matching and a
+// non-matching GGUF, and each reason engine construction would give.
+void case_host_eligibility_toys() {
+    TempDir td;
+    const std::string toys = QVAC_COREML_TOY_TEMPLATES;
+    const auto multi = recipe::Template::from_dir(toys + "/toy-multi");
+    const auto state = recipe::Template::from_dir(toys + "/toy-state");
+    const auto stateless = recipe::Template::from_dir(toys + "/toy-stateless");  // validated for no units
+    const auto validated = toy_copy(td, "toy-stateless", "toy-stateless", "validated", validate_for_all);
+    const host::Library lib{{multi, state, validated}, {"toy-old"}};
+    const std::string match = td / "stateless.gguf";
+    const std::string mismatch = td / "mismatch.gguf";
+    CHECK(toy_gguf::write(match, "stateless"));
+    CHECK(toy_gguf::write(mismatch, "stateless", 16));
+    const std::string cache = td / "cache";
+
+    // Capabilities: the templates, the floor each needs, the retired ids.
+    json cap = host_doc(host::capabilities_json(lib, toy_facts()));
+    CHECK(cap.value("schema", 0) == 1 && cap.value("coreml_build", false) && cap.value("generation_build", false));
+    CHECK(cap["os"].value("platform", "") == "macos" && cap["os"].value("version", "") == "15.7.0");
+    CHECK(cap["templates"].size() == 3 && names_of(cap["retired_template_ids"]) == std::vector<std::string>{"toy-old"});
+    for (const json & t : cap["templates"]) {
+        CHECK(t.value("family", "") == "qvac-toy" && t.value("min_os", "") == "15.0" && t.value("os_supported", false));
+    }
+    CHECK(cap["templates"][0].value("id", "") == "toy-multi" && cap["templates"][0].value("stage", "") == "multi");
+    cap = host_doc(host::capabilities_json(lib, toy_facts(Platform::macos, 14, 6)));
+    CHECK(!cap["templates"][0].value("os_supported", true));
+
+    // A matching GGUF generates with the validated template; the others do not match it.
+    json j = host_doc(host::eligibility_json(lib, toy_facts(), elig(cache, match)));
+    CHECK_MSG(j.value("generate", false) && j.value("template_id", "") == "toy-stateless", j.dump());
+    CHECK(j.value("state", "?") == "" && j.value("cache_dir", "") == cache && j["templates"].size() == 3);
+    if (const json * e = entry(j, "toy-stateless")) {
+        CHECK(e->value("generate", false) && e->value("stage", "") == "stateless" &&
+              e->value("compute_units", "") == "all");
+    }
+    if (const json * e = entry(j, "toy-multi")) {
+        CHECK(!e->value("generate", true) && e->value("state", "") == "no_template");
+        CHECK(e->value("reason", "").rfind("template does not match the GGUF: ", 0) == 0);
+    }
+    CHECK(!fs::exists(cache));  // never touches the cache
+
+    // A GGUF no toy accepts, and one that cannot be read.
+    j = host_doc(host::eligibility_json(lib, toy_facts(), elig(cache, mismatch)));
+    CHECK(!j.value("generate", true) && j.value("template_id", "?") == "" && j.value("state", "") == "no_template");
+    CHECK_MSG(j.value("reason", "").rfind("template does not match the GGUF: ", 0) == 0, j.dump());
+    j = host_doc(host::eligibility_json(lib, toy_facts(), elig(cache, td / "missing.gguf")));
+    CHECK(!j.value("generate", true) && j.value("reason", "").find("cannot read the GGUF") != std::string::npos);
+
+    // The template as shipped is validated for no units.
+    j = host_doc(host::eligibility_json(host::Library{{stateless}, {}}, toy_facts(), elig(cache, match)));
+    CHECK(!j.value("generate", true) && j.value("state", "") == "unsupported" &&
+          j.value("reason", "") == "unvalidated_units");
+    host::EligibilityRequest cpu = elig(cache, match);
+    cpu.options.compute_units = "cpu_only";
+    j = host_doc(host::eligibility_json(lib, toy_facts(), cpu));
+    CHECK(j.value("reason", "") == "unvalidated_units" && entry(j, "toy-stateless") &&
+          entry(j, "toy-stateless")->value("compute_units", "") == "cpu_only");
+
+    // Policy, OS, platform, cache directory and its volume.
+    auto reason = [&](const host::Facts & f, const host::EligibilityRequest & r) {
+        const json d = host_doc(host::eligibility_json(lib, f, r));
+        CHECK(!d.value("generate", true));
+        return d.value("state", "") + ":" + d.value("reason", "");
+    };
+    CHECK(reason(toy_facts(), elig("", match)) == "unsupported:no_cache_dir");
+    CHECK(reason(toy_facts(Platform::macos, 14, 6), elig(cache, match)) == "unsupported:os");
+    CHECK(reason(toy_facts(Platform::ios, 18, 0), elig(cache, match)) == "unsupported:os");
+    CHECK(reason(toy_facts(Platform::other, 0, 0), elig(cache, match)) == "unsupported:platform");
+    host::EligibilityRequest r = elig(cache, match);
+    r.options.use = Use::off;
+    CHECK(reason(toy_facts(), r) == "disabled:use=off");
+    r = elig(cache, match);
+    r.options.generate = Generate::never;
+    CHECK(reason(toy_facts(), r) == "disabled:generate=never");
+    host::Facts f = toy_facts();
+    f.getenv_fn = &env_disable;
+    CHECK(reason(f, elig(cache, match)) == "disabled:QVAC_TOY_COREML_DISABLE");
+    f = toy_facts();
+    f.cache_fs = [](const std::string &, std::string & why) {
+        why = "cache volume is smbfs (not local)";
+        return false;
+    };
+    CHECK(reason(f, elig(cache, match)) == "unsupported:cache_fs: cache volume is smbfs (not local)");
+
+    // The cache directory: the argument, else the option, else QVAC_COREML_CACHE_DIR.
+    r = elig("", match);
+    r.options.cache_dir = td / "from-option";
+    CHECK(host_doc(host::eligibility_json(lib, toy_facts(), r)).value("cache_dir", "") == td / "from-option");
+    r.cache_dir = cache;
+    CHECK(host_doc(host::eligibility_json(lib, toy_facts(), r)).value("cache_dir", "") == cache);
+    g_env_cache_dir = td / "from-env";
+    f = toy_facts();
+    f.getenv_fn = &env_cache_dir;
+    j = host_doc(host::eligibility_json(lib, f, elig("", match)));
+    CHECK(j.value("generate", false) && j.value("cache_dir", "") == td / "from-env");
+
+    // The volume check, as generation applies it, on a directory not created yet.
+    f = toy_facts();
+    f.cache_fs = nullptr;
+    cache::FsFacts fsf;
+    const bool here = cache::default_fs_probe(td.path, fsf) && cache::fs_supported(fsf);
+    j = host_doc(host::eligibility_json(lib, f, elig(td / "not/yet", match)));
+    CHECK_MSG(j.value("generate", !here) == here, j.dump());
+    CHECK(!fs::exists(td / "not"));
+
+    // Without the GGUF: a stage's only template counts as matched; two
+    // templates in one stage need the GGUF.
+    j = host_doc(host::eligibility_json(lib, toy_facts(), elig(cache, "")));
+    CHECK(j.value("generate", false) && j.value("template_id", "") == "toy-stateless");
+    CHECK(entry(j, "toy-multi") && entry(j, "toy-multi")->value("reason", "") == "unvalidated_units");
+    const auto twin_stage = toy_copy(td, "toy-stateless", "toy-stateless-b", "b", [](json &) {});
+    const host::Library two{{validated, twin_stage}, {}};
+    j = host_doc(host::eligibility_json(two, toy_facts(), elig(cache, "")));
+    CHECK(!j.value("generate", true) && j.value("state", "") == "no_template" &&
+          j.value("reason", "") == "gguf_required");
+    j = host_doc(host::eligibility_json(two, toy_facts(), elig(cache, match)));
+    CHECK(j.value("generate", false) && j.value("template_id", "") == "toy-stateless");
+    CHECK(entry(j, "toy-stateless-b") && entry(j, "toy-stateless-b")->value("reason", "") == "unvalidated_units");
+
+    // The engine's device preference, which use = require overrides.
+    const auto pref = toy_copy(td, "toy-stateless", "toy-stateless", "pref", [](json & t) {
+        validate_for_all(t);
+        t["prefer_ggml_on"] = json::array({"max"});
+    });
+    const host::Library preferring{{pref}, {}};
+    r = elig(cache, match);
+    r.prefers_ggml = [](const std::vector<std::string> & p) { return p == std::vector<std::string>{"max"}; };
+    j = host_doc(host::eligibility_json(preferring, toy_facts(), r));
+    CHECK(!j.value("generate", true) && j.value("state", "") == "unsupported" && j.value("reason", "") == "device");
+    r.options.use = Use::require;
+    CHECK(host_doc(host::eligibility_json(preferring, toy_facts(), r)).value("generate", false));
+
+    // A family with no template here, and bad requests.
+    j = host_doc(host::eligibility_json(lib, toy_facts(), elig(cache, match, "no-such-family")));
+    CHECK(!j.value("generate", true) && j.value("state", "") == "absent" && j.value("reason", "") == "no sidecar");
+    CHECK(j["templates"].empty());
+    CHECK(throws_invalid([&] { host::eligibility_json(lib, toy_facts(), elig(cache, match, "")); }));
+    r = elig(cache, match);
+    r.options.compute_units = "gpu";
+    CHECK(throws_invalid([&] { host::eligibility_json(lib, toy_facts(), r); }));
+
+    CHECK(host::env_prefix_of("parler") == "PARLER" && host::env_prefix_of("moss-sfx.v2") == "MOSS_SFX_V2");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -2141,6 +2485,9 @@ int main(int argc, char ** argv) {
                          {"generated-unsupported-cache-fs", case_generated_unsupported_cache_fs},
                          {"generated-rejected-hit-quarantined", case_generated_rejected_hit_quarantined},
                          {"generated-rejected-quarantine-contention", case_generated_rejected_quarantine_contention},
+                         {"host-prune-modes", case_host_prune_modes},
+                         {"host-prune-ownership", case_host_prune_ownership},
+                         {"host-eligibility-toys", case_host_eligibility_toys},
 #endif
                      },
                      "test-coreml-cache");

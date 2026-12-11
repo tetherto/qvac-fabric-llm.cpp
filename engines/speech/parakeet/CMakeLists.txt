@@ -260,6 +260,7 @@ set(PARAKEET_LIB_SOURCES
     src/parakeet_coreml_path.cpp
     src/coreml/parakeet_coreml_shape.cpp
     src/coreml_exit.cpp
+    src/coreml_cache.cpp
     src/parakeet_engine.cpp
     src/parakeet_nemotron.cpp
     src/parakeet_unified.cpp
@@ -659,6 +660,13 @@ if (PARAKEET_BUILD_TESTS)
         # it has no skip path (any non-zero exit fails).
         set_tests_properties(test-parakeet-coreml-route PROPERTIES
             LABELS "unit;coreml-runtime" TIMEOUT 120)
+    endif()
+
+    # The Core ML host API (parakeet/coreml_cache.h) through the library, with
+    # Core ML on or off.
+    qvac_coreml_add_host_test(test-parakeet-coreml-cache qvac-parakeet test/test_coreml_cache.cpp)
+    if (TARGET test-parakeet-coreml-cache)
+        parakeet_apply_ccache(test-parakeet-coreml-cache)
     endif()
 
     # The Sortformer diarizer template refuses GGUFs whose encoder metadata

@@ -21,7 +21,9 @@ engines share:
   exporter and checks them against it, and `python/golden.py`, the
   generator tripwire;
 - the generation glue engines use (`include/qvac_coreml/generation.h`,
-  below).
+  below);
+- the host API each engine re-exports: capabilities, eligibility and cache
+  prune as JSON (`include/qvac_coreml/host.h`, "Host API" below).
 
 No library is installed: the headers under `include/` are build-interface
 only.
@@ -127,7 +129,7 @@ gets the macOS default).
 
 ## Engine build options
 
-`qvac_coreml_add_to(<engine-lib> NAMESPACE <ns> PREFIX <P> ENABLE <bool> [TEMPLATES <dirs>])`
+`qvac_coreml_add_to(<engine-lib> NAMESPACE <ns> PREFIX <P> ENABLE <bool> [TEMPLATES <dirs>] [RETIRED_TEMPLATES <ids>])`
 in `qvac_coreml.cmake` folds the runtime into an engine library when the
 engine's Core ML option (`TTS_CPP_COREML`, `PARAKEET_COREML`,
 `AUDIOGEN_COREML`) is on. With it come these cache options:
@@ -308,6 +310,133 @@ that compares across placements, and the schedule holds 1.25 times the
 absolute size to it. Each run report prints both, the size before the load,
 and labels that baseline clean, dirty or unknown (no sample before the
 load, in which case the growth is the whole size while loading).
+
+## Host API
+
+An addon (or any host of an engine library) asks the library's Core ML
+runtime three things without making an engine: what the build can generate,
+whether a model would generate its sidecar, and to sweep a cache directory.
+Each engine re-exports them from its own runtime copy:
+
+| Library | Header | Namespace |
+|---|---|---|
+| libtts-cpp | `tts-cpp/coreml_cache.h` | `tts_cpp` |
+| libparakeet | `parakeet/coreml_cache.h` | `parakeet` |
+| libaudiogen-cpp | `audiogen-cpp/coreml_cache.h` | `tts_cpp::acestep` |
+
+```cpp
+std::string coreml_capabilities_json();
+std::string coreml_eligibility_json(const std::string & cache_dir, const CoremlOptions & options,
+                                    const std::string & family, const std::string & gguf_path = {});
+std::string coreml_prune_cache_json(const std::string & cache_dir, const std::string & mode,
+                                    std::optional<int64_t> grace_s = std::nullopt,
+                                    const std::vector<std::string> & dead_paths = {});
+```
+
+audiogen's eligibility takes no `options` (the engine has none yet): it
+resolves the defaults and the family's environment. Each call answers for the
+templates its own library embeds, so a host that links several engines asks
+each one. Each returns one JSON object with `"schema": 1`. In a build without
+Core ML (the engine's Core ML option off, and every non-Apple build) the
+functions do nothing: capabilities report `coreml_build` and
+`generation_build` false, eligibility answers `unsupported` / `build`, and
+prune deletes nothing, without checking the arguments. The runtime half lives
+in `include/qvac_coreml/host.h` and `src/host.cpp`; its overloads that take a
+`Library` and `Facts` are for tests.
+
+**Capabilities.**
+
+```json
+{"schema": 1, "coreml_build": true, "generation_build": true,
+ "os": {"platform": "macos", "version": "15.7.3", "build": "24G419"},
+ "templates": [{"id": "parler-dac", "family": "parler", "stage": "dac",
+                "min_os": "15.0", "os_supported": true}],
+ "retired_template_ids": []}
+```
+
+`generation_build` is the engine's `<P>_COREML_GENERATE`. `templates` lists
+what the library embeds, sorted by id; `min_os` is the macOS a template
+needs: its `template.json` `min_os.macos`, at least 15.0 and at least 15.7
+for a multifunction ANE template, the floors `plan()` applies.
+`os_supported` holds when this device is macOS at or above it.
+`retired_template_ids` are the ids passed as `RETIRED_TEMPLATES` (below).
+`os` is null only in a build without Core ML.
+
+**Eligibility.** Whether a model of `family` (a template's `family`) would
+generate its sidecar, decided as the engine decides at construction: the
+options resolved with the family's environment (`<P>_COREML_*`, then
+`QVAC_COREML_CACHE_DIR`), the build, the OS, the template match against the
+GGUF, the template's validated units, and this device's class where the
+template has a device preference. A non-empty `cache_dir` replaces
+`options.cache_dir`. A sidecar next to the GGUF is the host's to stage, so a
+prebuilt never counts. When `plan()` answers `generate`, the cache
+directory's volume (or its nearest existing ancestor) must be a local apfs or
+hfs volume; otherwise the answer is `unsupported` / `cache_fs: <why>`. It reads
+only the GGUF's header, creates nothing, and does not assess memory (fit does)
+or free space.
+
+```json
+{"schema": 1, "generate": true, "state": "", "reason": "",
+ "template_id": "parler-dac", "cache_dir": "/path/to/cache",
+ "templates": [{"id": "parler-dac", "stage": "dac", "generate": true,
+                "state": "", "reason": "", "compute_units": "all"}]}
+```
+
+`templates` has one entry per template of the family; `state` and `reason`
+are the slot state and reason the engine would report: `disabled` (`use=off`,
+`<P>_COREML_DISABLE`, `generate=never`), `unsupported` (`build`, `platform`,
+`no_cache_dir`, `os`, `device`, `unvalidated_units`, `cache_fs: ...`),
+`absent` (`no sidecar`) or `no_template` (with the match failure); both are
+empty when the template would generate. Without `gguf_path`, a stage with a
+single template counts as matched and a stage with several answers
+`no_template` / `gguf_required`. The top level is the first template that
+would generate, else the first that matched, else the first; `template_id` is
+set only when it generates. A family the library does not embed answers
+`absent` / `no sidecar`. It throws `std::invalid_argument` for an empty family
+and for options the engine rejects (an unknown `compute_units`).
+
+| Engine | Family | Environment prefix |
+|---|---|---|
+| tts | `cosyvoice3` | `COSYVOICE` |
+| tts, audiogen | any other | the family upper-cased, other characters as `_` (`PARLER`, `SUPERTONIC`, ...) |
+| parakeet | `moss-transcribe` | `MOSS` |
+| parakeet | any other | `PARAKEET` |
+
+**Prune.** Sweeps `cache_dir` of this library's entries: artifacts whose
+template id the library embeds or retired, their references (memos) and use
+hints, and leftovers (staging, `$TMPDIR` compile output, failure records,
+quarantine). Other libraries' entries in the same directory are left alone.
+
+| Mode | Deletes |
+|---|---|
+| `routine` | artifacts no live reference holds and unused for `grace_s` (default 30 days), dead references older than that, staging and compile output older than an hour, expired failure records, quarantined artifacts |
+| `scoped` | artifacts every reference of which is dead and under `dead_paths` (the deleted models' files or directories), and the dead references under them |
+| `all` | every artifact, reference, hint and leftover of this library |
+
+An artifact a loaded model holds (its key lock) is skipped and listed in
+`busy`. A cache directory that does not exist is not created.
+
+```json
+{"schema": 1, "generation_build": true, "mode": "routine",
+ "deleted": ["parler-dac.0123456789abcdef0123456789abcdef"], "busy": [],
+ "swept": {"memos": 1, "staging": 0, "tmp": 0, "failed": 0, "quarantine": 0, "hints": 0}}
+```
+
+It throws `std::invalid_argument` for an empty `cache_dir`, an unknown mode,
+a negative `grace_s`, or `scoped` without a path.
+
+**Retired templates.** When an engine stops embedding a template, list its id
+as `qvac_coreml_add_to(... RETIRED_TEMPLATES <ids>)`, so prune still collects
+the artifacts earlier versions generated from it. Configure fails for an id
+the library still embeds or lists twice.
+
+**Tests.** `test-coreml-cache` runs the three calls on the toy templates
+(every prune mode, ownership, retired ids, the eligibility reasons with
+matching and non-matching GGUFs); `test-coreml-host` runs them through the
+embedded toy library with a retired id; each engine's
+`test-<engine>-coreml-cache` checks its public functions, in builds with and
+without Core ML (`qvac_coreml_add_host_test()`); `test-coreml-link` checks
+that each engine's functions answer from its own runtime copy.
 
 ## Building the tests and the tool
 
