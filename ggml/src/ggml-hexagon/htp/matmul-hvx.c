@@ -1496,6 +1496,129 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     }
 }
 
+enum {
+    HVX_MV_ID_NX_TILE_ROWS        = 32,
+    HVX_MV_ID_NX_MAX_COL_TILES    = 16,
+    HVX_MV_ID_NX_MAX_ROUTES       = 8,
+    HVX_MV_ID_NX_MIN_WORKERS      = 4,
+    HVX_MV_ID_NX_NUM_PROJECTIONS  = 2,
+};
+
+static bool hvx_mv_id_nx_can_balance(const struct htp_ops_context * octx, uint32_t n_weights) {
+    if (n_weights != HVX_MV_ID_NX_NUM_PROJECTIONS || octx->n_hvx < HVX_MV_ID_NX_MIN_WORKERS ||
+            octx->ctx->mdev.count > 1) {
+        return false;
+    }
+
+    const struct htp_tensor * w0  = octx->src[0];
+    const struct htp_tensor * w1  = octx->src[1];
+    const struct htp_tensor * ids = octx->src[n_weights + 1];
+    const uint32_t rows = w0->ne[1];
+    if (!w1 || w0->type != HTP_TYPE_IQ2_XXS || w1->type != w0->type || w1->ne[0] != w0->ne[0] ||
+            w1->ne[1] != rows || w1->ne[2] != w0->ne[2] || ids->nb[0] != sizeof(int32_t) ||
+            ids->ne[1] != 1 || ids->ne[0] == 0 || ids->ne[0] > HVX_MV_ID_NX_MAX_ROUTES ||
+            rows < HVX_MV_ID_NX_TILE_ROWS || rows % HVX_MV_ID_NX_TILE_ROWS != 0 ||
+            rows / HVX_MV_ID_NX_TILE_ROWS > HVX_MV_ID_NX_MAX_COL_TILES) {
+        return false;
+    }
+
+    const struct htp_tensor * dst0 = octx->dsts[0];
+    const struct htp_tensor * dst1 = octx->dsts[1];
+    const uint32_t row_bytes = rows * sizeof(float);
+    if (!dst0 || !dst1 || dst0->type != HTP_TYPE_F32 || dst1->type != HTP_TYPE_F32 ||
+            dst0->ne[0] != rows || dst1->ne[0] != rows || dst0->nb[1] != row_bytes || dst1->nb[1] != row_bytes) {
+        return false;
+    }
+
+    const uint64_t separation = MAX(dst0->data, dst1->data) - MIN(dst0->data, dst1->data);
+    return separation >= (uint64_t) row_bytes * ids->ne[0];
+}
+
+static void hvx_mv_id_nx_balanced(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct htp_mm_context * mmctx = (struct htp_mm_context *) data;
+    const struct htp_ops_context * octx = mmctx->octx;
+    const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+    const struct htp_tensor * w0  = octx->src[0];
+    const struct htp_tensor * ids = octx->src[HVX_MV_ID_NX_NUM_PROJECTIONS + 1];
+
+    const uint32_t tile_rows = HVX_MV_ID_NX_TILE_ROWS;
+    const uint32_t col_tiles = w0->ne[1] / tile_rows;
+    const uint32_t total = ids->ne[0] * HVX_MV_ID_NX_NUM_PROJECTIONS * col_tiles;
+    const uint32_t end = fastdiv(total * (ith + 1), &octx->n_hvx_div);
+
+    const uint32_t tile_size = kparams->tile_size;
+    const uint32_t aligned_tile_size = kparams->aligned_tile_size;
+    const uint32_t k_tiles = w0->ne[0] / htp_tensor_get_tile_k(w0->type);
+    const uint32_t weight_stride = tile_size * k_tiles;
+    const uint32_t vtcm_stride = aligned_tile_size * k_tiles;
+
+    struct {
+        dma_addr_t weight;
+        dma_addr_t output;
+    } tiles[HVX_MV_ID_NX_MAX_COL_TILES * HVX_MV_ID_NX_NUM_PROJECTIONS * HVX_MV_ID_NX_MAX_ROUTES / HVX_MV_ID_NX_MIN_WORKERS];
+    uint32_t count = 0;
+
+    const size_t out_bytes = tile_rows * sizeof(float);
+
+    // Split the full list of tiles so each worker can prefetch across expert and projection boundaries.
+    for (uint32_t tile = fastdiv(total * ith, &octx->n_hvx_div); tile < end;) {
+        const uint32_t pair  = tile / col_tiles;
+        const uint32_t route = pair / HVX_MV_ID_NX_NUM_PROJECTIONS;
+        const uint32_t proj  = pair % HVX_MV_ID_NX_NUM_PROJECTIONS;
+        const uint32_t first = tile % col_tiles;
+        const uint32_t batch = MIN(col_tiles - first, end - tile);
+        const uint32_t expert = mmctx->ids_data[route];
+        tile += batch;
+
+        const struct htp_tensor * w = octx->src[proj];
+        const struct htp_tensor * dst = octx->dsts[proj];
+        const dma_addr_t weights = w->data + (dma_addr_t) expert * w->nb[2];
+        const dma_addr_t output  = dst->data + (dma_addr_t) route * dst->nb[1];
+        for (uint32_t ct = first; ct < first + batch; ++ct) {
+            tiles[count].weight = weights + (dma_addr_t) ct * weight_stride;
+            tiles[count].output = output + ct * out_bytes;
+            ++count;
+        }
+    }
+
+    uint8_t * vtcm     = mmctx->vtcm_src0 + mmctx->vtcm_src0_size_per_hvx * ith;
+    uint8_t * vtcm_dst = mmctx->vtcm_dst  + mmctx->vtcm_dst_size_per_hvx  * ith;
+    dma_queue * dma_q = th->dma_q;
+    const uint32_t max_staged = mmctx->vtcm_dst_size_per_hvx / out_bytes;
+    const hvx_tiled_store_row_fn_t store_row = resolve_hvx_tiled_store_row_fn(sizeof(float), false, sizeof(float));
+
+    // The DMA queue is a FIFO: write the staged outputs only when no weight is in flight.
+    for (uint32_t start = 0; start < count; start += max_staged) {
+        const uint32_t stop = MIN(count, start + max_staged);
+        uint32_t next = start;
+        for (; next < MIN(stop, start + kparams->n_prefetch); ++next) {
+            dma_queue_push(dma_q, dma_make_data(vtcm + (next - start) * vtcm_stride, tiles[next].weight),
+                           aligned_tile_size, tile_size, tile_size, k_tiles);
+        }
+
+        for (uint32_t i = start; i < stop; ++i) {
+            const uint8_t * weight = (const uint8_t *) dma_queue_pop(dma_q).dst;
+            htp_trace_event_start(th->trace, HTP_TRACE_EVT_HVX_COMP, i);
+            mmctx->vec_dot_32x1(w0->ne[0], vtcm_dst + (i - start) * out_bytes, weight, mmctx->vtcm_act, tile_rows, NULL, store_row);
+            htp_trace_event_stop(th->trace, HTP_TRACE_EVT_HVX_COMP, i);
+            if (next < stop) {
+                dma_queue_push(dma_q, dma_make_data(weight, tiles[next].weight),
+                               aligned_tile_size, tile_size, tile_size, k_tiles);
+                ++next;
+            }
+        }
+
+        for (uint32_t i = start; i < stop;) {
+            uint32_t n = 1;
+            while (i + n < stop && tiles[i + n].output == tiles[i].output + n * out_bytes) {
+                ++n;
+            }
+            dma_sync_write(dma_q, tiles[i].output, vtcm_dst + (i - start) * out_bytes, n * out_bytes);
+            i += n;
+        }
+    }
+}
+
 static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_mm_context * mmctx = (struct htp_mm_context *) data;
     struct htp_ops_context * octx = mmctx->octx;
@@ -2403,8 +2526,19 @@ int hvx_mm_matmul_id_nx(struct htp_ops_context * octx, const struct htp_mmid_map
     mmctx->cur_m_start          = 0;
     mmctx->cur_m_rows           = act_nrows;
 
+    bool balanced = act_nrows == 1 && map->n_skipped == 0 && kparams->scale_mask == 0 && hvx_mv_id_nx_can_balance(octx, n_weights);
+    if (balanced) {
+        const struct htp_tensor * restrict ids = octx->src[n_weights + 1];
+        for (uint32_t i = 0; i < ids->ne[0]; ++i) {
+            if (map->ids_data[i] >= (int32_t) src0->ne[2]) {
+                return HTP_STATUS_INVAL_PARAMS;
+            }
+        }
+    }
+
     if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type, src0->ne[0]) == 0) {
-        return hvx_mm_matmul_id_nx_impl(octx, mmctx, act_nrows > 1 ? hvx_mm_id_nx_tiled : hvx_mv_id_nx_tiled);
+        work_queue_func_t task = act_nrows > 1 ? hvx_mm_id_nx_tiled : hvx_mv_id_nx_tiled;
+        return hvx_mm_matmul_id_nx_impl(octx, mmctx, balanced ? hvx_mv_id_nx_balanced : task);
     }
     return HTP_STATUS_NO_SUPPORT;
 }
