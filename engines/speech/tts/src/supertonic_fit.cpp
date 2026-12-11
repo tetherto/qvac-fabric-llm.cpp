@@ -6,8 +6,8 @@
 // capability probes, per-tensor storage-type decisions, pre-baked audit
 // tensors and the GPU pre-transpose roster) and the real per-stage graph
 // builders through ggml's size-only APIs (supertonic_fit_measure_* in the
-// stage TUs). Fused GPU/CPU graph paths are modelled; the CPU pointwise
-// multi-cache path is refused rather than understated (see fit.h).
+// stage TUs), on the route each stage dispatches to. A route a measure does
+// not model is refused rather than understated (see fit.h).
 
 #include "tts-cpp/supertonic/fit.h"
 
@@ -140,9 +140,6 @@ FitResult fit_params(const FitOptions & opts) {
     }
 
     // ── Workload → shapes, exactly as Engine::Impl::run_single_chunk ────────
-    // Validated BEFORE the compute-path refusal below: an oversized workload
-    // is invalid on every backend, so it reports workload-too-large even
-    // where the CPU refusal would also apply.
     const det::supertonic_hparams & hp = m.model.hparams;
     const int L_text = opts.text_tokens;
     // The text encoder's one-graph cache holds a persistent L x L rel_band;
@@ -164,20 +161,15 @@ FitResult fit_params(const FitOptions & opts) {
     const int latent_len = (int) latent_u;
     const int T_wav      = latent_len * chunk;
 
-    // Only the fused graph path is modelled: the CPU pointwise vector-estimator
-    // multi-cache set is a documented follow-up. Refusing (Error) beats a
-    // wrong FITS.
-    if (det::model_prefers_cpu_kernels(m.model)) {
-        r.reason = "compute-path-not-supported";
-        return r;
-    }
-
     // ── Stage graph-cache arenas (all resident at once, so they sum) ────────
+    // Each measure prices the caches of the route its stage dispatches to:
+    // the fused graphs, or on the CPU kernels the per-island and per-step
+    // caches with their input scratchpads.
     std::string error;
     uint64_t text_bytes = 0, dur_bytes = 0, ve_bytes = 0;
     uint64_t voc_dev = 0, voc_host = 0;
     // Each measure refuses unmodelled dispatch paths (one-graph / loop graph
-    // disabled by env); distinguish that from a real failure.
+    // disabled by env, scheduler route); distinguish that from a real failure.
     const auto measure_reason = [&error]() {
         return error.find("not modelled") != std::string::npos
                    ? "compute-path-not-supported" : "measurement-failed";
@@ -202,6 +194,7 @@ FitResult fit_params(const FitOptions & opts) {
     // Steady state: the load's persistent host caches plus one synthesis'
     // working set (text ids + embedding, the encoder's host round-trip
     // vectors, one L x L mask staging row, latents + mask + final latent, the
+    // vector estimator's per-step host vectors on the CPU kernels, the
     // waveform and its result copy).  The load transient (gguf full copy +
     // conversion staging next to the freshly allocated weights) often exceeds
     // it; the verdict takes the larger.
@@ -215,6 +208,7 @@ FitResult fit_params(const FitOptions & opts) {
                          sat_mul(sat_mul((uint64_t) latent_len, (uint64_t) hp.latent_channels),
                                  2 * f32));
     synth_host = sat_add(synth_host, sat_mul((uint64_t) latent_len, f32));
+    synth_host = sat_add(synth_host, det::supertonic_fit_vector_host_bytes(m.model, latent_len));
     synth_host = sat_add(synth_host, sat_mul((uint64_t) T_wav, 2 * f32));
     if (hp.cfg_enabled()) {
         // supertonic3's unconditional-pass host staging in the [C, T] loop

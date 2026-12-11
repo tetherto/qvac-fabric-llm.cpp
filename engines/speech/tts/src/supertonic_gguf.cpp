@@ -944,6 +944,24 @@ bool cpu_pointwise_accel_compiled() {
 #endif
 }
 
+size_t supertonic_measure_graph_arena(const supertonic_model & model, ggml_cgraph * gf) {
+    ggml_gallocr_t pricer = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
+    if (!pricer) throw std::runtime_error("ggml_gallocr_new (measure) failed");
+    size_t size = 0;
+    ggml_gallocr_reserve_n_size(pricer, gf, nullptr, nullptr, &size);
+    ggml_gallocr_free(pricer);
+    return size;
+}
+
+static void supertonic_mark_externally_allocated(ggml_context * ctx);
+
+size_t supertonic_measure_ctx_tensors(const supertonic_model & model, ggml_context * ctx) {
+    const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(
+        ctx, ggml_backend_get_default_buffer_type(model.backend));
+    supertonic_mark_externally_allocated(ctx);
+    return size;
+}
+
 void register_supertonic_alive(uint64_t generation_id) {
     std::lock_guard<std::mutex> lk(supertonic_alive_mu());
     supertonic_alive_ids().insert(generation_id);
