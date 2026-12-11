@@ -100,10 +100,18 @@ struct ssru_decoder_weights {
     linear_weights lm_head;
 };
 
+struct attention_kv {
+    ggml_tensor * key;
+    ggml_tensor * value;
+};
+
+std::vector<attention_kv> build_ssru_cross_attention(
+        ggml_context * ctx, const stack_config & config, const ssru_decoder_weights & weights, ggml_tensor * encoder_output);
+
 // Each cell has one column per hypothesis. Null tokens select the zero start embedding.
 ggml_tensor * build_ssru_decoder_step(
         ggml_context * ctx, const stack_config & config, const ssru_decoder_weights & weights,
-        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * encoder_output,
+        ggml_tensor * tokens, ggml_tensor * positions, const std::vector<attention_kv> & cross_attention,
         std::vector<ggml_tensor *> & cells);
 
 // The optional source mask is a contiguous F16 or F32 vector with one entry per source token.

@@ -15,6 +15,7 @@ constexpr uint64_t format_version = 1;
 constexpr uint64_t type_i8 = 0x0101;
 constexpr uint64_t type_f32 = 0x0404;
 constexpr uint64_t type_intgemm8 = 0x4101;
+constexpr uint64_t max_embedding_elements = 64 * 1024 * 1024; // 256 MiB expanded to F32.
 
 struct item_header {
     uint64_t name_size;
@@ -146,6 +147,24 @@ void bergamot_checkpoint::validate_tensor(std::string_view name, const std::vect
         throw std::runtime_error("unexpected Bergamot checkpoint tensor shape or type: " + std::string(name));
     }
     element_count(entry);
+}
+
+bergamot_checkpoint::tied_embedding bergamot_checkpoint::validate_tied_embedding(int64_t width) const {
+    const auto & entry = find("Wemb");
+    const bool quantized = entry.type == type_intgemm8;
+    if ((!quantized && entry.type != type_f32) || entry.shape.size() != 2 || entry.shape[1] != width ||
+            element_count(entry) > max_embedding_elements) {
+        throw std::runtime_error("invalid Bergamot tied embedding");
+    }
+    return { entry.shape[0], quantized };
+}
+
+float bergamot_checkpoint::read_scalar(std::string_view name, bool allow_quantized) {
+    const auto & entry = find(name);
+    if ((entry.type != type_f32 && !(allow_quantized && entry.type == type_intgemm8)) || element_count(entry) != 1) {
+        throw std::runtime_error("invalid Bergamot scalar shape or type: " + std::string(name));
+    }
+    return read_tensor(name).values.front();
 }
 
 float bergamot_checkpoint::read_weight_multiplier(std::string_view name) {

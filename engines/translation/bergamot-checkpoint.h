@@ -19,11 +19,18 @@ public:
         float weight_multiplier = 0.0f;
     };
 
+    struct tied_embedding {
+        int64_t vocab;
+        bool quantized;
+    };
+
     explicit bergamot_checkpoint(const std::filesystem::path & path);
 
     std::string read_config();
 
     void validate_tensor(std::string_view name, const std::vector<int64_t> & shape, bool quantized) const;
+    tied_embedding validate_tied_embedding(int64_t width) const;
+    float read_scalar(std::string_view name, bool allow_quantized);
 
     // Intgemm projection matrices are stored transposed. The values retain that layout.
     tensor read_tensor(std::string_view name, bool dequantize = true);
