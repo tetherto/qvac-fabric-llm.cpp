@@ -4143,7 +4143,31 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, n_seqs, H, 1, 32*nsg_v, 1, 1);
     }
 
-    if (use_deferred) {
+    // the seqs longer than the verify kernel takes (prompts) on kernel_gated_delta_net_deferred_scan: the prompt scan with
+    // the state in registers and the deferred commit (replay, new base at t_base, record of the last K tokens), where the
+    // deferred kernel's simdgroups each walk all the tokens for 4-8 rows. M5 Ultra, Qwen4-35B-A3B's gdn layers in the
+    // server's 2048-token prompt ubatches with DFlash2: 1297 -> 764 us a call (the prompt scan without speculation: 746),
+    // server prefill of 9k/33k-token prompts 5175/5198 -> 5396/5429 t/s. GGML_METAL_GDN_DEFERRED_SCAN=0 keeps the
+    // deferred kernel
+    static const bool dscan_env = getenv("GGML_METAL_GDN_DEFERRED_SCAN") == nullptr || atoi(getenv("GGML_METAL_GDN_DEFERRED_SCAN")) != 0;
+
+    const bool use_dscan = use_deferred && dscan_env && S_v == 128 && G == 1 && n_norm == 0 && !gdn_tree_q;
+
+    if (use_dscan) {
+        args.skip_ntok = use_verify ? (int32_t) nt_max : 0;
+
+        auto pipeline_s = ggml_metal_library_get_pipeline_gated_delta_net_deferred_scan(lib, op);
+
+        // keys and queries of 16 tokens, values of 16 rows, exp(g), g and beta
+        encode(pipeline_s, args, (2*16*128 + 16*16 + 3*16)*sizeof(float));
+
+        const int64_t n_rg = 128/16;
+        if (ragged) {
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_seqs, n_rg, H, 128, 1, 1);
+        } else {
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_rg, H, n_seqs, 128, 1, 1);
+        }
+    } else if (use_deferred) {
         // the seqs the verify kernel leaves (writing other seqs' rows, the two may run at once)
         args.skip_ntok = use_verify ? (int32_t) nt_max : 0;
 
