@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "ggml-cpp.h"
 #include "ggml-hexagon.h"
+#include "ggml-impl.h"
 #include "ggml.h"
 
 #include <algorithm>
@@ -161,6 +162,141 @@ void check_gpu(ggml_backend_t cpu) {
     check(gpu != nullptr, "GPU workspace test has no GPU backend");
     check_execution(gpu, cpu);
     ggml_backend_free(gpu);
+}
+
+void check_copy_prefix_cpu() {
+    constexpr int capacity = 8;
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 3 + ggml_graph_overhead_custom(capacity, false),
+                                  nullptr, true}));
+    check(cpu && ctx, "copy prefix CPU fixture initialization failed");
+    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+    auto * first = ggml_scale(ctx.get(), input, 2.0f);
+    auto * prefix = ggml_scale(ctx.get(), first, 3.0f);
+    auto * graph = ggml_new_graph_custom(ctx.get(), capacity, false);
+    ggml_build_forward_expand(graph, prefix);
+    ggml_backend_t backends[] = {cpu.get()};
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 1, capacity, false, false));
+    ggml_backend_sched_set_copy_callback(sched.get(), [](ggml_backend_t, const ggml_tensor *, ggml_tensor *,
+                                                        ggml_cgraph *, void *) { return false; }, nullptr);
+
+    size_t bytes[1];
+    check(ggml_backend_sched_reserve_size(sched.get(), graph, bytes), "control CPU graph reservation failed");
+    check(ggml_backend_sched_get_n_splits(sched.get()) == 1, "CPU control must use one split");
+    prefix->flags |= GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX;
+    check(ggml_backend_sched_reserve_size(sched.get(), graph, bytes), "flagged CPU graph reservation failed");
+    check(ggml_backend_sched_get_n_splits(sched.get()) == 2, "copy prefix must start a new split on the same backend");
+    std::puts("Scheduler copy prefix split on CPU: PASS");
+}
+
+int check_copy_prefix_device() {
+    constexpr int capacity = 8;
+    constexpr int width = 32;
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 5, nullptr, true}));
+    check(cpu && ctx, "copy prefix device probe initialization failed");
+    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, 1);
+    auto * weights = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, width);
+    auto * first = ggml_scale(ctx.get(), input, 2.0f);
+    auto * prefix = ggml_scale_inplace(ctx.get(), first, 3.0f);
+    auto * product = ggml_mul_mat(ctx.get(), weights, prefix);
+    const auto cpu_buft = ggml_backend_get_default_buffer_type(cpu.get());
+    ggml_backend_ptr device;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || ggml_backend_dev_supports_buft(dev, cpu_buft) ||
+                !ggml_backend_dev_supports_op(dev, first) || !ggml_backend_dev_supports_op(dev, prefix) ||
+                !ggml_backend_dev_supports_op(dev, product)) {
+            continue;
+        }
+        device.reset(ggml_backend_dev_init(dev, nullptr));
+        if (device) {
+            break;
+        }
+    }
+    if (!device) {
+        std::puts("No device supports the copy prefix fixture with a host weight copy");
+        return 77;
+    }
+
+    struct callback_state {
+        ggml_tensor * weights;
+        ggml_tensor * prefix;
+        ggml_tensor * product;
+        int calls = 0;
+    };
+    auto run = [&](bool split_prefix) {
+        ggml_context_ptr host_ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+        ggml_context_ptr graph_ctx(ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead_custom(capacity, false),
+                                            nullptr, true}));
+        check(host_ctx && graph_ctx, "copy prefix contexts failed to allocate");
+        auto * host_weights = ggml_new_tensor_2d(host_ctx.get(), GGML_TYPE_F32, width, width);
+        auto * activation = ggml_new_tensor_2d(graph_ctx.get(), GGML_TYPE_F32, width, 1);
+        ggml_set_input(activation);
+        auto * scaled = ggml_scale(graph_ctx.get(), activation, 2.0f);
+        // An in-place prefix makes an accidental second execution visible in the output.
+        auto * scaled_again = ggml_scale_inplace(graph_ctx.get(), scaled, 3.0f);
+        auto * output = ggml_mul_mat(graph_ctx.get(), host_weights, scaled_again);
+        ggml_set_output(output);
+        auto * graph = ggml_new_graph_custom(graph_ctx.get(), capacity, false);
+        ggml_build_forward_expand(graph, output);
+
+        ggml_backend_buffer_ptr host_buffer(ggml_backend_alloc_ctx_tensors(host_ctx.get(), cpu.get()));
+        check(host_buffer != nullptr, "copy prefix host buffer allocation failed");
+        ggml_backend_buffer_set_usage(host_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::array<float, width * width> identity{};
+        for (int i = 0; i < width; ++i) {
+            identity[i * width + i] = 1.0f;
+        }
+        ggml_backend_tensor_set(host_weights, identity.data(), 0, ggml_nbytes(host_weights));
+
+        callback_state state{host_weights, scaled_again, output};
+        ggml_backend_t backends[] = {device.get(), cpu.get()};
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, capacity, false, false));
+        if (split_prefix) {
+            scaled_again->flags |= GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX;
+            output->flags |= GGML_TENSOR_FLAG_DEFER_WEIGHT_COPY;
+            ggml_backend_sched_set_copy_callback(sched.get(), [](ggml_backend_t backend, const ggml_tensor * src,
+                                                                ggml_tensor * dst, ggml_cgraph * graph, void * data) {
+                auto & state = *static_cast<callback_state *>(data);
+                check(src == state.weights && dst == state.product->src[0], "callback received the wrong weight copy");
+                const int n_nodes = ggml_graph_n_nodes(graph);
+                check(n_nodes == 2 && ggml_graph_node(graph, 0) == state.prefix && ggml_graph_node(graph, 1) == state.product,
+                      "copy callback missed the split prefix or the deferred product");
+                auto prefix = ggml_graph_view(graph, 0, 1);
+                check(ggml_backend_graph_compute(backend, &prefix) == GGML_STATUS_SUCCESS, "copy prefix compute failed");
+                ggml_backend_tensor_copy(src, dst);
+                *graph = ggml_graph_view(graph, 1, n_nodes);
+                ++state.calls;
+                return true;
+            }, &state);
+        }
+        for (auto * node : {scaled, scaled_again, output}) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, device.get());
+        }
+        check(ggml_backend_sched_alloc_graph(sched.get(), graph), "copy prefix device graph allocation failed");
+        check(ggml_backend_sched_get_n_splits(sched.get()) == 2, "copy prefix fixture must use two device splits");
+
+        std::array<std::array<float, width>, 2> results;
+        for (size_t step = 0; step < results.size(); ++step) {
+            std::array<float, width> values;
+            for (size_t i = 0; i < values.size(); ++i) {
+                values[i] = float(i + step + 1) / 32.0f;
+            }
+            ggml_backend_tensor_set(activation, values.data(), 0, ggml_nbytes(activation));
+            check(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS, "copy prefix device compute failed");
+            ggml_backend_tensor_get(output, results[step].data(), 0, ggml_nbytes(output));
+            for (size_t i = 0; i < values.size(); ++i) {
+                check(results[step][i] == values[i] * 6.0f, "copy prefix result differs from reference");
+            }
+        }
+        check(state.calls == (split_prefix ? 2 : 0), "copy prefix callback count changed on repeated compute");
+        return results;
+    };
+    const auto control = run(false);
+    check(run(true) == control, "copy prefix hand-off changed the output");
+    std::printf("Scheduler copy prefix and suffix on %s: PASS\n", ggml_backend_name(device.get()));
+    return 0;
 }
 
 void check_repack_matmul(ggml_backend_t backend, ggml_tensor * weights,
@@ -708,6 +844,13 @@ void check_repack(const char * name) {
 
 int main(int argc, char ** argv) try {
     ggml_backend_load_all();
+    if (argc == 2 && std::strcmp(argv[1], "--copy-prefix-cpu") == 0) {
+        check_copy_prefix_cpu();
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--copy-prefix-device") == 0) {
+        return check_copy_prefix_device();
+    }
     if (argc == 3 && std::strcmp(argv[1], "--repack") == 0) {
         check_repack(argv[2]);
         return 0;

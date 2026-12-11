@@ -371,7 +371,8 @@ extern "C" {
     // the callback is called after all non-weight inputs of the split have been copied
     // `src` is the tensor in the previous split
     // `dst` is the copy of `src` in the split
-    // `graph` is the compute graph of the split
+    // `graph` is the compute graph of the split. The callback can replace its
+    // local view with a suffix after successfully submitting the marked copy prefix.
     typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
 
     // Callback when the buffers reserved for a graph are not sufficient and have to be reserved again
