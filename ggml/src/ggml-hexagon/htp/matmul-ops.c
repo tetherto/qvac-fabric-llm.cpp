@@ -1511,7 +1511,7 @@ static bool hvx_mv_id_nx_can_balance(const struct htp_ops_context * octx, uint32
     }
 
     const uint64_t separation = MAX(dst0->data, dst1->data) - MIN(dst0->data, dst1->data);
-    return separation >= row_bytes * ids->ne[0];
+    return separation >= (uint64_t) row_bytes * ids->ne[0];
 }
 
 static void hvx_mv_id_nx_balanced(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -1552,7 +1552,7 @@ static void hvx_mv_id_nx_balanced(const htp_thread_t * th, unsigned int nth, uns
         const struct htp_tensor * w = octx->src[proj];
         const struct htp_tensor * dst = octx->dsts[proj];
         const dma_addr_t weights = w->data + (size_t) expert * w->nb[2];
-        float * output = (float *) (dst->data + route * dst->nb[1]);
+        float * output = (float *) (dst->data + (uint64_t) route * dst->nb[1]);
         for (uint32_t ct = first; ct < first + batch; ++ct) {
             tiles[count].weight = weights + ct * weight_stride;
             tiles[count].output = output + ct * tile_rows;
