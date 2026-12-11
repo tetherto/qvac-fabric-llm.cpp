@@ -1,6 +1,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-hexagon.h"
 #include "ggml.h"
 
 #include <algorithm>
@@ -345,6 +346,79 @@ void check_computed_float_repack(ggml_backend_t backend, int & checks) {
     std::puts("computed F32 graph and uploads: 3 PASS");
 }
 
+void check_expert_slice_update(ggml_backend_t backend, ggml_type type, const std::vector<uint8_t> & a,
+                               const std::vector<uint8_t> & b, int & checks) {
+    auto * ctx = ggml_init({ggml_tensor_overhead() * 4 + ggml_graph_overhead(), nullptr, true});
+    check(ctx != nullptr, "expert slice context allocation failed");
+    auto * weights = ggml_new_tensor_3d(ctx, type, 256, 32, 4);
+    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 1);
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 1);
+    auto * output = ggml_mul_mat_id(ctx, weights, input, ids);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    check(buffer != nullptr, "expert slice buffer allocation failed");
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<uint8_t> expected;
+    expected.reserve(ggml_nbytes(weights));
+    for (int expert = 0; expert < 4; ++expert) {
+        expected.insert(expected.end(), a.begin(), a.end());
+    }
+    check(expected.size() == ggml_nbytes(weights), "expert slice fixture size mismatch");
+    const std::vector<float> activations(256, 0.125f);
+    const int32_t routes[] = {1, 3};
+    ggml_backend_tensor_set(weights, expected.data(), 0, expected.size());
+    ggml_backend_tensor_set(input, activations.data(), 0, ggml_nbytes(input));
+    ggml_backend_tensor_set(ids, routes, 0, sizeof(routes));
+    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "initial expert matmul failed");
+    std::vector<float> before(ggml_nelements(output)), after(before.size());
+    ggml_backend_tensor_get(output, before.data(), 0, ggml_nbytes(output));
+
+    std::vector<uint8_t> update(b);
+    update.insert(update.end(), b.begin(), b.end());
+    const size_t offset = weights->nb[2];
+    ggml_backend_tensor_set(weights, update.data(), offset, update.size());
+    std::copy(update.begin(), update.end(), expected.begin() + offset);
+    std::vector<uint8_t> actual(expected.size());
+    ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
+    check(actual == expected, "an expert slice update changed canonical bytes");
+    ++checks;
+
+    check(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "updated expert matmul failed");
+    ggml_backend_tensor_get(output, after.data(), 0, ggml_nbytes(output));
+    check(!std::equal(before.begin(), before.begin() + output->ne[0], after.begin()) &&
+           std::equal(before.begin() + output->ne[0], before.end(), after.begin() + output->ne[0]),
+          "an expert slice update affected the wrong matmul output");
+    ++checks;
+    std::printf("%s expert slice update: 2 PASS\n", ggml_type_name(type));
+
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto upload_experts = reg ? reinterpret_cast<ggml_backend_hexagon_upload_experts_v1_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_upload_experts_v1")) : nullptr;
+    if (upload_experts) {
+        const ggml_backend_hexagon_expert_upload_v1 updates[] = {
+            {weights, a.data(), offset, a.size()},
+            {weights, b.data(), 3 * offset, b.size()},
+        };
+        const ggml_backend_hexagon_expert_upload_v1 overlapping[] = {updates[0], updates[0]};
+        check(!upload_experts(backend, overlapping, 2), "overlapping expert uploads were accepted");
+        ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
+        check(actual == expected, "a rejected expert upload changed the tensor");
+        ++checks;
+
+        check(upload_experts(backend, updates, 2), "parallel expert upload failed");
+        std::copy(a.begin(), a.end(), expected.begin() + offset);
+        std::copy(b.begin(), b.end(), expected.begin() + 3 * offset);
+        ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
+        check(actual == expected, "parallel expert uploads changed the canonical bytes");
+        ++checks;
+        std::puts("parallel expert upload: 2 PASS");
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+}
+
 void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
     auto * ctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
     check(ctx != nullptr, "REPACK context allocation failed");
@@ -380,6 +454,9 @@ void check_repack_type(ggml_backend_t backend, ggml_type type, int & checks) {
     }
     check(ggml_quantize_chunk(type, values.data(), b.data(), 0, 32, 256, imatrix) == bytes, "REPACK quantization failed");
     check_runtime_repack(backend, type, a, b, checks);
+    if (type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS) {
+        check_expert_slice_update(backend, type, a, b, checks);
+    }
     auto verify = [&](ggml_tensor * tensor, const char * name, bool compute = false) {
         ggml_backend_tensor_get(tensor, actual.data(), 0, bytes);
         const bool passed = actual == expected;
