@@ -3331,11 +3331,12 @@ static bool ggml_backend_hexagon_upload_experts_v1(
             sess->flush_sync();
             #pragma omp parallel num_threads(n_threads)
             {
-                #pragma omp for schedule(static)
+                // Keep the same slices on each worker so it can pack as soon as its hints are sent.
+                #pragma omp for schedule(static) nowait
                 for (size_t i = 0; i < count; ++i) {
                     advise(uploads[i]);
                 }
-                #pragma omp for schedule(dynamic, 1)
+                #pragma omp for schedule(static)
                 for (size_t i = 0; i < count; ++i) {
                     const auto & upload = uploads[i];
                     ggml_hexagon_set_tiled(upload.tensor, upload.data, upload.offset, upload.size);
