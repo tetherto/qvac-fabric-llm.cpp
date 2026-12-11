@@ -25282,8 +25282,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_pre_mm(t, 64, 4, 8, true));
     }
 
-    // q8_0 projections of 2048 or more rows at 16-64 tokens (Metal: kernel_mul_mm_mpp on the matrix units), a partial row tile,
-    // token counts that are not a multiple of 16, and the edges of the range
+    // q8_0 projections of 2048 or more rows at 16-64 tokens (Metal: the skinny tile from 9 tokens, kernel_mul_mm_mpp with
+    // GGML_METAL_SK_DENSE=0), a partial row tile, token counts that are not a multiple of 16, and the edges of the range
     for (int64_t n : {15, 16, 17, 31, 32, 33, 48, 64, 65}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
     }
@@ -25299,6 +25299,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4096, n, 4096, mode));
         }
         test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 4098, n, 2048));
+    }
+    // the skinny tile's large q8_0 projections (Metal): from 9 tokens (from 5 at 4096 rows or more), and K slices where 64
+    // row tiles or fewer ([2048 x 2048], [6144 -> 2048]; 2000 rows: a partial row tile in 4 slices)
+    for (int64_t n : {5, 8, 9, 12, 24, 40}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {5, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {9, 16, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 6144, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2000, n, 4096, {1, 1}, {1, 1}));
     }
 
     // qwen4exp's shared expert: SWIGLU of the merged gate/up rows into the q8_0 down projection, 1 to 64 tokens

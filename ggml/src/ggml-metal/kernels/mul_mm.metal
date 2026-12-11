@@ -2092,7 +2092,8 @@ struct mm_sk_q8_0 {
 
 constant short FC_mul_mm_sk_ns    [[function_constant(FC_MUL_MM_SK + 0)]]; // K slices (the grid's y)
 
-template<typename W, short F>
+// NSG simdgroups (MM_SK_NSG, or 4 for the large q8_0 projections at some shapes, see ggml_metal_op_mul_mat_sk)
+template<typename W, short F, short NSG = MM_SK_NSG>
 kernel void kernel_mul_mm_sk(
         constant ggml_metal_kargs_mul_mm_sk & args,
         device const char * src0,
@@ -2153,7 +2154,7 @@ kernel void kernel_mul_mm_sk(
         }
     }
 
-    for (int g = gb + sgitg; g < ge; g += MM_SK_NSG) {
+    for (int g = gb + sgitg; g < ge; g += NSG) {
         FOR_UNROLL (short j = 0; j < 4; ++j) {
             half4 lo;
             half4 hi;
@@ -2186,10 +2187,10 @@ kernel void kernel_mul_mm_sk(
 
     // the simdgroups' sums of a fragment, red[sg][16 tokens][32 rows], added up by all threads, two outputs each (8
     // simdgroups). With K slices they go to the partial sums of the slice, [row tile][slice][token][32 rows]
-    constexpr short NO = 16*32/(32*MM_SK_NSG);
+    constexpr short NO = 16*32/(32*NSG);
 
     threadgroup float * red     = (threadgroup float *) shmem;
-    threadgroup uint  * arrival = (threadgroup uint  *) (red + MM_SK_NSG*16*32);
+    threadgroup uint  * arrival = (threadgroup uint  *) (red + NSG*16*32);
 
     device coherent(device) float * pp = (device coherent(device) float *) part + (uint64_t) tgpig.x*FC_mul_mm_sk_ns*nt*32;
 
@@ -2205,13 +2206,13 @@ kernel void kernel_mul_mm_sk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         FOR_UNROLL (short o = 0; o < NO; ++o) {
-            const short i   = tiitg + o*32*MM_SK_NSG;
+            const short i   = tiitg + o*32*NSG;
             const short t   = i/32;
             const short c   = i%32;
             const int   tok = 16*f + t;
 
             float sum = 0.0f;
-            FOR_UNROLL (short sg = 0; sg < MM_SK_NSG; ++sg) {
+            FOR_UNROLL (short sg = 0; sg < NSG; ++sg) {
                 sum += red[(sg*16 + t)*32 + c];
             }
 
@@ -2250,7 +2251,7 @@ kernel void kernel_mul_mm_sk(
 
     device coherent(device) float4 * pp4 = (device coherent(device) float4 *) pp;
 
-    for (int q = tiitg; q < nt*8; q += 32*MM_SK_NSG) {
+    for (int q = tiitg; q < nt*8; q += 32*NSG) {
         float4 v[16];
         FOR_UNROLL (short sl = 0; sl < 16; ++sl) {
             if (sl < FC_mul_mm_sk_ns) {
@@ -2293,6 +2294,10 @@ template [[host_name("kernel_mul_mm_sk_q8_0_f1")]] kernel mul_mm_sk_t kernel_mul
 template [[host_name("kernel_mul_mm_sk_q8_0_f2")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 2>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f3")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 3>;
 template [[host_name("kernel_mul_mm_sk_q8_0_f4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f1_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 1, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f2_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 2, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f3_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 3, 4>;
+template [[host_name("kernel_mul_mm_sk_q8_0_f4_g4")]] kernel mul_mm_sk_t kernel_mul_mm_sk<mm_sk_q8_0, 4, 4>;
 
 // the tail of a hyper-connection mixer of 4 streams on the matrix units (ggml_metal_op_hc_pre_mm_encode): the SCALE output,
 // silu of its first 256 rows, the up projection [256 -> 4*n_embd] and the gated mean of the streams. A threadgroup computes
