@@ -440,6 +440,11 @@ extern "C" {
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
+    // Plan a graph anew when it needs much less memory than the plan in effect, by default the plan of the largest graph
+    // that fits: for a scheduler of mostly large graphs, e.g. one that runs only prompt ubatches. Off while reallocations
+    // are checked (GGML_SCHED_NO_REALLOC, GGML_SCHED_DEBUG_REALLOC)
+    GGML_API void                 ggml_backend_sched_set_replan_shrink(ggml_backend_sched_t sched, bool enabled);
+
     // Enable async weight prefetching to overlap CPU->GPU transfers with compute
     GGML_API void                 ggml_backend_sched_set_prefetch_weights(ggml_backend_sched_t sched, bool enabled);
     GGML_API void                 ggml_backend_sched_set_prefetch_weights_active(ggml_backend_sched_t sched, bool active);
