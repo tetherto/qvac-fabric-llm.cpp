@@ -5430,6 +5430,19 @@ static int ggml_metal_sk_env(const char * name, int def) {
     return v ? atoi(v) : def;
 }
 
+// the large q8_0 projections (more src0 rows than GGML_METAL_SK_MAXN), which the skinny tile also runs (see
+// ggml_metal_op_mul_mat_use_sk for the token counts): it reads each weight once for all tokens and gets ~1.3-1.6x the work
+// of kernel_mul_mm_mpp out of the matrix units (M5 Ultra, weights streamed: [2048 -> 12288] 16/32/64 tokens
+// 41.7/55.3/93.4 -> 32.4/41.6/72.2 us, [4096 -> 2048] 32/64 tokens with 2 K slices 27.1/36.9 -> 17.5/26.9; in
+// Qwen4-35B-A3B's 32-row DFlash2 verify the target graph 21.84 -> 20.90 ms, the draft 2.34 -> 1.95). GGML_METAL_SK_DENSE=0
+// turns it off
+static bool ggml_metal_op_mul_mat_sk_dense(const ggml_tensor * op) {
+    static const int  maxn  = ggml_metal_sk_env("GGML_METAL_SK_MAXN", 1024);
+    static const bool dense = ggml_metal_sk_env("GGML_METAL_SK_DENSE", 1) != 0;
+
+    return dense && op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[1] > maxn;
+}
+
 // the shape check, without the token count (the allocation reserves the partial sums for any of them)
 static bool ggml_metal_op_mul_mat_sk_shape(const ggml_tensor * op) {
     static const int  maxn    = ggml_metal_sk_env("GGML_METAL_SK_MAXN", 1024);
@@ -5444,23 +5457,25 @@ static bool ggml_metal_op_mul_mat_sk_shape(const ggml_tensor * op) {
     const ggml_tensor * src1 = op->src[1];
 
     return enabled && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_Q8_0) && !ggml_metal_tensor_is_r32(src0) &&
-        src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && src0->ne[1] <= maxn &&
+        src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && (src0->ne[1] <= maxn || ggml_metal_op_mul_mat_sk_dense(op)) &&
         src0->ne[0] % 32 == 0 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 8 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && op->nb[0] == sizeof(float) &&
         ggml_get_op_params_i32(op, 1) != GGML_HINT_SRC0_IS_HADAMARD;
 }
 
-// K slices: doubled while the row tiles make fewer than 64 threadgroups and a slice keeps 512 K values for each of two
-// halves (Splash's matrix law), at most 8
+// K slices: doubled while the row tiles make fewer than 64 threadgroups (128 for the large q8_0 projections: [4096 ->
+// 2048] and [6144 -> 2048] at 32 tokens 20.1 -> 17.5 and 29.9 -> 23.3 us with 2) and a slice keeps 512 K values for each of
+// two halves (Splash's matrix law), at most 8
 static int ggml_metal_op_mul_mat_sk_nsplit(const ggml_tensor * op) {
     static const int force = ggml_metal_sk_env("GGML_METAL_SK_NS", 0);
 
     const int64_t tiles = (op->src[0]->ne[1] + 31)/32;
     const int64_t ne00  = op->src[0]->ne[0];
+    const int64_t tgs   = ggml_metal_op_mul_mat_sk_dense(op) ? 128 : 64;
 
     int ns = 1;
-    while (ns < 8 && tiles*ns < 64 && ne00/(2*ns) >= 512) {
+    while (ns < 8 && tiles*ns < tgs && ne00/(2*ns) >= 512) {
         ns *= 2;
     }
     if (force > 0) {
@@ -5524,11 +5539,18 @@ size_t ggml_metal_op_mul_mat_extra_f16(const ggml_tensor * op, bool has_tensor) 
 // 260] bf16 16/32/64 tokens 13.5/22.8/28.0 -> 8.3/11.1/18.5; at 4-8 tokens the split few-row MMA of the mixer is as fast);
 // K = 2048 only past the bf16 few-row MMA kernels' 48 rows ([2048 -> 64] 32/64 tokens 5.7/17.0 -> 6.1/8.8, q8_0 keeps its own)
 static bool ggml_metal_op_mul_mat_use_sk(const ggml_metal_device_props * props, const ggml_tensor * op) {
-    static const int mint = ggml_metal_sk_env("GGML_METAL_SK_MINT", 9);
+    static const int mint  = ggml_metal_sk_env("GGML_METAL_SK_MINT", 9);
+
+    // the large q8_0 projections from GGML_METAL_SK_DENSE_MINT tokens (9), those of 4096 rows or more from
+    // GGML_METAL_SK_DENSE_MINT_WIDE (5): at 8 tokens [2048 -> 12288] 35.2 -> 33.4 us, [2048 -> 8192] 25.4 -> 23.8, the LM
+    // head 567 -> 550, but [4096 -> 2048] 15.3 -> 16.6, which stays on the small-batch mat-vec kernels
+    static const int dmint  = ggml_metal_sk_env("GGML_METAL_SK_DENSE_MINT", 9);
+    static const int dmintw = ggml_metal_sk_env("GGML_METAL_SK_DENSE_MINT_WIDE", 5);
 
     const int64_t n = op->src[1]->ne[1];
 
-    const bool ok_n = op->src[0]->ne[0] >= 4096 ? n >= mint : op->src[0]->type == GGML_TYPE_BF16 && n > 48;
+    const bool ok_n = ggml_metal_op_mul_mat_sk_dense(op) ? n >= dmint || (n >= dmintw && op->src[0]->ne[1] >= 4096) :
+        op->src[0]->ne[0] >= 4096 ? n >= mint : op->src[0]->type == GGML_TYPE_BF16 && n > 48;
 
     // the kernel reads src1 in float4 loads
     return props->has_tensor_mmid && ok_n && n <= 64 && ggml_metal_op_mul_mat_sk_shape(op) && (uintptr_t) op->src[1]->data % 16 == 0;
@@ -5552,11 +5574,20 @@ static int ggml_metal_op_mul_mat_sk(ggml_metal_op_t ctx, int idx) {
     }
 
     const int nf  = (ne11 + 15)/16;
-    const int nsg = 8; // MM_SK_NSG
+
+    // simdgroups: 8 (MM_SK_NSG); 4 for the large q8_0 projections from 49 tokens (Qwen4-35B-A3B DFlash2 verify steps of 64
+    // rows 35.83 -> 35.40 ms) and for those of 12288 rows or more (at 32 tokens [2048 -> 12288] 46.4 -> 44.8 us, the LM head
+    // 723 -> 704; the narrower ones lose: [2048 -> 8192] 29.4 -> 30.5, 2 K slices of [4096 -> 2048] 23.0 -> 30.8).
+    // GGML_METAL_SK_DENSE_NSG = 4 or 8 forces it
+    static const int dense_nsg = ggml_metal_sk_env("GGML_METAL_SK_DENSE_NSG", 0);
+    int nsg = 8;
+    if (ggml_metal_op_mul_mat_sk_dense(op)) {
+        nsg = dense_nsg == 4 || dense_nsg == 8 ? dense_nsg : nf >= 4 || ne01 >= 12288 ? 4 : 8;
+    }
 
     char base[128];
     char name[160];
-    snprintf(base, sizeof(base), "kernel_mul_mm_sk_%s_f%d", ggml_type_name(src0->type), nf);
+    snprintf(base, sizeof(base), "kernel_mul_mm_sk_%s_f%d%s", ggml_type_name(src0->type), nf, nsg == 4 ? "_g4" : "");
     snprintf(name, sizeof(name), "%s_ns%d", base, ns);
 
     ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
