@@ -194,8 +194,16 @@ the engine does not generate it there unless `coreml.use = require`. Prebuilt
 Supertonic vocoder sidecars now load in the background too. See
 [Supertonic generated vocoder sidecar](docs/supertonic.md#generated-vocoder-sidecar).
 
+Pocket TTS's FlowLM step and Mimi decoder sidecars are generated the same way
+from `flow-lm.gguf` and `mimi.gguf` (templates `pocket-step-c1024` and
+`pocket-mimi`): with a cache directory and no prebuilt sidecar, each stage
+runs on ggml until its sidecar is ready, and each chunk takes its backends at
+its start. The step stays on `cpu_and_gpu` (an explicit `cpu_and_ane` is
+refused when options are resolved) and the decoder on `cpu_and_ane`. See
+[Pocket TTS generated sidecars](docs/pocket-tts.md#generated-sidecars-and-background-loading).
+
 CosyVoice3 HiFT sidecars use FP32 for waveform parity. With enabled Chatterbox,
-Pocket TTS, CosyVoice3 or prebuilt Parler-TTS sidecars present, `fit_params` returns `Error` with
+CosyVoice3 or prebuilt Parler-TTS or Pocket TTS sidecars present, `fit_params` returns `Error` with
 `coreml-memory-estimate-unavailable`; it cannot project Core ML resident memory.
 A generated Parler-TTS DAC is projected: fit adds its template's Core ML memory envelope,
 969 MiB under `all` (1.25 times the largest values measured on an M2 and on the M4 Max CI
@@ -204,6 +212,11 @@ on macOS only; see [Parler-TTS memory validation](docs/parler.md#generated-sidec
 A generated Supertonic vocoder is projected the same way: 131 MiB under `all` (132 MiB for the requantised
 `pw2d` template), measured on an M2 and on the M4 Max
 CI runner ([Supertonic memory validation](docs/supertonic.md#generated-vocoder-sidecar)).
+
+Generated Pocket TTS sidecars are projected the same way: both resident parts plus one transient,
+1137 MiB (1.25 times the largest values measured on an M2 and on the M4 Max CI runner); see
+[Pocket TTS fit](docs/pocket-tts.md#generated-sidecars-and-background-loading). `pocket-cli
+--coreml-ignore-prebuilt` measures the generated route on a bundle that ships prebuilt sidecars.
 Re-export CosyVoice3 LM sidecars with the current exporter for correct cache
 feedback on macOS 15 and 26; see [CosyVoice3 Core ML](docs/cosyvoice3.md#core-ml-sidecars).
 
