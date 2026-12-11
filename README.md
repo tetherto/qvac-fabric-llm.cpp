@@ -2,22 +2,78 @@
 
 <h1>qvac-fabric-llm.cpp</h1>
 
-<p><strong>AI inference and training engine for desktop and mobile platforms.</strong></p>
+<p><strong>On-device AI engines for language, speech and audio, and image and video generation.</strong></p>
 
 <p>
 <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-<a href="https://github.com/ggml-org/llama.cpp"><img src="https://img.shields.io/badge/based%20on-llama.cpp%20b10796-orange.svg" alt="Based on llama.cpp"></a>
+<a href="https://github.com/ggml-org/llama.cpp"><img src="https://img.shields.io/badge/based%20on-llama.cpp%20b12429-orange.svg" alt="Based on llama.cpp"></a>
 </p>
 
 </div>
 
-`qvac-fabric-llm.cpp` is a specialized fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) optimized for embedded systems, mobile devices, and enterprise deployment scenarios. It extends the excellent foundation of llama.cpp with additional capabilities focused on memory-based model loading, mobile GPU optimization, and flexible integration patterns.
+`qvac-fabric-llm.cpp` (Fabric) is a family of C/C++ inference engines for desktop, mobile and server hardware. It started as a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) and now also hosts speech, audio, diffusion and translation engines. All of them build against the same in-tree [`ggml/`](ggml/), so one build ships one set of backends: CPU, Metal, Vulkan, CUDA, OpenCL and others, plus Apple Neural Engine sidecars and the AMD XDNA and Qualcomm Hexagon NPUs where an engine supports them. No Python runtime is needed at inference time.
 
 ---
 
-## Key Features
+## Engines
 
-The following capabilities are developed and maintained as part of qvac-fabric-llm.cpp.
+| Engine | Folder | What it does | Enable with |
+| :-- | :-- | :-- | :-- |
+| [LLM](#llm-engine) | repository root (`src/`, `tools/`, `common/`) | Text and multimodal chat, an OpenAI-compatible server, embeddings, LoRA fine-tuning, inference spread across machines | on by default (`BUILD_LLAMA=ON`) |
+| [Speech and audio](#speech-and-audio-engines) | [`engines/speech/`](engines/speech/README.md) | Speech-to-text, speaker diarization, end-of-turn detection, text-to-speech, voice cloning, sound effects, speech-to-speech, speech enhancement, music generation, and a voice conversation pipeline | `-DFABRIC_BUILD_SPEECH=ON` |
+| [Diffusion](#diffusion-engine) | [`engines/diffusion/`](engines/diffusion/README.md) | Text-to-image, image editing, text- and image-to-video, upscaling | `-DFABRIC_BUILD_DIFFUSION=ON` |
+| [Translation](#translation-engine) | [`engines/translation/`](engines/translation/) | Neural machine translation libraries (Bergamot and IndicTrans) | `-DFABRIC_BUILD_TRANSLATION=ON` |
+
+The flags combine: one configure can build any set of engines. Add `-DBUILD_LLAMA=OFF` to build only `ggml` and the engines you selected.
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/tetherto/qvac-fabric-llm.cpp.git
+cd qvac-fabric-llm.cpp
+
+# LLM only (CPU, plus Metal on Apple silicon)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release -j
+
+# LLM, speech and audio, and diffusion (with the diffusion CLI) in one build
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+      -DFABRIC_BUILD_SPEECH=ON -DFABRIC_BUILD_DIFFUSION=ON -DSD_BUILD_EXAMPLES=ON
+cmake --build build --config Release -j
+```
+
+Pick the GPU or NPU backend with the usual ggml options. They apply to every engine in the build:
+
+```bash
+cmake -B build -DGGML_VULKAN=ON    # Android, Windows, Linux
+cmake -B build -DGGML_METAL=ON     # macOS, iOS
+cmake -B build -DGGML_CUDA=ON      # NVIDIA
+cmake -B build -DGGML_METAL=ON -DLLAMA_COREML=ON    # LLM Core ML / Neural Engine sidecars (macOS 15+)
+cmake -B build -DGGML_XDNA=ON -DGGML_OPENMP=ON \
+      -DGGML_XDNA_GEMM_PYTHON=$HOME/aie-env/bin/python   # AMD XDNA NPU (Linux, Strix-class APUs)
+```
+
+Executables land in `build/bin/`. The per-engine sections below show a first run for each engine. See [docs/build.md](docs/build.md) for detailed build instructions.
+
+---
+
+## LLM Engine
+
+The LLM engine is llama.cpp plus Fabric's own extensions. Any GGUF model that llama.cpp supports runs here, and the llama.cpp tools work as usual: `llama-cli`, `llama-server`, `llama-bench`, `llama-mtmd-cli` and the rest.
+
+### Quick start
+
+```bash
+# Chat with a model, offloading all layers to the GPU
+./build/bin/llama-cli -m model.gguf -ngl 99 -c 4096 -p "Explain quantum computing in simple terms"
+
+# Serve an OpenAI-compatible API on http://localhost:8080
+./build/bin/llama-server -m model.gguf -ngl 99
+```
+
+The sections below cover the capabilities that are developed and maintained in Fabric.
 
 ### Cluster Inference
 
@@ -170,75 +226,95 @@ Run VisionPsy Nano and Flash vision-language models through the multimodal subsy
 - **Image sizing**: `--image-no-upscale on` enables the Flash preprocessing rule, rounding image sizes to the slice grid without always stretching smaller images to the maximum size. Use it for Flash projectors that do not declare this rule in GGUF metadata.
 - **Memory-aware vision attention**: automatic flash-attention selection accounts for image size and device memory on backends without efficient cooperative-matrix flash attention.
 
-### Diffusion Engine
+---
 
-The engine in `engines/diffusion/` comes from `tetherto/qvac-ext-stable-diffusion.cpp` at `08a5801475eb6d6adf08c5f214027492b394ffd1` (branch `2026-11-01`). Build the library and its model-free tests with the in-tree GGML:
+## Speech and Audio Engines
+
+[`engines/speech/`](engines/speech/README.md) holds the speech and audio engines formerly developed in `qvac-fabric-speech.cpp`. They run without Python, PyTorch, NeMo or ONNX Runtime at inference time, on Linux, macOS, Windows, Android and iOS.
+
+### What they can do
+
+| Engine | Models | Capabilities |
+| :-- | :-- | :-- |
+| [Whisper](engines/speech/docs/WHISPER.md) | Whisper tiny to large-v3 and large-v3-turbo; Silero VAD v5.1.2 / v6.2.0 | Speech-to-text in many languages, translation into English, voice activity detection, tinydiarize speaker turns |
+| [Parakeet](engines/speech/parakeet/README.md) | Parakeet CTC, RNN-T and TDT, TranscribePsy, IndicConformer, Nemotron 3.5 ASR, realtime EOU, Sortformer, Nemotron 3 Diarization, MOSS-Transcribe-Diarize | Offline, streaming and long-form speech-to-text, end-of-turn detection, speaker diarization (up to four speakers with Sortformer, eight with Nemotron), one-pass transcription with speakers, timestamps and hotwords |
+| [TTS](engines/speech/tts/README.md) | Chatterbox Turbo / Multilingual, Supertonic 1/2/3, Parler mini / large / Indic, CosyVoice3, Audio8, Pocket TTS, MOSS-TTS-v1.5 / MOSS-TTSD | Text-to-speech with preset, described or cloned voices, streaming output and multi-speaker dialogue, depending on the model |
+| TTS | MOSS-SoundEffect-v2, MOSS-Speech, LavaSR | Sound-effect generation, spoken replies (speech-to-speech), speech denoising and bandwidth extension |
+| [AudioGen](engines/speech/audiogen/README.md) | ACE-Step v15 turbo / sft / base, MiniMax-Music3 | Stereo music from a caption and lyrics, covers of a source track, editing, and stem generation (ACE-Step base); MiniMax-Music3 is desktop-only |
+| [Conversation](engines/speech/conversation/README.md) | TranscribePsy EU or Whisper for ASR; a local GGUF language model (BotPsy, Qwen3.5 2B, Qwen3 4B Instruct or a compatible model); Supertonic, Pocket, Parler, Chatterbox, CosyVoice3 or Audio8 for TTS | A local voice assistant: microphone to speech-to-text to language model to text-to-speech, which you can interrupt by speaking |
+
+Backends: CPU, Metal, Vulkan, OpenCL and CUDA, with opt-in [WebGPU (Dawn)](engines/speech/README.md#webgpu-dawn). Selected models also run on the [Qualcomm Hexagon NPU](engines/speech/README.md#hexagon-npu-snapdragon), the AMD XDNA NPU (Parakeet and ACE-Step), or with [Apple Core ML sidecars](engines/speech/README.md#apple-core-ml-sidecars) on the Neural Engine. Every engine also offers a metadata-only memory-fit preflight, which checks whether a model fits on a device without loading its weights. Validation varies by model and backend; the engine guides list what was measured.
+
+### Quick start
 
 ```bash
-cmake -S . -B build -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_TESTS=ON
-cmake --build build --config Release
-ctest --test-dir build/engines/diffusion -C Release --output-on-failure
+# Build ggml and the speech engines (add -DSPEECH_BUILD_TESTS=ON for their tests)
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_SPEECH=ON -DBUILD_LLAMA=OFF
+cmake --build build --config Release -j
+
+# Transcribe the bundled sample with Whisper
+bash engines/speech/third_party/whisper.cpp/models/download-ggml-model.sh base.en
+./build/bin/whisper-cli -m engines/speech/third_party/whisper.cpp/models/ggml-base.en.bin \
+    -f engines/speech/third_party/whisper.cpp/samples/jfk.wav
 ```
 
-Diffusion requires at least 160 bytes for GGML tensor names. When enabling diffusion, build GGML and all of its consumers together with the same `GGML_MAX_NAME` setting. For a standalone engine build against an installed compatible GGML, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`.
+The other engines have their own command-line tools: `parakeet` and `moss-transcribe` for speech-to-text and diarization; `tts-cli`, `supertonic-cli`, `cosyvoice-cli`, `pocket-cli` and `moss-cli` for speech synthesis; and `music-cli` for music. [engines/speech/docs/CLI.md](engines/speech/docs/CLI.md) lists every tool with examples and where to get each model's weights. [engines/speech/docs/BUILD.md](engines/speech/docs/BUILD.md) covers the per-engine build options (`SPEECH_BUILD_WHISPER`, `SPEECH_BUILD_PARAKEET`, `SPEECH_BUILD_TTS`, `SPEECH_BUILD_AUDIOGEN`).
 
-### Speech and Audio Engines
-
-The [`engines/speech/`](engines/speech/README.md) tree holds the speech and audio engines formerly developed in `qvac-fabric-speech.cpp`: Whisper, Parakeet, TTS and audio generation. They build against the in-tree `ggml/`:
+To build the conversation engine, keep the LLM engine on and add `-DSPEECH_BUILD_CONVERSATION=ON`:
 
 ```bash
-cmake -B build -DFABRIC_BUILD_SPEECH=ON
-cmake --build build --config Release
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_SPEECH=ON -DSPEECH_BUILD_CONVERSATION=ON
+cmake --build build --config Release -j
 ```
 
-Add `-DBUILD_LLAMA=OFF` to build only ggml and the speech engines, and `-DSPEECH_BUILD_TESTS=ON` for their tests. See [engines/speech/docs/BUILD.md](engines/speech/docs/BUILD.md) for the engine options.
-
-The optional [conversation engine](engines/speech/conversation/README.md) combines streaming ASR, a local language model, and TTS with interruption handling. Enable it with `-DFABRIC_BUILD_SPEECH=ON -DSPEECH_BUILD_CONVERSATION=ON` and keep `BUILD_LLAMA=ON`. It includes the native `qvac-conversation-cli` and a clean Node.js terminal view without external npm dependencies. External frontends can consume its JSON event interface. All components use the in-tree llama and ggml; no separate speech checkout is required.
-
-[Conversation CPU CI](.github/workflows/speech-conversation-ci.yml) explicitly
-builds the CLI and adapters with static and shared libraries and runs model-free
-CTest and Node terminal suites. Native display output escapes terminal controls;
-JSON events retain their original text.
+It includes the native `qvac-conversation-cli` and a Node.js terminal view with no external npm dependencies. Other frontends can consume its JSON event interface.
 
 ---
 
-## Quick Start
+## Diffusion Engine
 
-### Building from Source
+[`engines/diffusion/`](engines/diffusion/README.md) is a port of [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), taken from `tetherto/qvac-ext-stable-diffusion.cpp` at `08a5801475eb6d6adf08c5f214027492b394ffd1` (branch `2026-11-01`), and built against Fabric's ggml.
+
+### What it can do
+
+- **Text-to-image**: SD 1.x / 2.x / SD-Turbo, SDXL / SDXL-Turbo, SD3 / SD3.5, FLUX.1, FLUX.2 and FLUX.3 Klein, Qwen-Image and Qwen-Image 2.1, Z-Image, Chroma, Lens, PiD, Krea2, Ideogram4, MOSS-Image, PixArt and more. The [engine README](engines/diffusion/README.md#features) has the full list.
+- **Image editing**: FLUX.1-Kontext, the Qwen-Image-Edit series, LongCat, Boogu, Mage-Flow, LLaDA-Image and Fibo 2.0 edit models.
+- **Video**: Wan2.1 / Wan2.2, LTX-2.3 / LTX-2.5, HunyuanVideo 1.5, MiniMax-H3 and LingBot-Video.
+- **Control and adapters**: LoRA, LCM / LCM-LoRA, ControlNet (SD 1.5), PhotoMaker, IP-Adapter and ADetailer.
+- **Speed and memory**: flash attention, VAE tiling, TAESD fast latent decoding, ESRGAN upscaling and step caching. On Apple devices, the UNet of SD 1.x / 2.x and SDXL models can run on the Neural Engine through a [Core ML sidecar](engines/diffusion/docs/coreml.md).
+- **Weights**: PyTorch checkpoints, safetensors and GGUF, with a built-in convert mode to GGUF or safetensors.
+
+### Quick start
 
 ```bash
-git clone https://github.com/tetherto/qvac-fabric-llm.cpp.git
-cd qvac-fabric-llm.cpp
+# Build ggml and the diffusion engine with its CLI
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_DIFFUSION=ON -DBUILD_LLAMA=OFF -DSD_BUILD_EXAMPLES=ON
+cmake --build build --config Release -j
 
-# Standard build
-cmake -B build
-cmake --build build --config Release
-
-# With Vulkan support (Android, Windows, Linux)
-cmake -B build -DGGML_VULKAN=ON
-cmake --build build --config Release
-
-# With Metal support (macOS, iOS)
-cmake -B build -DGGML_METAL=ON
-cmake --build build --config Release
-
-# With Core ML / Apple Neural Engine sidecars (macOS 15+, requires Metal)
-cmake -B build -DGGML_METAL=ON -DLLAMA_COREML=ON
-cmake --build build --config Release
-
-# With AMD XDNA NPU support (Linux, Strix-class APUs)
-cmake -B build -DGGML_XDNA=ON -DGGML_OPENMP=ON \
-      -DGGML_XDNA_GEMM_PYTHON=$HOME/aie-env/bin/python
-cmake --build build --config Release
+# Generate an image with Stable Diffusion 1.5
+curl -L -O https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/main/v1-5-pruned-emaonly.safetensors
+./build/bin/sd-cli -m v1-5-pruned-emaonly.safetensors -p "a lovely cat" -o cat.png
 ```
 
-For more detailed build instructions, see [docs/build.md](docs/build.md).
+`sd-server` serves the same pipeline over HTTP. See the [CLI reference](engines/diffusion/examples/cli/README.md) for every option and the [model guides](engines/diffusion/docs/) for each model's files and settings.
 
-### Running a Model
+Diffusion requires at least 160 bytes for GGML tensor names, so enabling it sets `GGML_MAX_NAME=160` for the whole build. Build GGML and all of its consumers together with the same `GGML_MAX_NAME` setting. To build the engine on its own against an installed compatible GGML, configure `engines/diffusion` with `-DSD_USE_SYSTEM_GGML=ON`. Add `-DSD_BUILD_TESTS=ON` and run `ctest --test-dir build/engines/diffusion -C Release` for the model-free tests.
+
+---
+
+## Translation Engine
+
+[`engines/translation/`](engines/translation/) provides neural machine translation libraries on ggml:
+
+- **Bergamot** (`fabric-translation`): CPU inference for Bergamot's tied-embedding intgemm8 Transformer models with an SSRU decoder, the models behind Firefox's offline translations.
+- **IndicTrans** (`fabric-indictrans`): an encoder-decoder translation model for Indic languages, with beam search and SentencePiece tokenization. It needs SentencePiece installed and is enabled with `-DTRANSLATION_BUILD_INDICTRANS=ON`.
+
+They ship as libraries with tests, not as command-line tools:
 
 ```bash
-# Run a model with Vulkan GPU acceleration, 4096 context length, and a prompt
-./build/bin/llama-cli -m model.gguf -ngl 99 -c 4096 -p "Explain quantum computing in simple terms"
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DFABRIC_BUILD_TRANSLATION=ON -DBUILD_LLAMA=OFF -DLLAMA_BUILD_TESTS=ON
+cmake --build build --config Release -j
+ctest --test-dir build/engines/translation -C Release --output-on-failure
 ```
 
 ---
@@ -251,8 +327,10 @@ For more detailed build instructions, see [docs/build.md](docs/build.md).
 | Linux (Ryzen AI / Strix) | XDNA NPU (XDNA2) | ✅ Inference backend |
 | macOS (Intel, Apple Silicon) | CPU, Metal, Core ML (Apple silicon) | ✅ Full support |
 | Windows (x86_64) | CPU, Vulkan, CUDA | ✅ Full support |
-| Android (ARM64) | CPU, Vulkan, OpenCL | ✅ Full support |
-| iOS | CPU, Metal | ✅ Full support |
+| Android (ARM64) | CPU, Vulkan, OpenCL, Hexagon NPU (speech) | ✅ Full support |
+| iOS | CPU, Metal, Core ML | ✅ Full support |
+
+Model and backend coverage differ between engines; each engine's guide lists what has been validated.
 
 ---
 
@@ -260,7 +338,7 @@ For more detailed build instructions, see [docs/build.md](docs/build.md).
 
 qvac-fabric-llm.cpp is a maintained fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). The project regularly synchronizes with upstream releases to incorporate improvements, bug fixes, and new model support, while extending the engine with capabilities not present in the upstream project.
 
-**Current upstream baseline:** llama.cpp b10796
+**Current upstream baseline:** llama.cpp b12429
 
 ### Upstream Compatibility
 
@@ -285,7 +363,7 @@ We welcome contributions! Please see our development workflow:
 
 MIT License - see [LICENSE](LICENSE) for details.
 
-qvac-fabric-llm.cpp is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and contributors.
+qvac-fabric-llm.cpp is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and contributors. The diffusion engine derives from [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (MIT) and the speech engines include [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT); see [engines/diffusion/LICENSE](engines/diffusion/LICENSE) and [engines/speech/LICENSE](engines/speech/LICENSE). Model weights are not shipped and have their own terms, listed in each engine's guide.
 
 ---
 
