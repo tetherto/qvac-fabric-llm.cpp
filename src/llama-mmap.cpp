@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <streambuf>
 
@@ -675,6 +676,9 @@ struct llama_file_disk::impl {
         return alignment;
     }
 
+#ifdef _WIN32
+    std::mutex positional_read_mutex;
+#endif
     size_t alignment = 1;
 
     FILE * fp{};
@@ -712,11 +716,27 @@ int llama_file_disk::file_id() const {
 void llama_file_disk::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file_disk::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file_disk::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
-#ifndef _WIN32
 size_t llama_file_disk::read_raw_unsafe_at(void * ptr, size_t len, size_t offset) const {
+#ifdef _WIN32
+    const std::lock_guard<std::mutex> lock(pimpl->positional_read_mutex);
+    if (offset >= pimpl->size) {
+        return 0;
+    }
+    const size_t position = pimpl->tell();
+    const size_t count = std::min(len, pimpl->size - offset);
+    pimpl->seek(offset, SEEK_SET);
+    try {
+        pimpl->read_raw(ptr, count);
+    } catch (...) {
+        pimpl->seek(position, SEEK_SET);
+        throw;
+    }
+    pimpl->seek(position, SEEK_SET);
+    return count;
+#else
     return pimpl->read_raw_unsafe_at(ptr, len, offset);
-}
 #endif
+}
 
 #ifdef _WIN32
 void llama_file_disk::read_aligned_chunk(void * dest, size_t size) { pimpl->read_raw(dest, size); }

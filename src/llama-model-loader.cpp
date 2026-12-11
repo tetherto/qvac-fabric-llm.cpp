@@ -1019,6 +1019,16 @@ llama_model_loader::llama_model_loader(
         this->use_mmap = false;
     }
 
+    const char * file_backed = std::getenv("LLAMA_MOE_CACHE_FILE_BACKED");
+    file_backed_experts = !no_alloc && !fname_empty && get_arch() == LLM_ARCH_QWEN4EXP &&
+        file_backed && std::strcmp(file_backed, "1") == 0;
+    if (file_backed_experts) {
+        if (incremental_splits_tensor_load || check_tensors || load_mode == LLAMA_LOAD_MODE_MLOCK || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK) {
+            throw std::runtime_error("file-backed experts require a local GGUF without eager tensor checks or memory locking");
+        }
+        this->use_mmap = false;
+    }
+
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
     this->load_mtp = load_mtp;
@@ -1314,8 +1324,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         std::optional<uint16_t> split_idx, const std::function<ggml_context *(ggml_backend_buffer_type_t)> & get_ctx_for_split_buft) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    const bool file_backed = file_backed_experts && tn.suffix && std::strcmp(tn.suffix, "weight") == 0 &&
+        (tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD ||
+         tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS ||
+         tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS);
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, file_backed };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1405,6 +1419,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         if (is_lazy) {
             return lazy_read::buft();
+        }
+        if (file_backed) {
+            return ggml_backend_cpu_buffer_type();
         }
 
         // select the buffer type for this tensor
@@ -1534,7 +1551,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    if ((flags & TENSOR_READ_LAZY) && !file_backed_experts) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }

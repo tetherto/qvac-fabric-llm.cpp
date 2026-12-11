@@ -21,6 +21,7 @@ struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
 struct llama_mmap;
+struct llama_file;
 
 // available models
 enum llm_type {
@@ -1009,6 +1010,13 @@ struct llama_model {
         const llama_mmap * mmap;
     };
     std::vector<mapping> get_mappings() const;
+
+    struct file_tensor {
+        const llama_file * file;
+        size_t offset;
+    };
+    const file_tensor * get_file_tensor(const ggml_tensor * tensor) const;
+    size_t n_file_experts() const;
 
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;

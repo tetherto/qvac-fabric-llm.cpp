@@ -1305,6 +1305,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+    if (cur->ne[1] == 0) {
+        return cur;
+    }
+
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
@@ -1377,10 +1381,12 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const int64_t n_rows = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return rows ? rows->ne[0] == n_rows : embeddings->ne[1] == n_rows;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * embeddings = nullptr; // F32 [ple_head_dim, ple_n_heads * n_tokens]
 
     const llama_model & model;
 
@@ -1389,7 +1395,36 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<uint8_t> row_data;
+    std::vector<float> values;
+
+private:
+    void read_embeddings(const llama_model::file_tensor & source, const ggml_tensor & ple, const std::vector<int32_t> & indices);
 };
+
+void llm_graph_input_qwen4exp_ple::read_embeddings(
+        const llama_model::file_tensor & source, const ggml_tensor & ple, const std::vector<int32_t> & indices) {
+    const auto convert = ggml_get_type_traits(ple.type)->to_float;
+    if (!convert && ple.type != GGML_TYPE_F32) {
+        throw std::runtime_error("unsupported file-backed PLE embedding type");
+    }
+    const size_t stride = ple.nb[1];
+    const size_t width = ple.ne[0];
+    row_data.resize(stride);
+    values.resize(indices.size()*width);
+    for (size_t i = 0; i < indices.size(); ++i) {
+        const size_t offset = source.offset + size_t(indices[i])*stride;
+        float * dst = values.data() + i*width;
+        void * data = convert ? static_cast<void *>(row_data.data()) : static_cast<void *>(dst);
+        if (source.file->read_raw_unsafe_at(data, stride, offset) != stride) {
+            throw std::runtime_error("short read for Qwen4 PLE embedding");
+        }
+        if (convert) {
+            convert(data, dst, width);
+        }
+    }
+    ggml_backend_tensor_set(embeddings, values.data(), 0, values.size()*sizeof(float));
+}
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
@@ -1452,13 +1487,14 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
+    const ggml_tensor * ple = model.per_layer_tok_embd;
+    if (const auto * source = model.get_file_tensor(ple)) {
+        read_embeddings(*source, *ple, idx);
+        return;
+    }
 
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
-        }
+    if (model.can_prefetch.count(ple)) {
+        llama_prefetch_rows(ple, idx.data(), idx.size());
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1502,13 +1538,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * emb;
+    if (model.get_file_tensor(model.per_layer_tok_embd)) {
+        ple_inp->embeddings = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->embeddings);
+        emb = ple_inp->embeddings;
+    } else {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, ple_inp->rows);
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 

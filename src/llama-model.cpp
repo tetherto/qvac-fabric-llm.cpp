@@ -1433,6 +1433,8 @@ struct llama_model::impl {
     // model memory mapped files
     llama_mmaps mappings;
     std::vector<std::string> mapping_paths;
+    llama_files tensor_files;
+    std::unordered_map<const ggml_tensor *, file_tensor> file_tensors;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2201,6 +2203,16 @@ bool llama_model::create_backend_buffers(std::size_t size_data,
             continue;
         }
 
+        if (ctx_key.file_backed) {
+            for (auto * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                const auto & weight = ml.require_weight(cur->name);
+                pimpl->file_tensors.emplace(cur, file_tensor { ml.files.at(weight.idx).get(), weight.offs });
+                size_data -= ggml_nbytes(cur);
+            }
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
+            continue;
+        }
+
         // check if it is possible to use buffer_from_host_ptr with this buffer type
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
@@ -2323,6 +2335,10 @@ bool llama_model::create_backend_buffers(std::size_t size_data,
         }
     }
 
+    if (!pimpl->file_tensors.empty()) {
+        pimpl->tensor_files = std::move(ml.files);
+        LLAMA_LOG_INFO("%s: %zu tensors will be read from GGUF on demand\n", __func__, pimpl->file_tensors.size());
+    }
     return true;
 }
 
@@ -2895,6 +2911,15 @@ uint32_t llama_model::n_gpu_layers() const {
 
 llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
+}
+
+const llama_model::file_tensor * llama_model::get_file_tensor(const ggml_tensor * tensor) const {
+    const auto it = pimpl->file_tensors.find(tensor);
+    return it != pimpl->file_tensors.end() ? &it->second : nullptr;
+}
+
+size_t llama_model::n_file_experts() const {
+    return pimpl->file_tensors.size() - pimpl->file_tensors.count(per_layer_tok_embd);
 }
 
 std::vector<llama_model::mapping> llama_model::get_mappings() const {

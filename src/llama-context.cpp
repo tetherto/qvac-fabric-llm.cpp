@@ -693,6 +693,9 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        if (model.n_file_experts() && cparams.moe_cache_size == 0) {
+            throw std::runtime_error("file-backed experts require a GPU MoE cache");
+        }
         if (cparams.moe_cache_size > 0) {
             if (cparams.training_ctx) {
                 throw std::runtime_error("MoE cache does not support training");
