@@ -167,6 +167,12 @@ struct mtmd_cli_context {
         mparams.warmup           = params.warmup;
         mparams.image_min_tokens = params.image_min_tokens;
         mparams.image_max_tokens = params.image_max_tokens;
+        mparams.image_tile_mode  = (int)params.image_tile_mode;
+        mparams.image_max_tiles  = params.image_max_tiles;
+        mparams.image_no_upscale = params.image_no_upscale;
+        mparams.skip_audio       = params.mmproj_no_audio;
+        const std::string coreml_ffn_cache = params.coreml_ffn_vision ? common_coreml_ffn_cache(params) : "";
+        mparams.coreml_ffn_cache = coreml_ffn_cache.empty() ? nullptr : coreml_ffn_cache.c_str();
         {
             // non-causal models need the whole image in one ubatch
             const int n_ubatch = llama_n_ubatch(lctx);

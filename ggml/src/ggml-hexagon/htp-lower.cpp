@@ -427,6 +427,53 @@ void htp_lightning_indexer_collapse_tensors(
     }
 }
 
+static const size_t HTP_BINARY_PLANE_ROW_MAX_BYTES = 64 * 1024;
+
+static bool htp_tensor_has_contiguous_planes(const struct ggml_tensor * t) {
+    const size_t elem_size = ggml_type_size(t->type);
+    return t->nb[0] == elem_size && t->nb[1] == (size_t) t->ne[0] * elem_size;
+}
+
+static bool htp_binary_scales_whole_planes(const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * dst, uint32_t n_hvx) {
+    const size_t plane_bytes = (size_t) src0->ne[0] * src0->ne[1] * ggml_type_size(src0->type);
+    const bool   per_plane   = src1->ne[0] == 1 && src1->ne[1] == 1 && ggml_nelements(src1) > 1;
+    const bool   same_layout = ggml_are_same_shape(src0, dst) && src0->type == dst->type && src0->type == src1->type;
+    return per_plane && same_layout && src0->ne[1] > 1 &&
+           htp_tensor_has_contiguous_planes(src0) && htp_tensor_has_contiguous_planes(dst) &&
+           plane_bytes <= HTP_BINARY_PLANE_ROW_MAX_BYTES &&
+           (uint64_t) src0->ne[2] * src0->ne[3] >= n_hvx;
+}
+
+static struct ggml_tensor htp_tensor_merge_plane_rows(const struct ggml_tensor * t) {
+    struct ggml_tensor merged = *t;
+    merged.ne[0] = t->ne[0] * t->ne[1];
+    merged.ne[1] = t->ne[2];
+    merged.ne[2] = t->ne[3];
+    merged.ne[3] = 1;
+    merged.nb[1] = t->nb[2];
+    merged.nb[2] = t->nb[3];
+    merged.nb[3] = t->nb[3] * t->ne[3];
+    return merged;
+}
+
+static bool htp_opnode_merge_binary_plane_rows(const struct ggml_hexagon_session * sess, uint32_t opcode,
+                                               struct ggml_tensor * src0, struct ggml_tensor * src1, struct ggml_tensor * dst) {
+    if (!htp_binary_scales_whole_planes(src0, src1, dst, htp_session_n_hvx(sess))) {
+        return false;
+    }
+    const struct ggml_tensor src0_merged = htp_tensor_merge_plane_rows(src0);
+    const struct ggml_tensor src1_merged = htp_tensor_merge_plane_rows(src1);
+    const struct ggml_tensor dst_merged  = htp_tensor_merge_plane_rows(dst);
+    struct htp_binary_kernel_params probe;
+    if (!htp_kparams_solve_binary_impl(sess, opcode, &src0_merged, &src1_merged, nullptr, &dst_merged, &probe)) {
+        return false;
+    }
+    *src0 = src0_merged;
+    *src1 = src1_merged;
+    *dst  = dst_merged;
+    return true;
+}
+
 void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & node, struct ggml_tensor * scratch) {
     const uint32_t n_hvx = htp_session_n_hvx(sess);
     const size_t   n_in  = node.inputs.size();
@@ -448,7 +495,13 @@ void htp_lower_opnode(const struct ggml_hexagon_session * sess, htp_opnode & nod
         out_mat[i]   = htp_tensor_lower_f16(node.outputs[i]);
     }
 
-    if (htp_op_is_unary(node.opcode) && htp_unary_is_elementwise(node.opcode)) {
+    if (htp_opnode_is_plain_binary(node)) {
+        if (htp_opnode_merge_binary_plane_rows(sess, node.opcode, &in_mat[0], &in_mat[1], &out_mat[0])) {
+            in_dirty[0]  = true;
+            in_dirty[1]  = true;
+            out_dirty[0] = true;
+        }
+    } else if (htp_op_is_unary(node.opcode) && htp_unary_is_elementwise(node.opcode)) {
         if (n_in >= 1 && n_out >= 1 &&
             ggml_are_same_shape(&in_mat[0], &out_mat[0])) {
             const int64_t old_ne0   = in_mat[0].ne[0];

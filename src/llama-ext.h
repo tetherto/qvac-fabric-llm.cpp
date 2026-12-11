@@ -114,12 +114,38 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// The weight ranges a load that maps the model file wraps in buffers of this type, one buffer per range,
+// as a load with no_alloc records them: it maps nothing itself. Weights such a load holds on the CPU are
+// recorded under the CPU's buffer type, whatever host buffer type the no_alloc load gave them.
+// max_tensor_size is the largest weight of the range's context. llama_model_mapped_range returns false for an
+// index out of range.
+LLAMA_API int32_t llama_model_n_mapped_ranges(const struct llama_model * model, ggml_backend_buffer_type_t buft);
+LLAMA_API bool    llama_model_mapped_range(
+        const struct llama_model * model, ggml_backend_buffer_type_t buft, int32_t i, size_t * size, size_t * max_tensor_size);
+
+// bytes of the weights mapped in buffers of this type that a buffer of another type wraps too, such as a
+// tied token embedding, recorded by a load with no_alloc
+LLAMA_API size_t  llama_model_mapped_shared_size(const struct llama_model * model, ggml_backend_buffer_type_t buft);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
+
+// whether the recurrent states run the deferred gated delta net commit; init turns a request off where a device lacks its ops
+LLAMA_API bool llama_memory_gdn_deferred(const llama_memory_t mem);
+
+// whether the recurrent states roll back by replaying the kept pending tokens (rs_replay) instead of from snapshots
+LLAMA_API bool llama_memory_rs_replay(const llama_memory_t mem);
+
+// whether the recurrent states keep rollback snapshots (rollback enabled, neither rs_replay nor the deferred commit)
+LLAMA_API bool llama_memory_rs_snapshots(const llama_memory_t mem);
+
+// a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
+LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,
+        std::vector<uint8_t> & meta, std::vector<float> & values);
 
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
@@ -149,6 +175,9 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 //
 // model/context data extraction
 //
+
+// true for a DSpine draft, whose lattice the DFlash2 lattice walk consumes
+LLAMA_API bool llama_model_is_dspine(const struct llama_model * model);
 
 // retrieves the whole token embedding matrix in F32 format (n_embd * n_vocab)
 // returns total number of elements or 0 on error

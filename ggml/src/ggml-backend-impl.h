@@ -100,8 +100,20 @@ extern "C" {
     // buffer that contains a collection of buffers
     GGML_API ggml_backend_buffer_t ggml_backend_multi_buffer_alloc_buffer(ggml_backend_buffer_t * buffers, size_t n_buffers);
     GGML_API bool                  ggml_backend_buffer_is_multi_buffer(ggml_backend_buffer_t buffer);
+    GGML_API ggml_backend_buffer_t ggml_backend_multi_buffer_get_buffer(ggml_backend_buffer_t buffer, const void * addr);
     GGML_API void                  ggml_backend_multi_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
     GGML_API void                  ggml_backend_meta_buffer_set_usage (ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage);
+
+    // graph allocator internals
+    struct ggml_gallocr;
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    bool ggml_gallocr_share_buffers(struct ggml_gallocr * dst, struct ggml_gallocr * src);
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    void ggml_gallocr_set_device_alloc_deps(struct ggml_gallocr * galloc, bool enabled);
 
     //
     // Backend (meta)
@@ -136,6 +148,10 @@ extern "C" {
 
         void * user_data;
     };
+
+    #define GGML_BACKEND_DEV_GRAPH_ALLOC_DEPS "ggml_backend_dev_graph_alloc_deps"
+    typedef void (*ggml_backend_dev_graph_alloc_deps_t)(
+        ggml_backend_dev_t dev, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params);
 
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);
@@ -242,6 +258,13 @@ extern "C" {
         void * context;
     };
 
+    // for ops that update a src in place: on a device that cannot use the buffer of that src, the scheduler gives the op a copy and the update is lost
+    static inline bool ggml_backend_dev_supports_inplace_src(ggml_backend_dev_t dev, const struct ggml_tensor * src) {
+        const struct ggml_tensor * t = src->view_src ? src->view_src : src;
+        // no buffer yet, e.g. in test-backend-ops
+        return t->buffer == NULL || dev->iface.supports_buft(dev, t->buffer->buft);
+    }
+
     //
     // Backend (reg)
     //
@@ -272,13 +295,15 @@ extern "C" {
     // Higher scores are preferred, 0 means the backend is not supported in the current system
     typedef int                (*ggml_backend_score_t)(void);
 
-#ifdef GGML_BACKEND_DL
+// an embedded copy is linked into another backend module and must not define its entry points
+#if defined(GGML_BACKEND_DL) && !defined(GGML_BACKEND_EMBEDDED)
 #    ifdef __cplusplus
 #        define GGML_BACKEND_DL_IMPL(reg_fn)                             \
             extern "C" {                                                 \
             GGML_BACKEND_API ggml_backend_reg_t ggml_backend_init(void); \
             }                                                            \
             ggml_backend_reg_t ggml_backend_init(void) {                 \
+                ggml_time_init();                                        \
                 return reg_fn();                                         \
             }
 #        define GGML_BACKEND_DL_SCORE_IMPL(score_fn)       \
@@ -286,17 +311,20 @@ extern "C" {
             GGML_BACKEND_API int ggml_backend_score(void); \
             }                                              \
             int ggml_backend_score(void) {                 \
+                ggml_time_init();                          \
                 return score_fn();                         \
             }
 #    else
 #        define GGML_BACKEND_DL_IMPL(reg_fn)                              \
             GGML_BACKEND_API ggml_backend_reg_t ggml_backend_init(void);  \
             ggml_backend_reg_t                  ggml_backend_init(void) { \
+                ggml_time_init();                                         \
                 return reg_fn();                                          \
             }
 #        define GGML_BACKEND_DL_SCORE_IMPL(score_fn)        \
             GGML_BACKEND_API int ggml_backend_score(void);  \
             int                  ggml_backend_score(void) { \
+                ggml_time_init();                           \
                 return score_fn();                          \
             }
 #    endif

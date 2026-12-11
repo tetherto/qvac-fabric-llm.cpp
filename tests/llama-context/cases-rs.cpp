@@ -7,12 +7,36 @@
 
 #include "common.h"
 
-#include "../../src/llama-ext.h" // llama_arch_from_string
+#include "../../src/llama-ext.h" // llama_arch_from_string, llama_memory_gdn_deferred, llama_memory_rs_replay, llama_memory_rs_snapshots
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
+
+// LLAMA_GDN_DEFERRED is set for an arch that implements it; init can still turn it off
+static bool gdn_deferred_requested(const llama_model * model) {
+    char arch_name[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch_name, sizeof(arch_name));
+    const llm_arch arch = llama_arch_from_string(arch_name);
+    const char * env = getenv("LLAMA_GDN_DEFERRED");
+    return (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE) && env && atoi(env) != 0;
+}
+
+// the mode the context runs, after init may have turned a request off
+static bool gdn_deferred_active(llama_context * ctx) {
+    return llama_memory_gdn_deferred(llama_get_memory(ctx));
+}
+
+// the context rolls back by replaying pending tokens, so it keeps no rollback snapshots
+static bool rs_replay_active(llama_context * ctx) {
+    return llama_memory_rs_replay(llama_get_memory(ctx));
+}
 
 // roll back multiple sequences, then replay them in a single batch whose per-seq token count exceeds n_ubatch: each
 // seq's replay spans several ubatches while its rollback restore is still pending. Compared against a reference context
@@ -197,7 +221,11 @@ struct case_rollback : ctx_test {
         return "a rolled-back recurrent state restores into fresh and dirty contexts with identical replay";
     }
 
-    case_result run(model_run & mr) const override {
+    // one rollback pass with these K/V types and flash attention (COUNT / AUTO = from params): the replays of the
+    // restored contexts match the source's within nmse_eps. With reload_rs the source first reloads its own
+    // recurrent state from a recurrent-only checkpoint and keeps its live K/V
+    case_result run_pass(model_run & mr, const char * label, ggml_type type_kv, llama_flash_attn_type fa,
+                         float nmse_eps, bool reload_rs) const {
         const llama_vocab * vocab   = llama_model_get_vocab(mr.model);
         const int           n_vocab = llama_vocab_n_tokens(vocab);
 
@@ -205,6 +233,9 @@ struct case_rollback : ctx_test {
             ctx_opts opts;
             opts.n_seq_max = 1;
             opts.n_rs_seq  = 8;
+            opts.type_k    = type_kv;
+            opts.type_v    = type_kv;
+            opts.fa        = fa;
             return mr.ctx(opts);
         };
 
@@ -255,8 +286,12 @@ struct case_rollback : ctx_test {
         ckpt.update_tgt(ctx_src.get(), 0, 0);
         ckpt.load_tgt(ctx_dst.get(), 0, 0);
 
-        // exact match - the same context configuration replaying the same tokens
-        constexpr float nmse_eps = 0.0;
+        if (reload_rs) {
+            common_prompt_checkpoint ckpt_rs;
+            ckpt_rs.update_tgt(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            CTX_REQUIRE(ckpt_rs.load_tgt(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY),
+                    std::string(label) + ": the source failed to reload its recurrent state");
+        }
 
         std::vector<std::vector<float>> logits_src_replay(n_rollback);
         for (uint32_t i = 0; i < n_rollback; ++i) {
@@ -277,8 +312,13 @@ struct case_rollback : ctx_test {
             logits_src_replay[i].assign(logits_src, logits_src + n_vocab);
 
             const logits_diff diff = compare_logits(logits_src, logits_dst, n_vocab);
+            if (!(diff.nmse() <= nmse_eps)) {
+                TLOG_ERR("%s: %s: replay position %d: max diff %.9e, nmse %.9e, first index %lld, non-finite %zu\n",
+                         __func__, label, pos, (double) diff.diff_max, diff.nmse(), (long long) diff.i_first, diff.n_nan);
+            }
             CTX_REQUIRE(diff.nmse() <= nmse_eps,
-                    "replay logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
+                    std::string(label) + ": replay logits mismatch at position " + std::to_string(pos) +
+                    ", nmse " + std::to_string(diff.nmse()));
         }
 
         // the replay ran in single-token ubatches, which hold no snapshot that deep
@@ -326,13 +366,44 @@ struct case_rollback : ctx_test {
             }
 
             const logits_diff diff = compare_logits(logits_src_replay[i].data(), logits_dirty, n_vocab);
+            if (!(diff.nmse() <= nmse_eps)) {
+                TLOG_ERR("%s: %s: dirty replay position %d: max diff %.9e, nmse %.9e, first index %lld, non-finite %zu\n",
+                         __func__, label, pos, (double) diff.diff_max, diff.nmse(), (long long) diff.i_first, diff.n_nan);
+            }
             CTX_REQUIRE(diff.nmse() <= nmse_eps,
-                    "dirty-ctx logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
+                    std::string(label) + ": dirty-ctx logits mismatch at position " + std::to_string(pos) +
+                    ", nmse " + std::to_string(diff.nmse()));
         }
 
-        TLOG_INF("%s: recurrent rollback checkpoint restored successfully\n", __func__);
-
         return case_result::pass();
+    }
+
+    case_result run(model_run & mr) const override {
+        case_result res;
+        if (!gdn_deferred_requested(mr.model)) {
+            // exact match - the same context configuration replaying the same tokens
+            res = run_pass(mr, "params", GGML_TYPE_COUNT, LLAMA_FLASH_ATTN_TYPE_AUTO, 0.0f, false);
+        } else {
+            // the deferred gdn commit saves the recurrent state through a host replay that sums in another order
+            // than the op, so the restored state matches the live one only to F32 rounding. With F32 K/V and flash
+            // attention off that keeps the replay logits within 1e-10 of the live source. The save does not depend
+            // on the K/V types or the attention path, so this pass covers it for all of them
+            res = run_pass(mr, "F32 K/V, flash attention off", GGML_TYPE_F32, LLAMA_FLASH_ATTN_TYPE_DISABLED, 1e-10f, false);
+
+            // with F16 K/V, in the cache or the flash attention cast, that rounding can move a replayed element to the
+            // neighbouring F16 value, and the logits nmse to 1e-8 and above, so no bound tells it from a broken restore.
+            // In the K/V types and flash attention of the params the source reloads its own recurrent state instead:
+            // source, fresh and dirty context then hold the same recurrent bytes and must replay exactly alike
+            if (res.status == test_status::PASS) {
+                res = run_pass(mr, "params K/V and flash attention", GGML_TYPE_COUNT, LLAMA_FLASH_ATTN_TYPE_AUTO, 0.0f, true);
+            }
+        }
+
+        if (res.status == test_status::PASS) {
+            TLOG_INF("%s: recurrent rollback checkpoint restored successfully\n", __func__);
+        }
+
+        return res;
     }
 };
 
@@ -358,7 +429,9 @@ struct case_rollback_bound : ctx_test {
 
         // the DSV4 cache rebuilds snapshot d from the state before the ubatch, so d <= n is exact;
         // the recurrent memory gets snapshots 0..n-1 from ggml_ssm_scan, only for n <= n_rs_seq + 1
-        const bool from_ubatch_start = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41;
+        // the deferred gated delta net commit (LLAMA_GDN_DEFERRED) keeps the state before the ubatch too
+        const bool gdn_deferred = gdn_deferred_requested(mr.model);
+        const bool from_ubatch_start = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || gdn_deferred;
 
         const auto make_ctx = [&]() {
             ctx_opts opts;
@@ -535,14 +608,795 @@ struct case_clear : ctx_test {
     }
 };
 
+// the nmse of two seq states compared as floats: the headers of the two states are the same. words that are
+// not finite and bitwise equal in both match (rows the state never wrote keep the 0xff fill of the cache buffers)
+static double seq_state_nmse(const std::vector<uint8_t> & ref, const std::vector<uint8_t> & got) {
+    if (ref.size() != got.size()) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const size_t n = ref.size()/sizeof(float);
+    std::vector<float> a(n);
+    std::vector<float> b(n);
+    std::memcpy(a.data(), ref.data(), n*sizeof(float));
+    std::memcpy(b.data(), got.data(), n*sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) && std::memcmp(&a[i], &b[i], sizeof(float)) == 0) {
+            a[i] = b[i] = 0.0f;
+        }
+    }
+    return compare_logits(a.data(), b.data(), n).nmse();
+}
+
+// start three seqs, then decode a ubatch with only two of them: the cells get swapped so that the
+// ubatch's cells are contiguous, and the seq left out moves to an extra cell that receives a copy of
+// its state. The seq that moved, then the seq in the extra cell (optionally with a pending rollback),
+// are compared with a fresh context that decodes only the history of that seq.
+struct case_multi_seq_cell_swap : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "swap"; }
+
+    const char * description() const override {
+        return "seqs whose cells are swapped for a partial multi-seq ubatch, against a reference context";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (arch_reserves_single_seq(mr.model)) {
+            return "its reserve uses n_seqs = 1";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos n_prompt = 16;
+        constexpr llama_pos n_draft  = 3;
+        constexpr llama_pos n_keep   = 1;
+        constexpr double    nmse_eps = 1e-4; // see case_multi_seq_split_replay
+
+        // the reserved graph has no extra cells (n_rs == n_seqs), so the first ubatch with one grows the extra
+        // state copies and re-reserves, with or without the deferred gdn commit. how much it grows depends on the
+        // backend, so the contexts of this case skip the realloc check
+        const auto make_ctx_seqs = [&](bool unified) {
+            ctx_opts opts;
+            opts.n_ctx         = 256;
+            opts.n_batch       = 64;
+            opts.n_ubatch      = 64;
+            opts.n_seq_max     = 3;
+            opts.n_rs_seq      = 8;
+            opts.kv_unified    = unified ? 1 : 0;
+            opts.realloc_check = false;
+            return mr.ctx(opts);
+        };
+
+        // decodes [p0, p1) of each seq in one batch, returns the logits of the last token of the last seq
+        const auto decode_seqs = [&](llama_context * ctx, const std::vector<llama_seq_id> & seqs, llama_pos p0, llama_pos p1) -> const float * {
+            common_batch batch(ctx);
+            for (llama_seq_id s : seqs) {
+                for (llama_pos pos = p0; pos < p1; ++pos) {
+                    batch.add(gen_token(n_vocab, s, pos), pos, s, pos + 1 == p1);
+                }
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return nullptr;
+            }
+            return llama_get_logits_ith(ctx, -1);
+        };
+
+        // the logits of the last decode and the recurrent state of a seq. the logits of the generated test
+        // models barely depend on the recurrent state, so the state is compared too
+        struct seq_out {
+            std::vector<float> logits;
+            seq_state          state;
+        };
+
+        // the logits are taken right after the decode under test. with rs_replay the state is taken after a further
+        // ubatch of n_rs_seq + 1 tokens: the pending inputs of a cell hold n_rs_seq + 1 tokens, and the slots past the
+        // pending count are stale leftovers that differ between contexts. the extra ubatch fills them all. the other
+        // modes read the state right away: the extra ubatch would overwrite a short conv window and hide a wrong state
+        const auto flush = [&](llama_context * ctx, llama_seq_id seq, llama_pos pos) {
+            if (!rs_replay_active(ctx)) {
+                return true;
+            }
+            const llama_pos n_flush = (llama_pos) llama_n_rs_seq(ctx) + 1;
+            return decode_seqs(ctx, { seq }, pos, pos + n_flush) != nullptr;
+        };
+
+        const auto capture_state = [&](llama_context * ctx, llama_seq_id seq, llama_pos pos, seq_out & res) {
+            if (!res.logits.empty() && !(flush(ctx, seq, pos) && get_seq_state_split(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, res.state))) {
+                res.logits.clear();
+            }
+        };
+
+        const auto capture_logits = [&](const float * logits) {
+            seq_out res;
+            if (logits) {
+                res.logits.assign(logits, logits + n_vocab);
+            }
+            return res;
+        };
+
+        // a fresh context that decodes only the given chunks of the history of seq
+        const auto reference = [&](bool unified, llama_seq_id seq, const std::vector<std::pair<llama_pos, llama_pos>> & chunks) {
+            llama_context_ptr ctx = make_ctx_seqs(unified);
+            const float * logits = nullptr;
+            for (const auto & [p0, p1] : chunks) {
+                logits = ctx ? decode_seqs(ctx.get(), { seq }, p0, p1) : nullptr;
+            }
+            seq_out res = capture_logits(logits);
+            if (ctx) {
+                capture_state(ctx.get(), seq, chunks.back().second, res);
+            }
+            return res;
+        };
+
+        const auto check = [&](const char * name, llama_seq_id seq, const seq_out & got, const seq_out & ref) -> case_result {
+            if (got.logits.empty() || ref.logits.empty()) {
+                return case_result::fail(std::string(name) + ": decode of seq " + std::to_string(seq) + " failed");
+            }
+            const double nmse_logits = compare_logits(ref.logits.data(), got.logits.data(), n_vocab).nmse();
+            const double nmse_state = seq_state_nmse(ref.state, got.state);
+            if (!(nmse_logits <= nmse_eps) || !(nmse_state <= nmse_eps)) { // a NaN nmse fails too
+                TLOG_ERR("%s: %s: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
+                return case_result::fail(std::string(name) + ": seq " + std::to_string(seq) + " mismatch");
+            }
+            TLOG_INF("%s: %s: seq %d matched (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
+            return case_result::pass();
+        };
+
+        struct swap_case {
+            const char * name;
+            bool         unified;
+            llama_seq_id order[3]; // the seqs take their cells in this order
+            llama_seq_id a;        // the seqs of the ubatch that swaps the cells,
+            llama_seq_id b;        // b moves to the cell of the seq left out
+            bool         rollback; // the seq left out has a pending rollback when its cell moves
+        };
+
+        const swap_case cases[] = {
+            { "unified swap",     true,  { 0, 1, 2 }, 0, 2, false },
+            { "split swap",       false, { 0, 2, 1 }, 0, 1, false },
+            { "unified rollback", true,  { 0, 1, 2 }, 0, 2, true  },
+            { "split rollback",   false, { 0, 2, 1 }, 0, 1, true  },
+        };
+
+        bool ran = false;
+        for (const auto & c : cases) {
+            llama_context_ptr ctx = make_ctx_seqs(c.unified);
+            if (!ctx) {
+                return case_result::fail(std::string(c.name) + ": failed to init context");
+            }
+            if (c.rollback && llama_n_rs_seq(ctx.get()) < (uint32_t) (n_draft - n_keep)) {
+                continue;
+            }
+            ran = true;
+
+            const llama_seq_id left = 3 - c.a - c.b;
+
+            bool ok = true;
+            for (llama_seq_id s : c.order) {
+                ok = ok && decode_seqs(ctx.get(), { s }, 0, n_prompt) != nullptr;
+            }
+
+            std::vector<std::pair<llama_pos, llama_pos>> chunks_left = { { 0, n_prompt } };
+            if (c.rollback) {
+                ok = ok && decode_seqs(ctx.get(), { left }, n_prompt, n_prompt + n_draft) != nullptr;
+                ok = ok && llama_memory_seq_rm(llama_get_memory(ctx.get()), left, n_prompt + n_keep, -1);
+                chunks_left.push_back({ n_prompt, n_prompt + n_keep });
+            }
+            CTX_REQUIRE(ok, std::string(c.name) + ": prompt decode or rollback failed");
+
+            seq_out got_b = capture_logits(decode_seqs(ctx.get(), { c.a, c.b }, n_prompt, n_prompt + 1));
+
+            // the move applied the pending rollback of left, so no snapshot of an earlier state of left is left (the
+            // deferred gdn commit keeps the rows it did not drop, so it can still roll back within them; rs_replay
+            // spends the rollback bound on the first rollback)
+            CTX_REQUIRE(!c.rollback || gdn_deferred_active(ctx.get()) ||
+                        !llama_memory_seq_rm(llama_get_memory(ctx.get()), left, n_prompt + n_keep - 1, -1),
+                    std::string(c.name) + ": a second rollback was accepted after the move applied the first one");
+
+            const llama_pos pos = chunks_left.back().second;
+            chunks_left.push_back({ pos, pos + 1 });
+            seq_out got_left = capture_logits(decode_seqs(ctx.get(), { left }, pos, pos + 1));
+
+            capture_state(ctx.get(), c.b, n_prompt + 1, got_b);
+            capture_state(ctx.get(), left, pos + 1, got_left);
+
+            case_result res = check(c.name, c.b, got_b, reference(c.unified, c.b, { { 0, n_prompt }, { n_prompt, n_prompt + 1 } }));
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+
+            res = check(c.name, left, got_left, reference(c.unified, left, chunks_left));
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+        }
+
+        return ran ? case_result::pass() : case_result::skip("n_rs_seq is too small");
+    }
+};
+
+// the rows of each rollback snapshot copy that build_rs adds for the extra states moved out by a ubatch
+struct snapshot_rows {
+    std::vector<int64_t> rows;
+
+    static bool record(ggml_tensor * t, bool ask, void * user_data) {
+        if (ask && strcmp(t->name, "rs_snapshots") == 0) {
+            static_cast<snapshot_rows *>(user_data)->rows.push_back(t->src[0]->ne[1]);
+        }
+        return false;
+    }
+};
+
+// one batch holds a draft of seq left and one token of seqs a and b: the split emits left alone first, then the
+// ubatch {a, b} moves left out of the cell between them. left must still roll back to its own snapshot, whatever
+// rollback bound the cell it lands in held for b (0 after b's prompt, 2 after a 3-token step of b). a neighbour that
+// drafts too but keeps its cell between them must roll back as well, and only the snapshots of left are copied.
+struct case_multi_seq_swap_rollback : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "swap-rollback"; }
+
+    const char * description() const override {
+        return "roll back a seq that a later ubatch of the same batch moved, against a reference context";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (arch_reserves_single_seq(mr.model)) {
+            return "its reserve uses n_seqs = 1";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos n_prompt = 16;
+        constexpr llama_pos n_draft  = 3;
+        constexpr llama_pos n_keep   = 1;
+        constexpr llama_pos n_step_b = 3; // b's step before the batch, so that its cell can roll back 2 tokens
+        constexpr double    nmse_eps = 1e-4; // see case_multi_seq_split_replay
+
+        struct rollback_case {
+            const char *              name;
+            bool                      unified;
+            std::vector<llama_seq_id> order;     // the seqs take their cells in this order, left between a and b
+            llama_seq_id              a;
+            llama_seq_id              b;         // the cell of b receives left
+            llama_seq_id              left;
+            llama_seq_id              neighbour; // drafts too, from the cell between left and b (-1 = none)
+            bool                      b_step;    // b decodes a short step first, so its cell keeps a nonzero rollback bound
+        };
+
+        // see case_multi_seq_cell_swap for the realloc check
+        const auto make_ctx_seqs = [&](const rollback_case & c, snapshot_rows * rows) {
+            ctx_opts opts;
+            opts.n_ctx             = 256;
+            opts.n_batch           = 64;
+            opts.n_ubatch          = 64;
+            opts.n_seq_max         = (uint32_t) c.order.size();
+            opts.n_rs_seq          = 8;
+            opts.kv_unified        = c.unified ? 1 : 0;
+            opts.realloc_check     = false;
+            opts.cb_eval           = rows ? snapshot_rows::record : nullptr;
+            opts.cb_eval_user_data = rows;
+            return mr.ctx(opts);
+        };
+
+        using pos_range  = std::pair<llama_pos, llama_pos>;
+        using chunk_list = std::vector<std::pair<llama_seq_id, pos_range>>;
+
+        // decodes each chunk {seq, [p0, p1)} in one batch, in order, and returns the logits of the last token
+        const auto decode_chunks = [&](llama_context * ctx, const chunk_list & chunks) -> const float * {
+            common_batch batch(ctx);
+            for (const auto & [s, range] : chunks) {
+                for (llama_pos pos = range.first; pos < range.second; ++pos) {
+                    batch.add(gen_token(n_vocab, s, pos), pos, s, pos + 1 == range.second);
+                }
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return nullptr;
+            }
+            return llama_get_logits_ith(ctx, -1);
+        };
+
+        // with rs_replay the state is read after a further ubatch of n_rs_seq + 1 tokens, see case_multi_seq_cell_swap
+        const auto flushed_state = [&](llama_context * ctx, llama_seq_id seq, llama_pos pos, seq_state & state) {
+            const llama_pos n_flush = rs_replay_active(ctx) ? (llama_pos) llama_n_rs_seq(ctx) + 1 : 0;
+            return (n_flush == 0 || decode_chunks(ctx, { { seq, { pos, pos + n_flush } } }) != nullptr) &&
+                   get_seq_state_split(ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state);
+        };
+
+        // the logits barely depend on the recurrent state of the generated models, so the state is compared too
+        const auto check = [&](const rollback_case & c, llama_context * ctx, llama_seq_id seq, const float * logits,
+                const std::vector<pos_range> & history) -> case_result {
+            const char * name = c.name;
+
+            llama_context_ptr ctx_ref = make_ctx_seqs(c, nullptr);
+            const float * logits_ref = nullptr;
+            for (const auto & range : history) {
+                logits_ref = ctx_ref ? decode_chunks(ctx_ref.get(), { { seq, range } }) : nullptr;
+            }
+            if (!logits || !logits_ref) {
+                return case_result::fail(std::string(name) + ": decode of seq " + std::to_string(seq) + " failed");
+            }
+            const double nmse_logits = compare_logits(logits_ref, logits, n_vocab).nmse();
+
+            seq_state state;
+            seq_state state_ref;
+            const llama_pos pos = history.back().second;
+            if (!flushed_state(ctx, seq, pos, state) || !flushed_state(ctx_ref.get(), seq, pos, state_ref)) {
+                return case_result::fail(std::string(name) + ": state read of seq " + std::to_string(seq) + " failed");
+            }
+
+            const double nmse_state = seq_state_nmse(state_ref, state);
+            if (!(nmse_logits <= nmse_eps) || !(nmse_state <= nmse_eps)) { // a NaN nmse fails too
+                TLOG_ERR("%s: %s: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
+                return case_result::fail(std::string(name) + ": seq " + std::to_string(seq) + " mismatch");
+            }
+            TLOG_INF("%s: %s: seq %d matched (logits nmse %g, state nmse %g)\n", __func__, name, seq, nmse_logits, nmse_state);
+            return case_result::pass();
+        };
+
+        // without a unified cache the split takes increasing seq ids, so a and b are 0 and 1 there. with a neighbour
+        // the split runs left and the neighbour first (alone or together), then {a, b}
+        const rollback_case cases[] = {
+            { "unified refused",   true,  { 0, 1, 2 },    0, 2, 1, -1, false },
+            { "split refused",     false, { 0, 2, 1 },    0, 1, 2, -1, false },
+            { "unified stale",     true,  { 0, 1, 2 },    0, 2, 1, -1, true  },
+            { "split stale",       false, { 0, 2, 1 },    0, 1, 2, -1, true  },
+            { "unified neighbour", true,  { 0, 1, 2, 3 }, 0, 3, 1,  2, false },
+            { "split neighbour",   false, { 0, 2, 3, 1 }, 0, 1, 2,  3, false },
+        };
+
+        bool ran = false;
+
+        const std::vector<pos_range> history_rolled_back = {
+            { 0, n_prompt }, { n_prompt, n_prompt + n_keep }, { n_prompt + n_keep, n_prompt + n_keep + 1 } };
+
+        // rolls seq back to its first draft token, decodes one more and compares it with its reference
+        const auto check_rollback = [&](const rollback_case & c, llama_context * ctx, llama_seq_id seq) -> case_result {
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx), seq, n_prompt + n_keep, -1),
+                    std::string(c.name) + ": the rollback of seq " + std::to_string(seq) + " was refused");
+
+            const float * logits = decode_chunks(ctx, { { seq, { n_prompt + n_keep, n_prompt + n_keep + 1 } } });
+            std::vector<float> got = logits ? std::vector<float>(logits, logits + n_vocab) : std::vector<float>();
+            return check(c, ctx, seq, logits ? got.data() : nullptr, history_rolled_back);
+        };
+
+        const auto run_case = [&](const rollback_case & c) -> case_result {
+            snapshot_rows     rows;
+            llama_context_ptr ctx = make_ctx_seqs(c, &rows);
+            if (!ctx) {
+                return case_result::fail(std::string(c.name) + ": failed to init context");
+            }
+            if (llama_n_rs_seq(ctx.get()) < (uint32_t) n_draft) {
+                return case_result::pass();
+            }
+            ran = true;
+
+            const llama_seq_id left = c.left;
+
+            bool ok = true;
+            for (llama_seq_id s : c.order) {
+                ok = ok && decode_chunks(ctx.get(), { { s, { 0, n_prompt } } }) != nullptr;
+            }
+
+            std::vector<pos_range> history_b = { { 0, n_prompt } };
+            if (c.b_step) {
+                ok = ok && decode_chunks(ctx.get(), { { c.b, { n_prompt, n_prompt + n_step_b } } }) != nullptr;
+                history_b.push_back({ n_prompt, n_prompt + n_step_b });
+            }
+            CTX_REQUIRE(ok, std::string(c.name) + ": prompt decode failed");
+
+            const llama_pos pos_b = history_b.back().second;
+            history_b.push_back({ pos_b, pos_b + 1 });
+
+            // b comes last, so the logits of the batch are b's
+            chunk_list chunks = { { left, { n_prompt, n_prompt + n_draft } } };
+            if (c.neighbour >= 0) {
+                chunks.push_back({ c.neighbour, { n_prompt, n_prompt + n_draft } });
+            }
+            chunks.push_back({ c.a, { n_prompt, n_prompt + 1 } });
+            chunks.push_back({ c.b, { pos_b, pos_b + 1 } });
+
+            rows.rows.clear();
+            const float * logits = decode_chunks(ctx.get(), chunks);
+            // the copies of the batch alone: check() flushes seq b through ctx
+            const std::vector<int64_t> batch_rows = rows.rows;
+            std::vector<float> got_b = logits ? std::vector<float>(logits, logits + n_vocab) : std::vector<float>();
+            case_result res = check(c, ctx.get(), c.b, logits ? got_b.data() : nullptr, history_b);
+            if (res.status != test_status::PASS) {
+                return res;
+            }
+
+            // only left moved, so each copy holds its snapshots 1..rs_max, none of the neighbour's. the deferred commit,
+            // rs_replay and memories without recurrent states (deepseek4) keep no snapshots, so they copy none; with
+            // snapshots the states of left are copied at least once
+            const bool   snapshots     = llama_memory_rs_snapshots(llama_get_memory(ctx.get()));
+            const size_t n_left_copies = std::count(batch_rows.begin(), batch_rows.end(), (int64_t) n_draft - 1);
+            const bool   rows_ok       = snapshots ? !batch_rows.empty() && n_left_copies == batch_rows.size() : batch_rows.empty();
+            TLOG_INF("%s: %s: %zu snapshot copies\n", __func__, c.name, batch_rows.size());
+            CTX_REQUIRE(rows_ok, std::string(c.name) + ": a snapshot copy holds other rows than the moved seq's");
+
+            // the neighbour rolls back first: on inkling2 with a unified cache, a seq that rolls back after another seq's
+            // rollback and decode drifts, also without a move
+            if (c.neighbour >= 0) {
+                res = check_rollback(c, ctx.get(), c.neighbour);
+                if (res.status != test_status::PASS) {
+                    return res;
+                }
+            }
+            return check_rollback(c, ctx.get(), left);
+        };
+
+        // every sub-case runs, so a failure names all the layouts it breaks
+        std::string failed;
+        for (const auto & c : cases) {
+            const case_result res = run_case(c);
+            if (res.status != test_status::PASS) {
+                TLOG_ERR("%s: %s\n", __func__, res.reason.c_str());
+                failed += (failed.empty() ? "" : "; ") + res.reason;
+            }
+        }
+        if (!failed.empty()) {
+            return case_result::fail(failed);
+        }
+
+        return ran ? case_result::pass() : case_result::skip("n_rs_seq is too small");
+    }
+};
+
+// sequences of different lengths decoded in one batch, with a ubatch smaller than the batch so that the
+// sequences of a ubatch differ in length and some are split across ubatches (ragged ubatches on hybrid
+// models, see llama_batch_allocr::split_ragged). Each seq must match a fresh context that decodes it alone.
+struct case_multi_seq_ragged : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "ragged"; }
+
+    const char * description() const override {
+        return "seqs of different lengths decoded in one batch, against a context per seq";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!llama_model_is_hybrid(mr.model)) {
+            return "not a hybrid model";
+        }
+
+        // plamo2 fails this with the equal split as well (its first seq differs from the alone run on CPU and CUDA)
+        char arch_str[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_str, sizeof(arch_str));
+        if (strcmp(arch_str, "plamo2") == 0) {
+            return "differs from the alone run with the equal split too";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr double nmse_eps = 1e-4; // see case_multi_seq_split_replay
+
+        // the steps mix ragged, equal-split and decode ubatches, whose graphs the reserve must all cover. the check is for
+        // the archs with ragged ubatches: the graphs of others (f.ex. the dsv4 cache) change with the layouts of the steps
+        char arch_str[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_str, sizeof(arch_str));
+        const bool realloc_check = strcmp(arch_str, "qwen35") == 0 || strcmp(arch_str, "qwen35moe") == 0;
+
+        const auto make_ctx_ragged = [&]() {
+            ctx_opts opts;
+            opts.n_ctx         = 256;
+            opts.n_batch       = 64;
+            opts.n_ubatch      = 16;
+            opts.n_seq_max     = 3;
+            opts.kv_unified    = 1;
+            opts.realloc_check = realloc_check;
+            return mr.ctx(opts);
+        };
+
+        // per step and seq the positions [p0, p1) to decode
+        using range = std::pair<llama_pos, llama_pos>;
+        const std::vector<std::vector<range>> steps = {
+            { {  0, 13 }, {  0,  2 }, { 0,  7 } },
+            { { 13, 14 }, {  2, 11 }, { 7,  8 } },
+            { { 14, 20 }, { 11, 12 }, { 8, 30 } },
+        };
+
+        // decodes the given ranges of the given seqs in one batch, returns the logits of the last token of each seq
+        const auto decode = [&](llama_context * ctx, const std::vector<llama_seq_id> & seqs, const std::vector<range> & r) {
+            common_batch batch(ctx);
+            std::vector<int32_t> last(3, -1);
+            int32_t n_tokens = 0;
+            for (llama_seq_id s : seqs) {
+                for (llama_pos pos = r[s].first; pos < r[s].second; ++pos) {
+                    last[s] = n_tokens++;
+                    batch.add(gen_token(n_vocab, s, pos), pos, s, pos + 1 == r[s].second);
+                }
+            }
+            const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            std::vector<std::vector<float>> res(3);
+            for (llama_seq_id s : seqs) {
+                if (ok) {
+                    const float * l = llama_get_logits_ith(ctx, last[s]);
+                    res[s].assign(l, l + n_vocab);
+                }
+            }
+            return res;
+        };
+
+        llama_context_ptr ctx = make_ctx_ragged();
+        std::vector<llama_context_ptr> refs;
+        for (int s = 0; s < 3; ++s) {
+            refs.push_back(make_ctx_ragged());
+        }
+        CTX_REQUIRE(ctx && refs[0] && refs[1] && refs[2], "failed to init context");
+
+        for (size_t i = 0; i < steps.size(); ++i) {
+            const auto got = decode(ctx.get(), { 0, 1, 2 }, steps[i]);
+            for (llama_seq_id s = 0; s < 3; ++s) {
+                const auto ref = decode(refs[s].get(), { s }, steps[i]);
+                CTX_REQUIRE(!got[s].empty() && !ref[s].empty(),
+                        "step " + std::to_string(i) + ": decode of seq " + std::to_string(s) + " failed");
+
+                std::vector<uint8_t> st_got;
+                std::vector<uint8_t> st_ref;
+                CTX_REQUIRE(get_seq_state(ctx.get(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, st_got) &&
+                            get_seq_state(refs[s].get(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, st_ref),
+                        "step " + std::to_string(i) + ": state of seq " + std::to_string(s) + " failed");
+
+                const double nmse_logits = compare_logits(ref[s].data(), got[s].data(), n_vocab).nmse();
+                const double nmse_state = seq_state_nmse(st_ref, st_got);
+                if (nmse_logits > nmse_eps || nmse_state > nmse_eps) {
+                    TLOG_ERR("%s: step %zu: seq %d mismatch (logits nmse %g, state nmse %g)\n", __func__, i, s, nmse_logits, nmse_state);
+                    return case_result::fail("step " + std::to_string(i) + ": seq " + std::to_string(s) + " mismatch");
+                }
+                TLOG_INF("%s: step %zu: seq %d matched (logits nmse %g, state nmse %g)\n", __func__, i, s, nmse_logits, nmse_state);
+            }
+        }
+
+        return case_result::pass();
+    }
+};
+
+// decodes a prefill, then a short ubatch of n_short tokens, and rolls back to keep only the short ubatch's first token
+static bool decode_short_ubatch_and_roll_back(llama_context * ctx,
+                                              int32_t         n_vocab,
+                                              llama_pos       n_prefill,
+                                              llama_pos       n_short) {
+    return decode_gen(ctx, n_vocab, 0, 0, n_prefill) && decode_gen(ctx, n_vocab, 0, n_prefill, n_prefill + n_short) &&
+           llama_memory_seq_rm(llama_get_memory(ctx), 0, n_prefill + 1, -1);
+}
+
+// replays tokens of another sequence on both contexts from p0 and accumulates their logits difference
+static bool replay_logits_diff(llama_context * ctx_a,
+                               llama_context * ctx_b,
+                               int32_t         n_vocab,
+                               llama_pos       p0,
+                               uint32_t        n_replay,
+                               logits_diff &   diff) {
+    for (uint32_t i = 0; i < n_replay; ++i) {
+        const llama_pos   pos = p0 + (llama_pos) i;
+        const llama_token tok = gen_token(n_vocab, 1, pos);
+        if (!decode_one(ctx_a, tok, pos) || !decode_one(ctx_b, tok, pos)) {
+            return false;
+        }
+        const float * l_a = llama_get_logits_ith(ctx_a, 0);
+        const float * l_b = llama_get_logits_ith(ctx_b, 0);
+        if (l_a == nullptr || l_b == nullptr) {
+            return false;
+        }
+        diff.add(l_a, l_b, n_vocab);
+    }
+    return true;
+}
+
+// the deepest rollback inside a ubatch shorter than n_rs_seq + 1 must restore the same state as in a context whose
+// n_rs_seq + 1 rollback slots that ubatch fills exactly
+struct case_short_ubatch_rollback : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "rollback_short"; }
+
+    const char * description() const override {
+        return "rolling back inside a ubatch shorter than n_rs_seq + 1 replays exactly like a context it fills";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos n_prefill = 16;
+        constexpr llama_pos n_short   = 4;
+        constexpr uint32_t  n_rs_fill = n_short - 1;  // n_rs_seq + 1 = n_short
+        constexpr uint32_t  n_rs_wide = 8;            // n_rs_seq + 1 > n_short
+        constexpr uint32_t  n_replay  = 3;
+
+        // reserve for the prefill, the widest ubatch this case decodes
+        const auto make_ctx = [&](uint32_t n_rs_seq) {
+            ctx_opts opts;
+            opts.n_batch   = (uint32_t) n_prefill;
+            opts.n_ubatch  = (uint32_t) n_prefill;
+            opts.n_seq_max = 1;
+            opts.n_rs_seq  = n_rs_seq;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr ctx_fill = make_ctx(n_rs_fill);
+        llama_context_ptr ctx_wide = make_ctx(n_rs_wide);
+        if (!ctx_fill || !ctx_wide) {
+            return case_result::fail();
+        }
+        if (llama_n_rs_seq(ctx_fill.get()) != n_rs_fill || llama_n_rs_seq(ctx_wide.get()) != n_rs_wide) {
+            return case_result::skip("partial rollback is disabled");
+        }
+
+        CTX_REQUIRE(decode_short_ubatch_and_roll_back(ctx_fill.get(), n_vocab, n_prefill, n_short) &&
+                        decode_short_ubatch_and_roll_back(ctx_wide.get(), n_vocab, n_prefill, n_short),
+                    "the prefill, short ubatch or rollback failed");
+
+        logits_diff diff;
+        CTX_REQUIRE(replay_logits_diff(ctx_fill.get(), ctx_wide.get(), n_vocab, n_prefill + 1, n_replay, diff),
+                    "the replay after the rollback failed");
+
+        // both contexts run the same arithmetic on the same tokens
+        CTX_REQUIRE(diff.nmse() == 0.0,
+                    string_format("replay logits differ (max diff %g, nmse %g)", (double) diff.diff_max, diff.nmse()));
+
+        return case_result::pass();
+    }
+};
+
+// a partial rollback restores the state of the seq from a snapshot cell, which changes the moved range of the next
+// ubatch while its shape stays the same. a graph that gathers the states through s_copy fits any moved range and is
+// reused, a graph that reads them in place is rebuilt. both replay like a context that never rolled back
+struct case_rollback_graph_reuse : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "rollback_reuse"; }
+
+    const char * description() const override {
+        return "after a rollback the graph is reused unless it reads the states in place, and the replay matches";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos n_prefill = 16;
+        constexpr llama_pos n_step    = 4;
+        constexpr llama_pos n_keep    = 2; // tokens of the last step kept by the rollback
+        constexpr double    nmse_eps  = 1e-4; // the reference splits the history into other ubatches
+
+        // b12859's build_rs gathers the states, and the deferred gdn base states are read in place (s_copy_moved) only
+        // when the context keeps one cell per seq (s_base_inplace). this case keeps n_rs_seq cells, so no arch reads
+        // the states in place here and every graph must be reused
+        const bool in_place = false;
+
+        // a graph that reads the states in place is rebuilt after the rollback for a non-empty moved range, which the
+        // reservation (made with an empty range) does not cover: the scheduler grows its buffers there, by an amount
+        // that depends on the backend (CUDA, Metal and Vulkan, not the CPU), so only those contexts skip the realloc
+        // check. the reused graphs keep it
+        const auto make_ctx = [&]() {
+            ctx_opts opts;
+            opts.n_batch       = (uint32_t) n_prefill;
+            opts.n_ubatch      = (uint32_t) n_prefill;
+            opts.n_seq_max     = 1;
+            opts.n_rs_seq      = 8;
+            opts.realloc_check = !in_place;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr ctx     = make_ctx();
+        llama_context_ptr ctx_ref = make_ctx();
+        if (!ctx || !ctx_ref) {
+            return case_result::fail();
+        }
+        if (llama_n_rs_seq(ctx.get()) < (uint32_t) n_step) {
+            return case_result::skip("partial rollback is disabled");
+        }
+
+        const llama_pos p_roll = n_prefill + n_step + n_keep;
+
+        llama_tokens tokens(p_roll + n_step);
+        for (llama_pos pos = 0; pos < (llama_pos) tokens.size(); ++pos) {
+            tokens[pos] = gen_token(n_vocab, 0, pos);
+        }
+
+        const auto n_reused = [](llama_context * c) { return llama_perf_context(c).n_reused; };
+
+        // two steps whose states stay in their own cells: the second one reuses the graph of the first
+        CTX_REQUIRE(decode_seq(ctx.get(), tokens, 0, n_prefill, 0, true) &&
+                    decode_seq(ctx.get(), tokens, n_prefill, n_prefill + n_step, 0, true),
+                "the prefill or the first step failed");
+        const int32_t n_reused_0 = n_reused(ctx.get());
+        CTX_REQUIRE(decode_seq(ctx.get(), tokens, n_prefill + n_step, n_prefill + 2*n_step, 0, true),
+                "the second step failed");
+        if (n_reused(ctx.get()) == n_reused_0) {
+            return case_result::skip("the graph of an identical step is not reused");
+        }
+
+        // keep n_keep tokens of the second step, then decode a step of the same shape
+        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, p_roll, -1), "the rollback failed");
+        const int32_t n_reused_1 = n_reused(ctx.get());
+        CTX_REQUIRE(decode_seq(ctx.get(), tokens, p_roll, p_roll + n_step, 0, true), "the step after the rollback failed");
+        const bool reused = n_reused(ctx.get()) > n_reused_1;
+
+        CTX_REQUIRE(decode_seq(ctx_ref.get(), tokens, 0, n_prefill, 0, true) &&
+                    decode_seq(ctx_ref.get(), tokens, n_prefill, n_prefill + n_step, 0, true) &&
+                    decode_seq(ctx_ref.get(), tokens, n_prefill + n_step, p_roll, 0, true) &&
+                    decode_seq(ctx_ref.get(), tokens, p_roll, p_roll + n_step, 0, true),
+                "the reference decode failed");
+
+        const float * logits     = llama_get_logits_ith(ctx.get(), -1);
+        const float * logits_ref = llama_get_logits_ith(ctx_ref.get(), -1);
+        CTX_REQUIRE(logits != nullptr && logits_ref != nullptr, "missing logits");
+
+        const logits_diff diff = compare_logits(logits_ref, logits, n_vocab);
+        TLOG_INF("%s: in place %d, graph reused %d, nmse %g\n", __func__, in_place, reused, diff.nmse());
+
+        CTX_REQUIRE(diff.nmse() <= nmse_eps,
+                string_format("replay logits differ (max diff %g, nmse %g)", (double) diff.diff_max, diff.nmse()));
+        CTX_REQUIRE(reused != in_place,
+                in_place ? "a graph that reads the states in place was reused for another moved range"
+                         : "a graph that does not depend on the moved range was rebuilt");
+
+        return case_result::pass();
+    }
+};
+
+// with LLAMA_GDN_DEFERRED the other cases assert by the mode the context runs, so a device that turns the request off
+// would leave the deferred commit untested without a word: this case reports it
+struct case_gdn_deferred_mode : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    bool uses_fill() const override { return false; }
+
+    const char * name() const override { return "deferred-mode"; }
+
+    const char * description() const override {
+        return "a context runs the deferred gated delta net commit that LLAMA_GDN_DEFERRED requests";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!gdn_deferred_requested(mr.model)) {
+            return "LLAMA_GDN_DEFERRED is not set for an arch that implements it";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_rs_seq = 8;
+        llama_context_ptr ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx != nullptr, "failed to init context");
+
+        if (!gdn_deferred_active(ctx.get())) {
+            return case_result::skip("LLAMA_GDN_DEFERRED is ignored: init fell back to the snapshots on this device");
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
     cases.push_back(std::make_unique<case_rollback>());
     cases.push_back(std::make_unique<case_rollback_bound>());
+    cases.push_back(std::make_unique<case_short_ubatch_rollback>());
+    cases.push_back(std::make_unique<case_rollback_graph_reuse>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
     cases.push_back(std::make_unique<case_clear>());
+    cases.push_back(std::make_unique<case_multi_seq_cell_swap>());
+    cases.push_back(std::make_unique<case_multi_seq_swap_rollback>());
+    cases.push_back(std::make_unique<case_multi_seq_ragged>());
+    cases.push_back(std::make_unique<case_gdn_deferred_mode>());
 
     return cases;
 }

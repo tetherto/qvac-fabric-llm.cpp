@@ -69,12 +69,18 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+// length of the kv_rows lists, 0 for the dense mask over the whole cache
+// not in training: that path attends to k_cur/v_cur instead of the cache
+static uint32_t get_n_kv_rows(const llama_kv_cache_context * mctx, const llama_cparams & cparams) {
+    return cparams.fused_kv_rows && !cparams.training ? mctx->get_n_kv_rows() : 0;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = attn_mask.allow_rows ? get_n_kv_rows(mctx, cparams) : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -109,9 +115,10 @@ static llm_attn_mask build_attn_inp_attn_mask(
         const llama_cparams & cparams) {
     llm_attn_mask attn_mask;
 
-    attn_mask.n_kv = mctx->get_n_kv();
+    attn_mask.n_kv       = mctx->get_n_kv();
+    attn_mask.allow_rows = true;
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = get_n_kv_rows(mctx, cparams);
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -526,20 +533,53 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
     }
 }
 
-void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+// fills the recurrent state copy indices of a ubatch
+// the length of s_copy: the source of each of the n_rs states, then of the rollback snapshots that the extra states
+// moved out by the ubatch take along (see build_rs)
+static int64_t llm_graph_rs_n_copy(const llama_memory_recurrent_context * mctx, uint32_t n_seqs) {
+    return (int64_t) mctx->get_n_rs() + mctx->get_n_snapshot_rows(n_seqs);
+}
+
+static void llm_graph_set_input_rs(llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
-        int32_t * data = (int32_t *) s_copy->data;
+    if (inp->seq_off) {
+        GGML_ASSERT(ubatch->is_ragged() && ggml_nelements(inp->seq_off) == ubatch->n_seqs + 1);
+        ggml_backend_tensor_set(inp->seq_off, ubatch->seq_off, 0, ggml_nbytes(inp->seq_off));
+    }
+
+    // the deferred gdn inputs read the pending rollback, which s_copy() below consumes
+    if (inp->rec_idx) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy_base->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp->rec_idx->buffer));
+        mctx->set_input_gdn_deferred((int32_t *) inp->s_copy_base->data, (int32_t *) inp->rec_idx->data, *ubatch);
+    }
+
+    if (inp->s_copy) {
+        // with the deferred gdn commit no graph node may read s_copy, but s_copy() still has to
+        // consume the pending rollback
+        int32_t * data = nullptr;
+        if (inp->s_copy->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy->buffer));
+            data = (int32_t *) inp->s_copy->data;
+        }
 
         // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
         for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->s_copy(i);
+            const int32_t src = mctx->s_copy(i);
+            if (data) {
+                data[i] = src;
+            }
+        }
+
+        GGML_ASSERT(ggml_nelements(inp->s_copy) == llm_graph_rs_n_copy(mctx, ubatch->n_seqs));
+        if (inp->s_snap_dst && inp->s_snap_dst->buffer) {
+            GGML_ASSERT(data && ggml_backend_buffer_is_host(inp->s_snap_dst->buffer));
+            mctx->set_input_snapshot_rows(ubatch->n_seqs, data + n_rs, (int32_t *) inp->s_snap_dst->data);
         }
     }
 
-    set_input_rep(mctx, ubatch);
+    inp->set_input_rep(mctx, ubatch);
 }
 
 void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
@@ -568,6 +608,23 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     }
 }
 
+// only the deferred gdn base states read in place (s_copy_moved, see build_rs_ssm) make the topology depend on the
+// moved range, other graphs can be reused for any range
+static bool llm_graph_rs_moved_match(const llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx, uint32_t n_seqs) {
+    if (!inp->s_base_inplace) {
+        return true;
+    }
+
+    uint32_t i0;
+    uint32_t i1;
+    mctx->get_moved_range(n_seqs, i0, i1);
+    return inp->mv0 == i0 && inp->mv1 == i1;
+}
+
+void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+    llm_graph_set_input_rs(this, mctx, ubatch);
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
@@ -575,13 +632,16 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     bool res = true;
 
-    res &= s_copy->ne[0] == mctx->get_n_rs();
+    res &= s_copy->ne[0] == llm_graph_rs_n_copy(mctx, params.ubatch.n_seqs);
 
     res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
+    res &= llm_graph_rs_moved_match(this, mctx, params.ubatch.n_seqs);
+    res &= s_base_inplace == mctx->get_s_base_inplace(params.ubatch.n_seqs);
+    res &= (seq_off != nullptr) == params.ubatch.is_ragged();
 
     return res;
 }
@@ -1271,25 +1331,17 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
-
-    inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+    llm_graph_set_input_rs(inp_rs.get(), mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -1304,13 +1356,16 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= llm_graph_rs_moved_match(inp_rs.get(), mctx->get_recr(), params.ubatch.n_seqs);
+    res &= inp_rs->s_base_inplace == mctx->get_recr()->get_s_base_inplace(params.ubatch.n_seqs);
+    res &= (inp_rs->seq_off != nullptr) == params.ubatch.is_ragged();
 
     return res;
 }
@@ -1326,19 +1381,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
         mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
-
-    inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+    llm_graph_set_input_rs(inp_rs.get(), mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
@@ -1352,13 +1395,16 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= llm_graph_rs_moved_match(inp_rs.get(), mctx->get_recr(), params.ubatch.n_seqs);
+    res &= inp_rs->s_base_inplace == mctx->get_recr()->get_s_base_inplace(params.ubatch.n_seqs);
+    res &= (inp_rs->seq_off != nullptr) == params.ubatch.is_ragged();
 
     return res;
 }
@@ -1386,19 +1432,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
-
-    inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+    llm_graph_set_input_rs(inp_rs.get(), mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
@@ -1426,13 +1460,15 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= llm_graph_rs_moved_match(inp_rs.get(), mctx->get_recr(), params.ubatch.n_seqs);
+    res &= inp_rs->s_base_inplace == mctx->get_recr()->get_s_base_inplace(params.ubatch.n_seqs);
 
     return res;
 }
@@ -1468,19 +1504,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
     }
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
-
-    inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+    llm_graph_set_input_rs(inp_rs.get(), mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -1514,13 +1538,16 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= inp_rs->s_copy->ne[0] == llm_graph_rs_n_copy(mctx->get_recr(), params.ubatch.n_seqs);
 
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= llm_graph_rs_moved_match(inp_rs.get(), mctx->get_recr(), params.ubatch.n_seqs);
+    res &= inp_rs->s_base_inplace == mctx->get_recr()->get_s_base_inplace(params.ubatch.n_seqs);
+    res &= (inp_rs->seq_off != nullptr) == params.ubatch.is_ragged();
 
     return res;
 }
@@ -1536,7 +1563,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     }
 
     for (auto seq_id : active_samplers) {
-        if (samplers.find(seq_id) == samplers.end()) {
+        if (samplers.find(seq_id) == samplers.end() || samplers_paused.count(seq_id) > 0) {
             continue;
         }
 
@@ -1549,7 +1576,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
-    if (samplers.size() != params.samplers.size()) {
+    if (samplers.size() != params.samplers.size() || samplers_paused != params.samplers_paused) {
         return false;
     }
 
@@ -1598,6 +1625,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    sampling_row_size = {};
 
     params = {};
 
@@ -1756,13 +1784,15 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
-    hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+    coreml_ffn       (params.coreml_ffn),
+    hdmd             (params.hdmd ? params.hdmd : model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    samplers_paused  (params.samplers_paused),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -2509,17 +2539,32 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
+        // Avoid division by zero, clamp to smallest number representable by F16
+        // Under training, build the equivalent max(x, eps) = x + relu(eps - x)
+        // using non-view ops so the gradient walk stays legal. The relu trick
+        // produces a fresh tensor at each step.
+        const float weights_sum_eps = 6.103515625e-5f;
         if (arch == LLM_ARCH_DEEPSEEK41) {
             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
         } else if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
+        } else if (cparams.training_ctx) {
+            ggml_tensor * shifted = ggml_scale_bias(ctx0, weights_sum, -1.0f, weights_sum_eps);
+            ggml_tensor * relu_shifted = ggml_relu(ctx0, shifted);
+            weights_sum = ggml_add(ctx0, weights_sum, relu_shifted);
         } else {
-            // Avoid division by zero, clamp to smallest number representable by F16
-            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+            weights_sum = ggml_clamp(ctx0, weights_sum, weights_sum_eps, INFINITY);
         }
         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
 
+        // Under training, materialize the broadcast so div's src1 backward
+        // doesn't hit ggml's broadcast-reduction gap (div grad w.r.t. src1 has
+        // no repeat_back step). Inference keeps the implicit broadcast for
+        // perf, ggml_repeat is a no-op when shapes already match
+        if (cparams.training_ctx) {
+            weights_sum = ggml_repeat(ctx0, weights_sum, weights);
+        }
         weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
         cb(weights, "ffn_moe_weights_norm", il);
 
@@ -3468,7 +3513,10 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il) const {
-    GGML_ASSERT(v_mla == nullptr);
+    // TurboQuant/PolarQuant KV-cache rotation is incompatible with MLA absorption
+    // (DeepSeek-V2/V3 pass wv_b as v_mla here). Only enforce when the rotation
+    // path is actually active; otherwise this overload must still support MLA.
+    GGML_ASSERT(!(inp->self_k_rot[il] || inp->self_v_rot[il]) || v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
@@ -3512,8 +3560,17 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
-    const auto & kv_rows = inp->self_attn_mask.rows;
+    ggml_tensor * kq_mask = inp->self_attn_mask.raw;
+    const auto & kv_rows  = inp->self_attn_mask.rows;
+
+    // trim the mask to the KV length (not needed for the kv_rows path, there the mask follows the row list)
+    if (!kv_rows && kq_mask->ne[0] != k->ne[2]) {
+        GGML_ASSERT(k->ne[2] <= kq_mask->ne[0]);
+        kq_mask = ggml_view_4d(ctx0, kq_mask,
+                k->ne[2], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], 0);
+        kq_mask = ggml_cont(ctx0, kq_mask);
+    }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
@@ -3805,6 +3862,15 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+
+    // Same rationale as above for the ISWA path: trim the mask to the KV length (not needed for the kv_rows path, there the mask follows the row list)
+    if (!kv_rows && kq_mask->ne[0] != k->ne[2]) {
+        GGML_ASSERT(k->ne[2] <= kq_mask->ne[0]);
+        kq_mask = ggml_view_4d(ctx0, kq_mask,
+                k->ne[2], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], 0);
+        kq_mask = ggml_cont(ctx0, kq_mask);
+    }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
@@ -4148,10 +4214,14 @@ ggml_tensor * llm_graph_context::build_rs(
             int32_t   rs_zero,
         const llm_graph_get_rows_fn & get_state_rows,
                bool   in_place,
-               bool   from_cache) const {
+               bool   from_cache,
+        ggml_tensor * snap_dst) const {
 
     GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+
+    // the rollback snapshots that a cell moved out by the ubatch takes along (see find_slot), as rows of states
+    const int64_t n_snap = snap_dst ? snap_dst->ne[0] : 0;
 
     // Clear a single state which will then be copied to the other cleared states.
     // Note that this is a no-op when the view is zero-sized.
@@ -4160,9 +4230,10 @@ ggml_tensor * llm_graph_context::build_rs(
 
     // copy states
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
-    // one gather of the states i0..n_rs (ubatch states then extra states), sized by n_rs so the reserve covers every split
-    // {state_size, rs_size} -> {state_size, n_rs - i0}
-    const int64_t i0 = n_rs - state_copy->ne[0];
+    // one gather of the states i0..n_rs (ubatch states then extra states), then of the snapshots of the moved extra
+    // states, sized by n_rs so the reserve covers every split. one gather reads every source before the ubatch writes
+    // {state_size, rs_size} -> {state_size, n_rs - i0 + n_snap}
+    const int64_t i0 = n_rs + n_snap - state_copy->ne[0];
 
     ggml_tensor * states_all = ggml_get_rows(ctx0, states, state_copy);
 
@@ -4175,10 +4246,13 @@ ggml_tensor * llm_graph_context::build_rs(
     } else {
         // move the gathered states into their cells, the readers then read them from the cache
         // when the states are already in place the gather and the move have no rows, so the graph only changes in size
-        const int64_t n_move = in_place ? 0 : n_seqs;
+        // a gather that starts at state i0 (the deferred gdn base states, see build_rs_ssm) moves states i0..n_seqs
+        GGML_ASSERT(in_place || i0 <= n_seqs);
+        const int64_t m0     = in_place ? 0 : i0;
+        const int64_t n_move = in_place ? 0 : n_seqs - i0;
         ggml_build_forward_expand(gf, ggml_cpy(ctx0,
                 ggml_view_2d(ctx0, states_all, state_size, n_move, states_all->nb[1], 0),
-                ggml_view_2d(ctx0, states,     state_size, n_move, states->nb[1],     rs_head*states->nb[1])));
+                ggml_view_2d(ctx0, states,     state_size, n_move, states->nb[1],     (rs_head + m0)*states->nb[1])));
         // view of the cache: all readers must run after the move and before the new states are stored over it
         output_states = ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]);
     }
@@ -4190,6 +4264,13 @@ ggml_tensor * llm_graph_context::build_rs(
         ggml_cpy(ctx0,
             states_extra,
             ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
+
+    if (n_snap > 0) {
+        ggml_tensor * snaps = ggml_view_2d(ctx0, states_all, state_size, n_snap, states_all->nb[1], (n_rs - i0)*states_all->nb[1]);
+        ggml_tensor * cur   = ggml_set_rows(ctx0, states, snaps, snap_dst);
+        ggml_set_name(cur, "rs_snapshots");
+        ggml_build_forward_expand(gf, cur);
+    }
 
     return output_states;
 }
@@ -4206,12 +4287,46 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     const int64_t n_rs   = mctx_cur->get_n_rs();
     const int64_t n_seqs = ubatch.n_seqs;
 
-    inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+    // the gathers of build_rs end with the snapshot sources of the moved extra states
+    const int64_t n_copy = llm_graph_rs_n_copy(mctx_cur, n_seqs);
+
+    inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_copy);
     ggml_set_input(inp->s_copy);
     ggml_set_name(inp->s_copy, "rs_s_copy");
 
+    if (n_copy > n_rs) {
+        inp->s_snap_dst = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_copy - n_rs);
+        ggml_set_input(inp->s_snap_dst);
+        ggml_set_name(inp->s_snap_dst, "rs_snap_dst");
+    }
+
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
-    inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
+    inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_copy - 1, inp->s_copy->nb[0]);
+
+    mctx_cur->get_moved_range(n_seqs, inp->mv0, inp->mv1);
+
+    const int64_t i0 = inp->mv1 > inp->mv0 ? inp->mv0 : n_seqs;
+
+    if (mctx_cur->get_gdn_deferred()) {
+        inp->s_copy_base = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+        ggml_set_input(inp->s_copy_base);
+
+        inp->s_copy_moved = ggml_view_1d(ctx0, inp->s_copy_base, n_rs - i0, i0 * inp->s_copy_base->nb[0]);
+
+        inp->s_copy_base_main  = ggml_view_1d(ctx0, inp->s_copy_base, n_seqs, 0);
+        inp->s_copy_base_extra = ggml_view_1d(ctx0, inp->s_copy_base, n_rs - n_seqs, n_seqs * inp->s_copy_base->nb[0]);
+
+        inp->rec_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 3, n_seqs);
+        ggml_set_input(inp->rec_idx);
+    }
+
+    if (ubatch.is_ragged()) {
+        inp->seq_off = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs + 1);
+        ggml_set_input(inp->seq_off);
+        ggml_set_name(inp->seq_off, "rs_seq_off");
+    }
+
+    inp->s_base_inplace = mctx_cur->get_s_base_inplace(n_seqs);
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
@@ -4274,9 +4389,12 @@ ggml_tensor * llm_graph_context::build_rs(
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
 
+    // the snapshot rows of s_copy and s_snap_dst address the planes of the cache states
+    GGML_ASSERT(!inp->s_snap_dst || s->ne[1] == (int64_t) kv_state->get_size() * kv_state->get_n_planes());
+
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
-                    get_state_rows, in_place, from_cache);
+                    get_state_rows, in_place, from_cache, inp->s_snap_dst);
 }
 
 void llm_graph_context::build_conv_state_store(
@@ -4548,6 +4666,11 @@ void llm_graph_context::build_pooling(
         return;
     }
 
+    // the arch graph already produced its own pooled output (e.g. the laya decision head)
+    if (res->t_embd_pooled) {
+        return;
+    }
+
     ggml_tensor * inp = res->t_embd;
 
     //// find result_norm tensor for input
@@ -4695,6 +4818,16 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+static uint32_t sampling_row_elements(const ggml_tensor * t) {
+    return t ? (uint32_t) ggml_nelements(t) : 0;
+}
+
+static void update_sampling_row_size(llm_sampling_row_size & size, const llama_sampler_data & data) {
+    size.logits     = std::max(size.logits,     sampling_row_elements(data.logits));
+    size.probs      = std::max(size.probs,      sampling_row_elements(data.probs));
+    size.candidates = std::max(size.candidates, sampling_row_elements(data.candidates));
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
@@ -4703,15 +4836,21 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers, samplers_paused);
     res->add_input(std::move(inp_sampling));
 
+    // the rows of a paused sampler stay out of its chains, which then work on the first row and are not selected
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-        if (ubatch.output[i]) {
-            sampling_rows[ubatch.seq_id[i][0]].push_back(n_rows++);
+        if (!ubatch.output[i]) {
+            continue;
         }
+        const llama_seq_id seq_id = ubatch.seq_id[i][0];
+        if (samplers_paused.count(seq_id) == 0) {
+            sampling_rows[seq_id].push_back(n_rows);
+        }
+        n_rows++;
     }
 
     res->t_sampled.resize(n_rows, nullptr);
@@ -4756,6 +4895,8 @@ void llm_graph_context::build_sampling() const {
 
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            update_sampling_row_size(res->sampling_row_size, data);
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }

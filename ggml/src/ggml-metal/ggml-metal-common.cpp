@@ -32,11 +32,20 @@ bool ggml_metal_op_mul_mat_use_fwht(const struct ggml_tensor * op, size_t max_tg
            ggml_metal_fwht_supported_size(op->src[1]->ne[0], max_tg_mem);
 }
 
+struct ggml_metal_fwht_operands ggml_metal_fwht_signed_operands(const struct ggml_tensor * mul) {
+    const bool x_first = ggml_are_same_shape(mul, mul->src[0]);
+    return { x_first ? mul->src[0] : mul->src[1], x_first ? mul->src[1] : mul->src[0] };
+}
+
 bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne11 = op->src[1]->ne[1];
 
-    return !ggml_is_transposed(op->src[0]) &&
+    const bool full_f32 = op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                          ggml_get_op_params_i32(op, 3) == GGML_PREC_F32;
+
+    return !full_f32 &&
+           !ggml_is_transposed(op->src[0]) &&
            !ggml_is_transposed(op->src[1]) &&
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
@@ -49,20 +58,29 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
-// the most src1 rows of the few-row MMA kernels
-static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
-
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
 
-// weights per K step of the q5_K and generic few-row MMA kernels
+// weights per K step of the q5_K, q6_K, pq2_0 and generic few-row MMA kernels, and of the iq4 kernel
 static constexpr int64_t GGML_METAL_MMA_K_CHUNK = 64;
+static constexpr int64_t GGML_METAL_MMA_K_IQ4   = 32;
 
 enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt) {
     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1)) {
         return GGML_METAL_MMA_KIND_BLK;
     }
-    return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
+    if (type == GGML_TYPE_Q4_K && rt == 1) {
+        return GGML_METAL_MMA_KIND_Q4_K;
+    }
+    if (type == GGML_TYPE_IQ4_NL || (type == GGML_TYPE_IQ4_XS && rt == 2)) {
+        return GGML_METAL_MMA_KIND_IQ4;
+    }
+    switch (type) {
+        case GGML_TYPE_Q5_K:  return GGML_METAL_MMA_KIND_Q5_K;
+        case GGML_TYPE_Q6_K:  return GGML_METAL_MMA_KIND_Q6_K;
+        case GGML_TYPE_PQ2_0: return GGML_METAL_MMA_KIND_PQ2_0;
+        default:              return GGML_METAL_MMA_KIND_GEN;
+    }
 }
 
 int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op) {
@@ -73,6 +91,7 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
+        case GGML_TYPE_PQ2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -108,7 +127,11 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
     if (!ggml_metal_mul_mv_mma_type_supported(type)) {
         return 0;
     }
-    return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
+    switch (ggml_metal_mul_mv_mma_kind(type, rt)) {
+        case GGML_METAL_MMA_KIND_BLK: return ggml_blck_size(type);
+        case GGML_METAL_MMA_KIND_IQ4: return GGML_METAL_MMA_K_IQ4;
+        default:                      return GGML_METAL_MMA_K_CHUNK;
+    }
 }
 
 static bool ggml_metal_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
@@ -118,15 +141,13 @@ static bool ggml_metal_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
     return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type);
 }
 
-// the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)
+// the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra). F32 and BF16
+// start at 2: their weights in quantized models are small (MoE routers, GDN alpha/beta, the DFlash fc), and there the
+// mat-vec kernels are up to 3x slower at 2..5 rows
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     switch (type) {
-        case GGML_TYPE_F32:
-            return 6;
         case GGML_TYPE_TQ2_0:
             return 5;
-        case GGML_TYPE_BF16:
-            return 4;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_K:
@@ -142,6 +163,24 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     }
 }
 
+// the most src1 rows of the few-row MMA kernels; rows past the 16 of one threadgroup run as more threadgroups. Measured on
+// an M3 Ultra over the FFN mat-muls of Qwen3.8-27B (gate/up 17408x5120, down 5120x17408), where they beat mul_mm; Q6_K and
+// the types not measured keep 16
+static int64_t ggml_metal_mul_mv_mma_rows_max(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+            return 64;
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q5_K:
+            return 48;
+        default:
+            return 16;
+    }
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -150,13 +189,24 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
 
     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
-        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= ggml_metal_mul_mv_mma_rows_max(src0->type) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {
     return ggml_metal_mul_mv_mma_type_supported(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32;
+}
+
+bool ggml_metal_mul_mat_mv_may_add(const struct ggml_tensor * op) {
+    const ggml_type type = op->src[0]->type;
+
+    return (type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_MXFP4) && op->src[1]->type == GGML_TYPE_F32 &&
+        ggml_get_op_params_i32(op, 1) != GGML_HINT_SRC0_IS_HADAMARD;
+}
+
+bool ggml_metal_mul_mat_mv_use_add(const struct ggml_tensor * op) {
+    return ggml_metal_mul_mat_mv_may_add(op) && op->src[1]->ne[1] == 1;
 }
 
 // represents a memory range (i.e. an interval from a starting address p0 to an ending address p1 in a given buffer pb)
@@ -341,6 +391,9 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const ggml_tensor * tensor) {
 struct node_info {
     ggml_tensor * node;
 
+    // position of node in the graph before the reorder; the fused tensors follow it
+    int idx;
+
     std::vector<ggml_tensor *> fused;
 
     ggml_op op() const {
@@ -372,7 +425,48 @@ struct node_info {
     }
 };
 
-static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
+static int ggml_metal_graph_optimize_next_pending(const std::vector<node_info> & nodes, const std::vector<bool> & used, int i) {
+    for (int j = i + 1; j < (int) nodes.size(); j++) {
+        if (!used[j] && !nodes[j].is_empty()) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+// appends the graph positions of the unit's non-empty nodes (a packed unit spans consecutive positions)
+static int ggml_metal_graph_optimize_append_unit_idxs(const ggml_cgraph * gf, const node_info & unit, int * idxs, int n_idxs) {
+    for (int k = 0; k <= (int) unit.fused.size() && n_idxs < GGML_METAL_FUSION_MAX; k++) {
+        const int raw = unit.idx + k;
+        if (!ggml_op_is_empty(gf->nodes[raw]->op)) {
+            idxs[n_idxs++] = raw;
+        }
+    }
+    return n_idxs;
+}
+
+// true if nodes[i] is a single node that fuses with the next pending unit: hoisting it would split the pair,
+// because the partner reads it and so cannot join the same concurrent set
+static bool ggml_metal_graph_optimize_has_pending_partner(
+        const ggml_cgraph * gf, const std::vector<node_info> & nodes, const std::vector<bool> & used, int i) {
+    if (!nodes[i].fused.empty() || nodes[i].is_empty()) {
+        return false;
+    }
+
+    const int next = ggml_metal_graph_optimize_next_pending(nodes, used, i);
+    if (next < 0) {
+        return false;
+    }
+
+    int idxs[GGML_METAL_FUSION_MAX];
+    idxs[0] = nodes[i].idx;
+    const int n_idxs = ggml_metal_graph_optimize_append_unit_idxs(gf, nodes[next], idxs, 1);
+
+    int len = 1;
+    return ggml_metal_fusion_next(gf, idxs, n_idxs, 0, GGML_METAL_FUSION_STRUCTURAL, &len) != nullptr;
+}
+
+static std::vector<int> ggml_metal_graph_optimize_reorder(const ggml_cgraph * gf, const std::vector<node_info> & nodes) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
         // only external sources matter: sources produced by the fused group are internal
@@ -473,6 +567,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_CPY:
             case GGML_OP_CONT:
             case GGML_OP_REPEAT:
+            case GGML_OP_CONCAT:
+            case GGML_OP_SOFT_MAX:
+            case GGML_OP_PAD:
                 return true;
             default:
                 return ggml_op_is_empty(op);
@@ -531,7 +628,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
                 // to reorder a node and add it to the concurrent set, it has to be:
                 //   + empty or concurrent with all nodes in the existing concurrent set (mrs0)
                 //   + concurrent with all nodes prior to it that haven't been processed yet (mrs1)
-                if ((is_empty || h_check(mrs0, node1)) && h_check(mrs1, node1)) {
+                //   + not the head of a fusion with the next pending unit
+                if ((is_empty || h_check(mrs0, node1)) && h_check(mrs1, node1) &&
+                        !ggml_metal_graph_optimize_has_pending_partner(gf, nodes, used, i1)) {
                     // add the node to the existing concurrent set (i.e. reorder it for early execution)
                     h_add(mrs0, node1);
                     res.push_back(i1);
@@ -575,7 +674,8 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
     // packing here is driven by the same patterns that the op encoders will later use
     for (int i = 0; i < n; i++) {
         node_info node = {
-            /*.node =*/ gf->nodes[i],
+            /*.node  =*/ gf->nodes[i],
+            /*.idx   =*/ i,
             /*.fused =*/ {},
         };
 
@@ -594,7 +694,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
 
 #if 1
     // reorder to improve concurrency
-    const auto order = ggml_metal_graph_optimize_reorder(nodes);
+    const auto order = ggml_metal_graph_optimize_reorder(gf, nodes);
 #else
     std::vector<int> order(nodes.size());
     for (size_t i = 0; i < nodes.size(); i++) {

@@ -26,8 +26,12 @@ cache-mode: none
 permissions:
   contents: read
 
+# QVAC divergence from upstream: dedupe per PR and per branch, so a re-push or
+# re-dispatch supersedes the in-flight run. The default branch deliberately
+# keeps upstream's run_id behaviour — master pushes must not cancel each other,
+# or a merged commit can end with no CI verdict. See QVAC-24627.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/master' && github.run_id) || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -37,7 +41,8 @@ env:
   LLAMA_ARG_LOG_PREFIX: 1
   LLAMA_ARG_LOG_TIMESTAMPS: 1
   # TODO: fix failing tests on OpenVINO backend
-  CTEST_EXCLUDE: "test-llama-archs|test-llama-context|test-fp8-kv"
+  # QVAC divergence from upstream: the anchored test names hit unresolved OpenVINO frontend limitations. Other CI jobs still run them.
+  CTEST_EXCLUDE: "test-llama-archs|test-llama-context|test-fp8-kv|^(test-hadamard-contracts|test-moe-no-output-ubatches|test-coreml-ffn)$"
 
 jobs:
   openvino-windows-2022:
@@ -49,6 +54,11 @@ jobs:
       contents: read
 
     env:
+      # Windows runner VMs can advertise unusable AMX: https://github.com/actions/runner-images/issues/14483
+      ONEDNN_MAX_CPU_ISA: AVX512_CORE
+      # OpenVINO 2026.4 picks bf16 on a bf16 CPU (EPYC 9V45) despite the cap, and oneDNN then has no
+      # kernel for its compressed matmuls, so test-thread-safety fails. Keep inference in f32.
+      GGML_OPENVINO_CPU_CONFIG: INFERENCE_PRECISION_HINT=f32
       # Sync versions in build-openvino.yml, ci-self-hosted-openvino.yml, release.yml, release-publish.yml, build-cache.yml, .devops/openvino.Dockerfile, docs/backend/OPENVINO.md
       OPENVINO_VERSION_MAJOR: "2026.4.1"
       OPENVINO_VERSION_FULL: "2026.4.1.22982.07f9c262b05"

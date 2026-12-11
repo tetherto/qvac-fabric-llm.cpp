@@ -1,0 +1,323 @@
+#include "conversation/adapters.h"
+#include "speech_outcome.h"
+
+#include "ggml-backend.h"
+#include "llama-cpp.h"
+#include "response_filter.h"
+#include "llm_chat_profile.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+
+namespace qvac::conversation {
+namespace {
+constexpr int minimum_context_tokens = 128;
+constexpr std::size_t initial_piece_capacity = 128;
+constexpr std::size_t maximum_assistant_prefix_bytes = 128;
+constexpr std::size_t maximum_prompt_bytes = 1024 * 1024;
+constexpr float minimum_repeat_penalty = 1.0f;
+constexpr float maximum_repeat_penalty = 2.0f;
+constexpr int maximum_repeat_history = 4096;
+constexpr uint32_t reasoning_token_budget = 192;
+constexpr int reasoning_phase_tokens = 64;
+constexpr auto reasoning_open_prefill = "<think>\n";
+constexpr auto reasoning_close_prefill = "</think>\n\n";
+
+void validate_language_model_config(const LanguageModelConfig & config) {
+    if (config.model_path.empty() || config.threads <= 0 || config.gpu_layers < -1 ||
+        config.context_tokens < minimum_context_tokens || config.batch_tokens <= 0 ||
+        config.max_tokens <= 0 || config.max_tokens >= config.context_tokens ||
+        !std::isfinite(config.temperature) || config.temperature < 0 ||
+        !std::isfinite(config.top_p) || config.top_p <= 0 || config.top_p > 1 || config.top_k <= 0 ||
+        !std::isfinite(config.repeat_penalty) || config.repeat_penalty < minimum_repeat_penalty ||
+        config.repeat_penalty > maximum_repeat_penalty || config.repeat_last_n < 0 ||
+        config.repeat_last_n > maximum_repeat_history || config.reasoning_tokens < 1 ||
+        config.reasoning_tokens > maximum_reasoning_tokens ||
+        (config.reasoning && static_cast<std::int64_t>(config.max_tokens) + config.reasoning_tokens +
+            reasoning_context_reserve >= config.context_tokens)) {
+        throw std::invalid_argument("Invalid LLM model path, thread count, context, token limit, or sampling settings");
+    }
+}
+
+void initialize_llama(const std::string & backends_dir) {
+    static std::once_flag backend_initialized;
+    std::call_once(backend_initialized, [] { llama_backend_init(); });
+    if (backends_dir.empty()) ggml_backend_load_all();
+    else ggml_backend_load_all_from_path(backends_dir.c_str());
+}
+
+std::string format_prompt(const std::vector<Message> & messages, const char * chat_template) {
+    std::vector<llama_chat_message> chat;
+    std::size_t characters = 0;
+    for (const auto & message : messages) {
+        if (message.role != "system" && message.role != "user" && message.role != "assistant") {
+            throw std::invalid_argument("Chat roles must be system, user, or assistant");
+        }
+        characters += message.content.size();
+        if (characters > maximum_prompt_bytes) throw std::invalid_argument("Chat prompt exceeds the byte limit");
+        chat.push_back({message.role.c_str(), message.content.c_str()});
+    }
+    std::vector<char> formatted(std::max<std::size_t>(initial_piece_capacity, characters * 2));
+    int size = llama_chat_apply_template(chat_template, chat.data(), chat.size(), true,
+                                         formatted.data(), static_cast<int32_t>(formatted.size()));
+    if (size < 0) throw std::runtime_error("Unsupported model chat template; supply a supported chat template explicitly");
+    if (size > static_cast<int>(formatted.size())) {
+        formatted.resize(static_cast<std::size_t>(size));
+        size = llama_chat_apply_template(chat_template, chat.data(), chat.size(), true,
+                                        formatted.data(), static_cast<int32_t>(formatted.size()));
+        if (size < 0 || size > static_cast<int>(formatted.size())) {
+            throw std::runtime_error("Failed to format the model chat template");
+        }
+    }
+    return {formatted.data(), static_cast<std::size_t>(size)};
+}
+
+std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const std::string & prompt, bool add_special = true) {
+    const int count = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()), nullptr, 0, add_special, true);
+    if (count == std::numeric_limits<int>::min()) throw std::runtime_error("Prompt tokenization overflow");
+    if (count >= 0) throw std::runtime_error("The chat template produced an empty prompt");
+    std::vector<llama_token> tokens(static_cast<std::size_t>(-count));
+    const int actual = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()),
+        tokens.data(), static_cast<int32_t>(tokens.size()), add_special, true);
+    if (actual <= 0) throw std::runtime_error("Failed to tokenize the chat prompt");
+    tokens.resize(static_cast<std::size_t>(actual));
+    return tokens;
+}
+
+std::vector<llama_token> fit_prompt(const llama_vocab * vocab, const std::vector<Message> & messages,
+                                   const char * chat_template, const std::string & assistant_prefill,
+                                   std::size_t token_limit) {
+    if (messages.empty()) throw std::invalid_argument("LLM requires a conversation");
+    auto bounded = messages;
+    const auto system_prompt = detail::speech_system_prompt(bounded);
+    while (true) {
+        detail::refresh_speech_outcome_context(bounded, system_prompt);
+        auto tokens = tokenize_prompt(vocab, format_prompt(bounded, chat_template) + assistant_prefill);
+        if (tokens.size() <= token_limit) return tokens;
+        const std::size_t first_history = bounded.front().role == "system" ? 1 : 0;
+        if (bounded.size() <= first_history + 1) {
+            throw std::invalid_argument("System prompt and current user turn exceed the LLM context budget");
+        }
+        // Remove complete oldest user/assistant turns, always preserving the system and latest user input.
+        auto end = bounded.begin() + static_cast<std::ptrdiff_t>(first_history + 1);
+        if (end != bounded.end() - 1 && end->role == "assistant") ++end;
+        bounded.erase(bounded.begin() + static_cast<std::ptrdiff_t>(first_history), end);
+    }
+}
+
+class AbortScope {
+public:
+    AbortScope(llama_context * context, Cancellation & cancellation) : context_(context) {
+        llama_set_abort_callback(context_, [](void * data) {
+            return static_cast<Cancellation *>(data)->cancelled();
+        }, &cancellation);
+    }
+    ~AbortScope() { llama_set_abort_callback(context_, nullptr, nullptr); }
+private:
+    llama_context * context_;
+};
+
+void fill_batch(llama_batch_ext * batch, const llama_token * tokens, int count, llama_pos offset) {
+    llama_batch_ext_clear(batch);
+    for (int i = 0; i < count; ++i) {
+        const int index = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        const llama_pos position = offset + i;
+        if (index < 0 || !llama_batch_ext_set_pos(batch, index, &position)) {
+            throw std::runtime_error("Failed to prepare an LLM token batch");
+        }
+    }
+    if (!llama_batch_ext_set_output_logits(batch, count - 1, true)) {
+        throw std::runtime_error("Failed to request LLM output logits");
+    }
+}
+
+std::string token_piece(const llama_vocab * vocab, llama_token token) {
+    std::vector<char> piece(initial_piece_capacity);
+    int size = llama_token_to_piece(vocab, token, piece.data(), static_cast<int>(piece.size()), 0, true);
+    if (size < 0) {
+        piece.resize(static_cast<std::size_t>(-size));
+        size = llama_token_to_piece(vocab, token, piece.data(), static_cast<int>(piece.size()), 0, true);
+    }
+    if (size < 0) throw std::runtime_error("Failed to decode an LLM output token");
+    std::string text(piece.data(), static_cast<std::size_t>(size));
+    const bool filter_tag = text == "<think>" || text == "</think>" ||
+                            text == "<tool_call>" || text == "</tool_call>";
+    if (!filter_tag && (llama_vocab_is_control(vocab, token) || text.compare(0, 2, "<|") == 0)) return {};
+    return text;
+}
+
+llama_sampler_ptr create_sampler(const LanguageModelConfig & config, const llama_vocab * vocab) {
+    llama_sampler_ptr sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    if (!sampler) throw std::runtime_error("Failed to create an LLM sampler");
+    if (config.repeat_last_n > 0 && config.repeat_penalty > minimum_repeat_penalty) {
+        llama_sampler_chain_add(sampler.get(), llama_sampler_init_penalties(
+            llama_vocab_n_tokens(vocab), config.repeat_last_n, config.repeat_penalty, 0.0f, 0.0f));
+    }
+    if (config.temperature == 0) {
+        llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(config.top_k));
+        llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(config.top_p, 1));
+        llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(config.temperature));
+        llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(config.seed));
+    }
+    return sampler;
+}
+
+class LlamaLanguageModel final : public LanguageModel {
+public:
+    explicit LlamaLanguageModel(const LanguageModelConfig & config) : config_(config) {
+        initialize_llama(config.backends_dir);
+        auto model_options = llama_model_default_params();
+        model_options.n_gpu_layers = config.gpu_layers;
+        model_.reset(llama_model_load_from_file(config.model_path.c_str(), model_options));
+        if (!model_) throw std::runtime_error("Failed to load language model: " + config.model_path);
+        if (llama_model_has_encoder(model_.get())) throw std::invalid_argument("Conversation requires a decoder-only language model");
+        auto context_options = llama_context_default_params();
+        context_options.n_ctx = static_cast<uint32_t>(config.context_tokens);
+        context_options.n_batch = static_cast<uint32_t>(std::min(config.batch_tokens, config.context_tokens));
+        context_options.n_threads = config.threads;
+        context_options.n_threads_batch = config.threads;
+        context_.reset(llama_init_from_model(model_.get(), context_options));
+        if (!context_) throw std::runtime_error("Failed to initialize the language model context");
+        if (llama_n_ctx(context_.get()) <= static_cast<uint32_t>(config.max_tokens)) {
+            throw std::invalid_argument("The model context is smaller than the reserved reply budget");
+        }
+        batch_.reset(llama_batch_ext_init(context_.get()));
+        if (!batch_) throw std::runtime_error("Failed to create the language model input batch");
+        const char * model_template = llama_model_chat_template(model_.get(), nullptr);
+        chat_template_ = config.chat_template.empty() ? (model_template ? model_template : "chatml") : config.chat_template;
+        // Use the GGUF capability even when a named template override is selected.
+        // Qwen3 Instruct 2507 shares an architecture with thinking models but has
+        // no reasoning span in its generation prefix.
+        const auto capability_template = model_template ? std::string(model_template) : chat_template_;
+        detail::validate_reasoning_capability(config.reasoning, capability_template);
+        assistant_prefill_ = detail::fast_assistant_prefill(capability_template);
+    }
+
+    void generate(const std::vector<Message> & messages, const TokenCallback & callback,
+                  Cancellation & cancellation) override {
+        const auto private_tokens = config_.reasoning ? config_.reasoning_tokens : 0;
+        generate_with_budget(messages, callback, cancellation,
+            config_.reasoning ? reasoning_open_prefill : assistant_prefill_, {config_.max_tokens, private_tokens});
+    }
+
+    void generate_reasoned(const std::vector<Message> & messages, const TokenCallback & callback,
+                           Cancellation & cancellation) override {
+        const bool open_reasoning = !assistant_prefill_.empty();
+        const auto budget = std::min(reasoning_token_budget, llama_n_ctx(context_.get()) / 2);
+        const auto private_tokens = open_reasoning ? std::min(reasoning_phase_tokens, static_cast<int>(budget) / 2) : 0;
+        generate_with_budget(messages, callback, cancellation,
+            open_reasoning ? reasoning_open_prefill : assistant_prefill_, {static_cast<int>(budget), private_tokens, true});
+    }
+
+    bool generate_continuation(const std::vector<Message> & messages, const std::string & assistant_prefix,
+                               const TokenCallback & callback, Cancellation & cancellation) override {
+        if (assistant_prefix.size() > maximum_assistant_prefix_bytes) {
+            throw std::invalid_argument("The assistant prefix exceeds its byte limit");
+        }
+        generate_with_budget(messages, callback, cancellation, assistant_prefill_ + assistant_prefix,
+                             {config_.max_tokens});
+        return true;
+    }
+
+private:
+    void generate_with_budget(const std::vector<Message> & messages, const TokenCallback & callback,
+                               Cancellation & cancellation, const std::string & assistant_prefill,
+                               detail::GenerationBudget budget) {
+        if (cancellation.cancelled()) return;
+        const auto * vocab = llama_model_get_vocab(model_.get());
+        const bool hidden_reasoning = budget.private_tokens > 0;
+        const auto reserved_tokens = static_cast<std::size_t>(budget.reserved_tokens()) +
+            (hidden_reasoning ? reasoning_context_reserve : 0);
+        if (reserved_tokens >= llama_n_ctx(context_.get())) {
+            throw std::invalid_argument("The model context cannot fit the private reasoning and final-answer budgets");
+        }
+        const auto prompt = fit_prompt(vocab, messages, chat_template_.c_str(), assistant_prefill,
+            llama_n_ctx(context_.get()) - reserved_tokens);
+        llama_memory_clear(llama_get_memory(context_.get()), true);
+        AbortScope abort(context_.get(), cancellation);
+        auto sampler = create_sampler(config_, vocab);
+        if (!prefill(prompt, cancellation)) return;
+        // Prefill updates model memory, but not the sampler's repetition history.
+        for (const auto token : prompt) llama_sampler_accept(sampler.get(), token);
+        detail::ResponseFilter response(callback);
+        if (hidden_reasoning) response.consume("<think>");
+        llama_pos position = static_cast<llama_pos>(prompt.size());
+        int used_private = 0;
+        if (hidden_reasoning) {
+            if (!sample_output(vocab, position, sampler.get(), response, cancellation, budget.private_tokens, true, used_private)) return;
+            if (response.reasoning_pending() && !close_reasoning(vocab, position, sampler.get(), response, cancellation)) return;
+        }
+        int used_answer = 0;
+        sample_output(vocab, position, sampler.get(), response, cancellation,
+            budget.remaining_answer_tokens(used_private), false, used_answer);
+        response.finish();
+    }
+
+    bool sample_output(const llama_vocab * vocab, llama_pos & position, llama_sampler * sampler,
+                       detail::ResponseFilter & response, Cancellation & cancellation,
+                       int token_limit, bool private_phase, int & used_tokens) {
+        for (; used_tokens < token_limit && !cancellation.cancelled(); ++used_tokens) {
+            if (private_phase && !response.reasoning_pending()) break;
+            const auto token = llama_sampler_sample(sampler, context_.get(), -1);
+            if (llama_vocab_is_eog(vocab, token)) {
+                break;
+            }
+            const auto piece = token_piece(vocab, token);
+            if (!response.consume(piece)) return false;
+            if (cancellation.cancelled()) return false;
+            fill_batch(batch_.get(), &token, 1, position++);
+            if (!decode(cancellation)) return false;
+        }
+        return !cancellation.cancelled();
+    }
+
+    bool close_reasoning(const llama_vocab * vocab, llama_pos & position, llama_sampler * sampler,
+                          detail::ResponseFilter & response, Cancellation & cancellation) {
+        // Reserve a bounded private phase, then explicitly request the final answer
+        // in the same context. The injected delimiter is never sent to the caller.
+        const auto closing = tokenize_prompt(vocab, reasoning_close_prefill, false);
+        for (const auto token : closing) {
+            fill_batch(batch_.get(), &token, 1, position++);
+            if (!decode(cancellation)) return false;
+            llama_sampler_accept(sampler, token);
+        }
+        return response.consume("</think>");
+    }
+
+    bool decode(Cancellation & cancellation) {
+        const int status = llama_process(context_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+        if (cancellation.cancelled()) return false;
+        if (status != 0) throw std::runtime_error("Language model decoding failed with status " + std::to_string(status));
+        return true;
+    }
+
+    bool prefill(const std::vector<llama_token> & prompt, Cancellation & cancellation) {
+        const auto batch_size = static_cast<std::size_t>(llama_n_batch(context_.get()));
+        for (std::size_t offset = 0; offset < prompt.size(); offset += batch_size) {
+            if (cancellation.cancelled()) return false;
+            const int count = static_cast<int>(std::min(batch_size, prompt.size() - offset));
+            fill_batch(batch_.get(), prompt.data() + offset, count, static_cast<llama_pos>(offset));
+            if (!decode(cancellation)) return false;
+        }
+        return true;
+    }
+
+    LanguageModelConfig config_;
+    llama_model_ptr model_;
+    llama_context_ptr context_;
+    llama_batch_ext_ptr batch_;
+    std::string chat_template_;
+    std::string assistant_prefill_;
+};
+} // namespace
+
+std::unique_ptr<LanguageModel> make_language_model(const LanguageModelConfig & config) {
+    validate_language_model_config(config);
+    return std::make_unique<LlamaLanguageModel>(config);
+}
+} // namespace qvac::conversation
