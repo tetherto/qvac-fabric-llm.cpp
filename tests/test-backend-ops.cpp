@@ -25122,6 +25122,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // past the norm's token limit of the kernel (the separate norm kernel)
     test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 70, 1, 2, false, 8, false, true,
         GDN_STATE_SEPARATE, false, {}, true));
+    // verify blocks at Qwen4-35B-A3B's gdn shapes with DFlash2's K = 16 (Metal: kernel_gated_delta_net_verify, which stages
+    // up to 13 pending rows of a 16-token block and reads the rest from the record): chains and trees, the gated norm, the
+    // base in place; ragged batches of short seqs only, and with a seq longer than K (left to the deferred kernel)
+    for (bool tree : { false, true }) {
+        for (int64_t n_seqs : { 1, 4 }) {
+            for (int64_t n : { 1, 8, 16 }) {
+                test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, n_seqs, 2, false, 16, true, true,
+                    GDN_STATE_SEPARATE, tree, {}, true));
+                test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, n_seqs, 2, false, 16, true, true,
+                    GDN_STATE_IN_PLACE, tree));
+            }
+        }
+        for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 8, 5, 16, 3 }, { 2, 30, 7 } }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 16,
+                true, true, GDN_STATE_SEPARATE, tree, lens, true));
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 16,
+                true, true, GDN_STATE_IN_PLACE, tree, lens));
+        }
+    }
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 1, 1, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 4, 2, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(10240, 128, 32, 8, 1, 8));

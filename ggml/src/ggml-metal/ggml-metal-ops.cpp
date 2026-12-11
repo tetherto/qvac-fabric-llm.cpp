@@ -4048,42 +4048,95 @@ int ggml_metal_op_gated_delta_net_deferred(ggml_metal_op_t ctx, int idx) {
         /*.nbo1     =*/ nrm_out ? nrm_out->nb[1] : 0,
         /*.nbo2     =*/ nrm_out ? nrm_out->nb[2] : 0,
         /*.tree_q   =*/ gdn_tree_q ? 1 : 0,
+        /*.nt_max   =*/ 0,
+        /*.kp_max   =*/ 0,
+        /*.skip_ntok=*/ 0,
     };
 
-    int ida = 0;
+    // verify blocks run on kernel_gated_delta_net_verify: a threadgroup a (seq, v head) holds the head's 128 state rows, and
+    // each token's output comes from its query carried up its path to the base (see the kernel). It takes the seqs of at
+    // most nt_max <= K tokens, which start at the base; in a ragged batch of more than K tokens the deferred kernel takes the
+    // longer seqs in a second dispatch (skip_ntok). M5 Ultra, Qwen4-35B-A3B's gdn layers, 8-token trees with 3 pending rows
+    // a seq, the state streamed: 1/2/4/8 seqs 18.9/29.4/56.0/91.2 -> 13.0/16.2/25.8/44.6 us. GGML_METAL_GDN_VERIFY=0 keeps
+    // the deferred kernel; GGML_METAL_GDN_VERIFY_NSG (8, 16) sets its simdgroups (16 for one or two seqs, else 8)
+    static const bool verify_env     = getenv("GGML_METAL_GDN_VERIFY") == nullptr || atoi(getenv("GGML_METAL_GDN_VERIFY")) != 0;
+    static const int  verify_nsg_env = getenv("GGML_METAL_GDN_VERIFY_NSG") ? atoi(getenv("GGML_METAL_GDN_VERIFY_NSG")) : 0;
 
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++); // k
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++); // v
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // base state
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[6]), ida++); // record (in/out)
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[7]), ida++); // record indices
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst
-    ggml_metal_encoder_set_buffer  (enc, bid_fuse,                             ida++); // new base (fused)
-    // the gate parameters, bound to dst when unused
-    ggml_metal_encoder_set_buffer  (enc, op->src[8] ? ggml_metal_get_buffer_id(op->src[8]) : ggml_metal_get_buffer_id(op), ida++); // dt
-    ggml_metal_encoder_set_buffer  (enc, op->src[9] ? ggml_metal_get_buffer_id(op->src[9]) : ggml_metal_get_buffer_id(op), ida++); // a
-    // the gated norm's z, w, output and counts, bound to dst when unused
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_z   ? nrm_z   : op), ida++);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_w   ? nrm_w   : op), ida++);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_out ? nrm_out : op), ida++);
-    ggml_metal_encoder_set_buffer  (enc, n_norm ? ctx->gdn_cnt : ggml_metal_get_buffer_id(op), ida++);
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, 16, 0);
+    const bool    ragged = ggml_get_op_params_i32(op, 2) != 0;
+    const int64_t n_seqs = st->ne[3];
+    const int64_t nt_max = ragged ? std::min<int64_t>(v->ne[2], K) : v->ne[2];
 
-    const int nsg = pipeline.nsg;
-    const int rps = pipeline.nr0; // state rows per simdgroup
+    bool   use_verify = verify_env && S_v == 128 && G == 1 && nt_max >= 1 && nt_max <= K && !gdn_tree_q;
+    int    kp_max     = 0;
+    size_t smem_v     = 0;
+    if (use_verify) {
+        // as many pending rows staged as the threadgroup memory takes, up to K
+        const size_t smem_max = ggml_metal_device_get_props(ctx->dev)->max_theadgroup_memory_size;
+        auto smem_of = [&](int64_t kp) {
+            const int64_t nv = nt_max + kp;
+            return (size_t) (nt_max*S_v + kp*S_v + S_v*nv + nt_max*32 + 2*nv)*sizeof(float);
+        };
+        for (kp_max = (int) K; kp_max > 0 && GGML_PAD(smem_of(kp_max), 16) > smem_max; --kp_max) {}
+        smem_v     = GGML_PAD(smem_of(kp_max), 16);
+        use_verify = kp_max > 0;
+    }
+    const bool use_deferred = !use_verify || (ragged && v->ne[2] > nt_max);
 
-    // one threadgroup column per seq: the state's seqs (a ragged batch has one sequence axis of inputs). a ragged batch
-    // puts the seq first in the grid, see kernel_gated_delta_net_deferred_impl
-    const int64_t n_rg = (S_v/rps + nsg - 1)/nsg;
-    if (ggml_get_op_params_i32(op, 2)) {
-        ggml_metal_encoder_dispatch_threadgroups(enc, st->ne[3], n_rg, H, 32, nsg, 1);
-    } else {
-        ggml_metal_encoder_dispatch_threadgroups(enc, n_rg, H, st->ne[3], 32, nsg, 1);
+    auto encode = [&](const ggml_metal_pipeline_with_params & pl, ggml_metal_kargs_gated_delta_net_deferred a, size_t smem) {
+        int ida = 0;
+
+        ggml_metal_encoder_set_pipeline(enc, pl);
+        ggml_metal_encoder_set_bytes   (enc, &a, sizeof(a),                        ida++);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), ida++); // k
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), ida++); // v
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), ida++); // gate
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), ida++); // beta
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // base state
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[6]), ida++); // record (in/out)
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[7]), ida++); // record indices
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst
+        ggml_metal_encoder_set_buffer  (enc, bid_fuse,                             ida++); // new base (fused)
+        // the gate parameters, bound to dst when unused
+        ggml_metal_encoder_set_buffer  (enc, op->src[8] ? ggml_metal_get_buffer_id(op->src[8]) : ggml_metal_get_buffer_id(op), ida++); // dt
+        ggml_metal_encoder_set_buffer  (enc, op->src[9] ? ggml_metal_get_buffer_id(op->src[9]) : ggml_metal_get_buffer_id(op), ida++); // a
+        // the gated norm's z, w, output and counts, bound to dst when unused
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_z   ? nrm_z   : op), ida++);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_w   ? nrm_w   : op), ida++);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(nrm_out ? nrm_out : op), ida++);
+        ggml_metal_encoder_set_buffer  (enc, n_norm ? ctx->gdn_cnt : ggml_metal_get_buffer_id(op), ida++);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+    };
+
+    if (use_verify) {
+        const int nsg_v = verify_nsg_env == 8 || verify_nsg_env == 16 ? verify_nsg_env : (n_seqs <= 2 ? 16 : 8);
+
+        auto pipeline_v = ggml_metal_library_get_pipeline_gated_delta_net_verify(lib, op, nsg_v, n_norm > 0);
+
+        args.nt_max = (int32_t) nt_max;
+        args.kp_max = kp_max;
+
+        encode(pipeline_v, args, smem_v);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_seqs, H, 1, 32*nsg_v, 1, 1);
+    }
+
+    if (use_deferred) {
+        // the seqs the verify kernel leaves (writing other seqs' rows, the two may run at once)
+        args.skip_ntok = use_verify ? (int32_t) nt_max : 0;
+
+        encode(pipeline, args, 16);
+
+        const int nsg = pipeline.nsg;
+        const int rps = pipeline.nr0; // state rows per simdgroup
+
+        // one threadgroup column per seq: the state's seqs (a ragged batch has one sequence axis of inputs). a ragged batch
+        // puts the seq first in the grid, see kernel_gated_delta_net_deferred_impl
+        const int64_t n_rg = (S_v/rps + nsg - 1)/nsg;
+        if (ragged) {
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_seqs, n_rg, H, 32, nsg, 1);
+        } else {
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_rg, H, n_seqs, 32, nsg, 1);
+        }
     }
 
     return n_fuse + n_norm;
