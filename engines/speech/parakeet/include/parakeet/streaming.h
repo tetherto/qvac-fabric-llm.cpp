@@ -134,6 +134,8 @@ struct StreamingSegment {
 };
 
 using StreamingCallback = std::function<void(const StreamingSegment &)>;
+// Contiguous frame-major encoder activations, valid only during the callback.
+using EncoderFrameCallback = std::function<void(const float *, int frames, int width)>;
 
 class PARAKEET_API StreamSession {
 public:
@@ -150,6 +152,8 @@ public:
     void feed_pcm_i16(const int16_t * samples, int n_samples);
     void finalize();
     void cancel();
+    // Nemotron only. Select encoder-only streaming before feeding audio.
+    void set_encoder_callback(EncoderFrameCallback callback);
 
     const StreamingOptions & options() const;
 

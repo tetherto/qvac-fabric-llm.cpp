@@ -478,6 +478,47 @@ or that the assistant continued. Omit the Silero path to compare with energy
 detection only. Replay uses a fixed input threshold and the software echo
 reference path. Use a live mic and speakers to check the device and room.
 
+### AmphionLive barge-in
+
+The experimental detector uses the released AmphionLive 1.0 1.7B yield weights
+and Nemotron 3.5 ASR streaming encoder. It scores continuous 16 kHz audio on
+the encoder's two-frame operating point and uses the learned null vector in
+place of AmphionLive's Thinker state throughout playback. The upstream stack
+uses this vector during active text generation and switches to its Thinker
+state when only playback remains. QVAC's ASR, text LLM, and TTS still own the
+conversation. Use this mode to test acoustic yielding across languages.
+
+Obtain `heads.safetensors` from the published 1.7B checkpoint at
+`12944596d746d842ad263c8604055da16349c7a7`. Convert it with the repo's GGUF
+Python package and `safetensors`. Convert NVIDIA's `.nemo` archive with the
+[Fabric Nemotron converter](../parakeet/docs/models.md#nemotron-35-asr-conversion).
+The NVIDIA ASR GGUF from Hugging Face has a different layout.
+
+```sh
+python engines/speech/conversation/convert-amphionlive-yield-to-gguf.py heads.safetensors yield-1.7b.f16.gguf
+qvac-conversation-cli --llm-model llm.gguf --asr-model asr.gguf --tts-model tts.gguf \
+  --speech-vad-model silero.bin --amphionlive-encoder-model fabric-nemotron.q8_0.gguf \
+  --amphionlive-yield-model yield-1.7b.f16.gguf --events-json
+```
+
+`--amphionlive-backend` selects the encoder and yield head backend. It
+defaults to `cpu`. `--amphionlive-yield-threshold` defaults to the upstream
+0.005 probability threshold. Add `--playback-barge-in-ms 400` to combine the
+learned decision with a duration fallback. With the default duration of zero,
+the learned decision controls yielding during playback.
+
+Use the following runner to compare legacy detection, the duration gate, and
+the learned decision on synchronized microphone and playback WAVs:
+
+```sh
+test-conversation-duplex-capture --replay-amphionlive mic.wav playback.wav \
+  fabric-nemotron.q8_0.gguf yield-1.7b.f16.gguf silero.bin
+```
+
+The AmphionLive checkpoint is Apache 2.0 with inherited upstream notices.
+The NVIDIA encoder uses OpenMDW 1.1. Preserve notices and license texts if
+redistributing converted weights.
+
 ## TTS choices and voice controls
 
 | Engine | Required files | Voice and control settings |

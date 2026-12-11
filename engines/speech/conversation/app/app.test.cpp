@@ -105,6 +105,15 @@ void test_options() {
             assistant_defaults.capture.playback_barge_in_ms == 0 && !assistant_defaults.asr_fast_final,
             "Playback barge-in and fast ASR finalization are opt-in");
     rejects([] { parse({"cli", "--help", "--playback-barge-in-ms", "5001"}); });
+    const auto learned = parse({"cli", "--llm-model", "llm.gguf", "--asr-model", "asr.gguf", "--tts-model", "tts.gguf",
+        "--amphionlive-encoder-model", "encoder.gguf", "--amphionlive-yield-model", "head.gguf",
+        "--amphionlive-backend", "Vulkan0", "--amphionlive-yield-threshold", "0.01", "--threads", "3"});
+    require(learned.amphionlive.encoder_path == "encoder.gguf" && learned.amphionlive.yield_path == "head.gguf" &&
+            learned.amphionlive.backend == "Vulkan0" && learned.amphionlive.threshold == 0.01f &&
+            learned.amphionlive.threads == 3, "AmphionLive options must select both weights and the backend");
+    rejects([] { parse({"cli", "--amphionlive-yield-model", "head.gguf"}); });
+    rejects([] { parse({"cli", "--amphionlive-encoder-model", "encoder.gguf",
+        "--amphionlive-yield-model", "head.gguf", "--no-interruption"}); });
     require(assistant_defaults.synthesizer.stream_chunk_size == 0 && assistant_defaults.pipeline.max_segment_chars == 640,
             "Default speech preserves semantic segments without an extra character splitter");
     require(parse({"cli", "--help", "--tts-stream-chunk", "0"}).synthesizer.stream_chunk_size == 0,

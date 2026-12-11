@@ -2290,6 +2290,7 @@ struct StreamSession::Impl {
     StreamingOptions    opts;
     int auto_language_gate_ms = kTranscribePsyEuGateSeconds * 1000;
     StreamingCallback   on_segment;
+    EncoderFrameCallback on_encoder_frames;
 
     int chunk_samples           = 0;
     int left_context_samples    = 0;
@@ -2403,7 +2404,8 @@ void StreamSession::Impl::drain_nemotron(bool finalize) {
             model.mel_cfg.n_mels,
             last_chunk,
             state,
-            result);
+            result,
+            bool(on_encoder_frames));
 
         if (rc != 0) {
             throw std::runtime_error(
@@ -2411,7 +2413,9 @@ void StreamSession::Impl::drain_nemotron(bool finalize) {
                 "(rc=" + std::to_string(rc) + ")");
         }
 
-        emit_native_segment(
+        if (on_encoder_frames) {
+            on_encoder_frames(result.encoder_raw.data(), result.encoder_frames, model.encoder_cfg.d_model);
+        } else emit_native_segment(
             start_encoder_frame,
             state.emitted_encoder_frames,
             result.new_token_ids,
@@ -2926,6 +2930,14 @@ void StreamSession::finalize() {
 
     pimpl_->try_emit_chunks();
     pimpl_->flush_remainder();
+}
+
+void StreamSession::set_encoder_callback(EncoderFrameCallback callback) {
+    if (!pimpl_ || !pimpl_->nemotron_state || !callback || pimpl_->total_pcm_seen ||
+        pimpl_->finalized || pimpl_->cancelled) {
+        throw std::invalid_argument("Encoder-only streaming requires a fresh Nemotron stream and a callback");
+    }
+    pimpl_->on_encoder_frames = std::move(callback);
 }
 
 void StreamSession::cancel() {

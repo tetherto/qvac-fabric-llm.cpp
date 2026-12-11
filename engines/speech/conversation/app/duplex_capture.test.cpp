@@ -2,6 +2,7 @@
 #include "live_input.h"
 #include "conversation/pipeline.h"
 #ifdef CONVERSATION_REPLAY_HAS_SILERO
+#include "conversation/amphionlive_barge_in.h"
 #include "speech_classifier.h"
 #endif
 
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 using namespace qvac::conversation::app;
 using namespace qvac::conversation;
@@ -100,6 +102,36 @@ void test_playback_barge_in() {
     processor.set_responding(true);
     for (int frame = 0; frame < 9; ++frame) processor.push(speech.data(), speech.size());
     require(processor.push(speech.data(), speech.size()).interrupted, "Speech before playback should use the original confirmation");
+}
+
+void test_learned_barge_in_accepts_a_short_candidate() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.silence_ms = 600;
+    bool fire = false;
+    int requests = 0;
+    options.playback_yield = [&](const float *, std::size_t, bool active) -> std::optional<float> {
+        if (active) ++requests;
+        if (active && fire) return 1.0f;
+        return std::nullopt;
+    };
+    DuplexCaptureProcessor processor(options, true);
+    const auto speech = tone(0.15f, 200);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    processor.record_playback(speech.data(), speech.size(), capture_sample_rate);
+    for (int frame = 0; frame < 13; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Learned mode ignored the inactive score");
+    }
+    require(requests == 13, "Overlap PCM was not offered to the learned gate");
+    feed(processor, quiet, 8);
+    fire = true;
+    const auto cut = processor.push(quiet.data(), quiet.size());
+    require(cut.interrupted && cut.speech_started && !cut.live_samples.empty(),
+            "A delayed learned score should interrupt and retain the short overlap");
+    require(feed(processor, quiet, 30).completed, "Learning-based interruption lost the user's next turn");
 }
 
 class CaptureLengthRecognizer final : public Recognizer {
@@ -770,36 +802,50 @@ void run_replay(const std::vector<float> & mic, const std::vector<float> & playb
     DuplexCaptureProcessor processor(options);
     processor.push(quiet.data(), quiet.size());
     processor.set_responding(true);
+    const auto replay_start = AudioClock::now();
+    std::optional<float> max_score;
     for (std::size_t offset = 0; offset < mic.size(); offset += frame_samples) {
         const auto count = std::min(frame_samples, mic.size() - offset);
+        const auto milliseconds = (offset + count) * milliseconds_per_second / capture_sample_rate;
+        if (options.playback_yield) std::this_thread::sleep_until(replay_start + std::chrono::milliseconds(milliseconds));
         processor.record_playback(playback.data() + offset, count, capture_sample_rate);
-        if (processor.push(mic.data() + offset, count).interrupted) {
-            const auto milliseconds = (offset + count) * milliseconds_per_second / capture_sample_rate;
+        const auto update = processor.push(mic.data() + offset, count);
+        if (update.playback_yield_score) max_score = std::max(max_score.value_or(0.0f), *update.playback_yield_score);
+        if (update.interrupted) {
             std::cout << label << ": interrupted at " << milliseconds << " ms from WAV start\n";
+            if (max_score) std::cout << "Peak yield probability: " << *max_score << '\n';
             return;
         }
     }
     std::cout << label << ": no interruption\n";
+    if (max_score) std::cout << "Peak yield probability: " << *max_score << '\n';
+}
+
+void use_replay_classifier(CaptureOptions & options, const std::string & path) {
+    if (path.empty() || path == "-") return;
+#ifdef CONVERSATION_REPLAY_HAS_SILERO
+    auto classifier = make_speech_classifier(path);
+    options.speech_probability = [classifier](const float * pcm, std::size_t count) {
+        return classifier->process(pcm, count);
+    };
+    options.speech_probability_reset = [classifier] { classifier->reset(); };
+#else
+    throw std::invalid_argument("This replay executable was built without the Silero adapter");
+#endif
 }
 
 void replay_files(int argc, const char * const * argv) {
-    if ((argc != 4 && argc != 5) || std::string(argv[1]) != "--replay") {
-        throw std::invalid_argument("Usage: test-conversation-duplex-capture --replay MIC.wav PLAYBACK.wav [SILERO.bin]");
+    const std::string mode = argv[1];
+    const bool learned = mode == "--replay-amphionlive";
+    if ((mode != "--replay" && !learned) || (learned ? argc < 6 || argc > 8 : argc < 4 || argc > 5)) {
+        throw std::invalid_argument("Usage: test-conversation-duplex-capture --replay MIC.wav PLAYBACK.wav [SILERO.bin]\n"
+            "       test-conversation-duplex-capture --replay-amphionlive MIC.wav PLAYBACK.wav ENCODER.gguf HEAD.gguf [SILERO.bin|-] [BACKEND]");
     }
     CaptureOptions options;
     options.priming_ms = 0;
     options.adaptive_threshold = false;
-    if (argc == 5) {
-#ifdef CONVERSATION_REPLAY_HAS_SILERO
-        auto classifier = make_speech_classifier(argv[4]);
-        options.speech_probability = [classifier](const float * pcm, std::size_t count) {
-            return classifier->process(pcm, count);
-        };
-        options.speech_probability_reset = [classifier] { classifier->reset(); };
-#else
-        throw std::invalid_argument("This replay executable was built without the Silero adapter");
-#endif
-    }
+    const int classifier_arg = learned ? 6 : 4;
+    if (argc > classifier_arg) use_replay_classifier(options, argv[classifier_arg]);
     const auto mic = read_audio_file(argv[2], options.maximum_utterance_ms);
     const auto playback = read_audio_file(argv[3], options.maximum_utterance_ms);
     if (mic.empty() || mic.size() != playback.size()) {
@@ -808,6 +854,19 @@ void replay_files(int argc, const char * const * argv) {
     run_replay(mic, playback, options, "Legacy");
     options.playback_barge_in_ms = replay_gate_ms;
     run_replay(mic, playback, options, "Playback gate (400 ms)");
+    if (learned) {
+#ifdef CONVERSATION_REPLAY_HAS_SILERO
+        AmphionLiveConfig config;
+        config.encoder_path = argv[4];
+        config.yield_path = argv[5];
+        if (argc > 7) config.backend = argv[7];
+        options.playback_barge_in_ms = 0;
+        options.playback_yield = make_amphionlive_barge_in(config);
+        run_replay(mic, playback, options, "AmphionLive");
+#else
+        throw std::invalid_argument("This replay executable was built without AmphionLive");
+#endif
+    }
 }
 }
 
@@ -819,6 +878,7 @@ int main(int argc, char ** argv) {
         }
         test_quiet_first_words();
         test_playback_barge_in();
+        test_learned_barge_in_accepts_a_short_candidate();
         test_final_recognition_uses_trimmed_capture();
         test_speech_during_priming_is_retained();
         test_priming_preserves_multiple_turn_boundaries();

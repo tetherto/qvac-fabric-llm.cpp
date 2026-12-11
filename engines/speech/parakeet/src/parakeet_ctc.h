@@ -976,7 +976,8 @@ int run_nemotron_stream_step(
     int n_mels,
     bool finalize,
     NemotronStreamState & state,
-    NemotronStreamStepResult & result);
+    NemotronStreamStepResult & result,
+    bool encoder_only = false);
 
 void cancel_nemotron_stream(NemotronStreamState & state);
 void reset_nemotron_stream(NemotronStreamState & state);

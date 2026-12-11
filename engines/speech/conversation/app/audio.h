@@ -1,6 +1,7 @@
 #pragma once
 
 #include "played_speech.h"
+#include "conversation/amphionlive_barge_in.h"
 
 #include <atomic>
 #include <chrono>
@@ -35,6 +36,9 @@ struct CaptureOptions {
     bool adaptive_threshold = true;
     int interruption_speech_ms = 200;
     int playback_barge_in_ms = 0;
+    // Process echo-reduced PCM and poll the current playback candidate off-thread.
+    AmphionLiveBargeIn playback_yield;
+    float playback_yield_threshold = AmphionLiveConfig::default_threshold;
     // Continuation protection starts at audible playback, after synthesis latency.
     int interjection_guard_silence_ms = 250;
     int interjection_guard_max_ms = 3000;
