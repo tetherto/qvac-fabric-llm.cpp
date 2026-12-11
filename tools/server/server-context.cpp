@@ -5836,8 +5836,10 @@ static json parse_tts_body(const server_http_req & req) {
             body[k] = std::stof(body[k].get<std::string>());
         }
     }
-    if (body.contains("stream") && body["stream"].is_string()) {
-        body["stream"] = body["stream"] == "true";
+    for (const char * k : { "stream", "interleave_text" }) {
+        if (body.contains(k) && body[k].is_string()) {
+            body[k] = body[k] == "true";
+        }
     }
     return body;
 }
@@ -7153,8 +7155,28 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     const bool stream = task.params.stream;
     // a model with a "tts" chat template (e.g. LFM3-Audio) speaks the prompt rendered from it
     const std::string lang       = json_value(body, "lang", params.tts_lang);
+    const std::string instructions = json_value(body, "instructions", params.tts_instruct);
+    if (mtmd_gen_audio_supports_instructions(ctx_server.mctx)) {
+        task.tts_inp.set_instructions(instructions);
+        if (strcmp(info.model_variant, "voice_design") == 0 && instructions.empty()) {
+            res->error(format_error_response("Qwen3-TTS VoiceDesign requires \"instructions\"", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    } else if (!instructions.empty()) {
+        SRV_WRN("%s", "the model does not support voice instructions and they are ignored\n");
+    }
     // speaker_ref in the request overrides the default voice
     const bool has_speaker_ref   = req.files.count("speaker_ref") > 0 || !json_value(body, "speaker_ref_b64", std::string()).empty();
+    const char * transcript_key = body.contains("speaker_ref_text") ? "speaker_ref_text" : "speaker_text";
+    if (body.contains(transcript_key) && !body.at(transcript_key).is_string()) {
+        res->error(format_error_response(std::string(transcript_key) + " must be a string", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    const std::string speaker_ref_text = json_value(body, transcript_key, std::string());
+    if (!speaker_ref_text.empty() && (!has_speaker_ref || !mtmd_gen_audio_supports_reference_transcript(ctx_server.mctx))) {
+        res->error(format_error_response("speaker_ref_text requires reference audio and a Qwen3-TTS Base projector with ICL support", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     const std::string voice      = json_value(body, "voice", has_speaker_ref ? std::string() : params.tts_voice);
     const std::string tts_prompt = common_chat_get_tts_prompt(meta->chat_params.tmpls.get(), prompt, lang, voice);
     // a model with predefined voices only speaks with one of them
@@ -7168,6 +7190,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     }
     task.tts_inp.set_prompt(tts_prompt.empty() ? prompt : tts_prompt);
     task.tts_inp.set_lang(lang);
+    task.tts_inp.set_speaker_ref_text(speaker_ref_text);
+    task.tts_inp.data.interleave_text = json_value(body, "interleave_text", params.tts_interleave_text);
+    if (task.tts_inp.data.interleave_text && info.type != MTMD_GEN_AUDIO_TYPE_QWEN3TTS) {
+        res->error(format_error_response("this model does not support \"interleave_text\"", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     task.tts_inp.data.stream    = stream;
     task.tts_inp.data.out_type  = response_format == "pcm" || pcm16
         ? MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM
@@ -7208,6 +7236,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         }
     }
 
+    if (!speaker_ref_text.empty() && speaker_ref_len == 0) {
+        res->error(format_error_response("speaker_ref_text requires nonempty reference audio", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     if (speaker_ref_len > 0) {
         if (voice_ref) {
             res->error(format_error_response("\"voice\" and \"speaker_ref\" cannot be used together", ERROR_TYPE_INVALID_REQUEST));
@@ -7217,12 +7249,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
             res->error(format_error_response("this model has no voice encoder, \"speaker_ref\" cannot be used", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        auto wrapper = mtmd_helper_bitmap_init_from_buf(ctx_server.mctx, speaker_ref_data, speaker_ref_len, false, ctx_server.init_opt);
-        if (!wrapper.bitmap) {
-            res->error(format_error_response("failed to decode \"speaker_ref\"", ERROR_TYPE_INVALID_REQUEST));
+        auto ref_opt = ctx_server.init_opt;
+        if (!speaker_ref_text.empty()) {
+            const uint64_t max_samples = mtmd_gen_audio_reference_max_samples(ctx_server.mctx);
+            if (ref_opt.max_audio_frames == 0 || max_samples < ref_opt.max_audio_frames) {
+                ref_opt.max_audio_frames = max_samples;
+            }
+        }
+        auto wrapper = mtmd_helper_bitmap_init_from_buf(ctx_server.mctx, speaker_ref_data, speaker_ref_len, false, ref_opt);
+        mtmd::bitmap_ptr bitmap(wrapper.bitmap);
+        mtmd_helper::video_ptr video(wrapper.video_ctx);
+        if (wrapper.status == MTMD_HELPER_BITMAP_AUDIO_TOO_LONG) {
+            res->error(format_error_response(qvac_audio_limit_error(ctx_server.mctx, ref_opt), ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(wrapper.bitmap));
+        if (!bitmap || video || (!speaker_ref_text.empty() &&
+                (!mtmd_bitmap_is_audio(bitmap.get()) || mtmd_bitmap_get_n_bytes(bitmap.get()) == 0))) {
+            res->error(format_error_response("failed to decode reference audio from \"speaker_ref\"", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        task.tts_inp.set_speaker_ref(std::move(bitmap));
     } else if (voice_ref) {
         task.tts_inp.set_speaker_ref(std::move(voice_ref));
     } else if (info.n_voices > 0) {
@@ -7230,7 +7276,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         const char * first = mtmd_gen_audio_voice_name(ctx_server.mctx, 0);
         SRV_WRN("no voice given, speaking with \"%s\"\n", first);
         task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(mtmd_gen_audio_get_voice(ctx_server.mctx, first)));
-    } else {
+    } else if (strcmp(info.model_variant, "voice_design") != 0) {
         SRV_WRN("%s", "no speaker reference provided, the model may behave randomly\n");
     }
 

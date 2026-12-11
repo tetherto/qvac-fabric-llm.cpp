@@ -2,6 +2,7 @@
 #include "models/models.h"
 #include "mtmd-impl.h"
 #include "mtmd.h"
+#include "mtmd-helper-impl.h"
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
 #include "mtmd-image.h"
@@ -219,6 +220,8 @@ struct mtmd_bitmap {
     std::shared_ptr<const mtmd_gen_ref> gen_ref; // gen-side reference of a predefined voice, if any
     bool mergeable = false; // [QWEN_VIDEO] set only on frames of the same video
     bool is_video  = false; // see mtmd_bitmap_set_is_video()
+
+    std::string transcript; // see mtmd_bitmap_set_transcript()
 
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
@@ -637,6 +640,8 @@ mtmd_context_params mtmd_context_params_default() {
         /* image_no_upscale  */ -1, // -1=model default, 0=off, 1=on
         /* skip_audio        */ false,
         /* coreml_ffn_cache  */ nullptr,
+        /* audio_code_predictor_coreml_model */ nullptr,
+        /* audio_code_predictor_coreml_required */ false,
     };
     return params;
 }
@@ -661,7 +666,7 @@ struct mtmd_context {
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
 
-    // gen-side reference data of the last encoded chunk (chatterbox), see mtmd_gen_state_set_ref()
+    // gen-side reference data of the last encoded chunk, see mtmd_gen_state_set_ref()
     mtmd_gen_ref gen_ref;
 
     bool print_timings;
@@ -816,9 +821,23 @@ struct mtmd_context {
             mtmd_subctx_params sctx_params;
             sctx_params.flash_attn_type = mtmd_to_flash_attn_type(ctx_params.flash_attn_type);
             sctx_params.warmup          = ctx_params.warmup;
+            if (!no_alloc) {
+                sctx_params.mmproj_path = mmproj_fname;
+                const char * coreml_path = ctx_params.audio_code_predictor_coreml_model;
+                if (!coreml_path) {
+                    coreml_path = std::getenv("MTMD_QWEN3TTS_COREML_MODEL");
+                }
+                if (coreml_path) {
+                    sctx_params.audio_code_predictor_coreml_model = coreml_path;
+                }
+                sctx_params.audio_code_predictor_coreml_required = ctx_params.audio_code_predictor_coreml_required;
+                if (sctx_params.audio_code_predictor_coreml_required &&
+                        (!models.gen_a || models.gen_a->proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN)) {
+                    throw std::runtime_error("Core ML code prediction requires a Qwen3-TTS projector");
+                }
+            }
             if (ctx_params.coreml_ffn_cache && ctx_params.coreml_ffn_cache[0] && !no_alloc) {
                 sctx_params.coreml_ffn_cache = ctx_params.coreml_ffn_cache;
-                sctx_params.mmproj_path      = mmproj_fname;
             }
             if (models.v) {
                 ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -2127,6 +2146,10 @@ struct mtmd_tokenizer {
             // sanity check
             GGML_ASSERT(ctx->audio_preproc != nullptr);
 
+            // A Qwen3-TTS reference with a transcript carries its PCM alongside the speaker mel.
+            const size_t ref_frames = bitmap->transcript.empty() ? 0 : mtmd_qwen3tts_reference_frames(ctx, bitmap);
+            mtmd_image_f32 ref_wav;
+
             // preprocess audio
             auto source = std::make_shared<mtmd_audio_preproc_out>();
             {
@@ -2151,6 +2174,10 @@ struct mtmd_tokenizer {
                 if (!ctx->audio_preproc) {
                     LOG_ERR("%s: this model takes audio input only via mtmd_audio_stream\n", __func__);
                     return 2;
+                }
+                if (ref_frames > 0 && !bitmap->is_placeholder()) {
+                    ref_wav.set_size({(int) n_samples, 1}, false, true);
+                    ref_wav.cpy_buf(std::vector<float>(samples, samples + n_samples));
                 }
                 *source = ctx->audio_preproc->preprocess(samples, n_samples);
                 if (source->entries.empty()) {
@@ -2193,6 +2220,11 @@ struct mtmd_tokenizer {
                 mtmd_image_f32_batch batch_f32;
                 batch_f32.is_audio = true;
                 batch_f32.entries.push_back(std::move(mel_f32));
+
+                if (i == 0 && ref_wav.nx() > 0) {
+                    n_tokens += ref_frames;
+                    batch_f32.entries.push_back(std::move(ref_wav));
+                }
 
                 mtmd_audio_tokens_ptr audio_tokens(new mtmd_audio_tokens);
                 audio_tokens->n_tokens = n_tokens;
@@ -2541,6 +2573,47 @@ static bool mtmd_audio_batch_encode(mtmd_context * ctx, const mtmd_image_f32_bat
     return ctx->ctx_a->encode_batch(ctx->n_threads, &batch, out_embd);
 }
 
+static bool mtmd_qwen3tts_encode_speaker(mtmd_context * ctx, const mtmd_audio_tokens & audio_tokens,
+                                         std::vector<float> & speaker) {
+    mtmd_image_f32_batch mel;
+    mel.is_audio = true;
+    mel.entries.push_back(audio_tokens.batch_f32.entries[0]);
+    speaker.resize(ctx->n_embd_out());
+    return mtmd_audio_batch_encode(ctx, mel, audio_tokens.source.get(), audio_tokens.source_idx, speaker);
+}
+
+// Encode the Mimi reference frames after the speaker row.
+static int32_t mtmd_qwen3tts_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens & audio_tokens,
+                                       std::vector<float> & out_embd, std::vector<int32_t> & out_codes) {
+    const size_t n_embd = ctx->n_embd_out();
+    mtmd_image_f32_batch wav;
+    wav.is_audio = true;
+    wav.entries.push_back(audio_tokens.batch_f32.entries[1]);
+
+    std::vector<int32_t> codes;
+    std::vector<float>   rows;
+
+    mtmd_subctx_encode_params params;
+    params.imgs          = &wav;
+    params.n_threads     = ctx->n_threads;
+    params.gen_process   = MTMD_SUBCTX_GEN_PROCESS_TOKENIZE;
+    params.out_codes     = &codes;
+    params.out_code_embd = &rows;
+
+    if (!ctx->ctx_gen_a->encode(&params)) {
+        LOG_ERR("%s: encode failed (reference codes)\n", __func__);
+        return 1;
+    }
+    if (rows.size() != (size_t) (audio_tokens.n_tokens - 1) * n_embd) {
+        LOG_ERR("%s: %zu reference rows, expected %u\n", __func__, rows.size() / n_embd, audio_tokens.n_tokens - 1);
+        return 1;
+    }
+
+    out_embd.insert(out_embd.end(), rows.begin(), rows.end());
+    out_codes = std::move(codes);
+    return 0;
+}
+
 static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk * chunk, std::vector<float> & out_embd) {
     ctx->gen_ref = {}; // see mtmd_gen_state_set_ref()
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
@@ -2595,6 +2668,13 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_CHATTERBOX_SPKENC) {
             return cbx_ref_encode(ctx, chunk->tokens_audio.get(), out_embd);
         }
+        if (ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC && chunk->tokens_audio->batch_f32.entries.size() == 2) {
+            const auto & tokens = *chunk->tokens_audio;
+            if (!mtmd_qwen3tts_encode_speaker(ctx, tokens, out_embd)) {
+                return 1;
+            }
+            return mtmd_qwen3tts_ref_encode(ctx, tokens, out_embd, ctx->gen_ref.tokens);
+        }
         out_embd.resize((size_t)chunk->tokens_audio->n_tokens * ctx->n_embd_out());
         bool ok = mtmd_audio_batch_encode(ctx, chunk->tokens_audio->batch_f32, chunk->tokens_audio->source.get(), chunk->tokens_audio->source_idx, out_embd);
         return ok ? 0 : 1;
@@ -2602,6 +2682,32 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
 
     LOG_ERR("%s: unknown chunk type %d\n", __func__, (int)chunk->type);
     return 1;
+}
+
+bool mtmd_qwen3tts_encode_reference(mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                    std::vector<float> & embeddings, std::vector<int32_t> & codes,
+                                    const std::function<bool()> & should_abort) {
+    if (!chunk || !chunk->tokens_audio || chunk->tokens_audio->is_placeholder() ||
+            chunk->tokens_audio->batch_f32.entries.size() != 2 || !mtmd_gen_audio_supports_reference_transcript(ctx)) {
+        return false;
+    }
+    try {
+        const auto & tokens = *chunk->tokens_audio;
+        {
+            std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+            if (!mtmd_qwen3tts_encode_speaker(ctx, tokens, embeddings)) {
+                return false;
+            }
+        }
+        if (should_abort && should_abort()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+        return mtmd_qwen3tts_ref_encode(ctx, tokens, embeddings, codes) == 0;
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return false;
+    }
 }
 
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
@@ -2683,6 +2789,36 @@ size_t mtmd_gen_audio_read_tensor(mtmd_context * ctx, const char * name, float *
         return 0;
     }
     return ctx->ctx_gen_a->model.cbx_read_tensor(name, out, n_max);
+}
+
+bool mtmd_gen_audio_supports_instructions(const mtmd_context * ctx) {
+    return ctx->ctx_gen_a && ctx->ctx_gen_a->model.hparams.gen_supports_instructions;
+}
+
+bool mtmd_gen_audio_supports_reference_transcript(const mtmd_context * ctx) {
+    return ctx->ctx_gen_a && ctx->ctx_gen_a->model.has_ref_encoder() &&
+           ctx->ctx_a && ctx->ctx_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_SPKENC;
+}
+
+uint64_t mtmd_gen_audio_reference_max_samples(const mtmd_context * ctx) {
+    if (!mtmd_gen_audio_supports_reference_transcript(ctx)) {
+        return 0;
+    }
+    return (uint64_t) mtmd_hparams::qwen3tts_max_ref_seconds * mtmd_get_audio_sample_rate(ctx);
+}
+
+size_t mtmd_qwen3tts_reference_frames(const mtmd_context * ctx, const mtmd_bitmap * reference) {
+    if (!reference || !reference->is_audio || reference->nx == 0 ||
+            reference->nx > mtmd_gen_audio_reference_max_samples(ctx) ||
+            reference->n_bytes() != (size_t) reference->nx * sizeof(float)) {
+        return 0;
+    }
+    const auto & hparams = ctx->ctx_gen_a->model.hparams;
+    size_t samples_per_frame = hparams.mimi_downsample;
+    for (int32_t ratio : hparams.seanet_ratios) {
+        samples_per_frame *= ratio;
+    }
+    return (reference->nx + samples_per_frame - 1) / samples_per_frame;
 }
 
 // raw 192-dim CAMPPlus x-vector of the fbank entry
@@ -3027,6 +3163,10 @@ static int32_t cbx_ref_encode(mtmd_context * ctx, const mtmd_audio_tokens * audi
     return 0;
 }
 
+enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx) {
+    return ctx && ctx->ctx_gen_a ? ctx->ctx_gen_a->qwen3tts_coreml_status.load() : MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF;
+}
+
 const char * mtmd_gen_audio_voice_name(const mtmd_context * ctx, int32_t idx) {
     if (!ctx->ctx_gen_a || idx < 0) {
         return nullptr;
@@ -3066,6 +3206,15 @@ mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * na
     return mtmd_bitmap::init_voice(it->first, it->second, ctx->ctx_gen_a->model.n_mmproj_embd());
 }
 
+const char * mtmd_gen_audio_voice_language(const mtmd_context * ctx, const mtmd_bitmap * voice) {
+    if (!ctx->ctx_gen_a || !voice || !voice->is_voice) {
+        return nullptr;
+    }
+    const auto & voices = ctx->ctx_gen_a->model.gen_voices;
+    const auto it = voices.find(voice->id);
+    return it != voices.end() && !it->second.language.empty() ? it->second.language.c_str() : nullptr;
+}
+
 mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
     mtmd_gen_inp inp{};
     inp.type = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
@@ -3078,7 +3227,7 @@ mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
             // https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/blob/main/generation_config.json
             inp.top_k = 50;
             inp.top_p = 1.0f;
-            inp.temp  = 0.9f; // TODO: handle this on graph
+            inp.temp  = 0.9f;
             break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             // https://github.com/kyutai-labs/pocket-tts/blob/main/pocket_tts/default_parameters.py
@@ -3128,8 +3277,9 @@ struct mtmd_gen_state {
     std::vector<float>   out_embd;  // next-step hidden state fed back to backbone (GEN_CODE)
     std::vector<float>   out_audio; // decoded PCM samples for the current frame (GEN_WAV)
 
-    // voice reference for GEN_WAV, from a speaker clip or a predefined voice (chatterbox)
+    // Voice reference for GEN_WAV, from a speaker clip or a predefined voice.
     mtmd_gen_ref ref;
+    size_t ref_codes_decoded = 0; // Qwen3-TTS decoder priming progress.
 
     // lfm3a: the codec graph yields STFT frames, the ISTFT runs on the host
     std::unique_ptr<mtmd_audio_streaming_istft> istft;
@@ -3172,6 +3322,7 @@ void mtmd_gen_state_free(mtmd_gen_state * state) {
 
 void mtmd_gen_state_reset(mtmd_gen_state * state) {
     state->gen_state->reset();
+    state->ref_codes_decoded = 0;
     if (state->istft) {
         const auto * hparams = &state->sctx->model.hparams;
         state->istft = std::make_unique<mtmd_audio_streaming_istft>(hparams->audio_n_fft, hparams->audio_hop_len);
@@ -3304,7 +3455,27 @@ int32_t mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state) {
         return 1;
     }
     state->ref = ctx->gen_ref;
+    state->ref_codes_decoded = 0;
     return 0;
+}
+
+static bool mtmd_qwen3tts_prime_decoder(mtmd_gen_state * state, mtmd_subctx_encode_params params) {
+    const auto & model = state->sctx->model;
+    const size_t max_codes = model.hparams.wav_tfm_swa * (model.gen_code_head_w->ne[2] + 1);
+    const auto & reference = state->ref.tokens;
+    std::vector<int32_t> codes;
+    params.codes = &codes;
+    params.out_audio = nullptr;
+    while (state->ref_codes_decoded < reference.size()) {
+        const size_t count = std::min(max_codes, reference.size() - state->ref_codes_decoded);
+        const auto start = reference.begin() + state->ref_codes_decoded;
+        codes.assign(start, start + count);
+        if (!state->sctx->encode(&params)) {
+            return false;
+        }
+        state->ref_codes_decoded += count;
+    }
+    return true;
 }
 
 static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
@@ -3457,11 +3628,17 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     params.imgs        = &batch;
     params.n_threads   = ctx->n_threads;
     params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
-    params.codes       = has_codes ? &in_codes : nullptr;
-    params.feats       = has_feats ? &in_feats : nullptr;
     params.out_audio   = &state->out_audio;
     params.gen_state   = state->gen_state;
 
+    if (sctx->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && has_codes &&
+            state->ref_codes_decoded < state->ref.tokens.size() && !mtmd_qwen3tts_prime_decoder(state, params)) {
+        LOG_ERR("%s: Qwen3-TTS reference decoder warmup failed\n", __func__);
+        return 1;
+    }
+
+    params.codes = has_codes ? &in_codes : nullptr;
+    params.feats = has_feats ? &in_feats : nullptr;
     if (!sctx->encode(&params)) {
         LOG_ERR("%s: encode failed (code2wav)\n", __func__);
         return 1;
@@ -3774,6 +3951,14 @@ void mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable) {
 
 void mtmd_bitmap_set_is_video(mtmd_bitmap * bitmap, bool is_video) {
     bitmap->is_video = is_video;
+}
+
+void mtmd_bitmap_set_transcript(mtmd_bitmap * bitmap, const char * transcript) {
+    if (transcript) {
+        bitmap->transcript = std::string(transcript);
+    } else {
+        bitmap->transcript.clear();
+    }
 }
 
 mtmd_bitmap * mtmd_bitmap_init_lazy(const mtmd_context * ctx,
@@ -4351,9 +4536,10 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
     try {
         mtmd_log_set(stub_log_callback, nullptr); // suppress logging
         ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
-        mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
-        // compute buffers are shared, weights are per model
-        std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
+        // Qwen3-TTS can retain a predictor cache alongside the shared compute buffers.
+        auto total_mem = ctx->ctx_gen_a && ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN
+            ? ctx->ctx_gen_a->estimate_qwen3tts_compute()
+            : ctx->backends->get_mem_compute();
         for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
             if (m) {
                 for (auto & [dev, size] : m->mem_weights) {
@@ -4365,6 +4551,7 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         res.backend_mem_usage = std::move(total_mem);
         res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
         res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
+        mtmd_log_set(saved_log_callback, saved_log_user_data);
         return res;
     } catch (const std::exception & e) {
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback

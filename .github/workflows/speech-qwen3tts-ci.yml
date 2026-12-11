@@ -1,0 +1,65 @@
+name: Qwen3-TTS engine CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/speech-qwen3tts-ci.yml'
+      - 'CMakeLists.txt'
+      - 'convert_hf_to_gguf.py'
+      - 'conversion/**'
+      - 'engines/speech/CMakeLists.txt'
+      - 'engines/speech/tts/**'
+      - 'ggml/**'
+      - 'gguf-py/**'
+      - 'include/**'
+      - 'requirements/requirements-convert*.txt'
+      - 'src/**'
+      - 'tests/CMakeLists.txt'
+      - 'tests/test-qwen3tts-stream.cpp'
+      - 'tools/mtmd/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qwen3tts-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      QWEN3_TTS_TEST_REFERENCE: ${{ github.workspace }}/engines/speech/tts/test/reference-audio/jfk.wav
+      QWEN3_TTS_TEST_REFERENCE_TRANSCRIPT: 'And so, my fellow Americans, ask not what your country can do for you. Ask what you can do for your country.'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build Qwen3-TTS tests
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_OPENSSL=OFF \
+            -DFABRIC_BUILD_SPEECH=ON -DTTS_CPP_QWEN3_TTS=ON -DSPEECH_BUILD_TESTS=ON \
+            -DSPEECH_BUILD_WHISPER=OFF -DSPEECH_BUILD_PARAKEET=OFF \
+            -DSPEECH_BUILD_AUDIOGEN=OFF -DSPEECH_BUILD_EXECUTABLES=OFF
+          cmake --build build --target test-qwen3tts-engine test-qwen3tts-stream --parallel 3
+      - name: Convert the 0.6B Base checkpoint
+        env:
+          MODEL_REVISION: 5d83992436eae1d760afd27aff78a71d676296fc
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+        run: |
+          python -m pip install -r requirements/requirements-convert_hf_to_gguf.txt
+          checkpoint="$RUNNER_TEMP/qwen3tts-checkpoint"
+          talker="$RUNNER_TEMP/qwen3tts-talker.gguf"
+          codec="$RUNNER_TEMP/qwen3tts-codec.gguf"
+          hf download Qwen/Qwen3-TTS-12Hz-0.6B-Base --revision "$MODEL_REVISION" --local-dir "$checkpoint"
+          python convert_hf_to_gguf.py "$checkpoint" --outtype f16 --outfile "$talker"
+          python convert_hf_to_gguf.py "$checkpoint" --mmproj --outtype f16 --outfile "$codec"
+          echo "QWEN3_TTS_TEST_MODEL=$talker" >> "$GITHUB_ENV"
+          echo "QWEN3_TTS_TEST_MMPROJ=$codec" >> "$GITHUB_ENV"
+      - name: Test streaming, cancellation, reuse, and memory estimation
+        run: |
+          test -s "$QWEN3_TTS_TEST_MODEL"
+          test -s "$QWEN3_TTS_TEST_MMPROJ"
+          test -s "$QWEN3_TTS_TEST_REFERENCE"
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^test-qwen3tts-(engine|stream)$'

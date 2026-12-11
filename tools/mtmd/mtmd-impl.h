@@ -113,6 +113,8 @@ constexpr int MTMD_PREPROC_MAX_TILES_LIMIT = 256;
 // name of the weight variant, for settings that are not in the checkpoint
 #define KEY_GEN_AUDIO_VARIANT      "clip.gen.audio.model_variant"
 #define KEY_GEN_AUDIO_DEFAULT_VOICE "clip.gen.audio.default_voice"
+#define KEY_QWEN3TTS_INSTRUCTIONS  "clip.gen.audio.qwen3tts.supports_instructions"
+#define KEY_QWEN3TTS_VOICE_LANG    "clip.gen.audio.qwen3tts.voice_language."
 // sampling defaults of the generated audio, like general.sampling.* for text
 #define KEY_GEN_AUDIO_TEMP           "clip.gen.audio.sampling.temp"
 #define KEY_GEN_AUDIO_TOP_K          "clip.gen.audio.sampling.top_k"
@@ -257,6 +259,12 @@ constexpr int MTMD_PREPROC_MAX_TILES_LIMIT = 256;
 #define TN_A_CONV_RES2 "a.blk.%d.res2.%d.%s"
 #define TN_A_ASP_ATTN  "a.asp_attn.%s"
 #define TN_A_ASP_TDNN  "a.asp_tdnn.%s"
+
+// qwen3tts reference encoder, the transformer blocks use the generic names with the "a.gen.enc.tfm" prefix
+#define TN_A_GEN_ENC_QUANT_FIRST_IN  "a.gen.enc.quant.first.in_proj.%s"
+#define TN_A_GEN_ENC_QUANT_FIRST_CB  "a.gen.enc.quant.first.codebook.%s"
+#define TN_A_GEN_ENC_QUANT_REST_IN   "a.gen.enc.quant.rest.in_proj.%s"
+#define TN_A_GEN_ENC_QUANT_REST_CB   "a.gen.enc.quant.rest.codebook.%s"
 
 // qwen3tts code_predictor
 #define TN_A_GEN_CODE_PROJ_IN  "a.gen.code.proj_in.%s"

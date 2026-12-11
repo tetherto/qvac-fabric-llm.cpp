@@ -857,6 +857,14 @@ endif()
 # libmtmd
 if (LLAMA_MTMD)
     llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
+    llama_build_and_test(test-qwen3tts-stream.cpp LABEL "model behavior" LINK mtmd llama)
+    set_tests_properties(test-qwen3tts-stream PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-qwen3tts-reference.cpp LABEL "model behavior" LINK mtmd llama)
+    set_tests_properties(test-qwen3tts-reference PROPERTIES SKIP_RETURN_CODE 77)
+    if (MTMD_QWEN3TTS_COREML)
+        llama_build_and_test(test-qwen3tts-coreml.cpp LABEL "model behavior" LINK mtmd llama)
+        set_tests_properties(test-qwen3tts-coreml PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 
     # QVAC-21914: clip flash-attention AUTO budget arithmetic (pure CPU).
     llama_build_and_test(test-clip-fa-cutoff.cpp LINK mtmd)
@@ -943,6 +951,8 @@ endif()
 if (GGML_METAL)
     llama_build_and_test(test-metal-glu-alias.cpp)
     set_tests_properties(test-metal-glu-alias PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-metal-conv-1d.cpp LABEL "main behavior backend" LINK ggml)
+    set_tests_properties(test-metal-conv-1d PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 find_package(Threads REQUIRED)

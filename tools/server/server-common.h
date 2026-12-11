@@ -331,6 +331,8 @@ void handle_media(
         const std::string & media_path,
         bool allow_private_urls = false);
 
+std::string qvac_audio_limit_error(mtmd_context * mctx, const mtmd_helper_init_opt & opt);
+
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
 server_tokens process_mtmd_prompt(

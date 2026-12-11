@@ -17,6 +17,7 @@
 #include <map>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 #include <cinttypes>
@@ -24,6 +25,35 @@
 #include <array>
 #include <functional>
 #include <float.h>
+
+ggml_tensor * mtmd_qwen3tts_pack_qkv(
+        ggml_context * ctx, std::array<ggml_tensor *, 3> & projections, bool convert_bf16_to_f16) {
+    const auto weight_type = [convert_bf16_to_f16](const ggml_tensor * tensor) {
+        return convert_bf16_to_f16 && tensor->type == GGML_TYPE_BF16 ? GGML_TYPE_F16 : tensor->type;
+    };
+    const auto * query = projections.front();
+    if (!query) {
+        return nullptr;
+    }
+    const auto type = weight_type(query);
+    const int64_t width = query->ne[0];
+    int64_t rows = 0;
+    for (const auto * projection : projections) {
+        if (!projection || ggml_n_dims(projection) != 2 || projection->ne[0] != width ||
+                weight_type(projection) != type || projection->ne[1] > INT64_MAX - rows) {
+            return nullptr;
+        }
+        rows += projection->ne[1];
+    }
+
+    auto * packed = ggml_new_tensor_2d(ctx, type, width, rows);
+    size_t offset = 0;
+    for (auto *& projection : projections) {
+        projection = ggml_view_2d(ctx, packed, width, projection->ne[1], packed->nb[1], offset);
+        offset += ggml_nbytes(projection);
+    }
+    return packed;
+}
 
 //
 // mtmd_model_loader
@@ -1151,8 +1181,17 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_QWEN3TTS_GEN:
                     {
+                        get_bool(KEY_QWEN3TTS_INSTRUCTIONS, hparams.gen_supports_instructions, false);
                         // TODO: hardcoded for now, read from code_predictor_config instead
                         hparams.rope_theta = 1000000.0f;
+
+                        // reference encoder: mimi with the stride-2 downsample of the 12.5 Hz tokenizer
+                        // seanet ratios are [8,6,5,4] in the config, the encoder reverses them
+                        hparams.audio_sample_rate = 24000;
+                        hparams.seanet_ratios     = { 4, 5, 6, 8 };
+                        hparams.seanet_n_stage    = (int32_t) hparams.seanet_ratios.size();
+                        hparams.mimi_downsample   = 2;
+                        hparams.mimi_tfm_context  = 250;
 
                         // code2wav params
                         hparams.wav_tfm_n_layer      = 8;
@@ -1468,7 +1507,8 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool convert_bf16_to_f16 = false) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool convert_bf16_to_f16,
+                      bool allow_qkv_packing) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -1489,9 +1529,18 @@ struct mtmd_model_loader {
             tensor_offset[name] = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), i);
         }
 
+        auto * device = ggml_backend_buft_get_device(buft);
+        auto * registry = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+        const std::string_view backend = registry ? ggml_backend_reg_name(registry) : "";
+        const bool qwen3tts_gpu = model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN &&
+                                (backend == "CUDA" || backend == "Vulkan");
+        const bool pack_qwen3tts_predictor = allow_qkv_packing && qwen3tts_gpu && backend == "CUDA";
+        const size_t packed_capacity = pack_qwen3tts_predictor ? hparams.n_layer : 0;
+        bool packed_predictor = false;
+
         // create data context
         struct ggml_init_params params = {
-            /*.mem_size =*/ static_cast<size_t>(gguf_get_n_tensors(ctx_gguf.get()) + 1) * ggml_tensor_overhead(),
+            /*.mem_size =*/ (static_cast<size_t>(gguf_get_n_tensors(ctx_gguf.get()) + 1) + packed_capacity) * ggml_tensor_overhead(),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc =*/ true,
         };
@@ -1502,7 +1551,7 @@ struct mtmd_model_loader {
 
         // helper function
         std::unordered_set<std::string> loaded_tensor_names;
-        auto get_tensor = [&](const std::string & name, bool required = true) {
+        auto get_tensor = [&](const std::string & name, bool required = true, ggml_tensor * view = nullptr) {
             // Each tensor should only be loaded once; duplicates indicate a bug
             if (loaded_tensor_names.count(name)) {
                 throw std::runtime_error(mtmd_format("%s: tensor already loaded: %s\n", __func__, name.c_str()));
@@ -1514,10 +1563,17 @@ struct mtmd_model_loader {
             if (cur) {
                 tensors_to_load.push_back(cur);
                 ggml_tensor * data_tensor;
-                if (convert_bf16_to_f16 && cur->type == GGML_TYPE_BF16) {
+                if (view) {
+                    data_tensor = view;
+                } else if (convert_bf16_to_f16 && cur->type == GGML_TYPE_BF16) {
                     // Allocate the in-context tensor as F16; the actual values
                     // get converted from BF16 in the load loop below.
                     data_tensor = ggml_new_tensor(model.ctx_data.get(), GGML_TYPE_F16, ggml_n_dims(cur), cur->ne);
+                } else if (qwen3tts_gpu && cur->type == GGML_TYPE_Q8_0 &&
+                           ggml_n_dims(cur) == 2 && name.compare(0, sizeof("a.gen.wav.") - 1, "a.gen.wav.") == 0 &&
+                           name.find(".codebook.") == std::string::npos) {
+                    // Avoid batch-size dependent activation quantization in the waveform decoder.
+                    data_tensor = ggml_new_tensor(model.ctx_data.get(), GGML_TYPE_F32, ggml_n_dims(cur), cur->ne);
                 } else {
                     data_tensor = ggml_dup_tensor(model.ctx_data.get(), cur);
                 }
@@ -1641,11 +1697,28 @@ struct mtmd_model_loader {
             // lfm3vl / lfm3a conv layers have no attention tensors
             const bool o_w_required = model.proj_type != PROJECTOR_TYPE_LFM3VL
                                    && model.proj_type != PROJECTOR_TYPE_LFM3A;
-            layer.k_w    = get_tensor(mtmd_format(TN_ATTN_K,      prefix, il, "weight"), false);
-            layer.q_w    = get_tensor(mtmd_format(TN_ATTN_Q,      prefix, il, "weight"), false);
-            layer.v_w    = get_tensor(mtmd_format(TN_ATTN_V,      prefix, il, "weight"), false);
+            const auto q_name = mtmd_format(TN_ATTN_Q, prefix, il, "weight");
+            const auto k_name = mtmd_format(TN_ATTN_K, prefix, il, "weight");
+            const auto v_name = mtmd_format(TN_ATTN_V, prefix, il, "weight");
             layer.o_w    = get_tensor(mtmd_format(TN_ATTN_OUTPUT, prefix, il, "weight"), o_w_required);
             layer.qkv_w  = get_tensor(mtmd_format(TN_ATTN_QKV,    prefix, il, "weight"), false);
+            std::array<ggml_tensor *, 3> views{};
+            if (pack_qwen3tts_predictor && !layer.qkv_w) {
+                std::array<ggml_tensor *, 3> projections{
+                    ggml_get_tensor(ctx_meta.get(), q_name.c_str()),
+                    ggml_get_tensor(ctx_meta.get(), k_name.c_str()),
+                    ggml_get_tensor(ctx_meta.get(), v_name.c_str()),
+                };
+                layer.qkv_w = mtmd_qwen3tts_pack_qkv(model.ctx_data.get(), projections, convert_bf16_to_f16);
+                if (layer.qkv_w) {
+                    ggml_format_name(layer.qkv_w, "%s.blk.%d.qkv_runtime.weight", prefix, il);
+                    views = projections;
+                    packed_predictor = true;
+                }
+            }
+            layer.q_w = get_tensor(q_name, false, views[0]);
+            layer.k_w = get_tensor(k_name, false, views[1]);
+            layer.v_w = get_tensor(v_name, false, views[2]);
             layer.k_norm = get_tensor(mtmd_format(TN_ATTN_K_NORM, prefix, il, "weight"), false);
             layer.q_norm = get_tensor(mtmd_format(TN_ATTN_Q_NORM, prefix, il, "weight"), false);
             layer.ln_1_w = get_tensor(mtmd_format(TN_LN_1,        prefix, il, "weight"), false);
@@ -2780,8 +2853,71 @@ struct mtmd_model_loader {
                     model.gen_code_out_embd_w = get_tensor(mtmd_format(TN_A_GEN_CODE_OUT_EMBD, "weight"));
                     model.gen_code_norm_w     = get_tensor(mtmd_format(TN_A_GEN_CODE_NORM,     "weight"));
 
+                    const std::string voice_prefix = "voice.";
+                    for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()); ++i) {
+                        const std::string name = gguf_get_tensor_name(ctx_gguf.get(), i);
+                        if (name.compare(0, voice_prefix.size(), voice_prefix) != 0) {
+                            continue;
+                        }
+                        const ggml_tensor * t = ggml_get_tensor(ctx_meta.get(), name.c_str());
+                        if (t->type != GGML_TYPE_F32 || ggml_n_dims(t) != 1 || t->ne[0] != model.gen_code_out_embd_w->ne[0]) {
+                            throw std::runtime_error(mtmd_format("%s: invalid voice tensor %s\n", __func__, name.c_str()));
+                        }
+                        const std::string speaker = name.substr(voice_prefix.size());
+                        auto & voice = model.gen_voices[speaker];
+                        voice.rows.resize(t->ne[0]);
+                        get_string(KEY_QWEN3TTS_VOICE_LANG + speaker, voice.language, false);
+                        fin.seekg(tensor_offset.at(name), std::ios::beg);
+                        if (!fin.read(reinterpret_cast<char *>(voice.rows.data()), ggml_nbytes(t))) {
+                            throw std::runtime_error(mtmd_format("%s: failed to read %s\n", __func__, name.c_str()));
+                        }
+                    }
+
                     // code2wav: RVQ codes -> raw PCM, lives in the same ctx as code_predictor
                     load_code2wav(true);
+
+                    // reference encoder, absent from files converted before it was added
+                    model.ref_quant_rest_cb = get_tensor(mtmd_format(TN_A_GEN_ENC_QUANT_REST_CB, "weight"), false);
+                    if (model.ref_quant_rest_cb) {
+                        load_seanet(model.seanet, false);
+                        model.downsample_w = get_tensor(mtmd_format(TN_A_DOWNSAMPLE_CONV, "weight"));
+                        for (int il = 0; ; il++) {
+                            const char * p = "a.gen.enc.tfm";
+                            ggml_tensor * ln_1_w = get_tensor(mtmd_format(TN_LN_1, p, il, "weight"), false);
+                            if (!ln_1_w) {
+                                break;
+                            }
+                            mtmd_layer layer;
+                            layer.ln_1_w    = ln_1_w;
+                            layer.ln_1_b    = get_tensor(mtmd_format(TN_LN_1,        p, il, "bias"));
+                            layer.q_w       = get_tensor(mtmd_format(TN_ATTN_Q,      p, il, "weight"));
+                            layer.k_w       = get_tensor(mtmd_format(TN_ATTN_K,      p, il, "weight"));
+                            layer.v_w       = get_tensor(mtmd_format(TN_ATTN_V,      p, il, "weight"));
+                            layer.o_w       = get_tensor(mtmd_format(TN_ATTN_OUTPUT, p, il, "weight"));
+                            layer.ls_1_w    = get_tensor(mtmd_format(TN_LS_1,        p, il, "weight"));
+                            layer.ln_2_w    = get_tensor(mtmd_format(TN_LN_2,        p, il, "weight"));
+                            layer.ln_2_b    = get_tensor(mtmd_format(TN_LN_2,        p, il, "bias"));
+                            layer.ff_up_w   = get_tensor(mtmd_format(TN_FFN_UP,      p, il, "weight"));
+                            layer.ff_down_w = get_tensor(mtmd_format(TN_FFN_DOWN,    p, il, "weight"));
+                            layer.ls_2_w    = get_tensor(mtmd_format(TN_LS_2,        p, il, "weight"));
+                            model.ref_enc_layers.push_back(layer);
+                        }
+                        model.ref_quant_first_in_w = get_tensor(mtmd_format(TN_A_GEN_ENC_QUANT_FIRST_IN, "weight"));
+                        model.ref_quant_first_cb   = get_tensor(mtmd_format(TN_A_GEN_ENC_QUANT_FIRST_CB, "weight"));
+                        model.ref_quant_rest_in_w  = get_tensor(mtmd_format(TN_A_GEN_ENC_QUANT_REST_IN,  "weight"));
+
+                        // the codes index the code predictor tables, see build_ref_encoder()
+                        const int64_t n_acoustic = model.ref_quant_rest_cb->ne[2];
+                        if (model.ref_enc_layers.empty() ||
+                                model.ref_quant_first_cb->type != GGML_TYPE_F32 ||
+                                model.ref_quant_rest_cb->type != GGML_TYPE_F32 ||
+                                n_acoustic != model.gen_code_head_w->ne[2] ||
+                                n_acoustic > model.gen_code_embd_w->ne[2] ||
+                                model.ref_quant_first_cb->ne[1] > model.gen_code_out_embd_w->ne[1] ||
+                                model.ref_quant_rest_cb->ne[1]  > model.gen_code_embd_w->ne[1]) {
+                            throw std::runtime_error(mtmd_format("%s: qwen3tts: unexpected reference encoder shape\n", __func__));
+                        }
+                    }
                 } break;
             case PROJECTOR_TYPE_ZONOS3_GEN:
                 {
@@ -3911,6 +4047,11 @@ struct mtmd_model_loader {
                     ggml_backend_dev_t probe_dev = cpu_dev;
                     ggml_backend_buffer_t probe_buf = ggml_backend_buft_alloc_buffer(repack_buft, 0);
                     auto repack_ok = [&](const ggml_tensor * w) -> bool {
+                        // Qwen3-TTS selects rows from these tables at inference time.
+                        if (model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN &&
+                                (w == model.gen_code_out_embd_w || w == model.c2w.quant_first_cb_w)) {
+                            return false;
+                        }
                         if (ggml_n_dims(w) != 2) return false;
                         ggml_init_params p = { ggml_tensor_overhead() * 4 + 256, nullptr, true };
                         ggml_context * mctx = ggml_init(p);
@@ -3966,9 +4107,13 @@ struct mtmd_model_loader {
                 for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t != nullptr;
                      t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
                     if (t->data == nullptr && t->view_src == nullptr) {
-                        throw mtmd_backend_alloc_error(mtmd_format(
+                        const auto message = mtmd_format(
                             "%s: failed to allocate the %s buffer for the projector weights (%.2f MiB)\n",
-                            __func__, ggml_backend_buft_name(buft), total_data_size / 1024.0 / 1024.0));
+                            __func__, ggml_backend_buft_name(buft), total_data_size / 1024.0 / 1024.0);
+                        if (packed_predictor) {
+                            throw mtmd_qwen3tts_packed_alloc_error(message);
+                        }
+                        throw mtmd_backend_alloc_error(message);
                     }
                 }
             }
@@ -3996,6 +4141,23 @@ struct mtmd_model_loader {
                     fin.seekg(offset, std::ios::beg);
                     if (!fin) {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
+                    }
+                    if (t->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32) {
+                        const int64_t n = ggml_nelements(cur);
+                        read_buf.resize(ggml_nbytes(t));
+                        fin.read(reinterpret_cast<char *>(read_buf.data()), read_buf.size());
+                        if (!fin) {
+                            throw std::runtime_error(mtmd_format("%s: failed to read tensor %s\n", __func__, t->name));
+                        }
+                        conv_f32.resize(n);
+                        ggml_get_type_traits(t->type)->to_float(read_buf.data(), conv_f32.data(), n);
+                        ggml_backend_tensor_set(cur, conv_f32.data(), 0, ggml_nbytes(cur));
+                        data_loaded += ggml_nbytes(t);
+                        if (progress_callback && total_data_size > 0 &&
+                            !progress_callback((float) data_loaded / (float) total_data_size, progress_callback_user_data)) {
+                            throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
+                        }
+                        continue;
                     }
                     const bool need_bf16_to_f16 =
                         convert_bf16_to_f16 &&
@@ -4228,7 +4390,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
 
     const char * func_name = __func__; // __func__ inside the lambda would read "operator()"
 
-    auto load = [&](mtmd_modality modality) {
+    auto load = [&](mtmd_modality modality, bool allow_qkv_packing = false) {
         auto model = std::make_unique<mtmd_model>();
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
@@ -4361,7 +4523,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
                 }
             }
         }
-        loader.load_tensors(*model, buft, params.no_alloc, params.convert_bf16_to_f16);
+        loader.load_tensors(*model, buft, params.no_alloc, params.convert_bf16_to_f16, allow_qkv_packing);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
@@ -4389,7 +4551,12 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
     }
 
     if (loader.has_gen_audio) {
-        res.gen_a = load(MTMD_MODALITY_GEN_AUDIO);
+        res.gen_a = mtmd_load_with_optional_qkv_packing(
+            [&](bool allow_qkv_packing) { return load(MTMD_MODALITY_GEN_AUDIO, allow_qkv_packing); },
+            [&](const mtmd_qwen3tts_packed_alloc_error & error) {
+                LOG_WRN("%s: %s%s: retrying projector allocation without Qwen3-TTS QKV packing\n",
+                        func_name, error.what(), func_name);
+            });
     }
 
     return res;

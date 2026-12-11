@@ -1198,9 +1198,45 @@ static uint64_t ggml_backend_metal_depth_mix_fusion_count(ggml_backend_t backend
     return res;
 }
 
+static bool ggml_backend_metal_enable_conv_1d_mm(ggml_backend_t backend, ggml_tensor * op) {
+    auto * device = (ggml_metal_device_t) ggml_backend_get_device(backend)->context;
+    auto * lib = ggml_metal_device_get_library(device);
+    const auto * props = ggml_metal_device_get_props(device);
+    if (!lib || !props->has_simdgroup_mm || op->op != GGML_OP_CONV_2D) {
+        return false;
+    }
+
+    const auto * weights = op->src[0];
+    const auto * input = op->src[1];
+    constexpr int64_t tile_size = 64;
+    constexpr int64_t max_dim = INT32_MAX - tile_size;
+    if (weights->type != GGML_TYPE_F16 || input->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(weights) || !ggml_is_contiguous(input) ||
+            weights->ne[1] != 1 || input->ne[1] != 1 || input->ne[3] != 1 || op->ne[1] != 1 ||
+            op->ne[0] > max_dim || input->ne[0] > max_dim || weights->ne[3] > max_dim ||
+            weights->ne[2] <= 0 || weights->ne[0] > max_dim / weights->ne[2] ||
+            ggml_nbytes(input) > UINT32_MAX ||
+            ggml_get_op_params_i32(op, 0) != 1 || ggml_get_op_params_i32(op, 1) != 1 ||
+            ggml_get_op_params_i32(op, 2) != 0 || ggml_get_op_params_i32(op, 3) != 0 ||
+            ggml_get_op_params_i32(op, 4) <= 0 || ggml_get_op_params_i32(op, 5) != 1) {
+        return false;
+    }
+
+    const auto pipeline = ggml_metal_library_get_pipeline_conv_2d_mm(lib, op);
+    if (!pipeline.pipeline || props->max_theadgroup_memory_size < pipeline.smem ||
+            ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < 32 * pipeline.nsg) {
+        return false;
+    }
+    ggml_set_op_params_i32(op, GGML_METAL_CONV_1D_MM_PARAM, 1);
+    return true;
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_metal_enable_conv_1d_mm") == 0) {
+        return (void *)ggml_backend_metal_enable_conv_1d_mm;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

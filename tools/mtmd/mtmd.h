@@ -174,6 +174,11 @@ struct mtmd_context_params {
     // Only the user may write to it: cached programs are loaded without a check.
     // Needs a -DLLAMA_COREML=ON build; unsupported encoders keep the normal FFN.
     const char * coreml_ffn_cache;
+
+    // compiled Qwen3-TTS code predictor (.mlmodelc). NULL reads MTMD_QWEN3TTS_COREML_MODEL;
+    // an empty string disables the sidecar. The sidecar must match the GGUF projector.
+    const char * audio_code_predictor_coreml_model;
+    bool audio_code_predictor_coreml_required; // fail initialization or generation if the sidecar is unavailable
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -268,6 +273,9 @@ MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool merge
 // on a lazy bitmap: the expanded chunks are one video, wrapped by the model's video begin/end tokens
 //                   with MTMD_VIDEO_TEMPLATE_LFM3_OMNI, its audio bitmaps are the pieces of one soundtrack, in order
 MTMD_API void         mtmd_bitmap_set_is_video(mtmd_bitmap * bitmap, bool is_video);
+
+// transcript of an audio bitmap is optional, some TTS models use it to clone the speaker voice more closely (--tts-speaker-text)
+MTMD_API void         mtmd_bitmap_set_transcript(mtmd_bitmap * bitmap, const char * transcript);
 
 // mtmd_bitmap lazy
 //
@@ -533,6 +541,19 @@ struct mtmd_gen_audio_info {
 };
 
 MTMD_API struct mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx);
+MTMD_API bool mtmd_gen_audio_supports_instructions(const mtmd_context * ctx);
+MTMD_API bool mtmd_gen_audio_supports_reference_transcript(const mtmd_context * ctx);
+// Maximum mono reference samples at mtmd_get_audio_sample_rate(), or 0 if transcripts are unsupported.
+MTMD_API uint64_t mtmd_gen_audio_reference_max_samples(const mtmd_context * ctx);
+
+enum mtmd_audio_code_predictor_coreml_status {
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_OFF,
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_READY,    // loaded, no prediction yet
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_ACTIVE,   // at least one prediction completed
+    MTMD_AUDIO_CODE_PREDICTOR_COREML_FALLBACK, // unavailable or failed; strict mode stops instead of falling back
+};
+
+MTMD_API enum mtmd_audio_code_predictor_coreml_status mtmd_get_audio_code_predictor_coreml_status(const mtmd_context * ctx);
 
 // read a named tensor of the gen audio model as F32, returns the element count (0 if not found), out may be null to query the size
 MTMD_API size_t mtmd_gen_audio_read_tensor(mtmd_context * ctx, const char * name, float * out, size_t n_max);
@@ -542,6 +563,8 @@ MTMD_API const char * mtmd_gen_audio_voice_name(const mtmd_context * ctx, int32_
 // predefined voice with this name as a voice bitmap, to pass as speaker reference
 // returns nullptr if there is no such voice, the caller must free it
 MTMD_API mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * name);
+// language override of a predefined voice, or nullptr if the voice has none
+MTMD_API const char * mtmd_gen_audio_voice_language(const mtmd_context * ctx, const mtmd_bitmap * voice);
 
 
 enum mtmd_gen_process_type {
@@ -605,6 +628,7 @@ MTMD_API void             mtmd_gen_state_free(mtmd_gen_state * state);
 MTMD_API void             mtmd_gen_state_reset(mtmd_gen_state * state);
 
 // copy the gen-side reference data of the last mtmd_encode_chunk() call into the state (speaker clip or predefined voice)
+// Qwen3-TTS uses the reference to prime the waveform decoder before returning generated audio.
 // returns non-zero if the last encode produced no such data
 MTMD_API int32_t          mtmd_gen_state_set_ref(mtmd_context * ctx, mtmd_gen_state * state);
 

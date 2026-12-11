@@ -1,5 +1,6 @@
 #include "testing.h"
 
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "mtmd-audio.h"
@@ -12,6 +13,7 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1179,6 +1181,42 @@ MAKE_TEST(test_helper_image_limit) {
     const int32_t claimed_side = 20000;
     res = decode_media(make_bmp(claimed_side, claimed_side, false), -1, 0, (uint64_t) claimed_side * claimed_side - 1);
     t.assert_equal("oversized header", std::string("image too large"), std::string(status_name(res.status)));
+}
+
+MAKE_TEST(qwen3tts_packed_qkv_storage) {
+    constexpr int64_t width = 32;
+    constexpr int64_t q_rows = 3;
+    constexpr int64_t kv_rows = 2;
+    ggml_context_ptr meta(ggml_init({3 * ggml_tensor_overhead(), nullptr, true}));
+    ggml_context_ptr weights(ggml_init({4 * ggml_tensor_overhead(), nullptr, true}));
+    std::array<ggml_tensor *, 3> projections{
+        ggml_new_tensor_2d(meta.get(), GGML_TYPE_Q8_0, width, q_rows),
+        ggml_new_tensor_2d(meta.get(), GGML_TYPE_Q8_0, width, kv_rows),
+        ggml_new_tensor_2d(meta.get(), GGML_TYPE_Q8_0, width, kv_rows),
+    };
+    auto * packed = mtmd_qwen3tts_pack_qkv(weights.get(), projections, false);
+    if (!t.assert_true("packed weight exists", packed != nullptr)) {
+        return;
+    }
+    auto * buft = ggml_backend_cpu_buffer_type();
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), buft));
+    if (!t.assert_true("packed weight buffer allocated", buffer != nullptr)) {
+        return;
+    }
+    const size_t packed_bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, packed), ggml_backend_buft_get_alignment(buft));
+    t.assert_equal("buffer holds only the packed weight", packed_bytes, ggml_backend_buffer_get_size(buffer.get()));
+
+    std::vector<uint8_t> expected;
+    for (auto * projection : projections) {
+        t.assert_true("projection aliases packed weight", projection->view_src == packed && projection->buffer == packed->buffer);
+        t.assert_equal("projection byte offset", expected.size(), projection->view_offs);
+        std::vector<uint8_t> data(ggml_nbytes(projection), static_cast<uint8_t>(expected.size() + 1));
+        ggml_backend_tensor_set(projection, data.data(), 0, data.size());
+        expected.insert(expected.end(), data.begin(), data.end());
+    }
+    std::vector<uint8_t> actual(ggml_nbytes(packed));
+    ggml_backend_tensor_get(packed, actual.data(), 0, actual.size());
+    t.assert_true("projection writes fill packed rows in order", actual == expected);
 }
 
 //
