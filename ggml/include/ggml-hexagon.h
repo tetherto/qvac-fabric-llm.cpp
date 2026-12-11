@@ -59,6 +59,18 @@ GGML_BACKEND_API struct ggml_tensor * ggml_backend_hexagon_conv_taps_f32(
     struct ggml_context * ctx, ggml_backend_t backend, struct ggml_tensor * weights,
     struct ggml_tensor * input, int tap_step, int output_rows);
 
+// Optional registry procedure for writing disjoint expert slices into tiled weights.
+// Offset and size are expressed in canonical bytes. A false return leaves all
+// destinations intact so the caller can use ordinary tensor uploads.
+struct ggml_backend_hexagon_expert_upload_v1 {
+    struct ggml_tensor * tensor;
+    const void * data;
+    size_t offset;
+    size_t size;
+};
+typedef bool (*ggml_backend_hexagon_upload_experts_v1_t)(
+    ggml_backend_t backend, const struct ggml_backend_hexagon_expert_upload_v1 * uploads, size_t count);
+
 #ifdef  __cplusplus
 }
 #endif
