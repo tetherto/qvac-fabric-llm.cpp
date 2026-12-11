@@ -2648,6 +2648,11 @@ kernel void kernel_mul_mm_skh(
     const int gb  = tgpig.y*gps;
     const int ge  = min(ng, gb + gps);
 
+    // the token group of the threadgroup: F fragments from token tok0 (the host may split the tokens over grid z, see
+    // ggml_metal_op_mul_mat_skh_encode); a group's K slices meet at their own count
+    const int tok0 = tgpig.z*16*F;
+    const int ntg  = min(nt - tok0, 16*F);
+
     device half * xh = (device half *) src1;
     device half * lo = (device half *) lo_buf;
 
@@ -2687,7 +2692,7 @@ kernel void kernel_mul_mm_skh(
         }
 
         FOR_UNROLL (short f = 0; f < F; ++f) {
-            auto a = tensor(xh + 32*g + (uint64_t) (16*f)*args.ne00, extents<int32_t, 32, 16>(), strides);
+            auto a = tensor(xh + 32*g + (uint64_t) (tok0 + 16*f)*args.ne00, extents<int32_t, 32, 16>(), strides);
             if (f == 0) { mm.run(a, cr, d0); }
             if (f == 1) { mm.run(a, cr, d1); }
             if (f == 2) { mm.run(a, cr, d2); }
@@ -2718,7 +2723,7 @@ kernel void kernel_mul_mm_skh(
             const short i   = tiitg + o*32*NSG;
             const short t   = i/32;
             const short c   = i%32;
-            const int   tok = 16*f + t;
+            const int   tok = tok0 + 16*f + t;
 
             float sum = 0.0f;
             FOR_UNROLL (short sg = 0; sg < NSG; ++sg) {
@@ -2741,7 +2746,7 @@ kernel void kernel_mul_mm_skh(
         return;
     }
 
-    device atomic_uint * counter = (device atomic_uint *) cnt + args.cnt + tgpig.x;
+    device atomic_uint * counter = (device atomic_uint *) cnt + args.cnt + tgpig.z*((args.ne01 + 31)/32) + tgpig.x;
 
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     threadgroup_barrier(mem_flags::mem_none);
@@ -2756,11 +2761,11 @@ kernel void kernel_mul_mm_skh(
 
     device coherent(device) float4 * pp4 = (device coherent(device) float4 *) pp;
 
-    for (int q = tiitg; q < nt*8; q += 32*NSG) {
+    for (int q = tiitg; q < ntg*8; q += 32*NSG) {
         float4 v[16];
         FOR_UNROLL (short sl = 0; sl < 16; ++sl) {
             if (sl < ns) {
-                v[sl] = pp4[(uint64_t) sl*nt*8 + q];
+                v[sl] = pp4[(uint64_t) sl*nt*8 + tok0*8 + q];
             }
         }
         float4 sum = v[0];
@@ -2770,7 +2775,7 @@ kernel void kernel_mul_mm_skh(
             }
         }
 
-        const int tok = q/8;
+        const int tok = tok0 + q/8;
         const int row = r0 + 4*(q%8);
         FOR_UNROLL (short e = 0; e < 4; ++e) {
             if (row + e < args.ne01) {
@@ -2819,6 +2824,10 @@ kernel void kernel_hc_pre_mm_skh(
     const int nt = args.nt;
     const int c0 = tgpig.x*8;
 
+    // the token group of the threadgroup: F fragments from token tok0 (the host may split the tokens over grid y, see
+    // ggml_metal_op_hc_pre_mm_skh_encode)
+    const int tok0 = tgpig.y*16*F;
+
     const short f  = sgitg % F4;
     const short kp = sgitg / F4;
 
@@ -2854,7 +2863,7 @@ kernel void kernel_hc_pre_mm_skh(
             }
         }
 
-        auto a = tensor(lo + 32*g + (uint64_t) (16*min((int) f, F - 1))*256, extents<int32_t, 32, 16>(), strides);
+        auto a = tensor(lo + 32*g + (uint64_t) (tok0 + 16*min((int) f, F - 1))*256, extents<int32_t, 32, 16>(), strides);
         mm.run(a, cr, d);
     }
 
@@ -2874,7 +2883,7 @@ kernel void kernel_hc_pre_mm_skh(
         const short ff  = o/128;
         const short t   = (o%128)/8;
         const short el  = o%8;
-        const int   tok = 16*ff + t;
+        const int   tok = tok0 + 16*ff + t;
         if (ff >= F || tok >= nt) {
             continue;
         }
