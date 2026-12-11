@@ -609,7 +609,7 @@ test('language model selection preserves custom weights and tuned sampling', asy
   assert.equal(custom.llmProfile, 'custom');
   assert.equal(custom.customLlmModel, custom.llmModel);
   assert.equal(custom.llmName, 'Custom GGUF');
-  for (const id of ['qwen3-4b-instruct-2507', 'qwen3.5-2b']) {
+  for (const id of ['qwen3-4b-instruct-2507', 'qwen3.5-2b', 'qwen4-35b-a3b']) {
     const qwen = createModelProfiles().find(model => model.id === id);
     assert(qwen, `Missing language model profile: ${id}`);
     const selected = await writeConfiguration(filename, { ...custom, llmProfile: qwen.id, llmModel: qwen.path });

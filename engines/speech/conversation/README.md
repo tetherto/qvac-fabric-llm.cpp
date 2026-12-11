@@ -3,7 +3,7 @@
 A local, modular voice bot: microphone audio → utterance detection → TranscribePsy EU
 (Parakeet engine) or Whisper ASR → a local GGUF language model → Supertonic,
 Pocket, Parler, Chatterbox, CosyVoice3, or Audio8 TTS → speaker output. BotPsy,
-Qwen3.5 2B, Qwen3 4B Instruct, and compatible custom GGUF language models use
+Qwen4 35B A3B, Qwen3.5 2B, Qwen3 4B Instruct, and compatible custom GGUF language models use
 the same native backend.
 The terminal application is `qvac-conversation-cli`.
 
@@ -113,6 +113,18 @@ Set `--llm-model` to the chosen GGUF and restart the session to load it.
 `--temperature`, `--top-p`, `--top-k`, and `--repeat-penalty` set sampling explicitly.
 The clean view also accepts a JSON configuration with these model and sampling
 values; `config/llm-models.json` records the tested model profiles.
+
+The [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) profile
+(`qwen4-35b-a3b`) uses the split Unsloth UD-IQ1_M GGUF. Download both
+files from the [pinned GGUF revision](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ1_M)
+into the same directory and pass the first shard to `--llm-model`. For the
+terminal profile's default path, place both files in
+`speech-to-speech-exploration/models/qwen4` under the workspace.
+Together the shards take about 22.3 GB of disk space. The runtime reads
+the large per-layer embedding table on demand. The voice adapter uses the
+Qwen4 text chat format and defaults to immediate answers. Use
+`--temperature 1.0 --top-p 0.95 --top-k 20 --repeat-penalty 1.0` to
+match the profile when running the native CLI directly.
 
 The smaller Qwen profile uses [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)
 through its text generation route. The pinned Unsloth Q4_K_M export is

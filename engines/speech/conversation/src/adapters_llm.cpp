@@ -23,8 +23,6 @@ constexpr float maximum_repeat_penalty = 2.0f;
 constexpr int maximum_repeat_history = 4096;
 constexpr uint32_t reasoning_token_budget = 192;
 constexpr int reasoning_phase_tokens = 64;
-constexpr auto reasoning_open_prefill = "<think>\n";
-constexpr auto reasoning_close_prefill = "</think>\n\n";
 
 void validate_language_model_config(const LanguageModelConfig & config) {
     if (config.model_path.empty() || config.threads <= 0 || config.gpu_layers < -1 ||
@@ -49,8 +47,10 @@ void initialize_llama(const std::string & backends_dir) {
     else ggml_backend_load_all_from_path(backends_dir.c_str());
 }
 
-std::string format_prompt(const std::vector<Message> & messages, const char * chat_template) {
+std::string format_prompt(const std::vector<Message> & messages, const char * chat_template, bool qwen4) {
     std::vector<llama_chat_message> chat;
+    std::vector<std::string> assistant_history;
+    if (qwen4) assistant_history.reserve(messages.size());
     std::size_t characters = 0;
     for (const auto & message : messages) {
         if (message.role != "system" && message.role != "user" && message.role != "assistant") {
@@ -58,7 +58,13 @@ std::string format_prompt(const std::vector<Message> & messages, const char * ch
         }
         characters += message.content.size();
         if (characters > maximum_prompt_bytes) throw std::invalid_argument("Chat prompt exceeds the byte limit");
-        chat.push_back({message.role.c_str(), message.content.c_str()});
+        const char * content = message.content.c_str();
+        if (qwen4 && message.role == "assistant") {
+            // The legacy ChatML renderer leaves out Qwen4's historical reasoning span.
+            assistant_history.push_back(detail::qwen4_assistant_content(message.content));
+            content = assistant_history.back().c_str();
+        }
+        chat.push_back({message.role.c_str(), content});
     }
     std::vector<char> formatted(std::max<std::size_t>(initial_piece_capacity, characters * 2));
     int size = llama_chat_apply_template(chat_template, chat.data(), chat.size(), true,
@@ -88,14 +94,14 @@ std::vector<llama_token> tokenize_prompt(const llama_vocab * vocab, const std::s
 }
 
 std::vector<llama_token> fit_prompt(const llama_vocab * vocab, const std::vector<Message> & messages,
-                                   const char * chat_template, const std::string & assistant_prefill,
+                                   const char * chat_template, bool qwen4, const std::string & assistant_prefill,
                                    std::size_t token_limit) {
     if (messages.empty()) throw std::invalid_argument("LLM requires a conversation");
     auto bounded = messages;
     const auto system_prompt = detail::speech_system_prompt(bounded);
     while (true) {
         detail::refresh_speech_outcome_context(bounded, system_prompt);
-        auto tokens = tokenize_prompt(vocab, format_prompt(bounded, chat_template) + assistant_prefill);
+        auto tokens = tokenize_prompt(vocab, format_prompt(bounded, chat_template, qwen4) + assistant_prefill);
         if (tokens.size() <= token_limit) return tokens;
         const std::size_t first_history = bounded.front().role == "system" ? 1 : 0;
         if (bounded.size() <= first_history + 1) {
@@ -196,13 +202,16 @@ public:
         const auto capability_template = model_template ? std::string(model_template) : chat_template_;
         detail::validate_reasoning_capability(config.reasoning, capability_template);
         assistant_prefill_ = detail::fast_assistant_prefill(capability_template);
+        qwen4_reasoning_ = detail::uses_qwen4_chat(capability_template);
+        qwen4_history_ = detail::uses_qwen4_chat(chat_template_) || (qwen4_reasoning_ && chat_template_ == "chatml");
     }
 
     void generate(const std::vector<Message> & messages, const TokenCallback & callback,
                   Cancellation & cancellation) override {
         const auto private_tokens = config_.reasoning ? config_.reasoning_tokens : 0;
         generate_with_budget(messages, callback, cancellation,
-            config_.reasoning ? reasoning_open_prefill : assistant_prefill_, {config_.max_tokens, private_tokens});
+            config_.reasoning ? detail::open_reasoning_prefill(qwen4_reasoning_) : assistant_prefill_,
+            {config_.max_tokens, private_tokens});
     }
 
     void generate_reasoned(const std::vector<Message> & messages, const TokenCallback & callback,
@@ -211,7 +220,8 @@ public:
         const auto budget = std::min(reasoning_token_budget, llama_n_ctx(context_.get()) / 2);
         const auto private_tokens = open_reasoning ? std::min(reasoning_phase_tokens, static_cast<int>(budget) / 2) : 0;
         generate_with_budget(messages, callback, cancellation,
-            open_reasoning ? reasoning_open_prefill : assistant_prefill_, {static_cast<int>(budget), private_tokens, true});
+            open_reasoning ? detail::open_reasoning_prefill(qwen4_reasoning_) : assistant_prefill_,
+            {static_cast<int>(budget), private_tokens, true});
     }
 
     bool generate_continuation(const std::vector<Message> & messages, const std::string & assistant_prefix,
@@ -236,7 +246,7 @@ private:
         if (reserved_tokens >= llama_n_ctx(context_.get())) {
             throw std::invalid_argument("The model context cannot fit the private reasoning and final-answer budgets");
         }
-        const auto prompt = fit_prompt(vocab, messages, chat_template_.c_str(), assistant_prefill,
+        const auto prompt = fit_prompt(vocab, messages, chat_template_.c_str(), qwen4_history_, assistant_prefill,
             llama_n_ctx(context_.get()) - reserved_tokens);
         llama_memory_clear(llama_get_memory(context_.get()), true);
         AbortScope abort(context_.get(), cancellation);
@@ -280,7 +290,7 @@ private:
                           detail::ResponseFilter & response, Cancellation & cancellation) {
         // Reserve a bounded private phase, then explicitly request the final answer
         // in the same context. The injected delimiter is never sent to the caller.
-        const auto closing = tokenize_prompt(vocab, reasoning_close_prefill, false);
+        const auto closing = tokenize_prompt(vocab, detail::close_reasoning_prefill(qwen4_reasoning_), false);
         for (const auto token : closing) {
             fill_batch(batch_.get(), &token, 1, position++);
             if (!decode(cancellation)) return false;
@@ -313,6 +323,8 @@ private:
     llama_batch_ext_ptr batch_;
     std::string chat_template_;
     std::string assistant_prefill_;
+    bool qwen4_reasoning_ = false;
+    bool qwen4_history_ = false;
 };
 } // namespace
 
