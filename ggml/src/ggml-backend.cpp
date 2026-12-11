@@ -2311,6 +2311,34 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     return true;
 }
 
+// synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+static void ggml_backend_sched_sync_backends(void * user_data) {
+    ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
+        if (sched->copy_backends[i] != NULL) {
+            ggml_backend_synchronize(sched->copy_backends[i]);
+        }
+    }
+}
+
+// before the allocator replaces a compute buffer: wait for the backends that compute on its type. The others reach its
+// tensors only through copies that are done when ggml_backend_sched_compute_splits returns (synchronous ones, and the
+// asynchronous reads of ggml_backend_sched_prefetch_inputs, which the next split waits for), e.g. a Metal graph in
+// flight never reads the CPU buffer of the host inputs, which a prompt at a growing depth enlarges at each ubatch
+static void ggml_backend_sched_sync_buft(ggml_backend_buffer_type_t buft, void * user_data) {
+    ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (!ggml_backend_supports_buft(sched->backends[i], buft)) {
+            continue;
+        }
+        ggml_backend_synchronize(sched->backends[i]);
+        if (sched->copy_backends[i] != NULL) {
+            ggml_backend_synchronize(sched->copy_backends[i]);
+        }
+    }
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2355,12 +2383,12 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
 
         // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
-            if (sched->copy_backends[i] != NULL) {
-                ggml_backend_synchronize(sched->copy_backends[i]);
-            }
+        // with one copy of the inputs, which ggml_backend_sched_compute_splits writes only after synchronizing the
+        // backend that reads them, a graph still in flight needs only its buffers, and the allocator synchronizes
+        // before it replaces one (ggml_backend_sched_sync_buft): the host work of the next graph then overlaps
+        // this one when a graph outgrows its reservation within the buffers, e.g. prompt ubatches at a growing depth
+        if (sched->n_copies > 1 || sched->prefetch_weights) {
+            ggml_backend_sched_sync_backends(sched);
         }
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
@@ -2771,6 +2799,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     ggml_gallocr_set_device_alloc_deps(sched->galloc, false);
+    ggml_gallocr_set_sync_callback(sched->galloc, ggml_backend_sched_sync_buft, sched);
     sched->op_offload = op_offload;
 
     ggml_backend_sched_reset(sched);

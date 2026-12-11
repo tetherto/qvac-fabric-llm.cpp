@@ -523,6 +523,9 @@ struct ggml_gallocr {
     struct ggml_cgraph * deps_graph;
     struct alloc_deps deps;
     struct alloc_deps planned_deps;
+    // called before a buffer is freed or replaced [ggml_gallocr_set_sync_callback]
+    void (*sync_cb)(ggml_backend_buffer_type_t buft, void * user_data);
+    void * sync_cb_user_data;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -587,6 +590,11 @@ static void ggml_gallocr_shared_buffers_unref(struct ggml_gallocr_shared_buffers
 
     free(shared->buffers);
     free(shared);
+}
+
+void ggml_gallocr_set_sync_callback(ggml_gallocr_t galloc, void (*cb)(ggml_backend_buffer_type_t buft, void * user_data), void * user_data) {
+    galloc->sync_cb           = cb;
+    galloc->sync_cb_user_data = user_data;
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -1259,6 +1267,24 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+        }
+    }
+
+    // a computation in flight may still use the buffers replaced below: the ones that grow, or every one when this
+    // allocator detaches from shared buffers (freed with the last reference)
+    if (galloc->sync_cb != NULL && ggml_gallocr_shared_buffers_need_grow(galloc)) {
+        for (int i = 0; i < galloc->n_buffers; i++) {
+            bool seen = galloc->buffers[i] == NULL;
+            for (int j = 0; j < i && !seen; j++) {
+                seen = galloc->buf_tallocs[j] == galloc->buf_tallocs[i];
+            }
+            bool grows = galloc->shared_buffers != NULL;
+            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks && !seen && !grows; c++) {
+                grows = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+            }
+            if (!seen && grows) {
+                galloc->sync_cb(galloc->bufts[i], galloc->sync_cb_user_data);
+            }
         }
     }
 
