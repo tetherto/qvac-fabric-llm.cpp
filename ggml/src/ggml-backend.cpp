@@ -1931,6 +1931,7 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
         bool split_has_nodes = false;
+        bool split_has_copy_prefix = false;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -1944,8 +1945,11 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
             // check if we should start a new split based on the sources of the current node
             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
-            bool need_new_split = false;
-            if (node_backend_id == cur_backend_id && split_has_nodes) {
+            const bool start_copy_prefix = sched->callback_copy && !sched->callback_eval && !sched->prefetch_weights &&
+                (node->flags & GGML_TENSOR_FLAG_SPLIT_COPY_PREFIX);
+            const bool defer_weight_copy = split_has_copy_prefix && (node->flags & GGML_TENSOR_FLAG_DEFER_WEIGHT_COPY);
+            bool need_new_split = split_has_nodes && start_copy_prefix;
+            if (node_backend_id == cur_backend_id && split_has_nodes && !need_new_split && !defer_weight_copy) {
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
                     if (src == NULL) {
@@ -2023,8 +2027,10 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->i_start = i;
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
+                split_has_copy_prefix = false;
             }
             split_has_nodes = true;
+            split_has_copy_prefix = split_has_copy_prefix || start_copy_prefix;
 
             // find inputs that are not on the same backend
             for (int fi = i; fi <= fuse_end; fi++) {
@@ -2477,7 +2483,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 }
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
-static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id, struct ggml_cgraph * graph) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -2522,7 +2528,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
-        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        sched->callback_copy(split_backend, input, input_cpy, graph, sched->callback_copy_user_data)) {
         return false;
     }
 
@@ -2673,11 +2679,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        struct ggml_cgraph split_graph = split->graph;
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id, &split_graph);
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -2695,7 +2702,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 continue;
             }
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, input_id);
+                ggml_backend_sched_copy_input(sched, split, input_id, &split_graph);
             }
         }
 
@@ -2705,7 +2712,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_synchronize(split_backend);
         }
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split_graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
