@@ -1896,7 +1896,8 @@ static void test_shared_buffers() {
     auto [ctx_big, graph_big, ctx_big_ptr] = make_context();
     ggml_tensor * big_out = make_scale_graph(ctx_big, graph_big, 64);
 
-    // A larger reservation detaches from shared buffers.
+    // A larger reservation detaches from shared buffers: a graph that was allocated in them keeps its tensor data
+    // pointers, so storage another scheduler still references must not grow in place.
     ggml_backend_sched_ptr big = dummy_backend_sched_new(backend);
     GGML_ASSERT(ggml_backend_sched_share_compute_buffers(big.get(), src.get()));
     GGML_ASSERT(ggml_backend_sched_reserve(big.get(), graph_big));
