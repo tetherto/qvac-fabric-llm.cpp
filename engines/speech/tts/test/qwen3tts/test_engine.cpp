@@ -1,4 +1,5 @@
 #include "tts-cpp/qwen3tts/engine.h"
+#include "../../src/bench_wav.h"
 
 #include "ggml.h"
 #if __has_include("mtmd.h")
@@ -91,6 +92,37 @@ void test_invalid_reference(Engine & engine, SynthesisOptions options) {
     }
     std::filesystem::remove(path);
     require(rejected, "An image was accepted as Qwen3-TTS reference audio");
+}
+
+void test_oversized_reference(Engine & engine, SynthesisOptions options) {
+    if (!engine.supports_reference_transcript()) {
+        return;
+    }
+    constexpr size_t limit_seconds = 30;
+    constexpr size_t samples = sample_rate * limit_seconds + 1;
+    const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() / ("qwen3tts-test-reference-" + std::to_string(timestamp) + ".wav");
+    struct RemoveFile {
+        const std::filesystem::path & path;
+        ~RemoveFile() {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    } remove_file{path};
+    std::string error;
+    const bool written = bench_write_wav(path.string(), std::vector<float>(samples), sample_rate, error);
+    require(written, error.c_str());
+
+    options.reference_audio_path = path.string();
+    options.reference_transcript = "Reference transcript.";
+    try {
+        engine.synthesize(text, options);
+    } catch (const std::invalid_argument & e) {
+        require(std::string_view(e.what()).find("30 second limit") != std::string_view::npos,
+                "Oversized reference error did not identify the duration limit");
+        return;
+    }
+    throw std::runtime_error("An oversized Qwen3-TTS transcript reference was accepted");
 }
 
 int test_backend_directory(const char * directory) {
@@ -196,6 +228,7 @@ int main(int argc, char ** argv) {
             options.reference_transcript = transcript;
         }
         test_invalid_reference(engine, options);
+        test_oversized_reference(engine, options);
         test_cancel_during_prompt(engine, options);
         exercise_request_lifecycle(engine, options, engine_options.use_gpu);
     } catch (const std::exception & error) {

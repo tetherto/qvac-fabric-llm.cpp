@@ -217,6 +217,8 @@ struct mtmd_subcontext {
 
     bool encode(mtmd_subctx_encode_params * params);
 
+    std::map<ggml_backend_dev_t, size_t> estimate_qwen3tts_compute();
+
     // reserve the compute buffers for the given batch
     void warmup(const mtmd_image_f32_batch & batch);
 

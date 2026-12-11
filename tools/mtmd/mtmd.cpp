@@ -4536,9 +4536,10 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
     try {
         mtmd_log_set(stub_log_callback, nullptr); // suppress logging
         ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
-        mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
-        // compute buffers are shared, weights are per model
-        std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
+        // Qwen3-TTS can retain a predictor cache alongside the shared compute buffers.
+        auto total_mem = ctx->ctx_gen_a && ctx->ctx_gen_a->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN
+            ? ctx->ctx_gen_a->estimate_qwen3tts_compute()
+            : ctx->backends->get_mem_compute();
         for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
             if (m) {
                 for (auto & [dev, size] : m->mem_weights) {
@@ -4550,6 +4551,7 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         res.backend_mem_usage = std::move(total_mem);
         res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
         res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
+        mtmd_log_set(saved_log_callback, saved_log_user_data);
         return res;
     } catch (const std::exception & e) {
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback

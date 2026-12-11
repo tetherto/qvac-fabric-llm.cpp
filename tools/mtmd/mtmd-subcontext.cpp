@@ -245,6 +245,52 @@ mtmd_subcontext::qwen3tts_predictor_cache * mtmd_subcontext::get_qwen3tts_predic
     return qwen3tts_predictor.scheduler ? &qwen3tts_predictor : nullptr;
 }
 
+std::map<ggml_backend_dev_t, size_t> mtmd_subcontext::estimate_qwen3tts_compute() {
+    auto probe = backends.create_scheduler(max_nodes);
+    if (!probe) {
+        throw std::runtime_error("Failed to create the Qwen3-TTS memory probe scheduler");
+    }
+    std::vector<uint8_t> compute_meta(buf_compute_meta.size());
+    const auto measure = [&](const mtmd_image_f32_batch & batch, const mtmd_subctx_encode_params & params) {
+        auto graph = mtmd_get_graph_builder(this, batch, &params, &compute_meta);
+        std::vector<size_t> sizes(backends.ptrs.size());
+        if (!ggml_backend_sched_reserve_size(probe.get(), graph->build(), sizes.data())) {
+            throw std::runtime_error("Failed to measure the Qwen3-TTS compute buffers");
+        }
+        ggml_backend_sched_reset(probe.get());
+        return sizes;
+    };
+
+    mtmd_subctx_encode_params predictor;
+    predictor.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
+    // Measure sampling with both filters and almost the full vocabulary.
+    predictor.top_k = model.gen_code_head_w->ne[1] - 1;
+    predictor.top_p = 0.9f;
+    predictor.temp = 0.9f;
+    const auto predictor_sizes = measure(get_dummy_batch(), predictor);
+
+    const size_t codes_per_frame = model.gen_code_head_w->ne[2] + 1;
+    const std::vector<int32_t> codes(model.hparams.wav_tfm_swa * codes_per_frame);
+    mtmd_subctx_encode_params decoder;
+    decoder.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+    decoder.codes = &codes;
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.emplace_back().set_size({1, 1}, false, true);
+    const auto decoder_sizes = measure(batch, decoder);
+
+    // The shared scheduler also reserves the predictor warmup graph.
+    // Its peak reservation can coexist with the cached predictor.
+    std::map<ggml_backend_dev_t, size_t> result;
+    for (size_t i = 0; i < backends.ptrs.size(); ++i) {
+        auto backend = backends.ptrs[i];
+        const size_t shared_size = ggml_backend_sched_get_buffer_size(backends.sched.get(), backend);
+        const size_t shared_peak = std::max({shared_size, decoder_sizes[i], predictor_sizes[i]});
+        result[ggml_backend_get_device(backend)] += shared_peak + predictor_sizes[i];
+    }
+    return result;
+}
+
 mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
     // create a fake batch
     const auto & hparams = model.hparams;

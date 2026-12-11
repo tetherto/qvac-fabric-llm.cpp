@@ -170,10 +170,18 @@ struct Engine::Impl {
 
     mtmd::bitmap_ptr load_speaker(const SynthesisOptions & options) const {
         if (!options.reference_audio_path.empty()) {
+            auto decode_options = mtmd_helper_init_opt_default();
+            if (!options.reference_transcript.empty()) {
+                decode_options.max_audio_frames = mtmd_gen_audio_reference_max_samples(codec.get());
+            }
             auto ref = mtmd_helper_bitmap_init_from_file(
-                codec.get(), options.reference_audio_path.c_str(), false, mtmd_helper_init_opt_default());
+                codec.get(), options.reference_audio_path.c_str(), false, decode_options);
             mtmd::bitmap_ptr bitmap(ref.bitmap);
             mtmd_helper::video_ptr video(ref.video_ctx);
+            if (ref.status == MTMD_HELPER_BITMAP_AUDIO_TOO_LONG) {
+                const auto seconds = decode_options.max_audio_frames / mtmd_get_audio_sample_rate(codec.get());
+                throw std::invalid_argument("Qwen3-TTS reference audio exceeds the " + std::to_string(seconds) + " second limit");
+            }
             if (!bitmap) {
                 throw std::runtime_error("Failed to load Qwen3-TTS reference audio");
             }

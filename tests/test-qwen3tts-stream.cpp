@@ -1,5 +1,6 @@
 #include "llama.h"
 #include "mtmd.h"
+#include "mtmd-graph.h"
 #include "mtmd-subcontext.h"
 
 #include <algorithm>
@@ -164,6 +165,56 @@ static bool test_predictor_cache_eviction() {
     return !mtmd_qwen3tts_retry_allocation(false, retained, release, allocate);
 }
 
+static bool test_memory_estimate(const char * projector) {
+    auto params = mtmd_context_params_default();
+    params.use_gpu = false;
+    params.skip_audio = true;
+    params.warmup = false;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    const auto estimate = mtmd_get_memory_usage(projector, params);
+
+    const auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    mtmd_model_params model_params;
+    model_params.no_alloc = true;
+    model_params.skip_audio = params.skip_audio;
+    auto models = mtmd_model_load(projector, model_params, ggml_backend_dev_buffer_type(cpu));
+    if (!models.gen_a || models.gen_a->proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN) {
+        return false;
+    }
+    const auto & model = *models.gen_a;
+    mtmd_backends backends(nullptr, 1, model.max_nodes, nullptr, nullptr);
+    mtmd_subctx_params sub_params{};
+    sub_params.flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
+    mtmd_subcontext context(model, backends, sub_params);
+    auto predictor = backends.create_scheduler(model.max_nodes);
+    if (!predictor) {
+        return false;
+    }
+
+    mtmd_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.emplace_back().set_size({1, 1}, false, true);
+    auto predictor_graph = mtmd_get_graph_builder(&context, batch);
+    if (!ggml_backend_sched_reserve(predictor.get(), predictor_graph->build())) {
+        return false;
+    }
+    std::vector<uint8_t> decoder_meta(context.buf_compute_meta.size());
+    const std::vector<int32_t> codes(model.hparams.wav_tfm_swa * codebooks);
+    mtmd_subctx_encode_params decoder;
+    decoder.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
+    decoder.codes = &codes;
+    auto decoder_graph = mtmd_get_graph_builder(&context, batch, &decoder, &decoder_meta);
+    if (!ggml_backend_sched_reserve(backends.sched.get(), decoder_graph->build())) {
+        return false;
+    }
+
+    const size_t predictor_bytes = ggml_backend_sched_get_buffer_size(predictor.get(), backends.backend_cpu);
+    const size_t decoder_bytes = ggml_backend_sched_get_buffer_size(backends.sched.get(), backends.backend_cpu);
+    const size_t both = model.mem_weights.at(cpu) + predictor_bytes + decoder_bytes;
+    const auto actual = estimate.backend_mem_usage.find(cpu);
+    return predictor_bytes > 0 && decoder_bytes > 0 && actual != estimate.backend_mem_usage.end() && actual->second >= both;
+}
+
 static bool test_qkv_packing_retry() {
     std::vector<bool> attempts;
     int retries = 0;
@@ -209,6 +260,10 @@ int main() {
 
     ggml_backend_load_all();
     llama_backend_init();
+    if (!test_memory_estimate(mmproj_path)) {
+        std::fprintf(stderr, "Qwen3-TTS memory estimate did not cover both GGML scheduler reservations\n");
+        return 1;
+    }
     auto model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
