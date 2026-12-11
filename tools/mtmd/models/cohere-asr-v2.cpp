@@ -1,4 +1,5 @@
 #include "models.h"
+#include "mtmd-coreml-ffn.h"
 
 #include <cmath>
 
@@ -80,7 +81,10 @@ ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
 
         // ffn 1, half step
         ggml_tensor * x = build_norm(cur, layer.ff_norm_w, nullptr, NORM_TYPE_RMS, eps, il);
-        x = build_ffn(x, layer.ff_up_w, layer.ff_up_b, layer.ff_gate_w, layer.ff_gate_b, layer.ff_down_w, layer.ff_down_b, FFN_SILU, il);
+        auto * offloaded = mtmd_coreml_ffn_build(coreml_ffn, ctx0, gf, x,
+            layer.ff_up_w, layer.ff_up_b, layer.ff_down_w, layer.ff_down_b, il, layer.ff_gate_w, layer.ff_gate_b);
+        x = offloaded ? offloaded :
+            build_ffn(x, layer.ff_up_w, layer.ff_up_b, layer.ff_gate_w, layer.ff_gate_b, layer.ff_down_w, layer.ff_down_b, FFN_SILU, il);
         cur = ggml_add(ctx0, cur, ggml_scale(ctx0, x, 0.5f));
         cb(cur, "ffn1_out", il);
 

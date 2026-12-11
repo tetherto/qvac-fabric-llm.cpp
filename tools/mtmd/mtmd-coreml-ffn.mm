@@ -15,14 +15,15 @@
 #include "mtmd-coreml-ffn-templates.inc"
 
 namespace {
-constexpr int rows = 512;
-constexpr int min_tokens = 256;
 // the Qwen3.5-2B/4B vision encoder and the bundled template gelu-f16-h1024-c3072
-constexpr int n_layers = 24;
-constexpr int hidden_size = 1024;
-constexpr int ffn_channels = 4096;
-constexpr int coreml_channels = 3072;
-constexpr int metal_channels = ffn_channels - coreml_channels;
+constexpr int vision_layers = 24;
+constexpr int vision_hidden = 1024;
+constexpr int vision_channels = 4096;
+constexpr int vision_coreml_channels = 3072;
+constexpr int cohere_layers = 48;
+constexpr int cohere_hidden = 1280;
+constexpr int cohere_channels = 3840;
+constexpr int cohere_coreml_channels = 2048;
 // each chunk adds about 7 graph nodes per layer; keep the graph within its fixed max_nodes
 constexpr int max_chunks = 32;
 std::mutex registry_mutex;
@@ -54,14 +55,14 @@ void coreml_op_cpu(ggml_tensor *, int, int, void *) {
     GGML_ABORT("mtmd Core ML FFN custom operations require Metal");
 }
 
-MLMultiArray * bind_array(float * data, int hidden, NSError ** failure) {
+MLMultiArray * bind_array(float * data, int rows, int hidden, NSError ** failure) {
     return [[MLMultiArray alloc] initWithDataPointer:data shape:@[@(rows), @(hidden)]
         dataType:MLMultiArrayDataTypeFloat32 strides:@[@(hidden), @1] deallocator:nil error:failure];
 }
 
-void predict(MLModel * model, MLDictionaryFeatureProvider * features, float * output, int hidden) {
+void predict(MLModel * model, MLDictionaryFeatureProvider * features, float * output, int rows, int hidden) {
     NSError * failure = nil;
-    MLMultiArray * backing = bind_array(output, hidden, &failure);
+    MLMultiArray * backing = bind_array(output, rows, hidden, &failure);
     require(backing, failure_message(failure, "Core ML output binding failed"));
     MLPredictionOptions * options = [[MLPredictionOptions alloc] init];
     options.outputBackings = @{@"y": backing};
@@ -86,6 +87,9 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata);
 struct mtmd_coreml_ffn {
     int hidden = 0;
     int channels = 0;
+    int metal_channels = 0;
+    int rows = 0;
+    int min_rows = 0;
     int first_layer = 0; // earlier layers keep the normal FFN: FP16 errors there grow through the later layers
     std::vector<std::unique_ptr<ffn_layer>> layers;
     id<MTLSharedEvent> ready = nil;
@@ -131,7 +135,7 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
             require(ggml_backend_metal_tensor_is_shared(x) && ggml_backend_metal_tensor_is_shared(dst),
                 "Core ML FFN requires shared Metal tensors");
             NSError * failure = nil;
-            MLMultiArray * array = bind_array(static_cast<float *>(x->data), hidden, &failure);
+            MLMultiArray * array = bind_array(static_cast<float *>(x->data), state.rows, hidden, &failure);
             require(array, failure_message(failure, "Core ML input binding failed"));
             MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": array} error:&failure];
             require(features, failure_message(failure, "Core ML input provider failed"));
@@ -145,7 +149,7 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
                 @autoreleasepool {
                     try {
                         require([owner->ready waitUntilSignaledValue:value timeoutMS:60000], "Core ML FFN input wait timed out");
-                        predict(worker->model, features, output, hidden);
+                        predict(worker->model, features, output, owner->rows, owner->hidden);
                     } catch (const std::exception & e) { owner->fail(e.what()); }
                     owner->done.signaledValue = value;
                 }
@@ -158,16 +162,40 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
     }
 }
 
-otf_template builtin_template() {
+template<size_t P, size_t M, size_t L>
+otf_template builtin_template(const char * name, const unsigned char (&program)[P], const unsigned char (&manifest)[M],
+        const unsigned char (&layout)[L], int hidden, int channels) {
     otf_template result;
-    result.dir = "gelu-f16-h1024-c3072";
-    result.program.assign(ffn_gelu_model_mlmodel, ffn_gelu_model_mlmodel + sizeof(ffn_gelu_model_mlmodel));
-    result.manifest.assign(reinterpret_cast<const char *>(ffn_gelu_Manifest_json), sizeof(ffn_gelu_Manifest_json));
-    result.layout_text.assign(reinterpret_cast<const char *>(ffn_gelu_layout_txt), sizeof(ffn_gelu_layout_txt));
+    result.dir = name;
+    result.program.assign(program, program + P);
+    result.manifest.assign(reinterpret_cast<const char *>(manifest), M);
+    result.layout_text.assign(reinterpret_cast<const char *>(layout), L);
     std::istringstream input(result.layout_text);
     result.parse(input);
-    require(result.hidden == hidden_size && result.channels == coreml_channels, "invalid bundled FFN template");
+    require(result.hidden == hidden && result.channels == channels, "invalid bundled FFN template");
     return result;
+}
+
+bool supported_projection(const ggml_tensor * weights, const ggml_tensor * bias, int in, int out, int split) {
+    return weights && bias && weights->ne[0] == in && weights->ne[1] == out &&
+        bias->type == GGML_TYPE_F32 && bias->ne[0] == out && split % ggml_blck_size(weights->type) == 0 &&
+        ggml_backend_metal_tensor_is_shared(weights);
+}
+
+void validate_layers(const mtmd_model & model, bool cohere, int split, int down_split, int first_layer) {
+    const auto & hp = model.hparams;
+    for (size_t i = first_layer; i < model.layers.size(); ++i) {
+        const auto & layer = model.layers[i];
+        require(supported_projection(layer.ff_up_w, layer.ff_up_b, hp.n_embd, hp.n_ff, split) &&
+                supported_projection(layer.ff_down_w, layer.ff_down_b, hp.n_ff, hp.n_embd, down_split),
+                "Core ML FFN needs dense biased projections with shared Metal storage");
+        if (cohere) {
+            require(supported_projection(layer.ff_gate_w, layer.ff_gate_b, hp.n_embd, hp.n_ff, split),
+                    "Core ML SwiGLU requires a dense biased gate projection with shared Metal storage");
+        } else {
+            require(!layer.ff_gate_w && !layer.has_deepstack(), "Core ML FFN requires a GELU vision encoder without deepstack");
+        }
+    }
 }
 } // namespace
 
@@ -181,29 +209,28 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
             ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
             require(dev && std::string(ggml_backend_dev_name(dev)) == "MTL0", "Core ML FFN requires the default Metal device");
             const auto & hp = model.hparams;
-            require(model.modality == MTMD_MODALITY_VISION && model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
-                model.layers.size() == size_t(n_layers) && hp.n_embd == hidden_size && hp.n_ff == ffn_channels && hp.ffn_op == FFN_GELU,
-                "Core ML FFN supports the Qwen3.5-2B/4B vision encoder (24 layers, 1024 hidden, 4096 FFN channels, GELU)");
-            for (const auto & layer : model.layers) {
-                require(layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b && !layer.ff_gate_w &&
-                    layer.ff_up_w->ne[0] == hp.n_embd && layer.ff_up_w->ne[1] == hp.n_ff &&
-                    layer.ff_down_w->ne[0] == hp.n_ff && layer.ff_down_w->ne[1] == hp.n_embd &&
-                    layer.ff_up_b->type == GGML_TYPE_F32 && layer.ff_up_b->ne[0] == hp.n_ff &&
-                    layer.ff_down_b->type == GGML_TYPE_F32 && layer.ff_down_b->ne[0] == hp.n_embd,
-                    "every vision layer needs a dense FFN with biases and no gate");
-                // not measured with the encoders that feed intermediate layers to the text model (Qwen3-VL)
-                require(!layer.has_deepstack(), "Core ML FFN does not support deepstack vision encoders");
-                // compute buffers use the same buffer type as the weights; private ones cannot be bound to Core ML
-                require(ggml_backend_metal_tensor_is_shared(layer.ff_up_w) && ggml_backend_metal_tensor_is_shared(layer.ff_down_w),
-                    "Core ML FFN requires shared Metal storage");
-            }
-            const auto tmpl = builtin_template();
-            require(hp.n_ff - metal_channels == tmpl.channels, "template does not match the FFN");
+            const bool cohere = model.modality == MTMD_MODALITY_AUDIO && model.proj_type == PROJECTOR_TYPE_COHERE_ASR_V2;
+            const bool vision = model.modality == MTMD_MODALITY_VISION && model.proj_type == PROJECTOR_TYPE_QWEN3VL;
+            require(
+                (cohere && model.layers.size() == cohere_layers && hp.n_embd == cohere_hidden &&
+                    hp.n_ff == cohere_channels && hp.swiglu_clamp == 0) ||
+                (vision && model.layers.size() == vision_layers && hp.n_embd == vision_hidden &&
+                    hp.n_ff == vision_channels && hp.ffn_op == FFN_GELU),
+                "Core ML FFN supports the Cohere Transcribe 2.0 audio and Qwen3.5-2B/4B vision encoders");
+            const auto tmpl = cohere
+                ? builtin_template("swiglu-f16-h1280-c2048-r256", ffn_cohere_model_mlmodel, ffn_cohere_Manifest_json,
+                    ffn_cohere_layout_txt, cohere_hidden, cohere_coreml_channels)
+                : builtin_template("gelu-f16-h1024-c3072", ffn_gelu_model_mlmodel, ffn_gelu_Manifest_json,
+                    ffn_gelu_layout_txt, vision_hidden, vision_coreml_channels);
             const auto cache = otf_cache_dir(cache_dir, mmproj_path, tmpl);
             auto state = std::make_unique<mtmd_coreml_ffn>();
             state->hidden = hp.n_embd;
             state->channels = hp.n_ff;
-            state->first_layer = int(model.layers.size()) / 2;
+            state->metal_channels = hp.n_ff - tmpl.channels;
+            state->rows = cohere ? 256 : 512;
+            state->min_rows = cohere ? 96 : 256;
+            state->first_layer = int(model.layers.size()) / (cohere ? 4 : 2);
+            validate_layers(model, cohere, hp.n_embd, state->metal_channels, cohere ? state->first_layer : 0);
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             require(device, "no Metal device");
             state->ready = [device newSharedEvent];
@@ -220,8 +247,8 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
                     layer->owner = state.get();
                     otf_layer weights;
                     double exported = 0, compiled = 0;
-                    NSURL * url = otf_compiled(tmpl, cache, int(i), metal_channels, [&]() -> const otf_layer & {
-                        weights.read(mmproj_path, int(i), "v.blk.", false);
+                    NSURL * url = otf_compiled(tmpl, cache, int(i), state->metal_channels, [&]() -> const otf_layer & {
+                        weights.read(mmproj_path, int(i), cohere ? "a.blk." : "v.blk.", cohere, cohere);
                         return weights;
                     }, exported, compiled);
                     exported_total += exported;
@@ -229,9 +256,9 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
                     NSError * failure = nil;
                     layer->model = [MLModel modelWithContentsOfURL:url configuration:configuration error:&failure];
                     require(layer->model, failure_message(failure, "Core ML FFN load failed"));
-                    MLMultiArray * zeros = [[MLMultiArray alloc] initWithShape:@[@(rows), @(hp.n_embd)] dataType:MLMultiArrayDataTypeFloat32 error:&failure];
+                    MLMultiArray * zeros = [[MLMultiArray alloc] initWithShape:@[@(state->rows), @(hp.n_embd)] dataType:MLMultiArrayDataTypeFloat32 error:&failure];
                     require(zeros, "Core ML FFN warm-up input allocation failed");
-                    memset(zeros.dataPointer, 0, size_t(rows) * hp.n_embd * sizeof(float));
+                    memset(zeros.dataPointer, 0, size_t(state->rows) * hp.n_embd * sizeof(float));
                     MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": zeros} error:&failure];
                     require(features && [layer->model predictionFromFeatures:features error:&failure],
                         failure_message(failure, "Core ML FFN warm-up failed"));
@@ -244,8 +271,9 @@ mtmd_coreml_ffn * mtmd_coreml_ffn_load(const mtmd_model & model, ggml_backend_t 
                 ++registered_runtimes;
                 state->registered = true;
             }
-            LOG_INF("%s: Core ML FFN: vision layers %d-%zu, %d Metal channels; export %.1f s, compile %.1f s; cache %s\n", __func__,
-                state->first_layer, model.layers.size() - 1, metal_channels, exported_total, compiled_total, cache.c_str());
+            LOG_INF("%s: Core ML FFN: %s layers %d-%zu, %d Metal channels; export %.1f s, compile %.1f s; cache %s\n", __func__,
+                cohere ? "Cohere audio" : "vision", state->first_layer, model.layers.size() - 1, state->metal_channels,
+                exported_total, compiled_total, cache.c_str());
             return state.release();
         } catch (const std::exception & e) {
             error = e.what();
@@ -260,6 +288,7 @@ bool mtmd_coreml_ffn_check(mtmd_coreml_ffn * runtime) {
     if (!runtime) { return true; }
     if (runtime->sequence == runtime->checked_sequence && !runtime->failed.load()) { return true; }
     dispatch_sync(runtime->queue, ^{});
+    const auto predictions = runtime->sequence - runtime->checked_sequence;
     runtime->checked_sequence = runtime->sequence;
     // a graph that stopped between a start and its finish leaves that start queued; the next finish must not wait on it
     bool stopped = false;
@@ -269,7 +298,12 @@ bool mtmd_coreml_ffn_check(mtmd_coreml_ffn * runtime) {
         layer->started.clear();
     }
     std::lock_guard<std::mutex> lock(runtime->error_mutex);
-    if (runtime->error.empty()) { return !stopped; }
+    if (runtime->error.empty()) {
+        if (!stopped && predictions) {
+            LOG_DBG("%s: completed %" PRIu64 " Core ML FFN predictions\n", __func__, predictions);
+        }
+        return !stopped;
+    }
     LOG_ERR("%s: Core ML FFN: %s\n", __func__, runtime->error.c_str());
     runtime->error.clear();
     runtime->failed.store(false);
@@ -277,17 +311,19 @@ bool mtmd_coreml_ffn_check(mtmd_coreml_ffn * runtime) {
 }
 
 ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * input,
-        ggml_tensor * up, ggml_tensor * up_b, ggml_tensor * down, ggml_tensor * down_b, int il) {
+        ggml_tensor * up, ggml_tensor * up_b, ggml_tensor * down, ggml_tensor * down_b, int il,
+        ggml_tensor * gate, ggml_tensor * gate_b) {
     if (!runtime || il < runtime->first_layer || size_t(il) >= runtime->layers.size() || input->type != GGML_TYPE_F32 ||
         input->ne[0] != runtime->hidden || !ggml_is_contiguous(input)) {
         return nullptr;
     }
     const int64_t hidden = runtime->hidden;
     const int64_t channels = runtime->channels;
-    const int64_t m = metal_channels;
+    const int64_t m = runtime->metal_channels;
+    const int64_t rows = runtime->rows;
     const int64_t n = ggml_nrows(input);
-    const int64_t chunks = n / rows + (n % rows >= min_tokens ? 1 : 0);
-    if (n < min_tokens || chunks > max_chunks) {
+    const int64_t chunks = n / rows + (n % rows >= runtime->min_rows ? 1 : 0);
+    if (chunks == 0 || chunks > max_chunks) {
         return nullptr;
     }
     input = ggml_reshape_2d(ctx, input, hidden, n);
@@ -301,8 +337,18 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
         ggml_build_forward_expand(graph, start);
         started.emplace_back(start, x);
     }
-    auto * u = ggml_add(ctx, ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, m, up->nb[1], 0), input), ggml_view_1d(ctx, up_b, m, 0));
-    auto * gpu = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, m, down->ne[1], down->nb[1], 0), ggml_gelu(ctx, u));
+    auto partial_ffn = [&](ggml_tensor * x, int64_t first, int64_t count) {
+        auto project = [&](ggml_tensor * weights, ggml_tensor * bias) {
+            auto * w = ggml_view_2d(ctx, weights, hidden, count, weights->nb[1], first * weights->nb[1]);
+            auto * b = ggml_view_1d(ctx, bias, count, first * ggml_element_size(bias));
+            return ggml_add(ctx, ggml_mul_mat(ctx, w, x), b);
+        };
+        auto * u = project(up, up_b);
+        auto * activated = gate ? ggml_swiglu_split(ctx, project(gate, gate_b), u) : ggml_gelu(ctx, u);
+        auto * w = ggml_view_2d(ctx, down, count, hidden, down->nb[1], ggml_row_size(down->type, first));
+        return ggml_mul_mat(ctx, w, activated);
+    };
+    auto * gpu = partial_ffn(input, 0, m);
     ggml_build_forward_expand(graph, gpu);
     std::vector<ggml_tensor *> parts;
     for (int64_t c = 0; c < chunks; ++c) {
@@ -318,10 +364,7 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
         // rows after the last chunk run the Core ML channels on Metal
         const int64_t first = chunks * rows, count = n - first, rest = channels - m;
         auto * x = ggml_view_2d(ctx, input, hidden, count, input->nb[1], first * input->nb[1]);
-        auto * ut = ggml_add(ctx, ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, rest, up->nb[1], m * up->nb[1]), x),
-            ggml_view_1d(ctx, up_b, rest, m * ggml_element_size(up_b)));
-        auto * dt = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, rest, hidden, down->nb[1], ggml_row_size(down->type, m)), ggml_gelu(ctx, ut));
-        parts.push_back(dt);
+        parts.push_back(partial_ffn(x, m, rest));
     }
     // join neighbours pairwise so each row is copied about log2(parts) times; the finish ops keep the start order
     while (parts.size() > 1) {

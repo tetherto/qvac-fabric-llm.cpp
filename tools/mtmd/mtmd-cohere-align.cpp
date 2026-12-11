@@ -13,7 +13,7 @@
 
 namespace {
 constexpr std::string_view usage =
-    "Usage: cohere-cli [--cpu] [--json] DECODER ENCODER TOKENIZER AUDIO LANGUAGE MODE [REFERENCE]\n"
+    "Usage: cohere-cli [--cpu | --coreml-ffn-cache DIR] [--json] DECODER ENCODER TOKENIZER AUDIO LANGUAGE MODE [REFERENCE]\n"
     "  LANGUAGE is a two-letter code or auto. MODE is verbatim or clean.\n"
     "  Supply REFERENCE or --reference-file FILE for forced alignment.\n";
 
@@ -21,6 +21,7 @@ struct cli_options {
     bool gpu = true;
     bool json = false;
     bool help = false;
+    const char * cache = nullptr;
     int first = 1;
 };
 
@@ -32,6 +33,11 @@ cli_options parse_flags(int argc, char ** argv) {
             options.gpu = false;
         } else if (flag == "--json") {
             options.json = true;
+        } else if (flag == "--coreml-ffn-cache") {
+            if (options.first + 1 == argc || argv[options.first + 1][0] == '-') {
+                throw std::invalid_argument("--coreml-ffn-cache requires a directory");
+            }
+            options.cache = argv[++options.first];
         } else if (flag == "--help" || flag == "-h") {
             options.help = true;
             break;
@@ -65,9 +71,8 @@ void print_alignment(const nlohmann::json & chunks) {
         std::cout << '\n';
     }
 }
-}
 
-int main(int argc, char ** argv) {
+int run_cli(int argc, char ** argv) {
     const auto options = parse_flags(argc, argv);
     const int count = argc - options.first;
     const auto * args = argv + options.first;
@@ -86,25 +91,31 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    const std::string reference = reference_file ? read_reference(args[7]) : count == 7 ? args[6] : "";
+    const mtmd_cohere_file_params params{
+        args[0], args[1], args[2], args[3], args[4],
+        count > 6 ? reference.c_str() : nullptr, mode == "clean", options.gpu,
+    };
+    ggml_backend_load_all();
+    char * raw = nullptr;
+    const auto status = mtmd_cohere_run_file_with_coreml(&params, options.cache, &raw);
+    const std::unique_ptr<char, decltype(&mtmd_cohere_free_string)> output(raw, mtmd_cohere_free_string);
+    if (status != 0) {
+        throw std::runtime_error(output ? output.get() : "Cohere inference failed");
+    }
+    const auto chunks = nlohmann::json::parse(output.get());
+    if (options.json) {
+        std::cout << chunks.dump(2) << '\n';
+    } else {
+        print_alignment(chunks);
+    }
+    return 0;
+}
+}
+
+int main(int argc, char ** argv) {
     try {
-        const std::string reference = reference_file ? read_reference(args[7]) : count == 7 ? args[6] : "";
-        const mtmd_cohere_file_params params{
-            args[0], args[1], args[2], args[3], args[4],
-            count > 6 ? reference.c_str() : nullptr, mode == "clean", options.gpu,
-        };
-        ggml_backend_load_all();
-        char * raw = nullptr;
-        const auto status = mtmd_cohere_run_file(&params, &raw);
-        const std::unique_ptr<char, decltype(&mtmd_cohere_free_string)> output(raw, mtmd_cohere_free_string);
-        if (status != 0) {
-            throw std::runtime_error(output ? output.get() : "Cohere inference failed");
-        }
-        const auto chunks = nlohmann::json::parse(output.get());
-        if (options.json) {
-            std::cout << chunks.dump(2) << '\n';
-        } else {
-            print_alignment(chunks);
-        }
+        return run_cli(argc, argv);
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
         return 1;
