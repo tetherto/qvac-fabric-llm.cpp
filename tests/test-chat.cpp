@@ -8947,6 +8947,56 @@ static void test_required_tool_call_grammar_rejects_content() {
     }
 }
 
+// An Inkling response format allows one thinking block before the JSON with thinking on and none with it off.
+static void test_inkling_response_format_thinking_blocks() {
+    const std::string H     = "<|message_model|>";
+    const std::string E     = "<|end_message|>";
+    const std::string THINK = H + "<|content_thinking|>I'm thinking" + E;
+    const std::string JSON  = H + "<|content_text|>{\"amount\": 123.45}" + E;
+    const std::string schema =
+        R"({"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]})";
+
+    for (const char * path : { "models/templates/thinkingmachines-Inkling.jinja",
+                               "models/templates/thinkingmachines-Inkling-2-Small.jinja" }) {
+        auto tmpls = read_templates(path);
+        for (const bool thinking : { true, false }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.json_schema      = schema;
+            inputs.enable_thinking  = thinking;
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+            common_chat_session    session(tmpls.get(), nullptr, inputs, {});
+            common_params_sampling sampling;
+            session.apply_sampling(sampling);
+            const std::string what = std::string("inkling response format (") + path +
+                                     (thinking ? ", thinking): " : ", no thinking): ");
+
+            // Inkling 1's generation prompt already holds the first header, so the output starts after it.
+            const std::string prefix = sampling.generation_prompt;
+            auto accepts = [&](const std::string & output) {
+                auto grammar = build_grammar(session.grammar());
+                if (!grammar) {
+                    throw std::runtime_error(what + "failed to build grammar: " + session.grammar());
+                }
+                const std::string text = output.substr(0, prefix.size()) == prefix ? output : prefix + output;
+                return match_string(text, grammar.get());
+            };
+
+            if (!accepts(JSON)) {
+                throw std::runtime_error(what + "grammar rejects the JSON alone");
+            }
+            if (accepts(THINK + JSON) != thinking) {
+                throw std::runtime_error(what + (thinking ? "grammar rejects one thinking block" :
+                                                            "grammar accepts a thinking block"));
+            }
+            if (accepts(THINK + THINK + JSON)) {
+                throw std::runtime_error(what + "grammar accepts two thinking blocks");
+            }
+        }
+    }
+}
+
 static void test_reasoning_effort_caps() {
     LOG_DBG("%s\n", __func__);
 
@@ -9148,6 +9198,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_required_tool_call_grammar_rejects_content();
+        test_inkling_response_format_thinking_blocks();
         test_prompt_parts();
         test_chat_session();
         test_qwen4_chat_session();
