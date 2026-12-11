@@ -4,6 +4,20 @@
 
 using namespace tts_cpp::pocket::detail;
 static void check(bool condition, const char * message) { if (!condition) throw std::runtime_error(message); }
+static void check_vulkan(bool present) {
+    check(backend_request("Vulkan") == "vulkan", "Vulkan request is not case-folded");
+    for (bool gpu_flag : {false, true}) {
+        if (present) {
+            auto backend = select_backend(gpu_flag, "vulkan");
+            check(tts_cpp::detail::backend_is_vulkan(backend.get()), "explicit Vulkan selected another backend");
+        } else {
+            bool rejected = false;
+            try { auto backend = select_backend(gpu_flag, "vulkan"); }
+            catch (const BackendUnavailable & error) { rejected = std::string(error.what()).find("Vulkan") != std::string::npos; }
+            check(rejected, "missing Vulkan silently fell back to CPU");
+        }
+    }
+}
 int main() {
     try {
         for (const auto & selection : {std::string(), std::string("auto"), std::string("cpu"), std::string("CPU")}) {
@@ -13,7 +27,7 @@ int main() {
         }
         auto explicit_cpu = select_backend(true, "cpu");
         check(tts_cpp::detail::backend_is_cpu(explicit_cpu.get()), "explicit CPU selection ignored");
-        for (const auto * selection : {"cuda", "metal", "vulkan", "HTP1", "no-such-device"}) {
+        for (const auto * selection : {"cuda", "metal", "HTP1", "no-such-device"}) {
             bool rejected = false;
             try { auto backend = select_backend(true, selection); }
             catch (const std::invalid_argument &) { rejected = true; }
@@ -21,15 +35,17 @@ int main() {
         }
         check(backend_request("HTP0") == "hexagon" && backend_request("HEXAGON") == "hexagon", "Hexagon aliases differ");
         check(backend_request("WebGPU") == "webgpu", "WebGPU request is not case-folded");
-        bool opencl_present = false, webgpu_present = false, hexagon_present = false;
+        bool opencl_present = false, webgpu_present = false, hexagon_present = false, vulkan_present = false;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             const auto device = ggml_backend_dev_get(i);
             const auto registry = ggml_backend_dev_backend_reg(device);
             opencl_present |= tts_cpp::detail::reg_name_is_opencl(ggml_backend_reg_name(registry));
             webgpu_present |= tts_cpp::detail::reg_name_is_webgpu(ggml_backend_reg_name(registry));
+            vulkan_present |= tts_cpp::detail::reg_name_is_vulkan(ggml_backend_reg_name(registry));
             hexagon_present |= tts_cpp::detail::reg_name_is_hexagon(ggml_backend_reg_name(registry)) &&
                 std::string(ggml_backend_dev_name(device)) == "HTP0";
         }
+        check_vulkan(vulkan_present);
         if (!opencl_present) {
             for (bool gpu_flag : {false, true}) {
                 bool rejected = false;

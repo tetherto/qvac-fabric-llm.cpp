@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
-option(LLAMA_COREML "llama: build optional Core ML support (EmbeddingGemma and Qwen3.8-27B FFN sidecars)" OFF)
+option(LLAMA_COREML "llama: build optional Core ML support (EmbeddingGemma, Qwen FFN and Qwen3.5 vision FFN sidecars)" OFF)
 # empty follows LLAMA_COREML on every configure; an option() default would stay at its first cached value
 set(LLAMA_COREML_FFN "" CACHE STRING "llama: build optional in-graph Core ML FFN support (ON, OFF, or empty to follow LLAMA_COREML)")
 if (LLAMA_COREML_FFN STREQUAL "")
@@ -63,7 +63,9 @@ endif()
 
 option(LLAMA_USE_SYSTEM_GGML "Use system libggml" OFF)
 option(BUILD_LLAMA "Build, install LLAMA package artifacts as well." ON)
+option(FABRIC_BUILD_DIFFUSION "fabric: build the diffusion engine against Fabric ggml" OFF)
 option(FABRIC_BUILD_SPEECH "fabric: build the speech engines (engines/speech/) against the in-tree ggml" OFF)
+option(FABRIC_BUILD_TRANSLATION "fabric: build the translation engines (engines/translation/) against the shared ggml" OFF)
 set(FABRIC_SPEECH_COREML_OPTIONS WHISPER_COREML PARAKEET_COREML TTS_CPP_COREML AUDIOGEN_COREML AUDIOGEN_MINIMAX_COREML)
 
 function(fabric_speech_coreml_requested result)
@@ -84,6 +86,9 @@ macro(fabric_enable_objc_before_ggml_for_speech_coreml)
 endmacro()
 
 fabric_enable_objc_before_ggml_for_speech_coreml()
+if (APPLE AND FABRIC_BUILD_DIFFUSION AND SD_COREML)
+    enable_language(OBJC OBJCXX)
+endif()
 
 option(LLAMA_WASM_MEM64 "llama: use 64-bit memory in WASM builds" ON)
 
@@ -262,15 +267,25 @@ endif()
 if (NOT TARGET ggml AND NOT LLAMA_USE_SYSTEM_GGML)
     set(GGML_BUILD_NUMBER ${LLAMA_BUILD_NUMBER})
     set(GGML_BUILD_COMMIT ${LLAMA_BUILD_COMMIT})
+    if (FABRIC_BUILD_DIFFUSION AND NOT DEFINED GGML_MAX_NAME)
+        set(GGML_MAX_NAME 160)
+    endif()
     add_subdirectory(ggml)
     # ... otherwise assume ggml is added by a parent CMakeLists.txt
 endif()
 
-if (FABRIC_BUILD_SPEECH)
-    if (SPEECH_BUILD_TESTS)
+if (FABRIC_BUILD_DIFFUSION)
+    if (SD_BUILD_TESTS)
         enable_testing()
     endif()
-    add_subdirectory(engines/speech)
+    add_subdirectory(engines/diffusion)
+endif()
+
+if (FABRIC_BUILD_TRANSLATION)
+    if (LLAMA_BUILD_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/translation)
 endif()
 
 #
@@ -286,6 +301,16 @@ if (LLAMA_COREML)
     enable_testing()
     add_subdirectory(examples/embedding-coreml)
 endif()
+endif() # BUILD_LLAMA core
+
+if (FABRIC_BUILD_SPEECH)
+    if (SPEECH_BUILD_TESTS OR SPEECH_BUILD_CONVERSATION)
+        enable_testing()
+    endif()
+    add_subdirectory(engines/speech)
+endif()
+
+if (BUILD_LLAMA)
 
 #
 # utils, programs, examples and tests
@@ -347,7 +372,7 @@ if (QVAC_FABRIC_SERVER_CONTEXT)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/qvac-server-context.cmake)
 endif()
 
-endif() # NOT BUILD_LLAMA
+endif() # BUILD_LLAMA utilities
 
 # Automatically add all files from the 'licenses' directory
 file(GLOB EXTRA_LICENSES "${CMAKE_SOURCE_DIR}/licenses/LICENSE-*")

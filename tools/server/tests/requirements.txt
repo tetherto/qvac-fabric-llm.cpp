@@ -1,6 +1,6 @@
 pytest~=8.4.2
 pytest-xdist~=3.6
-filelock~=4.2.1
+filelock~=3.16
 numpy~=2.2.6; python_version < "3.14"
 numpy~=2.5.4; python_version >= "3.14"
 openai~=2.14.0

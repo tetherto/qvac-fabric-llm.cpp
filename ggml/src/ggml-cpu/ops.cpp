@@ -1644,6 +1644,61 @@ void ggml_compute_forward_mean(
     }
 }
 
+void ggml_compute_forward_farthest_point_sample(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    GGML_ASSERT(ggml_fps_supported(dst));
+    const auto * src = dst->src[0];
+    const int n = int(src->ne[1]);
+    const int samples = int(dst->ne[0]);
+    const float minimum = ggml_get_op_params_f32(dst, 0);
+    int lanes = 1;
+    while (lanes < 512 && lanes * 2 <= n) {
+        lanes *= 2;
+    }
+    // The CUDA reference reduces the largest lane strides first.
+    int reversed_lane[512] = {0};
+    for (int lane = 1; lane < lanes; ++lane) {
+        reversed_lane[lane] = (reversed_lane[lane / 2] / 2) + (lane % 2) * 256;
+    }
+
+    for (int64_t batch = params->ith; batch < src->ne[2]; batch += params->nth) {
+        const float * points = static_cast<const float *>(src->data) + batch * n * 3;
+        int32_t * indices = static_cast<int32_t *>(dst->data) + batch * samples;
+        float nearest[GGML_FPS_MAX_POINTS];
+        bool eligible[GGML_FPS_MAX_POINTS];
+        for (int point = 0; point < n; ++point) {
+            const float * xyz = points + point * 3;
+            eligible[point] = xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2] > minimum;
+            nearest[point] = INFINITY;
+        }
+        indices[0] = 0;
+        for (int i = 1; i < samples; ++i) {
+            const float * last = points + indices[i - 1] * 3;
+            int best = 0;
+            float best_distance = -1.0f;
+            int best_rank = n * 512;
+            for (int point = 0; point < n; ++point) {
+                if (!eligible[point]) {
+                    continue;
+                }
+                const float * xyz = points + point * 3;
+                const float x = xyz[0] - last[0];
+                const float y = xyz[1] - last[1];
+                const float z = xyz[2] - last[2];
+                const float distance = std::min(nearest[point], x*x + y*y + z*z);
+                nearest[point] = distance;
+                const int rank = reversed_lane[point % lanes] * n + point;
+                if (distance > best_distance || (distance == best_distance && rank < best_rank)) {
+                    best = point;
+                    best_distance = distance;
+                    best_rank = rank;
+                }
+            }
+            indices[i] = best;
+        }
+    }
+}
+
 // ggml_compute_forward_argmax
 
 static void ggml_compute_forward_argmax_f32(
@@ -7290,16 +7345,18 @@ static void ggml_rope_flux_copy_row(const char * src_row, size_t nb0, int64_t d_
 }
 
 static void ggml_rope_flux_rotate_row(
-        const char * src_row, size_t nb0, const ggml_tensor * pe, const char * pe_row, int64_t n_pairs, float * dst_row) {
+        const char * src_row, size_t nb0, const ggml_tensor * pe, const char * pe_row, int64_t n_pairs, bool split_half, float * dst_row) {
     for (int64_t pair = 0; pair < n_pairs; ++pair) {
-        const char * x = src_row + 2*pair*nb0;
+        const int64_t d0 = split_half ? pair : 2*pair;
+        const int64_t d1 = split_half ? pair + n_pairs : 2*pair + 1;
+        const char * x = src_row + d0*nb0;
         const char * m = pe_row + pair*pe->nb[2];
 
         const float x_even = *(const float *) x;
-        const float x_odd  = *(const float *) (x + nb0);
+        const float x_odd  = *(const float *) (src_row + d1*nb0);
 
-        dst_row[2*pair]     = x_even * *(const float *) m               + x_odd * *(const float *) (m + pe->nb[0]);
-        dst_row[2*pair + 1] = x_even * *(const float *) (m + pe->nb[1]) + x_odd * *(const float *) (m + pe->nb[1] + pe->nb[0]);
+        dst_row[d0]     = x_even * *(const float *) m               + x_odd * *(const float *) (m + pe->nb[0]);
+        dst_row[d1] = x_even * *(const float *) (m + pe->nb[1]) + x_odd * *(const float *) (m + pe->nb[1] + pe->nb[0]);
     }
 }
 
@@ -7321,7 +7378,7 @@ static void ggml_rope_flux_rows(const ggml_tensor * dst, int64_t r0, int64_t r1)
         if (pe == nullptr) {
             ggml_rope_flux_copy_row(src_row, src0->nb[0], d_head, dst_row);
         } else {
-            ggml_rope_flux_rotate_row(src_row, src0->nb[0], pe, (const char *) pe->data + l*pe->nb[3], d_head/2, dst_row);
+            ggml_rope_flux_rotate_row(src_row, src0->nb[0], pe, (const char *) pe->data + l*pe->nb[3], d_head/2, dst->op_params[0] != 0, dst_row);
         }
     }
 }

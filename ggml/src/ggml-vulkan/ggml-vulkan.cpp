@@ -5417,6 +5417,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
         ggml_vk_create_pipeline(device, device->pipeline_argmax_wide_f32, "argmax_wide_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { BLOCK_SIZE }, 1);
     }
+    ggml_vk_create_pipeline(device, device->pipeline_farthest_point_sample_f32, "farthest_point_sample_f32",
+        farthest_point_sample_f32_len, farthest_point_sample_f32_data, "main", 2,
+        sizeof(vk_op_fps_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
@@ -13738,6 +13741,8 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return pipeline;
         }
         return nullptr;
+    case GGML_OP_FARTHEST_POINT_SAMPLE:
+        return ctx->device->pipeline_farthest_point_sample_f32;
     case GGML_OP_ARGMAX:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
             return src0->ne[0] > GGML_VK_ARGMAX_WIDE_MIN_COLS ? ctx->device->pipeline_argmax_wide_f32 : ctx->device->pipeline_argmax_f32;
@@ -14230,6 +14235,9 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     std::array<uint32_t, 3> elements;
 
     switch (op) {
+    case GGML_OP_FARTHEST_POINT_SAMPLE:
+        elements = {uint32_t(src0->ne[2]), 1, 1};
+        break;
     case GGML_OP_NORM:
         // Flattened/tiled row dispatch (group below) — norm.comp reconstructs
         // {row, channel, sample} from the flat workgroup id, so large row counts
@@ -19248,6 +19256,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_MEAN:
         ggml_vk_mean(ctx, compute_ctx, src0, node);
 
+        break;
+    case GGML_OP_FARTHEST_POINT_SAMPLE:
+        GGML_ASSERT(ggml_fps_supported(node));
+        ggml_vk_op_f32<vk_op_fps_push_constants>(
+            ctx, compute_ctx, src0, nullptr, nullptr, nullptr, node, GGML_OP_FARTHEST_POINT_SAMPLE,
+            {uint32_t(src0->ne[1]), uint32_t(node->ne[0]), ggml_get_op_params_f32(node, 0), 0, 0});
         break;
     case GGML_OP_ARGMAX:
         ggml_vk_argmax(ctx, compute_ctx, src0, node);
@@ -25102,7 +25116,7 @@ static bool ggml_vk_supports_convrot(const vk_device & device, const ggml_tensor
 static bool ggml_vk_supports_rope_flux(const vk_device & device, const ggml_tensor * op) {
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * pe = op->src[1];
-    if (x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || (pe && pe->type != GGML_TYPE_F32)) {
+    if (op->op_params[0] != 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || (pe && pe->type != GGML_TYPE_F32)) {
         return false;
     }
     const uint64_t groups = CEIL_DIV((uint64_t) ggml_nelements(op) / 2, rope_flux_workgroup_size);
@@ -25780,6 +25794,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 return true;
             }
+        case GGML_OP_FARTHEST_POINT_SAMPLE:
+            return ggml_fps_supported(op) &&
+                op->src[0]->ne[2] <= device->properties.limits.maxComputeWorkGroupCount[0];
         case GGML_OP_ARGMAX:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS:

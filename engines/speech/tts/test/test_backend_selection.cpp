@@ -65,6 +65,13 @@ void check_backend_requests() {
     check(!backend_request_is_auto("cpu"), "cpu is an explicit request");
     check(backend_request_matches("cpu", CPU_BACKEND, CPU_BACKEND), "cpu must match the CPU registry");
     check(!backend_request_matches("cpu", OPENCL_BACKEND, OPENCL_DEVICE), "cpu must not match OpenCL");
+    check(backend_request_matches("vulkan", VULKAN_BACKEND, "Vulkan0"), "vulkan must match the Vulkan registry");
+    check(backend_request_matches("vulkan", VULKAN_BACKEND, "Vulkan1"), "vulkan must allow any device in its registry");
+    check(!backend_request_matches("vulkan", CPU_BACKEND, CPU_BACKEND), "vulkan must not match CPU");
+    check(!backend_request_matches("vulkan", OPENCL_BACKEND, OPENCL_DEVICE), "vulkan must not match OpenCL");
+    check(!backend_request_matches("vulkan", nullptr, nullptr), "vulkan must not match an unnamed device");
+    check(backend_request_matches("Vulkan1", VULKAN_BACKEND, "Vulkan1"), "an exact Vulkan device must remain selectable");
+    check(!backend_request_matches("Vulkan1", VULKAN_BACKEND, "Vulkan0"), "an exact Vulkan request must not select another adapter");
     check(backend_request_matches("opencl", OPENCL_BACKEND, OPENCL_DEVICE), "opencl must match the OpenCL registry");
     check(backend_request_matches("webgpu", WEBGPU_BACKEND, WEBGPU_DEVICE), "webgpu must match the WebGPU registry");
     check(!backend_request_matches("webgpu", VULKAN_BACKEND, "Vulkan0"), "webgpu must not match Vulkan");

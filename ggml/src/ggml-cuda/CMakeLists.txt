@@ -154,6 +154,11 @@ if (CUDAToolkit_FOUND)
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
                             )
+    if (GGML_CUDA_FA AND GGML_CUDA_H3_FLASH_ATTN AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+            AND CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)121[af]?(-real|-virtual)?(;|$)")
+        include(spark-flash/sources.cmake)
+    endif()
+
 
     # A second CUDA build, such as a CUDA 12 module next to a CUDA 13 one, needs
     # its own file name. The loader still finds it by the qvac-ggml-cuda prefix.

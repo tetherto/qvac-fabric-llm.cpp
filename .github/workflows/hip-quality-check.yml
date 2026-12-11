@@ -56,8 +56,7 @@ jobs:
       - name: Setup Node.js (build the embedded web UI from source)
         uses: actions/setup-node@v4
         with:
-          node-version: lts/*
-          check-latest: true
+          node-version: 22
 
       - name: Dependencies
         id: depends

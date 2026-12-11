@@ -5,7 +5,7 @@
 #include <cstring>
 #include <string>
 
-static const size_t LONG_NAME_LENGTH = 100;
+static const size_t LONG_NAME_LENGTH = 159;
 static_assert(LONG_NAME_LENGTH < GGML_MAX_NAME, "the long name must fit the tensor name buffer");
 
 static const char * const ROUND_TRIP_FILE = "test-tensor-name-length.gguf";
@@ -19,7 +19,7 @@ static bool check(bool ok, const char * what) {
 
 static bool name_is_kept_on_tensor(ggml_tensor * tensor, const std::string & name) {
     ggml_set_name(tensor, name.c_str());
-    return check(strcmp(ggml_get_name(tensor), name.c_str()) == 0, "ggml_set_name keeps a name longer than 64 chars");
+    return check(strcmp(ggml_get_name(tensor), name.c_str()) == 0, "ggml_set_name keeps a 159-character name");
 }
 
 static bool write_tensor(const ggml_tensor * tensor) {

@@ -162,7 +162,7 @@ When built with Metal support, you can explicitly disable GPU inference with the
 
 On macOS 15 / iOS 18, enable EmbeddingGemma 2 Core ML support with `-DLLAMA_COREML=ON`. The runtime is part of the `llama` library and can use CPU + Neural Engine; it requires a matching exported sidecar with raw pooled output. The embedding CLI and server select it with `--coreml-model DIR` and retain ggml fallback. See the [Core ML guide](../examples/embedding-coreml/README.md) for export, public API configuration, and validation.
 
-The same option builds the Qwen3.8-27B Core ML prefill sidecar, which runs part of each prefill FFN on the Neural Engines; tools that use `common` enable it with `--coreml-ffn`. See [coreml-ffn.md](coreml-ffn.md).
+The same option builds the Qwen Core ML FFN sidecar, which runs part of each prefill FFN, and of the Qwen3.5-2B/4B vision encoder FFN, on the Neural Engines; tools that use `common` enable it with `--coreml-ffn`, and the vision part with `--coreml-ffn-vision`. See [coreml-ffn.md](coreml-ffn.md).
 
 ## SYCL
 
@@ -318,6 +318,34 @@ Override the activation precision that the model requests for NVFP4 and MXFP4 ma
 Currently supported values: `auto`, `q8`, `q4`.
 
 NVFP4 and MXFP4 layers marked as W4A16 request 8-bit activations, so on Blackwell those layers run through the W4A8 path instead of the native W4A4 path. Set `q4` to keep the native W4A4 path for faster prompt processing at the cost of accuracy, or `q8` to use the W4A8 path for every layer, `auto` uses per-tensor prec metadata (this is the same behavior as when the environment variable is not set).
+
+#### MiniMax-H3 on DGX Spark
+
+The optional Spark path targets GB10 only. Build on ARM64 with CUDA 13,
+`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121a-real -DGGML_CUDA_H3_FLASH_ATTN=ON`,
+leaving `GGML_CUDA_FA` enabled. Its pinned FlashAttention and CUTLASS sources
+are downloaded at configure time.
+
+At runtime, `GGML_CUDA_H3_FLASH_ATTN=1` enables the specialized 56-head,
+128-channel attention kernel and matching scale/cast fusions. Unsupported
+layouts, masked or indexed attention, other GPUs and unavailable workspace
+use the existing CUDA path. Graphs containing supported Spark attention
+execute without CUDA graph capture. Attention output stays in FP32 through
+rescaling to preserve small nonzero values. Scratch is capped at 768 MiB;
+the kernel tile is selected using its FP32 output shared-memory requirement.
+
+`GGML_CUDA_H3_BF16_PROJECTIONS=1` separately enables BF16 cuBLAS computation
+for the four supported MiniMax-H3 Q4_K projection shapes with at least 1024
+input columns. It changes numerical precision and remains opt-in. Explicit
+FP32 accumulation, a nonautomatic `GGML_CUDA_CUBLAS_COMPUTE_TYPE`, forced MMQ,
+and unsupported shapes keep the existing dispatch. Allocation failure falls
+back to MMQ before any conversion kernels run.
+
+Build `test-cuda-h3-attention` and `test-cuda-h3-projection`, then run
+`ctest --test-dir build -R '^test-cuda-h3-' --output-on-failure` on Spark.
+These checks cover numerical results, fused layouts, repeated inputs, graph
+capture and projection allocation failures. Tests skip when GB10 is absent;
+a skip is not device validation.
 
 ### Unified Memory
 
@@ -969,6 +997,13 @@ With `GGML_BACKEND_DL=ON`, backends and their consumers link the shared ggml
 core. The `qvac-ggml-*-1` library names and `QVAC_GGML_*_ABI_1` symbol nodes
 identify the first shared-core linkage generation. They do not promise ABI
 compatibility between Fabric releases.
+
+The default `GGML_MAX_NAME` is 160, including the terminating null byte, to
+retain diffusion tensor names. This changes `ggml_tensor` layout from the
+previous 128-byte name field. Rebuild the runtime, backend modules and all
+consuming addons together; compiling only diffusion with a larger value is
+not compatible with an existing runtime. RPC protocol 123 carries this layout;
+RPC clients and servers must be upgraded together.
 
 A process must use one Fabric release. Fabric, its core libraries, backend
 modules and consuming addons must be built and released in lockstep with

@@ -78,12 +78,12 @@ setup_home() {
   export BENCH_HOME="$TMP/home" CONFIG_FILE="$TMP/none" KILL_GRACE_SECONDS=1 DEADLINE_POLL_SECONDS=1 LOCK_POLL_SECONDS=1
   mkdir -p "$BENCH_HOME/runs"
   make_repo "$BENCH_HOME/src/speech"
-  make_repo "$BENCH_HOME/src/ggml"
   mkdir -p "$BENCH_HOME/src/speech/$SPEECH_SUBDIR/parakeet/test/samples"
   cp "$REPO/parakeet/test/samples/jfk.wav" "$BENCH_HOME/src/speech/$SPEECH_SUBDIR/parakeet/test/samples/jfk.wav"
   echo "project(speech)" > "$BENCH_HOME/src/speech/$SPEECH_SUBDIR/CMakeLists.txt"
   git -C "$BENCH_HOME/src/speech" add -A
   git -C "$BENCH_HOME/src/speech" -c user.name=test -c user.email=test@example.com commit -q -m fixture
+  add_in_tree_ggml "$BENCH_HOME/src/speech"
 }
 
 check_lib_backends() {
@@ -380,30 +380,44 @@ check_previous_and_prune() {
 make_engine_origin() {
   local origin="$1" subdir="$2" tree="$1${2:+/$2}"
   make_repo "$origin"
-  mkdir -p "$tree/tts/scripts"
+  mkdir -p "$tree"
   cp "$REPO/CMakeLists.txt" "$tree/CMakeLists.txt"
-  cp "$REPO/tts/scripts/setup-ggml.sh" "$tree/tts/scripts/setup-ggml.sh"
   git -C "$origin" add -A && git -C "$origin" -c user.name=test -c user.email=test@example.com commit -q -m tree
+}
+
+add_in_tree_ggml() {
+  local origin="$1"
+  mkdir -p "$origin/ggml" && echo "project(ggml)" > "$origin/ggml/CMakeLists.txt"
+  git -C "$origin" add -A && git -C "$origin" -c user.name=test -c user.email=test@example.com commit -q -m ggml
 }
 
 check_default_source_layout() {
   (
-    unset ENGINE_REPO ENGINE_BRANCH ENGINE_SUBDIR
+    unset ENGINE_REPO ENGINE_BRANCH ENGINE_SUBDIR GGML_PIN GGML_BRANCH
     . "$HERE/lib.sh"
     load_config
-    local origin="$TMP/engine-origin" expected
-    expected="$(sed -n 's/^GGML_REF="\([0-9a-f]\{40\}\)".*/\1/p' "$REPO/tts/scripts/setup-ggml.sh" | head -n 1)"
-    [ -n "$expected" ] || { echo "the tree's own setup-ggml.sh has no GGML_REF" >&2; exit 1; }
+    local origin="$TMP/engine-origin"
     [ "$ENGINE_REPO" = "https://github.com/tetherto/qvac-fabric-llm.cpp.git" ] || { echo "default engine repository: $ENGINE_REPO" >&2; exit 1; }
     [ "$ENGINE_SRC" = "$BENCH_HOME/src/speech/$SPEECH_SUBDIR" ] || { echo "default engine sources: $ENGINE_SRC" >&2; exit 1; }
     [ "$REPO" = "$(git -C "$REPO" rev-parse --show-toplevel)/$ENGINE_SUBDIR" ] || { echo "ENGINE_SUBDIR $ENGINE_SUBDIR is not where this tree lives: $REPO" >&2; exit 1; }
+    [ -f "$(git -C "$REPO" rev-parse --show-toplevel)/$IN_TREE_GGML_SUBDIR/CMakeLists.txt" ] || { echo "this repository has no $IN_TREE_GGML_SUBDIR/ tree" >&2; exit 1; }
+    [ "$GGML_SRC" = "$ENGINE_CHECKOUT" ] || { echo "default ggml source: $GGML_SRC" >&2; exit 1; }
     make_engine_origin "$origin" "$ENGINE_SUBDIR"
     ENGINE_REPO="file://$origin"; ENGINE_BRANCH="$(git -C "$origin" rev-parse --abbrev-ref HEAD)"; ENGINE_CHECKOUT="$TMP/engine-checkout"
-    ENGINE_SRC="$ENGINE_CHECKOUT/$ENGINE_SUBDIR"
+    ENGINE_SRC="$ENGINE_CHECKOUT/$ENGINE_SUBDIR"; GGML_SRC="$(ggml_source_dir)"
     update_repo "$ENGINE_REPO" "$ENGINE_BRANCH" "$ENGINE_CHECKOUT" "" || { echo "engine checkout failed" >&2; exit 1; }
     engine_source_present || { echo "the default layout has no engine sources" >&2; exit 1; }
-    [ "$(engine_ggml_pin)" = "$expected" ] || { echo "engine pin under the default layout: $(engine_ggml_pin)" >&2; exit 1; }
-    [ "$(ggml_ref)" = "$expected" ] || { echo "ggml ref under the default layout: $(ggml_ref)" >&2; exit 1; }
+    update_ggml > /dev/null && { echo "a checkout without $IN_TREE_GGML_SUBDIR/ passed as a ggml source" >&2; exit 1; }
+    add_in_tree_ggml "$origin"
+    update_repo "$ENGINE_REPO" "$ENGINE_BRANCH" "$ENGINE_CHECKOUT" "" || { echo "engine update failed" >&2; exit 1; }
+    update_ggml || { echo "the in-tree ggml was refused" >&2; exit 1; }
+    [ "$(ggml_cmake_source)" = "$ENGINE_CHECKOUT/$IN_TREE_GGML_SUBDIR" ] || { echo "cmake source of the in-tree ggml: $(ggml_cmake_source)" >&2; exit 1; }
+    [ "$(repo_sha "$GGML_SRC")" = "$(repo_sha "$ENGINE_SRC")" ] || { echo "engine and ggml are not one commit" >&2; exit 1; }
+    [ -z "$(ggml_ref)" ] && [ "$(ggml_ref_source)" = "the engine checkout's own $IN_TREE_GGML_SUBDIR/" ] || { echo "ggml ref of the default layout: $(ggml_ref) from $(ggml_ref_source)" >&2; exit 1; }
+    [ "$(ggml_pin_repo)" = "$ENGINE_REPO" ] && [ "$(ggml_pin_branch)" = "$ENGINE_BRANCH" ] && [ -z "$(ggml_pin_ref)" ] || { echo "ggml pins of the default layout: $(ggml_pin_repo) $(ggml_pin_branch) $(ggml_pin_ref)" >&2; exit 1; }
+    ENGINE_PIN="0123456789012345678901234567890123456789"
+    [ "$(ggml_pin_ref)" = "$ENGINE_PIN" ] || { echo "the in-tree ggml does not report the engine pin" >&2; exit 1; }
+    unset ENGINE_PIN
     make_engine_origin "$TMP/flat-origin" ""
     ENGINE_REPO="file://$TMP/flat-origin"; ENGINE_CHECKOUT="$TMP/flat-checkout"; ENGINE_SRC="$ENGINE_CHECKOUT/$ENGINE_SUBDIR"
     update_repo "$ENGINE_REPO" "$ENGINE_BRANCH" "$ENGINE_CHECKOUT" "" || { echo "flat checkout failed" >&2; exit 1; }
@@ -411,50 +425,81 @@ check_default_source_layout() {
     ENGINE_SUBDIR="" load_config
     [ "$ENGINE_SRC" = "$BENCH_HOME/src/speech" ] || { echo "an empty ENGINE_SUBDIR resolves to $ENGINE_SRC" >&2; exit 1; }
   ) || fail "default source layout"
-  ok "the default engine repository, branch and subdirectory resolve this tree's layout and its ggml pin, and a repository without that subdirectory is refused"
+  ok "the default engine repository and subdirectory resolve this tree's layout, ggml is the ggml/ of the same checkout at the same commit, and a repository without the speech tree or without ggml/ is refused"
 }
 
 check_ggml_source() {
   (
+    unset GGML_PIN GGML_BRANCH
     . "$HERE/lib.sh"
     load_config
-    local pin_file="$ENGINE_SRC/$ENGINE_GGML_PIN_FILE" origin="$TMP/ggml-origin" first second
+    local origin="$TMP/ggml-origin" first second
     [ "$GGML_REPO" = "https://github.com/tetherto/qvac-fabric-llm.cpp.git" ] || { echo "default ggml repository: $GGML_REPO" >&2; exit 1; }
     make_repo "$origin"
-    mkdir -p "$origin/ggml" && echo "project(ggml)" > "$origin/ggml/CMakeLists.txt"
-    git -C "$origin" add -A && git -C "$origin" -c user.name=test -c user.email=test@example.com commit -q -m first
+    add_in_tree_ggml "$origin"
     first="$(git -C "$origin" rev-parse HEAD)"
     git -C "$origin" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m second
     second="$(git -C "$origin" rev-parse HEAD)"
     git -C "$origin" config uploadpack.allowAnySHA1InWant true
-    [ -z "$(ggml_ref)" ] || { echo "a ggml ref without any pin: $(ggml_ref)" >&2; exit 1; }
-    update_ggml > /dev/null && { echo "update_ggml ran without a ggml commit" >&2; exit 1; }
-    mkdir -p "$(dirname "$pin_file")"
-    printf 'GGML_REPO_URL="x"\nGGML_REF="%s"   # the pin\n' "$first" > "$pin_file"
-    [ "$(ggml_ref)" = "$first" ] || { echo "engine pin not read: $(ggml_ref)" >&2; exit 1; }
-    GGML_REPO="file://$origin"; GGML_SRC="$TMP/ggml-checkout"
-    update_ggml || { echo "update_ggml failed at the engine pin" >&2; exit 1; }
-    [ "$(repo_sha "$GGML_SRC")" = "$first" ] || { echo "checkout is not at the engine pin" >&2; exit 1; }
+    GGML_PIN="$first"; GGML_REPO="file://$origin"
+    [ "$(ggml_source_dir)" = "$SRC_DIR/ggml" ] || { echo "an overridden ggml is not a checkout of its own: $(ggml_source_dir)" >&2; exit 1; }
+    [ "$(ggml_ref)" = "$first" ] && [ "$(ggml_ref_source)" = "GGML_PIN" ] || { echo "GGML_PIN is not the ggml ref" >&2; exit 1; }
+    [ "$(ggml_pin_repo)" = "$GGML_REPO" ] && [ "$(ggml_pin_ref)" = "$first" ] || { echo "ggml pins under GGML_PIN: $(ggml_pin_repo) $(ggml_pin_ref)" >&2; exit 1; }
+    GGML_SRC="$TMP/ggml-checkout"
+    update_ggml || { echo "update_ggml failed at GGML_PIN" >&2; exit 1; }
+    [ "$(repo_sha "$GGML_SRC")" = "$first" ] || { echo "checkout is not at GGML_PIN" >&2; exit 1; }
     [ "$(ggml_cmake_source)" = "$GGML_SRC/ggml" ] || { echo "cmake source: $(ggml_cmake_source)" >&2; exit 1; }
     BUILDS_DIR="$TMP/ggml-builds"
     mkdir -p "$BUILDS_DIR/cpu/ggml" "$BUILDS_DIR/cuda/ggml"
-    echo "CMAKE_HOME_DIRECTORY:INTERNAL=$GGML_SRC" > "$BUILDS_DIR/cpu/ggml/CMakeCache.txt"
+    echo "CMAKE_HOME_DIRECTORY:INTERNAL=$BENCH_HOME/src/ggml/ggml" > "$BUILDS_DIR/cpu/ggml/CMakeCache.txt"
     echo "CMAKE_HOME_DIRECTORY:INTERNAL=$GGML_SRC/ggml" > "$BUILDS_DIR/cuda/ggml/CMakeCache.txt"
     discard_ggml_build_of_another_source cpu; discard_ggml_build_of_another_source cuda; discard_ggml_build_of_another_source vulkan
-    [ ! -e "$BUILDS_DIR/cpu/ggml" ] || { echo "a ggml build of the old source layout was kept" >&2; exit 1; }
+    [ ! -e "$BUILDS_DIR/cpu/ggml" ] || { echo "a ggml build of another source was kept" >&2; exit 1; }
     [ -f "$BUILDS_DIR/cuda/ggml/CMakeCache.txt" ] || { echo "a ggml build of the current source was discarded" >&2; exit 1; }
     git -C "$GGML_SRC" remote set-url origin "file://$TMP/moved-away"
-    printf 'GGML_REF="%s"\n' "$second" > "$pin_file"
+    GGML_PIN="$second"
     update_ggml || { echo "update_ggml did not follow a moved pin or repository" >&2; exit 1; }
-    [ "$(repo_sha "$GGML_SRC")" = "$second" ] || { echo "checkout did not move to the new engine pin" >&2; exit 1; }
-    GGML_BRANCH="some-branch"
-    [ "$(ggml_ref)" = "some-branch" ] && [ "$(ggml_ref_source)" = "branch some-branch" ] || { echo "GGML_BRANCH does not override the engine pin" >&2; exit 1; }
+    [ "$(repo_sha "$GGML_SRC")" = "$second" ] || { echo "checkout did not move to the new GGML_PIN" >&2; exit 1; }
+    unset GGML_PIN; GGML_BRANCH="some-branch"
+    [ "$(ggml_ref)" = "some-branch" ] && [ "$(ggml_ref_source)" = "branch some-branch" ] && [ "$(ggml_pin_branch)" = "some-branch" ] || { echo "GGML_BRANCH does not select the ggml" >&2; exit 1; }
     GGML_PIN="$first"
     [ "$(ggml_ref)" = "$first" ] && [ "$(ggml_ref_source)" = "GGML_PIN" ] || { echo "GGML_PIN does not override the branch" >&2; exit 1; }
     GGML_SRC="$TMP/flat-ggml"; mkdir -p "$GGML_SRC"
     [ "$(ggml_cmake_source)" = "$GGML_SRC" ] || { echo "cmake source of a flat ggml tree: $(ggml_cmake_source)" >&2; exit 1; }
   ) || fail "ggml source"
-  ok "ggml is built from qvac-fabric-llm.cpp at the commit the engine pins, follows a moved pin, and GGML_PIN or GGML_BRANCH override it"
+  ok "GGML_PIN or GGML_BRANCH build another ggml from its own checkout, follow a moved pin, and a ggml build of another source is discarded"
+}
+
+check_engine_build_source() {
+  (
+    . "$HERE/lib.sh"
+    load_config
+    BUILDS_DIR="$TMP/engine-builds"
+    mkdir -p "$BUILDS_DIR/cpu/speech" "$BUILDS_DIR/cuda/speech"
+    echo "CMAKE_HOME_DIRECTORY:INTERNAL=$ENGINE_CHECKOUT" > "$BUILDS_DIR/cpu/speech/CMakeCache.txt"
+    echo "CMAKE_HOME_DIRECTORY:INTERNAL=$ENGINE_SRC" > "$BUILDS_DIR/cuda/speech/CMakeCache.txt"
+    discard_engine_build_of_another_source cpu; discard_engine_build_of_another_source cuda; discard_engine_build_of_another_source vulkan
+    [ ! -e "$BUILDS_DIR/cpu/speech" ] || { echo "an engine build of the checkout root was kept" >&2; exit 1; }
+    [ -f "$BUILDS_DIR/cuda/speech/CMakeCache.txt" ] || { echo "an engine build of the current source was discarded" >&2; exit 1; }
+  ) || fail "engine build source"
+  ok "an engine build configured from another source directory is discarded, one of the current source is kept"
+}
+
+check_no_update_requires_in_tree_ggml() {
+  local bench_home="$TMP/missing-ggml" run_dir label="missing-ggml"
+  run_dir="$bench_home/runs/$(date +%F)-$label"
+  make_engine_origin "$bench_home/src/speech" "$SPEECH_SUBDIR"
+  if (
+    unset GGML_PIN GGML_BRANCH
+    export BENCH_HOME="$bench_home"
+    . "$HERE/weekly.sh"
+    apply_quick_iterations() { exit 2; }
+    main --no-update --no-mail --backends cpu --label "$label"
+  ); then
+    fail "weekly.sh accepted a checkout without in-tree ggml"
+  fi
+  grep -q 'Set GGML_PIN or GGML_BRANCH' "$run_dir/FAILED" || fail "weekly.sh did not explain how to provide ggml"
+  ok "weekly.sh --no-update refuses a missing in-tree ggml before provisioning models"
 }
 
 check_gpu_lease() {
@@ -515,6 +560,10 @@ check_build_marker() {
   if build_is_current cpu; then fail "build_is_current without a marker"; fi
   build_signature cpu > "$(build_marker cpu)"
   build_is_current cpu || fail "build_is_current with a matching marker"
+  if ENGINE_SRC="$ENGINE_CHECKOUT" build_is_current cpu; then fail "build_is_current after the engine source directory changed"; fi
+  local ggml_override="$TMP/same-commit-ggml"
+  git clone -q "$GGML_SRC" "$ggml_override"
+  if GGML_BRANCH=fixture GGML_SRC="$ggml_override" build_is_current cpu; then fail "build_is_current after the ggml source directory changed"; fi
   git -C "$ENGINE_SRC" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m bump
   if build_is_current cpu; then fail "build_is_current after the engine moved"; fi
   mkdir -p "$BUILDS_DIR/cuda"
@@ -533,7 +582,7 @@ check_build_marker() {
   touch "$TMP/rebuild/results/cuda/old.json"
   discard_backend_results "$TMP/rebuild" cuda
   [ ! -e "$TMP/rebuild/results/cuda/old.json" ] || fail "discard_backend_results kept old rows"
-  ok "build markers track the commits, the build options and the cmake prefixes, and a rebuild discards that backend's rows"
+  ok "build markers track commits, source directories, build options and CMake prefixes, and a rebuild discards that backend's rows"
 }
 
 check_fetch_models_offline() {
@@ -633,9 +682,24 @@ check_info_scripts() {
   FAMILIES_JSON="$TMP/families-test.json" bash "$HERE/collect-pins.sh" clone-test > "$TMP/pins.json" 2> "$TMP/pins.err" || fail "collect-pins.sh failed"
   [ ! -s "$TMP/pins.err" ] || fail "collect-pins.sh wrote errors: $(cat "$TMP/pins.err")"
   [ "$(jq -r .engine.sha "$TMP/pins.json")" = "$(git -C "$ENGINE_SRC" rev-parse HEAD)" ] || fail "pins engine sha"
+  jq -e '.ggml == .engine' "$TMP/pins.json" > /dev/null || fail "in-tree ggml pins differ from engine pins"
   [ "$(jq -r '.models[] | select(.name == "jfk-24k.wav") | .present' "$TMP/pins.json")" = "true" ] || fail "pins model entry"
   jq -e '.models[] | select(.name == "jfk-vocoder.mlmodelc")' "$TMP/pins.json" > /dev/null || fail "pins list the sidecar entry"
   ok "machine-info.sh and collect-pins.sh emit the expected JSON"
+}
+
+check_override_pins() {
+  local override="$BENCH_HOME/src/ggml" repo branch pin
+  make_engine_origin "$override" ""
+  repo="file://$override"
+  branch="$(git -C "$override" symbolic-ref --short HEAD)"
+  pin="$(repo_sha "$override")"
+  GGML_REPO="$repo" GGML_BRANCH="$branch" GGML_PIN="$pin" FAMILIES_JSON="$TMP/families-test.json" \
+    bash "$HERE/collect-pins.sh" clone-test > "$TMP/override-pins.json" || fail "collect-pins.sh with a ggml override"
+  jq -e --arg repo "$repo" --arg branch "$branch" --arg pin "$pin" \
+    '.ggml.repo == $repo and .ggml.branch == $branch and .ggml.pin == $pin and .ggml.sha == $pin and .ggml.sha != .engine.sha' \
+    "$TMP/override-pins.json" > /dev/null || fail "ggml override pins do not match the override checkout"
+  ok "collect-pins.sh records the override checkout and ref"
 }
 
 check_nvcc_release() {
@@ -714,6 +778,8 @@ main() {
   check_previous_and_prune
   check_default_source_layout
   check_ggml_source
+  check_engine_build_source
+  check_no_update_requires_in_tree_ggml
   check_gpu_lease
   check_build_marker
   check_fetch_models_offline
@@ -722,6 +788,7 @@ main() {
   check_resume_keeps_load_samples
   check_weekly_helpers
   check_info_scripts
+  check_override_pins
   check_nvcc_release
   check_input_validation
   check_entry_points
