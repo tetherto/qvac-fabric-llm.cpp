@@ -198,6 +198,15 @@ MUL_MAT(type_a=q4_0,type_b=f32,m=16,n=2,k=256,bs=[1,1],nr=[1,1],per=[0,1,2,3],v=
 MUL_MAT(type_a=q4_0,type_b=f32,m=16,n=3,k=256,bs=[1,1],nr=[1,1],per=[0,1,2,3],v=0,o=1): OK
 ```
 
+Run the expert overlap regressions on the device, with the runtime libraries on the library search paths. The decode test requires an OpenMP build and a Qwen4 MoE GGUF with tiled `IQ2_XXS` or `Q2_K` experts.
+
+```bash
+export GGML_HEXAGON_DEVICES=HTP0:0
+GGML_HEXAGON_STREAM_EXPERTS_MIN_TOKENS=16 GGML_HEXAGON_STREAM_OVERLAP=1 \
+    ./test-backend-memory --stream-overlap HTP0:0
+./test-llama-archs --hexagon-moe-overlap HTP0:0 /path/to/Qwen4-35B-A3B-IQ2_XXS.gguf
+```
+
 Llama benchmark:
 
 ```
@@ -307,7 +316,7 @@ on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs 
 ## Environment variables
 
 - `LLAMA_MMAP_NORMAL=1` (Android, opt-in)
-  Skips startup prefetch for model file mappings with no lazy tensor ranges and lets the kernel read ahead on demand.
+  Skips startup prefetch for eligible model file mappings, including mappings with lazy tensor ranges. Lazy ranges retain random-access advice while the kernel can read ahead on demand for the rest of the mapping.
   This can improve decode under memory pressure at the cost of slower prompt processing.
   Set it in the native command environment, for example `LLAMA_MMAP_NORMAL=1 ./llama-completion ...`.
 
@@ -351,6 +360,12 @@ on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs 
 - `GGML_HEXAGON_STREAM_OVERLAP=1` (opt-in)
   Uses an extra staging allocation to pack the next streamed weight concurrently with Hexagon computation.
   Requires expert streaming and applies to consecutive eligible splits on the same Hexagon device.
+
+- `GGML_HEXAGON_BATCH_EXPERT_UPLOAD=1` (opt-in)
+  Batches eligible expert cache uploads during decode. Build with `-DGGML_OPENMP=ON` to enable parallel uploads. The Snapdragon presets shown above disable OpenMP by default.
+
+- `GGML_HEXAGON_EXPERT_OVERLAP=1` (opt-in)
+  Overlaps eligible batched expert cache uploads with shared-expert compute. Enable batching and use an OpenMP build with at least two upload workers. Set `GGML_HEXAGON_EXPERT_UPLOAD_THREADS` to a value from 1 to 8 (default: 4). A value of 1 uses serial uploads.
 
 - `GGML_HEXAGON_IQ2_TILE_MAJOR=1` (opt-in)
   Packs `IQ2_XXS` weights in tile order. The resulting Hexagon buffer has the same layout as the default packer.

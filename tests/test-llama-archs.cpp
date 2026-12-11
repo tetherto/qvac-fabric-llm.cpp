@@ -210,7 +210,8 @@ static void usage(char ** argv) {
     LOG("  --qsa-unified-multiseq   Run only the QSA unified multi-sequence fallback test\n");
     LOG("  --qsa-one-seq-rows       Run only the QSA one-sequence row-list test\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
-    LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n\n");
+    LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
+    LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
     LOG("  %s -a qwen35moe\n", argv[0]);
@@ -3556,6 +3557,79 @@ static int test_moe_no_output_ubatches() {
     return 0;
 }
 
+static int test_hexagon_moe_overlap(const char * device, const char * model_path) {
+    ggml_backend_load_all();
+    ggml_backend_dev_t devices[] = {ggml_backend_dev_by_name(device), nullptr};
+    GGML_ASSERT(devices[0]);
+    auto * reg = ggml_backend_dev_backend_reg(devices[0]);
+    GGML_ASSERT(reg && strcmp(ggml_backend_reg_name(reg), "HTP") == 0);
+    set_env_var("GGML_HEXAGON_BATCH_EXPERT_UPLOAD", "1");
+    set_env_var("GGML_HEXAGON_EXPERT_UPLOAD_THREADS", "4");
+    set_env_var("LLAMA_MOE_CACHE_TIMING", "1");
+    GGML_ASSERT(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_upload_experts_v1"));
+
+    const llama_model_tensor_buft_override overrides[] = {
+        {LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type()},
+        {nullptr, nullptr},
+    };
+    auto mp = llama_model_default_params();
+    mp.devices = devices;
+    mp.tensor_buft_overrides = overrides;
+    mp.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mp.lazy_mode = LLAMA_LAZY_MODE_ON;
+    mp.no_host = true;
+    mp.use_extra_bufts = false;
+    llama_model_ptr model(llama_model_load_from_file(model_path, mp));
+    GGML_ASSERT(model);
+
+    struct observations {
+        size_t hits = 0;
+        size_t misses = 0;
+        size_t overlapped = 0;
+        ggml_log_callback previous;
+        void * previous_data;
+    };
+    auto run = [&](bool overlap) {
+        set_env_var("GGML_HEXAGON_EXPERT_OVERLAP", overlap ? "1" : "0");
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 64;
+        cp.n_batch = cp.n_ubatch = 1;
+        cp.n_threads = cp.n_threads_batch = 4;
+        cp.moe_cache_size = 1728ULL * 1024 * 1024;
+        cp.moe_cache_cpu_share = 0;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+        const llama_token token = llama_vocab_bos(llama_model_get_vocab(model.get()));
+        GGML_ASSERT(token >= 0);
+        const auto cold = get_logits(model.get(), ctx.get(), {token});
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        const auto warm = get_logits(model.get(), ctx.get(), {token});
+
+        observations observed;
+        llama_log_get(&observed.previous, &observed.previous_data);
+        llama_log_set([](ggml_log_level level, const char * message, void * data) {
+            auto & observed = *static_cast<observations *>(data);
+            double route_ms = 0, upload_ms = 0;
+            size_t parallel = 0;
+            std::sscanf(message, "llama_moe_cache: ubatch <= 8: hits = %zu, misses = %zu", &observed.hits, &observed.misses);
+            std::sscanf(message, "llama_moe_cache: ubatch <= 8: route wait and read %lf ms, expert upload %lf ms, %zu parallel uploads, %zu overlapped",
+                        &route_ms, &upload_ms, &parallel, &observed.overlapped);
+            observed.previous(level, message, observed.previous_data);
+        }, &observed);
+        ctx.reset();
+        llama_log_set(observed.previous, observed.previous_data);
+        GGML_ASSERT(observed.misses > 1 && observed.hits == observed.misses);
+        GGML_ASSERT((observed.overlapped > 0) == overlap);
+        GGML_ASSERT(!cold.empty() && std::all_of(cold.begin(), cold.end(), [](float x) { return std::isfinite(x); }));
+        GGML_ASSERT(cold == warm);
+        return cold;
+    };
+    const auto serial = run(false);
+    GGML_ASSERT(run(true) == serial);
+    printf("Hexagon MoE shared-expert overlap: PASS\n");
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -3593,6 +3667,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
+    }
+    if (argc == 4 && strcmp(argv[1], "--hexagon-moe-overlap") == 0) {
+        return test_hexagon_moe_overlap(argv[2], argv[3]);
     }
     std::random_device rd;
 

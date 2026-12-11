@@ -342,10 +342,10 @@ static std::vector<int> parse_int_range(const std::string & s, bool allow_negati
         char op    = match[3].matched ? match[3].str()[0] : '+';
         int  step  = match[4].matched ? std::stoi(match[4]) : 1;
 
-        for (int i = first; i <= last;) {
-            result.push_back(i);
+        for (int64_t i = first; i <= last;) {
+            result.push_back(static_cast<int>(i));
 
-            int prev_i = i;
+            const int64_t prev_i = i;
 
             if (op == '+') {
                 i += step;
@@ -2256,7 +2256,9 @@ struct sql_printer : public printer {
         std::vector<std::string> fields = test::get_fields();
         fprintf(fout, "CREATE TABLE IF NOT EXISTS llama_bench (\n");
         for (size_t i = 0; i < fields.size(); i++) {
-            fprintf(fout, "  %s %s%s\n", fields.at(i).c_str(), get_sql_field_type(fields.at(i)).c_str(),
+            const auto & field = fields.at(i);
+            fprintf(fout, "  %s %s%s%s\n", field.c_str(), get_sql_field_type(field).c_str(),
+                    field == "moe_cache_mib" ? " NOT NULL DEFAULT 0" : "",
                     i < fields.size() - 1 ? "," : "");
         }
         fprintf(fout, ");\n");
@@ -2265,9 +2267,15 @@ struct sql_printer : public printer {
     }
 
     void print_test(const test & t) override {
-        fprintf(fout, "INSERT INTO llama_bench (%s) ", join(test::get_fields(), ", ").c_str());
-        fprintf(fout, "VALUES (");
-        std::vector<std::string> values = t.get_values();
+        auto fields = test::get_fields();
+        auto values = t.get_values();
+        if (t.moe_cache_mib == 0) {
+            // Keep default runs appendable to databases created before this column was added.
+            const auto cache = std::find(fields.begin(), fields.end(), "moe_cache_mib");
+            values.erase(values.begin() + (cache - fields.begin()));
+            fields.erase(cache);
+        }
+        fprintf(fout, "INSERT INTO llama_bench (%s) VALUES (", join(fields, ", ").c_str());
         for (size_t i = 0; i < values.size(); i++) {
             fprintf(fout, "'%s'%s", values.at(i).c_str(), i < values.size() - 1 ? ", " : "");
         }
