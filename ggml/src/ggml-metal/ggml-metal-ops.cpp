@@ -2855,6 +2855,7 @@ struct ggml_metal_sk_mix {
 
 static bool ggml_metal_op_mul_mat_sk_shape(const ggml_tensor * op);
 static int  ggml_metal_op_mul_mat_sk_nsplit(const ggml_tensor * op);
+static int  ggml_metal_sk_env(const char * name, int def);
 
 // the uses of a graph node, -1 if it is not in the graph
 static int32_t ggml_metal_op_tensor_use_count(const ggml_cgraph * gf, const ggml_tensor * t) {
@@ -2966,19 +2967,33 @@ static void ggml_metal_op_mul_mat_skh_encode(ggml_metal_op_t ctx, int idx, ggml_
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * sc   = tail ? ctx->node(idx + 1) : nullptr;
 
-    const int ne01 = (int) src0->ne[1];
-    const int ne11 = (int) op->src[1]->ne[1];
-    const int ns   = ggml_metal_op_mul_mat_sk_nsplit(op);
-    const int nf   = (ne11 + 15)/16;
+    const int ne01  = (int) src0->ne[1];
+    const int ne11  = (int) op->src[1]->ne[1];
+    const int ns    = ggml_metal_op_mul_mat_sk_nsplit(op);
+    const int nf    = (ne11 + 15)/16;
+    const int tiles = (ne01 + 31)/32;
+
+    // the tokens over threadgroups of at most GGML_METAL_SK_MIX_TG_F fragments of 16 (default 2; 4 keeps them in one): a
+    // threadgroup of more runs every fragment's matmuls and epilogue in turn, and its K slices' last threadgroup adds them
+    // up in two rounds past 32 tokens; the weights are read again from the cache. M5 Ultra, Qwen4-35B-A3B Q8_0, the merged
+    // mixer (norm + down + tail) a call at 40/48/64 tokens: 35.6/36.4/39.9 us -> 31.9/32.7/34.4 with these groups, 30.9/
+    // 31.5/33.3 with the tail's too (groups of 1 fragment: 30.1/31.0/35.2)
+    static const int tg_f = ggml_metal_sk_env("GGML_METAL_SK_MIX_TG_F", 2);
+    int nfk = nf; // fragments a threadgroup
+    int ntg = 1;  // token groups (grid z), each with its own counts
+    if (tg_f >= 1 && tg_f < nf && tiles*((nf + tg_f - 1)/tg_f) <= GGML_METAL_SK_CNT_PER_SLOT) {
+        nfk = tg_f;
+        ntg = (nf + tg_f - 1)/tg_f;
+    }
 
     // simdgroups split fragments x K parts (see mul_mm_skh_fs) from GGML_METAL_SK_FS_MINF fragments (default 4, 0 never):
-    // 64-token steps -0.7%, 48 tokens +0.4% (M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench)
+    // 64-token steps -0.7%, 48 tokens +0.4% (M5 Ultra, Qwen4-35B-A3B Q8_0, llama-bench); one token group only
     static const int fs_minf = getenv("GGML_METAL_SK_FS_MINF") ? atoi(getenv("GGML_METAL_SK_FS_MINF")) : 4;
-    const bool fs = fs_minf > 0 && nf >= fs_minf;
+    const bool fs = fs_minf > 0 && nfk >= fs_minf && ntg == 1;
 
     char base[128];
     char name[160];
-    snprintf(base, sizeof(base), "kernel_mul_mm_skh_%s_f%d", ggml_type_name(src0->type), nf);
+    snprintf(base, sizeof(base), "kernel_mul_mm_skh_%s_f%d", ggml_type_name(src0->type), nfk);
     snprintf(name, sizeof(name), "%s_ns%d_epi%d_fs%d", base, ns, tail ? 1 : 0, fs ? 1 : 0);
 
     ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
@@ -3030,7 +3045,7 @@ static void ggml_metal_op_mul_mat_skh_encode(ggml_metal_op_t ctx, int idx, ggml_
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, (size_t) 8*16*32*sizeof(float) + 16, 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 31)/32, ns, 1, 32, 8, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, tiles, ns, ntg, 32, 8, 1);
 }
 
 // the tail of the skinny mixer path at the SCALE node idx (HC_MIX: idx + 2 the up projection, idx + 3 DSV4_HC_PRE)
@@ -3045,6 +3060,14 @@ static void ggml_metal_op_hc_pre_mm_skh_encode(ggml_metal_op_t ctx, int idx, con
     const ggml_tensor * x   = pre->src[0];
 
     const int nt = (int) sc->ne[1];
+
+    // the tokens over threadgroups of at most GGML_METAL_SK_MIX_TAIL_F fragments of 16 (default 2; 4 keeps them in one):
+    // 3-4 fragments make every simdgroup run twice the K groups, each group's weights decoded once a fragment. M5 Ultra,
+    // Qwen4-35B-A3B Q8_0, the merged mixer a call at 40/48/64 tokens with the down's groups: 31.9/32.7/34.4 -> 30.9/31.5/33.3 us
+    static const int tail_f = ggml_metal_sk_env("GGML_METAL_SK_MIX_TAIL_F", 2);
+    const int nf  = (nt + 15)/16;
+    const int nfk = tail_f >= 1 && tail_f < nf ? tail_f : nf; // fragments a threadgroup
+    const int ntg = (nf + nfk - 1)/nfk;                       // token groups (grid y)
 
     ggml_metal_kargs_hc_pre_mm args = {
         /*.n_embd  =*/ (int32_t) pre->ne[0],
@@ -3066,7 +3089,7 @@ static void ggml_metal_op_hc_pre_mm_skh_encode(ggml_metal_op_t ctx, int idx, con
 
     char base[128];
     char name[160];
-    snprintf(base, sizeof(base), "kernel_hc_pre_mm_skh_%s_f%d", ggml_type_name(w->type), (nt + 15)/16);
+    snprintf(base, sizeof(base), "kernel_hc_pre_mm_skh_%s_f%d", ggml_type_name(w->type), nfk);
     snprintf(name, sizeof(name), "%s_xh%d", base, bid_xh ? 1 : 0);
 
     ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
@@ -3091,7 +3114,7 @@ static void ggml_metal_op_hc_pre_mm_skh_encode(ggml_metal_op_t ctx, int idx, con
     // the parts of the 8 simdgroups (fragments x K parts), 16 tokens x 32 rows each
     ggml_metal_encoder_set_threadgroup_memory_size(enc, 8*16*32*sizeof(float), 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/8, 1, 1, 32, 8, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, pre->ne[0]/8, ntg, 1, 32, 8, 1);
 }
 
 static int ggml_metal_op_hc_post_norm(ggml_metal_op_t ctx, int idx, int n_fuse) {
