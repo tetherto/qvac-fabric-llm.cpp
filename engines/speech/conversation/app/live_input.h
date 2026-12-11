@@ -9,6 +9,11 @@
 
 namespace qvac::conversation::app {
 
+struct CaptureTiming {
+    AudioClock::time_point speech_end;
+    AudioClock::time_point endpoint;
+};
+
 // Bridges capture-thread deltas to finalized transcripts on the turn-owning thread.
 class LiveInputTranscription {
 public:
@@ -18,11 +23,15 @@ public:
     bool observe(const CaptureUpdate &);
     // Call after capture has closed and its observer has stopped.
     void discard_unfinished();
-    std::string take(int turn);
+    std::string take(int turn, CaptureTiming * timing = nullptr);
     std::future<std::string> transcribe_reference(Audio audio) { return recognition_.transcribe_reference(std::move(audio)); }
 private:
     std::mutex mutex_;
-    std::map<int, std::future<std::string>> pending_;
+    struct PendingTranscript {
+        std::future<std::string> transcript;
+        CaptureTiming timing;
+    };
+    std::map<int, PendingTranscript> pending_;
     int next_turn_ = 1;
     bool started_ = false;
     bool rejected_ = false;

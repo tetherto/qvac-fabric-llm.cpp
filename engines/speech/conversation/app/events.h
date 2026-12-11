@@ -13,6 +13,18 @@ namespace qvac::conversation::app {
 
 std::string json_string(const std::string & value);
 
+struct TurnTiming {
+    AudioClock::time_point speech_end;
+    AudioClock::time_point endpoint;
+    AudioClock::time_point asr_ready;
+    AudioClock::time_point reply_started;
+    AudioClock::time_point first_text;
+    AudioClock::time_point first_pcm;
+    AudioClock::time_point interruption_onset;
+    AudioClock::time_point playback_stopped;
+    PlaybackTiming playback;
+};
+
 class EventWriter {
 public:
     EventWriter(bool enabled, std::ostream & output, bool asynchronous = false);
@@ -29,6 +41,7 @@ public:
     void devices(const AudioDevices & devices);
     void turn_end(int turn, std::int64_t milliseconds, std::size_t history_messages,
                   const TurnResult & result);
+    void turn_timing(int turn, const TurnTiming & timing);
 
 private:
     class Dispatch;

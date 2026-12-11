@@ -11,6 +11,7 @@ struct LiveRecognitionOptions {
     std::size_t snapshot_interval_samples = input_sample_rate;
     // Native previews are provisional; a final batch pass preserves offline accuracy.
     bool finalize_with_batch = true;
+    bool skip_batch_when_stable = false;
 };
 
 // Capture only enqueues PCM. One worker owns the recognizer and its streams.

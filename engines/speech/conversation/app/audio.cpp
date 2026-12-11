@@ -17,6 +17,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -80,7 +81,12 @@ public:
     }
     bool empty() { std::lock_guard<std::mutex> lock(mutex_); return size_ == 0; }
     void clear() { std::lock_guard<std::mutex> lock(mutex_); read_ = size_ = 0; }
-    void reset_playback() { clear(); consumed_frames_.store(0); }
+    void reset_playback() {
+        clear();
+        consumed_frames_.store(0);
+        std::lock_guard<std::mutex> lock(reference_mutex_);
+        first_submitted_ = last_submitted_ = {};
+    }
     void report_consumed(std::size_t count) {
         if (!muted()) consumed_frames_.fetch_add(count);
     }
@@ -93,9 +99,14 @@ public:
     void report_reference(const float * samples, std::size_t count) noexcept {
         std::lock_guard<std::mutex> lock(reference_mutex_);
         if (reference_) {
+            mark_submission(samples, count);
             try { reference_(samples, count, sample_rate_); }
             catch (...) { reference_failed_.store(true); }
         }
+    }
+    PlaybackTiming playback_timing(std::chrono::milliseconds buffer_delay) {
+        std::lock_guard<std::mutex> lock(reference_mutex_);
+        return {first_submitted_, last_submitted_, buffer_delay};
     }
     bool reference_failed() const noexcept { return reference_failed_.load(); }
     void set_mute_flags(const std::atomic<bool> * stop, const std::atomic<bool> * interrupted) {
@@ -112,8 +123,23 @@ private:
     std::atomic<bool> reference_failed_{false};
     std::atomic<std::uint64_t> consumed_frames_{0};
     int sample_rate_ = 0;
+    AudioClock::time_point first_submitted_;
+    AudioClock::time_point last_submitted_;
     const std::atomic<bool> * stop_ = nullptr;
     const std::atomic<bool> * interrupted_ = nullptr;
+
+    void mark_submission(const float * samples, std::size_t count) {
+        const auto first = std::find_if(samples, samples + count, [](float sample) { return sample != 0.0f; });
+        if (first == samples + count) return;
+        const auto last = std::find_if(std::make_reverse_iterator(samples + count), std::make_reverse_iterator(first),
+            [](float sample) { return sample != 0.0f; });
+        const auto now = AudioClock::now();
+        using Seconds = std::chrono::duration<double>;
+        if (first_submitted_ == AudioClock::time_point{}) {
+            first_submitted_ = now + std::chrono::duration_cast<AudioClock::duration>(Seconds(double(first - samples) / sample_rate_));
+        }
+        last_submitted_ = now + std::chrono::duration_cast<AudioClock::duration>(Seconds(double(last.base() - samples) / sample_rate_));
+    }
 };
 
 struct CaptureState {
@@ -356,7 +382,7 @@ public:
         processor_.set_responding(value);
     }
 
-    void set_interrupt_handler(std::function<void()> handler) {
+    void set_interrupt_handler(std::function<void(AudioClock::time_point)> handler) {
         std::lock_guard<std::mutex> lock(interrupt_mutex_);
         on_interrupt_ = std::move(handler);
     }
@@ -383,7 +409,8 @@ private:
     std::condition_variable condition_;
     std::deque<std::vector<float>> turns_;
     std::optional<CaptureUpdate> endpoint_update_;
-    std::function<void()> on_ready_, on_limit_, on_interrupt_;
+    std::function<void()> on_ready_, on_limit_;
+    std::function<void(AudioClock::time_point)> on_interrupt_;
     std::function<void(float)> on_level_;
     std::function<void(const std::string &)> on_notice_;
     CaptureObserver on_capture_;
@@ -436,7 +463,7 @@ private:
         if (update.discarded && on_limit_) on_limit_();
         if (update.interrupted) {
             std::lock_guard<std::mutex> lock(interrupt_mutex_);
-            if (on_interrupt_) on_interrupt_();
+            if (on_interrupt_) on_interrupt_(update.interruption_onset);
         }
         bool dropped = false;
         if (update.completed && !update.samples.empty()) {
@@ -505,7 +532,9 @@ std::optional<std::vector<float>> PersistentAudioInput::wait_turn_for(std::chron
 }
 bool PersistentAudioInput::request_endpoint(bool guard_until_pause) { return impl_->request_endpoint(guard_until_pause); }
 void PersistentAudioInput::set_responding(bool value) { impl_->set_responding(value); }
-void PersistentAudioInput::set_interrupt_handler(std::function<void()> handler) { impl_->set_interrupt_handler(std::move(handler)); }
+void PersistentAudioInput::set_interrupt_handler(std::function<void(AudioClock::time_point)> handler) {
+    impl_->set_interrupt_handler(std::move(handler));
+}
 void PersistentAudioInput::record_playback(const float * pcm, std::size_t count, int rate) { impl_->record_playback(pcm, count, rate); }
 float PersistentAudioInput::effective_threshold() const { return impl_->effective_threshold(); }
 
@@ -665,6 +694,10 @@ public:
         }
         interrupted_.store(false);
     }
+    PlaybackTiming playback_timing() {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+        return ring_ ? ring_->playback_timing(playback_delay_) : PlaybackTiming{};
+    }
     void mark_speech_boundary(std::size_t text_end, bool finished) {
         std::lock_guard<std::mutex> lock(device_mutex_);
         if (!play_ || interrupted_.load() || stop_.load()) return;
@@ -780,6 +813,7 @@ void AudioOutput::reset_interrupt() { impl_->reset_interrupt(); }
 void AudioOutput::set_playback_reference(std::function<void(const float *, std::size_t, int)> callback) {
     impl_->set_playback_reference(std::move(callback));
 }
+PlaybackTiming AudioOutput::playback_timing() { return impl_->playback_timing(); }
 void AudioOutput::mark_speech_boundary(std::size_t text_end, bool finished) {
     impl_->mark_speech_boundary(text_end, finished);
 }

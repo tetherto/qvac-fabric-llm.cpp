@@ -83,6 +83,7 @@ void test_native_revisions_replace_partial_text() {
 struct AuthoritativeRecognizer final : Recognizer {
     bool stream_alive = false;
     int batch_calls = 0;
+    std::string stream_final = "a provisional draft";
     struct Stream final : RecognitionStream {
         AuthoritativeRecognizer & owner;
         TranscriptCallback callback;
@@ -90,7 +91,10 @@ struct AuthoritativeRecognizer final : Recognizer {
             : owner(owner), callback(std::move(callback)) { owner.stream_alive = true; }
         ~Stream() { owner.stream_alive = false; }
         void push(const Audio &, Cancellation &) override { callback("a provisional draft"); }
-        std::string finish(Cancellation &) override { return "a provisional draft"; }
+        std::string finish(Cancellation &) override {
+            callback(owner.stream_final);
+            return owner.stream_final;
+        }
     };
     std::unique_ptr<RecognitionStream> start_stream(const TranscriptCallback & callback) override {
         return std::make_unique<Stream>(*this, callback);
@@ -116,6 +120,29 @@ void test_native_final_pass_corrects_the_provisional_hypothesis() {
             "The authoritative final transcript was not returned exactly once");
     require(partials == std::vector<std::string>{"a provisional draft", "the corrected final"},
             "The final correction was not published before resolving the completed transcript");
+}
+
+void test_fast_final_uses_stable_native_text() {
+    AuthoritativeRecognizer recognizer;
+    Cancellation session;
+    LiveRecognitionOptions options;
+    options.skip_batch_when_stable = true;
+    LiveRecognition live(recognizer, session, {}, options);
+    const std::vector<float> samples(chunk_samples * 2, 0.1f);
+    live.start(1);
+    live.push(1, samples.data(), samples.size());
+    require(live.finish(1).get() == "a provisional draft" && recognizer.batch_calls == 0,
+            "Stable native ASR text should skip batch inference");
+    recognizer.stream_final = "a revised final";
+    live.start(2);
+    live.push(2, samples.data(), samples.size());
+    require(live.finish(2).get() == "the corrected final" && recognizer.batch_calls == 1,
+            "Native ASR revisions should use batch inference");
+    recognizer.stream_final.clear();
+    live.start(3);
+    live.push(3, samples.data(), samples.size());
+    require(live.finish(3).get() == "the corrected final" && recognizer.batch_calls == 2,
+            "An empty native result should use batch inference");
 }
 
 struct BlockedRecognizer : Recognizer {
@@ -451,6 +478,7 @@ int main() {
         test_repeated_pending_discards_preserve_only_the_active_clear();
         test_native_revisions_replace_partial_text();
         test_native_final_pass_corrects_the_provisional_hypothesis();
+        test_fast_final_uses_stable_native_text();
         test_discard_suppresses_stale_reused_turn();
         test_discard_clear_follows_inflight_callback();
         test_queued_pcm_is_bounded_without_blocking_capture();

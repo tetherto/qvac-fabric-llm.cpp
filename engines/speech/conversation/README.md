@@ -435,6 +435,49 @@ The JSON event interface reports microphone activity during responses and
 identifies interrupted turns. Configure interruption with `--no-interruption`
 and calibration with `--fixed-vad-threshold` and `--vad-threshold`.
 
+### Compare interruption and response timing
+
+Use the same models, devices and prompts for each run. Start with the default
+settings and `--events-json`. Repeat with `--playback-barge-in-ms 400`. Ask
+for a long reply, say a brief “uh-huh” during playback, then try “actually,
+switch to the second topic” during another reply. The experimental gate
+requires additional voiced audio after playback begins and allows pauses
+shorter than 120 ms within the candidate. The original speech gate still
+applies before playback. Check short commands such as “stop” too. The gate
+uses acoustic duration and can ignore a short intentional interruption.
+`--playback-barge-in-ms 0` selects the default behavior.
+
+To compare response latency separately, repeat with `--asr-fast-final` and
+compare `endpoint_to_asr_ready_ms` and the final transcript. It skips the
+batch pass if the native streaming final matches its last nonempty hypothesis.
+The batch pass still handles revised or empty native results and batch-only
+recognizers. Include short commands, exact names, and several input languages
+when comparing transcript quality. See [the event fields](app/events.md#events).
+
+For a paired ASR benchmark, set `CONVERSATION_TEST_ASR` to your streaming
+model and run `test-conversation-live-recognition-models --benchmark first.wav
+second.wav ...`. Set `CONVERSATION_TEST_ASR_LANGUAGE_GATE_MS` to the same
+value as in the conversation CLI (3000 for the standard live profile).
+The runner streams each WAV at real-time speed in both modes, alternates the
+mode order, and reports endpoint latency, whether batch inference ran, and
+whether the final transcripts matched. Use the same audio, including the
+same trailing pause, for comparable results.
+
+To replay the same overlap through both gates, build the conversation tests
+and run the capture test executable in replay mode:
+
+```sh
+test-conversation-duplex-capture --replay mic.wav playback.wav silero.bin
+```
+
+Use two equal-duration WAVs with a common start. The microphone track should
+contain the sound the mic actually received. The playback track is the clean
+assistant output, including any leading or trailing silence. Use one overlap
+scenario per clip. The command reports the first interrupt on the WAV timeline,
+or that the assistant continued. Omit the Silero path to compare with energy
+detection only. Replay uses a fixed input threshold and the software echo
+reference path. Use a live mic and speakers to check the device and room.
+
 ## TTS choices and voice controls
 
 | Engine | Required files | Voice and control settings |

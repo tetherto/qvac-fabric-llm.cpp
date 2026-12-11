@@ -40,6 +40,7 @@ to 128 bytes and may be fragmented across pipe writes. CRLF is accepted.
 | `assistant_progress` | `turn`, `spoken_chars`, `speaking_chars` | Playback progress as cumulative UTF-8 **byte** offsets into the joined assistant text. Text before `spoken_chars` belongs to completed playback segments; text between the two offsets belongs to the currently playing segment. Remaining text is generated but unplayed. |
 | `assistant_heard` | `turn`, `spoken_chars`, `speaking_chars` | Optional later ASR-confirmed prefix for an interrupted/failed reply. Both offsets are equal; update only the matching finished assistant row, monotonically, without reopening playback. |
 | `turn_end` | `turn`, `duration_ms`, `history_messages`, `cancelled`, `interrupted`, `output_limited` | Completion statistics for one turn; speech interruption cancels that response without stopping the session. |
+| `turn_timing` | `turn` and available millisecond fields below | Timing estimates for a turn in duplex microphone mode, emitted before `turn_end`. |
 | `notice` | `message`, optional `actionable` | Recoverable notice. Discarded oversized input and recoverable speech synthesis failures set `actionable: true` for display. |
 | `devices` | `capture`, `playback` | Device enumeration result; each entry has `index`, `name`, and `isDefault`. |
 | `help` | `text`, `turn` | Human-readable usage text encoded as JSON. |
@@ -54,6 +55,23 @@ These do not imply process exit or user cancellation. A later `assistant_heard`
 can refine that turn after the next microphone transcript is finalized. Normal
 completed replies reject late refinement. Private reasoning never creates text
 events; `assistant_text` remains the single public answer.
+
+`turn_timing` can contain the following fields. Stages without a measurement
+are omitted.
+
+- `speech_end_to_endpoint_ms` and `speech_end_to_asr_ready_ms` start at the
+  last frame classified as speech. `endpoint_to_asr_ready_ms` measures the
+  wait from capture completion to a final transcript.
+- `asr_ready_to_reply_start_ms`, `reply_start_to_first_text_ms` and
+  `reply_start_to_first_pcm_ms` cover host planning, first emitted reply text,
+  and the first synthesized PCM callback.
+- `speech_end_to_estimated_playback_ms` uses the first nonzero PCM submitted
+  to the device and its estimated buffer delay.
+- `interruption_to_last_submission_ms` and `interruption_to_stop_ms` start
+  at the first confirmed speech frame of the barge-in candidate. They end at
+  the last submitted nonzero PCM and the return of the playback stop call,
+  respectively. Neither measures the last audible sound in the room.
+
 `listening` is emitted after model warmup and microphone priming. The microphone
 stays open across turns and replies by default; actual levels continue during
 transcription, thinking, and playback. `microphone_active` is authoritative, so

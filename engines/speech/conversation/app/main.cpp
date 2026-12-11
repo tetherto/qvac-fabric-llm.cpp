@@ -37,6 +37,7 @@ LiveRecognitionOptions live_recognition_options(const Options & options) {
     LiveRecognitionOptions live;
     live.maximum_samples = static_cast<std::size_t>(options.capture.maximum_utterance_ms) *
         capture_sample_rate / milliseconds_per_second;
+    live.skip_batch_when_stable = options.asr_fast_final;
     return live;
 }
 
@@ -74,6 +75,7 @@ struct TurnActivity {
     explicit TurnActivity(const Cancellation & session) : cancellation(&session) {}
     Cancellation cancellation;
     std::mutex events_mutex;
+    TurnTiming timing;
 };
 
 class MicrophoneEventLifetime {
@@ -130,6 +132,7 @@ TurnCallbacks callbacks_for(AudioOutput & output, const std::atomic<bool> & stop
         std::lock_guard<std::mutex> lock(activity->events_mutex);
         if (activity->cancellation.cancelled()) return;
         events.state("answering", {}, turn);
+        if (activity->timing.first_text == AudioClock::time_point{}) activity->timing.first_text = AudioClock::now();
         events.text("assistant_text", text, turn);
         if (!events.enabled()) terminal_display().write(escape_terminal_text(text) + ' ');
     };
@@ -137,7 +140,10 @@ TurnCallbacks callbacks_for(AudioOutput & output, const std::atomic<bool> & stop
         {
             std::lock_guard<std::mutex> lock(activity->events_mutex);
             if (stop.load() || activity->cancellation.cancelled()) return false;
-            if (count) events.state("speaking", {}, turn);
+            if (count) {
+                if (activity->timing.first_pcm == AudioClock::time_point{}) activity->timing.first_pcm = AudioClock::now();
+                events.state("speaking", {}, turn);
+            }
         }
         output.write(samples, count, rate);
         return !stop.load() && !activity->cancellation.cancelled();
@@ -252,10 +258,13 @@ void report_unrecognized(EventWriter & events) {
 void install_interruption(PersistentAudioInput & input, AudioOutput & output,
                            EventWriter & events, int turn,
                            const std::shared_ptr<TurnActivity> & activity) {
-    input.set_interrupt_handler([&output, &events, turn, activity] {
+    input.set_interrupt_handler([&output, &events, turn, activity](AudioClock::time_point onset) {
         activity->cancellation.interrupt();
         output.interrupt();
+        const auto stopped = AudioClock::now();
         std::lock_guard<std::mutex> lock(activity->events_mutex);
+        activity->timing.interruption_onset = onset;
+        activity->timing.playback_stopped = stopped;
         constexpr auto message = "Response interrupted. Listening to your new turn.";
         events.notice(message);
         report_state(events, "listening", message, turn);
@@ -475,12 +484,17 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, int pla
         if (listening.samples.empty()) break;
         const auto start = std::chrono::steady_clock::now();
         events.state("transcribing", {}, turn);
-        const auto transcript = transcription.take(turn);
+        CaptureTiming capture_timing;
+        const auto transcript = transcription.take(turn, &capture_timing);
+        activity->timing.speech_end = capture_timing.speech_end;
+        activity->timing.endpoint = capture_timing.endpoint;
+        activity->timing.asr_ready = AudioClock::now();
         if (options.playback_feedback == "word") refine_playback_feedback(playback_feedback, pipeline, transcription, session, events);
         const auto decision = interjections.plan(pipeline, listening, transcript, session, events, turn);
         const bool will_reply = decision.kind != ListeningReplyKind::listen;
         if (will_reply && options.interruption) install_interruption(input, output, events, turn, activity);
         auto callbacks = callbacks_for(output, controls.stop(), events, turn, activity, &input, will_reply);
+        activity->timing.reply_started = AudioClock::now();
         auto result = execute_listening_reply(pipeline, decision, transcript, activity->cancellation, callbacks);
         output.drain();
         input.set_responding(false);
@@ -489,6 +503,8 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, int pla
         if (options.playback_feedback == "word") playback_feedback.remember(output.take_played_speech(), result, turn);
         if (result.transcript.empty()) publish_partial(turn, {});
         if (result.transcript.empty() && !result.cancelled) report_unrecognized(events);
+        activity->timing.playback = output.playback_timing();
+        events.turn_timing(turn, activity->timing);
         const auto elapsed = std::chrono::steady_clock::now() - start;
         report_turn(events, turn, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), pipeline, result);
         if (result.cancelled && !result.interrupted) break;

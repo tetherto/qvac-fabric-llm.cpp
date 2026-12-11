@@ -20,6 +20,7 @@ struct Options {
     bool events_json = false, control_stdin = false;
     bool interruption = true;
     bool assistant_interruption = false;
+    bool asr_fast_final = false;
 };
 Options parse_options(int argc, const char * const * argv);
 std::string usage();
