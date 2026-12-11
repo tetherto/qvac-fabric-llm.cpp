@@ -46,6 +46,12 @@ void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--asr-backend", o.recognizer.backend);
     add_string(setters, "--vad-model", o.recognizer.vad_model_path);
     add_string(setters, "--speech-vad-model", o.speech_vad_model);
+    add_string(setters, "--amphionlive-yield-model", o.amphionlive.yield_path);
+    add_string(setters, "--amphionlive-encoder-model", o.amphionlive.encoder_path);
+    add_string(setters, "--amphionlive-backend", o.amphionlive.backend);
+    setters["--amphionlive-yield-threshold"] = [&o](const std::string & value) {
+        o.amphionlive.threshold = real(value, 0.000001f, 0.999999f);
+    };
     setters["--asr-min-rms"] = [&o](const std::string & v) { o.recognizer.minimum_rms = real(v, 0, 1); };
     add_string(setters, "--language", o.recognizer.language);
     add_string(setters, "--llm-model", o.language_model.model_path);
@@ -70,9 +76,11 @@ void add_model_options(Setters & setters, Options & o) {
     add_string(setters, "--audio8-codec-encoder", o.synthesizer.audio8_codec_encoder_path);
     setters["--backends-dir"] = [&o](const std::string & v) {
         o.recognizer.backends_dir = o.language_model.backends_dir = o.synthesizer.backends_dir = v;
+        o.amphionlive.backends_dir = v;
     };
     setters["--threads"] = [&o](const std::string & v) {
         o.recognizer.threads = o.language_model.threads = o.synthesizer.threads = integer(v, 1, 1024);
+        o.amphionlive.threads = o.recognizer.threads;
     };
     add_integer(setters, "--llm-gpu-layers", o.language_model.gpu_layers, -1, 1000);
     add_integer(setters, "--asr-gpu-layers", o.recognizer.gpu_layers, 0, 1000);
@@ -148,6 +156,12 @@ void validate_synthesis_options(const SynthesizerConfig & config) {
 }
 void validate_options(const Options & o) {
     if (o.help || o.list_devices) return;
+    if (o.amphionlive.encoder_path.empty() != o.amphionlive.yield_path.empty()) {
+        throw std::invalid_argument("AmphionLive requires both --amphionlive-yield-model and --amphionlive-encoder-model");
+    }
+    if (!o.amphionlive.yield_path.empty() && (!o.interruption || !o.play || !o.text.empty() || !o.input_wav.empty())) {
+        throw std::invalid_argument("AmphionLive barge-in requires duplex microphone input and playback");
+    }
     if (!o.input_wav.empty() && !o.text.empty()) throw std::invalid_argument("Choose either --input-wav or --text");
     if (o.language_model.model_path.empty()) throw std::invalid_argument("--llm-model must name a decoder-only GGUF");
     if (o.recognizer.model_path.empty() && o.text.empty()) throw std::invalid_argument("--asr-model is required for audio input");
@@ -295,6 +309,10 @@ Conversation and limits:
   --speech-vad-threshold N        Speech probability threshold (default: 0.6)
   --interruption-speech-ms N      Confirmed speech before interruption (default: 200)
   --playback-barge-in-ms N        Extra speech confirmation during playback (default: 0, legacy)
+  --amphionlive-yield-model FILE  Experimental AmphionLive 1.7B yield head GGUF
+  --amphionlive-encoder-model FILE  Fabric Nemotron 3.5 streaming encoder GGUF
+  --amphionlive-backend NAME      Barge-in ggml backend (default: cpu)
+  --amphionlive-yield-threshold P  Learned yield probability threshold (default: 0.005)
   --asr-fast-final                Skip the batch pass when native streaming ASR repeats its last hypothesis
   --speech-preroll-ms N           Retained input before neural speech onset (default: 1500)
   --vad-threshold X               Calibrated microphone threshold cap (default: 0.012; fixed with --fixed-vad-threshold)

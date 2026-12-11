@@ -20,6 +20,8 @@ constexpr double minimum_echo_correlation = 0.68;
 constexpr double maximum_echo_gain = 4.0;
 constexpr int retained_tail_ms = 200;
 constexpr int barge_in_pause_ms = 120;
+constexpr int learned_barge_in_pause_ms = 560;
+constexpr int learned_barge_in_minimum_ms = 60;
 constexpr int maximum_interjection_guard_ms = 10000;
 constexpr auto reference_expiration = std::chrono::milliseconds(500);
 
@@ -234,46 +236,60 @@ std::vector<float> DuplexCaptureProcessor::remove_echo(const float * samples, st
     return result;
 }
 
-bool DuplexCaptureProcessor::track_interruption(std::size_t count, bool completed, CaptureUpdate & update) {
+bool DuplexCaptureProcessor::track_interruption(const float * pcm, std::size_t count, bool completed, CaptureUpdate & update) {
     const auto interruption_samples = sample_count(options_.speech_probability
         ? options_.interruption_speech_ms : options_.minimum_speech_ms);
     if (detector_.voiced_last_frame()) {
         if (!interruption_speech_samples_) {
             voiced_onset_ = last_voiced_ - frame_duration(count);
-            overlap_candidate_ = options_.playback_barge_in_ms > 0 &&
+            overlap_candidate_ = (options_.playback_barge_in_ms > 0 || options_.playback_yield) &&
                 audible_playback_sequence_.load(std::memory_order_relaxed) != response_playback_sequence_;
         }
         interruption_speech_samples_ += count;
         interruption_quiet_samples_ = 0;
     } else if (overlap_candidate_) {
         interruption_quiet_samples_ += count;
-        if (completed || interruption_quiet_samples_ >= sample_count(barge_in_pause_ms)) {
-            // Brief overlap is an acoustic candidate. Discard it before opening an ASR turn.
-            reset_detector();
-            return false;
-        }
     } else {
         interruption_speech_samples_ = 0;
     }
+    const bool learned = options_.playback_yield && overlap_candidate_;
+    if (options_.playback_yield) update.playback_yield_score = options_.playback_yield(pcm, count, learned && responding_);
+    const bool model_yield = update.playback_yield_score.value_or(0.0f) >= options_.playback_yield_threshold &&
+        interruption_speech_samples_ >= sample_count(learned_barge_in_minimum_ms);
     const auto required = overlap_candidate_
         ? std::max(interruption_samples, sample_count(options_.playback_barge_in_ms)) : interruption_samples;
-    if (detector_.has_speech() && (interruption_speech_samples_ >= required || (!overlap_candidate_ && completed))) {
+    const bool duration_enabled = !learned || options_.playback_barge_in_ms > 0 || !responding_;
+    const bool duration_yield = detector_.has_speech() &&
+        ((duration_enabled && interruption_speech_samples_ >= required) || (!overlap_candidate_ && completed));
+    if (model_yield || duration_yield) {
         if (responding_) {
             update.interrupted = true;
             update.interruption_onset = voiced_onset_;
         }
         responding_ = false;
         overlap_candidate_ = false;
+    } else if (overlap_candidate_ &&
+               (completed || interruption_quiet_samples_ >= sample_count(learned ? learned_barge_in_pause_ms : barge_in_pause_ms))) {
+        // Give the asynchronous yield decision time to arrive before dropping the candidate.
+        reset_detector();
+        return false;
     }
     return true;
 }
 
 void DuplexCaptureProcessor::process_frame(const float * samples, std::size_t count, CaptureUpdate & update) {
     const auto cleaned = remove_echo(samples, count);
-    if (suppress_continuation(cleaned.data(), cleaned.size())) return;
+    if (suppress_continuation(cleaned.data(), cleaned.size())) {
+        if (options_.playback_yield) options_.playback_yield(cleaned.data(), count, false);
+        return;
+    }
     const bool completed = detector_.push(cleaned.data(), cleaned.size());
     if (detector_.voiced_last_frame()) last_voiced_ = AudioClock::now();
-    if ((responding_ || overlap_candidate_) && !track_interruption(count, completed, update)) return;
+    if (responding_ || overlap_candidate_) {
+        if (!track_interruption(cleaned.data(), count, completed, update)) return;
+    } else if (options_.playback_yield) {
+        options_.playback_yield(cleaned.data(), count, false);
+    }
     if (overlap_candidate_) return;
     if (!responding_ && detector_.has_speech()) append_live_audio(update);
     if (!completed) return;

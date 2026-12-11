@@ -1,5 +1,6 @@
 #pragma once
 #include "audio.h"
+#include "conversation/amphionlive_barge_in.h"
 #include "conversation/adapters.h"
 #include <string>
 
@@ -10,6 +11,7 @@ struct Options {
     SynthesizerConfig synthesizer;
     PipelineConfig pipeline;
     CaptureOptions capture;
+    AmphionLiveConfig amphionlive;
     std::string input_wav, output_wav, text;
     std::string reply_language = "speech";
     std::string playback_feedback = "segment";

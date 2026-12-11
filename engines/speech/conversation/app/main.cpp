@@ -516,6 +516,11 @@ void run_interactive_turns(const Options & options, Pipeline & pipeline, int pla
 
 void configure_speech_detection(Options & options, EventWriter & events) {
     if (!options.text.empty() || !options.input_wav.empty()) return;
+    if (!options.amphionlive.yield_path.empty()) {
+        report_state(events, "loading", "Loading AmphionLive barge-in models...");
+        options.capture.playback_yield = make_amphionlive_barge_in(options.amphionlive);
+        options.capture.playback_yield_threshold = options.amphionlive.threshold;
+    }
     if (options.speech_vad_model.empty()) {
         events.notice("Speech/noise classification is disabled. Set --speech-vad-model to a Silero GGML model to reduce noise-triggered interruptions.");
         if (!events.enabled()) std::cout << "Speech/noise classification disabled; microphone detection uses audio energy.\n";
