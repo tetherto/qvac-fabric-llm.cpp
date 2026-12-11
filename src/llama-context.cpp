@@ -941,7 +941,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens = n_tokens_reserve();
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1317,7 +1317,7 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = n_tokens_reserve();
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -3427,6 +3427,16 @@ void llama_context::output_reorder() {
 //
 // graph
 //
+
+uint32_t llama_context::n_tokens_reserve() const {
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    // a block drafter decodes at most one noise block of dflash_block_size tokens per sequence;
+    // context injections are reserved separately
+    if (model.arch == LLM_ARCH_DFLASH && cparams.ctx_other && model.hparams.dflash_block_size > 0) {
+        return std::min(n_tokens, cparams.n_seq_max * model.hparams.dflash_block_size);
+    }
+    return n_tokens;
+}
 
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res;

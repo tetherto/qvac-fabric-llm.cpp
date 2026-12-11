@@ -1099,6 +1099,30 @@ static bool check_seq_rm_probe(case_type kind, bool unified) {
     return ok;
 }
 
+static constexpr uint32_t N_WIDE_UBATCH = 64;
+
+static size_t draft_compute_bytes(uint32_t n_ubatch_draft) {
+    dflash2_pair pair;
+    if (!make_dflash2_pair(pair, case_type::batched_injection, 512, N_WIDE_UBATCH, n_ubatch_draft)) {
+        return 0;
+    }
+    size_t total = 0;
+    for (const auto & entry : pair.draft->memory_breakdown()) {
+        total += entry.second.compute;
+    }
+    return total;
+}
+
+// a block drafter decodes whole noise blocks only, so its reserved graph does not grow with the draft ubatch
+static bool check_draft_reserve_clamp() {
+    const size_t narrow = draft_compute_bytes(N_BLOCK);
+    const size_t wide   = draft_compute_bytes(N_WIDE_UBATCH);
+    const bool ok = narrow > 0 && wide == narrow;
+    printf("DFlash2 draft reserve: compute %zu bytes at ubatch %d, %zu at ubatch %u (%s)\n",
+            narrow, N_BLOCK, wide, N_WIDE_UBATCH, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool check_seq_rm_probes() {
     bool ok = true;
     for (const case_type kind : { case_type::batched_injection, case_type::full_attention_injection }) {
@@ -1301,6 +1325,10 @@ int main(int argc, char ** argv) {
     }
     if (!check_draft_kv_growth()) {
         fprintf(stderr, "FAIL: a DFlash2 draft re-planned its draft graph at the same size as its KV cache grew\n");
+        ++failures;
+    }
+    if (!check_draft_reserve_clamp()) {
+        fprintf(stderr, "FAIL: the DFlash2 draft reserve grows with the draft ubatch\n");
         ++failures;
     }
     if (!check_seq_rm_probes()) {
