@@ -6126,24 +6126,39 @@ static void ggml_compute_forward_get_rows_q(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+    auto rows = [&](int64_t ir0, int64_t ir1) {
+        for (int64_t i = ir0; i < ir1; ++i) {
+            const int64_t i12 = i/(ne11*ne10);
+            const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+            const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+            const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
+            GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
-    for (int64_t i = ir0; i < ir1; ++i) {
-        const int64_t i12 = i/(ne11*ne10);
-        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
-        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+            dequantize_row_q(
+                    (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
+                         (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
+        }
+    };
 
-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+    if (nth == 1) {
+        rows(0, nr);
+        return;
+    }
 
-        dequantize_row_q(
-                (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
-                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
+    // chunks of rows claimed from the threadpool's count, 8 a thread: a thread on a slower core takes fewer (an even split
+    // waited on the efficiency cores of an M5 Ultra, ~4x slower a row, in the prompt gathers of large rows)
+    const int64_t chunk  = std::max<int64_t>(1, nr/(8*nth));
+    const int64_t nchunk = (nr + chunk - 1)/chunk;
+
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+
+    ggml_barrier(params->threadpool);
+
+    for (int64_t c = ith; c < nchunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        rows(c*chunk, std::min(nr, (c + 1)*chunk));
     }
 }
 
