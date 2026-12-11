@@ -33,6 +33,15 @@
 // llama_context
 //
 
+// the largest ubatch per sequence that runs in a graph slot: speculative verify widths of every sequence at once, not
+// prompt batches
+static constexpr uint32_t GRAPH_SLOT_MAX_TOKENS_PER_SEQ = 16;
+
+uint32_t llama_graph_slots_from_env() {
+    const char * value = getenv("LLAMA_GRAPH_SLOTS");
+    return value ? (uint32_t) std::max(0, atoi(value)) : LLAMA_GRAPH_SLOTS_DEFAULT;
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -468,6 +477,8 @@ llama_context::llama_context(
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        n_graph_slots = llama_graph_slots_from_env();
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -934,6 +945,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+    graph_slots_clear();
 
     // made again, with the new parameters, at the next injection ubatch
     sched_drop_injection();
@@ -1173,6 +1185,8 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    graph_slots_warm_all();
 }
 
 void llama_context::synchronize() {
@@ -1303,6 +1317,7 @@ bool llama_context::memory_update(bool optimize) {
         }
         gf_res_prev_active = nullptr;
         gf_res_back_active = nullptr;
+        graph_slots_clear();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2117,16 +2132,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // a small decoder ubatch runs in the graph slot planned for its shape, or in a new or the least recently used one
+    int32_t slot     = -1;
+    bool    slot_hit = false;
+    const bool select_all = qsa_select_all(mctx);
+    if (graph_slot_eligible(ubatch, gtype, mctx)) {
+        slot = graph_slot_of(graph_slot_shape_of(ubatch, gtype, select_all));
+        if (slot >= 0) {
+            slot_hit = graph_slots[slot].built && graph_slots[slot].res->can_reuse(graph_params(nullptr, ubatch, mctx, gtype));
+        } else {
+            slot = graph_slot_victim();
+        }
+    }
+    graph_slot_activate(slot);
+
     ggml_backend_sched_set_prefetch_weights_active(sched.get(), cparams.prefetch_weights && ubatch.n_tokens >= 32);
 
-    auto * res = get_gf_res_prev();
+    auto * res = slot >= 0 ? graph_slots[slot].res.get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    const bool reuse = slot >= 0 ? slot_hit : !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+
+    if (reuse) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2137,6 +2168,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         n_reused++;
+    } else if (slot >= 0) {
+        graph_slots[slot].built = false;
+        if (!graph_slot_reserve(ubatch, gtype, select_all)) {
+            LLAMA_LOG_ERROR("%s: failed to plan the compute buffers of a graph slot\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+
+        gf = graph_build(res, gparams);
+        if (!gf) {
+            LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+
+        graph_slots[slot].built     = true;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -2157,7 +2210,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 return nullptr;
             }
 
-            const bool select_all = qsa_select_all(mctx);
             if (select_all != sched_qsa_select_all && !sched_plan_qsa(select_all)) {
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;
@@ -2192,6 +2244,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+    }
+
+    if (slot >= 0) {
+        graph_slots[slot].last_used = ++graph_slot_tick;
     }
 
     // set the input data for the input tensors
@@ -2836,6 +2892,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // a ubatch may leave a graph slot's scheduler active for its outputs: hand the main one back on any exit
+    struct graph_slot_restore {
+        llama_context & ctx;
+        ~graph_slot_restore() { ctx.graph_slot_activate(-1); }
+    } slot_restore { *this };
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -3114,7 +3176,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
-    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
+    const int64_t n_outputs_max = std::max<int64_t>({ n_outputs, n_seq_max(), n_outputs_warmed });
 
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();
@@ -3694,6 +3756,245 @@ bool llama_context::sched_plan_ragged(bool ragged) {
     return true;
 }
 
+static bool graph_slot_fits_widths(const llama_ubatch & ubatch, uint32_t capacity) {
+    if (ubatch.n_tokens <= GRAPH_SLOT_MAX_TOKENS_PER_SEQ) {
+        return true;
+    }
+    if (ubatch.n_tokens > GRAPH_SLOT_MAX_TOKENS_PER_SEQ * std::min(capacity, ubatch.n_seqs_unq)) {
+        return false;
+    }
+    if (ubatch.equal_seqs()) {
+        return ubatch.n_seq_tokens <= GRAPH_SLOT_MAX_TOKENS_PER_SEQ;
+    }
+
+    // A simple split can interleave sequences, and a shared token counts towards every owner.
+    uint32_t widths[LLAMA_MAX_SEQ] = {};
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+            if (++widths[ubatch.seq_id[i][s]] > GRAPH_SLOT_MAX_TOKENS_PER_SEQ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool graph_slot_arch_uses_dsv4_memory(const llama_model & model) {
+    return model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41 ||
+        (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0);
+}
+
+bool llama_context::graph_slot_eligible(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx) const {
+    const bool streams_fit = cparams.kv_unified || ubatch.n_seqs_unq == cparams.n_seq_max;
+
+    return n_graph_slots > 0 && !graph_reuse_disable && memory && mctx && gtype != LLM_GRAPH_TYPE_ENCODER &&
+        !cparams.pipeline_parallel && !cparams.training && cparams.cb_eval == nullptr && !moe_cache && !coreml_ffn &&
+        !sched_inj_front && sampling.samplers.empty() && !model.no_alloc() && !graph_slot_arch_uses_dsv4_memory(model) &&
+        streams_fit && graph_slot_fits_widths(ubatch, cparams.n_seq_max);
+}
+
+int32_t llama_context::graph_slot_of(const graph_slot_shape & shape) const {
+    for (size_t i = 0; i < graph_slots.size(); ++i) {
+        if (graph_slots[i].planned && graph_slots[i].shape == shape) {
+            return (int32_t) i;
+        }
+    }
+    return -1;
+}
+
+int32_t llama_context::graph_slot_victim() {
+    if (graph_slots.size() < n_graph_slots) {
+        return graph_slot_add();
+    }
+    size_t i_lru = 0;
+    for (size_t i = 1; i < graph_slots.size(); ++i) {
+        if (graph_slots[i].last_used < graph_slots[i_lru].last_used) {
+            i_lru = i;
+        }
+    }
+    return (int32_t) i_lru;
+}
+
+int32_t llama_context::graph_slot_add() {
+    graph_slot slot;
+    slot.sched = sched_create({
+        /*.max_nodes  =*/ sched_params_cur.max_nodes,
+        /*.parallel   =*/ false,
+        /*.op_offload =*/ cparams.op_offload,
+    });
+
+    // a slot plans its graphs inside the main scheduler's buffers, as the graphs it replaces did
+    ggml_backend_sched_t sched_owner = graph_slot_cur < 0 ? sched.get() : sched_main.get();
+    if (!ggml_backend_sched_share_compute_buffers(slot.sched.get(), sched_owner)) {
+        LLAMA_LOG_WARN("%s: the compute buffers cannot be shared, disabling graph slots\n", __func__);
+        n_graph_slots = 0;
+        return -1;
+    }
+
+    slot.res.reset(new llm_graph_result(sched_params_cur.max_nodes));
+    graph_slots.push_back(std::move(slot));
+    return (int32_t) graph_slots.size() - 1;
+}
+
+void llama_context::graph_slot_activate(int32_t i) {
+    if (i == graph_slot_cur) {
+        return;
+    }
+
+    // the active scheduler goes back to its owner, then the requested one becomes the active one
+    if (graph_slot_cur < 0) {
+        sched_main = std::move(sched);
+    } else {
+        graph_slots[graph_slot_cur].sched = std::move(sched);
+    }
+
+    if (i < 0) {
+        sched = std::move(sched_main);
+    } else {
+        sched = std::move(graph_slots[i].sched);
+    }
+
+    graph_slot_cur = i;
+}
+
+void llama_context::graph_slots_clear() {
+    graph_slot_activate(-1);
+    if (graph_slots.empty()) {
+        return;
+    }
+
+    // a slot graph may still be running on its buffers
+    synchronize();
+    graph_slots.clear();
+    graph_slot_tick = 0;
+}
+
+llama_context::graph_slot_shape llama_context::graph_slot_shape_of(const llama_ubatch & ubatch, llm_graph_type gtype, bool select_all) const {
+    return { ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq, (uint32_t) n_outputs, ubatch.embd != nullptr,
+             ubatch.embd_row != nullptr, ubatch.is_ragged(), select_all, gtype };
+}
+
+bool llama_context::graph_slot_reserve(const llama_ubatch & ubatch, llm_graph_type gtype, bool select_all) {
+    auto & slot = graph_slots[graph_slot_cur];
+
+    const graph_slot_shape shape = graph_slot_shape_of(ubatch, gtype, select_all);
+    if (slot.planned && slot.shape == shape) {
+        return true;
+    }
+    slot.planned = false;
+
+    // the graph of this ubatch over the full memory is the largest one of this shape, so later graphs of it fit its plan
+    const auto mctx_full = select_all
+        ? static_cast<llama_memory_hybrid_idx *>(memory.get())->init_full_select_all()
+        : memory->init_full();
+    if (!mctx_full) {
+        return false;
+    }
+
+    auto * res = slot.res.get();
+    res->reset();
+    ggml_backend_sched_reset(sched.get());
+
+    ggml_cgraph * gf = model.build_graph(graph_params(res, ubatch, mctx_full.get(), gtype));
+    const bool ok = gf && ggml_backend_sched_reserve(sched.get(), gf);
+    res->reset();
+    if (!ok) {
+        return false;
+    }
+
+    slot.shape   = shape;
+    slot.planned = true;
+    return true;
+}
+
+bool llama_context::graph_slot_plan_shape(const llama_ubatch & ubatch, llm_graph_type gtype, bool select_all) {
+    if (graph_slot_of(graph_slot_shape_of(ubatch, gtype, select_all)) >= 0) {
+        return true;
+    }
+    const int32_t i = graph_slot_victim();
+    if (i < 0) {
+        return false;
+    }
+    graph_slot_activate(i);
+    return graph_slot_reserve(ubatch, gtype, select_all);
+}
+
+int32_t llama_context::graph_slots_warm(uint32_t n_tokens) {
+    graph_slot_warm_tokens = std::min({ n_tokens, GRAPH_SLOT_MAX_TOKENS_PER_SEQ, n_graph_slots });
+
+    // a pending reserve clears the slots, so it runs first; it plans them again when it does
+    sched_reserve();
+
+    // a verify step that outputs more tokens than any step before it would otherwise reallocate the output buffer
+    n_outputs_warmed = (int32_t) std::min<uint32_t>(n_tokens, cparams.n_batch);
+    output_reserve(n_outputs_warmed);
+    return graph_slots_warm_all();
+}
+
+int32_t llama_context::graph_slots_planned() const {
+    return (int32_t) std::count_if(graph_slots.begin(), graph_slots.end(), [](const graph_slot & slot) { return slot.planned; });
+}
+
+int32_t llama_context::graph_slots_warm_all() {
+    int32_t n_planned = 0;
+    for (uint32_t n_tokens = 1; n_tokens <= graph_slot_warm_tokens; ++n_tokens) {
+        n_planned += graph_slot_warm(n_tokens) ? 1 : 0;
+    }
+    graph_slot_activate(-1);
+    return n_planned;
+}
+
+// the memory splits a step of one sequence that outputs every token as a decode would; the cells stay as they are
+bool llama_context::graph_slot_warm(uint32_t n_tokens) {
+    if (!memory) {
+        return false;
+    }
+
+    const llama_seq_id seq_id = 0;
+    const llama_pos    p0     = memory->seq_pos_max(seq_id) + 1;
+    llama_batch_ext batch(this);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_pos pos = p0 + (llama_pos) i;
+        const int32_t   idx = llama_batch_ext_add_token(&batch, seq_id, 0);
+        if (idx < 0 || !batch.set_token_pos(idx, &pos) || !batch.set_output(idx, true)) {
+            return false;
+        }
+    }
+
+    const bool output_all = cparams.embeddings;
+    llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+    if (!balloc.init(batch, model.vocab, output_all)) {
+        return false;
+    }
+    const auto mctx = memory->init_batch(balloc, cparams.n_ubatch, output_all || !cparams.causal_attn);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return false;
+    }
+
+    // a warm state is a short context: the Qwen4 sparse attention scores no pools there
+    const bool select_all = model.arch == LLM_ARCH_QWEN4EXP && cparams.qsa_skip_indexer &&
+        static_cast<llama_memory_hybrid_idx *>(memory.get())->init_full_select_all() != nullptr;
+
+    const llama_ubatch & ubatch = mctx->get_ubatch();
+    const llm_graph_type gtype  = ctx_type_to_graph_type(cparams.ctx_type);
+    if (!graph_slot_eligible(ubatch, gtype, mctx.get())) {
+        return false;
+    }
+
+    const int32_t n_outputs_cur = n_outputs;
+    n_outputs = n_tokens;
+    const bool planned = graph_slot_plan_shape(ubatch, gtype, select_all);
+    n_outputs = n_outputs_cur;
+    return planned;
+}
+
+ggml_cgraph * llama_context::graph_build(llm_graph_result * res, const llm_graph_params & gparams) {
+    res->reset();
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+    return model.build_graph(gparams);
+}
+
 bool llama_context::injection_kind::operator==(const injection_kind & other) const {
     return gtype      == other.gtype      && with_memory == other.with_memory && equal_seqs == other.equal_seqs &&
            ragged     == other.ragged     && embd        == other.embd        && embd_row   == other.embd_row   &&
@@ -3800,6 +4101,8 @@ void llama_context::sched_select(bool injection) {
     if (injection == sched_inj_front) {
         return;
     }
+
+    graph_slot_activate(-1);
 
     if (injection && !sched_back) {
         sched_back = sched_create(sched_params_cur);
@@ -5941,6 +6244,14 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
+}
+
+int32_t llama_graph_slots_warm(llama_context * ctx, int32_t n_tokens) {
+    return ctx->graph_slots_warm((uint32_t) std::max(0, n_tokens));
+}
+
+int32_t llama_graph_slots_planned(const llama_context * ctx) {
+    return ctx->graph_slots_planned();
 }
 
 struct ggml_cgraph * llama_graph_reserve(

@@ -23,6 +23,7 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "../../src/llama-ext.h" // staging API: llama_graph_slots_warm
 #include "base64.hpp"
 
 #include <algorithm>
@@ -1592,6 +1593,12 @@ private:
             };
 
             slot.reset();
+        }
+
+        if (spec) {
+            // plan every verify width and size its outputs now instead of in the first requests that use it
+            const int32_t n_planned = llama_graph_slots_warm(ctx_tgt, common_speculative_n_max(spec.get()) + 1);
+            SRV_INF("planned %d verify graph slots\n", n_planned);
         }
 
         {
