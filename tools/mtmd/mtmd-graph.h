@@ -53,7 +53,7 @@ struct mtmd_graph {
     ggml_context * ctx0;
     ggml_cgraph * gf;
 
-    mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img);
+    mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img, std::vector<uint8_t> * compute_meta = nullptr);
 
     // build sub-graph, reuse buf from parent
     mtmd_graph(const mtmd_graph & parent);
@@ -144,7 +144,8 @@ struct mtmd_graph {
             ggml_tensor * kq_mask,
             float kq_scale,
             int il,
-            ggml_tensor * sinks = nullptr) const;
+            ggml_tensor * sinks = nullptr,
+            bool keep_kv_layout = false) const;
 
     // implementation of the 2D RoPE using two ggml_rope_ext calls
     //
@@ -182,4 +183,5 @@ static inline std::string get_attn_mask_name(int idx) {
 
 // create the graph builder of the subcontext's projector, params is only needed by encode()
 std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const mtmd_image_f32_batch & imgs,
-                                                   const mtmd_subctx_encode_params * params = nullptr);
+                                                   const mtmd_subctx_encode_params * params = nullptr,
+                                                   std::vector<uint8_t> * compute_meta = nullptr);

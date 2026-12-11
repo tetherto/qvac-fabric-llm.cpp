@@ -90,6 +90,7 @@ int main(int argc, char ** argv) {
     }
 
     mtmd_context_params mtmd_params = mtmd_context_params_default();
+    mtmd_params.n_threads  = params.cpuparams.n_threads;
     mtmd_params.use_gpu    = params.mmproj_use_gpu;
     mtmd_params.device     = params.mmproj_device;
     mtmd_params.skip_audio = params.mmproj_no_audio;
@@ -153,6 +154,9 @@ int main(int argc, char ** argv) {
     inp.prompt_len  = prompt.size();
     inp.speaker_ref = speaker_bitmap.get();
     inp.lang        = params.tts_lang.c_str();
+    inp.instructions = params.tts_instruct.c_str();
+    inp.interleave_text = params.tts_interleave_text;
+    inp.speaker_ref_text = params.tts_speaker_text.c_str();
     inp.top_k       = params.sampling.top_k;
     inp.top_p       = params.sampling.top_p;
     inp.seed        = params.sampling.seed;
@@ -235,7 +239,7 @@ int main(int argc, char ** argv) {
     const double t_prompt_s = (t_gen_start_us - t_prompt_start_us) / 1e6;
     const double t_total_s  = t_prompt_s + t_gen_s + t_wav_s;
     const double audio_s    = sample_rate > 0 ? (double) n_samples / sample_rate : 0.0;
-    LOG_INF("timings: prompt eval %.2fs + generation %.2fs + vocoder %.2fs = total %.2fs\n",
+    LOG_INF("timings: prompt eval %.3fs + generation %.3fs + vocoder %.3fs = total %.3fs\n",
             t_prompt_s, t_gen_s, t_wav_s, t_total_s);
     LOG_INF("         output audio = %.2fs (audio time = %.2fx process time)\n", audio_s, t_total_s > 0 ? audio_s / t_total_s : 0.0);
     FILE * f = fopen(params.out_file.c_str(), "wb");

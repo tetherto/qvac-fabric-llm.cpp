@@ -7,6 +7,7 @@ import argparse
 import logging
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -118,6 +119,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--mmproj", action="store_true",
         help="Export multimodal projector (mmproj) for vision models. This will only work on some vision models. An 'mmproj-' prefix will be added to the output file name.",
+    )
+    parser.add_argument(
+        "--qwen3tts-x-vector-only", action="store_true",
+        help="Export a smaller Qwen3-TTS Base mmproj for speaker-embedding cloning, omitting the reference audio tokenizer.",
     )
     parser.add_argument(
         "--mtp", action="store_true",
@@ -320,21 +325,36 @@ def main() -> None:
             if args.mtp:
                 model_class.mtp_only = True
 
-        model_instance = model_class(dir_model, output_type, fname_out,
-                                     is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
-                                     eager=args.no_lazy,
-                                     metadata_override=args.metadata, model_name=args.model_name,
-                                     split_max_tensors=args.split_max_tensors,
-                                     split_max_size=split_str_to_n_bytes(args.split_max_size), dry_run=args.dry_run,
-                                     small_first_shard=args.no_tensor_first_split,
-                                     remote_hf_model_id=hf_repo_id, disable_mistral_community_chat_template=disable_mistral_community_chat_template,
-                                     sentence_transformers_dense_modules=args.sentence_transformers_dense_modules,
-                                     target_model_dir=Path(args.target_model_dir) if args.target_model_dir else None,
-                                     fuse_gate_up_exps=args.fuse_gate_up_exps,
-                                     fp8_as_q8=args.fp8_as_q8,
-                                     fuse_qkv=args.fuse_qkv,
-                                     ple_only=args.ple_only, no_ple=args.no_ple,
-                                     )
+        model_factory = model_class
+        if args.qwen3tts_x_vector_only:
+            if not args.mmproj or hparams.get("model_type") != "qwen3_tts" or hparams.get("tts_model_type") != "base":
+                logger.error("--qwen3tts-x-vector-only requires a Qwen3-TTS Base checkpoint and --mmproj")
+                sys.exit(1)
+            from conversion.qwen3tts import Qwen3TTSSpeakerEncoderModel
+
+            if not issubclass(model_class, Qwen3TTSSpeakerEncoderModel):
+                logger.error("--qwen3tts-x-vector-only requires the Qwen3-TTS speaker encoder converter")
+                sys.exit(1)
+            model_factory = partial(model_class, x_vector_only=True)
+
+        model_instance = model_factory(
+            dir_model,
+            output_type,
+            fname_out,
+            is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
+            eager=args.no_lazy,
+            metadata_override=args.metadata, model_name=args.model_name,
+            split_max_tensors=args.split_max_tensors,
+            split_max_size=split_str_to_n_bytes(args.split_max_size), dry_run=args.dry_run,
+            small_first_shard=args.no_tensor_first_split,
+            remote_hf_model_id=hf_repo_id, disable_mistral_community_chat_template=disable_mistral_community_chat_template,
+            sentence_transformers_dense_modules=args.sentence_transformers_dense_modules,
+            target_model_dir=Path(args.target_model_dir) if args.target_model_dir else None,
+            fuse_gate_up_exps=args.fuse_gate_up_exps,
+            fp8_as_q8=args.fp8_as_q8,
+            fuse_qkv=args.fuse_qkv,
+            ple_only=args.ple_only, no_ple=args.no_ple,
+        )
 
         if args.vocab_only:
             logger.info("Exporting model vocab...")

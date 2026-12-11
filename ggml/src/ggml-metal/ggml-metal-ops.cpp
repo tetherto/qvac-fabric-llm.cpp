@@ -7377,7 +7377,7 @@ int ggml_metal_op_conv_2d(ggml_metal_op_t ctx, int idx) {
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
-    if (props_dev->has_simdgroup_mm) {
+    if (props_dev->has_simdgroup_mm && ggml_get_op_params_i32(op, GGML_METAL_CONV_1D_MM_PARAM)) {
         auto pipeline = ggml_metal_library_get_pipeline_conv_2d_mm(lib, op);
 
         const int nr0 = pipeline.nr0;
