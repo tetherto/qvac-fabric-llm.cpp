@@ -2590,6 +2590,32 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k_rows ? k_rows : op), 6);
 
+    // few heads in prompt-size batches on a GPU without the tensor API (Qwen4-35B-A3B's QSA, 4 heads): the queries of a
+    // simdgroup's tokens stay in registers and the threadgroup stages its keys once (kernel_lightning_indexer_fh).
+    // GGML_METAL_LI_FH=0 keeps kernel_lightning_indexer, GGML_METAL_LI_FH_NSG=8/16 sets the simdgroups
+    {
+        static const bool fh_enabled = getenv("GGML_METAL_LI_FH") == nullptr || atoi(getenv("GGML_METAL_LI_FH")) != 0;
+        static const int  fh_nsg     = getenv("GGML_METAL_LI_FH_NSG") && atoi(getenv("GGML_METAL_LI_FH_NSG")) == 16 ? 16 : 8;
+
+        const int64_t nh = q->ne[1];
+
+        if (fh_enabled && !ggml_metal_device_get_props(ctx->dev)->has_tensor && (nh == 2 || nh == 4 || nh == 8) && q->ne[2] >= 64) {
+            const int nk  = OP_LIGHTNING_INDEXER_FH_NK;
+            const int ntg = fh_nsg*(8/nh); // tokens of a threadgroup
+
+            auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_fh(ctx->lib, op, fh_nsg);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, (size_t) nk*OP_LIGHTNING_INDEXER_DK*sizeof(ggml_fp16_t), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc,
+                    (n_kv + nk - 1)/nk,
+                    (q->ne[2] + ntg - 1)/ntg,
+                    q->ne[3], 32, fh_nsg, 1);
+
+            return 1;
+        }
+    }
+
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;

@@ -25850,6 +25850,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 100, 1000, 9, 3, GGML_TYPE_F16));
+    // prompt-size batches of few heads (Metal without the tensor API: kernel_lightning_indexer_fh), batches and keys that
+    // end mid-tile
+    for (int64_t nh : { 2, 4, 8 }) {
+        for (int64_t nb : { 70, 129 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, nh, 1000, nb, 1, 1, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_lightning_indexer(128, nh, 65, nb, 2, 1, GGML_TYPE_Q8_0));
+        }
+    }
+    test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 1000, 4003, 129, 1, GGML_TYPE_F32));
 
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
@@ -25989,6 +25999,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+    // the QSA indexer of a 2048-token prompt ubatch at 32k: 8704 pooled keys read in place
+    test_cases.emplace_back(new test_lightning_indexer_rows(128, 4, 8704, 34819, 2048, 1, GGML_TYPE_F16));
 
     // Inkling 2's depth mixes in decode and prefill, with the states' RMS_NORM and CONCAT in front. Perf mode repeats only
     // the out node, so read the fused pass from GGML_VK_PERF_LOGGER (DEPTH_MIX), and the separate passes with
