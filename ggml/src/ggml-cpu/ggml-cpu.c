@@ -2484,6 +2484,10 @@ static void set_numa_thread_affinity(int thread_n) { UNUSED(thread_n);  }
 static void clear_numa_thread_affinity(void) {}
 #endif
 
+// GET_ROWS takes all threads from this many output values (GGML_CPU_GET_ROWS_MT_MIN); initialized once in ggml_cpu_init(),
+// read-only afterwards
+static int64_t ggml_cpu_get_rows_mt_min = 1024*1024;
+
 static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     int n_tasks = 0;
 
@@ -2621,10 +2625,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_GET_ROWS:
             {
-                // FIXME: get_rows can use additional threads, but the cost of launching additional threads
-                // decreases performance with GPU offloading
-                //n_tasks = n_threads;
-                n_tasks = 1;
+                // launching additional threads costs more than a small gather saves with GPU offloading, so one task up
+                // to GGML_CPU_GET_ROWS_MT_MIN output values (1M); a prompt's gather of large rows takes them all
+                // (Qwen4-35B-A3B's per-layer token embeddings, IQ4_NL, at 2048 tokens: 13.6 ms on one thread, the GPU
+                // waiting, in every prompt ubatch)
+                n_tasks = ggml_nelements(node) >= ggml_cpu_get_rows_mt_min ? n_threads : 1;
             } break;
         case GGML_OP_SCALE:
         case GGML_OP_SET:
@@ -4276,6 +4281,11 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_GET_ROWS_MT_MIN");
+            ggml_cpu_get_rows_mt_min = env ? atoll(env) : 1024*1024;
         }
 
         is_first_call = false;
