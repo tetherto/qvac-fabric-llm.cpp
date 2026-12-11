@@ -113,8 +113,12 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
             auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
             // At most one thinking block before the JSON, none with thinking off: the templates never read
             // enable_thinking, and a grammar admitting any number of blocks lets the model think until
-            // n_predict runs out without reaching the JSON.
-            auto thinking_prefix = inputs.enable_thinking ? p.optional(header + thinking) : p.eps();
+            // n_predict runs out without reaching the JSON. A continued message with reasoning puts its
+            // thinking block in the generation prompt above, so the grammar allows it then too.
+            const bool continues_reasoning =
+                inputs.has_continuation() && !inputs.continue_msg.reasoning_content.empty();
+            auto thinking_prefix =
+                inputs.enable_thinking || continues_reasoning ? p.optional(header + thinking) : p.eps();
             return thinking_prefix + header + p.literal(TEXT) + response_format + end;
         }
 
