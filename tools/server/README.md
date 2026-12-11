@@ -2136,6 +2136,8 @@ Each section in the file defines a new preset. Keys within a section correspond 
 
 Short argument forms (e.g., `c`, `ngl`) and environment variable names (e.g., `LLAMA_ARG_N_GPU_LAYERS`) are also supported as keys.
 
+For an option with both `--<x>` and `--no-<x>` forms, a negated key disables it when its value is true (`true`, `1`, `on`, `enabled`) and enables it when false (`false`, `0`, `off`, `disabled`); any other value is an error. A negated key is a negated argument without leading dashes, or the option's environment variable with `LLAMA_ARG_` replaced by `LLAMA_ARG_NO_`: for `--slots` (env `LLAMA_ARG_ENDPOINT_SLOTS`), `no-slots` or `LLAMA_ARG_NO_ENDPOINT_SLOTS`. Options without an environment variable have only the argument form. As an environment variable, the `LLAMA_ARG_NO_` name disables such an option whatever its value.
+
 Example:
 
 ```ini
