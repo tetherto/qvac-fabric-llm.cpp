@@ -1110,6 +1110,31 @@ float mul_mm_splitk_sum(device const float * part, int nsplit, int64_t ne) {
     return sum;
 }
 
+// the prompt-size mixer (ggml_metal_op_hc_mix_big): a token's row of the down projection, the sum of its nsplit K slices
+// (nb_rs bytes apart) in slice order, through the SCALE (all n_li rows, the inject rows last) and silu of the first 256 rows
+// as half rows for the tail
+kernel void kernel_hc_mix_lo(
+        constant ggml_metal_kargs_hc_pre_mm & args,
+        device const char * part,
+        device       char * dst_s,
+        device       half * dst_lo,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    const int it = tgpig;
+
+    device const float * p = (device const float *) (part + (uint64_t) it*args.nb_r1);
+    device       float * s = (device       float *) (dst_s + (uint64_t) it*args.nb_s1);
+
+    for (int r = tiitg; r < args.n_li; r += ntg) {
+        const float v = mul_mm_splitk_sum(p + r, args.nsplit, args.nb_rs/sizeof(float))*args.s_scale + args.s_bias;
+        s[r] = v;
+        if (r < 256) {
+            dst_lo[(uint64_t) it*256 + r] = (half) (v/(1.0f + exp(-v)));
+        }
+    }
+}
+
 kernel void kernel_mul_mm_splitk_reduce(
         constant ggml_metal_kargs_mul_mm_splitk_reduce & args,
         device const float * part,
@@ -1137,6 +1162,8 @@ template [[host_name("kernel_mul_mm_f16_f32")]]     kernel mul_mm_t kernel_mul_m
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mm_bf16_f32")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, float,  float2x4>;
 template [[host_name("kernel_mul_mm_bf16_bf16")]]   kernel mul_mm_t kernel_mul_mm<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, bfloat, bfloat2x4>;
+// bf16 weights staged as half against half activations (the prompt-size mixer's down projection, see ggml_metal_op_hc_mix_big)
+template [[host_name("kernel_mul_mm_bf16_f16")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, half,  half2x4>;
 #endif
 template [[host_name("kernel_mul_mm_q1_0_f32")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q1_0,    8,     dequantize_q1_0,    float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm_q2_0_f32")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q2_0,    4,     dequantize_q2_0,    float,  float4x4,  float, float2x4>;
@@ -2915,4 +2942,163 @@ template [[host_name("kernel_hc_pre_mm_skh_q8_0_f1")]] kernel hc_pre_mm_skh_t ke
 template [[host_name("kernel_hc_pre_mm_skh_q8_0_f2")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_q8_0, 2>;
 template [[host_name("kernel_hc_pre_mm_skh_q8_0_f3")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_q8_0, 3>;
 template [[host_name("kernel_hc_pre_mm_skh_q8_0_f4")]] kernel hc_pre_mm_skh_t kernel_hc_pre_mm_skh<mm_sk_q8_0, 4>;
+
+// the prompt-size tail (ggml_metal_op_hc_mix_big_encode): a threadgroup takes 8 columns of the mixer output (the up
+// projection's 8 x 4 rows, decoded once into threadgroup memory as half) for 8*F fragments of 16 tokens, a simdgroup F of
+// them over the whole K = 256 on the skinny layout (kernel_mul_mm_sk): the destination element 8 h + 4 c + e is token
+// ly + 8 c, tile row lx + 16 h + e, i.e. stream lx/8 + 2 h of column lx%8 + e, and lane ^ 8 holds the other two streams
+// of the same columns and tokens, so the gated stream mean takes one shuffle and no threadgroup memory
+struct hc_big_bf16 {
+    static void stage(device const char * row, short g, threadgroup half * out) {
+        device const uint2 * p = (device const uint2 *) (row + 64*g);
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            const uint2 a = p[i];
+            *(threadgroup half4 *) (out + 4*i) = half4(float4(as_type<float>(a.x << 16), as_type<float>(a.x & 0xFFFF0000u),
+                                                              as_type<float>(a.y << 16), as_type<float>(a.y & 0xFFFF0000u)));
+        }
+    }
+};
+
+struct hc_big_q8_0 {
+    static void stage(device const char * row, short g, threadgroup half * out) {
+        device const uchar * blk = (device const uchar *) row + 34*g;
+        const half d = *((device const half *) blk);
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            *(threadgroup half4 *) (out + 4*i) = half4(as_type<char4>(mmid_mm_q6_K::ld2x2(blk + 2 + 4*i)))*d;
+        }
+    }
+};
+
+#define HC_BIG_LD (256 + 8)
+
+template<typename WB, short F>
+kernel void kernel_hc_pre_mm_big(
+        constant ggml_metal_kargs_hc_pre_mm & args,
+        device const char * src_lo,
+        device const char * src_w,
+        device const char * src_x,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int nt     = args.nt;
+    const int n_embd = args.n_embd;
+    const int c0     = tgpig.x*8;
+
+    threadgroup half * ws = (threadgroup half *) shmem;
+
+    // tile row r: stream r/8, column c0 + r%8; a thread decodes K group tiitg%8 of row tiitg/8
+    {
+        const short r = tiitg/8;
+        const short g = tiitg%8;
+        WB::stage(src_w + (uint64_t) ((r/8)*n_embd + c0 + r%8)*args.nb_w1, g, ws + r*HC_BIG_LD + 32*g);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroup> mm;
+
+    device half * lo = (device half *) src_lo;
+
+    const array<int, 2> strides({1, 256});
+    auto a0 = tensor(lo, extents<int32_t, 32, 16>(), strides);
+
+    auto cr = mm.template get_right_input_cooperative_tensor<half, half, float>();
+    auto d0 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+    auto d1 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+    auto d2 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+    auto d3 = mm.template get_destination_cooperative_tensor<decltype(a0), decltype(cr), float>();
+
+    FOR_UNROLL (short e = 0; e < d0.get_capacity(); ++e) {
+        d0[e] = 0.0f;
+        if (F > 1) { d1[e] = 0.0f; }
+        if (F > 2) { d2[e] = 0.0f; }
+        if (F > 3) { d3[e] = 0.0f; }
+    }
+
+    const short lx = 4*(tiisg%2) + 8*((tiisg/8)%2);
+    const short ly = (tiisg%8)/2 + 4*(tiisg/16);
+
+    // the fragments' first tokens: a fragment past the last token is clamped to the last 16 (nt >= 16), and writes only
+    // the tokens from its own first one
+    int tb[4];
+    int ta[4];
+    FOR_UNROLL (short f = 0; f < F; ++f) {
+        tb[f] = tgpig.y*(8*F*16) + 16*(sgitg*F + f);
+        ta[f] = min(tb[f], nt - 16);
+    }
+
+    FOR_UNROLL (short g = 0; g < 8; ++g) {
+        // right element 16 s + 4 j + e: tile row ly + 8 j, K value lx + 16 s + e
+        FOR_UNROLL (short s = 0; s < 2; ++s) {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                const half4 v = *(threadgroup const half4 *) (ws + (ly + 8*j)*HC_BIG_LD + 32*g + lx + 16*s);
+                FOR_UNROLL (short e = 0; e < 4; ++e) {
+                    cr[16*s + 4*j + e] = v[e];
+                }
+            }
+        }
+
+        auto a_0 = tensor(lo + 32*g + (uint64_t) ta[0]*256, extents<int32_t, 32, 16>(), strides);
+        mm.run(a_0, cr, d0);
+        if (F > 1) {
+            auto a_1 = tensor(lo + 32*g + (uint64_t) ta[1]*256, extents<int32_t, 32, 16>(), strides);
+            mm.run(a_1, cr, d1);
+        }
+        if (F > 2) {
+            auto a_2 = tensor(lo + 32*g + (uint64_t) ta[2]*256, extents<int32_t, 32, 16>(), strides);
+            mm.run(a_2, cr, d2);
+        }
+        if (F > 3) {
+            auto a_3 = tensor(lo + 32*g + (uint64_t) ta[3]*256, extents<int32_t, 32, 16>(), strides);
+            mm.run(a_3, cr, d3);
+        }
+    }
+
+    const short s0 = lx/8;   // the lane's streams: s0 and s0 + 2
+    const short cl = lx%8;   // its 4 columns from c0 + cl
+    const short cw = lx/8;   // the token row it writes: ly + 8 cw (lane ^ 8 writes the other)
+
+    FOR_UNROLL (short f = 0; f < F; ++f) {
+        thread auto & d = f == 0 ? d0 : f == 1 ? d1 : f == 2 ? d2 : d3;
+
+        float4 part[2];
+        FOR_UNROLL (short c = 0; c < 2; ++c) {
+            const int tok = ta[f] + ly + 8*c;
+            device const half * xq = (device const half *) src_x + (uint64_t) tok*4*n_embd + c0 + cl;
+            const float4 x0 = float4(*(device const half4 *) (xq + (s0    )*n_embd));
+            const float4 x2 = float4(*(device const half4 *) (xq + (s0 + 2)*n_embd));
+            FOR_UNROLL (short e = 0; e < 4; ++e) {
+                const float g0 = d[     4*c + e];
+                const float g2 = d[8 + 4*c + e];
+                part[c][e] = x0[e]/(1.0f + exp(-g0)) + x2[e]/(1.0f + exp(-g2));
+            }
+        }
+
+        float4 tot[2];
+        FOR_UNROLL (short c = 0; c < 2; ++c) {
+            FOR_UNROLL (short e = 0; e < 4; ++e) {
+                tot[c][e] = part[c][e] + simd_shuffle_xor(part[c][e], 8);
+            }
+        }
+
+        const int tok = ta[f] + ly + 8*cw;
+        if (tok >= tb[f] && tok < nt) {
+            *(device float4 *) (dst + (c0 + cl)*sizeof(float) + (uint64_t) tok*args.nb_d1) = args.p_scale*tot[cw];
+        }
+    }
+}
+
+typedef decltype(kernel_hc_pre_mm_big<hc_big_bf16, 1>) hc_pre_mm_big_t;
+
+template [[host_name("kernel_hc_pre_mm_big_bf16_f1")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_bf16, 1>;
+template [[host_name("kernel_hc_pre_mm_big_bf16_f2")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_bf16, 2>;
+template [[host_name("kernel_hc_pre_mm_big_bf16_f4")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_bf16, 4>;
+template [[host_name("kernel_hc_pre_mm_big_q8_0_f1")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_q8_0, 1>;
+template [[host_name("kernel_hc_pre_mm_big_q8_0_f2")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_q8_0, 2>;
+template [[host_name("kernel_hc_pre_mm_big_q8_0_f4")]] kernel hc_pre_mm_big_t kernel_hc_pre_mm_big<hc_big_q8_0, 4>;
 #endif // GGML_METAL_HAS_TENSOR

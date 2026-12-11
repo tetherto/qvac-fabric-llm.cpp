@@ -20483,9 +20483,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : { 1, 8, 32 }) {
         test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, true, true, true));
     }
-    // the combine, the norm and the whole mixer (the skinny mixer path on Metal), decode to 64-token verify batches and past
+    // the combine, the norm and the whole mixer (the skinny mixer path on Metal), decode to 64-token verify batches, and
+    // the prompt-size path past them (a down projection in K slices at every size, partial token groups of the tail)
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
-        for (int64_t nt : { 1, 2, 4, 8, 9, 13, 16, 24, 31, 32, 33, 48, 57, 64, 65 }) {
+        for (int64_t nt : { 1, 2, 4, 8, 9, 13, 16, 24, 31, 32, 33, 48, 57, 64, 65, 77, 128, 200, 256, 513, 2048 }) {
             test_cases.emplace_back(new test_hc_mix_chain(t, 2048, nt));
         }
     }
