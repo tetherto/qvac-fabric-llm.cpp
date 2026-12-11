@@ -3001,6 +3001,12 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     sched->callback_realloc_user_data = user_data;
 }
 
+void ggml_backend_sched_set_replan_shrink(ggml_backend_sched_t sched, bool enabled) {
+    GGML_ASSERT(sched);
+    // a graph that grows again after a shrunk plan reallocates, which the reallocation checks would report
+    ggml_gallocr_set_replan_shrink(sched->galloc, enabled && sched->debug_realloc == 0);
+}
+
 void ggml_backend_sched_set_prefetch_weights(ggml_backend_sched_t sched, bool enabled) {
     GGML_ASSERT(sched);
     sched->prefetch_weights = enabled;

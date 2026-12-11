@@ -526,6 +526,9 @@ struct ggml_gallocr {
     // called before a buffer is freed or replaced [ggml_gallocr_set_sync_callback]
     void (*sync_cb)(ggml_backend_buffer_type_t buft, void * user_data);
     void * sync_cb_user_data;
+
+    // plan a graph anew when it needs much less than its plan [ggml_gallocr_set_replan_shrink]
+    bool replan_shrink;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -595,6 +598,10 @@ static void ggml_gallocr_shared_buffers_unref(struct ggml_gallocr_shared_buffers
 void ggml_gallocr_set_sync_callback(ggml_gallocr_t galloc, void (*cb)(ggml_backend_buffer_type_t buft, void * user_data), void * user_data) {
     galloc->sync_cb           = cb;
     galloc->sync_cb_user_data = user_data;
+}
+
+void ggml_gallocr_set_replan_shrink(ggml_gallocr_t galloc, bool enabled) {
+    galloc->replan_shrink = enabled;
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -1446,6 +1453,9 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// the least a graph must need below its plan to be planned anew [ggml_gallocr_set_replan_shrink]
+#define GGML_GALLOCR_REPLAN_SHRINK_MIN ((size_t) 64*1024*1024)
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
@@ -1461,6 +1471,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         return true;
     }
 
+    // the bytes the plan holds for the nodes the graph allocates, and the bytes they need
+    size_t planned = 0;
+    size_t needed  = 0;
+
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
@@ -1470,6 +1484,11 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
             return true;
+        }
+
+        if (galloc->replan_shrink && !node->data && !node->view_src) {
+            planned += node_alloc->dst.size_max;
+            needed  += ggml_backend_buft_get_alloc_size(galloc->bufts[node_alloc->dst.buffer_id], node);
         }
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1496,6 +1515,15 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #endif
             return true;
         }
+    }
+
+    // a graph that needs much less than its plan, such as a prompt shorter than the ubatch the buffers were reserved
+    // for, would run at the offsets planned for the larger graph, its tensors spread over memory sized for that one
+    if (galloc->replan_shrink && needed < planned - planned/4 && planned - needed >= GGML_GALLOCR_REPLAN_SHRINK_MIN) {
+#ifndef NDEBUG
+        GGML_LOG_DEBUG("%s: the graph needs %zu of the %zu bytes of its plan\n", __func__, needed, planned);
+#endif
+        return true;
     }
 
     return false;
