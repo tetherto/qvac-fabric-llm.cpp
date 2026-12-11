@@ -220,6 +220,30 @@ void EventWriter::devices(const AudioDevices & devices) {
           ",\"playback\":" + device_array(devices.playback) + "}");
 }
 
+void EventWriter::turn_timing(int turn, const TurnTiming & timing) {
+    if (!enabled_) return;
+    std::string json = "{\"type\":\"turn_timing\",\"turn\":" + std::to_string(turn);
+    const auto add = [&json](const char * name, AudioClock::time_point from, AudioClock::time_point to) {
+        if (from == AudioClock::time_point{} || to == AudioClock::time_point{} || to < from) return;
+        const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+        json += ",\"" + std::string(name) + "\":" + std::to_string(milliseconds);
+    };
+    add("speech_end_to_asr_ready_ms", timing.speech_end, timing.asr_ready);
+    add("speech_end_to_endpoint_ms", timing.speech_end, timing.endpoint);
+    add("endpoint_to_asr_ready_ms", timing.endpoint, timing.asr_ready);
+    add("asr_ready_to_reply_start_ms", timing.asr_ready, timing.reply_started);
+    add("reply_start_to_first_text_ms", timing.reply_started, timing.first_text);
+    add("reply_start_to_first_pcm_ms", timing.reply_started, timing.first_pcm);
+    if (timing.playback.first_submitted != AudioClock::time_point{}) {
+        add("speech_end_to_estimated_playback_ms", timing.speech_end,
+            timing.playback.first_submitted + timing.playback.buffer_delay);
+        add("interruption_to_last_submission_ms", timing.interruption_onset, timing.playback.last_submitted);
+    }
+    add("interruption_to_stop_ms", timing.interruption_onset, timing.playback_stopped);
+    std::lock_guard<std::mutex> lock(mutex_);
+    write(json + '}');
+}
+
 void EventWriter::turn_end(int turn, std::int64_t milliseconds, std::size_t history_messages,
                            const TurnResult & result) {
     std::lock_guard<std::mutex> lock(mutex_);

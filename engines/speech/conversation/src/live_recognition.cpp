@@ -262,13 +262,16 @@ private:
             const bool has_final_capture = !job.audio.samples.empty();
             const auto & batch_audio = has_final_capture ? job.audio : active_audio_;
             const bool run_batch = native_stream_ ? options_.finalize_with_batch : has_final_capture;
+            // Finishing a stream can publish a revised hypothesis.
+            const auto prior_hypothesis = options_.skip_batch_when_stable ? last_partial_ : std::string{};
             if (stream_ && (native_stream_ || !run_batch) &&
                 !job.state->discarded.load() && !cancellation_.cancelled()) {
                 text = clean_transcript(stream_->finish(cancellation_));
             }
             // Release the stream before starting the final batch pass on the same engine.
             stream_.reset();
-            if (run_batch && !batch_audio.samples.empty() &&
+            const bool stable = native_stream_ && !text.empty() && text == prior_hypothesis;
+            if (run_batch && !stable && !batch_audio.samples.empty() &&
                 !job.state->discarded.load() && !cancellation_.cancelled()) {
                 text = clean_transcript(recognizer_.transcribe(batch_audio, cancellation_));
                 publish(job.state, text);

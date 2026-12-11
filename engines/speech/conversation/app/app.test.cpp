@@ -100,6 +100,11 @@ void test_options() {
     rejects([] { parse({"cli", "--help", "--speech-vad-threshold", "nan"}); });
     rejects([] { parse({"cli", "--help", "--speech-vad-threshold", "1"}); });
     rejects([] { parse({"cli", "--help", "--interruption-speech-ms", "0"}); });
+    const auto experiment = parse({"cli", "--help", "--playback-barge-in-ms", "400", "--asr-fast-final"});
+    require(experiment.capture.playback_barge_in_ms == 400 && experiment.asr_fast_final &&
+            assistant_defaults.capture.playback_barge_in_ms == 0 && !assistant_defaults.asr_fast_final,
+            "Playback barge-in and fast ASR finalization are opt-in");
+    rejects([] { parse({"cli", "--help", "--playback-barge-in-ms", "5001"}); });
     require(assistant_defaults.synthesizer.stream_chunk_size == 0 && assistant_defaults.pipeline.max_segment_chars == 640,
             "Default speech preserves semantic segments without an extra character splitter");
     require(parse({"cli", "--help", "--tts-stream-chunk", "0"}).synthesizer.stream_chunk_size == 0,

@@ -14,6 +14,13 @@
 namespace qvac::conversation::app {
 
 constexpr int capture_sample_rate = 16000;
+using AudioClock = std::chrono::steady_clock;
+
+struct PlaybackTiming {
+    AudioClock::time_point first_submitted;
+    AudioClock::time_point last_submitted;
+    std::chrono::milliseconds buffer_delay{};
+};
 
 struct CaptureOptions {
     int device = -1;
@@ -27,6 +34,7 @@ struct CaptureOptions {
     int speech_preroll_ms = 1500;
     bool adaptive_threshold = true;
     int interruption_speech_ms = 200;
+    int playback_barge_in_ms = 0;
     // Continuation protection starts at audible playback, after synthesis latency.
     int interjection_guard_silence_ms = 250;
     int interjection_guard_max_ms = 3000;
@@ -106,7 +114,7 @@ public:
     bool request_endpoint(bool guard_until_pause = true);
     // Ending a response also releases its interjection guard, including no audio.
     void set_responding(bool responding);
-    void set_interrupt_handler(std::function<void()> handler);
+    void set_interrupt_handler(std::function<void(AudioClock::time_point)> handler);
     void record_playback(const float *, std::size_t, int sample_rate);
     float effective_threshold() const;
 private:
@@ -125,6 +133,7 @@ public:
     void drain();
     void interrupt();
     void reset_interrupt();
+    PlaybackTiming playback_timing();
     void set_playback_reference(std::function<void(const float *, std::size_t, int)> callback);
     void mark_speech_boundary(std::size_t text_end, bool segment_finished);
     // Called off the device thread; clearing the callback waits for its caller.

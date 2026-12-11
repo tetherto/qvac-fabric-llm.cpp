@@ -16,6 +16,8 @@ struct CaptureUpdate {
     bool discarded = false;
     bool speech_started = false;
     float rms = 0;
+    AudioClock::time_point speech_end;
+    AudioClock::time_point interruption_onset;
     // Echo-reduced, confirmed speech deltas, including retained onset audio.
     std::vector<float> live_samples;
     std::vector<float> samples;
@@ -51,6 +53,11 @@ private:
     bool responding_ = false;
     bool ready_ = false;
     std::size_t interruption_speech_samples_ = 0;
+    std::size_t interruption_quiet_samples_ = 0;
+    std::size_t response_playback_sequence_ = 0;
+    bool overlap_candidate_ = false;
+    AudioClock::time_point voiced_onset_;
+    AudioClock::time_point last_voiced_;
     std::size_t streamed_samples_ = 0;
     bool streaming_ = false;
     bool guarding_interjection_ = false;
@@ -74,6 +81,7 @@ private:
     void append_live_audio(CaptureUpdate &);
     bool suppress_continuation(const float *, std::size_t);
     std::vector<float> remove_echo(const float *, std::size_t);
+    bool track_interruption(std::size_t count, bool completed, CaptureUpdate &);
     void process_frame(const float *, std::size_t, CaptureUpdate &);
     std::vector<CaptureUpdate> replay_priming();
 };

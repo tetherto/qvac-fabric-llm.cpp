@@ -118,6 +118,7 @@ void add_audio_options(Setters & setters, Options & o) {
     add_integer(setters, "--silence-ms", o.capture.silence_ms, 100, 10000);
     add_integer(setters, "--min-speech-ms", o.capture.minimum_speech_ms, 20, 5000);
     add_integer(setters, "--interruption-speech-ms", o.capture.interruption_speech_ms, 20, 5000);
+    add_integer(setters, "--playback-barge-in-ms", o.capture.playback_barge_in_ms, 0, 5000);
     add_integer(setters, "--speech-preroll-ms", o.capture.speech_preroll_ms, 0, 5000);
     setters["--speech-vad-threshold"] = [&o](const std::string & v) { o.capture.speech_probability_threshold = real(v, 0.01f, 0.99f); };
     add_integer(setters, "--max-utterance-ms", o.capture.maximum_utterance_ms, 1000, 120000);
@@ -183,6 +184,7 @@ Options parse_options(int argc, const char * const * argv) {
         else if (flag == "--control-stdin") o.control_stdin = true;
         else if (flag == "--no-interruption") o.interruption = false;
         else if (flag == "--assistant-interruption") o.assistant_interruption = true;
+        else if (flag == "--asr-fast-final") o.asr_fast_final = true;
         else if (flag == "--fixed-vad-threshold") o.capture.adaptive_threshold = false;
         else if (flag == "--no-play" || flag == "--no-playback") o.play = false;
         else if (flag == "--voice-controls") o.pipeline.voice_controls = true;
@@ -292,6 +294,8 @@ Conversation and limits:
   --speech-vad-model PATH         Silero GGML speech/noise classifier for live input
   --speech-vad-threshold N        Speech probability threshold (default: 0.6)
   --interruption-speech-ms N      Confirmed speech before interruption (default: 200)
+  --playback-barge-in-ms N        Extra speech confirmation during playback (default: 0, legacy)
+  --asr-fast-final                Skip the batch pass when native streaming ASR repeats its last hypothesis
   --speech-preroll-ms N           Retained input before neural speech onset (default: 1500)
   --vad-threshold X               Calibrated microphone threshold cap (default: 0.012; fixed with --fixed-vad-threshold)
   --silence-ms N                  End turn after silence (default: 1500)

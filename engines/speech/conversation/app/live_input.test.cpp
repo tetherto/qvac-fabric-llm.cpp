@@ -66,9 +66,13 @@ void test_capture_turns_finalize_in_order() {
         input.observe(onset());
         CaptureUpdate completed;
         completed.completed = true;
+        completed.speech_end = AudioClock::now() - std::chrono::milliseconds(turn);
         completed.live_samples = {0.3f};
         input.observe(completed);
-        require(input.take(turn) == "3", "Live finalization lost or duplicated capture delta samples");
+        CaptureTiming timing;
+        require(input.take(turn, &timing) == "3", "Live finalization lost or duplicated capture delta samples");
+        require(timing.speech_end == completed.speech_end && timing.endpoint >= timing.speech_end,
+                "Capture timing did not follow its finalized transcript");
     }
 }
 

@@ -17,6 +17,7 @@ TurnDetector::TurnDetector(CaptureOptions options) : options_(options) {
         options.silence_ms <= 0 || options.minimum_speech_ms <= 0 ||
         options.maximum_utterance_ms < options.silence_ms + options.minimum_speech_ms ||
         options.interruption_speech_ms <= 0 ||
+        options.playback_barge_in_ms < 0 || options.playback_barge_in_ms > 5000 ||
         !std::isfinite(options.speech_probability_threshold) ||
         options.speech_probability_threshold <= 0 || options.speech_probability_threshold >= 1 ||
         options.preroll_ms < 0 || options.preroll_ms > milliseconds_per_second * 5 ||

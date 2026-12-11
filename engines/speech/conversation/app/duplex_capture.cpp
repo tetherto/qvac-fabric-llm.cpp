@@ -19,6 +19,7 @@ constexpr float minimum_noise_rms = 0.000001f;
 constexpr double minimum_echo_correlation = 0.68;
 constexpr double maximum_echo_gain = 4.0;
 constexpr int retained_tail_ms = 200;
+constexpr int barge_in_pause_ms = 120;
 constexpr int maximum_interjection_guard_ms = 10000;
 constexpr auto reference_expiration = std::chrono::milliseconds(500);
 
@@ -30,6 +31,11 @@ float rms(const float * samples, std::size_t count) {
     double energy = 0;
     for (std::size_t index = 0; index < count; ++index) energy += double(samples[index]) * samples[index];
     return count ? static_cast<float>(std::sqrt(energy / count)) : 0.0f;
+}
+
+AudioClock::duration frame_duration(std::size_t count) {
+    using CaptureSamples = std::chrono::duration<std::size_t, std::ratio<1, capture_sample_rate>>;
+    return std::chrono::duration_cast<AudioClock::duration>(CaptureSamples(count));
 }
 
 struct EchoMatch {
@@ -91,6 +97,10 @@ void DuplexCaptureProcessor::set_responding(bool responding) {
     }
     if (responding && !responding_) {
         interruption_speech_samples_ = 0;
+        interruption_quiet_samples_ = 0;
+        overlap_candidate_ = false;
+        voiced_onset_ = {};
+        response_playback_sequence_ = audible_playback_sequence_.load(std::memory_order_relaxed);
         if (options_.speech_probability_reset) options_.speech_probability_reset();
     }
     responding_ = responding;
@@ -139,6 +149,9 @@ void DuplexCaptureProcessor::reset_detector(bool reset_classifier) {
     calibrated.threshold = effective_threshold_;
     detector_ = TurnDetector(calibrated);
     interruption_speech_samples_ = streamed_samples_ = 0;
+    interruption_quiet_samples_ = 0;
+    overlap_candidate_ = false;
+    voiced_onset_ = last_voiced_ = {};
     streaming_ = false;
     if (reset_classifier && options_.speech_probability_reset) options_.speech_probability_reset();
 }
@@ -159,6 +172,7 @@ CaptureUpdate DuplexCaptureProcessor::force_endpoint(bool guard_until_pause) {
     if (!can_endpoint()) return update;
     append_live_audio(update);
     update.completed = true;
+    update.speech_end = last_voiced_;
     update.samples = detector_.take();
     reset_detector();
     guarding_interjection_ = guard_until_pause;
@@ -220,25 +234,52 @@ std::vector<float> DuplexCaptureProcessor::remove_echo(const float * samples, st
     return result;
 }
 
+bool DuplexCaptureProcessor::track_interruption(std::size_t count, bool completed, CaptureUpdate & update) {
+    const auto interruption_samples = sample_count(options_.speech_probability
+        ? options_.interruption_speech_ms : options_.minimum_speech_ms);
+    if (detector_.voiced_last_frame()) {
+        if (!interruption_speech_samples_) {
+            voiced_onset_ = last_voiced_ - frame_duration(count);
+            overlap_candidate_ = options_.playback_barge_in_ms > 0 &&
+                audible_playback_sequence_.load(std::memory_order_relaxed) != response_playback_sequence_;
+        }
+        interruption_speech_samples_ += count;
+        interruption_quiet_samples_ = 0;
+    } else if (overlap_candidate_) {
+        interruption_quiet_samples_ += count;
+        if (completed || interruption_quiet_samples_ >= sample_count(barge_in_pause_ms)) {
+            // Brief overlap is an acoustic candidate. Discard it before opening an ASR turn.
+            reset_detector();
+            return false;
+        }
+    } else {
+        interruption_speech_samples_ = 0;
+    }
+    const auto required = overlap_candidate_
+        ? std::max(interruption_samples, sample_count(options_.playback_barge_in_ms)) : interruption_samples;
+    if (detector_.has_speech() && (interruption_speech_samples_ >= required || (!overlap_candidate_ && completed))) {
+        if (responding_) {
+            update.interrupted = true;
+            update.interruption_onset = voiced_onset_;
+        }
+        responding_ = false;
+        overlap_candidate_ = false;
+    }
+    return true;
+}
+
 void DuplexCaptureProcessor::process_frame(const float * samples, std::size_t count, CaptureUpdate & update) {
     const auto cleaned = remove_echo(samples, count);
     if (suppress_continuation(cleaned.data(), cleaned.size())) return;
     const bool completed = detector_.push(cleaned.data(), cleaned.size());
-    if (responding_) {
-        if (detector_.voiced_last_frame()) interruption_speech_samples_ += count;
-        else interruption_speech_samples_ = 0;
-    }
-    const auto interruption_samples = sample_count(options_.speech_probability
-        ? options_.interruption_speech_ms : options_.minimum_speech_ms);
-    if (responding_ && detector_.has_speech() &&
-        (interruption_speech_samples_ >= interruption_samples || completed)) {
-        responding_ = false;
-        update.interrupted = true;
-    }
+    if (detector_.voiced_last_frame()) last_voiced_ = AudioClock::now();
+    if ((responding_ || overlap_candidate_) && !track_interruption(count, completed, update)) return;
+    if (overlap_candidate_) return;
     if (!responding_ && detector_.has_speech()) append_live_audio(update);
     if (!completed) return;
     update.discarded = detector_.exceeded_limit();
     update.completed = true;
+    update.speech_end = last_voiced_;
     update.samples = detector_.take();
     const auto closing_silence = sample_count(options_.silence_ms);
     const auto retained_tail = sample_count(std::min(options_.silence_ms, retained_tail_ms));

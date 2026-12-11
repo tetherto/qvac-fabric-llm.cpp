@@ -1,6 +1,9 @@
 #include "duplex_capture.h"
 #include "live_input.h"
 #include "conversation/pipeline.h"
+#ifdef CONVERSATION_REPLAY_HAS_SILERO
+#include "speech_classifier.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +16,8 @@ using namespace qvac::conversation;
 namespace {
 constexpr std::size_t frame_samples = capture_sample_rate / 50;
 constexpr double tau = 6.283185307179586;
+constexpr int replay_gate_ms = 400;
+constexpr int milliseconds_per_second = 1000;
 
 void require(bool condition, const char * message) {
     if (!condition) throw std::runtime_error(message);
@@ -56,6 +61,45 @@ void test_quiet_first_words() {
     const auto first_word = std::find_if(turn.samples.begin(), turn.samples.end(), [](float sample) { return std::abs(sample) > 0.0001f; });
     require(first_word != turn.samples.end(), "Quiet first word must remain in captured PCM");
     require(turn.samples.size() < static_cast<std::size_t>(capture_sample_rate * 2), "Closing silence is trimmed for quiet ASR input");
+}
+
+void test_playback_barge_in() {
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.silence_ms = 200;
+    options.playback_barge_in_ms = 400;
+    DuplexCaptureProcessor processor(options, true);
+    const auto speech = tone(0.15f, 200);
+    const auto playback = tone(0.1f, 300);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    for (int frame = 0; frame < 13; ++frame) {
+        const auto update = processor.push(speech.data(), speech.size());
+        require(!update.interrupted && !update.speech_started, "A short overlap must not interrupt or open ASR");
+    }
+    require(!feed(processor, quiet, 10).completed, "A short overlap must not become a user turn on silence");
+    for (int frame = 0; frame < 13; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Separate overlaps must not accumulate");
+    }
+    feed(processor, quiet, 2);
+    for (int frame = 0; frame < 6; ++frame) processor.push(speech.data(), speech.size());
+    const auto update = processor.push(speech.data(), speech.size());
+    require(update.interrupted && update.speech_started && !update.live_samples.empty() &&
+            update.interruption_onset != AudioClock::time_point{}, "Sustained speech should interrupt with its onset retained");
+    require(feed(processor, quiet, 10).speech_end != AudioClock::time_point{}, "The accepted turn should retain its speech end");
+
+    processor.set_responding(true);
+    processor.record_playback(playback.data(), playback.size(), capture_sample_rate);
+    feed(processor, speech, 13);
+    processor.set_responding(false);
+    require(!feed(processor, quiet, 10).completed, "Playback ending must not promote a short overlap into a turn");
+
+    processor.set_responding(true);
+    for (int frame = 0; frame < 9; ++frame) processor.push(speech.data(), speech.size());
+    require(processor.push(speech.data(), speech.size()).interrupted, "Speech before playback should use the original confirmation");
 }
 
 class CaptureLengthRecognizer final : public Recognizer {
@@ -720,11 +764,61 @@ void test_forced_endpoint_can_leave_barge_in_unguarded() {
     options.interjection_guard_max_ms = 400;
     rejects([&] { DuplexCaptureProcessor invalid(options); });
 }
+void run_replay(const std::vector<float> & mic, const std::vector<float> & playback,
+                CaptureOptions options, const char * label) {
+    const std::vector<float> quiet(frame_samples);
+    DuplexCaptureProcessor processor(options);
+    processor.push(quiet.data(), quiet.size());
+    processor.set_responding(true);
+    for (std::size_t offset = 0; offset < mic.size(); offset += frame_samples) {
+        const auto count = std::min(frame_samples, mic.size() - offset);
+        processor.record_playback(playback.data() + offset, count, capture_sample_rate);
+        if (processor.push(mic.data() + offset, count).interrupted) {
+            const auto milliseconds = (offset + count) * milliseconds_per_second / capture_sample_rate;
+            std::cout << label << ": interrupted at " << milliseconds << " ms from WAV start\n";
+            return;
+        }
+    }
+    std::cout << label << ": no interruption\n";
 }
 
-int main() {
+void replay_files(int argc, const char * const * argv) {
+    if ((argc != 4 && argc != 5) || std::string(argv[1]) != "--replay") {
+        throw std::invalid_argument("Usage: test-conversation-duplex-capture --replay MIC.wav PLAYBACK.wav [SILERO.bin]");
+    }
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    if (argc == 5) {
+#ifdef CONVERSATION_REPLAY_HAS_SILERO
+        auto classifier = make_speech_classifier(argv[4]);
+        options.speech_probability = [classifier](const float * pcm, std::size_t count) {
+            return classifier->process(pcm, count);
+        };
+        options.speech_probability_reset = [classifier] { classifier->reset(); };
+#else
+        throw std::invalid_argument("This replay executable was built without the Silero adapter");
+#endif
+    }
+    const auto mic = read_audio_file(argv[2], options.maximum_utterance_ms);
+    const auto playback = read_audio_file(argv[3], options.maximum_utterance_ms);
+    if (mic.empty() || mic.size() != playback.size()) {
+        throw std::invalid_argument("Replay requires nonempty microphone and playback tracks on the same timeline");
+    }
+    run_replay(mic, playback, options, "Legacy");
+    options.playback_barge_in_ms = replay_gate_ms;
+    run_replay(mic, playback, options, "Playback gate (400 ms)");
+}
+}
+
+int main(int argc, char ** argv) {
     try {
+        if (argc > 1) {
+            replay_files(argc, argv);
+            return 0;
+        }
         test_quiet_first_words();
+        test_playback_barge_in();
         test_final_recognition_uses_trimmed_capture();
         test_speech_during_priming_is_retained();
         test_priming_preserves_multiple_turn_boundaries();

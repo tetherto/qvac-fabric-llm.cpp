@@ -36,6 +36,7 @@ bool LiveInputTranscription::observe(const CaptureUpdate & update) {
         return false;
     }
     if (!started_ && !rejected_) throw std::logic_error("Completed capture has no live transcription stream");
+    const CaptureTiming timing{update.speech_end, AudioClock::now()};
     std::promise<std::string> rejected;
     auto transcript = rejected_ ? rejected.get_future() : recognition_.finish(next_turn_, Audio{update.samples});
     if (rejected_) rejected.set_value({});
@@ -44,20 +45,21 @@ bool LiveInputTranscription::observe(const CaptureUpdate & update) {
         if (pending_.size() >= maximum_pending_transcripts) {
             throw std::runtime_error("Live transcription exceeded the pending turn limit");
         }
-        pending_.emplace(next_turn_, std::move(transcript));
+        pending_.emplace(next_turn_, PendingTranscript{std::move(transcript), timing});
     }
     ++next_turn_;
     started_ = rejected_ = false;
     return true;
 }
 
-std::string LiveInputTranscription::take(int turn) {
+std::string LiveInputTranscription::take(int turn, CaptureTiming * timing) {
     std::future<std::string> transcript;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto found = pending_.find(turn);
         if (found == pending_.end()) throw std::logic_error("Captured turn has no finalized transcription");
-        transcript = std::move(found->second);
+        transcript = std::move(found->second.transcript);
+        if (timing) *timing = found->second.timing;
         pending_.erase(found);
     }
     return transcript.get();
