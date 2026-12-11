@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -25,6 +26,13 @@
 
 #include <sys/stat.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <direct.h>
 #include <process.h>
 #else
@@ -1452,6 +1460,41 @@ static void nf_init_dir(nf_compiler & c) {
     }
 }
 
+#ifdef _WIN32
+// NVRTC loads nvrtc-builtins64_<major><minor>.dll by name at its first compile. By then the CUDA directory that
+// resolved this module's nvrtc64 import is no longer a DLL directory, so the name could resolve through the current
+// directory or PATH. Load it first from the directory of the loaded nvrtc64; NVRTC then reuses that module.
+// The caller holds nf_comp().mtx.
+static void nf_preload_builtins(int nv_major, int nv_minor) {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+    // the CUDA 12 and 13 name, shared by every minor release
+    const std::wstring nvrtc_name = L"nvrtc64_" + std::to_wstring(nv_major) + L"0_0.dll";
+    const HMODULE nvrtc = GetModuleHandleW(nvrtc_name.c_str());
+    if (nvrtc == nullptr) {
+        GGML_LOG_DEBUG("nvrtc-fusion: nvrtc64_%d0_0.dll is not loaded, builtins not preloaded\n", nv_major);
+        return;
+    }
+    std::wstring path(MAX_PATH, L'\0');
+    DWORD n = 0;
+    while ((n = GetModuleFileNameW(nvrtc, path.data(), (DWORD) path.size())) == path.size()) {
+        path.resize(path.size() * 2);
+    }
+    const size_t sep = path.find_last_of(L"\\/", n);
+    if (n == 0 || sep == std::wstring::npos) {
+        return;
+    }
+    path.resize(sep + 1);
+    path += L"nvrtc-builtins64_" + std::to_wstring(nv_major) + std::to_wstring(nv_minor) + L".dll";
+    if (LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) == nullptr) {
+        GGML_LOG_DEBUG("nvrtc-fusion: preloading nvrtc-builtins64_%d%d.dll failed (%lu)\n", nv_major, nv_minor, GetLastError());
+    }
+}
+#endif
+
 static CUfunction nf_load(const std::vector<char> & image, const std::string & name) {
     CUmodule   mod = nullptr;
     CUfunction fn  = nullptr;
@@ -1523,6 +1566,9 @@ static CUfunction nf_get_function(int device, const std::string & src, const std
         }
     }
 
+#ifdef _WIN32
+    nf_preload_builtins(nv_major, nv_minor);
+#endif
     nvrtcProgram prog;
     if (nvrtcCreateProgram(&prog, src.c_str(), "nf.cu", 0, nullptr, nullptr) != NVRTC_SUCCESS) {
         c.fns[key] = nullptr;
@@ -1845,9 +1891,14 @@ bool ggml_cuda_nvrtc_fusion_enabled() {
     return enabled;
 }
 
-void ggml_cuda_nvrtc_fusion_add_alloc_deps(
-        const ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *), void * user_data) {
-    if (!ggml_cuda_nvrtc_fusion_enabled() || add_alloc_dep == nullptr || cgraph->n_nodes == 0 || nf_small_batch(cgraph)) {
+typedef void (*nf_add_alloc_dep_t)(void *, ggml_tensor *, ggml_tensor *);
+
+static bool nf_alloc_deps_skipped(const ggml_cgraph * cgraph, nf_add_alloc_dep_t add_alloc_dep) {
+    return !ggml_cuda_nvrtc_fusion_enabled() || add_alloc_dep == nullptr || cgraph->n_nodes == 0 || nf_small_batch(cgraph);
+}
+
+void ggml_cuda_nvrtc_fusion_add_alloc_deps(const ggml_cgraph * cgraph, nf_add_alloc_dep_t add_alloc_dep, void * user_data) {
+    if (nf_alloc_deps_skipped(cgraph, add_alloc_dep)) {
         return;
     }
     nf_graph P;
@@ -1863,6 +1914,278 @@ void ggml_cuda_nvrtc_fusion_add_alloc_deps(
             }
         }
     }
+}
+
+static const size_t   NF_DEPS_CACHE_MAX_ENTRIES = 1024;
+static const uint64_t NF_HASH_SEED              = 0x9e3779b97f4a7c15ull;
+static const uint64_t NF_HASH_MULTIPLIER        = 0xff51afd7ed558ccdull;
+static const int      NF_HASH_SHIFT             = 33;
+static const int      NF_PACK_SHIFT             = 32;
+static const int32_t  NF_CODE_NONE              = -1;
+static const int32_t  NF_CODE_OUTSIDE           = -2;
+
+struct nf_deps_key {
+    uint64_t hash    = NF_HASH_SEED;
+    int      n_nodes = 0;
+    int      n_leafs = 0;
+
+    bool operator==(const nf_deps_key & other) const {
+        return hash == other.hash && n_nodes == other.n_nodes && n_leafs == other.n_leafs;
+    }
+};
+
+struct nf_deps_key_hash {
+    size_t operator()(const nf_deps_key & key) const { return (size_t) key.hash; }
+};
+
+struct nf_dep_ref {
+    int32_t tensor;
+    int32_t until;
+};
+
+struct nf_dep_ptrs {
+    ggml_tensor * tensor;
+    ggml_tensor * until;
+};
+
+struct nf_deps_entry {
+    std::vector<nf_dep_ref>          refs;
+    std::list<nf_deps_key>::iterator use;
+};
+
+struct nf_deps_cache {
+    std::mutex                                                       mutex;
+    std::list<nf_deps_key>                                           uses;
+    std::unordered_map<nf_deps_key, nf_deps_entry, nf_deps_key_hash> entries;
+    uint64_t                                                         hits   = 0;
+    uint64_t                                                         misses = 0;
+};
+
+struct nf_graph_codes {
+    const ggml_cgraph *    g;
+    std::vector<int32_t> & slots;
+
+    ggml_tensor * tensor(int32_t code) const {
+        if (code >= 0 && code < g->n_nodes) {
+            return g->nodes[code];
+        }
+        if (code >= g->n_nodes && code < g->n_nodes + g->n_leafs) {
+            return g->leafs[code - g->n_nodes];
+        }
+        return nullptr;
+    }
+
+    int32_t code(const ggml_tensor * t) const {
+        if (t == nullptr) {
+            return NF_CODE_NONE;
+        }
+        const size_t slot = ggml_hash_find(&g->visited_hash_set, t);
+        if (slot == GGML_HASHSET_FULL || !ggml_bitset_get(g->visited_hash_set.used, slot)) {
+            return NF_CODE_OUTSIDE;
+        }
+        return tensor(slots[slot]) == t ? slots[slot] : NF_CODE_OUTSIDE;
+    }
+
+    void assign(const ggml_tensor * t, int32_t code) const {
+        const size_t slot = ggml_hash_find(&g->visited_hash_set, t);
+        if (slot != GGML_HASHSET_FULL) {
+            slots[slot] = code;
+        }
+    }
+};
+
+static nf_deps_cache & nf_deps() {
+    static nf_deps_cache cache;
+    return cache;
+}
+
+static void nf_assign_node_codes(const nf_graph_codes & codes) {
+    for (int i = 0; i < codes.g->n_nodes; ++i) {
+        codes.assign(codes.g->nodes[i], i);
+    }
+}
+
+static void nf_assign_leaf_codes(const nf_graph_codes & codes) {
+    for (int i = 0; i < codes.g->n_leafs; ++i) {
+        codes.assign(codes.g->leafs[i], codes.g->n_nodes + i);
+    }
+}
+
+static uint64_t nf_pack(int64_t high, int64_t low) {
+    return ((uint64_t) (uint32_t) high << NF_PACK_SHIFT) | (uint32_t) low;
+}
+
+static uint64_t nf_hash_word(uint64_t h, uint64_t value) {
+    h = (h ^ value) * NF_HASH_MULTIPLIER;
+    return h ^ (h >> NF_HASH_SHIFT);
+}
+
+template <typename T, size_t N>
+static uint64_t nf_hash_array(uint64_t h, const T (&values)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+        h = nf_hash_word(h, (uint64_t) values[i]);
+    }
+    return h;
+}
+
+static bool nf_unallocated(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->data == nullptr && base->buffer == nullptr;
+}
+
+static uint64_t nf_hash_tensor(uint64_t h, const nf_graph_codes & codes, const ggml_tensor * t) {
+    h = nf_hash_word(h, nf_pack(t->op, t->type));
+    h = nf_hash_word(h, nf_pack(t->flags, nf_unallocated(t)));
+    h = nf_hash_word(h, (uint64_t) (uint32_t) codes.code(t->view_src));
+    h = nf_hash_word(h, (uint64_t) t->view_offs);
+    h = nf_hash_array(h, t->ne);
+    return nf_hash_array(h, t->nb);
+}
+
+static uint64_t nf_hash_srcs(uint64_t h, const nf_graph_codes & codes, const ggml_tensor * t) {
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        h = nf_hash_word(h, (uint64_t) (uint32_t) codes.code(t->src[s]));
+    }
+    return h;
+}
+
+static uint64_t nf_hash_op_params(uint64_t h, const ggml_tensor * t) {
+    uint64_t words[GGML_MAX_OP_PARAMS / sizeof(uint64_t)];
+    memcpy(words, t->op_params, sizeof(words));
+    return nf_hash_array(h, words);
+}
+
+static uint64_t nf_hash_nodes(uint64_t h, const nf_graph_codes & codes) {
+    for (int i = 0; i < codes.g->n_nodes; ++i) {
+        const ggml_tensor * t = codes.g->nodes[i];
+        h = nf_hash_tensor(h, codes, t);
+        h = nf_hash_word(h, (uint64_t) ggml_node_get_use_count(codes.g, i));
+        h = nf_hash_op_params(h, t);
+        h = nf_hash_srcs(h, codes, t);
+    }
+    return h;
+}
+
+static uint64_t nf_hash_leafs(uint64_t h, const nf_graph_codes & codes) {
+    for (int i = 0; i < codes.g->n_leafs; ++i) {
+        h = nf_hash_tensor(h, codes, codes.g->leafs[i]);
+    }
+    return h;
+}
+
+static nf_deps_key nf_make_deps_key(const nf_graph_codes & codes) {
+    nf_assign_node_codes(codes);
+    nf_assign_leaf_codes(codes);
+    nf_deps_key key;
+    key.n_nodes = codes.g->n_nodes;
+    key.n_leafs = codes.g->n_leafs;
+    key.hash    = nf_hash_leafs(nf_hash_nodes(NF_HASH_SEED, codes), codes);
+    return key;
+}
+
+static bool nf_deps_cache_find(const nf_deps_key & key, std::vector<nf_dep_ref> & refs) {
+    nf_deps_cache &             cache = nf_deps();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    const auto                  it = cache.entries.find(key);
+    if (it == cache.entries.end()) {
+        cache.misses++;
+        return false;
+    }
+    cache.hits++;
+    cache.uses.splice(cache.uses.begin(), cache.uses, it->second.use);
+    refs = it->second.refs;
+    return true;
+}
+
+void ggml_cuda_nvrtc_fusion_alloc_deps_cache_stats(uint64_t * hits, uint64_t * misses, uint64_t * capacity) {
+    nf_deps_cache &             cache = nf_deps();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    *hits     = cache.hits;
+    *misses   = cache.misses;
+    *capacity = NF_DEPS_CACHE_MAX_ENTRIES;
+}
+
+static void nf_deps_cache_evict_least_recent(nf_deps_cache & cache) {
+    cache.entries.erase(cache.uses.back());
+    cache.uses.pop_back();
+}
+
+static void nf_deps_cache_store(const nf_deps_key & key, std::vector<nf_dep_ref> refs) {
+    nf_deps_cache &             cache = nf_deps();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    const auto                  it = cache.entries.find(key);
+    if (it != cache.entries.end()) {
+        it->second.refs = std::move(refs);
+        cache.uses.splice(cache.uses.begin(), cache.uses, it->second.use);
+        return;
+    }
+    if (cache.entries.size() >= NF_DEPS_CACHE_MAX_ENTRIES) {
+        nf_deps_cache_evict_least_recent(cache);
+    }
+    cache.uses.push_front(key);
+    cache.entries.emplace(key, nf_deps_entry{ std::move(refs), cache.uses.begin() });
+}
+
+static void nf_record_dep(void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
+    static_cast<std::vector<nf_dep_ptrs> *>(user_data)->push_back({ tensor, until });
+}
+
+static bool nf_encode_deps(const nf_graph_codes & codes, const std::vector<nf_dep_ptrs> & ptrs, std::vector<nf_dep_ref> & refs) {
+    refs.reserve(ptrs.size());
+    for (const nf_dep_ptrs & p : ptrs) {
+        const nf_dep_ref ref = { codes.code(p.tensor), codes.code(p.until) };
+        if (ref.tensor < 0 || ref.until < 0 || ref.until >= codes.g->n_nodes) {
+            return false;
+        }
+        refs.push_back(ref);
+    }
+    return true;
+}
+
+static void nf_forward_deps(const std::vector<nf_dep_ptrs> & ptrs, nf_add_alloc_dep_t add_alloc_dep, void * user_data) {
+    for (const nf_dep_ptrs & p : ptrs) {
+        add_alloc_dep(user_data, p.tensor, p.until);
+    }
+}
+
+static void nf_replay_deps(const nf_graph_codes & codes, const std::vector<nf_dep_ref> & refs, nf_add_alloc_dep_t add_alloc_dep,
+                           void * user_data) {
+    for (const nf_dep_ref & ref : refs) {
+        add_alloc_dep(user_data, codes.tensor(ref.tensor), codes.tensor(ref.until));
+    }
+}
+
+static void nf_plan_and_store_deps(const nf_graph_codes & codes, const nf_deps_key & key, nf_add_alloc_dep_t add_alloc_dep,
+                                   void * user_data) {
+    std::vector<nf_dep_ptrs> ptrs;
+    ggml_cuda_nvrtc_fusion_add_alloc_deps(codes.g, nf_record_dep, &ptrs);
+    std::vector<nf_dep_ref> refs;
+    if (nf_encode_deps(codes, ptrs, refs)) {
+        nf_deps_cache_store(key, std::move(refs));
+    }
+    nf_forward_deps(ptrs, add_alloc_dep, user_data);
+}
+
+void ggml_cuda_nvrtc_fusion_add_alloc_deps_cached(const ggml_cgraph * cgraph, nf_add_alloc_dep_t add_alloc_dep, void * user_data) {
+    if (nf_alloc_deps_skipped(cgraph, add_alloc_dep)) {
+        return;
+    }
+    if (cgraph->visited_hash_set.size == 0) {
+        ggml_cuda_nvrtc_fusion_add_alloc_deps(cgraph, add_alloc_dep, user_data);
+        return;
+    }
+    thread_local std::vector<int32_t> slots;
+    if (slots.size() < cgraph->visited_hash_set.size) {
+        slots.resize(cgraph->visited_hash_set.size);
+    }
+    const nf_graph_codes    codes = { cgraph, slots };
+    const nf_deps_key       key   = nf_make_deps_key(codes);
+    std::vector<nf_dep_ref> refs;
+    if (nf_deps_cache_find(key, refs)) {
+        nf_replay_deps(codes, refs, add_alloc_dep, user_data);
+        return;
+    }
+    nf_plan_and_store_deps(codes, key, add_alloc_dep, user_data);
 }
 
 // kernels with the same structure share their source, function and shape-dependent parameters.

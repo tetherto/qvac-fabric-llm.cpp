@@ -1,5 +1,74 @@
 #include "common.h"
 
+kernel void kernel_farthest_point_sample(
+        constant ggml_metal_kargs_farthest_point_sample & args,
+        device const float * points,
+        device int32_t * indices,
+        uint batch [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    constexpr uint group_size = 128;
+    threadgroup float nearest[1024];
+    threadgroup float best_distance[group_size];
+    threadgroup uint best_point[group_size];
+    threadgroup uint best_rank[group_size];
+    threadgroup uint selected;
+    points += batch * args.points * 3;
+    indices += batch * args.samples;
+
+    for (uint i = tid; i < args.points; i += group_size) {
+        float3 xyz(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]);
+        nearest[i] = dot(xyz, xyz) > args.minimum ? INFINITY : -1.0f;
+    }
+    if (tid == 0) {
+        selected = 0;
+        indices[0] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint sample = 1; sample < args.samples; ++sample) {
+        const uint base = selected * 3;
+        const float3 xyz(points[base], points[base + 1], points[base + 2]);
+        float distance = -1.0f;
+        uint point = 0;
+        uint rank = args.points * 512;
+        for (uint i = tid; i < args.points; i += group_size) {
+            if (nearest[i] < 0.0f) {
+                continue;
+            }
+            const float3 diff = float3(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]) - xyz;
+            const float candidate = min(nearest[i], dot(diff, diff));
+            nearest[i] = candidate;
+            const uint candidate_rank = (reverse_bits(i % args.lanes) >> 23) * args.points + i;
+            if (candidate > distance || (candidate == distance && candidate_rank < rank)) {
+                distance = candidate;
+                point = i;
+                rank = candidate_rank;
+            }
+        }
+        best_distance[tid] = distance;
+        best_point[tid] = point;
+        best_rank[tid] = rank;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint width = group_size / 2; width > 0; width /= 2) {
+            if (tid < width) {
+                const uint other = tid + width;
+                if (best_distance[other] > best_distance[tid] ||
+                    (best_distance[other] == best_distance[tid] && best_rank[other] < best_rank[tid])) {
+                    best_distance[tid] = best_distance[other];
+                    best_point[tid] = best_point[other];
+                    best_rank[tid] = best_rank[other];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0) {
+            selected = best_point[0];
+            indices[sample] = int32_t(selected);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,

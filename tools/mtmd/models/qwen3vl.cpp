@@ -173,12 +173,18 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
         cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, norm_t, eps, il);
         cb(cur, "ffn_inp_normed", il);
 
-        // ffn
-        cur = build_ffn(cur,
-            layer.ff_up_w, layer.ff_up_b,
-            layer.ff_gate_w, layer.ff_gate_b,
-            layer.ff_down_w, layer.ff_down_b,
-            hparams.ffn_op, il);
+        // ffn, part of it through the Core ML sidecar when enabled
+        ggml_tensor * coreml_out = mtmd_coreml_ffn_build(coreml_ffn, ctx0, gf, cur,
+                layer.ff_up_w, layer.ff_up_b, layer.ff_down_w, layer.ff_down_b, il);
+        if (coreml_out) {
+            cur = ggml_reshape_3d(ctx0, coreml_out, n_embd, n_pos, batch_size);
+        } else {
+            cur = build_ffn(cur,
+                layer.ff_up_w, layer.ff_up_b,
+                layer.ff_gate_w, layer.ff_gate_b,
+                layer.ff_down_w, layer.ff_down_b,
+                hparams.ffn_op, il);
+        }
 
         cb(cur, "ffn_out", il);
 

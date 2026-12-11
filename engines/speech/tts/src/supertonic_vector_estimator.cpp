@@ -1523,12 +1523,16 @@ void build_group_graph_cache(vector_group_graph_cache & cache,
                              const std::string & q_name,
                              const std::string & k_name,
                              const std::string & v_name,
-                             bool trace_outputs) {
+                             bool trace_outputs,
+                             size_t * input_measure = nullptr) {
     // SINGLE source of truth for reuse-vs-rebuild (run_* calls this
     // unconditionally): reuse only when every key matches AND the graph was
     // built on the direct backend path (cache.allocr non-null — the sched
     // path leaves it null, so it rebuilds EVERY call; sched graphs are
     // single-use for allocation). Mirrors run_hift_decode.
+    //
+    // A non-null `input_measure` receives the size of the input scratchpad
+    // in place of allocating it, for the memory-fit measure.
     if (cache.ctx && cache.allocr && cache.model == &model
         && cache.generation_id == model.generation_id
         && cache.L == L && cache.C == C && cache.text_len == text_len
@@ -1607,8 +1611,12 @@ void build_group_graph_cache(vector_group_graph_cache & cache,
         // round 13 #1 — consolidated allocator
         // (round-12 inlined the try-pinned-host + fallback
         // boilerplate at 4 sites; this round factors it out).
-        cache.input_buf = alloc_input_scratchpad_or_throw(
-            model, cache.input_ctx, "vector_group_graph_cache");
+        if (input_measure) {
+            *input_measure = supertonic_measure_ctx_tensors(model, cache.input_ctx);
+        } else {
+            cache.input_buf = alloc_input_scratchpad_or_throw(
+                model, cache.input_ctx, "vector_group_graph_cache");
+        }
     }
     cache.text_in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, text_len, 256);
     ggml_set_name(cache.text_in, "vector_group_text");
@@ -2373,7 +2381,8 @@ inline void free_style_residual_cache(vector_style_residual_graph_cache & cache)
 
 inline void build_style_residual_cache(vector_style_residual_graph_cache & cache,
                                        const supertonic_model & model,
-                                       int L, int C, int norm_block, bool trace_outputs) {
+                                       int L, int C, int norm_block, bool trace_outputs,
+                                       size_t * measure = nullptr) {
     free_style_residual_cache(cache);
     cache.model = &model;
     cache.generation_id = model.generation_id;
@@ -2414,6 +2423,10 @@ inline void build_style_residual_cache(vector_style_residual_graph_cache & cache
     ggml_set_name(norm, "sr_norm"); ggml_set_output(norm);
     ggml_build_forward_expand(cache.gf, norm);
 
+    if (measure) {
+        *measure = supertonic_measure_graph_arena(model, cache.gf);
+        return;
+    }
     cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
     if (!cache.allocr) throw std::runtime_error("ggml_gallocr_new style residual cache failed");
     if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
@@ -2921,6 +2934,274 @@ bool supertonic_vector_step_cpu(const supertonic_model & model, const float * no
         }
         if(error) error->clear(); return true;
     } catch(const std::exception &e){ if(error)*error=e.what(); return false; }
+}
+
+// F19 — vector-estimator front-block graph cache.  Same pattern as
+// F8 / F11 / F14 / F18: build once per (model, L, text_len, trace),
+// survive across denoise steps.
+//
+// `trace` is part of the key because the graph wires extra
+// `ggml_set_output` markers for the intermediate convnext outputs in
+// trace mode; rebuilding when the flag flips keeps the gallocr's
+// reserved buffer right-sized.
+struct ve_front_block_graph_cache {
+    const supertonic_model * model = nullptr;
+    uint64_t generation_id = 0;
+    int L = 0;
+    int text_len = 0;
+    bool trace_outputs = false;
+    std::vector<uint8_t> buf;
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * gf = nullptr;
+    ggml_gallocr_t allocr = nullptr;
+    // round 12 #5 — host-pinned input scratchpad for the three hot
+    // per-step inputs (x_in, mask_in, t_emb_in).  Same dispatch pattern
+    // as `vector_group_graph_cache`: helper returns nullptr on CPU /
+    // non-Vulkan backends; we fall back to the default backend buffer via
+    // `ggml_backend_alloc_ctx_tensors(input_ctx, backend)`.  `text_in_t`
+    // stays in `ctx` (gallocr-allocated) — the round-10 upload-skip
+    // tracker handles the per-step upload elision so the staging-hop
+    // saving doesn't amortise on the cold-miss-only path.
+    std::vector<uint8_t> input_ctx_storage;
+    ggml_context * input_ctx = nullptr;
+    ggml_backend_buffer_t input_buf = nullptr;
+    ggml_tensor * x_in = nullptr;
+    ggml_tensor * mask_in = nullptr;
+    ggml_tensor * t_emb_in = nullptr;
+    ggml_tensor * text_in_t = nullptr;
+    // F23 — in-graph RoPE inputs (cos/sin tables for Q's sequence length
+    // L and K's sequence length text_len).  Stable for the cache's
+    // lifetime; uploaded once at build time.  `apply_rope` is false when
+    // the GGUF didn't ship vector_rope_theta, in which case the legacy
+    // host apply_rope path is taken downstream.
+    bool apply_rope = false;
+    ggml_tensor * q_cos_in = nullptr;
+    ggml_tensor * q_sin_in = nullptr;
+    ggml_tensor * k_cos_in = nullptr;
+    ggml_tensor * k_sin_in = nullptr;
+
+    // round 10 — pointer-compare upload-skip tracker for `text_in_t`.
+    // `text_emb` is stable within one synth (5 calls × same pointer) but
+    // the stack-local `std::vector<float>` may be reallocated to the SAME
+    // address across synths (allocator size-class reuse).  Caller resets
+    // at `current_step == 0` to avoid leaking synth-N data into
+    // synth-N+1.  See the upload_skip_tracker contract in
+    // supertonic_internal.h.  A rebuild zeroes it via `cache = {}`.
+    upload_skip_tracker text_in_skip;
+};
+
+// Teardown order matches `free_group_graph_cache`: gallocr → main ctx →
+// input buffer → input ctx.  Reversing it would dangle gallocr pointers
+// into freed input-ctx tensor metadata.
+void free_front_block_cache(ve_front_block_graph_cache & cache) {
+    supertonic_safe_gallocr_free(cache.allocr, cache.generation_id);
+    if (cache.ctx) ggml_free(cache.ctx);
+    if (cache.input_buf) ggml_backend_buffer_free(cache.input_buf);
+    if (cache.input_ctx) ggml_free(cache.input_ctx);
+    cache = {};
+}
+
+// A non-null `input_measure` receives the size of the input scratchpad in
+// place of allocating it, and the graph is left unallocated for the
+// memory-fit measure to price.
+void build_front_block_cache(ve_front_block_graph_cache & cache,
+                             const supertonic_model & model,
+                             int L,
+                             int text_len,
+                             bool trace_outputs,
+                             size_t * input_measure = nullptr) {
+    const int Cin = model.hparams.latent_channels;
+    const int C = 512;
+    free_front_block_cache(cache);
+    cache.model = &model;
+    cache.generation_id = model.generation_id;
+    cache.L = L;
+    cache.text_len = text_len;
+    cache.trace_outputs = trace_outputs;
+
+    constexpr int MAX_NODES = 2048;
+    const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
+                            ggml_graph_overhead_custom(MAX_NODES, false);
+    cache.buf.assign(buf_size, 0);
+    ggml_init_params p = { buf_size, cache.buf.data(), true };
+    cache.ctx = ggml_init(p);
+    cache.gf  = ggml_new_graph_custom(cache.ctx, MAX_NODES, false);
+
+    {
+        const size_t INPUT_OVERHEAD = ggml_tensor_overhead() * 8;
+        cache.input_ctx_storage.assign(INPUT_OVERHEAD, 0);
+        ggml_init_params input_p = { INPUT_OVERHEAD, cache.input_ctx_storage.data(), /*no_alloc=*/true };
+        cache.input_ctx = ggml_init(input_p);
+        cache.x_in = ggml_new_tensor_2d(cache.input_ctx, GGML_TYPE_F32, L, Cin);
+        ggml_set_name(cache.x_in, "ve_latent_tc");
+        ggml_set_input(cache.x_in);
+        cache.mask_in = ggml_new_tensor_1d(cache.input_ctx, GGML_TYPE_F32, L);
+        ggml_set_name(cache.mask_in, "ve_latent_mask");
+        ggml_set_input(cache.mask_in);
+        cache.t_emb_in = ggml_new_tensor_1d(cache.input_ctx, GGML_TYPE_F32, 64);
+        ggml_set_name(cache.t_emb_in, "ve_time_emb");
+        ggml_set_input(cache.t_emb_in);
+        if (input_measure) {
+            *input_measure = supertonic_measure_ctx_tensors(model, cache.input_ctx);
+        } else {
+            cache.input_buf = alloc_input_scratchpad_or_throw(
+                model, cache.input_ctx, "ve_front_block_graph_cache");
+        }
+    }
+    cache.text_in_t = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, text_len, 256);
+    ggml_set_name(cache.text_in_t, "ve_text_lc");
+    // text_in_t is uploaded once per synth (round-10 upload-skip tracker —
+    // `current_step == 0` resets, every other step skips the upload as the
+    // host pointer is stable).  Without OUTPUT the gallocr-managed buffer is
+    // freed after step 0's last consumer runs and aliased with step 1's
+    // intermediates, silently corrupting the text embedding for steps
+    // 1..N-1.  See the matching notes on the relpos masks + RoPE cos/sin
+    // tables.
+    ggml_set_input(cache.text_in_t);  ggml_set_output(cache.text_in_t);
+
+    ggml_tensor * y_t = conv1d_f32(cache.ctx,
+        require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.proj_in.net.weight"),
+        cache.x_in, 1, 0, 1);
+    ggml_tensor * masked_t = ggml_mul(cache.ctx, y_t,
+        repeat_like(cache.ctx, cache.mask_in, y_t));
+    ggml_set_name(masked_t, "ve_masked");
+    if (trace_outputs) {
+        ggml_set_output(masked_t);
+        ggml_build_forward_expand(cache.gf, masked_t);
+    }
+    ggml_tensor * cur_t = masked_t;
+    int dils_ggml[4] = {1, 2, 4, 8};
+    for (int j = 0; j < 4; ++j) {
+        cur_t = vector_convnext_ggml(cache.ctx, model,
+            "vector_estimator:tts.ttl.vector_field.main_blocks.0.convnext." + std::to_string(j),
+            cur_t, dils_ggml[j]);
+        if (trace_outputs) {
+            const std::string name = "ve_block0_convnext" + std::to_string(j);
+            ggml_set_name(cur_t, name.c_str());
+            ggml_set_output(cur_t);
+            ggml_build_forward_expand(cache.gf, cur_t);
+        }
+    }
+
+    // F6 pre-transposed t_proj companion or fallback.
+    ggml_tensor * t_proj_w_t;
+    {
+        auto pretrans_it = model.source_tensors.find("vector_estimator:onnx::MatMul_3095__T");
+        t_proj_w_t = (pretrans_it != model.source_tensors.end()) ? pretrans_it->second : nullptr;
+        if (!t_proj_w_t) {
+            t_proj_w_t = ggml_cont(cache.ctx, ggml_transpose(cache.ctx,
+                require_source_tensor(model, "vector_estimator:onnx::MatMul_3095")));
+        }
+    }
+    ggml_tensor * t_proj = st_mul_mat(cache.ctx, t_proj_w_t,
+        ggml_reshape_2d(cache.ctx, cache.t_emb_in, 64, 1));
+    t_proj = ggml_add(cache.ctx, t_proj,
+        ggml_reshape_2d(cache.ctx,
+            require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.1.linear.linear.bias"),
+            C, 1));
+    cur_t = ggml_add(cache.ctx, cur_t, repeat_like(cache.ctx, t_proj, cur_t));
+    ggml_set_name(cur_t, "ve_time_add0");
+    if (trace_outputs) {
+        ggml_set_output(cur_t);
+        ggml_build_forward_expand(cache.gf, cur_t);
+    }
+
+    cur_t = vector_convnext_ggml(cache.ctx, model,
+        "vector_estimator:tts.ttl.vector_field.main_blocks.2.convnext.0",
+        cur_t, 1);
+    ggml_set_name(cur_t, "ve_block2_convnext0");
+    ggml_set_output(cur_t);
+    ggml_build_forward_expand(cache.gf, cur_t);
+    ggml_tensor * q_t = dense_matmul_time_ggml(cache.ctx, cur_t,
+        require_source_tensor(model, "vector_estimator:onnx::MatMul_3101"),
+        require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.W_query.linear.bias"));
+    ggml_set_name(q_t, "ve_attn0_q");
+    ggml_set_output(q_t);
+    ggml_build_forward_expand(cache.gf, q_t);
+    ggml_tensor * k_t = dense_matmul_time_ggml(cache.ctx, cache.text_in_t,
+        require_source_tensor(model, "vector_estimator:onnx::MatMul_3102"),
+        require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.W_key.linear.bias"));
+    ggml_set_name(k_t, "ve_attn0_k");
+    ggml_set_output(k_t);
+    ggml_build_forward_expand(cache.gf, k_t);
+    // pack V into the layout `run_text_attention_cache_gpu` consumes via
+    // `ggml_backend_tensor_copy(v_src, v_tc_in)`.  See the identical
+    // transpose in `build_group_graph_cache` + the header doc on
+    // `apply_rope_to_packed_qk` in `supertonic_internal.h`.  Matmul output
+    // is ne=[L_kv, HD] channel-major-flat; v_tc_in expects ne=[HD, L_kv]
+    // time-major-flat.  Legacy host bridge downloads `ve_attn0_v` via
+    // `tensor_raw_f32` to get bytes in the time-major-flat shape scalar
+    // `apply_rope` / `flash_attention_qkv` references.
+    ggml_tensor * v_matmul = dense_matmul_time_ggml(cache.ctx, cache.text_in_t,
+        require_source_tensor(model, "vector_estimator:onnx::MatMul_3103"),
+        require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.W_value.linear.bias"));
+    ggml_tensor * v_t = ggml_cont(cache.ctx, ggml_transpose(cache.ctx, v_matmul));
+    ggml_set_name(v_t, "ve_attn0_v");
+    ggml_set_output(v_t);
+    ggml_build_forward_expand(cache.gf, v_t);
+
+    // F23 — same in-graph RoPE wiring as the per-group graph cache:
+    // produce post-rotation `ve_attn0_q_rope` / `ve_attn0_k_rope` outputs
+    // so the call site can drop the host `apply_rope` round-trips.  Falls
+    // through to the legacy host rotation path when the GGUF didn't ship
+    // theta.
+    const int FRONT_H = model.hparams.vector_text_attn_heads;
+    const int FRONT_D = 64;
+    const int FRONT_HALF = FRONT_D / 2;
+    cache.apply_rope = (int) model.vector_rope_theta.size() == FRONT_HALF;
+    if (cache.apply_rope) {
+        // RoPE cos/sin tables are cache-lifetime constants (depend only on
+        // L / text_len / θ).  Mark INPUT + OUTPUT so gallocr keeps the
+        // buffers alive across compute passes — see the matching note in
+        // build_group_graph_cache.
+        cache.q_cos_in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, FRONT_HALF, L);
+        ggml_set_name(cache.q_cos_in, "ve_attn0_q_rope_cos");
+        ggml_set_input(cache.q_cos_in);  ggml_set_output(cache.q_cos_in);
+        cache.q_sin_in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, FRONT_HALF, L);
+        ggml_set_name(cache.q_sin_in, "ve_attn0_q_rope_sin");
+        ggml_set_input(cache.q_sin_in);  ggml_set_output(cache.q_sin_in);
+        cache.k_cos_in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, FRONT_HALF, text_len);
+        ggml_set_name(cache.k_cos_in, "ve_attn0_k_rope_cos");
+        ggml_set_input(cache.k_cos_in);  ggml_set_output(cache.k_cos_in);
+        cache.k_sin_in = ggml_new_tensor_2d(cache.ctx, GGML_TYPE_F32, FRONT_HALF, text_len);
+        ggml_set_name(cache.k_sin_in, "ve_attn0_k_rope_sin");
+        ggml_set_input(cache.k_sin_in);  ggml_set_output(cache.k_sin_in);
+        ggml_tensor * q_rope = apply_rope_to_packed_qk(cache.ctx,
+            q_t, cache.q_cos_in, cache.q_sin_in, FRONT_H, FRONT_D);
+        ggml_set_name(q_rope, "ve_attn0_q_rope");
+        ggml_set_output(q_rope);
+        ggml_build_forward_expand(cache.gf, q_rope);
+        ggml_tensor * k_rope = apply_rope_to_packed_qk(cache.ctx,
+            k_t, cache.k_cos_in, cache.k_sin_in, FRONT_H, FRONT_D);
+        ggml_set_name(k_rope, "ve_attn0_k_rope");
+        ggml_set_output(k_rope);
+        ggml_build_forward_expand(cache.gf, k_rope);
+    }
+
+    if (input_measure) return;
+    cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
+    if (!cache.allocr) {
+        free_front_block_cache(cache);
+        throw std::runtime_error("ggml_gallocr_new failed");
+    }
+    if (!ggml_gallocr_reserve(cache.allocr, cache.gf)) {
+        free_front_block_cache(cache);
+        throw std::runtime_error("ggml_gallocr_reserve failed");
+    }
+    ggml_gallocr_alloc_graph(cache.allocr, cache.gf);
+
+    // F23 — upload cos/sin tables for the in-graph RoPE rotation.  These
+    // inputs depend only on (L, text_len, theta), all stable for the
+    // cache's lifetime; the upload is one-shot at build time.
+    if (cache.apply_rope) {
+        std::vector<float> q_cos, q_sin, k_cos, k_sin;
+        make_rope_cos_sin_tables(model.vector_rope_theta.data(), L, FRONT_HALF, q_cos, q_sin);
+        make_rope_cos_sin_tables(model.vector_rope_theta.data(), text_len, FRONT_HALF, k_cos, k_sin);
+        ggml_backend_tensor_set(cache.q_cos_in, q_cos.data(), 0, q_cos.size() * sizeof(float));
+        ggml_backend_tensor_set(cache.q_sin_in, q_sin.data(), 0, q_sin.size() * sizeof(float));
+        ggml_backend_tensor_set(cache.k_cos_in, k_cos.data(), 0, k_cos.size() * sizeof(float));
+        ggml_backend_tensor_set(cache.k_sin_in, k_sin.data(), 0, k_sin.size() * sizeof(float));
+    }
 }
 
 bool supertonic_vector_trace_proj_ggml(const supertonic_model & model,
@@ -3472,314 +3753,16 @@ bool supertonic_vector_trace_proj_ggml(const supertonic_model & model,
         push_trace(scalar_trace, "ve_next_latent_tc", L, Cin, next_latent);
         }
 
-        // F19 — vector-estimator front-block graph cache.  Same
-        // pattern as F8 / F11 / F14 / F18: build once per
-        // (model, L, text_len, trace), survive across denoise
-        // steps.  Pre-audit: 5 fresh alloc/free cycles per synth
-        // (one per step); post-audit: 1 cold-miss rebuild on the
-        // first step of the first synth, zero rebuilds thereafter
-        // for fixed-shape prompts.
-        //
-        // `trace` is part of the key because the graph wires extra
-        // `ggml_set_output` markers for the intermediate convnext
-        // outputs in trace mode; rebuilding when the flag flips
-        // keeps the gallocr's reserved buffer right-sized.
-        struct ve_front_block_graph_cache {
-            const supertonic_model * model = nullptr;
-            uint64_t generation_id = 0;
-            int L = 0;
-            int text_len = 0;
-            bool trace_outputs = false;
-            std::vector<uint8_t> buf;
-            ggml_context * ctx = nullptr;
-            ggml_cgraph * gf = nullptr;
-            ggml_gallocr_t allocr = nullptr;
-            // round 12 #5 — host-pinned input scratchpad
-            // for the three hot per-step inputs (x_in, mask_in,
-            // t_emb_in).  Same dispatch pattern as
-            // `vector_group_graph_cache`: helper returns nullptr on
-            // CPU / non-Vulkan backends; we fall back to the
-            // default backend buffer via
-            // `ggml_backend_alloc_ctx_tensors(input_ctx, backend)`.
-            // `text_in_t` stays in `ctx` (gallocr-allocated) — the
-            // round-10 upload-skip tracker handles the per-step
-            // upload elision so the staging-hop saving doesn't
-            // amortise on the cold-miss-only path.
-            std::vector<uint8_t> input_ctx_storage;
-            ggml_context * input_ctx = nullptr;
-            ggml_backend_buffer_t input_buf = nullptr;
-            ggml_tensor * x_in = nullptr;
-            ggml_tensor * mask_in = nullptr;
-            ggml_tensor * t_emb_in = nullptr;
-            ggml_tensor * text_in_t = nullptr;
-            // F23 — in-graph RoPE inputs (cos/sin tables for Q's
-            // sequence length L and K's sequence length text_len).
-            // Stable for the cache's lifetime; uploaded once at
-            // build time.  `apply_rope` is false when the GGUF
-            // didn't ship vector_rope_theta, in which case the
-            // legacy host apply_rope path is taken downstream.
-            bool apply_rope = false;
-            ggml_tensor * q_cos_in = nullptr;
-            ggml_tensor * q_sin_in = nullptr;
-            ggml_tensor * k_cos_in = nullptr;
-            ggml_tensor * k_sin_in = nullptr;
-
-            // round 10 — pointer-compare upload-skip
-            // tracker for `text_in_t`.  `text_emb` is stable within
-            // one synth (5 calls × same pointer) but the stack-
-            // local `std::vector<float>` may be reallocated to the
-            // SAME address across synths (allocator size-class
-            // reuse).  Caller resets at `current_step == 0` to
-            // avoid leaking synth-N data into synth-N+1.  See the
-            // upload_skip_tracker contract in
-            // supertonic_internal.h.
-            //
-            // Cache rebuild zeroes this via `front_cache = {}`
-            // (the tracker's only field is a pointer that
-            // zero-initialises to nullptr → effective reset).
-            upload_skip_tracker text_in_skip;
-        };
         thread_local ve_front_block_graph_cache front_cache;
         thread_local tl_register_once _tl_reg_front_cache([&]() {
-            supertonic_safe_gallocr_free(front_cache.allocr, front_cache.generation_id);
-            if (front_cache.ctx) ggml_free(front_cache.ctx);
-            if (front_cache.input_buf) ggml_backend_buffer_free(front_cache.input_buf);
-            if (front_cache.input_ctx) ggml_free(front_cache.input_ctx);
-            front_cache = {};
+            free_front_block_cache(front_cache);
         });
         if (front_cache.model != &model ||
             front_cache.generation_id != model.generation_id ||
             front_cache.L != L ||
             front_cache.text_len != text_len ||
             front_cache.trace_outputs != include_ggml_trace) {
-            // Tear down stale state.  Round 12 #5 — same teardown
-            // order as `free_group_graph_cache`: gallocr → main
-            // ctx → input host buffer → input ctx.  Reversing
-            // order would dangle gallocr pointers into freed
-            // input-ctx tensor metadata.
-            supertonic_safe_gallocr_free(front_cache.allocr, front_cache.generation_id);
-            if (front_cache.ctx) ggml_free(front_cache.ctx);
-            if (front_cache.input_buf) ggml_backend_buffer_free(front_cache.input_buf);
-            if (front_cache.input_ctx) ggml_free(front_cache.input_ctx);
-            front_cache = {};
-            front_cache.model = &model;
-            front_cache.generation_id = model.generation_id;
-            front_cache.L = L;
-            front_cache.text_len = text_len;
-            front_cache.trace_outputs = include_ggml_trace;
-
-            constexpr int MAX_NODES = 2048;
-            const size_t buf_size = ggml_tensor_overhead() * MAX_NODES +
-                                    ggml_graph_overhead_custom(MAX_NODES, false);
-            front_cache.buf.assign(buf_size, 0);
-            ggml_init_params p = { buf_size, front_cache.buf.data(), true };
-            front_cache.ctx = ggml_init(p);
-            front_cache.gf  = ggml_new_graph_custom(front_cache.ctx, MAX_NODES, false);
-
-            // round 12 #5 — host-pinned scratchpad for
-            // the 3 hot per-step inputs (x_in, mask_in, t_emb_in).
-            // text_in_t stays in the main ctx (round-10 upload-skip
-            // tracker elides per-step uploads; pinned-host doesn't
-            // amortise on the cold-miss-only path).
-            {
-                const size_t INPUT_OVERHEAD = ggml_tensor_overhead() * 8;
-                front_cache.input_ctx_storage.assign(INPUT_OVERHEAD, 0);
-                ggml_init_params input_p = { INPUT_OVERHEAD, front_cache.input_ctx_storage.data(), /*no_alloc=*/true };
-                front_cache.input_ctx = ggml_init(input_p);
-                front_cache.x_in = ggml_new_tensor_2d(front_cache.input_ctx, GGML_TYPE_F32, L, Cin);
-                ggml_set_name(front_cache.x_in, "ve_latent_tc");
-                ggml_set_input(front_cache.x_in);
-                front_cache.mask_in = ggml_new_tensor_1d(front_cache.input_ctx, GGML_TYPE_F32, L);
-                ggml_set_name(front_cache.mask_in, "ve_latent_mask");
-                ggml_set_input(front_cache.mask_in);
-                front_cache.t_emb_in = ggml_new_tensor_1d(front_cache.input_ctx, GGML_TYPE_F32, 64);
-                ggml_set_name(front_cache.t_emb_in, "ve_time_emb");
-                ggml_set_input(front_cache.t_emb_in);
-                // round 13 #1 — consolidated allocator
-                // (round-12 inlined the try-pinned-host + fallback
-                // boilerplate; this round factors it out via
-                // `alloc_input_scratchpad_or_throw`).
-                front_cache.input_buf = alloc_input_scratchpad_or_throw(
-                    model, front_cache.input_ctx, "ve_front_block_graph_cache");
-            }
-            front_cache.text_in_t = ggml_new_tensor_2d(front_cache.ctx, GGML_TYPE_F32, text_len, 256);
-            ggml_set_name(front_cache.text_in_t, "ve_text_lc");
-            // text_in_t is uploaded once per synth (round-10 upload-skip
-            // tracker — `current_step == 0` resets, every other step
-            // skips the upload as the host pointer is stable).  Without
-            // OUTPUT the gallocr-managed buffer is freed after step 0's
-            // last consumer runs and aliased with step 1's intermediates,
-            // silently corrupting the text embedding for steps 1..N-1.
-            // INPUT alone protects the initial allocation but not the
-            // buffer's lifetime across compute passes.  See the matching
-            // notes on the relpos masks + RoPE cos/sin tables.
-            ggml_set_input(front_cache.text_in_t);  ggml_set_output(front_cache.text_in_t);
-
-            ggml_tensor * y_t = conv1d_f32(front_cache.ctx,
-                require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.proj_in.net.weight"),
-                front_cache.x_in, 1, 0, 1);
-            ggml_tensor * masked_t = ggml_mul(front_cache.ctx, y_t,
-                repeat_like(front_cache.ctx, front_cache.mask_in, y_t));
-            ggml_set_name(masked_t, "ve_masked");
-            if (include_ggml_trace) {
-                ggml_set_output(masked_t);
-                ggml_build_forward_expand(front_cache.gf, masked_t);
-            }
-            ggml_tensor * cur_t = masked_t;
-            int dils_ggml[4] = {1, 2, 4, 8};
-            for (int j = 0; j < 4; ++j) {
-                cur_t = vector_convnext_ggml(front_cache.ctx, model,
-                    "vector_estimator:tts.ttl.vector_field.main_blocks.0.convnext." + std::to_string(j),
-                    cur_t, dils_ggml[j]);
-                if (include_ggml_trace) {
-                    const std::string name = "ve_block0_convnext" + std::to_string(j);
-                    ggml_set_name(cur_t, name.c_str());
-                    ggml_set_output(cur_t);
-                    ggml_build_forward_expand(front_cache.gf, cur_t);
-                }
-            }
-
-            // F6 pre-transposed t_proj companion or fallback.
-            ggml_tensor * t_proj_w_t;
-            {
-                auto pretrans_it = model.source_tensors.find("vector_estimator:onnx::MatMul_3095__T");
-                t_proj_w_t = (pretrans_it != model.source_tensors.end()) ? pretrans_it->second : nullptr;
-                if (!t_proj_w_t) {
-                    t_proj_w_t = ggml_cont(front_cache.ctx, ggml_transpose(front_cache.ctx,
-                        require_source_tensor(model, "vector_estimator:onnx::MatMul_3095")));
-                }
-            }
-            ggml_tensor * t_proj = st_mul_mat(front_cache.ctx, t_proj_w_t,
-                ggml_reshape_2d(front_cache.ctx, front_cache.t_emb_in, 64, 1));
-            t_proj = ggml_add(front_cache.ctx, t_proj,
-                ggml_reshape_2d(front_cache.ctx,
-                    require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.1.linear.linear.bias"),
-                    C, 1));
-            cur_t = ggml_add(front_cache.ctx, cur_t, repeat_like(front_cache.ctx, t_proj, cur_t));
-            ggml_set_name(cur_t, "ve_time_add0");
-            if (include_ggml_trace) {
-                ggml_set_output(cur_t);
-                ggml_build_forward_expand(front_cache.gf, cur_t);
-            }
-
-            cur_t = vector_convnext_ggml(front_cache.ctx, model,
-                "vector_estimator:tts.ttl.vector_field.main_blocks.2.convnext.0",
-                cur_t, 1);
-            ggml_set_name(cur_t, "ve_block2_convnext0");
-            ggml_set_output(cur_t);
-            ggml_build_forward_expand(front_cache.gf, cur_t);
-            ggml_tensor * q_t = dense_matmul_time_ggml(front_cache.ctx, cur_t,
-                require_source_tensor(model, "vector_estimator:onnx::MatMul_3101"),
-                require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.W_query.linear.bias"));
-            ggml_set_name(q_t, "ve_attn0_q");
-            ggml_set_output(q_t);
-            ggml_build_forward_expand(front_cache.gf, q_t);
-            ggml_tensor * k_t = dense_matmul_time_ggml(front_cache.ctx, front_cache.text_in_t,
-                require_source_tensor(model, "vector_estimator:onnx::MatMul_3102"),
-                require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.W_key.linear.bias"));
-            ggml_set_name(k_t, "ve_attn0_k");
-            ggml_set_output(k_t);
-            ggml_build_forward_expand(front_cache.gf, k_t);
-            // pack V into the layout
-            // `run_text_attention_cache_gpu` consumes via
-            // `ggml_backend_tensor_copy(v_src, v_tc_in)`.  See the
-            // identical transpose in `build_group_graph_cache` +
-            // the header doc on `apply_rope_to_packed_qk` in
-            // `supertonic_internal.h`.  Matmul output is ne=[L_kv,
-            // HD] channel-major-flat; v_tc_in expects ne=[HD,
-            // L_kv] time-major-flat.  Legacy host bridge
-            // downloads `ve_attn0_v` via `tensor_raw_f32` to get
-            // bytes in the time-major-flat shape scalar
-            // `apply_rope` / `flash_attention_qkv` references.
-            ggml_tensor * v_matmul = dense_matmul_time_ggml(front_cache.ctx, front_cache.text_in_t,
-                require_source_tensor(model, "vector_estimator:onnx::MatMul_3103"),
-                require_source_tensor(model, "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.W_value.linear.bias"));
-            ggml_tensor * v_t = ggml_cont(front_cache.ctx,
-                ggml_transpose(front_cache.ctx, v_matmul));
-            ggml_set_name(v_t, "ve_attn0_v");
-            ggml_set_output(v_t);
-            ggml_build_forward_expand(front_cache.gf, v_t);
-
-            // F23 — same in-graph RoPE wiring as the per-group
-            // graph cache: produce post-rotation
-            // `ve_attn0_q_rope` / `ve_attn0_k_rope` outputs so the
-            // call site below can drop the host `apply_rope`
-            // round-trips.  Falls through to the legacy host
-            // rotation path when the GGUF didn't ship theta.
-            const int FRONT_H = H_text;
-            const int FRONT_D = 64;
-            const int FRONT_HALF = FRONT_D / 2;
-            front_cache.apply_rope =
-                (int) model.vector_rope_theta.size() == FRONT_HALF;
-            if (front_cache.apply_rope) {
-                // RoPE cos/sin tables are cache-lifetime constants
-                // (depend only on L / text_len / θ).  Mark INPUT + OUTPUT
-                // so gallocr keeps the buffers alive across compute
-                // passes — see the matching note in build_group_graph_cache.
-                front_cache.q_cos_in = ggml_new_tensor_2d(front_cache.ctx,
-                    GGML_TYPE_F32, FRONT_HALF, L);
-                ggml_set_name(front_cache.q_cos_in, "ve_attn0_q_rope_cos");
-                ggml_set_input(front_cache.q_cos_in);  ggml_set_output(front_cache.q_cos_in);
-                front_cache.q_sin_in = ggml_new_tensor_2d(front_cache.ctx,
-                    GGML_TYPE_F32, FRONT_HALF, L);
-                ggml_set_name(front_cache.q_sin_in, "ve_attn0_q_rope_sin");
-                ggml_set_input(front_cache.q_sin_in);  ggml_set_output(front_cache.q_sin_in);
-                front_cache.k_cos_in = ggml_new_tensor_2d(front_cache.ctx,
-                    GGML_TYPE_F32, FRONT_HALF, text_len);
-                ggml_set_name(front_cache.k_cos_in, "ve_attn0_k_rope_cos");
-                ggml_set_input(front_cache.k_cos_in);  ggml_set_output(front_cache.k_cos_in);
-                front_cache.k_sin_in = ggml_new_tensor_2d(front_cache.ctx,
-                    GGML_TYPE_F32, FRONT_HALF, text_len);
-                ggml_set_name(front_cache.k_sin_in, "ve_attn0_k_rope_sin");
-                ggml_set_input(front_cache.k_sin_in);  ggml_set_output(front_cache.k_sin_in);
-                ggml_tensor * q_rope = apply_rope_to_packed_qk(front_cache.ctx,
-                    q_t, front_cache.q_cos_in, front_cache.q_sin_in,
-                    FRONT_H, FRONT_D);
-                ggml_set_name(q_rope, "ve_attn0_q_rope");
-                ggml_set_output(q_rope);
-                ggml_build_forward_expand(front_cache.gf, q_rope);
-                ggml_tensor * k_rope = apply_rope_to_packed_qk(front_cache.ctx,
-                    k_t, front_cache.k_cos_in, front_cache.k_sin_in,
-                    FRONT_H, FRONT_D);
-                ggml_set_name(k_rope, "ve_attn0_k_rope");
-                ggml_set_output(k_rope);
-                ggml_build_forward_expand(front_cache.gf, k_rope);
-            }
-
-            front_cache.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
-            if (!front_cache.allocr) {
-                ggml_free(front_cache.ctx);
-                front_cache = {};
-                throw std::runtime_error("ggml_gallocr_new failed");
-            }
-            if (!ggml_gallocr_reserve(front_cache.allocr, front_cache.gf)) {
-                ggml_gallocr_free(front_cache.allocr);
-                ggml_free(front_cache.ctx);
-                front_cache = {};
-                throw std::runtime_error("ggml_gallocr_reserve failed");
-            }
-            ggml_gallocr_alloc_graph(front_cache.allocr, front_cache.gf);
-
-            // F23 — upload cos/sin tables for the in-graph RoPE
-            // rotation.  These inputs depend only on (L, text_len,
-            // theta), all stable for the cache's lifetime; the
-            // upload is one-shot at build time.
-            if (front_cache.apply_rope) {
-                const int FRONT_HALF = 32;
-                std::vector<float> q_cos, q_sin, k_cos, k_sin;
-                make_rope_cos_sin_tables(model.vector_rope_theta.data(),
-                                         L, FRONT_HALF, q_cos, q_sin);
-                make_rope_cos_sin_tables(model.vector_rope_theta.data(),
-                                         text_len, FRONT_HALF, k_cos, k_sin);
-                ggml_backend_tensor_set(front_cache.q_cos_in, q_cos.data(),
-                                        0, q_cos.size() * sizeof(float));
-                ggml_backend_tensor_set(front_cache.q_sin_in, q_sin.data(),
-                                        0, q_sin.size() * sizeof(float));
-                ggml_backend_tensor_set(front_cache.k_cos_in, k_cos.data(),
-                                        0, k_cos.size() * sizeof(float));
-                ggml_backend_tensor_set(front_cache.k_sin_in, k_sin.data(),
-                                        0, k_sin.size() * sizeof(float));
-            }
+            build_front_block_cache(front_cache, model, L, text_len, include_ggml_trace);
         }
         // round 12 — reuse-or-rebuild done; expose the
         // cache's compute graph + input tensors under the variable
@@ -5946,30 +5929,173 @@ void release_vector_estimator_thread_local_caches() {
 }
 
 // ---- memory-fit measure (supertonic_internal.h) -----------------------------
-// Sizes the vector estimator's dominant resident cache -- the all-steps-in-one
-// loop graph the non-CPU dispatch path builds -- at (L = latent_len,
-// text_len, total_steps), through the exact builder the runtime uses.
-// The CPU multi-cache path and the SUPERTONIC_DISABLE_LOOP_GRAPH per-step
-// path are not modelled; the caller must refuse those configurations rather
-// than understate them.
-bool supertonic_fit_measure_vector(const supertonic_model & m, int L, int text_len,
-                                   int total_steps, uint64_t & bytes, std::string * error) {
+// Sizes the vector estimator's resident thread_local caches at (L = latent_len,
+// text_len, total_steps) on the route supertonic_vector_loop_ggml takes. Off
+// the CPU kernels that is the all-steps-in-one loop graph. On them it is the
+// per-step set supertonic_vector_trace_proj_ggml keeps: the front block, three
+// groups, eight attention graphs, four style QKV graphs, four style residuals
+// and the tail, with the input scratchpads of the front block and the groups.
+// Both CFG passes run through that one set. Each graph goes through the
+// builder the runtime uses, so the priced graphs are the executed graphs by
+// construction. In measure mode (real_alloc=false, the fit path) nothing is
+// allocated and nothing runs; the parity probe (real_alloc=true, test-only)
+// allocates the same graphs for real to anchor the size. The per-step
+// one-graph route (loop graph disabled by env) and the scheduler route are
+// not modelled and are refused.
+static uint64_t vector_graph_arena_bytes(const supertonic_model & m, ggml_cgraph * gf,
+                                         bool real_alloc) {
+    if (supertonic_use_sched(m, gf)) {
+        throw std::runtime_error("vector-estimator scheduler route not modelled");
+    }
+    if (!real_alloc) return supertonic_measure_graph_arena(m, gf);
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m.backend));
+    if (!allocr) throw std::runtime_error("ggml_gallocr_new (parity probe) failed");
+    if (!ggml_gallocr_reserve(allocr, gf)) {
+        ggml_gallocr_free(allocr);
+        throw std::runtime_error("ggml_gallocr_reserve (parity probe) failed");
+    }
+    const size_t size = ggml_gallocr_get_buffer_size(allocr, 0);
+    ggml_gallocr_free(allocr);
+    return size;
+}
+
+static uint64_t vector_islands_bytes(const supertonic_model & m, int L, int text_len,
+                                     int total_steps, bool real_alloc) {
+    const int C = 512;
+    const int Cin = m.hparams.latent_channels;
+    const int H_text = m.hparams.vector_text_attn_heads;
+    const auto block = [](int index) {
+        return "vector_estimator:tts.ttl.vector_field.main_blocks." + std::to_string(index);
+    };
+    uint64_t total = 0;
+
+    {
+        supertonic_measure_cache<ve_front_block_graph_cache> scope(free_front_block_cache);
+        size_t inputs = 0;
+        build_front_block_cache(scope.cache, m, L, text_len, /*trace_outputs=*/false,
+                                real_alloc ? nullptr : &inputs);
+        if (real_alloc) {
+            total += ggml_gallocr_get_buffer_size(scope.cache.allocr, 0);
+            if (scope.cache.input_buf) total += ggml_backend_buffer_get_size(scope.cache.input_buf);
+        } else {
+            total += inputs + supertonic_measure_graph_arena(m, scope.cache.gf);
+        }
+    }
+
+    const auto attention = [&](int kv_len, int n_heads, int head_dim, int out_id,
+                               const std::string & out_bias) {
+        supertonic_measure_cache<vector_text_attention_cache> scope(free_text_attention_cache);
+        build_text_attention_cache(scope.cache, m, L, kv_len, n_heads, head_dim,
+                                   matmul_name(out_id), out_bias);
+        total += vector_graph_arena_bytes(m, scope.cache.gf, real_alloc);
+    };
+    const auto style_qkv = [&](const vector_step_group_names & names, int norm_block,
+                               const std::string & attn_tag, const std::string & style_tag,
+                               const std::string & post_name) {
+        supertonic_measure_cache<vector_res_style_qkv_cache> scope(free_res_style_qkv_cache);
+        build_res_style_qkv_cache(scope.cache, m, L, C, norm_block, norm_block + 1, norm_block + 2,
+                                  matmul_name(names.style_q), matmul_name(names.style_k),
+                                  matmul_name(names.style_v),
+                                  attn_tag + "_residual", attn_tag + "_norm", post_name,
+                                  style_tag + "_q", style_tag + "_k_tanh", style_tag + "_v",
+                                  /*trace_outputs=*/false);
+        total += vector_graph_arena_bytes(m, scope.cache.gf, real_alloc);
+    };
+    const auto style_residual = [&](int norm_block) {
+        supertonic_measure_cache<vector_style_residual_graph_cache> scope(free_style_residual_cache);
+        size_t size = 0;
+        build_style_residual_cache(scope.cache, m, L, C, norm_block, /*trace_outputs=*/false,
+                                   real_alloc ? nullptr : &size);
+        if (real_alloc) size = ggml_gallocr_get_buffer_size(scope.cache.allocr, 0);
+        total += size;
+    };
+    const auto attention_tail = [&](int group, const std::string & attn_tag,
+                                    const std::string & style_tag) {
+        const vector_step_group_names & names = kGroupNames[group];
+        const int base = group * kVectorBlocksPerGroup;
+        attention(text_len, H_text, 64, names.attn_out, block(base + 3) + ".attn.out_fc.linear.bias");
+        style_qkv(names, base + 3, attn_tag, style_tag,
+                  "ve_" + (group == 0 ? std::string() : "g" + std::to_string(group) + "_") +
+                      "block" + std::to_string(base + 4) + "_convnext0");
+        attention(50, 2, 128, names.style_out, block(base + 5) + ".attention.out_fc.linear.bias");
+        style_residual(base + 5);
+    };
+
+    attention_tail(0, "ve_attn0", "ve_style0");
+    for (int group = 1; group < kVectorGroups; ++group) {
+        const vector_step_group_names & names = kGroupNames[group];
+        const int base = group * kVectorBlocksPerGroup;
+        const std::string tag = "ve_g" + std::to_string(group);
+        {
+            supertonic_measure_cache<vector_group_graph_cache> scope(free_group_graph_cache);
+            size_t inputs = 0;
+            build_group_graph_cache(scope.cache, m, L, C, group, base, base + 1,
+                                    matmul_name(names.t_linear), base + 2, text_len,
+                                    matmul_name(names.attn_q), matmul_name(names.attn_k),
+                                    matmul_name(names.attn_v),
+                                    tag + "_attn_q", tag + "_attn_k", tag + "_attn_v",
+                                    /*trace_outputs=*/false, real_alloc ? nullptr : &inputs);
+            if (real_alloc && scope.cache.input_buf) {
+                inputs = ggml_backend_buffer_get_size(scope.cache.input_buf);
+            }
+            total += inputs + vector_graph_arena_bytes(m, scope.cache.gf, real_alloc);
+        }
+        attention_tail(group, tag + "_attn", tag + "_style");
+    }
+
+    supertonic_measure_cache<vector_tail_graph_cache> tail(free_tail_graph_cache);
+    build_tail_graph_cache(tail.cache, m, L, C, Cin, total_steps, /*trace_outputs=*/false);
+    total += vector_graph_arena_bytes(m, tail.cache.gf, real_alloc);
+    return total;
+}
+
+// The graphs take as inputs what the host computes from weights it reads by
+// name: the time embedding's MLP, the style key constant, the CFG unconditional
+// tokens, and on the loop graph the RoPE theta. Their presence is checked here
+// so a GGUF missing one fails the measure instead of the synthesis.
+static void require_vector_host_weights(const supertonic_model & m, bool loop_graph) {
+    const std::string time_mlp = "vector_estimator:tts.ttl.vector_field.time_encoder.mlp.";
+    for (const char * name : {"0.linear.weight", "0.linear.bias", "2.linear.weight", "2.linear.bias"}) {
+        require_source_tensor(m, time_mlp + name);
+    }
+    require_source_tensor(m, "vector_estimator:/Expand_output_0");
+    if (m.hparams.cfg_enabled()) {
+        const std::string masker = "vector_estimator:tts.ttl.uncond_masker.";
+        for (const char * name : {"text_special_token", "style_key_special_token",
+                                  "style_value_special_token"}) {
+            require_source_tensor(m, masker + name);
+        }
+    }
+    if (loop_graph) {
+        require_source_tensor(m, "vector_estimator:tts.ttl.vector_field.main_blocks.3.attn.theta");
+    }
+}
+
+static bool vector_fit_impl(const supertonic_model & m, int L, int text_len, int total_steps,
+                            uint64_t & bytes, std::string * error, bool real_alloc) {
     bytes = 0;
-    if (model_prefers_cpu_kernels(m) ||
-        std::getenv("SUPERTONIC_DISABLE_LOOP_GRAPH") != nullptr ||
-        std::getenv("SUPERTONIC_DISABLE_ONE_GRAPH") != nullptr) {
+    const bool cpu_kernels = model_prefers_cpu_kernels(m);
+    if (!cpu_kernels &&
+        (std::getenv("SUPERTONIC_DISABLE_LOOP_GRAPH") != nullptr ||
+         std::getenv("SUPERTONIC_DISABLE_ONE_GRAPH") != nullptr)) {
         if (error) {
             *error = "vector-estimator dispatch path not modelled "
-                     "(CPU multi-cache / loop-graph disabled)";
+                     "(loop graph disabled by env)";
         }
         return false;
     }
     try {
+        require_vector_host_weights(m, /*loop_graph=*/!cpu_kernels);
         supertonic_op_dispatch_scope dispatch(m);
-        vector_loop_one_graph_cache cache;
+        if (cpu_kernels) {
+            bytes = vector_islands_bytes(m, L, text_len, total_steps, real_alloc);
+            return true;
+        }
+        supertonic_measure_cache<vector_loop_one_graph_cache> scope(free_vector_loop_one_graph_cache);
         size_t sz = 0;
-        build_vector_loop_one_graph_cache(cache, m, L, text_len, total_steps, &sz);
-        free_vector_loop_one_graph_cache(cache);
+        build_vector_loop_one_graph_cache(scope.cache, m, L, text_len, total_steps,
+                                          real_alloc ? nullptr : &sz);
+        if (real_alloc && scope.cache.allocr) sz = ggml_gallocr_get_buffer_size(scope.cache.allocr, 0);
         bytes = sz;
         return true;
     } catch (const std::exception & e) {
@@ -5978,24 +6104,29 @@ bool supertonic_fit_measure_vector(const supertonic_model & m, int L, int text_l
     }
 }
 
-// Real-allocation parity probe (test support): the same builder, reserved and
+// supertonic_vector_trace_proj_ggml downloads five [L, C] vectors per group
+// (the front block and groups 1..3) and keeps all twenty alive until the tail.
+// Each download goes through tensor_to_time_channel, which holds the raw copy
+// and the transposed result together, so the peak is the twentieth download:
+// 19 live vectors plus 2.
+uint64_t supertonic_fit_vector_host_bytes(const supertonic_model & m, int L) {
+    if (!model_prefers_cpu_kernels(m)) return 0;
+    constexpr uint64_t C = 512;
+    constexpr uint64_t live_at_peak = kVectorGroups * 5 - 1 + 2;
+    return live_at_peak * (uint64_t) L * C * sizeof(float);
+}
+
+bool supertonic_fit_measure_vector(const supertonic_model & m, int L, int text_len,
+                                   int total_steps, uint64_t & bytes, std::string * error) {
+    return vector_fit_impl(m, L, text_len, total_steps, bytes, error, /*real_alloc=*/false);
+}
+
+// Real-allocation parity probe (test support): the same builders, reserved and
 // allocated for real; anchors the size-only measure above byte for byte.
 bool supertonic_fit_parity_probe_vector(const supertonic_model & m, int L, int text_len,
                                         int total_steps, uint64_t & bytes,
                                         std::string * error) {
-    bytes = 0;
-    try {
-        supertonic_op_dispatch_scope dispatch(m);
-        vector_loop_one_graph_cache cache;
-        build_vector_loop_one_graph_cache(cache, m, L, text_len, total_steps,
-                                          /*measure=*/nullptr);
-        if (cache.allocr) bytes = ggml_gallocr_get_buffer_size(cache.allocr, 0);
-        free_vector_loop_one_graph_cache(cache);
-        return true;
-    } catch (const std::exception & e) {
-        if (error) *error = e.what();
-        return false;
-    }
+    return vector_fit_impl(m, L, text_len, total_steps, bytes, error, /*real_alloc=*/true);
 }
 
 } // namespace tts_cpp::supertonic::detail

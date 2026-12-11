@@ -317,6 +317,8 @@ llama_test(test-llama-archs NAME test-qsa-one-seq-rows ARGS --qsa-one-seq-rows)
 llama_test(test-llama-archs NAME test-hadamard-contracts ARGS --hadamard-contracts)
 llama_test(test-llama-archs NAME test-layer-inp-pos-min ARGS --layer-inp-pos-min)
 llama_test(test-llama-archs NAME test-fit-borrowing-draft ARGS --fit-borrowing-draft)
+llama_test(test-llama-archs NAME test-fit-draft-repacked-weights ARGS --fit-draft-repacked-weights)
+llama_test(test-llama-archs NAME test-fit-mapped-ranges ARGS --fit-mapped-ranges)
 llama_test(test-llama-archs NAME test-moe-no-output-ubatches ARGS --moe-no-output-ubatches)
 set_tests_properties(test-moe-no-output-ubatches PROPERTIES ENVIRONMENT GGML_SCHED_DEBUG_REALLOC=1)
 if (NOT GGML_WEBGPU)
@@ -968,9 +970,125 @@ if (LLAMA_COREML_FFN)
     target_link_libraries(test-metal-custom PRIVATE ggml ggml-metal "-framework Foundation" "-framework Metal")
     llama_test(test-metal-custom)
     set_tests_properties(test-metal-custom PROPERTIES SKIP_RETURN_CODE 77)
+    # the device reads the variable once at init, so private Metal buffers need their own processes
+    llama_test(test-metal-custom NAME test-metal-custom-private-buffers)
+    set_tests_properties(test-metal-custom-private-buffers PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GGML_METAL_SHARED_BUFFERS_DISABLE=1")
+    llama_test(test-coreml-ffn NAME test-coreml-ffn-private-buffers)
+    set_tests_properties(test-coreml-ffn-private-buffers PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GGML_METAL_SHARED_BUFFERS_DISABLE=1")
     add_executable(test-coreml-ffn-export test-coreml-ffn-export.cpp)
     target_compile_features(test-coreml-ffn-export PRIVATE cxx_std_17)
     target_include_directories(test-coreml-ffn-export PRIVATE ${PROJECT_BINARY_DIR}/src)
     target_link_libraries(test-coreml-ffn-export PRIVATE ggml)
     llama_test(test-coreml-ffn-export)
+endif()
+
+if (TARGET ggml-cuda)
+    get_target_property(ggml_cuda_definitions ggml-cuda COMPILE_DEFINITIONS)
+endif()
+
+if (TARGET ggml-cuda AND "GGML_CUDA_H3_FLASH_ATTN" IN_LIST ggml_cuda_definitions)
+    if (GGML_CUDA_CUTLASS AND NOT GGML_CUDA_FORCE_MMQ AND NOT GGML_CUDA_FORCE_CUBLAS)
+        add_test(NAME test-cuda-h3-cutlass
+            COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_H3_FLASH_ATTN
+                $<TARGET_FILE:test-cuda-h3-attention> --cutlass $<TARGET_FILE:test-backend-ops>)
+        set_tests_properties(test-cuda-h3-cutlass PROPERTIES
+            FAIL_REGULAR_EXPRESSION "not supported;can_implement failed;initialize failed" SKIP_RETURN_CODE 77)
+    endif()
+    add_executable(test-cuda-h3-attention test-cuda-h3-attention.cpp)
+    target_link_libraries(test-cuda-h3-attention PRIVATE ggml)
+    if (GGML_BACKEND_DL)
+        add_dependencies(test-cuda-h3-attention ggml-cuda)
+    else()
+        target_link_libraries(test-cuda-h3-attention PRIVATE ggml-cuda)
+    endif()
+    add_test(NAME test-cuda-h3-attention-ggml
+        COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_H3_FLASH_ATTN
+            $<TARGET_FILE:test-cuda-h3-attention>)
+    set_tests_properties(test-cuda-h3-attention-ggml PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME test-cuda-h3-attention-flash
+        COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_DISABLE_FUSION
+            GGML_CUDA_H3_FLASH_ATTN=1
+            $<TARGET_FILE:test-cuda-h3-attention> --flash)
+    set_tests_properties(test-cuda-h3-attention-flash PROPERTIES
+        ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1" SKIP_RETURN_CODE 77)
+    add_test(NAME test-cuda-h3-attention-near-zero-unfused
+        COMMAND ${CMAKE_COMMAND} -E env GGML_CUDA_DISABLE_FUSION=1 GGML_CUDA_H3_FLASH_ATTN=1
+            $<TARGET_FILE:test-cuda-h3-attention> --near-zero)
+    set_tests_properties(test-cuda-h3-attention-near-zero-unfused PROPERTIES SKIP_RETURN_CODE 77)
+    if (GGML_CUDA_GRAPHS)
+        add_test(NAME test-cuda-h3-attention-graphs
+            COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_DISABLE_GRAPHS --unset=GGML_CUDA_DISABLE_FUSION
+                GGML_CUDA_H3_FLASH_ATTN=1 $<TARGET_FILE:test-cuda-h3-attention> --graphs)
+        set_tests_properties(test-cuda-h3-attention-graphs PROPERTIES
+            ENVIRONMENT "GGML_CUDA_GRAPH_DEBUG=1" SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
+
+if (TARGET ggml-cuda AND NOT GGML_CUDA_FORCE_MMQ AND NOT GGML_CUDA_FORCE_CUBLAS)
+    add_executable(test-cuda-h3-projection test-cuda-h3-projection.cpp)
+    target_link_libraries(test-cuda-h3-projection PRIVATE ggml)
+    if (GGML_BACKEND_DL)
+        add_dependencies(test-cuda-h3-projection ggml-cuda)
+    else()
+        target_link_libraries(test-cuda-h3-projection PRIVATE ggml-cuda)
+    endif()
+
+    foreach(projection RANGE 0 3)
+        add_test(NAME test-cuda-h3-projection-${projection}
+            COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE
+                GGML_CUDA_H3_BF16_PROJECTIONS=1 $<TARGET_FILE:test-cuda-h3-projection> ${projection} bf16)
+        set_tests_properties(test-cuda-h3-projection-${projection} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+    add_test(NAME test-cuda-h3-projection-unset
+        COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE --unset=GGML_CUDA_H3_BF16_PROJECTIONS
+            $<TARGET_FILE:test-cuda-h3-projection> 3 off)
+    add_test(NAME test-cuda-h3-projection-f32-op
+        COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE
+            GGML_CUDA_H3_BF16_PROJECTIONS=1 $<TARGET_FILE:test-cuda-h3-projection> 3 f32-op)
+    set_tests_properties(test-cuda-h3-projection-unset test-cuda-h3-projection-f32-op PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(precision IN ITEMS AUTO Auto FP32 FP16 BF16)
+        if (precision STREQUAL "AUTO" OR precision STREQUAL "Auto")
+            set(expected bf16)
+        else()
+            set(expected off)
+        endif()
+        add_test(NAME test-cuda-h3-projection-override-${precision}
+            COMMAND ${CMAKE_COMMAND} -E env GGML_CUDA_H3_BF16_PROJECTIONS=1 GGML_CUDA_CUBLAS_COMPUTE_TYPE=${precision}
+                $<TARGET_FILE:test-cuda-h3-projection> 3 ${expected})
+        set_tests_properties(test-cuda-h3-projection-override-${precision} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+    add_test(NAME test-cuda-h3-projection-padded
+        COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE
+            GGML_CUDA_H3_BF16_PROJECTIONS=1 GGML_CUDA_DISABLE_GRAPHS=1 $<TARGET_FILE:test-cuda-h3-projection> 3 padded)
+    set_tests_properties(test-cuda-h3-projection-padded PROPERTIES SKIP_RETURN_CODE 77)
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT GGML_CUDA_NO_VMM)
+        find_package(CUDAToolkit REQUIRED)
+        add_library(test-cuda-h3-projection-oom SHARED test-cuda-h3-projection-oom.cpp)
+        target_include_directories(test-cuda-h3-projection-oom PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(test-cuda-h3-projection-oom PRIVATE ${CMAKE_DL_LIBS})
+        add_dependencies(test-cuda-h3-projection test-cuda-h3-projection-oom)
+        set(h3_oom_reservations 1 2)
+        if (NOT GGML_STATIC)
+            list(APPEND h3_oom_reservations 3 4)
+        endif()
+        foreach(reservation IN LISTS h3_oom_reservations)
+            add_test(NAME test-cuda-h3-projection-oom-${reservation}
+                COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE --unset=GGML_CUDA_TEST_VMM_RESERVE_FAIL
+                    GGML_CUDA_H3_BF16_PROJECTIONS=1 GGML_CUDA_DISABLE_GRAPHS=1 GGML_TEST_H3_SCRATCH_RESERVATION=${reservation}
+                    LD_PRELOAD=$<TARGET_FILE:test-cuda-h3-projection-oom> $<TARGET_FILE:test-cuda-h3-projection> 3 fallback)
+            set_tests_properties(test-cuda-h3-projection-oom-${reservation} PROPERTIES SKIP_RETURN_CODE 77)
+            if (GGML_CUDA_GRAPHS AND reservation GREATER_EQUAL 3)
+                add_test(NAME test-cuda-h3-projection-oom-${reservation}-graphs
+                    COMMAND ${CMAKE_COMMAND} -E env --unset=GGML_CUDA_CUBLAS_COMPUTE_TYPE
+                        --unset=GGML_CUDA_TEST_VMM_RESERVE_FAIL --unset=GGML_CUDA_DISABLE_GRAPHS
+                        GGML_CUDA_H3_BF16_PROJECTIONS=1 GGML_CUDA_GRAPH_DEBUG=1
+                        GGML_TEST_H3_SCRATCH_RESERVATION=${reservation}
+                        LD_PRELOAD=$<TARGET_FILE:test-cuda-h3-projection-oom>
+                        $<TARGET_FILE:test-cuda-h3-projection> 3 fallback-graphs)
+                set_tests_properties(test-cuda-h3-projection-oom-${reservation}-graphs PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
+        endforeach()
+    endif()
 endif()

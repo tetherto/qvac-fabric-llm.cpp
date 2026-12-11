@@ -92,6 +92,7 @@ struct StreamingOptions {
     float energy_vad_threshold_db = -35.0f;
     int   energy_vad_window_ms    = 30;
     int   energy_vad_hangover_ms  = 200;
+
 };
 
 struct StreamingSegment {

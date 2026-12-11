@@ -15,7 +15,7 @@ usage: weekly.sh [--quick] [--families a,b] [--backends a,b] [--no-update] [--no
   --quick       run the QUICK_FAMILIES subset with one timed iteration per family
   --families    comma-separated family names from families.json (default: all)
   --backends    comma-separated backends (default: cpu,cuda,vulkan on Linux; cpu,metal on macOS)
-  --no-update   keep the current engine and ggml checkouts
+  --no-update   keep the current source checkouts
   --no-mail     write the report but do not e-mail it
   --label NAME  suffix for the run directory (runs/<date>-NAME)
 USAGE
@@ -164,6 +164,9 @@ main() {
   if [ "$UPDATE" = 1 ]; then update_sources || fail "source update failed"; fi
   [ -d "$ENGINE_CHECKOUT/.git" ] || fail "no engine checkout at $ENGINE_CHECKOUT"
   engine_source_present || fail "no engine sources at $ENGINE_SRC"
+  if [ "$UPDATE" = 0 ] && ! ggml_is_overridden; then
+    in_tree_ggml_present || fail "missing in-tree ggml at $(ggml_cmake_source). Set GGML_PIN or GGML_BRANCH to use another checkout."
+  fi
   FAMILIES="$(selected_families)"
   export SELECTED_FAMILIES="$FAMILIES"
   apply_quick_iterations

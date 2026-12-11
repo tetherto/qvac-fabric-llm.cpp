@@ -4112,6 +4112,16 @@ if (TTS_CPP_BUILD_TESTS)
         LABEL    "fixture"
         ARGS     "${_tcb_super3_gguf}" "99"
         REQUIRES "${_tcb_super3_gguf}")
+    # The hybrid duration route on the CPU, which a build without
+    # Accelerate/CBLAS takes only with the one-graph disabled. The flag is
+    # read once per process, hence its own test.
+    tts_cpp_register_test(test-supertonic-fit-params-duration-hybrid
+        EXE      test-supertonic-fit-params
+        LABEL    "fixture"
+        ARGS     "${_tcb_super_gguf}" "0"
+        REQUIRES "${_tcb_super_gguf}")
+    set_property(TEST test-supertonic-fit-params-duration-hybrid APPEND PROPERTY ENVIRONMENT
+                 "SUPERTONIC_DISABLE_DURATION_ONE_GRAPH=1")
 
     # Chatterbox fit parity: metadata-only projection vs a real T3 load +
     # eval and a real S3Gen synthesis, byte for byte per buffer/arena.

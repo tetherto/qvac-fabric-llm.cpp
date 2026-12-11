@@ -2288,6 +2288,7 @@ AttributedTranscriptionResult transcribe_samples_with_speakers(
 struct StreamSession::Impl {
     Engine::Impl *      engine_impl = nullptr;
     StreamingOptions    opts;
+    int auto_language_gate_ms = kTranscribePsyEuGateSeconds * 1000;
     StreamingCallback   on_segment;
 
     int chunk_samples           = 0;
@@ -2659,7 +2660,7 @@ bool StreamSession::Impl::resolve_eu_route() {
     if (eu_route_resolved || model.model_variant != "transcribepsy-250m-eu") return true;
     const auto & language = engine_impl->opts.language;
     const bool automatic = language.empty() || language == "auto";
-    const size_t gate_samples = (size_t) kTranscribePsyEuGateSeconds * opts.sample_rate;
+    const size_t gate_samples = (size_t) auto_language_gate_ms * opts.sample_rate / 1000;
     if (automatic && pending.size() < gate_samples && !finalized) return false;
     const int samples = (int) std::min(pending.size(), gate_samples);
     if (samples == 0) return false;
@@ -2934,6 +2935,14 @@ void StreamSession::cancel() {
 
 std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & requested,
                                                     StreamingCallback on_segment) {
+    return stream_start(requested, std::move(on_segment), 0);
+}
+
+std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & requested,
+                                                    StreamingCallback on_segment,
+                                                    int auto_language_gate_ms) {
+    const int gate_ms = resolve_auto_language_gate_ms(auto_language_gate_ms,
+        kTranscribePsyEuGateSeconds * 1000);
     auto opts = resolve_transcription_stream_options(pimpl_->model, requested);
     if (pimpl_->model.model_type == ParakeetModelType::TDT &&
         pimpl_->model.model_variant != "transcribepsy-250m-eu") {
@@ -2961,6 +2970,7 @@ std::unique_ptr<StreamSession> Engine::stream_start(const StreamingOptions & req
     auto impl = std::make_unique<StreamSession::Impl>();
     impl->engine_impl  = pimpl_.get();
     impl->opts         = opts;
+    impl->auto_language_gate_ms = gate_ms;
     impl->on_segment   = std::move(on_segment);
 
     if (pimpl_->model.model_type == ParakeetModelType::NEMOTRON) {
