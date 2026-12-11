@@ -1,6 +1,7 @@
 #pragma once
 
 #include "conversation/pipeline.h"
+#include "conversation/tools.h"
 
 #include <cstdint>
 #include <memory>
@@ -51,6 +52,8 @@ struct LanguageModelConfig {
     // Private reasoning is separate from the final-answer token budget.
     bool reasoning = false;
     int reasoning_tokens = default_reasoning_tokens;
+    std::vector<ConversationTool> tools;
+    int tool_max_tokens = 3072;
 };
 
 struct SynthesizerConfig {

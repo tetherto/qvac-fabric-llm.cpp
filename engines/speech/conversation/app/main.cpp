@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "control.h"
+#include "host_tools.h"
 #include "events.h"
 #include "options.h"
 #include "startup.h"
@@ -535,6 +536,14 @@ void configure_speech_detection(Options & options, EventWriter & events) {
 }
 
 int run_session(Options options, EventWriter & events) {
+    std::string workspace_inventory;
+    options.language_model.tools = make_host_tools(options.desktop_tools, options.tool_workspace, &workspace_inventory);
+    if (!workspace_inventory.empty()) {
+        options.pipeline.runtime_context += "\nFiles in the workspace at session startup: " + workspace_inventory + ".";
+    }
+    if (options.tool_workspace.empty()) {
+        options.language_model.tool_max_tokens = options.language_model.max_tokens;
+    }
     Cancellation cancellation;
     SessionControl controls(cancellation, options.control_stdin);
     report_state(events, "loading", "Loading language model and " + options.synthesizer.engine + " TTS" +

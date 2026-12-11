@@ -126,6 +126,58 @@ Qwen4 text chat format and defaults to immediate answers. Use
 `--temperature 1.0 --top-p 0.95 --top-k 20 --repeat-penalty 1.0` to
 match the profile when running the native CLI directly.
 
+### Desktop tool calls on macOS
+
+Add `--desktop-tools` with a Qwen4 language model to let the assistant open
+Calculator, Calendar, or Notes. Say “Please open Calculator” after the
+microphone is ready. Qwen4 requests the action, the host opens the application,
+and the model receives the launch result before giving a spoken response.
+The same flag can be passed to the clean terminal view after the log path.
+
+### Registering tools
+
+An application can supply its own tools in `LanguageModelConfig::tools`
+before calling `make_language_model`. Each `ConversationTool` declares a name,
+description, JSON object schema, and callback. Fabric uses the Qwen4 GGUF's
+tool-capable chat template and validates arguments before dispatch. The
+callback runs synchronously on the generation thread and receives the turn's
+cancellation signal. The host owns permission checks and domain-specific validation.
+
+The supported schema is a closed object with up to 16 named properties and
+six required names. Properties support `string`, `boolean`, `integer` (JSON
+integer syntax), `number`, and `null`, with optional `enum` and `description`.
+The root accepts `properties`, `required`, `description`, and
+`additionalProperties: false` (the default for conversation tools).
+Unsupported schema keywords or types are rejected at registration.
+
+Fabric runs one call per model response and allows up to 12 call attempts per
+user turn. Each result is returned with its call ID. Repeating the same tool
+and arguments within a turn returns an error. Set `read_only` for tools that
+can safely run again and may need to read updated data.
+Argument schema failures can be corrected by the model. A malformed,
+incomplete, oversized, or unknown call gets one recovery reply with tools
+disabled. The wire payload is limited to 20 KiB and callback results to 24 KiB.
+Tool markup is kept out of speech.
+
+```cpp
+config.tools.push_back({
+    "lookup_order",
+    "Look up the status of an order by ID.",
+    R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})",
+    [&](std::string_view arguments_json, qvac::conversation::Cancellation & cancellation) {
+        return order_service.lookup(arguments_json, cancellation);
+    },
+});
+```
+
+#### CLI example tools
+
+Pass `--tool-workspace /path/to/folder` with a Qwen4 model to let it list and read
+supported text files in that folder and save Markdown, HTML, or text documents
+there. On macOS it can also open those documents in their default application.
+The model can use several tools in one turn. For a long document or several
+input files, allow more context, for example `--context 12288`.
+
 The smaller Qwen profile uses [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)
 through its text generation route. The pinned Unsloth Q4_K_M export is
 1,280,835,840 bytes and belongs at

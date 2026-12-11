@@ -1,4 +1,5 @@
 #include "conversation/adapters.h"
+#include "system_tool_chat.h"
 #include "speech_outcome.h"
 
 #include "ggml-backend.h"
@@ -23,11 +24,10 @@ constexpr float maximum_repeat_penalty = 2.0f;
 constexpr int maximum_repeat_history = 4096;
 constexpr uint32_t reasoning_token_budget = 192;
 constexpr int reasoning_phase_tokens = 64;
-
 void validate_language_model_config(const LanguageModelConfig & config) {
     if (config.model_path.empty() || config.threads <= 0 || config.gpu_layers < -1 ||
         config.context_tokens < minimum_context_tokens || config.batch_tokens <= 0 ||
-        config.max_tokens <= 0 || config.max_tokens >= config.context_tokens ||
+        config.max_tokens <= 0 || config.max_tokens >= config.context_tokens || config.tool_max_tokens <= 0 ||
         !std::isfinite(config.temperature) || config.temperature < 0 ||
         !std::isfinite(config.top_p) || config.top_p <= 0 || config.top_p > 1 || config.top_k <= 0 ||
         !std::isfinite(config.repeat_penalty) || config.repeat_penalty < minimum_repeat_penalty ||
@@ -49,8 +49,8 @@ void initialize_llama(const std::string & backends_dir) {
 
 std::string format_prompt(const std::vector<Message> & messages, const char * chat_template, bool qwen4) {
     std::vector<llama_chat_message> chat;
-    std::vector<std::string> assistant_history;
-    if (qwen4) assistant_history.reserve(messages.size());
+    std::vector<std::string> formatted_content;
+    if (qwen4) formatted_content.reserve(messages.size());
     std::size_t characters = 0;
     for (const auto & message : messages) {
         if (message.role != "system" && message.role != "user" && message.role != "assistant") {
@@ -60,9 +60,8 @@ std::string format_prompt(const std::vector<Message> & messages, const char * ch
         if (characters > maximum_prompt_bytes) throw std::invalid_argument("Chat prompt exceeds the byte limit");
         const char * content = message.content.c_str();
         if (qwen4 && message.role == "assistant") {
-            // The legacy ChatML renderer leaves out Qwen4's historical reasoning span.
-            assistant_history.push_back(detail::qwen4_assistant_content(message.content));
-            content = assistant_history.back().c_str();
+            formatted_content.push_back(detail::qwen4_assistant_content(message.content));
+            content = formatted_content.back().c_str();
         }
         chat.push_back({message.role.c_str(), content});
     }
@@ -112,6 +111,82 @@ std::vector<llama_token> fit_prompt(const llama_vocab * vocab, const std::vector
         if (end != bounded.end() - 1 && end->role == "assistant") ++end;
         bounded.erase(bounded.begin() + static_cast<std::ptrdiff_t>(first_history), end);
     }
+}
+
+bool trim_tool_history(std::vector<Message> & messages) {
+    const auto first = messages.begin() + (messages.front().role == "system" ? 1 : 0);
+    if (first == messages.end()) return false;
+    const auto next_user = std::find_if(first + 1, messages.end(), [](const Message & message) {
+        return message.role == "user";
+    });
+    if (next_user == messages.end()) return false;
+    messages.erase(first, next_user);
+    return true;
+}
+
+struct ToolPrompt {
+    std::vector<llama_token> tokens;
+    common_chat_session chat;
+};
+
+std::vector<llama_token> tokenize_tool_prompt(const llama_vocab * vocab, const common_chat_prompt & prompt) {
+    std::vector<llama_token> tokens;
+    std::size_t bytes = 0;
+    for (const auto & part : prompt.parts) {
+        if (part.text.size() > maximum_prompt_bytes - bytes) return {};
+        bytes += part.text.size();
+        if (part.text.empty()) continue;
+        // Jinja marks message and tool data so only template syntax becomes special tokens.
+        auto piece = common_tokenize(vocab, part.text, tokens.empty(), !part.is_input());
+        tokens.insert(tokens.end(), piece.begin(), piece.end());
+    }
+    return tokens;
+}
+
+common_chat_templates_inputs tool_chat_inputs(const std::vector<Message> & messages,
+        const std::vector<common_chat_msg> & history, const std::vector<common_chat_tool> & definitions,
+        std::string_view recovery) {
+    common_chat_templates_inputs inputs;
+    for (const auto & message : messages) {
+        if (message.role != "system" && message.role != "user" && message.role != "assistant") {
+            throw std::invalid_argument("Chat roles must be system, user, or assistant");
+        }
+        common_chat_msg chat;
+        chat.role = message.role;
+        chat.content = message.content;
+        inputs.messages.push_back(std::move(chat));
+    }
+    if (!recovery.empty()) {
+        if (inputs.messages.front().role != "system") {
+            common_chat_msg system;
+            system.role = "system";
+            inputs.messages.insert(inputs.messages.begin(), std::move(system));
+        }
+        inputs.messages.front().content += "\n" + std::string(recovery) +
+            " Reply to the user without calling tools. Use any earlier tool results and continue any reply already started.";
+    }
+    inputs.messages.insert(inputs.messages.end(), history.begin(), history.end());
+    inputs.tools = definitions;
+    inputs.tool_choice = definitions.empty() ? COMMON_CHAT_TOOL_CHOICE_NONE : COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.enable_thinking = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    return inputs;
+}
+
+ToolPrompt fit_tool_prompt(const llama_vocab * vocab, const common_chat_templates * templates,
+                          std::vector<Message> messages, const std::vector<common_chat_msg> & history,
+                          const std::vector<common_chat_tool> & definitions, std::string_view recovery,
+                          std::size_t token_limit, Cancellation & cancellation) {
+    if (messages.empty()) throw std::invalid_argument("LLM requires a conversation");
+    const auto system_prompt = detail::speech_system_prompt(messages);
+    do {
+        if (cancellation.cancelled()) return {};
+        detail::refresh_speech_outcome_context(messages, system_prompt);
+        common_chat_session chat(templates, nullptr, tool_chat_inputs(messages, history, definitions, recovery));
+        auto tokens = tokenize_tool_prompt(vocab, chat.prompt());
+        if (!tokens.empty() && tokens.size() <= token_limit) return {std::move(tokens), std::move(chat)};
+    } while (trim_tool_history(messages));
+    return {};
 }
 
 class AbortScope {
@@ -175,7 +250,7 @@ llama_sampler_ptr create_sampler(const LanguageModelConfig & config, const llama
 
 class LlamaLanguageModel final : public LanguageModel {
 public:
-    explicit LlamaLanguageModel(const LanguageModelConfig & config) : config_(config) {
+    explicit LlamaLanguageModel(const LanguageModelConfig & config) : config_(config), tools_(config.tools) {
         initialize_llama(config.backends_dir);
         auto model_options = llama_model_default_params();
         model_options.n_gpu_layers = config.gpu_layers;
@@ -204,6 +279,30 @@ public:
         assistant_prefill_ = detail::fast_assistant_prefill(capability_template);
         qwen4_reasoning_ = detail::uses_qwen4_chat(capability_template);
         qwen4_history_ = detail::uses_qwen4_chat(chat_template_) || (qwen4_reasoning_ && chat_template_ == "chatml");
+        if (!tools_.empty()) {
+            // A named ChatML override selects the legacy text renderer only.
+            const auto tool_template = config.chat_template == "chatml" ? std::string{} : config.chat_template;
+            tool_templates_ = common_chat_templates_init(model_.get(), tool_template);
+            const auto alternate = common_chat_templates_source(tool_templates_.get(), "tool_use");
+            const auto source = alternate.empty() ? common_chat_templates_source(tool_templates_.get()) : alternate;
+            const auto caps = common_chat_templates_get_caps(tool_templates_.get());
+            if (!detail::uses_qwen4_chat(source) || !caps.at("supports_tools").get<bool>() ||
+                !caps.at("supports_tool_calls").get<bool>()) {
+                throw std::invalid_argument("Registered tools require a Qwen4 tool-capable Jinja template");
+            }
+        }
+    }
+
+    void generate_turn(const std::vector<Message> & messages, const TokenCallback & callback,
+                       Cancellation & cancellation) override {
+        if (tools_.empty()) {
+            generate(messages, callback, cancellation);
+            return;
+        }
+        tools_.run_turn(callback, cancellation,
+            [&](const auto & history, const auto & definitions, const TokenCallback & reply, std::string_view recovery) {
+                return generate_tool_reply(messages, history, definitions, reply, cancellation, recovery);
+            });
     }
 
     void generate(const std::vector<Message> & messages, const TokenCallback & callback,
@@ -235,35 +334,85 @@ public:
     }
 
 private:
+    ToolReply generate_tool_reply(const std::vector<Message> & messages, const std::vector<common_chat_msg> & history,
+                                  const std::vector<common_chat_tool> & definitions, const TokenCallback & callback,
+                                  Cancellation & cancellation, std::string_view recovery) {
+        ToolReply answer;
+        answer.message.role = "assistant";
+        const auto * vocab = llama_model_get_vocab(model_.get());
+        const bool allow_tools = !definitions.empty();
+        const auto budget = allow_tools ? std::min<int>(config_.tool_max_tokens, llama_n_ctx(context_.get()) / 4) :
+            config_.max_tokens;
+        auto prompt = fit_tool_prompt(vocab, tool_templates_.get(), messages, history, definitions,
+            recovery, llama_n_ctx(context_.get()) - budget, cancellation);
+        if (prompt.tokens.empty()) {
+            answer.status = ToolReplyStatus::context_limit;
+            answer.error = "The tool prompt exceeded the model context.";
+            return answer;
+        }
+
+        llama_memory_clear(llama_get_memory(context_.get()), true);
+        AbortScope abort(context_.get(), cancellation);
+        if (!prefill(prompt.tokens, cancellation)) return answer;
+        auto sampler = create_sampler(config_, vocab);
+        for (const auto token : prompt.tokens) llama_sampler_accept(sampler.get(), token);
+        detail::ResponseFilter output([&](const std::string & text) {
+            answer.message.content += text;
+            if (!callback(text)) answer.status = ToolReplyStatus::stopped;
+            return answer.status != ToolReplyStatus::stopped;
+        }, detail::maximum_tool_payload_bytes);
+        auto position = static_cast<llama_pos>(prompt.tokens.size());
+        int used = 0;
+        sample_output(vocab, position, sampler.get(), output, cancellation, budget, false, used);
+        output.finish();
+        if (!cancellation.cancelled() && answer.status != ToolReplyStatus::stopped) {
+            detail::parse_tool_frame(answer, output, prompt.chat, allow_tools);
+        }
+        return answer;
+    }
+
+    static std::size_t reply_token_reserve(detail::GenerationBudget budget) {
+        return static_cast<std::size_t>(budget.reserved_tokens()) +
+            (budget.private_tokens > 0 ? reasoning_context_reserve : 0);
+    }
+
+    std::vector<llama_token> prepare_prompt(const llama_vocab * vocab, const std::vector<Message> & messages,
+                                          const std::string & assistant_prefill, std::size_t reserved_tokens) {
+        if (reserved_tokens >= llama_n_ctx(context_.get())) {
+            throw std::invalid_argument("The model context cannot fit the reserved reply tokens");
+        }
+        auto prompt = fit_prompt(vocab, messages, chat_template_.c_str(), qwen4_history_, assistant_prefill,
+            llama_n_ctx(context_.get()) - reserved_tokens);
+        llama_memory_clear(llama_get_memory(context_.get()), true);
+        return prompt;
+    }
+
     void generate_with_budget(const std::vector<Message> & messages, const TokenCallback & callback,
                                Cancellation & cancellation, const std::string & assistant_prefill,
                                detail::GenerationBudget budget) {
         if (cancellation.cancelled()) return;
         const auto * vocab = llama_model_get_vocab(model_.get());
-        const bool hidden_reasoning = budget.private_tokens > 0;
-        const auto reserved_tokens = static_cast<std::size_t>(budget.reserved_tokens()) +
-            (hidden_reasoning ? reasoning_context_reserve : 0);
-        if (reserved_tokens >= llama_n_ctx(context_.get())) {
-            throw std::invalid_argument("The model context cannot fit the private reasoning and final-answer budgets");
-        }
-        const auto prompt = fit_prompt(vocab, messages, chat_template_.c_str(), qwen4_history_, assistant_prefill,
-            llama_n_ctx(context_.get()) - reserved_tokens);
-        llama_memory_clear(llama_get_memory(context_.get()), true);
+        const auto prompt = prepare_prompt(vocab, messages, assistant_prefill, reply_token_reserve(budget));
         AbortScope abort(context_.get(), cancellation);
         auto sampler = create_sampler(config_, vocab);
         if (!prefill(prompt, cancellation)) return;
         // Prefill updates model memory, but not the sampler's repetition history.
         for (const auto token : prompt) llama_sampler_accept(sampler.get(), token);
-        detail::ResponseFilter response(callback);
+        sample_reply(vocab, static_cast<llama_pos>(prompt.size()), sampler.get(), callback, cancellation, budget);
+    }
+
+    void sample_reply(const llama_vocab * vocab, llama_pos position, llama_sampler * sampler,
+                      const TokenCallback & callback, Cancellation & cancellation, detail::GenerationBudget budget) {
+        const bool hidden_reasoning = budget.private_tokens > 0;
+        detail::ResponseFilter response(callback, tools_.empty() ? 0 : detail::maximum_tool_payload_bytes);
         if (hidden_reasoning) response.consume("<think>");
-        llama_pos position = static_cast<llama_pos>(prompt.size());
         int used_private = 0;
         if (hidden_reasoning) {
-            if (!sample_output(vocab, position, sampler.get(), response, cancellation, budget.private_tokens, true, used_private)) return;
-            if (response.reasoning_pending() && !close_reasoning(vocab, position, sampler.get(), response, cancellation)) return;
+            if (!sample_output(vocab, position, sampler, response, cancellation, budget.private_tokens, true, used_private)) return;
+            if (response.reasoning_pending() && !close_reasoning(vocab, position, sampler, response, cancellation)) return;
         }
         int used_answer = 0;
-        sample_output(vocab, position, sampler.get(), response, cancellation,
+        sample_output(vocab, position, sampler, response, cancellation,
             budget.remaining_answer_tokens(used_private), false, used_answer);
         response.finish();
     }
@@ -306,18 +455,20 @@ private:
         return true;
     }
 
-    bool prefill(const std::vector<llama_token> & prompt, Cancellation & cancellation) {
+    bool prefill(const std::vector<llama_token> & prompt, Cancellation & cancellation, llama_pos start = 0) {
         const auto batch_size = static_cast<std::size_t>(llama_n_batch(context_.get()));
         for (std::size_t offset = 0; offset < prompt.size(); offset += batch_size) {
             if (cancellation.cancelled()) return false;
             const int count = static_cast<int>(std::min(batch_size, prompt.size() - offset));
-            fill_batch(batch_.get(), prompt.data() + offset, count, static_cast<llama_pos>(offset));
+            fill_batch(batch_.get(), prompt.data() + offset, count, start + static_cast<llama_pos>(offset));
             if (!decode(cancellation)) return false;
         }
         return true;
     }
 
     LanguageModelConfig config_;
+    ToolRegistry tools_;
+    common_chat_templates_ptr tool_templates_;
     llama_model_ptr model_;
     llama_context_ptr context_;
     llama_batch_ext_ptr batch_;

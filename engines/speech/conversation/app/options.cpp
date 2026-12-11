@@ -55,6 +55,7 @@ void add_model_options(Setters & setters, Options & o) {
     setters["--asr-min-rms"] = [&o](const std::string & v) { o.recognizer.minimum_rms = real(v, 0, 1); };
     add_string(setters, "--language", o.recognizer.language);
     add_string(setters, "--llm-model", o.language_model.model_path);
+    add_string(setters, "--tool-workspace", o.tool_workspace);
     add_string(setters, "--llm-name", o.language_model.display_name);
     add_string(setters, "--chat-template", o.language_model.chat_template);
     add_string(setters, "--tts", o.synthesizer.engine);
@@ -198,6 +199,7 @@ Options parse_options(int argc, const char * const * argv) {
         else if (flag == "--control-stdin") o.control_stdin = true;
         else if (flag == "--no-interruption") o.interruption = false;
         else if (flag == "--assistant-interruption") o.assistant_interruption = true;
+        else if (flag == "--desktop-tools") o.desktop_tools = true;
         else if (flag == "--asr-fast-final") o.asr_fast_final = true;
         else if (flag == "--fixed-vad-threshold") o.capture.adaptive_threshold = false;
         else if (flag == "--no-play" || flag == "--no-playback") o.play = false;
@@ -250,6 +252,8 @@ Models and hardware:
   --asr-min-rms X                 Minimum active 20 ms frame RMS before ASR (default: 0.001; 0 disables)
   --llm-model FILE                Decoder-only GGUF weights
   --llm-name TEXT                 Optional assistant/model display name
+  --desktop-tools                 Enable Qwen4 tool calls to open Calculator, Calendar, or Notes on macOS
+  --tool-workspace DIRECTORY      Enable Qwen4 file tools in the supplied directory
   --chat-template NAME            Override model chat template
   --tts ENGINE                    supertonic|pocket|parler|chatterbox|cosyvoice|audio8
   --tts-model FILE                TTS weights; LM for Audio8/CosyVoice, T3 for Chatterbox

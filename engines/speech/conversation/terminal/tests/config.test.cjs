@@ -6,6 +6,11 @@ const path = require('node:path');
 const { WORKSPACE_ROOT, createDefaults, migrateConfiguration, normalizeConfiguration, buildArguments, quoteArgument, terminalCommand, readConfiguration, writeConfiguration } = require('../config.cjs');
 const sharedDefaults = require('../../config/defaults.json');
 
+test('desktop tools are forwarded only when explicitly requested', () => {
+  assert(!buildArguments({}).includes('--desktop-tools'));
+  assert(buildArguments({ additionalArguments: ['--desktop-tools'] }).includes('--desktop-tools'));
+});
+
 test('monorepo defaults resolve the sibling workspace and in-tree speech classifier', () => {
   assert.equal(WORKSPACE_ROOT, path.resolve(__dirname, '../../../../../..'));
   const defaults = createDefaults(WORKSPACE_ROOT);

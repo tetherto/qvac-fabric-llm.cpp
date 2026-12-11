@@ -143,6 +143,8 @@ void test_options() {
     const auto defaults = parse({"cli", "--help"});
     require(defaults.interruption && defaults.capture.adaptive_threshold, "Interruption and adaptive microphone sensitivity are enabled by default");
     require(!defaults.assistant_interruption, "Assistant interjections require an explicit opt-in");
+    require(!defaults.desktop_tools && parse({"cli", "--help", "--desktop-tools"}).desktop_tools,
+            "Desktop tools require an explicit opt-in");
     const auto interject = parse({"cli", "--help", "--assistant-interruption", "--no-interruption"});
     require(interject.assistant_interruption && !interject.interruption,
             "Assistant interjections and user barge-in must be independent settings");

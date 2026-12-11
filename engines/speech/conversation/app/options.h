@@ -13,6 +13,7 @@ struct Options {
     CaptureOptions capture;
     AmphionLiveConfig amphionlive;
     std::string input_wav, output_wav, text;
+    std::string tool_workspace;
     std::string reply_language = "speech";
     std::string playback_feedback = "segment";
     std::string speech_vad_model;
@@ -22,6 +23,7 @@ struct Options {
     bool events_json = false, control_stdin = false;
     bool interruption = true;
     bool assistant_interruption = false;
+    bool desktop_tools = false;
     bool asr_fast_final = false;
 };
 Options parse_options(int argc, const char * const * argv);
