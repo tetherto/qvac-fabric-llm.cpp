@@ -7,9 +7,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <thread>
+
+#if defined(_OPENMP)
+#    include <omp.h>
+#endif
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #    include <arm_neon.h>
@@ -345,6 +351,12 @@ static void repack_neon_f16_tile(uint16_t * tile_dst, const SrcT * src_slice, in
 
 template <typename Fn>
 static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
+#if defined(_OPENMP)
+    if (omp_in_parallel()) {
+        fn(0, n_col_tiles);
+        return;
+    }
+#endif
     int n_threads = 1;
     if (slice_bytes > 128 * 1024) {
         for (int nt : { 4, 3, 2 }) {
@@ -361,6 +373,13 @@ static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn
     }
 
     const int chunk = n_col_tiles / n_threads;
+#if defined(_OPENMP)
+    // Reuse the OpenMP worker team across repack calls.
+    #pragma omp parallel for num_threads(n_threads) schedule(static, 1)
+    for (int i = 0; i < n_threads; ++i) {
+        fn(i * chunk, (i + 1) * chunk);
+    }
+#else
     std::thread workers[3];
     for (int i = 0; i < n_threads - 1; ++i) {
         workers[i] = std::thread([&fn, i, chunk]() {
@@ -371,6 +390,7 @@ static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn
     for (int i = 0; i < n_threads - 1; ++i) {
         workers[i].join();
     }
+#endif
 }
 
 template <typename SrcElemT, int ELEMS_PER_KTILE, typename PackTileFn>
@@ -949,7 +969,7 @@ static void unpack_f16_tiled_to_float(void * data, const ggml_tensor * t, size_t
 
 // --- Generic K-Quant (super-block 256) grid walkers ---
 
-template <typename BlockT, typename PackKtFn>
+template <typename BlockT, bool tile_major = false, typename PackKtFn>
 static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size_t offset, size_t size,
                                         size_t tile_size, PackKtFn && pack_kt) {
     GGML_ASSERT(offset == 0);
@@ -967,29 +987,72 @@ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size
     const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
     const int64_t sb_per_row = ne0 / QK_K;
 
-    for (int64_t slice_idx = 0; slice_idx < ne2 * ne3; slice_idx++) {
+    const size_t ct_bytes = (size_t) n_k_tiles * tile_size;
+    auto pack_slice = [&](int64_t slice_idx, int ct0, int ct1) {
         const BlockT * src_slice = src_matrix + slice_idx * (ne1 * sb_per_row);
-        uint8_t * matrix_dst     = (uint8_t *) t->data + slice_idx * matrix_size;
-        const size_t ct_bytes    = (size_t) n_k_tiles * tile_size;
+        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
 
-        repack_parallel_for_ct(matrix_size, n_col_tiles, [&](int ct0, int ct1) {
-            // Padding rows and OR-ed bit planes require zeroed tiles
-            memset(matrix_dst + (size_t) ct0 * ct_bytes, 0, (size_t) (ct1 - ct0) * ct_bytes);
-
-            const int64_t r0 = (int64_t) ct0 * 32;
-            const int64_t r1 = (std::min)((int64_t) ct1 * 32, ne1);
-            for (int64_t r = r0; r < r1; r++) {
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                const BlockT * src_row = src_slice + r * sb_per_row;
-
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    uint8_t * tile = matrix_dst + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                    pack_kt(tile, &src_row[kt / 8], row, kt % 8);
+        if constexpr (tile_major) {
+            for (int ct = ct0; ct < ct1; ++ct) {
+                const int64_t first_row = (int64_t) ct * 32;
+                const int rows = (int) (std::min)(int64_t(32), ne1 - first_row);
+                uint8_t * col_tiles = matrix_dst + (size_t) ct * ct_bytes;
+                // IQ2_XXS writes every byte of a full tile.
+                if (rows < 32) {
+                    memset(col_tiles, 0, ct_bytes);
+                }
+                for (int kt = 0; kt < n_k_tiles; ++kt) {
+                    uint8_t * tile = col_tiles + (size_t) kt * tile_size;
+                    const BlockT * block = src_slice + first_row * sb_per_row + kt / 8;
+                    for (int row = 0; row < rows; ++row) {
+                        pack_kt(tile, block + row * sb_per_row, row, kt % 8);
+                    }
                 }
             }
-        });
+            return;
+        }
+
+        // Padding rows and OR-ed bit planes require zeroed tiles.
+        memset(matrix_dst + (size_t) ct0 * ct_bytes, 0, (size_t) (ct1 - ct0) * ct_bytes);
+
+        const int64_t r0 = (int64_t) ct0 * 32;
+        const int64_t r1 = (std::min)((int64_t) ct1 * 32, ne1);
+        for (int64_t r = r0; r < r1; r++) {
+            const int ct = (int) (r / 32);
+            const int row = (int) (r % 32);
+            const BlockT * src_row = src_slice + r * sb_per_row;
+
+            for (int kt = 0; kt < n_k_tiles; kt++) {
+                uint8_t * tile = matrix_dst + ((size_t) ct * n_k_tiles + kt) * tile_size;
+                pack_kt(tile, &src_row[kt / 8], row, kt % 8);
+            }
+        }
+    };
+
+    const int64_t slices = ne2 * ne3;
+    if (n_col_tiles == 0 || slices == 0) {
+        return;
     }
+    if (slices > std::numeric_limits<int>::max() / n_col_tiles) {
+        for (int64_t slice = 0; slice < slices; ++slice) {
+            repack_parallel_for_ct(matrix_size, n_col_tiles, [&](int ct0, int ct1) {
+                pack_slice(slice, ct0, ct1);
+            });
+        }
+        return;
+    }
+
+    // Divide a tensor's column tiles across workers once, including all expert slices.
+    const int total_col_tiles = (int) (slices * n_col_tiles);
+    repack_parallel_for_ct(slices == 1 ? matrix_size : ggml_nbytes(t), total_col_tiles, [&](int first, int end) {
+        while (first < end) {
+            const int slice = first / n_col_tiles;
+            const int ct0 = first % n_col_tiles;
+            const int count = (std::min)(n_col_tiles - ct0, end - first);
+            pack_slice(slice, ct0, ct0 + count);
+            first += count;
+        }
+    });
 }
 
 template <typename BlockT, typename UnpackSbFn>
@@ -1688,15 +1751,23 @@ static void repack_tiled_q1_0(void * data, const ggml_tensor * t, size_t offset,
 #define IQ2_XXS_D_PER_KT    4
 
 static void repack_iq2_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    repack_kquant_to_tiled_grid<block_iq2_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XXS,
-        [](uint8_t * tile, const block_iq2_xxs * b, int row, int kt_local) {
-            ggml_half * dd_pl = (ggml_half *) (tile + IQ2_XXS_QS_PL_BYTES);
-            memcpy(tile + row * sizeof(uint16_t) * IQ2_XXS_QS_PER_KT, &b->qs[kt_local * IQ2_XXS_QS_PER_KT],
-                   sizeof(uint16_t) * IQ2_XXS_QS_PER_KT);
-            if (row / IQ2_XXS_D_PER_KT == kt_local) {
-                dd_pl[row % IQ2_XXS_D_PER_KT] = b->d;
-            }
-        });
+    static const bool tile_major = [] {
+        const char * value = std::getenv("GGML_HEXAGON_IQ2_TILE_MAJOR");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const auto pack_tile = [](uint8_t * tile, const block_iq2_xxs * b, int row, int kt_local) {
+        ggml_half * dd_pl = (ggml_half *) (tile + IQ2_XXS_QS_PL_BYTES);
+        memcpy(tile + row * sizeof(uint16_t) * IQ2_XXS_QS_PER_KT, &b->qs[kt_local * IQ2_XXS_QS_PER_KT],
+               sizeof(uint16_t) * IQ2_XXS_QS_PER_KT);
+        if (row / IQ2_XXS_D_PER_KT == kt_local) {
+            dd_pl[row % IQ2_XXS_D_PER_KT] = b->d;
+        }
+    };
+    if (tile_major) {
+        repack_kquant_to_tiled_grid<block_iq2_xxs, true>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XXS, pack_tile);
+    } else {
+        repack_kquant_to_tiled_grid<block_iq2_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XXS, pack_tile);
+    }
 }
 
 static void repack_tiled_iq2_xxs(void * data, const ggml_tensor * t, size_t offset, size_t size) {

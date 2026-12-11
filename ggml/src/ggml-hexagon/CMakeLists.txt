@@ -72,6 +72,9 @@ if (WIN32)
 endif()
 
 target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
+if (GGML_OPENMP_ENABLED)
+    target_link_libraries(${TARGET_NAME} PRIVATE ${GGML_OPENMP_TARGET_CXX})
+endif()
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(${TARGET_NAME} SYSTEM PRIVATE ${HEXAGON_SDK_ROOT}/incs/stddef)
 
