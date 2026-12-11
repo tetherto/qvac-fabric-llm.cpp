@@ -830,14 +830,15 @@ static void ggml_hexagon_pack_streamed_expert(ggml_tensor * tensor, const void *
 
 static bool ggml_backend_hexagon_stream_pack_v1(
         ggml_backend_t backend, const ggml_tensor * op, const ggml_tensor * src, ggml_tensor * dst) {
-    if (!ggml_backend_is_hexagon(backend) || !ggml_hexagon_should_stream_experts(op) || !src->data || ggml_is_view(src) ||
+    if (!ggml_backend_is_hexagon(backend) || !ggml_hexagon_should_stream_experts(op) || ggml_is_view(src) ||
             !ggml_hexagon_is_streamable_expert(src) || !htp_can_store_tiled(src)) {
         return false;
     }
+    // Fit probes use weight descriptors without allocating their data.
     if (!dst) {
         return true;
     }
-    if (!dst->data || !dst->buffer || ggml_is_view(dst) || !ggml_backend_buffer_is_hexagon(dst->buffer) ||
+    if (!src->data || !dst->data || !dst->buffer || ggml_is_view(dst) || !ggml_backend_buffer_is_hexagon(dst->buffer) ||
             ggml_backend_buffer_get_usage(dst->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
             ggml_backend_buft_is_host(dst->buffer->buft) || !ggml_are_same_layout(src, dst)) {
         return false;
