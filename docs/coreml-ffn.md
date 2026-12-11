@@ -1,6 +1,6 @@
 # Qwen Core ML FFN sidecar
 
-Opt-in Core ML sidecar for Qwen3.5-0.8B, 2B, 4B and 9B and Qwen3.8-27B prefill, and for the Qwen3.5-2B and 4B vision encoder, on Apple Silicon: part of each FFN runs through Core ML while Metal runs the rest. The runtime requests CPU and Neural Engine compute units; Core ML selects operation placement. [Vision encoder](#vision-encoder) covers the vision sidecar; the other sections describe the text sidecar.
+Opt-in Core ML sidecar for Qwen3.5-0.8B, 2B, 4B and 9B prefill and batched decode, Qwen3.8-27B prefill, and for the Qwen3.5-2B and 4B vision encoder, on Apple Silicon: part of each FFN runs through Core ML while Metal runs the rest. The runtime requests CPU and Neural Engine compute units; Core ML selects operation placement. [Vision encoder](#vision-encoder) covers the vision sidecar; the other sections describe the text sidecar.
 
 ## Command line
 
@@ -24,7 +24,7 @@ The same `--coreml-ffn` flag enables all these models and selects the split auto
 
 `--coreml-ffn-split METALxN` is an optional override: `METAL` is the number of intermediate FFN channels kept on Metal and `N` is the number of Core ML programs per layer. An explicit split takes precedence over automatic selection. The equivalent environment variables are `LLAMA_COREML=1` and the optional `LLAMA_ARG_COREML_FFN_SPLIT`. Unsupported models and splits log a configuration warning and keep inference on Metal.
 
-Only prompt batches of 256 or more tokens use the sidecar; decode stays on Metal. Other models, other builds and unsupported contexts, including private Metal compute buffers (`GGML_METAL_SHARED_BUFFERS_DISABLE`), log a warning and run on Metal. The first start exports and compiles programs into `--coreml-ffn-cache` (default `~/Library/Caches/llama.cpp/coreml-ffn`, or `$LLAMA_CACHE/coreml-ffn`); size and startup cost depend on the model and split. For Qwen3.8-27B, this takes about 1-2 minutes and 4.5-9 GB; later starts load them in about 3 s.
+Batches of 256 or more tokens use the sidecar. On the Qwen3.5 models every batch of 32 or more tokens does (64 on 0.8B), so decode with that many sequences in one batch uses it too; single-sequence decode stays on Metal. `--coreml-ffn-min-tokens N` (2 to 512, or `LLAMA_ARG_COREML_FFN_MIN_TOKENS`) overrides the threshold; see [Batched decode](#batched-decode). Other models, other builds and unsupported contexts, including private Metal compute buffers (`GGML_METAL_SHARED_BUFFERS_DISABLE`), log a warning and run on Metal. The first start exports and compiles programs into `--coreml-ffn-cache` (default `~/Library/Caches/llama.cpp/coreml-ffn`, or `$LLAMA_CACHE/coreml-ffn`); size and startup cost depend on the model and split. For Qwen3.8-27B, this takes about 1-2 minutes and 4.5-9 GB; later starts load them in about 3 s.
 
 For Qwen3.5-0.8B, 1024 intermediate FFN channels stay on Metal and the remaining 2560 run through one Core ML program per layer:
 
@@ -45,6 +45,24 @@ For Qwen3.5-4B, 2560 FFN channels stay on Metal and the remaining 6656 run throu
 On a MacBook Air M2 (16 GB) with Q4_K_M models, `llama-perplexity` prefill over four 2048-token passes (mean of three alternating runs) went from 208.3 to 315.5 tok/s for 4B with `2560x1` (307.6 tok/s with `3072x1`), and from 114.7 to 180.4 tok/s for 9B. The mean KL divergence from Metal's logits was 4e-4 for 4B and 3e-4 for 9B.
 
 On an M3 Ultra with `Qwen3.8-27B-Q4_0`, `llama-server` prefill of a 4372-token prompt went from 341.7 tok/s on Metal to 470.5 tok/s with the default split. The KL divergence from Metal's logits was 1e-5 to 7e-5.
+
+## Batched decode
+
+The Qwen3.5 templates hold two programs per layer that share their weights: one takes 512 rows, the other 64. A batch runs as full 512-row chunks, then 64-row chunks for the rest, so a decode step of 32 to 64 sequences is one 64-row prediction per layer. 0.8B and 2B load both programs. 4B and 9B load only the 64-row program and run every batch in 64-row chunks: the Neural Engine keeps a copy of the weights for each loaded program, and two copies do not fit in 16 GB. The compiled cache is about 180 MB for 0.8B, 580 MB for 2B, 1.5 GB for 4B and 3.0 GB for 9B.
+
+Decode reaches the sidecar when a server or application decodes many sequences in one batch, for example `llama-server -np 64 --coreml-ffn`, which batches its slots. Fewer sequences than the threshold, 32 (64 on 0.8B), keep the normal FFN.
+
+On a MacBook Air M4 (16 GB) with Q4_K_M models, `llama-batched-bench` (16-token prompts, 32 generated tokens per sequence, one process per run, median of three alternating runs) measured these decode rates in tok/s, Metal against the sidecar:
+
+| Sequences | 0.8B | 2B | 4B | 9B |
+| --- | --- | --- | --- | --- |
+| 32 | 726.5 (Metal) | 399.6 → 451.0 (+13%) | 184.2 → 217.4 (+18%) | 111.5 → 151.9 (+36%) |
+| 48 | 694.4 (Metal) | 377.8 → 470.6 (+25%) | 176.6 → 231.9 (+31%) | 106.2 → 152.8 (+44%) |
+| 64 | 766.1 → 820.6 (+7%) | 423.2 → 561.7 (+33%) | 191.7 → 265.6 (+39%) | 114.4 → 169.9 (+49%) |
+| 128 | 843.2 → 890.0 (+6%) | 465.9 → 600.5 (+29%) | 204.7 → 280.4 (+37%) | does not fit |
+| 256 | 824.5 → 917.7 (+11%) | 468.2 → 606.1 (+29%) | not measured | not measured |
+
+With 32 sequences the sidecar measured 670.5 tok/s on 0.8B, 8% below Metal, which is why its threshold is 64. In `llama-perplexity` with 32- to 1024-token ubatches, the mean KL divergence from Metal's logits was 2.4e-4 on 0.8B, 2.8e-4 on 2B, 1.7e-4 on 4B and 2.2e-4 on 9B, and 2048-token ubatches (32 chunks per layer on 4B and 9B) ran within 0.1% of Metal's perplexity. Batches below the threshold ran at Metal's rate. On 4B with 128 sequences free memory fell to 4% (15% on Metal); on 9B, 128 sequences do not fit in GPU memory on Metal either.
 
 ## Vision encoder
 
@@ -75,9 +93,9 @@ if (!llama_set_coreml_ffn(ctx, &params, error, sizeof(error))) {
 llama_set_coreml_ffn(ctx, nullptr, error, sizeof(error));
 ```
 
-For a Qwen3.5-0.8B context, set `params.metal_channels = 1024` and `params.n_packages = 1` before calling `llama_set_coreml_ffn`. Its supported shape is 24 layers, 1024 hidden dimensions and 3584 intermediate FFN channels. The fixed Core ML program takes 512 rows and stores INT8 weights with FP16 computation. Applications must retain the GGUF weights because decode and ineligible batches use Metal. Apple frameworks built with `build-xcframework.sh` expose the configuration API through `llama-coreml-ffn.h`.
+For a Qwen3.5-0.8B context, set `params.metal_channels = 1024` and `params.n_packages = 1` before calling `llama_set_coreml_ffn`. Its supported shape is 24 layers, 1024 hidden dimensions and 3584 intermediate FFN channels. Its Core ML programs take 512 or 64 rows and store INT8 weights with FP16 computation. Applications must retain the GGUF weights because single-sequence decode and batches below `params.min_tokens` use Metal. Apple frameworks built with `build-xcframework.sh` expose the configuration API through `llama-coreml-ffn.h`.
 
-For a Qwen3.5-2B context, set `params.metal_channels = 2048` and `params.n_packages = 1`. Its supported shape is 24 layers, 2048 hidden dimensions and 6144 intermediate FFN channels. Metal partitions of 3072 or 4096 channels also use one package. These templates take 512 rows and store INT8 weights with FP16 computation. For a Qwen3.5-4B context (32 layers, 2560 hidden dimensions, 9216 FFN channels), set `params.metal_channels = 2560` or `3072`; for Qwen3.5-9B (32 layers, 4096 hidden dimensions, 12288 FFN channels), set `params.metal_channels = 4096`. Both use `params.n_packages = 1`. Automatic model-based selection is performed by the shared CLI initialization code; applications calling this API directly must set these smaller-model parameters explicitly because `llama_coreml_ffn_default_params` retains the 27B hardware defaults.
+For a Qwen3.5-2B context, set `params.metal_channels = 2048` and `params.n_packages = 1`. Its supported shape is 24 layers, 2048 hidden dimensions and 6144 intermediate FFN channels. Metal partitions of 3072 or 4096 channels also use one package. These templates take 512 or 64 rows (4B and 9B load only the 64-row program) and store INT8 weights with FP16 computation. For a Qwen3.5-4B context (32 layers, 2560 hidden dimensions, 9216 FFN channels), set `params.metal_channels = 2560` or `3072`; for Qwen3.5-9B (32 layers, 4096 hidden dimensions, 12288 FFN channels), set `params.metal_channels = 4096`. Both use `params.n_packages = 1`. Automatic model-based selection is performed by the shared CLI initialization code; applications calling this API directly must set these smaller-model parameters explicitly, including `params.min_tokens` (32, or 64 for 0.8B) for batched decode, because `llama_coreml_ffn_default_params` retains the 27B hardware defaults.
 
 Keep Metal available if sidecar setup fails or its extra memory does not fit the application's budget. Check the configuration API's return value; a failed setup leaves the context's previous configuration intact. Resident sidecar models add memory alongside the GGUF and Metal buffers. An operating-system memory termination cannot be recovered through this API. A prediction error fails the request; callers must discard that request's KV state before retrying.
 

@@ -3095,7 +3095,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--coreml-ffn"},
-        "run part of each FFN through Core ML for prompts of 256+ tokens (Qwen3.5-0.8B/2B/4B/9B and Qwen3.8-27B, -DLLAMA_COREML=ON builds; default: off)",
+        "run part of each FFN through Core ML for batches of 32+ tokens, decode batches of 32+ sequences included (Qwen3.5-2B/4B/9B; 64+ for 0.8B; 256+ for Qwen3.8-27B; -DLLAMA_COREML=ON builds; default: off)",
         [](common_params & params) {
             params.coreml_ffn = true;
         }
@@ -3127,6 +3127,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.coreml_ffn_packages = packages;
         }
     ).set_env("LLAMA_ARG_COREML_FFN_SPLIT"));
+    add_opt(common_arg(
+        {"--coreml-ffn-min-tokens"}, "N",
+        "smallest batch, in tokens, that runs part of its FFN through Core ML, 2 to 512 (defaults: 64 for Qwen3.5-0.8B, 32 for 2B/4B/9B, else 256)",
+        [](common_params & params, int value) {
+            if (value < 2 || value > 512) {
+                throw std::invalid_argument("--coreml-ffn-min-tokens must be between 2 and 512");
+            }
+            params.coreml_ffn_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_COREML_FFN_MIN_TOKENS"));
     add_opt(common_arg(
         {"-pw", "--prefetch-weights"}, "0|1|auto",
         "prefetch weight transfers to overlap CPU->GPU copies with compute (default: auto for fitted dense models)",
