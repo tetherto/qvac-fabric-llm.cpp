@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <future>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1285,6 +1286,9 @@ struct ggml_backend_sched_split_input {
     bool requires_copy;        // for split-local copies, true if a computed node in this split reads it
 };
 
+using ggml_backend_stream_pack_t = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+using ggml_backend_stream_submit_t = void (*)(ggml_backend_t);
+
 struct ggml_backend_sched_split {
     int backend_id;
     int i_start;
@@ -1292,6 +1296,8 @@ struct ggml_backend_sched_split {
     struct ggml_backend_sched_split_input * inputs;
     int n_inputs;
     int inputs_capacity;
+    struct ggml_tensor * streamed_weight;
+    struct ggml_tensor * streamed_copy; // the split-local copy of streamed_weight
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1358,6 +1364,9 @@ struct ggml_backend_sched {
     ggml_backend_t       copy_backends[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_event_t copy_events[GGML_SCHED_MAX_BACKENDS];    // copy -> compute sync
     ggml_backend_event_t compute_events[GGML_SCHED_MAX_BACKENDS]; // compute -> copy sync
+    ggml_backend_stream_pack_t stream_pack[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_stream_submit_t stream_submit[GGML_SCHED_MAX_BACKENDS];
+    bool stream_pack_enabled;
 
     int debug;
 
@@ -1385,7 +1394,9 @@ struct ggml_backend_sched {
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
-#define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
+#define tensor_id_copy(id, backend_id, copy_id) \
+    sched->hv_tensor_copies[static_cast<size_t>(id) * sched->n_backends * sched->n_copies + \
+                            static_cast<size_t>(backend_id) * sched->n_copies + (copy_id)]
 #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
 
 static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split * split) {
@@ -1422,6 +1433,19 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
     return buf != NULL &&
         ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(buf);
+}
+
+static ggml_backend_sched_split * ggml_backend_sched_next_stream_split(ggml_backend_sched_t sched, int split_id) {
+    if (!sched->stream_pack_enabled || split_id + 1 >= sched->n_splits || sched->callback_eval || sched->prefetch_weights) {
+        return nullptr;
+    }
+
+    const auto & split = sched->splits[split_id];
+    auto & next = sched->splits[split_id + 1];
+    if (!split.streamed_weight || !next.streamed_weight || split.backend_id != next.backend_id) {
+        return nullptr;
+    }
+    return &next;
 }
 
 static void ggml_backend_sched_graph_inputs_grow(ggml_backend_sched_t sched) {
@@ -2192,10 +2216,31 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     const int n_scratch_nodes = (int) scratch_pending.size();
 
     int total_inputs = sched->n_graph_inputs;
+    bool has_stream_pack = false;
     for (int i = 0; i < sched->n_splits; i++) {
-        total_inputs += sched->splits[i].n_inputs;
+        auto & split = sched->splits[i];
+        total_inputs += split.n_inputs;
+        split.streamed_weight = nullptr;
+        split.streamed_copy = nullptr;
+        const auto pack = sched->stream_pack[split.backend_id];
+        if (sched->stream_pack_enabled && pack && sched->stream_submit[split.backend_id] &&
+                !sched->callback_eval && !sched->prefetch_weights &&
+                sched->n_copies == 1 && split.graph.n_nodes > 0) {
+            const auto * first = split.graph.nodes[0];
+            for (int j = 0; j < split.n_inputs; ++j) {
+                auto * input = split.inputs[j].tensor;
+                if (first->src[0] == split.inputs[j].copy &&
+                        ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split.inputs[j]) &&
+                        pack(sched->backends[split.backend_id], first, input, nullptr)) {
+                    split.streamed_weight = input;
+                    split.streamed_copy = split.inputs[j].copy;
+                    has_stream_pack = true;
+                    break;
+                }
+            }
+        }
     }
-    const int nodes_per_input = sched->prefetch_weights ? 4 : 2;
+    const int nodes_per_input = sched->prefetch_weights || has_stream_pack ? 4 : 2;
     int graph_size = std::max(graph->n_nodes, graph->n_leafs) + total_inputs * nodes_per_input * sched->n_copies + n_dep_nodes + n_scratch_nodes;
 
     // remember the actual graph_size for performing reallocation checks later
@@ -2218,6 +2263,8 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
+        const bool copy_prefetch = sched->prefetch_weights && sched->copy_backends[split->backend_id] != NULL;
+        const auto * stream_next = ggml_backend_sched_next_stream_split(sched, i);
 
         // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
         for (int j = 0; j < split->n_inputs; j++) {
@@ -2240,14 +2287,12 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
         // prefetch double-buffer: reserve next split's weight copy memory BEFORE compute
         // so the allocator doesn't reuse it for intermediates in this split
-        if (sched->prefetch_weights && sched->copy_backends[split->backend_id] != NULL && i + 1 < sched->n_splits) {
+        if ((copy_prefetch || stream_next) && i + 1 < sched->n_splits) {
             struct ggml_backend_sched_split * next = &sched->splits[i + 1];
             if (next->backend_id == split->backend_id) {
                 for (int j = 0; j < next->n_inputs; j++) {
                     struct ggml_tensor * next_input = next->inputs[j].tensor;
-                    if (next_input->buffer != NULL &&
-                        ggml_backend_buffer_get_usage(next_input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                        ggml_backend_buffer_is_host(next_input->buffer)) {
+                    if ((copy_prefetch || next_input == stream_next->streamed_weight) && ggml_backend_sched_is_host_weight(next_input)) {
                         struct ggml_tensor * next_cpy = ggml_backend_sched_split_input_copy(sched, next, j);
                         assert(graph_copy->size > graph_copy->n_nodes);
                         struct ggml_tensor * keepalive = ggml_view_tensor(sched->ctx, next_cpy);
@@ -2301,12 +2346,10 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
 
         // extend current split's weight copies lifetime to here (after next's are allocated above)
-        if (sched->prefetch_weights && sched->copy_backends[split->backend_id] != NULL) {
+        if (copy_prefetch || stream_next) {
             for (int j = 0; j < split->n_inputs; j++) {
                 struct ggml_tensor * input = split->inputs[j].tensor;
-                if (input->buffer != NULL &&
-                    ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                    ggml_backend_buffer_is_host(input->buffer)) {
+                if ((copy_prefetch || input == split->streamed_weight) && ggml_backend_sched_is_host_weight(input)) {
                     struct ggml_tensor * curr_cpy = ggml_backend_sched_split_input_copy(sched, split, j);
                     assert(graph_copy->size > graph_copy->n_nodes);
                     struct ggml_tensor * keepalive = ggml_view_tensor(sched->ctx, curr_cpy);
@@ -2566,11 +2609,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     std::vector<ggml_tensor *> prefetched_inputs;
     std::vector<ggml_tensor *> next_prefetched_inputs;
+    std::future<bool> stream_pack;
+    int n_stream_packed = 0;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        const auto * stream_next = ggml_backend_sched_next_stream_split(sched, split_id);
+        bool already_packed = false;
+        if (stream_pack.valid()) {
+            already_packed = stream_pack.get();
+            n_stream_packed += already_packed;
+        }
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2639,7 +2690,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             // skip weight inputs that were already prefetched by the previous split
-            if (std::find(prefetched_inputs.begin(), prefetched_inputs.end(), input) != prefetched_inputs.end()) {
+            if ((already_packed && input == split->streamed_weight) ||
+                    std::find(prefetched_inputs.begin(), prefetched_inputs.end(), input) != prefetched_inputs.end()) {
                 continue;
             }
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
@@ -2647,10 +2699,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (stream_next && already_packed) {
+            // The weight copy normally drains earlier splits. With a prepared weight,
+            // drain them here before the worker touches the next allocation.
+            ggml_backend_synchronize(split_backend);
+        }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
+            }
+            if (stream_next) {
+                auto * weight = stream_next->streamed_weight;
+                auto * dst = stream_next->streamed_copy;
+                sched->stream_submit[split_backend_id](split_backend);
+                try {
+                    stream_pack = std::async(std::launch::async, sched->stream_pack[split_backend_id],
+                            split_backend, stream_next->graph.nodes[0], weight, dst);
+                } catch (const std::system_error & error) {
+                    GGML_LOG_DEBUG("%s: could not start stream pack worker: %s\n", __func__, error.what());
+                }
             }
         } else {
             // similar to ggml_backend_compare_graph_backend
@@ -2697,6 +2765,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (n_stream_packed > 0) {
+        GGML_LOG_DEBUG("%s: %d streamed weights packed ahead\n", __func__, n_stream_packed);
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2820,6 +2892,16 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[b]));
+        if (reg) {
+            sched->stream_pack[b] = reinterpret_cast<ggml_backend_stream_pack_t>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_stream_pack_v1"));
+            if (sched->stream_pack[b]) {
+                sched->stream_submit[b] = reinterpret_cast<ggml_backend_stream_submit_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_stream_submit_v1"));
+            }
+        }
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
@@ -3012,6 +3094,11 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_stream_pack(ggml_backend_sched_t sched, bool enabled) {
+    GGML_ASSERT(sched);
+    sched->stream_pack_enabled = enabled;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {
