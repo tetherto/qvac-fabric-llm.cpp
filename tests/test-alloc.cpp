@@ -38,6 +38,8 @@ struct dummy_backend_context {
     std::vector<ggml_backend_buffer_t> buffers;
     std::unordered_map<ggml_backend_buffer_t, dummy_tensor_extra_pool> tensor_extras;
 
+    size_t n_alloc = 0;
+
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
 
@@ -59,6 +61,7 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
+    ctx->n_alloc++;
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
     return buffer;
 }
@@ -1913,6 +1916,51 @@ static void test_shared_buffers() {
     GGML_ASSERT(backend.context->allocated_total() == 0);
 }
 
+// a graph with one scaled input per backend, each tensor pinned to its backend
+static void make_two_backend_graph(test_context_with_graph & g, ggml_backend_sched_t sched, ggml_backend_t backends[2],
+        size_t size_a, size_t size_b) {
+    const size_t sizes[2] = { size_a, size_b };
+    for (int i = 0; i < 2; ++i) {
+        ggml_tensor * in  = make_input_with_size(g.ctx, sizes[i]);
+        ggml_tensor * out = ggml_scale(g.ctx, in, 2.0f);
+        ggml_set_output(out);
+        ggml_build_forward_expand(g.graph, out);
+        ggml_backend_sched_set_tensor_backend(sched, in, backends[i]);
+        ggml_backend_sched_set_tensor_backend(sched, out, backends[i]);
+    }
+}
+
+// A shared set whose other holders are gone has a sole owner: growing one buffer leaves the other buffers alone.
+static void test_shared_sole_owner_grows_one_buffer() {
+    dummy_backend backend_a = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_b = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_a.context->backend, &backend_b.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_a.buffer_type, &backend_b.buffer_type };
+    auto new_sched = [&]() { return ggml_backend_sched_ptr(ggml_backend_sched_new(backends, bufts, 2, 64, false, false)); };
+
+    auto src = new_sched();
+    auto small = make_context();
+    make_two_backend_graph(small, src.get(), backends, 16, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), small.graph));
+
+    auto sharer = new_sched();
+    GGML_ASSERT(ggml_backend_sched_share_compute_buffers(sharer.get(), src.get()));
+    sharer.reset();
+
+    const size_t n_alloc_b = backend_b.context->n_alloc;
+    const size_t total_b   = backend_b.context->allocated_total();
+    GGML_ASSERT(total_b > 0);
+
+    auto grown = make_context();
+    ggml_backend_sched_reset(src.get());
+    make_two_backend_graph(grown, src.get(), backends, 64, 16);
+    GGML_ASSERT(ggml_backend_sched_reserve(src.get(), grown.graph));
+
+    GGML_ASSERT(backend_a.context->allocated_total() > 16);
+    GGML_ASSERT(backend_b.context->n_alloc == n_alloc_b);
+    GGML_ASSERT(backend_b.context->allocated_total() == total_b);
+}
+
 static void test_shared_buffers_tensor_extras(size_t max_buffer_size) {
     dummy_backend backend = dummy_backend_init(max_buffer_size);
     backend.context->buffer_interface.init_tensor = dummy_backend_buffer_init_tensor_extra;
@@ -2048,6 +2096,7 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_shared_buffers", test_shared_buffers);
+    run("test_shared_sole_owner_grows_one_buffer", test_shared_sole_owner_grows_one_buffer);
     run("test_shared_buffers_tensor_extras(SIZE_MAX)", []() { test_shared_buffers_tensor_extras(SIZE_MAX); });
     run("test_shared_buffers_tensor_extras(16)", []() { test_shared_buffers_tensor_extras(16); });
     run("test_device_alloc_deps_fusion_layout", test_device_alloc_deps_fusion_layout);

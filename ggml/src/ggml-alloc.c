@@ -1191,6 +1191,13 @@ static bool ggml_gallocr_shared_buffers_need_grow(ggml_gallocr_t galloc) {
     return false;
 }
 
+static void ggml_gallocr_shared_buffers_unwrap(ggml_gallocr_t galloc) {
+    struct ggml_gallocr_shared_buffers * shared = galloc->shared_buffers;
+    GGML_ASSERT(shared->refs == 1 && galloc->buffers == shared->buffers);
+    galloc->shared_buffers = NULL;
+    free(shared);
+}
+
 static void ggml_gallocr_record_positions(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     for (int i = 0; i < graph->n_nodes; i++) {
         ggml_gallocr_hash_get(galloc, graph->nodes[i])->graph_pos = 1 + i;
@@ -1296,6 +1303,11 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
+    }
+
+    // The last other holder is gone: the buffers are this allocator's own again.
+    if (galloc->shared_buffers != NULL && galloc->shared_buffers->refs == 1) {
+        ggml_gallocr_shared_buffers_unwrap(galloc);
     }
 
     // Never resize storage still referenced by another gallocr.
