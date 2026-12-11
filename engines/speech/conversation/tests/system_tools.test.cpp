@@ -1,0 +1,296 @@
+#include "system_tool_chat.h"
+#include "host_tools.h"
+
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+using namespace qvac::conversation;
+namespace fs = std::filesystem;
+
+namespace {
+
+void require(bool condition, const char * message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct Workspace {
+    fs::path path = fs::temp_directory_path() /
+        ("qvac-system-tools-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Workspace() { fs::create_directory(path); }
+    ~Workspace() { std::error_code error; fs::remove_all(path, error); }
+};
+
+ToolReply call(const std::string & name, const ToolJson & args) {
+    ToolReply answer;
+    answer.status = ToolReplyStatus::call;
+    answer.message.role = "assistant";
+    answer.message.tool_calls.push_back({name, args.dump(), {}});
+    return answer;
+}
+
+void test_workspace_turn() {
+    Workspace workspace;
+    std::ofstream(workspace.path / "notes.txt") << "Collection notes";
+    std::string inventory;
+    ToolRegistry tools(app::make_host_tools(false, workspace.path.string(), &inventory));
+    require(ToolJson::parse(inventory) == ToolJson::array({"notes.txt"}), "Workspace inventory was inaccurate");
+    Cancellation cancellation;
+    int step = 0;
+    tools.run_turn([](const std::string &) { return true; },
+        cancellation, [&](const auto & messages, const auto & schema, const TokenCallback & reply, std::string_view recovery) {
+            require(recovery.empty() && schema.size() == 4, "Unexpected workspace tools");
+            const auto latest = messages.empty() ? std::string{} : messages.back().content;
+            switch (step++) {
+                case 0: return call("list_files", ToolJson::object());
+                case 1:
+                    require(ToolJson::parse(latest).at("files") == ToolJson::array({"notes.txt"}), "List missed file");
+                    return call("read_file", {{"filename", "notes.txt"}});
+                case 2:
+                    require(ToolJson::parse(latest).at("content") == "Collection notes", "Read returned wrong file");
+                    return call("write_document", {{"filename", "report.html"}, {"content", "<p>Collection notes</p>"}});
+                case 3:
+                    require(latest == "Saved report.html.", "Write did not publish");
+                    return call("write_document", {{"filename", "report.html"}, {"content", "overwrite"}});
+                case 4:
+                    require(ToolJson::parse(latest).contains("error"), "Write overwrote an existing report");
+                    return call("read_file", {{"filename", "../report.html"}});
+                case 5:
+                    require(ToolJson::parse(latest).contains("error"), "Read allowed traversal");
+                    return call("read_file", {{"filename", "report.html"}});
+                case 6:
+                    require(ToolJson::parse(latest).at("content") == "<p>Collection notes</p>", "Saved report was corrupted");
+                    return call("write_document", {{"filename", "report.html"}, {"content", "<p>Updated notes</p>"}, {"replace", true}});
+                case 7:
+                    require(latest == "Saved report.html.", "Explicit document update failed");
+                    return call("read_file", {{"filename", "report.html"}});
+                default:
+                    require(ToolJson::parse(latest).at("content") == "<p>Updated notes</p>", "Update did not replace the document");
+                    reply("The updated report is ready.");
+                    ToolReply answer;
+                    answer.message.content = "The updated report is ready.";
+                    return answer;
+            }
+        });
+    require(step == 9, "Tool turn stopped before it completed");
+}
+
+common_chat_templates_ptr qwen4_template() {
+    std::ifstream file(CONVERSATION_QWEN4_TEMPLATE);
+    require(file.good(), "Qwen4 template fixture is unavailable");
+    const std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    return common_chat_templates_init(nullptr, source);
+}
+
+ToolReply parse_reply(common_chat_session chat, std::string_view raw, const TokenCallback & emit) {
+    ToolReply answer;
+    answer.message.role = "assistant";
+    detail::ResponseFilter output([&](const std::string & text) {
+        answer.message.content += text;
+        return emit(text);
+    }, detail::maximum_tool_payload_bytes);
+    for (const char byte : raw) {
+        if (!output.consume(std::string(1, byte))) break;
+    }
+    output.finish();
+    detail::parse_tool_frame(answer, output, chat, true);
+    return answer;
+}
+
+void test_native_tool_markup() {
+    const auto templates = qwen4_template();
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Make a page.";
+    inputs.messages.push_back(user);
+    inputs.tools.push_back({"write_document", "Write an HTML document.",
+        R"({"type":"object","properties":{"filename":{"type":"string"},"content":{"type":"string"},"replace":{"type":"boolean"}},"required":["filename","content"],"additionalProperties":false})"});
+    inputs.enable_thinking = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    const common_chat_session chat(templates.get(), nullptr, inputs);
+    require(chat.prompt().str().find("write_document") != std::string::npos, "Template omitted the registered tool");
+    std::string spoken;
+    const auto emit = [&](const std::string & piece) { spoken += piece; return true; };
+    const std::string raw_call = "<tool_call>\n<function=write_document>\n<parameter=filename>\nreport.html\n</parameter>\n"
+        "<parameter=content>\n<p>First line</p>\n<p>Second line</p>\n</parameter>\n"
+        "<parameter=replace>\ntrue\n</parameter>\n</function>\n</tool_call>";
+    const auto parsed = parse_reply(chat, "I'll write it. " + raw_call, emit);
+    require(spoken == "I'll write it. " && parsed.status == ToolReplyStatus::call, "Valid tool reply did not stream");
+    const auto arguments = ToolJson::parse(parsed.message.tool_calls.front().arguments);
+    require(arguments.at("replace") == true && arguments.at("content") == "<p>First line</p>\n<p>Second line</p>",
+            "Native Qwen4 parsing lost multiline content or argument type");
+
+    spoken.clear();
+    for (const std::string invalid : {raw_call.substr(0, raw_call.find("</tool_call>")),
+             std::string("<tool_call>\n<function=unknown>\n</function>\n</tool_call>"),
+             std::string("<tool_call>\n<function=write_document>\n</function>\n</tool_call>"),
+             "<tool_call>" + std::string(detail::maximum_tool_payload_bytes + 100, 'x') + "</tool_call>"}) {
+        const auto rejected = parse_reply(chat, invalid, emit);
+        require(rejected.status == ToolReplyStatus::rejected && rejected.message.tool_calls.empty() &&
+                !rejected.error.empty() && spoken.empty(), "Invalid model output was accepted or spoken");
+    }
+
+    common_chat_msg assistant = parsed.message;
+    assistant.tool_calls.front().id = "test_call";
+    common_chat_msg result;
+    result.role = "tool";
+    result.tool_call_id = "test_call";
+    result.content = "Saved report.html.";
+    inputs.messages.push_back(std::move(assistant));
+    inputs.messages.push_back(std::move(result));
+    inputs.tools.clear();
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    const auto follow_up = common_chat_templates_apply(templates.get(), inputs).prompt.str();
+    require(follow_up.find("<|im_start|>tool\nSaved report.html.") != std::string::npos &&
+            follow_up.find("<tools>") == std::string::npos, "Tools-off follow-up lost a result or advertised tools");
+}
+
+void test_caller_registration() {
+    int invocations = 0;
+    const ConversationTool lookup{"lookup_order", "Read the status of an order.",
+        R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})",
+        [&](std::string_view arguments, Cancellation &) {
+            require(ToolJson::parse(arguments).at("order_id") == "QV-742", "Wrong caller arguments");
+            ++invocations;
+            return "Delivered";
+        }};
+    ToolRegistry registry({lookup});
+    Cancellation cancellation;
+    int step = 0;
+    std::string spoken;
+    const auto emit = [&](const std::string & text) { spoken += text; return true; };
+    registry.run_turn(emit, cancellation,
+        [&](const auto & chat, const auto & schema, const TokenCallback & reply, std::string_view recovery) {
+            require(schema.size() == 1 && schema.front().name == lookup.name, "Caller tool definition was lost");
+            switch (step++) {
+                case 0: return call("lookup_order", {{"order_id", false}});
+                case 1:
+                    require(ToolJson::parse(chat.back().content).contains("error"), "Wrong type was dispatched");
+                    return call("lookup_order", {{"order_id", "QV-742"}});
+                case 2:
+                    require(chat.back().role == "tool" && chat.back().content == "Delivered",
+                            "Engine did not return the caller's result");
+                    require(chat.back().tool_call_id == chat[2].tool_calls.front().id &&
+                            chat.back().tool_call_id != chat[1].tool_call_id, "Tool result was not correlated");
+                    return call("lookup_order", {{"order_id", "QV-742"}});
+                default:
+                    require(ToolJson::parse(chat.back().content).contains("error"), "Repeated tool was dispatched");
+                    reply("Delivered.");
+                    ToolReply answer;
+                    answer.message.content = "Delivered.";
+                    return answer;
+            }
+        });
+    require(invocations == 1 && step == 4 && spoken == "Delivered.", "Registered tool turn did not complete");
+}
+
+void test_schema_rejections() {
+    constexpr auto schema = R"({"type":"object","properties":{"status":{"type":"string","enum":["ready"]}},"required":["status"]})";
+    int invocations = 0;
+    ConversationTool tool{"action", "Perform an action.", schema, [&](std::string_view, Cancellation &) {
+        ++invocations;
+        return "Done";
+    }};
+    ToolRegistry registry({tool});
+    Cancellation active;
+    const auto emit = [](const std::string &) { return true; };
+    for (const auto & invalid : {ToolJson::object(), ToolJson{{"status", "pending"}},
+                               ToolJson{{"status", "ready"}, {"extra", true}}}) {
+        int attempts = 0;
+        registry.run_turn(emit, active, [&](const auto & chat, const auto &, const TokenCallback &, std::string_view) {
+            if (!attempts++) return call(tool.name, invalid);
+            require(chat.size() == 2 && ToolJson::parse(chat.back().content).contains("error"),
+                    "Schema failure did not produce a structured error");
+            ToolReply answer;
+            answer.message.content = "Unable to perform the action.";
+            return answer;
+        });
+        require(attempts == 2 && invocations == 0, "A schema-invalid call reached the handler");
+    }
+    for (const auto * unsupported : {
+            R"({"type":"object","additionalProperties":true})",
+            R"({"type":"object","properties":{"value":{"type":"string","minLength":1}}})",
+            R"({"type":"object","required":["undeclared"]})"}) {
+        tool.parameters_json = unsupported;
+        bool rejected = false;
+        try { ToolRegistry invalid({tool}); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        require(rejected, "An unsupported schema was accepted");
+    }
+}
+
+void test_tool_turn_budget() {
+    constexpr int tool_call_budget = 12;
+    int invocations = 0;
+    ToolRegistry registry({{"action", "Perform an action.", R"({"type":"object"})",
+        [&](std::string_view, Cancellation &) {
+            ++invocations;
+            constexpr std::size_t oversized_result = 25 * 1024;
+            return std::string(oversized_result, 'x');
+        }}});
+    Cancellation active;
+    int attempts = 0;
+    std::string spoken;
+    registry.run_turn([&](const std::string & text) { spoken += text; return true; }, active,
+        [&](const auto & chat, const auto & tools, const TokenCallback &, std::string_view recovery) {
+            if (attempts++ == 1) {
+                require(ToolJson::parse(chat.back().content).contains("error"), "Oversized result was propagated");
+            }
+            if (tools.empty()) {
+                require(!recovery.empty(), "Tool budget did not lead to recovery");
+                return ToolReply{};
+            }
+            require(attempts <= tool_call_budget, "Tool turn ran beyond the call budget");
+            return call("action", ToolJson::object());
+        });
+    require(attempts == tool_call_budget + 1 && invocations == 1 && !spoken.empty(), "Tool limit replayed a handler or lost recovery");
+}
+
+void test_recovery_and_cancellation() {
+    int invocations = 0;
+    ToolRegistry registry({{"action", "Perform an action.", R"({"type":"object"})",
+        [&](std::string_view, Cancellation & cancellation) {
+            ++invocations;
+            cancellation.cancel();
+            return "Done";
+        }}});
+    std::string spoken;
+    const auto emit = [&](const std::string & text) { spoken += text; return true; };
+    Cancellation cancelled;
+    int attempts = 0;
+    registry.run_turn(emit, cancelled,
+        [&](const auto &, const auto &, const TokenCallback &, std::string_view) {
+            ++attempts;
+            return call("action", ToolJson::object());
+        });
+    require(attempts == 1 && invocations == 1 && spoken.empty(), "Cancellation allowed another model reply");
+
+    Cancellation active;
+    attempts = 0;
+    registry.run_turn(emit, active,
+        [&](const auto & history, const auto & tools, const TokenCallback &, std::string_view recovery) {
+            require(history.empty(), "Unknown tool was added to the history");
+            if (!attempts++) return call("unknown", ToolJson::object());
+            require(tools.empty() && !recovery.empty(), "Unknown tool did not trigger tools-off recovery");
+            return call("action", ToolJson::object());
+        });
+    require(attempts == 2 && invocations == 1 && !spoken.empty(), "Recovery could dispatch or silently end");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_workspace_turn();
+        test_native_tool_markup();
+        test_caller_registration();
+        test_schema_rejections();
+        test_tool_turn_budget();
+        test_recovery_and_cancellation();
+    } catch (const std::exception & error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

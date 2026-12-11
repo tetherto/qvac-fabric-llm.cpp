@@ -59,6 +59,37 @@ void test_prefilled_reasoning_remains_private() {
     require(visible == "A brief correction.", "Prefilled reasoning corrupted the visible correction");
     require(!output.reasoning_pending(), "The final answer retained a private-reasoning state");
 }
+
+void test_desktop_tool_capture() {
+    const std::string payload = "\n<function=open_application>\n<parameter=application>\nCalculator\n</parameter>\n</function>\n";
+    const std::string call = "<tool_call>" + payload + "</tool_call>";
+    const std::string hidden = "<think>" + call + "</think><tool_call>unfinished";
+    require(filter({call}).empty(), "Tool payload was spoken with tools disabled");
+
+    using Frame = ResponseFilter::ToolFrame;
+    std::string spoken;
+    const auto emit = [&](const std::string & text) { spoken += text; return true; };
+    constexpr std::size_t limit = 512;
+    ResponseFilter incomplete(emit, limit);
+    incomplete.consume(hidden);
+    incomplete.finish();
+    require(incomplete.tool_frame() == Frame::incomplete, "Incomplete frame was accepted");
+
+    ResponseFilter oversized(emit, limit);
+    require(!oversized.consume("<tool_call>" + std::string(limit + 1, 'a') + "</tool_call>") &&
+            oversized.tool_frame() == Frame::oversized, "Oversized frame was accepted");
+
+    ResponseFilter complete(emit, limit);
+    for (const char byte : call) complete.consume(std::string(1, byte));
+    require(complete.tool_frame() == Frame::complete && complete.tool_payload() == payload, "Split frame was lost");
+    require(!complete.consume(call) && spoken.empty(), "Tool stop allowed a second call or spoken XML");
+
+    ResponseFilter orphan(emit, limit);
+    orphan.consume("Let me check. <fun");
+    require(!orphan.consume("ction=unknown>") && orphan.tool_frame() == Frame::malformed &&
+            spoken == "Let me check. ", "Malformed markup reached speech");
+}
+
 } // namespace
 
 int main() {
@@ -67,6 +98,7 @@ int main() {
         test_incomplete_output();
         test_stop();
         test_prefilled_reasoning_remains_private();
+        test_desktop_tool_capture();
         std::cout << "Response filter tests passed\n";
         return 0;
     } catch (const std::exception & error) {
