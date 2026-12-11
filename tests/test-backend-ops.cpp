@@ -9525,8 +9525,10 @@ static std::string var_to_str(gdn_cache_state_src src) {
 }
 
 // rec_idx of the deferred gated delta net ops: {pending, read_row, write_row} per seq, with tree the replay path and the
-// parents of the block's tokens after it (random: path rows below K, parents[t] in [-1, t))
-static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending = false);
+// parents of the block's tokens after it (random: path rows below K, parents[t] in [-1, t)). A seq of more than K tokens
+// (n_tok) gets a chain, as llama gives it (a tree verify block holds at most K tokens, see set_input_gdn_deferred)
+static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending = false,
+        int64_t n_tok = 0);
 
 // the ragged rec_idx: the row of gdn_deferred_rec_idx followed by {tok_off, n_tok} of each seq
 static std::vector<int32_t> gdn_deferred_rec_idx_ragged(std::mt19937 & rng, const std::vector<int64_t> & seq_lens, int64_t K, bool tree,
@@ -9538,6 +9540,11 @@ static std::vector<int32_t> gdn_deferred_rec_idx_ragged(std::mt19937 & rng, cons
     int64_t off = 0;
     for (int64_t s = 0; s < n_seqs; ++s) {
         std::copy_n(base.data() + n_idx*s, n_idx, idx.data() + (n_idx + 2)*s);
+        if (tree && seq_lens[s] > K) {
+            for (int64_t t = 0; t < K; ++t) {
+                idx[(n_idx + 2)*s + 3 + K + t] = (int32_t) t - 1;
+            }
+        }
         idx[(n_idx + 2)*s + n_idx + 0] = (int32_t) off;
         idx[(n_idx + 2)*s + n_idx + 1] = (int32_t) seq_lens[s];
         off += seq_lens[s];
@@ -9546,7 +9553,8 @@ static std::vector<int32_t> gdn_deferred_rec_idx_ragged(std::mt19937 & rng, cons
 }
 
 // full_pending: every seq replays all K recorded rows (Metal's verify kernel stages only the first ones)
-static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending) {
+static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_seqs, int64_t K, bool tree, bool full_pending,
+        int64_t n_tok) {
     const int64_t n_idx = tree ? 3 + 2*K : 3;
     std::vector<int32_t> idx(n_idx * n_seqs);
     for (int64_t s = 0; s < n_seqs; ++s) {
@@ -9563,6 +9571,9 @@ static std::vector<int32_t> gdn_deferred_rec_idx(std::mt19937 & rng, int64_t n_s
             }
             for (int64_t t = 0; t < K; ++t) {
                 r[3 + K + t] = t == 0 ? -1 : (int32_t) (rng() % (t + 1)) - 1;
+                if (n_tok > K) {
+                    r[3 + K + t] = (int32_t) t - 1;
+                }
             }
         }
     }
@@ -9813,7 +9824,8 @@ struct test_gated_delta_net_deferred : public test_case {
                 init_tensor_uniform(t, -0.5f, 0.5f);
             } else if (strcmp(t->name, "rec_idx") == 0) {
                 const std::vector<int32_t> idx = seq_lens.empty() ?
-                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, full_pending, n_seq_tokens) :
+                    gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree, full_pending);
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -9862,7 +9874,7 @@ struct test_gdn_conv_deferred : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "rec_idx") == 0) {
                 const std::vector<int32_t> idx = seq_lens.empty() ?
-                    gdn_deferred_rec_idx(rng, n_seqs, K, tree) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
+                    gdn_deferred_rec_idx(rng, n_seqs, K, tree, n_tokens) : gdn_deferred_rec_idx_ragged(rng, seq_lens, K, tree);
                 ggml_backend_tensor_set(t, idx.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
@@ -25502,6 +25514,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, 3, 2, false, 16, true, true,
             GDN_STATE_SEPARATE, tree, { 4, 16, 1 }, true, 1, true));
+    }
+    // prompt-size blocks with K = 16 (Metal: kernel_gated_delta_net_deferred_scan for the seqs of more than K tokens): the
+    // record of the last K tokens, the new base at t_base, partial staged blocks; ragged prompts beside verify blocks
+    // (the cache-fused cases take the gated norm: the test's sum of the cpy and the outputs needs fewer outputs than a state)
+    for (bool tree : { false, true }) {
+        for (int64_t n : { 17, 100, 300 }) {
+            for (int64_t n_seqs : { 1, 2 }) {
+                test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, n_seqs, 2, false, 16, true, true,
+                    GDN_STATE_IN_PLACE, tree, {}, true));
+                test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, n, n_seqs, 2, false, 16, false, true,
+                    GDN_STATE_SEPARATE, tree));
+            }
+        }
+        for (const std::vector<int64_t> & lens : std::vector<std::vector<int64_t>>{ { 300, 8, 40, 3 }, { 17, 1 }, { 5, 70 } }) {
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 16,
+                true, true, GDN_STATE_IN_PLACE, tree, lens, true));
+            test_cases.emplace_back(new test_gated_delta_net_deferred(GGML_TYPE_F32, 16, 128, 0, (int64_t) lens.size(), 2, false, 16,
+                false, true, GDN_STATE_SEPARATE, tree, lens));
+        }
     }
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 1, 1, 4));
     test_cases.emplace_back(new test_gdn_conv_deferred(256, 32, 4, 4, 2, 4));
