@@ -749,6 +749,28 @@ typedef struct {
     uint64_t nbg2;
 } ggml_metal_kargs_flash_attn_ext_rows_reduce;
 
+// GGML_OP_FLASH_ATTN_EXT with kv_rows lists shared by the 2, 4 or 8 query rows of a slice on simdgroup matrices, for
+// the GPUs without the tensor API (kernel_flash_attn_ext_rows_sg): a threadgroup takes the GQA query heads of one KV
+// head for every query row of the slice and the whole list, in steps of C cells
+#define OP_FLASH_ATTN_EXT_ROWS_SG_C 32
+
+typedef struct {
+    int32_t  ne01;  // query rows of a slice
+    int32_t  ne02;  // query heads
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;  // list length
+    int32_t  ne33;  // slices of the lists and the masks
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb31;
+    uint64_t nb33;
+    float    scale;
+} ggml_metal_kargs_flash_attn_ext_rows_sg;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne02;

@@ -7961,6 +7961,46 @@ bool ggml_metal_op_flash_attn_ext_use_rows_tensor(const ggml_tensor * op, bool h
         op->type == GGML_TYPE_F32;
 }
 
+// kv_rows lists shared by 2, 4 or 8 query rows (ggml_top_k_rows with n_group > 1: the live entries first, then the
+// padding) on simdgroup matrices, for the GPUs without the tensor API (kernel_flash_attn_ext_rows_sg): a threadgroup takes
+// the 8 query heads of one KV head for every query row of a slice, so that they share each K/V row it gathers, where the
+// sparse vec kernel of a prompt's dense mask reads a query's cells once per head (Qwen4-35B-A3B's QSA). F16 K/V, heads of
+// 256, a GQA of 8 and no sinks, ALiBi, softcap or indexed bias. any_rows: the query rows a slice of this op may have, for
+// llama's choice of the list size. GGML_METAL_FA_ROWS_SG=0 keeps the vec kernel
+bool ggml_metal_op_flash_attn_ext_use_rows_sg(const ggml_tensor * op, const ggml_metal_device_props * props, bool any_rows) {
+    static const bool enabled = getenv("GGML_METAL_FA_ROWS_SG") == nullptr || atoi(getenv("GGML_METAL_FA_ROWS_SG")) != 0;
+
+    if (!enabled || props->has_tensor || !props->has_simdgroup_mm || op->op != GGML_OP_FLASH_ATTN_EXT ||
+        op->src[5] == nullptr || op->src[3] == nullptr || op->src[4] != nullptr || ggml_flash_attn_ext_has_indexed_bias(op)) {
+        return false;
+    }
+
+    float max_bias;
+    float logit_softcap;
+    memcpy(&max_bias,      ((const int32_t *) op->op_params) + 1, sizeof(max_bias));
+    memcpy(&logit_softcap, ((const int32_t *) op->op_params) + 2, sizeof(logit_softcap));
+
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = op->src[1];
+    const ggml_tensor * v    = op->src[2];
+    const ggml_tensor * mask = op->src[3];
+    const ggml_tensor * rows = op->src[5];
+
+    return max_bias == 0.0f && logit_softcap == 0.0f &&
+        k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mask->type == GGML_TYPE_F16 &&
+        k->ne[0] == 256 && v->ne[0] == 256 && q->ne[0] == 256 &&
+        k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t) &&
+        k->nb[1] % 16 == 0 && v->nb[1] % 16 == 0 && k->nb[2] % 16 == 0 && v->nb[2] % 16 == 0 &&
+        q->nb[0] == sizeof(float) && q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0 &&
+        mask->nb[0] == sizeof(ggml_fp16_t) && mask->nb[1] % 4 == 0 &&
+        k->ne[3] == 1 && v->ne[3] == 1 &&
+        q->ne[2] % k->ne[2] == 0 && q->ne[2]/k->ne[2] == 8 &&
+        (any_rows || q->ne[1] == 2 || q->ne[1] == 4 || q->ne[1] == 8) && mask->ne[1] >= q->ne[1] &&
+        rows->ne[0] % OP_FLASH_ATTN_EXT_ROWS_SG_C == 0 &&
+        mask->ne[2] == 1 && q->ne[3] % mask->ne[3] == 0 &&
+        op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+}
+
 // grouping the heads pays off when the K/V reads dominate: a single tile of query rows over an F16 cache
 // the sparse index lists live past a head's shared memory, so they rule it out
 // with kv_rows lists of several slices only for heads of 256 or more: concurrent sequences decode into interleaved cells,
@@ -8742,6 +8782,53 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             n_gate = ggml_metal_op_flash_attn_ext_gate(ctx, idx, op, &gate, &gout);
             ggml_metal_op_flash_attn_ext_reduce(ctx, op, bid_tmp, bid_dst, nwg, gate, gout);
         }
+    } else if (ggml_metal_op_flash_attn_ext_use_rows_sg(op, props_dev, false)) {
+        // kv_rows lists shared by the query rows of a slice on simdgroup matrices (kernel_flash_attn_ext_rows_sg): a
+        // threadgroup per KV head and slice takes the whole list and normalizes its rows itself. the attention gate
+        // stays its own ops: made in this kernel it was no faster (M3 Ultra, Qwen4-35B-A3B's QSA)
+        const int32_t nrt = ne01; // query rows of a slice, all in one threadgroup
+        const int32_t m   = nrt*(ne02/ne12);
+        const int32_t c   = OP_FLASH_ATTN_EXT_ROWS_SG_C;
+
+        GGML_ASSERT(nb10_attn == sizeof(ggml_fp16_t) && nb20_attn == sizeof(ggml_fp16_t));
+
+        ggml_metal_kargs_flash_attn_ext_rows_sg args = {
+            /*.ne01  =*/ ne01,
+            /*.ne02  =*/ ne02,
+            /*.nb01  =*/ nb01,
+            /*.nb02  =*/ nb02,
+            /*.nb03  =*/ nb03,
+            /*.ne11  =*/ (int32_t) ne11_attn,
+            /*.ne33  =*/ ne33,
+            /*.nb11  =*/ nb11_attn,
+            /*.nb12  =*/ nb12_attn,
+            /*.nb21  =*/ nb21_attn,
+            /*.nb22  =*/ nb22_attn,
+            /*.nb31  =*/ nb31,
+            /*.nb33  =*/ nb33,
+            /*.scale =*/ scale,
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_rows_sg(lib, op, nrt);
+
+        // the stage of C rows, probabilities, masks, row scales, flag
+        const size_t smem = GGML_PAD((size_t) c*std::max(ne00, ne20)*sizeof(ggml_fp16_t) + (size_t) m*c*sizeof(ggml_fp16_t) +
+                (size_t) nrt*c*sizeof(ggml_fp16_t) + (size_t) m*sizeof(float) + 16, 16);
+
+        GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+        ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
+        ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows), 5);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, ne12, ne03, 32, nrt, 1);
     } else if (ggml_metal_op_flash_attn_ext_use_rows_tensor(op, props_dev->has_tensor)) {
         // kv_rows on the matrix units (kernel_flash_attn_ext_rows_tensor), then the reduce of its workgroups
         const int32_t gqa = ne02/ne12;
