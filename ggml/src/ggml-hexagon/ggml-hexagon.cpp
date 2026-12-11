@@ -804,6 +804,32 @@ static bool ggml_hexagon_should_stream_experts(const ggml_tensor * op) {
            ggml_hexagon_is_streamable_expert(op->src[0]) && htp_can_store_tiled(op->src[0]);
 }
 
+static void ggml_hexagon_pack_streamed_expert(ggml_tensor * tensor, const void * data) {
+    ggml_hexagon_repack_canonical(tensor, data, ggml_nbytes(tensor));
+    ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+}
+
+static bool ggml_backend_hexagon_stream_pack_v1(
+        ggml_backend_t backend, const ggml_tensor * op, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_backend_is_hexagon(backend) || !ggml_hexagon_should_stream_experts(op) || !src->data || ggml_is_view(src) ||
+            !ggml_hexagon_is_streamable_expert(src) || !htp_can_store_tiled(src)) {
+        return false;
+    }
+    if (!dst) {
+        return true;
+    }
+    if (!dst->data || !dst->buffer || ggml_is_view(dst) || !ggml_backend_buffer_is_hexagon(dst->buffer) ||
+            ggml_backend_buffer_get_usage(dst->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            ggml_backend_buft_is_host(dst->buffer->buft) || !ggml_are_same_layout(src, dst)) {
+        return false;
+    }
+
+    // The scheduler keeps this input in a different allocation from the running split.
+    // Packing only touches the destination tensor and does not use the DSP queue.
+    ggml_hexagon_pack_streamed_expert(dst, src->data);
+    return true;
+}
+
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                    ggml_tensor *         tensor,
                                                    const void *          data,
@@ -832,8 +858,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
         !ggml_backend_buft_is_host(buffer->buft) && ggml_op_is_empty(tensor->op) &&
         ggml_hexagon_is_streamable_expert(tensor) && htp_can_store_tiled(tensor)) {
-        ggml_hexagon_repack_canonical(tensor, data, size);
-        ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
+        ggml_hexagon_pack_streamed_expert(tensor, data);
         return;
     }
 
@@ -3804,6 +3829,18 @@ bool ggml_backend_hexagon_get_runtime_info_v1(ggml_backend_t backend, uint64_t m
 }
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_hexagon_stream_pack_v1") == 0) {
+        const char * enabled = getenv("GGML_HEXAGON_STREAM_OVERLAP");
+        return opt_stream_experts_min_tokens > 0 && opt_rt_repack != 0 && enabled && strcmp(enabled, "1") == 0
+            ? (void *) ggml_backend_hexagon_stream_pack_v1 : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_stream_submit_v1") == 0) {
+        static const auto submit = +[](ggml_backend_t backend) {
+            htp_runtime_activity activity;
+            static_cast<ggml_hexagon_session *>(backend->context)->flush_async();
+        };
+        return (void *) submit;
+    }
     if (strcmp(name, "ggml_backend_hexagon_get_runtime_info_v1") == 0) {
         return (void *) ggml_backend_hexagon_get_runtime_info_v1;
     }

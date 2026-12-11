@@ -345,6 +345,16 @@ on 4 physical NPUs, or `--devices 'HTP0[0-1:0],HTP1[0-1:1]'` on 2 physical NPUs 
 - `GGML_HEXAGON_DMA64=0` (default: enabled on v81+)
   Disables 64-bit DMA for model weights. Set to `1` to enable it explicitly on a supported architecture.
 
+- `GGML_HEXAGON_STREAM_EXPERTS_MIN_TOKENS=1024` (opt-in)
+  Streams eligible host-backed `IQ2_XXS` and `Q2_K` expert weights to Hexagon on prompt microbatches of at least this size.
+
+- `GGML_HEXAGON_STREAM_OVERLAP=1` (opt-in)
+  Uses an extra staging allocation to pack the next streamed weight concurrently with Hexagon computation.
+  Requires expert streaming and applies to consecutive eligible splits on the same Hexagon device.
+
+- `GGML_HEXAGON_IQ2_TILE_MAJOR=1` (opt-in)
+  Packs `IQ2_XXS` weights in tile order. The resulting Hexagon buffer has the same layout as the default packer.
+
 - `GGML_HEXAGON_POWER_MODE=default`
   Controls the DCVS/HMX power mode requested from the HTP DSP for the session. Modes are listed
   from lowest to highest power. All modes except `burst` leave DCVS enabled and keep the HTP awake.
