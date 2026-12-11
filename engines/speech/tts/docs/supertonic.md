@@ -413,7 +413,9 @@ largest absolute size while loading on any validated host (788.2 MiB on the
 M4 Max CI runners), as for the Parler DAC. The CI step "Memory schedule (generated
 Supertonic vocoder, overlapped, this runner)" reruns the schedule on every
 change and fails when 1.25 times a phase's measurement exceeds its constant,
-when the whole run exceeds the envelope, or when a probe fails.
+when the whole run exceeds the envelope, or when a probe fails (an isolated
+failed `ANECompilerService` query, retried once, is skipped as in the Parler
+DAC's schedule, docs/parler.md).
 
 **Tests.** `test-supertonic-coreml-route` (unit, every build: the device
 class of brand strings, gating with faked Max and Ultra brands, template

@@ -1071,7 +1071,10 @@ jobs:
       # code-signing identity and exits at a different point of the load. The
       # control sweep turns the exit wait off (the behaviour before it
       # existed) and only reports how often this runner crashes without it;
-      # the second sweep must not crash, hang or fail a load. Run directly:
+      # the second sweep must not crash, hang or fail a load. A load still in
+      # flight after the wait's whole bound (a busy runner) is let go by
+      # design: such a run is reported as having outlasted the exit wait, and
+      # fails the sweep only past one run in ten. Run directly:
       # ctest registers the test DISABLED, since the model is staged after
       # configure.
       - name: Test (Core ML exit during a load, on device)
@@ -1256,7 +1259,9 @@ jobs:
       # measured (the prepare, the load and warm-up, the steady state,
       # ANECompilerService's absolute size while loading) fits the template
       # constant that charges it, and the whole run fits the envelope; a failed
-      # probe, or a call that fails or runs on another backend, fails it too.
+      # probe, or a call that fails or runs on another backend, fails it too
+      # (an ANECompilerService query is retried once, and an isolated failed
+      # one is skipped: coreml/test/memory_probe.h).
       # The constants are 1.25 x the largest value of every run on every
       # validated host, so a run that sets a new maximum fails until they are
       # recomputed (docs/supertonic.md). Each run also prints the service's
