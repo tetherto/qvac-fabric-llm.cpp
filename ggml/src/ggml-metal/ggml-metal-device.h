@@ -357,6 +357,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t gqa,
         int32_t nwg);
 
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_rows_sg(
+        ggml_metal_library_t lib,
+        const struct ggml_tensor * op,
+        int32_t nrt);
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_rows_reduce(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,

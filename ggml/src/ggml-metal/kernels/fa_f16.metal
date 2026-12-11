@@ -274,3 +274,277 @@ kernel void kernel_flash_attn_ext_tb(
 typedef decltype(kernel_flash_attn_ext_tb<256, 64>) flash_attn_ext_tb_t;
 
 template [[host_name("kernel_flash_attn_ext_tb_f16_dk256_bk64")]] kernel flash_attn_ext_tb_t kernel_flash_attn_ext_tb<256, 64>;
+
+// FA over kv_rows lists shared by the NRT query rows of a slice (ggml_flash_attn_ext_rows with lists of ggml_top_k_rows
+// for n_group > 1), on simdgroup matrices for the GPUs without the tensor API. a threadgroup takes the 8 query heads of
+// one KV head for every query row of the slice: these M = NRT*8 fused rows (row j, head h at 8*j + h) share each K/V
+// row of the list, which a step gathers once for all of them into threadgroup memory, the K rows for Q*K^T and then
+// the V rows in their place for P*V (the vec kernel reads a list once per query row and head group). simdgroup s keeps
+// the queries of fused rows 8s..8s+7 (query row s and its heads) in registers and runs their scores and softmax in
+// registers, and holds the columns DV/NSG*s.. of O for all M rows. such a list has its live entries first and the
+// padding last, so the first step of padding ends the loop, and the output is normalized here
+// grid: (1, KV heads, slices), NRT simdgroups
+template<short DK, short DV, short NRT, short C>
+kernel void kernel_flash_attn_ext_rows_sg(
+        constant ggml_metal_kargs_flash_attn_ext_rows_sg & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * rows,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short GQA = 8;
+    constexpr short M   = NRT*GQA;
+    constexpr short NSG = NRT;           // a simdgroup per query row: its 8 heads are the rows of one 8x8 matrix
+    constexpr short NT  = 32*NSG;
+    constexpr short DS  = DK > DV ? DK : DV;
+    constexpr short DK8 = DK/8;
+    constexpr short C8  = C/8;
+    constexpr short OC  = DV/NSG;        // O columns of a simdgroup
+    constexpr short OC8 = OC/8;
+    constexpr short NGK = C*(DK/8)/NT;   // 16-byte K loads of a thread a step
+    constexpr short NGV = C*(DV/8)/NT;
+    constexpr short NB  = 4;             // loads in flight per thread while gathering
+
+    static_assert(C == 32, "a step has a cell per lane");
+    static_assert(OC % 8 == 0, "the O columns split over the simdgroups in 8-column blocks");
+    static_assert(C*(DK/8) % NT == 0 && C*(DV/8) % NT == 0, "a step's rows split evenly over the threads");
+    static_assert(NGK % NB == 0 && NGV % NB == 0, "");
+
+    const int ikv = tgpig[1];
+    const int iq3 = tgpig[2];
+
+    threadgroup half  * sk = (threadgroup half  *) shmem;        // [C, DS]  the step's K rows, then its V rows
+    threadgroup half  * sp = sk + C*DS;                           // [M, C]   probabilities
+    threadgroup half  * sm = sp + M*C;                            // [NRT, C] masks of the step
+    threadgroup float * sr = (threadgroup float *) (sm + NRT*C);  // [M]      per-row scale of O, at the end 1/S
+    threadgroup int   * sf = (threadgroup int   *) (sr + M);      // [1]      last step (ic0 + 1) that rescaled O
+
+    // an 8x8 simdgroup matrix gives lane tiisg the elements (fm, fn) and (fm, fn + 1)
+    const short fm = (tiisg/4 & 4) + (tiisg/2)%4;
+    const short fn = (tiisg/4 & 2)*2 + (tiisg%2)*2;
+
+    // the queries of query row sgitg for the heads of KV head ikv, the scale folded in
+    simdgroup_half8x8 mq[DK8];
+    {
+        device const float * pq = (device const float *) (q + sgitg*args.nb01 + (ikv*GQA)*args.nb02 + iq3*args.nb03);
+
+        FOR_UNROLL (short i = 0; i < DK8; ++i) {
+            simdgroup_float8x8 t;
+            simdgroup_load(t, pq + 8*i, args.nb02/sizeof(float));
+
+            thread auto & et = t.thread_elements();
+            thread auto & eq = mq[i].thread_elements();
+            eq[0] = (half) (et[0]*args.scale);
+            eq[1] = (half) (et[1]*args.scale);
+        }
+    }
+
+    // the O columns of this simdgroup for all M rows (row block rb: query row rb)
+    simdgroup_float8x8 lo[NRT][OC8];
+    FOR_UNROLL (short rb = 0; rb < NRT; ++rb) {
+        FOR_UNROLL (short cb = 0; cb < OC8; ++cb) {
+            lo[rb][cb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+
+    // the softmax state of the fused row 8*sgitg + fm
+    float Mr = -FLT_MAX/2;
+    float Sr = 0.0f;
+
+    if (tiitg == 0) {
+        sf[0] = 0;
+    }
+
+    device const int  * list = (device const int *) rows + (int64_t) (iq3%args.ne33)*args.ne11;
+    device const char * pm   = mask + (iq3%args.ne33)*args.nb33;
+
+    k += ikv*args.nb12;
+    v += ikv*args.nb22;
+
+    const int n_steps = args.ne11/C;
+
+    for (int ic0 = 0; ic0 < n_steps; ++ic0) {
+        const int ic = ic0*C;
+
+        // the readers of the previous step's masks, stage and probabilities are done
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // a step of padding ends the list: every simdgroup reads the same cells, so they all stop together
+        if (simd_all(list[ic + tiisg] < 0)) {
+            break;
+        }
+
+        for (int i = tiitg; i < NRT*C; i += NT) {
+            sm[i] = ((device const half *) (pm + (i/C)*args.nb31))[ic + i%C];
+        }
+
+        // the K rows, 16 bytes a thread, NB loads in flight; padding (-1) gathers zeros
+        FOR_UNROLL (short g0 = 0; g0 < NGK; g0 += NB) {
+            int   cg[NB];
+            uint4 xg[NB];
+
+            FOR_UNROLL (short g = 0; g < NB; ++g) {
+                cg[g] = list[ic + ((g0 + g)*NT + tiitg)/(DK/8)];
+            }
+            FOR_UNROLL (short g = 0; g < NB; ++g) {
+                xg[g] = cg[g] >= 0 ? ((device const uint4 *) (k + (uint64_t) cg[g]*args.nb11))[((g0 + g)*NT + tiitg)%(DK/8)] : uint4(0);
+            }
+            FOR_UNROLL (short g = 0; g < NB; ++g) {
+                *((threadgroup uint4 *) (sk + (((g0 + g)*NT + tiitg)/(DK/8))*DS) + ((g0 + g)*NT + tiitg)%(DK/8)) = xg[g];
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // S = Q*K^T for the 8 rows of this simdgroup and the C cells
+        simdgroup_float8x8 ms[C8];
+        FOR_UNROLL (short cb = 0; cb < C8; ++cb) {
+            ms[cb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+
+        FOR_UNROLL (short i = 0; i < DK8; ++i) {
+            FOR_UNROLL (short cb = 0; cb < C8; ++cb) {
+                simdgroup_half8x8 mk;
+                simdgroup_load(mk, sk + 8*cb*DS + 8*i, DS, 0, true);
+                simdgroup_multiply_accumulate(ms[cb], mq[i], mk, ms[cb]);
+            }
+        }
+
+        // online softmax of row fm: the 4 lanes of a row differ in bits 0 and 3 of tiisg
+        {
+            float s[2*C8];
+            float m = Mr;
+
+            FOR_UNROLL (short cb = 0; cb < C8; ++cb) {
+                thread auto & es = ms[cb].thread_elements();
+                const half2 mk = *((threadgroup const half2 *) (sm + sgitg*C + 8*cb + fn));
+
+                s[2*cb + 0] = es[0] + (float) mk[0];
+                s[2*cb + 1] = es[1] + (float) mk[1];
+
+                m = max(m, max(s[2*cb + 0], s[2*cb + 1]));
+            }
+
+            m = max(m, simd_shuffle_xor(m, 1));
+            m = max(m, simd_shuffle_xor(m, 8));
+
+            // lazy rescaling, as in kernel_flash_attn_ext_rows_tensor
+            float fac = 1.0f;
+            if (m > Mr + 8.0f) {
+                fac = exp(Mr - m);
+                Mr  = m;
+            }
+
+            float sum = 0.0f;
+
+            FOR_UNROLL (short cb = 0; cb < C8; ++cb) {
+                // the sum uses the same rounded values as P*V
+                const half2 p = half2(exp(s[2*cb + 0] - Mr), exp(s[2*cb + 1] - Mr));
+
+                *((threadgroup half2 *) (sp + (8*sgitg + fm)*C + 8*cb + fn)) = p;
+
+                sum += (float) p[0] + (float) p[1];
+            }
+
+            sum += simd_shuffle_xor(sum, 1);
+            sum += simd_shuffle_xor(sum, 8);
+
+            Sr = Sr*fac + sum;
+
+            if ((tiisg & 9) == 0) {
+                sr[8*sgitg + fm] = fac;
+            }
+            if (simd_any(fac != 1.0f) && tiisg == 0) {
+                sf[0] = ic0 + 1;
+            }
+        }
+
+        // every simdgroup is done with the K rows
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // the V rows in their place
+        FOR_UNROLL (short g0 = 0; g0 < NGV; g0 += NB) {
+            int   cg[NB];
+            uint4 xg[NB];
+
+            FOR_UNROLL (short g = 0; g < NB; ++g) {
+                cg[g] = list[ic + ((g0 + g)*NT + tiitg)/(DV/8)];
+            }
+            FOR_UNROLL (short g = 0; g < NB; ++g) {
+                xg[g] = cg[g] >= 0 ? ((device const uint4 *) (v + (uint64_t) cg[g]*args.nb21))[((g0 + g)*NT + tiitg)%(DV/8)] : uint4(0);
+            }
+            FOR_UNROLL (short g = 0; g < NB; ++g) {
+                *((threadgroup uint4 *) (sk + (((g0 + g)*NT + tiitg)/(DV/8))*DS) + ((g0 + g)*NT + tiitg)%(DV/8)) = xg[g];
+            }
+        }
+
+        // the probabilities, the row scales and the V rows are written
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O = O*fac + P*V on the columns of this simdgroup
+        if (sf[0] == ic0 + 1) {
+            FOR_UNROLL (short rb = 0; rb < NRT; ++rb) {
+                const float f = sr[8*rb + fm];
+
+                FOR_UNROLL (short cb = 0; cb < OC8; ++cb) {
+                    thread auto & el = lo[rb][cb].thread_elements();
+                    el[0] *= f;
+                    el[1] *= f;
+                }
+            }
+        }
+
+        FOR_UNROLL (short kb = 0; kb < C8; ++kb) {
+            simdgroup_half8x8 mp[NRT];
+
+            FOR_UNROLL (short rb = 0; rb < NRT; ++rb) {
+                simdgroup_load(mp[rb], sp + 8*rb*C + 8*kb, C);
+            }
+
+            FOR_UNROLL (short cb = 0; cb < OC8; ++cb) {
+                simdgroup_half8x8 mv;
+                simdgroup_load(mv, sk + 8*kb*DS + OC*sgitg + 8*cb, DS);
+
+                FOR_UNROLL (short rb = 0; rb < NRT; ++rb) {
+                    simdgroup_multiply_accumulate(lo[rb][cb], mp[rb], mv, lo[rb][cb]);
+                }
+            }
+        }
+    }
+
+    // 1/S of the rows of this simdgroup, for the stores of every simdgroup
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if ((tiisg & 9) == 0) {
+        sr[8*sgitg + fm] = Sr == 0.0f ? 0.0f : 1.0f/Sr;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short rb = 0; rb < NRT; ++rb) {
+        // fused row 8*rb + fm: query row rb, head ikv*GQA + fm
+        const int64_t row = ((int64_t) iq3*args.ne01 + rb)*args.ne02 + ikv*GQA + fm;
+
+        const float inv = sr[8*rb + fm];
+
+        device float * pd = (device float *) dst + row*DV + OC*sgitg;
+
+        FOR_UNROLL (short cb = 0; cb < OC8; ++cb) {
+            thread auto & el = lo[rb][cb].thread_elements();
+
+            *((device float2 *) (pd + 8*cb + fn)) = float2(el[0], el[1])*inv;
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_rows_sg<256, 256, 8, OP_FLASH_ATTN_EXT_ROWS_SG_C>) flash_attn_ext_rows_sg_t;
+
+template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r2")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<256, 256, 2, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
+template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r4")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<256, 256, 4, OP_FLASH_ATTN_EXT_ROWS_SG_C>;
+template [[host_name("kernel_flash_attn_ext_rows_sg_f16_dk256_dv256_r8")]] kernel flash_attn_ext_rows_sg_t kernel_flash_attn_ext_rows_sg<256, 256, 8, OP_FLASH_ATTN_EXT_ROWS_SG_C>;

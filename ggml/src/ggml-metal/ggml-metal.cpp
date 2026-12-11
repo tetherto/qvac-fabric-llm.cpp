@@ -1523,6 +1523,22 @@ static bool ggml_backend_metal_fa_rows_tensor(ggml_backend_dev_t dev, const stru
         ggml_metal_op_flash_attn_ext_use_rows_tensor(op, ggml_metal_device_get_props(ctx_dev)->has_tensor);
 }
 
+// the tokens that share a kv_rows list of a prompt-size ubatch where a device without the tensor API runs such lists
+// on simdgroup matrices (kernel_flash_attn_ext_rows_sg), 0 where it keeps the prompt on the dense mask, reached via
+// proc_address. a list attends the union of its tokens' picks: Qwen4-35B-A3B Q8_0 on an M3 Ultra, llama-bench pp2048
+// at d0/d32k, ub 2048: dense mask 2053/1723, lists of 2 2170/1914, of 4 2206/1914, of 8 2164/1772 t/s
+static int32_t ggml_backend_metal_fa_rows_sg(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    if (!ggml_metal_op_flash_attn_ext_use_rows_sg(op, ggml_metal_device_get_props(ctx_dev), true)) {
+        return 0;
+    }
+
+    static const int32_t n_grp = getenv("GGML_METAL_FA_ROWS_SG_GRP") ? atoi(getenv("GGML_METAL_FA_ROWS_SG_GRP")) : 4;
+
+    return n_grp == 2 || n_grp == 4 || n_grp == 8 ? n_grp : 0;
+}
+
 // test/tune-only override for the FA vec (Q, NE) selection, reached via proc_address.
 static void ggml_backend_metal_tuning_set_fa_vec_override(int Q, int NE) {
     ggml_metal_tuning::fa_vec_set_override({ (int8_t) Q, (int8_t) NE });
@@ -1672,6 +1688,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_fa_rows_tensor") == 0) {
         return (void *)ggml_backend_metal_fa_rows_tensor;
+    }
+    if (strcmp(name, "ggml_backend_metal_fa_rows_sg") == 0) {
+        return (void *)ggml_backend_metal_fa_rows_sg;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

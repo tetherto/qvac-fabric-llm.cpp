@@ -17732,8 +17732,16 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const float logit_softcap;
     const bool sinks;
     const ggml_type type_V; // type_KV unless set
+    const int64_t live;     // live entries of a list (0: kv minus a per-slice share), cells mod n_cells
+    const bool gate;        // then the attention gate of qwen4exp's QSA, sigmoid(gate)*o per head (a fusion on Metal)
 
     std::vector<int32_t> rows;
+
+    std::string op_desc(ggml_tensor * t) override {
+        return gate ? "FLASH_ATTN_EXT_GATE" : test_case::op_desc(t);
+    }
+
+    bool run_whole_graph() override { return gate; }
 
     std::string vars() override {
         std::string s = VARS_TO_STR8(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV);
@@ -17750,6 +17758,12 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         if (type_V != type_KV) {
             s += "," + VAR_TO_STR(type_V);
         }
+        if (live > 0) {
+            s += "," + VAR_TO_STR(live);
+        }
+        if (gate) {
+            s += "," + VAR_TO_STR(gate);
+        }
         return s;
     }
 
@@ -17759,9 +17773,11 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, int64_t run = 0,
-                                float logit_softcap = 0.0f, bool sinks = false, ggml_type type_V = GGML_TYPE_COUNT)
+                                float logit_softcap = 0.0f, bool sinks = false, ggml_type type_V = GGML_TYPE_COUNT,
+                                int64_t live = 0, bool gate = false)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), run(run),
-          logit_softcap(logit_softcap), sinks(sinks), type_V(type_V == GGML_TYPE_COUNT ? type_KV : type_V) {}
+          logit_softcap(logit_softcap), sinks(sinks), type_V(type_V == GGML_TYPE_COUNT ? type_KV : type_V), live(live),
+          gate(gate) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -17791,6 +17807,16 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
 
+        if (gate) {
+            // the gate is the second half of each head's [q|gate] row, as the QSA projection makes it
+            ggml_tensor * qg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*hs, nh*gqa, nb*n_slices);
+            ggml_set_name(qg, "qg");
+            ggml_tensor * g = ggml_view_3d(ctx, qg, hs, nh*gqa, nb*n_slices, qg->nb[1], qg->nb[2], hs*sizeof(float));
+
+            out = ggml_mul(ctx, ggml_reshape_3d(ctx, out, hs, nh*gqa, nb*n_slices), ggml_sigmoid(ctx, g));
+            ggml_set_name(out, "out_gated");
+        }
+
         return out;
     }
 
@@ -17805,11 +17831,16 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         for (int64_t s = 0; s < n_slices; ++s) {
             for (int64_t i = 0; i < n_cells; ++i) {
                 order[i] = run > 0 ? (s + 1)*131 + i + (i/run)*7 : i;
+                if (live > 0) {
+                    order[i] %= n_cells;
+                }
             }
             if (run == 0) {
                 std::shuffle(order.begin(), order.end(), gen);
             }
-            const int64_t n_used = std::min<int64_t>(n_cells, kv - (s*37) % std::max<int64_t>(1, kv/2));
+            const int64_t n_used = live > 0 ?
+                std::min<int64_t>({n_cells, kv, live - (s*37) % std::max<int64_t>(1, live/8)}) :
+                std::min<int64_t>(n_cells, kv - (s*37) % std::max<int64_t>(1, kv/2));
             for (int64_t i = 0; i < n_used; ++i) {
                 GGML_ASSERT(order[i] < n_cells);
                 rows[s*kv + i] = order[i];
@@ -24598,6 +24629,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nb : {2, 4, 6}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 3));
     }
+    // lists shared by the 2, 4 or 8 query rows of a slice (Metal without the tensor API: kernel_flash_attn_ext_rows_sg),
+    // QSA-shaped: blocks of 4 cells, nb*2304 entries with a live part that ends mid-step, alone and with the gate
+    for (int64_t nb : {2, 4, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 2));
+        for (bool gate : {false, true}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, nb*2304, nb, 5, GGML_TYPE_F16, 4,
+                                                                    0.0f, false, GGML_TYPE_COUNT, 3001, gate));
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2304, 1, 8, GGML_TYPE_F16, 4));
     // lists that cover the whole cache, so that the mask has as many columns as K has rows
     for (int64_t hs : {128, 256}) {
@@ -26316,6 +26356,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_flash_attn_ext_back(128, 8, {4, 1}, 1024, 1024, true, GGML_TYPE_F32, {0, 1, 2, 3}, target));
         // single kv head, the shape the -sm tensor PARTIAL path uses
         test_cases.emplace_back(new test_flash_attn_ext_back(128, 1, {32, 1}, 1024, 1024, true, GGML_TYPE_F16, {0, 1, 2, 3}, target, true));
+    }
+
+    // QSA attention of a 2048-token prompt ubatch at 32k (Qwen4-35B-A3B: 2 KV heads, GQA 8, picks of 2048 cells): the dense
+    // mask with the sparse hint, and lists shared by 2, 4 or 8 tokens whose union has `live` cells
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 34816, 2048, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
+    for (int64_t nb : {2, 4, 8}) {
+        for (int64_t live : {2048, 4096}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, nb*2304, nb, 2048/nb, GGML_TYPE_F16, 4,
+                                                                    0.0f, false, GGML_TYPE_COUNT, live));
+        }
     }
 
     // Sparse flash attention (n_kv_max hint) decode across KV depths.
