@@ -86,6 +86,7 @@ set(${TARGET}_HEADERS
     preset.h
     reasoning-budget.h
     sampling.h
+    spec-draft-rate.h
     speculative.h
     subproc.h
     trie.h

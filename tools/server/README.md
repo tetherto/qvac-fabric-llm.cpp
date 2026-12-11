@@ -282,6 +282,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-long-cost R` | time of a step with more than --spec-draft-n-short drafts relative to one with --spec-draft-n-short drafts<br/>(default: 1.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_LONG_COST) |
 | `--spec-draft-vocab B:E[,B:E...]` | token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary<br/>(default: full vocabulary)<br/>(env: LLAMA_ARG_SPEC_DRAFT_VOCAB) |
 | `--spec-draft-n-auto, --no-spec-draft-n-auto` | pick the draft length (up to --spec-draft-n-max) per step from measured step times and acceptance, so that slots draft less when many generate at once (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO) |
+| `--spec-draft-n-auto-confidence, --no-spec-draft-n-auto-confidence` | with `--spec-draft-n-auto`, price greedy DFlash2 verification widths after drafting on a single slot (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO_CONFIDENCE) |
+| `--spec-draft-widths LIST` | allowed DFlash2 rate-policy widths, ascending and unique (default: empty, all widths from 1 to n-max)<br/>(env: LLAMA_ARG_SPEC_DRAFT_WIDTHS) |
+| `--spec-draft-width-prior {reference,flat}` | initial acceptance prior for the rate policy (default: reference)<br/>(env: LLAMA_ARG_SPEC_DRAFT_WIDTH_PRIOR) |
 | `--spec-draft-block-full` | decode the full configured DFlash2 block even when the draft length is capped (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BLOCK_FULL) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
 | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |

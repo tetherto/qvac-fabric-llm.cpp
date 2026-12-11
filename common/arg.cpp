@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -252,6 +253,35 @@ static std::vector<int32_t> parse_token_ranges(const std::string & value) {
         ranges.push_back(parse_token_id(bounds[1]));
     }
     return ranges;
+}
+
+static std::vector<int32_t> parse_draft_widths(const std::string & value) {
+    std::vector<int32_t> widths;
+    if (value.empty()) {
+        return widths;
+    }
+
+    const char * pos = value.data();
+    const char * end = pos + value.size();
+    for (;;) {
+        int32_t width;
+        auto [next, ec] = std::from_chars(pos, end, width);
+        if (ec != std::errc{} || (next != end && *next != ',') || width <= 0 ||
+                (!widths.empty() && width <= widths.back())) {
+            throw std::invalid_argument("expected a strictly increasing comma-separated list of positive widths");
+        }
+        widths.push_back(width);
+        if (next == end) {
+            return widths;
+        }
+        pos = next + 1;
+    }
+}
+
+static void validate_draft_width_limit(const common_params_speculative_draft & draft) {
+    if (!draft.widths.empty() && draft.widths.back() > draft.n_max) {
+        throw std::invalid_argument("error: --spec-draft-widths cannot exceed --spec-draft-n-max");
+    }
 }
 
 // Helper function to parse tensor buffer override strings
@@ -762,6 +792,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 
     // the spec types are final here, including the ones inferred from the draft repo or GGUF above
     common_speculative_set_default_n_max(params.speculative);
+    validate_draft_width_limit(params.speculative.draft);
 }
 
 //
@@ -942,6 +973,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     const auto & draft = params.speculative.draft;
     if (draft.n_short > 0 && draft.n_short < draft.n_min) {
         throw std::invalid_argument("error: --spec-draft-n-short must be 0 or at least --spec-draft-n-min\n");
+    }
+    if (draft.n_auto_confidence && !draft.n_auto) {
+        throw std::invalid_argument("error: --spec-draft-n-auto-confidence requires --spec-draft-n-auto");
+    }
+    // An implicit limit can change when the server later resolves the draft model.
+    if (draft.n_max_explicit) {
+        validate_draft_width_limit(draft);
     }
 
     // default the mmproj device to the global device selection if not set explicitly with -mmdev
@@ -4526,6 +4564,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_auto = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_AUTO"));
+    add_opt(common_arg(
+        {"--spec-draft-n-auto-confidence"},
+        {"--no-spec-draft-n-auto-confidence"},
+        "with --spec-draft-n-auto, choose a single-slot greedy DFlash2 verification width from calibrated "
+        "draft probabilities and fixed step costs (default: disabled)",
+        [](common_params & params, bool value) {
+            params.speculative.draft.n_auto_confidence = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_AUTO_CONFIDENCE"));
+    add_opt(common_arg(
+        {"--spec-draft-widths"}, "K[,K...]",
+        "allowed confidence widths in increasing order, from 1 to --spec-draft-n-max (default: empty = all)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.widths = parse_draft_widths(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_WIDTHS"));
+    add_opt(common_arg(
+        {"--spec-draft-width-prior"}, "{flat,reference}",
+        "initial acceptance estimates for confidence widths: flat (0.5) or reference (default: reference)",
+        [](common_params & params, const std::string & value) {
+            if (value != "flat" && value != "reference") {
+                throw std::invalid_argument("expected flat or reference");
+            }
+            params.speculative.draft.width_prior_flat = value == "flat";
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_WIDTH_PRIOR"));
     add_opt(common_arg(
         {"--spec-draft-block-full"},
         "decode the full configured DFlash2 block even when the draft length is capped (default: disabled)",

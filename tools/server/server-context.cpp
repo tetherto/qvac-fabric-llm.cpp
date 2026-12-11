@@ -1122,7 +1122,7 @@ private:
     common_speculative_ptr spec;
 
     // --spec-draft-n-auto; planned rows of the current step (0 = not timed)
-    server_spec_n_auto spec_n_auto;
+    server_spec_width spec_width;
     int32_t spec_n_auto_rows = 0;
 
     bool add_bos_token = true;
@@ -1926,8 +1926,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
-        if (spec_n_auto.ready()) {
-            spec_n_auto.reset_seq(slot.id);
+        if (spec_width.history.ready()) {
+            spec_width.history.reset_seq(slot.id);
         }
 
         // per-request lora if given, otherwise the global config
@@ -2080,6 +2080,14 @@ private:
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+
+        const bool is_text = task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL;
+        spec_width.begin_request(params_base.speculative.draft, task.params.sampling,
+                slots.size() == 1 && is_text && common_speculative_has_dflash2(spec.get()) &&
+                common_speculative_get_synth_probs(spec.get()).empty());
+        if (params_base.speculative.draft.n_auto_confidence) {
+            SLT_INF(slot, "DFlash2 width policy: %s\n", spec_width.rate ? "rate" : "n_auto");
+        }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -3672,7 +3680,7 @@ private:
 
         // the whole step (draft, verify, sampling) is the cost of its rows
         if (n_step_rows > 0 && !step_failed) {
-            spec_n_auto.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start));
+            spec_width.history.observe_step(n_step_rows, 1e-6 * (double) (ggml_time_us() - t_step_start));
         }
     }
 
@@ -3847,9 +3855,10 @@ private:
         // A mixed chain picks one model width; its copy drafters still get the slot's full budget.
         int32_t n_draft_cap = -1;
         spec_n_auto_rows = 0;
-        if (spec && params_base.speculative.draft.n_auto) {
-            if (!spec_n_auto.ready()) {
-                spec_n_auto.init((int32_t) slots.size(), spec.get(), params_base.speculative.draft.n_min);
+        auto * history = spec_width.before_draft(params_base.speculative.draft.n_auto);
+        if (spec && history) {
+            if (!history->ready()) {
+                history->init((int32_t) slots.size(), spec.get(), params_base.speculative.draft.n_min);
             }
 
             std::vector<int32_t> seqs;
@@ -3862,11 +3871,12 @@ private:
             }
 
             if (!seqs.empty()) {
-                n_draft_cap      = spec_n_auto.pick(seqs);
+                n_draft_cap      = history->pick(seqs);
                 spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
             }
         }
-        const int32_t n_max_model = spec_n_auto.model_only ? n_draft_cap : -1;
+        const bool model_only = history && history->model_only;
+        const int32_t n_max_model = model_only ? n_draft_cap : -1;
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -3894,7 +3904,7 @@ private:
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
                 int n_draft_max = slot.get_n_draft_max();
-                if (!spec_n_auto.model_only && n_draft_cap >= 0) {
+                if (!model_only && n_draft_cap >= 0) {
                     n_draft_max = std::min(n_draft_max, n_draft_cap);
                 }
 
@@ -3924,6 +3934,10 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        auto * rate = spec_width.rate ? &*spec_width.rate : nullptr;
+                        if (rate) {
+                            rate->probs.clear();
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -3935,6 +3949,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .rate_policy = */ rate,
                         };
 
                         drafting.push_back(&slot);
@@ -4002,7 +4017,7 @@ private:
             slot.handle_last_sampled_token(batch);
             if (n_max_model >= 0 && spec_n_auto_rows > 0 &&
                     (batch.size() - rows_before != n_max_model + 1 ||
-                     !spec_n_auto.planned_draft(spec.get(), slot.id, n_max_model, (int32_t) slot.spec_draft.size(), slot.spec_is_replay))) {
+                     !history->planned_draft(spec.get(), slot.id, n_max_model, (int32_t) slot.spec_draft.size(), slot.spec_is_replay))) {
                 spec_n_auto_rows = 0;
             }
         });
@@ -5039,8 +5054,16 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 // a replay is not a new draft
-                if (params_base.speculative.draft.n_auto && spec_n_auto.ready() && !slot.spec_is_replay) {
-                    spec_n_auto.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1, spec.get());
+                if (!slot.spec_is_replay) {
+                    if (spec_width.rate && !spec_width.rate->probs.empty()) {
+                        GGML_ASSERT(spec_width.rate->probs.size() == n_draft);
+                        SLT_DBG(slot, "DFlash2 rate width %zu, accepted %zu\n", n_draft, accepted.size() - 1);
+                        spec_width.rate->observe(accepted.size() - 1);
+                    } else if (auto * history = spec_width.before_draft(params_base.speculative.draft.n_auto)) {
+                        if (history->ready()) {
+                            history->observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1, spec.get());
+                        }
+                    }
                 }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();

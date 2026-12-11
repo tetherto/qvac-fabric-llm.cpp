@@ -1,10 +1,12 @@
 #pragma once
 
 #include "server-common.h"
+#include "spec-draft-rate.h"
 #include "speculative.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 // --spec-draft-n-auto
@@ -204,5 +206,29 @@ struct server_spec_n_auto {
             reached[i]   = p_decay_seq * reached[i]   + 1.0;
             hit[i]       = p_decay_seq * hit[i]       + a;
         }
+    }
+};
+
+struct server_spec_width {
+    server_spec_n_auto history;
+    std::optional<common_spec_draft_rate> rate;
+
+    void begin_request(const common_params_speculative_draft & draft, const common_params_sampling & sampling, bool eligible) {
+        rate.reset();
+        if (!draft.n_auto_confidence || !eligible || sampling.temp > 0 || sampling.dynatemp_range > 0 || sampling.mirostat != 0) {
+            return;
+        }
+        const auto has = [&](common_sampler_type type) {
+            return std::find(sampling.samplers.begin(), sampling.samplers.end(), type) != sampling.samplers.end();
+        };
+        if (has(COMMON_SAMPLER_TYPE_TEMPERATURE) && !has(COMMON_SAMPLER_TYPE_ADAPTIVE_P) &&
+                !(sampling.xtc_probability > 0 && sampling.xtc_threshold <= 0.5f && has(COMMON_SAMPLER_TYPE_XTC))) {
+            rate.emplace(draft.width_prior_flat);
+        }
+    }
+
+    // A rate-controlled proposal is priced after the lattice walk; history must not cap it beforehand.
+    server_spec_n_auto * before_draft(bool n_auto) {
+        return n_auto && !rate ? &history : nullptr;
     }
 };

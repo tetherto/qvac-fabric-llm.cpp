@@ -363,6 +363,9 @@ struct common_params_speculative_draft {
     float   long_cost = 1.0f;
 
     bool n_auto = false; // server: pick the draft length (up to n_max) per step
+    bool n_auto_confidence = false; // server: choose the greedy DFlash2 prefix after drafting
+    std::vector<int32_t> widths;    // allowed confidence widths, increasing; empty means 1..n_max
+    bool width_prior_flat = false;  // seed acceptance bins with 0.5 instead of the reference prior
     bool block_full = false; // DFlash2: decode the configured block even when the proposal is capped
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)

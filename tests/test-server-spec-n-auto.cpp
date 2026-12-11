@@ -199,6 +199,68 @@ static bool check_converges() {
     return true;
 }
 
+// Fixed full-width outcomes and row times. Golden bytes cover bootstrap, hysteresis and both probe directions.
+static bool check_default_width_stream() {
+    constexpr char expected[] =
+        "00776655443322666666666666666666"
+        "67777777777777777777777777777777"
+        "76777777777777777777777777777777";
+    constexpr int32_t matches[] = {7, 7, 0, 2, 7, 7, 7, 0};
+    common_params_speculative_draft draft;
+    draft.n_max = 7;
+    draft.n_auto = true;
+    common_params_sampling sampling;
+    sampling.temp = 0;
+    server_spec_width width;
+    width.begin_request(draft, sampling, true);
+    width.history.init(1, draft.n_max, 0);
+    const std::vector<int32_t> seqs = {0};
+    for (size_t i = 0; i < sizeof(expected) - 1; ++i) {
+        auto * history = width.before_draft(draft.n_auto);
+        int32_t k;
+        if (history) {
+            k = history->pick(seqs);
+            history->observe_step(k + 1, (k == 0 ? 20.0 : 23.0 + 2.0 * k) / 1000);
+            history->observe_verify(0, k, std::min(k, matches[i % 8]));
+        } else if (width.rate) {
+            width.rate->probs.assign(draft.n_max, 0.8f);
+            k = (int32_t) width.rate->choose(draft.widths);
+            width.rate->probs.resize(k);
+            width.rate->observe(std::min(k, matches[i % 8]));
+        } else {
+            k = draft.n_max;
+        }
+        if (k != expected[i] - '0') {
+            fprintf(stderr, "default width at step %zu: expected %c, got %d\n", i, expected[i], k);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool check_request_width_modes() {
+    common_params_speculative_draft draft;
+    common_params_sampling sampling;
+    sampling.temp = 0;
+    server_spec_width width;
+    width.begin_request(draft, sampling, true);
+    if (width.rate || width.before_draft(draft.n_auto)) {
+        return false; // fixed width
+    }
+    draft.n_auto = draft.n_auto_confidence = true;
+    width.begin_request(draft, sampling, true);
+    if (!width.rate || width.before_draft(draft.n_auto)) {
+        return false;
+    }
+    width.begin_request(draft, sampling, false);
+    if (width.rate || !width.before_draft(draft.n_auto)) {
+        return false;
+    }
+    sampling.temp = 1;
+    width.begin_request(draft, sampling, true);
+    return !width.rate && width.before_draft(draft.n_auto);
+}
+
 static void check_mixed(const char * path) {
     constexpr int32_t model_max = 7, copy_max = 15, n_seq = 2;
     auto mp = llama_model_default_params();
@@ -331,6 +393,8 @@ int main(int argc, char ** argv) {
         bool (*fn)();
         const char * name;
     } checks[] = {
+        { check_default_width_stream, "confidence flags unset: byte-identical n_auto width stream" },
+        { check_request_width_modes,  "fixed, rate and history request routing" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },
         { check_estimate,     "unmeasured rows take the nearest smaller measured time" },

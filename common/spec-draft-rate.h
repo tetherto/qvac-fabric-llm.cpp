@@ -1,0 +1,95 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+// Greedy, single-slot DFlash2 width policy. Costs are fixed; only acceptance and the long-run rate learn.
+struct common_spec_draft_rate {
+    explicit common_spec_draft_rate(bool flat) {
+        constexpr std::array<double, n_bins> prior = {
+            0.05, 0.08, 0.08, 0.21, 0.26, 0.35, 0.46, 0.55, 0.66, 0.80, 0.84, 0.92, 0.97, 0.994,
+        };
+        for (std::size_t b = 0; b < n_bins; ++b) {
+            seen[b] = 16.0;
+            hits[b] = seen[b] * (flat ? 0.5 : prior[b]);
+        }
+    }
+
+    // Full legal greedy proposal for choose(); truncate to the verified prefix before observe().
+    std::vector<float> probs;
+
+    std::size_t choose(const std::vector<int32_t> & widths) const {
+        double survival = 1.0;
+        double gain = 0.0;
+        double best_gain = -std::numeric_limits<double>::infinity();
+        std::size_t best = 0;
+        std::size_t j = 0;
+        double prev_ms = verify_ms(1);
+        const std::size_t candidates = widths.empty() ? probs.size() : widths.size();
+        for (std::size_t i = 0; i < candidates; ++i) {
+            const std::size_t w = widths.empty() ? i + 1 : static_cast<std::size_t>(widths[i]);
+            if (w > probs.size()) {
+                break;
+            }
+            // Intermediate rows contribute survival and cost even when their width cannot win.
+            for (; j < w; ++j) {
+                const std::size_t b = bin(probs[j]);
+                survival *= hits[b] / seen[b];
+                const double ms = verify_ms(j + 2);
+                gain += survival - rate * (ms - prev_ms);
+                prev_ms = ms;
+            }
+            if (gain > best_gain) {
+                best_gain = gain;
+                best = w;
+            }
+        }
+        return best;
+    }
+
+    void observe(std::size_t kept) {
+        assert(kept <= probs.size());
+        // Only the accepted prefix and the first mismatch have known labels.
+        for (std::size_t j = 0; j < probs.size() && j <= kept; ++j) {
+            const std::size_t b = bin(probs[j]);
+            seen[b] += 1.0;
+            hits[b] += j < kept ? 1.0 : 0.0;
+            if (seen[b] > 1024.0) {
+                seen[b] *= 0.5;
+                hits[b] *= 0.5;
+            }
+        }
+        rate += 0.05 * ((1.0 + kept) / step_ms(probs.size()) - rate);
+        probs.clear();
+    }
+
+private:
+    static constexpr std::size_t n_bins = 14;
+
+    static std::size_t bin(float p) {
+        if (!(p > 0.0f)) { // includes NaN
+            return 0;
+        }
+        constexpr std::array<float, n_bins - 1> edges = {
+            0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.99f, 0.998f,
+        };
+        return std::upper_bound(edges.begin(), edges.end(), p) - edges.begin();
+    }
+
+    // Linear between the measured (rows, ms) points (3, 21.5), (5, 25.6), (7, 29.4); extrapolate at the ends.
+    static double verify_ms(double rows) {
+        return rows <= 5 ? 21.5 + (rows - 3) * ((25.6 - 21.5) / 2) : 25.6 + (rows - 5) * ((29.4 - 25.6) / 2);
+    }
+
+    static double step_ms(std::size_t width) {
+        return 1.3 + 2.7 + verify_ms(width + 1); // idle + fixed draft + verify (including the anchor)
+    }
+
+    std::array<double, n_bins> seen, hits;
+    double rate = 2.0 / step_ms(1);
+};

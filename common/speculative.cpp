@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "spec-draft-rate.h"
 
 #include "../src/llama-ext.h" // staging API: llama_model_is_dspine
 
@@ -183,6 +184,7 @@ struct common_speculative_impl {
 
     uint32_t n_seq;
     int32_t n_max; // maximum draft length after implementation-specific limits
+    bool is_dflash2 = false; // DSpine shares the DFlash2 implementation but has a different lattice
 
     size_t n_call_begin  = 0; // number of times this implementation was called for refresh.
     size_t n_call_draft  = 0; // number of times this implementation was called for generation.
@@ -1023,7 +1025,7 @@ static double lattice_draw(std::mt19937 & rng) {
 
 static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k, int32_t n_min,
         const common_params_speculative_draft & params, std::mt19937 * rng, float temp_sample, llama_tokens & result,
-        std::vector<std::vector<llama_token_data>> * result_q) {
+        std::vector<std::vector<llama_token_data>> * result_q, common_spec_draft_rate * rate_policy) {
     const bool sample = rng && result_q;
 
     // greedy keeps temperature 1, sampling uses the target's
@@ -1034,13 +1036,14 @@ static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, 
 
     // the keep rule reads transitions past the drafts it keeps, so on a sampled draft it would keep a token
     // depending on the token's own continuation, and the verifier's q would no longer be its distribution
-    const bool    keep_p = params.n_short > 0 && !sample;
-    const bool    read_p = params.p_min > 0.0f || keep_p;
+    const bool save_p = rate_policy || (params.n_short > 0 && !sample);
+    const bool read_p = save_p || params.p_min > 0.0f;
 
     int32_t predecessor = 0;
-    std::vector<float> path_p;
-    if (keep_p) {
-        path_p.reserve(n_rows);
+    std::vector<float> scratch;
+    auto & path_p = rate_policy ? rate_policy->probs : scratch;
+    if (save_p && n_rows > 1) {
+        path_p.reserve(n_rows - 1);
     }
     for (int32_t i = 1; i < n_rows; ++i) {
         const float * row = rows + (size_t) i * row_stride;
@@ -1065,10 +1068,10 @@ static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, 
             p = lattice_argmax_prob(scores, top_k, predecessor);
         }
         if (read_p) {
-            if (p < params.p_min) {
+            if (!rate_policy && p < params.p_min) {
                 break;
             }
-            if (keep_p) {
+            if (save_p) {
                 path_p.push_back(p);
             }
         }
@@ -1098,7 +1101,13 @@ static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, 
         }
         result.push_back((llama_token) row[predecessor]);
     }
-    if (keep_p) {
+    if (rate_policy) {
+        const size_t k = rate_policy->choose(params.widths);
+        result.resize(k);
+        path_p.resize(k);
+        return;
+    }
+    if (save_p) {
         result.resize(common_speculative_lattice_keep(path_p.data(), result.size(), params.n_short, params.long_cost));
     }
 
@@ -1112,7 +1121,7 @@ static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, 
 void common_speculative_lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, int32_t top_k,
         const common_params_speculative_draft & params, std::mt19937 * rng, float temp_sample, llama_tokens & result,
         std::vector<std::vector<llama_token_data>> * result_q) {
-    lattice_walk(rows, row_stride, n_rows, top_k, params.n_min, params, rng, temp_sample, result, result_q);
+    lattice_walk(rows, row_stride, n_rows, top_k, params.n_min, params, rng, temp_sample, result, result_q, nullptr);
 }
 
 static constexpr const char * LATTICE_N_SHORT_ERROR =
@@ -1903,6 +1912,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         // DSpine also reports its lattice width here and reuses the DFlash2 lattice path
+        is_dflash2 = !llama_model_is_dspine(llama_get_model(this->params.ctx_dft));
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
@@ -1919,7 +1929,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         });
         check_block_fits(this->params.n_max + 1);
         // A block larger than one ubatch already follows a split decode; preserve its legacy layout.
-        cap_block = causal_attn && !this->params.block_full && !llama_model_is_dspine(llama_get_model(this->params.ctx_dft)) &&
+        cap_block = causal_attn && !this->params.block_full && is_dflash2 &&
                 this->params.n_max + 1 <= (int32_t) llama_n_ubatch(this->params.ctx_dft);
     }
 
@@ -1932,7 +1942,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
+    common_spec_draft_rate * greedy_rate_policy(const common_speculative_draft_params & dp) const {
+        return is_dflash2 && !(params.probabilistic && dp.result_q) ? dp.rate_policy : nullptr;
+    }
+
     int32_t draft_width(const common_speculative_draft_params & dp, int32_t n_draft_max) const {
+        if (greedy_rate_policy(dp)) {
+            return dp.n_max >= 0 ? std::min(dp.n_max, n_draft_max) : n_draft_max;
+        }
         const int32_t k = dp.n_max > 0 ? std::min(dp.n_max, n_draft_max) : n_draft_max;
         if (!cap_block || k == params.n_max) {
             return params.n_max;
@@ -1956,7 +1973,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         // build one batch holding every drafting sequence's noise block into a single decode
         // record where each block starts and its size
         std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        std::vector<int32_t> walk_width (n_seq,  0);
 
         // decodes the blocks in the batch and reads back their drafts
         auto decode_blocks = [&]() -> bool {
@@ -1979,8 +1996,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
                 auto & dp = dparams[seq_id];
 
-                const int32_t beg            = i_block_beg[seq_id];
-                const int32_t n_block_tokens = n_block[seq_id];
+                const int32_t beg   = i_block_beg[seq_id];
+                const int32_t width = walk_width[seq_id];
 
                 auto & result = *dp.result;
 
@@ -1996,10 +2013,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
                 }
 
-                const int32_t width = n_block_tokens - 1;
+                // Some models decode a full block even when the verifier can only take its prefix.
                 const int32_t n_min = params.n_min <= params.n_max ? std::min(params.n_min, width) : params.n_min;
-                lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k, n_min,
-                        params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr);
+                lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, width + 1, selector_top_k, n_min,
+                        params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr,
+                        greedy_rate_policy(dp));
                 if (sample) {
                     // The legacy walk drew once per omitted token before the dispatcher truncated it.
                     for (int32_t i = width; i < params.n_max; ++i) {
@@ -2019,16 +2037,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
+            const int32_t width = draft_width(dp, n_draft_max);
+            if (greedy_rate_policy(dp) && width < (params.widths.empty() ? 1 : params.widths.front())) {
+                continue; // no legal verification prefix; do not spend a drafter pass
+            }
             common_sampler_reset(smpls[seq_id].get());
-
             const int32_t n = (int32_t) dp.pos0;
-
-            const int32_t n_block_tokens = draft_width(dp, n_draft_max) + 1;
+            const int32_t n_block_tokens = (cap_block ? width : params.n_max) + 1;
             if (batch.size() + n_block_tokens > n_decode_max && !decode_blocks()) {
                 return;
             }
             i_block_beg[seq_id] = batch.size();
-            n_block    [seq_id] = n_block_tokens;
+            walk_width[seq_id]  = width;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
@@ -3615,6 +3635,12 @@ int32_t common_speculative_n_max_mixed_model(const common_speculative * spec) {
     return has_non_model ? n_max_model : -1;
 }
 
+bool common_speculative_has_dflash2(const common_speculative * spec) {
+    return spec && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) {
+        return impl->is_dflash2;
+    });
+}
+
 void common_speculative_set_default_n_max(common_params_speculative & spec) {
     const auto has_type = [&](common_speculative_type type) {
         return std::find(spec.types.begin(), spec.types.end(), type) != spec.types.end();
@@ -4255,6 +4281,7 @@ void common_speculative_draft(common_speculative * spec, int32_t n_max_model) {
     // these sequences failed to generate a draft
     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
         auto & dp = dparams[seq_id];
+        dp.rate_policy = nullptr;
 
         if (dp.drafting) {
             dp.drafting = false;

@@ -7,6 +7,7 @@
 #include "llama-context.h"
 #include "llama-model.h"
 #include "llama-ext.h"
+#include "spec-draft-rate.h"
 #include "speculative.h"
 
 #include <algorithm>
@@ -790,7 +791,7 @@ static width_trace run_width_steps(llama_model * target_model, llama_model * dra
     params.draft.ctx_tgt = target.get();
     params.draft.ctx_dft = draft.get();
     common_speculative_ptr spec(common_speculative_init(params, 2));
-    GGML_ASSERT(spec);
+    GGML_ASSERT(spec && common_speculative_has_dflash2(spec.get()));
     common_batch batch(target.get());
     for (llama_seq_id seq = 0; seq < 2; ++seq) {
         for (llama_pos p = 0; p < anchor; ++p) {
@@ -805,6 +806,7 @@ static width_trace run_width_steps(llama_model * target_model, llama_model * dra
     }
 
     width_trace trace;
+    common_spec_draft_rate policies[] = { common_spec_draft_rate(false), common_spec_draft_rate(false) };
     for (size_t i = 0; i < trace.size(); ++i) {
         const auto & step = WIDTH_STEPS[i];
         for (llama_seq_id seq = 0; seq < 2; ++seq) {
@@ -821,6 +823,10 @@ static width_trace run_width_steps(llama_model * target_model, llama_model * dra
             dp.result_q = params.draft.probabilistic ? &trace[i][seq].q : nullptr;
             dp.seed = 2026 + seq;
             dp.temp = 4.0f;
+            if (params.draft.n_auto_confidence) {
+                policies[seq].probs.clear();
+                dp.rate_policy = &policies[seq];
+            }
         }
         common_speculative_draft(spec.get(), step.model_cap);
 
@@ -829,7 +835,11 @@ static width_trace run_width_steps(llama_model * target_model, llama_model * dra
             const bool copy = mixed && seq == 0;
             const int32_t k = step.model_length[seq];
             const llama_pos end = llama_memory_seq_pos_max(mem, seq);
-            if (copy || k == 0) {
+            if (copy || params.draft.probabilistic) {
+                GGML_ASSERT(policies[seq].probs.empty());
+            }
+            const bool no_width = params.draft.n_auto_confidence && !params.draft.probabilistic && k < 2;
+            if (copy || k == 0 || no_width) {
                 GGML_ASSERT(end == anchor - 1);
             } else if (full || !causal) {
                 GGML_ASSERT(end == anchor + N_BLOCK - 1);
@@ -850,7 +860,17 @@ static width_trace run_width_steps(llama_model * target_model, llama_model * dra
             } else if (!params.draft.probabilistic) {
                 const llama_tokens expected = seq == 0 ? llama_tokens{ 20, 21, 20 } : llama_tokens{ 21, 20, 21 };
                 // At p_min=0.80 the transition out of 21 stops. Slot 0 still meets n_min=2; slot 1 does not.
-                const int32_t kept = params.draft.p_min == 0.0f ? k : seq == 0 ? std::min(k, 2) : 0;
+                int32_t kept = params.draft.p_min == 0.0f ? k : seq == 0 ? std::min(k, 2) : 0;
+                if (params.draft.n_auto_confidence) {
+                    kept = k >= 2 ? 2 : 0; // {2} abstains under a cap of one, never returns the prohibited width
+                    const auto & probs = policies[seq].probs;
+                    GGML_ASSERT(probs.size() == (size_t) kept);
+                    for (int32_t j = 0; j < kept; ++j) {
+                        // Equal unary logits; the selector gap is 2 except after token 21, where it is 1.
+                        const float gap = j > 0 && expected[j - 1] == 21 ? 1.0f : 2.0f;
+                        GGML_ASSERT(values_close(probs[j], 1.0f / (1.0f + std::exp(-gap))));
+                    }
+                }
                 GGML_ASSERT(out.ids == llama_tokens(expected.begin(), expected.begin() + kept));
             } else {
                 GGML_ASSERT(out.q.size() == out.ids.size());
@@ -915,6 +935,14 @@ static bool check_block_widths(case_type kind, bool cli_full) {
         p.ngram_simple.size_m = 4;
         p.types.insert(p.types.begin(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         compare(true);
+        auto rate = p;
+        rate.draft.n_auto_confidence = true;
+        rate.draft.widths = { 2 };
+        rate.draft.p_min = 1.0f;
+        rate.draft.n_min = 3;
+        rate.draft.n_short = 1;
+        rate.draft.block_full = true; // the per-slot walk must still respect both caps before it chooses
+        run_width_steps(target.get(), draft.get(), rate, causal, true, true);
         p.types.erase(p.types.begin());
 
         // A full greedy walk meets n_min even if only one token survives truncation.
@@ -933,6 +961,8 @@ static bool check_block_widths(case_type kind, bool cli_full) {
         p.draft.probabilistic = true;
         compare(true);
         // A score after predecessor 21 now stops the walk, so RNG consumption depends on the path.
+        p.draft.n_auto_confidence = true;
+        p.draft.widths = { 2 };
         p.draft.p_min = 0.60f;
         compare(true);
     }
