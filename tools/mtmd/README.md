@@ -18,6 +18,68 @@ The naming and structure related to multimodal support have evolved, which might
 
 See the list of pre-quantized model [here](../../docs/multimodal.md)
 
+## Cohere Transcribe 2.0
+
+Convert the checkpoint into a decoder GGUF and an audio encoder GGUF. Both files
+must come from the same checkpoint.
+
+```sh
+python convert_hf_to_gguf.py /path/to/cohere-transcribe-2.0 --outtype bf16 --outfile cohere-decoder.gguf
+python convert_hf_to_gguf.py /path/to/cohere-transcribe-2.0 --mmproj --outtype bf16 --outfile cohere-encoder.gguf
+cmake --build build --target llama-mtmd-cli
+build/bin/llama-mtmd-cli -m cohere-decoder.gguf --mmproj cohere-encoder.gguf \
+  --audio sample.wav -p '<__media__>' --jinja --temp 0 -n 512 \
+  -sys '<|verbatim|><|en|>'
+```
+
+Omit `-sys` for verbatim transcription with automatic language selection. Use
+`<|clean|>` to remove disfluencies and `<|unklang|>` for automatic language
+selection with either mode. To run both model components on CPU, pass
+`-ngl 0 --no-mmproj-offload`. The CLI returns text from each audio chunk.
+The decoder and encoder graphs are based on [llama.cpp #34034](https://github.com/ggml-org/llama.cpp/pull/34034).
+
+### Word timestamps and forced alignment
+
+Reconvert the audio encoder GGUF to include the two alignment heads. Use
+`alignment_tokenizer/tokenizer.json` from the same checkpoint.
+
+```sh
+cmake --build build --target cohere-cli
+build/bin/cohere-cli cohere-decoder.gguf cohere-encoder.gguf \
+  /path/to/alignment_tokenizer/tokenizer.json sample.wav en verbatim
+build/bin/cohere-cli --json cohere-decoder.gguf cohere-encoder.gguf \
+  /path/to/alignment_tokenizer/tokenizer.json sample.wav en verbatim --reference-file transcript.txt
+```
+
+The first command transcribes and times the generated text using the same encoder
+pass. The second aligns a supplied transcript and loads only the text vocabulary
+from the decoder GGUF. Use `ja` or `zh` for piece-level timestamps, or `auto`
+to infer segmentation from the transcript. Prefix the arguments with `--cpu` to
+run on CPU.
+
+The terminal output lists each word with its time in seconds. With `--json`,
+each entry includes both the CTC span and the final span. The `refined` flag
+reports whether boundary refinement succeeded.
+
+`mtmd_cohere_run_file` exposes the same operation to native callers. Load the
+backends before calling it. Set `reference_text` to `NULL` to transcribe or
+provide the transcript to align. The function returns 0 with JSON output or 1
+with an error message. Release the returned string with
+`mtmd_cohere_free_string`.
+
+The libmtmd C API accepts text prepared by the alignment tokenizer. Call
+`mtmd_audio_alignment_encode` for each chunk and keep the returned object alive
+while reading its borrowed logit view. The CTC scores are frame-major at 80 ms
+intervals, and the boundary scores contain a start and an end logit per 10 ms
+frame. Pass `output_embeddings=true` to populate `mtmd_get_output_embd` for
+transcription from the same encoder pass. A failed encode returns `NULL`.
+
+Pass the views in audio order to `mtmd_audio_alignment_decode_chunks`, along
+with the CTC labels excluding the blank and the number of labels per word.
+Allocate one output span per word in each result buffer. Spans are expressed in
+10 ms frames with exclusive ends. The decode function returns 1 for refined
+spans, 0 when both buffers contain the CTC spans, or -1 on error.
+
 ## How it works and what is `mmproj`?
 
 Multimodal support in `llama.cpp` works by encoding images into embeddings using a separate model component, and then feeding these embeddings into the language model.

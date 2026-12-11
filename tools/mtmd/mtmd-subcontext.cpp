@@ -438,6 +438,7 @@ bool mtmd_audio_log_mel(const mtmd_audio_mel_config & config, const float * samp
 
 bool mtmd_subcontext::encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec) {
     mtmd_image_f32_batch imgs;
+    imgs.is_audio = model.modality == MTMD_MODALITY_AUDIO;
     mtmd_image_f32 img_copy = *img;
     imgs.entries.push_back(std::move(img_copy));
 
@@ -2349,6 +2350,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     set_input_f32("spk_prev", params->enc_state->spk_prev);
                 }
             } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                GGML_ASSERT(imgs.entries.size() == 1);
+                std::vector<int32_t> positions(ggml_nelements(get_inp_tensor("positions")));
+                for (size_t i = 0; i < positions.size(); i++) {
+                    positions[i] = (int32_t) i;
+                }
+                set_input_i32("positions", positions);
+            } break;
         case PROJECTOR_TYPE_PARAKEET:
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
@@ -2593,6 +2603,24 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     //
     // for audio gen models
     //
+
+    if (params->alignment) {
+        const auto * ctc = ggml_graph_get_tensor(gf, "alignment_ctc");
+        const auto * boundaries = ggml_graph_get_tensor(gf, "alignment_boundaries");
+        if (!ctc || !boundaries || ctc->type != GGML_TYPE_F32 ||
+                boundaries->type != GGML_TYPE_F32 || boundaries->ne[0] != 2 ||
+                !ggml_is_contiguous(ctc) || !ggml_is_contiguous(boundaries)) {
+            return false;
+        }
+        auto & output = *params->alignment;
+        output.ctc_classes = ctc->ne[0];
+        output.ctc_frames = ctc->ne[1];
+        output.mel_frames = boundaries->ne[1];
+        output.ctc.resize(ggml_nelements(ctc));
+        output.boundaries.resize(ggml_nelements(boundaries));
+        ggml_backend_tensor_get(ctc, output.ctc.data(), 0, ggml_nbytes(ctc));
+        ggml_backend_tensor_get(boundaries, output.boundaries.data(), 0, ggml_nbytes(boundaries));
+    }
 
     if (model.proj_type == PROJECTOR_TYPE_CHATTERBOX && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_TOKENIZE) {
         ggml_tensor * fsq = ggml_graph_get_tensor(gf, "out_fsq");
