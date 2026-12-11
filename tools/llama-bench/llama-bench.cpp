@@ -1378,6 +1378,8 @@ struct cmd_params_instance {
         cparams.offload_kqv     = !no_kv_offload;
         cparams.flash_attn_type = flash_attn;
         cparams.embeddings      = embeddings;
+        // Prompt and decode batches request one logit row. Embedding batches can return every row.
+        cparams.n_outputs_max   = embeddings ? 0 : 1;
         cparams.op_offload      = !no_op_offload;
         cparams.prefetch_weights = prefetch_weights;
         cparams.swa_full        = false;
