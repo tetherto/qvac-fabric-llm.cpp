@@ -146,11 +146,12 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
     buf_compute_meta.resize(max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false));
 
     // before the warmup, which reserves the graph with the sidecar's operations
-    if (!params.coreml_ffn_cache.empty() && model.modality == MTMD_MODALITY_VISION) {
+    if (!params.coreml_ffn_cache.empty() &&
+            (model.modality == MTMD_MODALITY_VISION || model.proj_type == PROJECTOR_TYPE_COHERE_ASR_V2)) {
         std::string error;
         coreml_ffn.reset(mtmd_coreml_ffn_load(model, backends.backend, params.mmproj_path, params.coreml_ffn_cache, error));
         if (!coreml_ffn) {
-            LOG_WRN("%s: Core ML FFN could not be enabled: %s; using Metal\n", __func__, error.c_str());
+            LOG_WRN("%s: Core ML FFN could not be enabled: %s; using the default FFN\n", __func__, error.c_str());
         }
     }
 

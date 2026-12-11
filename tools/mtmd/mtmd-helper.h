@@ -27,6 +27,8 @@ struct mtmd_cohere_file_params {
 };
 
 MTMD_API int32_t mtmd_cohere_run_file(const struct mtmd_cohere_file_params * request, char ** output);
+MTMD_API int32_t mtmd_cohere_run_file_with_coreml(const struct mtmd_cohere_file_params * request,
+                                                const char * coreml_ffn_cache, char ** output);
 MTMD_API void mtmd_cohere_free_string(char * output);
 
 //

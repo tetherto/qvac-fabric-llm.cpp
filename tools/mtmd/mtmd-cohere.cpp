@@ -377,7 +377,7 @@ json transcribe_and_align(mtmd_context * audio, llama_model * model, const trans
 
 namespace {
 
-json run_file(const mtmd_cohere_file_params & request) {
+json run_file(const mtmd_cohere_file_params & request, const char * coreml_ffn_cache) {
     if (!request.decoder || !*request.decoder || !request.encoder || !*request.encoder ||
         !request.tokenizer || !*request.tokenizer || !request.audio || !*request.audio) {
         throw std::invalid_argument("decoder, encoder, tokenizer and audio paths are required");
@@ -403,6 +403,7 @@ json run_file(const mtmd_cohere_file_params & request) {
     auto params = mtmd_context_params_default();
     params.use_gpu = request.use_gpu;
     params.warmup = false;
+    params.coreml_ffn_cache = coreml_ffn_cache;
     const mtmd::context_ptr audio(mtmd_init_from_file(request.encoder, model.get(), params));
     if (!audio) {
         throw std::runtime_error("cannot load the Cohere encoder");
@@ -433,7 +434,7 @@ json run_file(const mtmd_cohere_file_params & request) {
 
 }
 
-int32_t mtmd_cohere_run_file(const mtmd_cohere_file_params * request, char ** output) {
+int32_t mtmd_cohere_run_file_with_coreml(const mtmd_cohere_file_params * request, const char * cache, char ** output) {
     if (!output) {
         return 1;
     }
@@ -442,7 +443,10 @@ int32_t mtmd_cohere_run_file(const mtmd_cohere_file_params * request, char ** ou
         if (!request) {
             throw std::invalid_argument("Cohere options are required");
         }
-        const auto json = run_file(*request).dump();
+        if (cache && *cache && !request->use_gpu) {
+            throw std::invalid_argument("Cohere Core ML FFN requires Metal");
+        }
+        const auto json = run_file(*request, cache).dump();
         *output = new char[json.size() + 1];
         std::memcpy(*output, json.c_str(), json.size() + 1);
         return 0;
@@ -455,6 +459,10 @@ int32_t mtmd_cohere_run_file(const mtmd_cohere_file_params * request, char ** ou
         }
         return 1;
     }
+}
+
+int32_t mtmd_cohere_run_file(const mtmd_cohere_file_params * request, char ** output) {
+    return mtmd_cohere_run_file_with_coreml(request, nullptr, output);
 }
 
 void mtmd_cohere_free_string(char * output) {

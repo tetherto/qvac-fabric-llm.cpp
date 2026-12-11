@@ -67,6 +67,26 @@ provide the transcript to align. The function returns 0 with JSON output or 1
 with an error message. Release the returned string with
 `mtmd_cohere_free_string`.
 
+### Core ML encoder FFN on Apple devices
+
+Build `cohere-cli` with `-DLLAMA_COREML_FFN=ON` and a linked Metal backend,
+then pass `--coreml-ffn-cache DIR` before the GGUF paths. Use a cache directory
+that only you can write to. Fabric compiles the sidecars from the encoder GGUF on
+first use and reuses them across launches. This feature requires macOS 15 or
+iOS 18 and shared buffers on the default Metal device.
+
+The first feed-forward block in encoder layers 13–48 splits its intermediate
+channels between Metal and a Core ML program configured for CPU and Neural
+Engine. The sidecar uses FP16 weights and works with transcription and forced
+alignment. Slices below 96 encoder frames use the regular graph. The decoder
+continues to use its configured llama backend.
+
+Native callers can use `mtmd_cohere_run_file_with_coreml` with a cache path or
+set `mtmd_context_params.coreml_ffn_cache` when they manage their own MTMD
+context. A null path keeps the default inference path.
+
+### Alignment tensors
+
 The libmtmd C API accepts text prepared by the alignment tokenizer. Call
 `mtmd_audio_alignment_encode` for each chunk and keep the returned object alive
 while reading its borrowed logit view. The CTC scores are frame-major at 80 ms

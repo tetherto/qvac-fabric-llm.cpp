@@ -7,6 +7,32 @@ static void check(bool ok, const char * message) {
     if (!ok) { throw std::runtime_error(message); }
 }
 
+static void test_biased_swiglu_export(const std::filesystem::path & dir, const otf_layer & weights) {
+    otf_template t;
+    t.channels = 2;
+    t.hidden = 2;
+    t.program = {1};
+    t.manifest = "{}";
+    t.blobs = {
+        { 64, 1, 8, "up",    "data", 0, 2, 2, 2},
+        {192, 1, 4, "upb",   "data", 0, 2, 2, 1},
+        {320, 1, 8, "gate",  "data", 0, 2, 2, 2},
+        {448, 1, 4, "gateb", "data", 0, 2, 2, 1},
+        {576, 1, 8, "down",  "data", 0, 2, 2, 2},
+    };
+    otf_write_package(t, weights, 2, dir);
+    std::ifstream file(dir / "Data/com.apple.CoreML/weights/weight.bin", std::ios::binary);
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    check(bytes.size() == 704, "biased SwiGLU blob layout");
+    const _Float16 up[] = {24, 25, 26, 27}, up_bias[] = {-2, -1};
+    const _Float16 gate[] = {14, 15, 16, 17}, gate_bias[] = {3, 4}, down[] = {32, 33, 36, 37};
+    check(memcmp(bytes.data() + 128, up, sizeof(up)) == 0, "Cohere up weights");
+    check(memcmp(bytes.data() + 256, up_bias, sizeof(up_bias)) == 0, "Cohere up bias");
+    check(memcmp(bytes.data() + 384, gate, sizeof(gate)) == 0, "Cohere gate weights without scaling");
+    check(memcmp(bytes.data() + 512, gate_bias, sizeof(gate_bias)) == 0, "Cohere gate bias");
+    check(memcmp(bytes.data() + 640, down, sizeof(down)) == 0, "Cohere down weights");
+}
+
 int main() {
     try {
         const _Float16 weights[] = {-2, 0, 2, 1, 0, 0, 0, 0};
@@ -105,6 +131,11 @@ int main() {
             add("v.blk.0.ffn_up.weight", GGML_TYPE_F16, 2, 4, 10);
             add("v.blk.0.ffn_up.bias", GGML_TYPE_F32, 4, 1, -5);
             add("v.blk.0.ffn_down.weight", GGML_TYPE_F16, 4, 2, 20);
+            add("a.blk.0.ffn_up.weight", GGML_TYPE_F16, 2, 4, 20);
+            add("a.blk.0.ffn_up.bias", GGML_TYPE_F32, 4, 1, -4);
+            add("a.blk.0.ffn_gate.weight", GGML_TYPE_F16, 2, 4, 10);
+            add("a.blk.0.ffn_gate.bias", GGML_TYPE_F32, 4, 1, 1);
+            add("a.blk.0.ffn_down.weight", GGML_TYPE_F16, 4, 2, 30);
             check(gguf_write_to_file(gguf.get(), gguf_path.c_str(), false), "write the test GGUF");
         }
         otf_layer gated;
@@ -118,6 +149,9 @@ int main() {
         bool no_bias = false;
         try { otf_layer missing; missing.read(gguf_path.string(), 0, "blk.", false); } catch (const std::runtime_error &) { no_bias = true; }
         check(no_bias, "a non-gated FFN without an up bias must be rejected");
+        otf_layer cohere;
+        cohere.read(gguf_path.string(), 0, "a.blk.", true, true);
+        test_biased_swiglu_export(dir / "cohere", cohere);
 
         const auto first = otf_cache_dir(dir, (dir / "Data/com.apple.CoreML/model.mlmodel").string(), t);
         t.program[0] = 9;
