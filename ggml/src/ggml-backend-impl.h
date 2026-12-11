@@ -114,6 +114,12 @@ extern "C" {
 #endif
     void ggml_gallocr_set_device_alloc_deps(struct ggml_gallocr * galloc, bool enabled);
 
+    // called before the allocator frees or replaces a buffer, which a computation in flight may still use
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+    void ggml_gallocr_set_sync_callback(struct ggml_gallocr * galloc, void (*cb)(ggml_backend_buffer_type_t buft, void * user_data), void * user_data);
+
     //
     // Backend (meta)
     //
