@@ -1060,3 +1060,172 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
+
+// DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL in one pass, optionally with the SIGMOID -> SCALE of the post
+// weights in front: each block computes one [ncols] row of the hc combine in registers, writes it (the combine keeps
+// its other readers, the next combine's residual), and normalizes it. Saves the norm's re-read of the combine and two
+// to four launches. The arithmetic, block size and reduction order are those of dsv4_hc_post_f32 followed by the
+// float4 path of rms_norm_f32, so the outputs are bit-identical to the unfused nodes.
+template <int block_size, int vpt, bool gated>
+static __global__ void hc_post_rms_norm_mul_f32(
+        const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
+        const float * __restrict__ w, float * __restrict__ hc_dst, float * __restrict__ dst,
+        const int ncols, const int n_tokens,
+        const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t sp0, const int64_t sp1,
+        const int64_t sh1, const int64_t sh2, const int64_t sw1, const int64_t sw2, const int w_ne1, const int w_ne2,
+        const float gate_scale, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int nrows = gridDim.x;
+    const int row   = blockIdx.x; // hc stream
+    const int tid   = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const int ncols4 = ncols / 4;
+
+    // grid.y is clamped to the CUDA limit, iterate over the excess tokens
+    for (int it = blockIdx.y; it < n_tokens; it += gridDim.y) {
+        const float4 * x4 = (const float4 *) (x + it*sx1);
+        const float4 * r4 = (const float4 *) (residual + row*sr1 + it*sr2);
+        const float4 * w4 = (const float4 *) (w + (row % w_ne1)*sw1 + (it % w_ne2)*sw2);
+        float4       * h4 = (float4 *) (hc_dst + row*sh1 + it*sh2);
+        float4       * d4 = (float4 *) (dst + ((int64_t) it*nrows + row)*ncols);
+
+        float p = post[row*sp0 + it*sp1];
+        if constexpr (gated) {
+            p = gate_scale * (1.0f / (1.0f + expf(-p)));
+        }
+
+        float4 xs[vpt];
+        float  tmp = 0.0f;
+
+#pragma unroll
+        for (int k = 0; k < vpt; k++) {
+            const int i = tid + k*block_size;
+            if (i < ncols4) {
+                const float4 a = x4[i];
+                const float4 b = r4[i];
+                float4 v;
+                v.x = a.x * p; v.x += b.x;
+                v.y = a.y * p; v.y += b.y;
+                v.z = a.z * p; v.z += b.z;
+                v.w = a.w * p; v.w += b.w;
+                h4[i] = v;
+                xs[k] = v;
+                tmp += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+            }
+        }
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / ncols + eps);
+
+#pragma unroll
+        for (int k = 0; k < vpt; k++) {
+            const int i = tid + k*block_size;
+            if (i < ncols4) {
+                float4 r = make_float4(scale*xs[k].x, scale*xs[k].y, scale*xs[k].z, scale*xs[k].w);
+                const float4 m = w4[i];
+                r.x *= m.x;
+                r.y *= m.y;
+                r.z *= m.z;
+                r.w *= m.w;
+                d4[i] = r;
+            }
+        }
+
+        if constexpr (block_size > WARP_SIZE) {
+            // s_sum is reused by the next token's block_reduce
+            __syncthreads();
+        }
+    }
+}
+
+// the largest row the unfused float4 rms_norm path handles with the block sizes below (1024 threads x 4 float4)
+static constexpr int hc_post_rms_norm_max_ncols4 = 4096;
+
+static bool hc_post_rms_norm_aligned(const ggml_tensor * t) {
+    return ((uintptr_t) t->data) % 16 == 0 && t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0;
+}
+
+bool ggml_cuda_hc_post_rms_norm_mul_supported(const ggml_tensor * hc, const ggml_tensor * rms, const ggml_tensor * mul,
+                                              const ggml_tensor * sigmoid) {
+    const ggml_tensor * x        = hc->src[0];
+    const ggml_tensor * residual = hc->src[1];
+    const ggml_tensor * post     = sigmoid ? sigmoid->src[0] : hc->src[2];
+    const ggml_tensor * w        = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    for (const ggml_tensor * t : { x, residual, post, w, hc, rms, mul }) {
+        if (t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    const int64_t ncols = hc->ne[0];
+    // the float4 path of the unfused rms_norm: same row length for the weight, 16-byte aligned rows
+    if (ncols % 4 != 0 || ncols / 4 > hc_post_rms_norm_max_ncols4 || hc->ne[3] != 1 ||
+        x->nb[0] != sizeof(float) || residual->nb[0] != sizeof(float) || hc->nb[0] != sizeof(float) ||
+        w->nb[0] != sizeof(float) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, hc) ||
+        !ggml_are_same_shape(residual, hc) || x->ne[0] != ncols || x->ne[1] != hc->ne[2] ||
+        post->ne[0] != hc->ne[1] || post->ne[1] != hc->ne[2] || w->ne[0] != ncols || w->ne[3] != 1 ||
+        hc->ne[1] % w->ne[1] != 0 || hc->ne[2] % w->ne[2] != 0) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, residual, hc, w, mul }) {
+        if (!hc_post_rms_norm_aligned(t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_op_hc_post_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * hc, const ggml_tensor * rms,
+                                       ggml_tensor * mul, const ggml_tensor * sigmoid, const ggml_tensor * gate_scale) {
+    const ggml_tensor * x        = hc->src[0];
+    const ggml_tensor * residual = hc->src[1];
+    const ggml_tensor * post     = sigmoid ? sigmoid->src[0] : hc->src[2];
+    const ggml_tensor * w        = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    const float gate = gate_scale ? ggml_get_op_params_f32(gate_scale, 0) : 1.0f;
+
+    const int     ncols    = (int) hc->ne[0];
+    const int     nrows    = (int) hc->ne[1];
+    const int     n_tokens = (int) hc->ne[2];
+    const int     n4       = ncols / 4;
+    const int64_t fs       = sizeof(float);
+
+    const dim3   blocks_num(nrows, MIN(n_tokens, UINT16_MAX), 1);
+    cudaStream_t stream = ctx.stream();
+
+#define HC_POST_RMS_NORM_LAUNCH(BLOCK_SIZE, VPT) \
+    do { \
+        const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+        const size_t smem = block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0; \
+        const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, smem, stream }; \
+        auto kernel = sigmoid ? hc_post_rms_norm_mul_f32<BLOCK_SIZE, VPT, true> \
+                              : hc_post_rms_norm_mul_f32<BLOCK_SIZE, VPT, false>; \
+        ggml_cuda_kernel_launch(kernel, launch_params, \
+            (const float *) x->data, (const float *) residual->data, \
+            (const float *) post->data, (const float *) w->data, \
+            (float *) hc->data, (float *) mul->data, ncols, n_tokens, \
+            x->nb[1]/fs, residual->nb[1]/fs, residual->nb[2]/fs, post->nb[0]/fs, post->nb[1]/fs, \
+            hc->nb[1]/fs, hc->nb[2]/fs, w->nb[1]/fs, w->nb[2]/fs, (int) w->ne[1], (int) w->ne[2], gate, eps); \
+    } while (0)
+
+    // the block sizes of the float4 branch of rms_norm_f32_dispatch, so the reduction order matches
+    if (n4 <= 32) {
+        HC_POST_RMS_NORM_LAUNCH(32,   1);
+    } else if (n4 <= 128) {
+        HC_POST_RMS_NORM_LAUNCH(128,  1);
+    } else if (n4 <= 256) {
+        HC_POST_RMS_NORM_LAUNCH(256,  1);
+    } else if (n4 <= 512) {
+        HC_POST_RMS_NORM_LAUNCH(512,  1);
+    } else if (n4 <= 1024) {
+        HC_POST_RMS_NORM_LAUNCH(1024, 1);
+    } else {
+        HC_POST_RMS_NORM_LAUNCH(1024, 4);
+    }
+#undef HC_POST_RMS_NORM_LAUNCH
+}

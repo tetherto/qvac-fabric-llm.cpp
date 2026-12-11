@@ -342,3 +342,144 @@ void ggml_cuda_op_ssm_conv_ragged(ggml_backend_cuda_context & ctx, ggml_tensor *
         default: GGML_ABORT("unsupported d_conv %d for the ragged conv", (int) d_conv);
     }
 }
+
+// direct conv: CONCAT(state [d_conv-1, C, S], transpose(x [C, T, S]), dim 0) -> SSM_CONV, reading x in its
+// channel-contiguous layout and the state in place of the transposed concat. One thread per channel walks a block of
+// tokens with a sliding window, so x and y are coalesced. The sums run in the order of ssm_conv_f32 and
+// ssm_conv_long_token_f32, including their zero bias add, so the outputs are bit-identical.
+template <bool apply_silu, int d_conv>
+static __global__ void ssm_conv_direct_f32(
+        const float * __restrict__ x, const float * __restrict__ state, const float * __restrict__ w,
+        float * __restrict__ y, const int64_t C, const int n_t,
+        const int64_t sx1, const int64_t sx2, const int64_t ss1, const int64_t ss2, const int64_t sw1,
+        const int64_t sy0, const int64_t sy1, const int64_t sy2, const int tokens_per_block) {
+    constexpr int n_win = d_conv - 1;
+
+    const int64_t c       = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int     s       = blockIdx.z;
+    const int     t_start = blockIdx.y * tokens_per_block;
+    const int     t_end   = min(t_start + tokens_per_block, n_t);
+
+    ggml_cuda_pdl_sync();
+
+    if (c >= C) {
+        return;
+    }
+
+    const float * xs = x + s*sx2 + c;
+    const float * st = state + s*ss2 + c*ss1;
+
+    // input p of the sequence: the conv state before token 0, then x
+    auto load = [&](const int p) -> float {
+        return p >= 0 ? xs[(int64_t) p * sx1] : st[n_win + p];
+    };
+
+    float wr[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; ++j) {
+        wr[j] = w[c*sw1 + j];
+    }
+
+    float win[d_conv];
+#pragma unroll
+    for (int j = 0; j < n_win; ++j) {
+        win[j + 1] = load(t_start - n_win + j);
+    }
+
+    for (int t = t_start; t < t_end; ++t) {
+#pragma unroll
+        for (int j = 0; j < n_win; ++j) {
+            win[j] = win[j + 1];
+        }
+        win[n_win] = load(t);
+
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < d_conv; ++j) {
+            sum += win[j] * wr[j];
+        }
+        sum += 0.0f; // the zero bias of the concat kernels: keeps the sign of a zero sum identical
+        y[s*sy2 + t*sy1 + c*sy0] = apply_silu ? ggml_cuda_op_silu_single(sum) : sum;
+    }
+}
+
+// the concat columns [tail_from, ne0) that the readers other than the conv need, e.g. the conv-state copy
+static __global__ void ssm_conv_concat_tail_f32(
+        const float * __restrict__ x, const float * __restrict__ state, float * __restrict__ dst,
+        const int64_t C, const int n_win, const int tail_from, const int ncols,
+        const int64_t sx1, const int64_t sx2, const int64_t ss1, const int64_t ss2,
+        const int64_t sd0, const int64_t sd1, const int64_t sd2) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int     s = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+
+    if (i >= C * ncols) {
+        return;
+    }
+    const int64_t c   = i / ncols;
+    const int     col = tail_from + (int) (i % ncols);
+
+    dst[s*sd2 + c*sd1 + col*sd0] = col < n_win ? state[s*ss2 + c*ss1 + col]
+                                               : x[s*sx2 + (int64_t) (col - n_win)*sx1 + c];
+}
+
+// tokens per block of the direct conv, as in the ragged conv
+static constexpr int ssm_conv_direct_tokens_per_block = 32;
+
+void ggml_cuda_op_ssm_conv_direct(ggml_backend_cuda_context & ctx, ggml_tensor * conv, ggml_tensor * silu_dst) {
+    const ggml_tensor * cc    = conv->src[0];
+    const ggml_tensor * w     = conv->src[1];
+    const ggml_tensor * state = cc->src[0];
+    const ggml_tensor * x     = cc->src[1]->src[0]; // the operand of the TRANSPOSE
+    const ggml_tensor * out   = silu_dst ? silu_dst : conv;
+
+    const int64_t C      = x->ne[0];
+    const int     n_t    = (int) x->ne[1];
+    const int     n_s    = (int) x->ne[2];
+    const int64_t d_conv = w->ne[0];
+    const int64_t fs     = sizeof(float);
+
+    const int  threads = 128;
+    const int  n_tb    = (n_t + ssm_conv_direct_tokens_per_block - 1) / ssm_conv_direct_tokens_per_block;
+    const dim3 blocks((C + threads - 1) / threads, n_tb, n_s);
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+
+    auto launch = [&](auto D) {
+        constexpr int kD = decltype(D)::value;
+        auto kernel = silu_dst ? ssm_conv_direct_f32<true, kD> : ssm_conv_direct_f32<false, kD>;
+        ggml_cuda_kernel_launch(kernel, params,
+            (const float *) x->data, (const float *) state->data, (const float *) w->data, (float *) out->data,
+            C, n_t, x->nb[1]/fs, x->nb[2]/fs, state->nb[1]/fs, state->nb[2]/fs, w->nb[1]/fs,
+            out->nb[0]/fs, out->nb[1]/fs, out->nb[2]/fs, ssm_conv_direct_tokens_per_block);
+    };
+
+    switch (d_conv) {
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        default: GGML_ABORT("unsupported d_conv %d for the direct conv", (int) d_conv);
+    }
+}
+
+void ggml_cuda_op_ssm_conv_concat_tail(ggml_backend_cuda_context & ctx, ggml_tensor * cc, int tail_from) {
+    const ggml_tensor * state = cc->src[0];
+    const ggml_tensor * x     = cc->src[1]->src[0];
+
+    const int     ncols = (int) (cc->ne[0] - tail_from);
+    const int64_t C     = cc->ne[1];
+    const int     n_s   = (int) cc->ne[2];
+    const int64_t fs    = sizeof(float);
+    if (ncols <= 0) {
+        return;
+    }
+
+    const int  threads = 256;
+    const dim3 blocks((C*ncols + threads - 1) / threads, n_s, 1);
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ssm_conv_concat_tail_f32, params,
+        (const float *) x->data, (const float *) state->data, (float *) cc->data,
+        C, (int) state->ne[0], tail_from, ncols,
+        x->nb[1]/fs, x->nb[2]/fs, state->nb[1]/fs, state->nb[2]/fs,
+        cc->nb[0]/fs, cc->nb[1]/fs, cc->nb[2]/fs);
+}

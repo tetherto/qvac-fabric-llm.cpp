@@ -6205,6 +6205,62 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// DSV4_HC_POST (identity comb) -> RMS_NORM -> MUL(weight), the hc combine and the next hc mix's grouped norm, as
+// qwen4exp builds them: gated adds the 2*sigmoid(inject) post weights in front, so backends can fuse the whole chain.
+// Both the combine, which keeps other readers in the model, and the normalized row are checked.
+struct test_dsv4_hc_post_rms_norm : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    gated;
+    const float   eps;
+
+    ggml_tensor * combine = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST_RMS_NORM_MUL";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, gated, eps);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { combine, out }; }
+
+    test_dsv4_hc_post_rms_norm(int64_t n_embd = 2048, int64_t n_tokens = 17, bool gated = true, float eps = 1e-6f)
+        : n_embd(n_embd), n_tokens(n_tokens), gated(gated), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+
+        ggml_tensor * post = nullptr;
+        if (gated) {
+            ggml_tensor * inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_set_name(inject, "gate");
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+        } else {
+            post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_set_name(post, "post");
+        }
+
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+
+        combine = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
+        ggml_set_name(combine, "combine");
+
+        out = ggml_mul(ctx, ggml_rms_norm(ctx, combine, eps), w_norm);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb) on the gate and up halves of one gate_up
 // tensor, built like build_moe_ffn so backends can fuse the chain
 struct test_situ : public test_case {
@@ -18937,6 +18993,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    // Qwen4-35B-A3B: n_embd 2048, decode and a prefill ubatch, with and without the post gate chain
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 1,   true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 512, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, 17,  false));
+    // other float4 block sizes of the norm: 32, 128 and 1024 x 4 threads
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(64,    5, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(512,   5, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(16384, 3, true));
+    // a row the float4 path cannot take: stays unfused
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2047, 5, true));
     test_cases.emplace_back(new test_situ({67, 3, 1}));
     test_cases.emplace_back(new test_situ({1152, 8, 4}));
     test_cases.emplace_back(new test_situ({1152, 8, 64}));
