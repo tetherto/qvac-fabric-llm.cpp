@@ -85,11 +85,13 @@ struct evaluation {
         ggml_free,
     };
     buffer_ptr buffer { nullptr, ggml_backend_buffer_free };
+    ggml_cgraph * graph;
 
     evaluation() {
         if (!ctx) {
             throw std::runtime_error("cannot allocate Bergamot graph context");
         }
+        graph = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
     }
 
     void allocate(ggml_backend_t backend) {
@@ -99,9 +101,11 @@ struct evaluation {
         }
     }
 
-    void run(ggml_backend_t backend, ggml_tensor * output) {
-        auto * graph = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+    void add_output(ggml_tensor * output) {
         ggml_build_forward_expand(graph, output);
+    }
+
+    void run(ggml_backend_t backend) {
         if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Bergamot graph evaluation failed");
         }
@@ -117,7 +121,7 @@ struct pending_projection {
     std::string weight_name;
     std::string bias_name;
     linear_weights weights;
-    float weight_multiplier;
+    float shift_scale;
 };
 
 struct hypothesis {
@@ -147,15 +151,19 @@ std::vector<float> position_signal(int64_t width, size_t count, size_t start) {
 }
 
 float activation_multiplier(bergamot_checkpoint & checkpoint, const std::string & weight_name) {
-    const auto stored = checkpoint.read_tensor(weight_name + "_QuantMultA");
-    if (stored.values.size() != 1) {
-        throw std::runtime_error("invalid Bergamot activation scale: " + weight_name);
-    }
-    const float multiplier = stored.values[0];
+    // The released checkpoint packs the tied output's scalar as intgemm8.
+    const float multiplier = checkpoint.read_scalar(weight_name + "_QuantMultA", weight_name == "Wemb");
     if (!std::isfinite(multiplier) || multiplier <= 0.0f || !std::isfinite(127.0f / multiplier)) {
         throw std::runtime_error("invalid Bergamot activation scale: " + weight_name);
     }
     return multiplier;
+}
+
+float checked_f32(double value, const std::string & name) {
+    if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
+        throw std::runtime_error("Bergamot projection value is out of float range: " + name);
+    }
+    return static_cast<float>(value);
 }
 
 }
@@ -219,14 +227,14 @@ bergamot_model::impl::impl(const std::filesystem::path & path, int threads) {
     }
     config = { heads, activation_option->second == "relu" ? activation::relu : activation::silu, true };
 
-    const auto embedding = checkpoint.read_tensor("Wemb", false);
-    if (embedding.shape.size() != 2 || embedding.shape[1] != width ||
-            embedding.shape[0] > std::numeric_limits<int32_t>::max() || embedding.weight_multiplier == 0.0f) {
-        throw std::runtime_error("invalid Bergamot tied embedding");
+    const auto embedding_info = checkpoint.validate_tied_embedding(width);
+    if (!embedding_info.quantized) {
+        throw bergamot_unsupported("Bergamot F32 tied embeddings require legacy Marian");
     }
-    vocab = embedding.shape[0];
+    vocab = embedding_info.vocab;
     auto * embeddings = ggml_new_tensor_2d(weight_ctx.get(), GGML_TYPE_F32, width, vocab);
-    encoder.embedding = { embeddings, nullptr, 1.0f / embedding.weight_multiplier };
+    const float embedding_multiplier = checkpoint.read_weight_multiplier("Wemb");
+    encoder.embedding = { embeddings, nullptr, 1.0f / embedding_multiplier };
     decoder.embedding = encoder.embedding;
 
     std::vector<pending_weight> pending;
@@ -245,14 +253,23 @@ bergamot_model::impl::impl(const std::filesystem::path & path, int threads) {
             checkpoint.validate_tensor(bias, { 1, output_width }, false);
         }
         const float input_multiplier = activation_multiplier(checkpoint, weight);
-        const float weight_multiplier = checkpoint.read_weight_multiplier(weight);
+        const float weight_multiplier = tied_output ? embedding_multiplier : checkpoint.read_weight_multiplier(weight);
+        const float output_scale = checked_f32(1.0 / (double(input_multiplier) * weight_multiplier), weight);
+        // Keep the float rounding of Marian's shifted-bias calculation.
+        const float input_range = checked_f32(127.0 / input_multiplier, weight);
+        const float weight_range = checked_f32(127.0 / weight_multiplier, weight);
+        const float shifted_product = checked_f32(double(input_range) * weight_range, weight);
+        const float shift_scale = checked_f32(-double(shifted_product) / 127.0, weight);
+        if (output_scale == 0.0f || shift_scale == 0.0f) {
+            throw std::runtime_error("Bergamot projection scale rounds to zero: " + weight);
+        }
         const linear_weights result {
             tied_output ? embeddings : ggml_new_tensor_2d(weight_ctx.get(), GGML_TYPE_F32, input_width, output_width),
             ggml_new_tensor_1d(weight_ctx.get(), GGML_TYPE_F32, output_width),
             input_multiplier,
-            1.0f / (input_multiplier * weight_multiplier),
+            output_scale,
         };
-        projections.push_back({ weight, bias, result, weight_multiplier });
+        projections.push_back({ weight, bias, result, shift_scale });
         return result;
     };
     auto norm = [&](const std::string & prefix) {
@@ -287,6 +304,7 @@ bergamot_model::impl::impl(const std::filesystem::path & path, int threads) {
     }
     decoder.lm_head = linear("Wemb", "decoder_ff_logit_out_b", width, vocab, true);
 
+    const auto embedding = checkpoint.read_tensor("Wemb", false);
     weight_buffer.reset(ggml_backend_alloc_ctx_tensors(weight_ctx.get(), backend.get()));
     if (!weight_buffer) {
         throw std::runtime_error("cannot allocate Bergamot weights");
@@ -306,13 +324,13 @@ bergamot_model::impl::impl(const std::filesystem::path & path, int threads) {
         auto bias = projection.bias_name.empty() ? std::vector<float>(rows) :
             checkpoint.read_tensor(projection.bias_name).values;
         // Marian cancels the unsigned activation offset in each projection's bias.
-        const float shift_scale = -(127.0f / linear.input_multiplier) * (127.0f / projection.weight_multiplier) / 127.0f;
         for (int64_t row = 0; row < rows; ++row) {
             int32_t sum = 0;
             for (int64_t column = 0; column < columns; ++column) {
                 sum += static_cast<int32_t>(weight[row * columns + column]);
             }
-            bias[row] += sum * shift_scale;
+            const float correction = checked_f32(double(sum) * projection.shift_scale, projection.weight_name);
+            bias[row] = checked_f32(double(bias[row]) + correction, projection.weight_name);
         }
         ggml_backend_tensor_set(linear.weight, weight.data(), 0, ggml_nbytes(linear.weight));
         ggml_backend_tensor_set(linear.bias, bias.data(), 0, ggml_nbytes(linear.bias));
@@ -325,7 +343,7 @@ std::vector<int32_t> bergamot_model::impl::translate(
     if (source.empty() || source.size() > source_limit || !std::all_of(source.begin(), source.end(), valid_token)) {
         throw std::invalid_argument("invalid Bergamot source segment");
     }
-    const double limit = std::ceil(double(options.max_length_factor) * source.size());
+    const float limit = std::ceil(options.max_length_factor * float(source.size()));
     if (options.beam_size == 0 || options.beam_size > beam_limit || !std::isfinite(options.normalize) ||
             !(limit >= 1 && limit <= target_limit) || !valid_token(options.eos) ||
             (options.unk != -1 && (!valid_token(options.unk) || options.unk == options.eos))) {
@@ -337,11 +355,20 @@ std::vector<int32_t> bergamot_model::impl::translate(
     auto * tokens = ggml_new_tensor_1d(encode.ctx.get(), GGML_TYPE_I32, source.size());
     auto * positions = ggml_new_tensor_2d(encode.ctx.get(), GGML_TYPE_F32, width, source.size());
     auto * encoded = build_encoder(encode.ctx.get(), config, encoder, tokens, positions);
+    auto cross_attention = build_ssru_cross_attention(encode.ctx.get(), config, decoder, encoded);
+    // Store projections in graph leaves so decoder steps do not traverse the encoder graph.
+    for (auto & kv : cross_attention) {
+        for (auto ** projection : { &kv.key, &kv.value }) {
+            auto * cache = ggml_dup_tensor(encode.ctx.get(), *projection);
+            encode.add_output(ggml_cpy(encode.ctx.get(), *projection, cache));
+            *projection = cache;
+        }
+    }
     encode.allocate(backend.get());
     ggml_backend_tensor_set(tokens, source.data(), 0, ggml_nbytes(tokens));
     const auto source_positions = position_signal(width, source.size(), 0);
     ggml_backend_tensor_set(positions, source_positions.data(), 0, ggml_nbytes(positions));
-    encode.run(backend.get(), encoded);
+    encode.run(backend.get());
 
     std::vector<hypothesis> beam(1);
     std::vector<std::vector<float>> prior_cells(decoder.layers.size(), std::vector<float>(width));
@@ -354,15 +381,14 @@ std::vector<int32_t> bergamot_model::impl::translate(
         auto * ctx = decode.ctx.get();
         auto * last_tokens = step == 0 ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
         auto * position = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
-        auto * encoder_output = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, source.size());
         std::vector<ggml_tensor *> cells(decoder.layers.size());
         for (auto * & cell : cells) {
             cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, count);
         }
         const auto cell_inputs = cells;
-        auto * logits = build_ssru_decoder_step(ctx, config, decoder, last_tokens, position, encoder_output, cells);
+        auto * logits = build_ssru_decoder_step(ctx, config, decoder, last_tokens, position, cross_attention, cells);
+        decode.add_output(logits);
         decode.allocate(backend.get());
-        ggml_backend_tensor_copy(encoded, encoder_output);
 
         const auto signal = position_signal(width, 1, step);
         ggml_backend_tensor_set(position, signal.data(), 0, ggml_nbytes(position));
@@ -380,7 +406,7 @@ std::vector<int32_t> bergamot_model::impl::translate(
                 ggml_backend_tensor_set(cell_inputs[layer], src, row * row_size, row_size);
             }
         }
-        decode.run(backend.get(), logits);
+        decode.run(backend.get());
         for (size_t layer = 0; layer < cells.size(); ++layer) {
             prior_cells[layer].resize(count * width);
             ggml_backend_tensor_get(cells[layer], prior_cells[layer].data(), 0, ggml_nbytes(cells[layer]));

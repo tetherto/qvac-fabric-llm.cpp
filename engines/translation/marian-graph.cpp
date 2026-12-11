@@ -69,24 +69,35 @@ ggml_tensor * expand_source_mask(ggml_context * ctx, ggml_tensor * mask, int64_t
     return ggml_repeat_4d(ctx, mask, key_count, query_count, 1, 1);
 }
 
-ggml_tensor * build_attention(
-        ggml_context * ctx, const attention_weights & weights, ggml_tensor * input, ggml_tensor * context,
+attention_kv project_attention_kv(
+        ggml_context * ctx, const attention_weights & weights, ggml_tensor * context, int64_t head_count) {
+    ggml_tensor * key   = build_linear(ctx, weights.key, context);
+    ggml_tensor * value = split_heads(ctx, build_linear(ctx, weights.value, context), head_count);
+    return { key, ggml_cont(ctx, ggml_permute(ctx, value, 1, 2, 0, 3)) };
+}
+
+ggml_tensor * attend(
+        ggml_context * ctx, const attention_weights & weights, ggml_tensor * input, const attention_kv & kv,
         int64_t head_count, ggml_tensor * mask) {
     ggml_tensor * query = split_heads(ctx, build_linear(ctx, weights.query, input), head_count);
-    ggml_tensor * key   = split_heads(ctx, build_linear(ctx, weights.key, context), head_count);
-    ggml_tensor * value = split_heads(ctx, build_linear(ctx, weights.value, context), head_count);
+    ggml_tensor * key = split_heads(ctx, kv.key, head_count);
 
     query = ggml_permute(ctx, query, 0, 2, 1, 3);
     key   = ggml_permute(ctx, key,   0, 2, 1, 3);
-    value = ggml_cont(ctx, ggml_permute(ctx, value, 1, 2, 0, 3));
 
     ggml_tensor * scores = ggml_mul_mat(ctx, key, query);
     const float scale = 1.0f / std::sqrt(static_cast<float>(query->ne[0]));
     ggml_tensor * probabilities = ggml_soft_max_ext(ctx, scores, mask, scale, 0.0f);
 
-    ggml_tensor * attended = ggml_mul_mat(ctx, value, probabilities);
+    ggml_tensor * attended = ggml_mul_mat(ctx, kv.value, probabilities);
     attended = ggml_cont_2d(ctx, ggml_permute(ctx, attended, 0, 2, 1, 3), input->ne[0], input->ne[1]);
     return build_residual_norm(ctx, weights.norm, input, build_linear(ctx, weights.output, attended));
+}
+
+ggml_tensor * build_attention(
+        ggml_context * ctx, const attention_weights & weights, ggml_tensor * input, ggml_tensor * context,
+        int64_t head_count, ggml_tensor * mask) {
+    return attend(ctx, weights, input, project_attention_kv(ctx, weights, context, head_count), head_count, mask);
 }
 
 ggml_tensor * build_ffn(ggml_context * ctx, const ffn_weights & weights, ggml_tensor * input, activation fn) {
@@ -109,9 +120,19 @@ ssru_state build_ssru_step(
     return { cell, ggml_relu(ctx, cell) };
 }
 
+std::vector<attention_kv> build_ssru_cross_attention(
+        ggml_context * ctx, const stack_config & config, const ssru_decoder_weights & weights, ggml_tensor * encoder_output) {
+    std::vector<attention_kv> result;
+    result.reserve(weights.layers.size());
+    for (const auto & layer : weights.layers) {
+        result.push_back(project_attention_kv(ctx, layer.cross_attn, encoder_output, config.head_count));
+    }
+    return result;
+}
+
 ggml_tensor * build_ssru_decoder_step(
         ggml_context * ctx, const stack_config & config, const ssru_decoder_weights & weights,
-        ggml_tensor * tokens, ggml_tensor * positions, ggml_tensor * encoder_output,
+        ggml_tensor * tokens, ggml_tensor * positions, const std::vector<attention_kv> & cross_attention,
         std::vector<ggml_tensor *> & cells) {
     ggml_tensor * hidden = build_embedding(ctx, weights.embedding, tokens, positions, config.scale_embeddings);
     for (size_t i = 0; i < weights.layers.size(); ++i) {
@@ -119,7 +140,7 @@ ggml_tensor * build_ssru_decoder_step(
         const auto state = build_ssru_step(ctx, layer.recurrent, hidden, cells[i]);
         cells[i] = state.cell;
         hidden = build_residual_norm(ctx, layer.recurrent_norm, hidden, state.output);
-        hidden = build_attention(ctx, layer.cross_attn, hidden, encoder_output, config.head_count, nullptr);
+        hidden = attend(ctx, layer.cross_attn, hidden, cross_attention[i], config.head_count, nullptr);
         hidden = build_ffn(ctx, layer.ffn, hidden, config.ffn_activation);
     }
     return build_linear(ctx, weights.lm_head, hidden);
