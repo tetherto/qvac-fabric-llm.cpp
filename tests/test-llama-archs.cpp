@@ -232,6 +232,7 @@ static void usage(char ** argv) {
     LOG("  --idx-row-pad            Check indexer row pitch and session compatibility (CPU only)\n");
 #endif
     LOG("  --qsa-indexer-skip       Run only the QSA indexer skip and budget crossing test (CPU only)\n");
+    LOG("  --qsa-graph-slots        Run only the QSA graph slot reuse test across the indexer skip budget (CPU only)\n");
     LOG("  --qsa-output-rows        Run only the QSA last-layer output rows test (CPU only)\n");
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
@@ -1679,6 +1680,75 @@ static int test_qsa_indexer_skip(size_t seed, float stdev) {
         GGML_ASSERT(llama_perf_context(fast.get()).n_reused == reused_prev);
     }
     printf("QSA indexer skip test passed\n");
+    return 0;
+}
+
+static double logits_nmse(const float * actual, const float * expected, uint32_t n) {
+    double err = 0.0, ref = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const double d = (double) actual[i] - (double) expected[i];
+        err += d*d;
+        ref += (double) expected[i]*(double) expected[i];
+    }
+    return ref == 0.0 ? err : err/ref;
+}
+
+// small ubatches run in graph slots and pad the pools to 256: crossing the budget of the QSA indexer skip moves a
+// slot between the select-all graph and the scoring one, each planned in a slot of its own
+static int test_qsa_graph_slots(size_t seed, float stdev) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    constexpr uint32_t pool_size    = 2;
+    constexpr uint32_t token_budget = 512; // 256 pools: the budget is a multiple of the small-ubatch pool pad
+    constexpr uint32_t n_past_budget = 16; // tokens decoded after the pools exceed the budget
+    constexpr double   nmse_max      = 1e-6;
+    kv_writer writer(LLM_ARCH_QWEN4EXP, gguf.get());
+    writer.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>{ pool_size, pool_size });
+    writer.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, token_budget);
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu != nullptr);
+    auto model = get_model(gguf.get(), nullptr, seed, stdev, { cpu });
+    const uint32_t vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const auto tokens = get_tokens(token_budget + n_past_budget + 1, vocab_size, seed);
+    const uint32_t n_prompt = token_budget - 4;
+
+    llama_context_params params = llama_context_default_params();
+    params.n_ctx = 2*token_budget;
+    params.n_ubatch = 64;
+    params.n_threads = params.n_threads_batch = 2;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    set_env_var("LLAMA_GRAPH_SLOTS", "12");
+    llama_context_ptr slots(llama_init_from_model(model.get(), params));
+    set_env_var("LLAMA_GRAPH_SLOTS", "0");
+    llama_context_ptr plain(llama_init_from_model(model.get(), params));
+    set_env_var("LLAMA_GRAPH_SLOTS", nullptr);
+    GGML_ASSERT(slots && plain);
+
+    common_batch slots_batch(slots.get()), plain_batch(plain.get());
+    decode_qsa_indexer_step(slots.get(), slots_batch, tokens, 0, n_prompt);
+    decode_qsa_indexer_step(plain.get(), plain_batch, tokens, 0, n_prompt);
+
+    GGML_ASSERT(llama_graph_slots_planned(slots.get()) == 0);
+
+    const int32_t reused_before = llama_perf_context(slots.get()).n_reused;
+    double nmse_worst = 0.0;
+    for (uint32_t i = n_prompt; i < tokens.size(); ++i) {
+        decode_qsa_indexer_step(slots.get(), slots_batch, tokens, i, i + 1);
+        decode_qsa_indexer_step(plain.get(), plain_batch, tokens, i, i + 1);
+        // the pools exceed the budget after token_budget tokens: from then on the step needs the scoring graph's own slot
+        GGML_ASSERT(llama_graph_slots_planned(slots.get()) == (i + 1 < token_budget ? 1 : 2));
+        const double nmse = logits_nmse(llama_get_logits_ith(slots.get(), 0), llama_get_logits_ith(plain.get(), 0), vocab_size);
+        nmse_worst = std::max(nmse_worst, nmse);
+        GGML_ASSERT(nmse <= nmse_max);
+    }
+
+    // the steps share graphs apart from the ones a shape change has to rebuild
+    const uint32_t n_steps    = tokens.size() - n_prompt;
+    const uint32_t n_rebuilds = n_steps - (uint32_t) (llama_perf_context(slots.get()).n_reused - reused_before);
+    constexpr uint32_t rebuilds_max = 2; // the first graph of each variant
+    printf("QSA graph slots test: %u steps, %u rebuilds, worst nmse %g\n", n_steps, n_rebuilds, nmse_worst);
+    GGML_ASSERT(n_rebuilds <= rebuilds_max);
     return 0;
 }
 
@@ -4840,6 +4910,7 @@ int main(int argc, char ** argv) {
     bool qsa_unified_multiseq = false;
     bool qsa_one_seq_rows     = false;
     bool qsa_indexer_skip     = false;
+    bool qsa_graph_slots      = false;
     bool qsa_output_rows      = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -4854,6 +4925,8 @@ int main(int argc, char ** argv) {
             qsa_one_seq_rows = true;
         } else if (strcmp(argv[i], "--qsa-indexer-skip") == 0) {
             qsa_indexer_skip = true;
+        } else if (strcmp(argv[i], "--qsa-graph-slots") == 0) {
+            qsa_graph_slots = true;
         } else if (strcmp(argv[i], "--qsa-output-rows") == 0) {
             qsa_output_rows = true;
         } else if (strcmp(argv[i], "--qwen4-capture") == 0) {
@@ -4947,6 +5020,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_indexer_skip) {
             return test_qsa_indexer_skip(seed, stdev);
+        }
+        if (qsa_graph_slots) {
+            return test_qsa_graph_slots(seed, stdev);
         }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);

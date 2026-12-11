@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-context.h"
 
 #include <algorithm>
 #include <cassert>
@@ -416,15 +417,39 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+    uint32_t pad_base    = kpool_alignment; // see kpool_pad_base
+    uint32_t pad_cap     = UINT32_MAX;      // the padded count of the full cache, the size graph reserve planned
+
+    uint32_t n_padded() const;
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
 };
 
 namespace {
 
+constexpr uint32_t KPOOL_PAD_BASE_SMALL_UBATCH   = 256;
+constexpr uint32_t KPOOL_SMALL_UBATCH_MAX_TOKENS = 16;
+
+bool kpool_pad_enabled() {
+    const char * env = getenv("LLAMA_KPOOL_PAD");
+    return llama_graph_slots_from_env() > 0 && (env == nullptr || atoi(env) != 0);
+}
+
+// Small ubatches of a graph-slot run pad coarser, so their graphs survive the pool count growing within a request.
+// A budget that is not a multiple of the base keeps the base-aligned pad: a coarser pad would move the point where the
+// padded count passes the budget, and with it the choice between selecting all pools and scoring them.
+uint32_t kpool_pad_base(uint32_t n_tokens, uint32_t budget) {
+    if (n_tokens <= KPOOL_SMALL_UBATCH_MAX_TOKENS && budget % KPOOL_PAD_BASE_SMALL_UBATCH == 0 && kpool_pad_enabled()) {
+        static const bool logged = (LLAMA_LOG_INFO("kpool small-ubatch pad base %u active\n", KPOOL_PAD_BASE_SMALL_UBATCH), true);
+        GGML_UNUSED(logged);
+        return KPOOL_PAD_BASE_SMALL_UBATCH;
+    }
+    return kpool_alignment;
+}
+
 // The last padded pool is always unused.
-uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max(kpool_alignment, GGML_PAD(n_pool + 1, kpool_alignment));
+uint32_t kpool_pad(uint32_t n_pool, uint32_t base) {
+    return std::max(base, GGML_PAD(n_pool + 1, base));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -807,6 +832,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     }
     GGML_ASSERT(ip == st.is_new.size());
 
+    st.pad_base = kpool_pad_base(ubatch.n_tokens, mem->get_kpool_budget());
+
     // the indexer scores only the pools of the ubatch's sequences
     st.n_pool_ub = 0;
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
@@ -846,8 +873,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
+    st.pad_cap = kpool_pad(n_pool_max, kpool_alignment);
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
-    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, std::min(kpool_pad(st.n_pool_real, st.pad_base), st.pad_cap) - 1, n_pool_max})});
+}
+
+uint32_t llama_memory_hybrid_idx_context::kpool_state::n_padded() const {
+    // a pad past the full cache's would outgrow the reserved graph
+    return std::min(kpool_pad(n_pool_ub, pad_base), std::max(pad_cap, kpool_pad(n_pool_ub, kpool_alignment)));
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -857,7 +890,8 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    const auto & st = kpool_cur();
+    return st.n_padded();
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -891,7 +925,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == st.n_padded());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
