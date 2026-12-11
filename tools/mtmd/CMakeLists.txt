@@ -121,7 +121,8 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
-target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::nlohmann vendor::stb vendor::sheredom)
+target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
+target_link_libraries     (mtmd PRIVATE $<BUILD_INTERFACE:vendor::nlohmann>)
 target_include_directories(mtmd PRIVATE "${MTMD_UTF8PROC_DIR}")
 target_compile_definitions(mtmd PRIVATE UTF8PROC_STATIC)
 target_include_directories(
