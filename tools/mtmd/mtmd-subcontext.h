@@ -118,10 +118,19 @@ struct mtmd_subctx_gen_state {
     }
 };
 
+struct mtmd_audio_alignment {
+    std::vector<float> ctc;
+    std::vector<float> boundaries;
+    size_t ctc_frames = 0;
+    size_t ctc_classes = 0;
+    size_t mel_frames = 0;
+};
+
 struct mtmd_subctx_encode_params {
     int n_threads = 1;
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;
+    mtmd_audio_alignment * alignment = nullptr;
 
     // for audio gen, imgs has exactly one entry: hidden state from backbone (GEN_CODE) or unused (GEN_WAV)
     mtmd_subctx_gen_process gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN;
