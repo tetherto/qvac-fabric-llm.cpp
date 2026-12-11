@@ -436,6 +436,7 @@ struct nmt_context_params {
   // Retained for addon compatibility. Set GGML_OP_OFFLOAD_MIN_BATCH before
   // backend registration to configure Fabric's process-wide threshold.
   int op_offload_min_batch;
+  bool allow_default_opencl = nmtDefaultAllowOpenCl();
 };
 
 struct nmt_context {
