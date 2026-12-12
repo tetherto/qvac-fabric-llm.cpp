@@ -118,13 +118,13 @@ int main(int argc, char ** argv) {
 
             // ANE prediction
             NSError * err = nil;
-            MLMultiArray * xa = [[MLMultiArray alloc] initWithDataType:MLMultiArrayDataTypeFloat16
-                                                                 shape:@[@(M), @(K)] error:&err];
+            MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)]
+                                                          dataType:MLMultiArrayDataTypeFloat16 error:&err];
             for (int64_t i = 0; i < K * M; i++) xa[i] = @(ggml_fp16_to_fp32(ad[i]));
-            MLMultiArray * wa = [[MLMultiArray alloc] initWithDataType:MLMultiArrayDataTypeInt8
-                                                                 shape:@[@(N), @(K)] error:&err];
+            MLMultiArray * wa = [[MLMultiArray alloc] initWithShape:@[@(N), @(K)]
+                                                          dataType:MLMultiArrayDataTypeInt8 error:&err];
             // ggml Q8_0 block: d f32 + qs[32]; the ANE path wants raw int8 + per-row scale.
-            const struct block_q8_0 * blocks = (const struct block_q8_0 *) wq->data;
+            const block_q8_0 * blocks = (const block_q8_0 *) wq->data;
             for (int64_t r = 0; r < N; r++) {
                 float d = blocks[r * (K / 32)].d;
                 for (int64_t c = 0; c < K; c++) wa[r * K + c] = @(blocks[r * (K / 32) + c / 32].qs[c % 32]);
@@ -133,8 +133,8 @@ int main(int argc, char ** argv) {
                 // the generator makes weights uniform enough per row that one scale holds;
                 // M2 bakes true per-block dequant into the program).
             }
-            MLMultiArray * sa = [[MLMultiArray alloc] initWithDataType:MLMultiArrayDataTypeFloat16
-                                                                 shape:@[@(N), @(1)] error:&err];
+            MLMultiArray * sa = [[MLMultiArray alloc] initWithShape:@[@(N), @(1)]
+                                                          dataType:MLMultiArrayDataTypeFloat16 error:&err];
             for (int64_t r = 0; r < N; r++) sa[r] = @(blocks[r * (K / 32)].d);
 
             MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
@@ -142,11 +142,11 @@ int main(int argc, char ** argv) {
                 @"wq":     [[MLFeatureValue alloc] initWithMultiArray:wa],
                 @"scales": [[MLFeatureValue alloc] initWithMultiArray:sa],
             } error:&err];
-            if (!fp) { fprintf(stderr, "features failed: %@\n", err.localizedDescription); return 3; }
+            if (!fp) { fprintf(stderr, "features failed: %s\n", err.localizedDescription.UTF8String); return 3; }
 
             t0 = now_ms();
             id<MLPrediction> p = [model predictionFromFeatures:fp options:[[MLPredictionOptions alloc] init] error:&err];
-            if (!p) { fprintf(stderr, "prediction failed: %@\n", err.localizedDescription); return 4; }
+            if (!p) { fprintf(stderr, "prediction failed: %s\n", err.localizedDescription.UTF8String); return 4; }
             double ane_first = (now_ms() - t0) * 1000.0;
             t0 = now_ms();
             double ane_us = ane_first;
