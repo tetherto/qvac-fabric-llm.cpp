@@ -465,14 +465,14 @@ int main(int argc, char ** argv) {
                 double mc_us = metal_attention_sim_us(M);
                 double metal_call_us = (now_ms() - mc_t0) * 1000.0;
                 dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
-                double wall = now_ms() - t0;
+                double wall_us = (now_ms() - t0) * 1000.0; // now_ms is ms; report µs like every other column
                 if (getenv("GGML_COREML_ASYNC_DEBUG"))
-                    printf("DBG %lld mc_us=%.0f wall=%.0f err=%s\n", M, metal_call_us, wall,
+                    printf("DBG %lld mc_us=%.0f wall_us=%.0f err=%s\n", M, metal_call_us, wall_us,
                            ffn_bg_err.localizedDescription.UTF8String ? ffn_bg_err.localizedDescription.UTF8String : "none");
                 double tol = (ffn_us > metal_us ? ffn_us : metal_us) * 0.2 + 100.0;
                 double floor_us = (ffn_us > metal_us ? ffn_us : metal_us) - tol;
-                int valid = (wall >= floor_us);
-                printf("%lld,%.0f,%.0f,%.0f,%.0f,%d\n", M, ffn_us, metal_us, serial, wall, valid);
+                int valid = (wall_us >= floor_us);
+                printf("%lld,%.0f,%.0f,%.0f,%.0f,%d\n", M, ffn_us, metal_us, serial, wall_us, valid);
             }
         }
         return failures ? 5 : 0;
