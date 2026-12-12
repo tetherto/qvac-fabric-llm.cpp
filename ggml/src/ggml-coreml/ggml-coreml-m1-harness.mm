@@ -69,7 +69,7 @@ int main(int argc, char ** argv) {
     @autoreleasepool {
         long long m_max = (argc > 1) ? atoll(argv[1]) : 1024;
         // the Q8_0 weights (raw bytes; each per-M context re-wraps them)
-        std::vector<uint8_t> wq_bytes(7 * K * N / 8 + 64, 0);   // Q8_0: 32 blocks/row
+        std::vector<uint8_t> wq_bytes(K * N * 9 / 8 + 64, 0);   // Q8_0: 36 bytes per 32 elements
         {
             std::vector<float> wf(K * N);
             unsigned seed = 42;
