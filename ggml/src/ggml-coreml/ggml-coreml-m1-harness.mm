@@ -118,29 +118,25 @@ int main(int argc, char ** argv) {
 
             // ANE prediction
             NSError * err = nil;
+            // M1 feeds dequantized fp16 (the int8-on-ANE program is M2);
+            // w is K-major: y = x @ W, W[k][n] = deq(block[n/32... per row n])
             MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)]
                                                           dataType:MLMultiArrayDataTypeFloat16 error:&err];
             for (int64_t i = 0; i < K * M; i++) xa[i] = @(ggml_fp16_to_fp32(ad[i]));
-            MLMultiArray * wa = [[MLMultiArray alloc] initWithShape:@[@(N), @(K)]
-                                                          dataType:MLMultiArrayDataTypeInt8 error:&err];
-            // ggml Q8_0 block: d f32 + qs[32]; the ANE path wants raw int8 + per-row scale.
-            const block_q8_0 * blocks = (const block_q8_0 *) wq->data;
-            for (int64_t r = 0; r < N; r++) {
-                float d = blocks[r * (K / 32)].d;
-                for (int64_t c = 0; c < K; c++) wa[r * K + c] = @(blocks[r * (K / 32) + c / 32].qs[c % 32]);
-                (void) d; // scales come from the same d
-                // one scale per row: use the row's FIRST block scale (M1 simplification:
-                // the generator makes weights uniform enough per row that one scale holds;
-                // M2 bakes true per-block dequant into the program).
-            }
-            MLMultiArray * sa = [[MLMultiArray alloc] initWithShape:@[@(N), @(1)]
+            MLMultiArray * wa = [[MLMultiArray alloc] initWithShape:@[@(K), @(N)]
                                                           dataType:MLMultiArrayDataTypeFloat16 error:&err];
-            for (int64_t r = 0; r < N; r++) sa[r] = @(blocks[r * (K / 32)].d);
-
+            const block_q8_0 * blocks = (const block_q8_0 *) wq->data;
+            for (int64_t n = 0; n < N; n++) {
+                for (int64_t kb = 0; kb < K / 32; kb++) {
+                    const block_q8_0 * b = &blocks[n * (K / 32) + kb];
+                    for (int q = 0; q < 32; q++)
+                        wa[(kb * 32 + q) * N + n] = @(b->d * b->qs[q]);
+                }
+            }
+            MLDictionaryFeatureProvider * fp_in = fp; (void) fp_in;
             MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
-                @"x":      [[MLFeatureValue alloc] initWithMultiArray:xa],
-                @"wq":     [[MLFeatureValue alloc] initWithMultiArray:wa],
-                @"scales": [[MLFeatureValue alloc] initWithMultiArray:sa],
+                @"x": [[MLFeatureValue alloc] initWithMultiArray:xa],
+                @"w": [[MLFeatureValue alloc] initWithMultiArray:wa],
             } error:&err];
             if (!fp) { fprintf(stderr, "features failed: %s\n", err.localizedDescription.UTF8String); return 3; }
 

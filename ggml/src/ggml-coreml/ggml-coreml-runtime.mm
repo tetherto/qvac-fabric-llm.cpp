@@ -64,15 +64,28 @@ static NSString * write_package(NSString * dir, NSString * mil, long long K, lon
     return dir;
 }
 
+static long long pick_template_m(long long m_max) {
+    long long t = 8;
+    while (t < m_max && t < 1024) t *= 2;
+    return t;
+}
+
 static NSString * compile_program(long long K, long long N, long long m_max) {
     NSString * root = cache_root();
     NSString * pkg_root = [root stringByAppendingPathComponent:@"mil"];
-    NSString * modelc = [pkg_root stringByAppendingFormat:@"/int8matmul_K%lld_N%lld_Mmax%lld.mlmodelc", K, N, m_max];
+    long long tm = pick_template_m(m_max);
+    NSString * modelc = [pkg_root stringByAppendingFormat:@"/matmul_K%lld_N%lld_M%lld.mlmodelc", K, N, tm];
     NSFileManager * fm = [NSFileManager defaultManager];
     if ([fm fileExistsAtPath:modelc]) return modelc;
     [fm createDirectoryAtPath:pkg_root withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString * pkg = [pkg_root stringByAppendingFormat:@"/int8matmul_K%lld_N%lld_Mmax%lld.mlpackage", K, N, m_max];
-    write_package(pkg, mil_text(K, N, m_max), K, N);
+    // the committed NeuralNetwork-spec template for this M (M2 replaces this
+    // with the on-demand int8 MIL program; general shapes follow there too)
+    const char * tpl_env = getenv("GGML_COREML_TEMPLATES");
+    NSString * tpl_dir = tpl_env ? [NSString stringWithUTF8String:tpl_env]
+                                 : [@"/tmp" stringByAppendingPathComponent:@"mil-iter/templates"];
+    NSString * tpl = [tpl_dir stringByAppendingFormat:@"/m1template_M%lld.mlmodel", tm];
+    NSString * mlmodel = [pkg_root stringByAppendingFormat:@"/matmul_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+    [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
     NSTask * which = [[NSTask alloc] init];
     which.launchPath = @"/usr/bin/xcrun";
     which.arguments = @[@"-f", @"coremlcompiler"];
@@ -85,16 +98,14 @@ static NSString * compile_program(long long K, long long N, long long m_max) {
     if (which.terminationStatus != 0 || cc.length == 0) cc = @"/usr/bin/coremlcompiler";
     NSTask * t = [[NSTask alloc] init];
     t.launchPath = cc;
-    t.arguments = @[@"compile", pkg, [pkg_root stringByAppendingPathComponent:@"out"]];
+    t.arguments = @[@"compile", mlmodel, pkg_root];
     [t launch];
     [t waitUntilExit];
     if (t.terminationStatus != 0) {
         GGML_LOG_RT("ggml-coreml: coremlcompiler failed rc=%ld\n", (long) t.terminationStatus);
         return nil;
     }
-    NSString * produced = [pkg_root stringByAppendingPathComponent:@"out/int8matmul.mlmodelc"];
-    if (![fm fileExistsAtPath:produced]) return nil;
-    [fm moveItemAtPath:produced toPath:modelc error:nil];
+    if (![fm fileExistsAtPath:modelc]) return nil;
     return modelc;
 }
 
