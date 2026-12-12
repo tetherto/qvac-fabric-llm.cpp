@@ -151,6 +151,7 @@ static rt_state g_state8;
 bool rt_load_int8(long long K, long long N, long long m_max) {
     if (g_state8.model && g_state8.k == K && g_state8.n == N && g_state8.m_max >= m_max) return true;
     const char * d_env = getenv("GGML_COREML_INT8_DIR");
+    fprintf(stderr, "rt_load_int8: dir=%s\n", d_env ? d_env : "(unset)");
     if (!d_env) return false;
     long long tm = pick_template_m(m_max);
     NSString * pkg_root = [[NSString stringWithUTF8String:d_env] stringByAppendingPathComponent:@"mil"];
