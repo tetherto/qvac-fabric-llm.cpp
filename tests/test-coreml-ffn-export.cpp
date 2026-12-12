@@ -119,6 +119,30 @@ int main() {
         try { otf_layer missing; missing.read(gguf_path.string(), 0, "blk.", false); } catch (const std::runtime_error &) { no_bias = true; }
         check(no_bias, "a non-gated FFN without an up bias must be rejected");
 
+        // bundled vision templates against their encoders (encoder_shapes in tools/mtmd/mtmd-coreml-ffn.mm):
+        // Core ML takes the last channels of each layer
+        const struct { const char * dir; int hidden, ffn_channels, coreml_channels; } encoders[] = {
+            {"gelu-f16-h768-c2304", 768, 3072, 2304},
+            {"gelu-f16-h1024-c3072", 1024, 4096, 3072},
+            {"gelu-f16-h1152-c3072", 1152, 4304, 3072},
+        };
+        for (const auto & e : encoders) {
+            otf_template v;
+            v.load(std::filesystem::path(COREML_FFN_TEMPLATE_DIR) / e.dir);
+            check(v.hidden == e.hidden && v.channels == e.coreml_channels, "vision template dimensions");
+            otf_layer synthetic;
+            synthetic.hidden = e.hidden;
+            synthetic.inter = e.ffn_channels;
+            synthetic.up.assign(size_t(e.ffn_channels) * e.hidden, _Float16(0.5f));
+            synthetic.up_bias.assign(e.ffn_channels, _Float16(-1));
+            synthetic.down.assign(size_t(e.hidden) * e.ffn_channels, _Float16(0.25f));
+            const auto package = dir / "vision" / e.dir;
+            otf_write_package(v, synthetic, e.ffn_channels - e.coreml_channels, package);
+            const auto & last = v.blobs.back();
+            check(std::filesystem::file_size(package / "Data/com.apple.CoreML/weights/weight.bin") >= last.offset + 64 + last.size,
+                "vision package size");
+        }
+
         const auto first = otf_cache_dir(dir, (dir / "Data/com.apple.CoreML/model.mlmodel").string(), t);
         t.program[0] = 9;
         check(first != otf_cache_dir(dir, (dir / "Data/com.apple.CoreML/model.mlmodel").string(), t), "template program must invalidate cache");

@@ -23,9 +23,11 @@ The Qwen3.5-4B and 9B templates use the same versions:
     make_template.py int8-h2560-c6144 --hidden 2560 --channels 6144 --chunk 2048
     make_template.py int8-h4096-c8192 --hidden 4096 --channels 8192 --chunk 2048
 
-The Qwen3.5 vision encoder template (tools/mtmd, up projection with bias, tanh GELU, down projection) keeps FP16
-weights: int8 weights move the image embeddings too far. Same versions:
+The Qwen3.5 vision encoder templates (tools/mtmd, up projection with bias, tanh GELU, down projection) keep FP16
+weights: int8 weights move the image embeddings too far. h768 serves 0.8B, h1024 2B and 4B, h1152 9B. Same versions:
+    make_template.py gelu-f16-h768-c2304 --act gelu --weights f16 --hidden 768 --channels 2304 --chunk 2048
     make_template.py gelu-f16-h1024-c3072 --act gelu --weights f16 --hidden 1024 --channels 3072 --chunk 2048
+    make_template.py gelu-f16-h1152-c3072 --act gelu --weights f16 --hidden 1152 --channels 3072 --chunk 2048
 """
 
 import argparse

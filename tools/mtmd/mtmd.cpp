@@ -4361,6 +4361,12 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                 }
             }
         }
+        // this probe skips the vision Core ML FFN sidecar, whose loaded programs keep their weights in memory
+        ggml_backend_dev_t dev = ggml_backend_get_device(ctx->backends->backend);
+        if (ctx_params.coreml_ffn_cache && ctx_params.coreml_ffn_cache[0] && ctx->models.v && dev &&
+                std::string(ggml_backend_dev_name(dev)) == "MTL0") {
+            total_mem[dev] += mtmd_coreml_ffn_resident_bytes(*ctx->models.v);
+        }
         mtmd_memory_usage res;
         res.backend_mem_usage = std::move(total_mem);
         res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
