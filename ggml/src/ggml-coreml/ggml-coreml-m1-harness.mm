@@ -84,7 +84,7 @@ int main(int argc, char ** argv) {
         printf("M,KL(ANE||ref),ane_us,cpu_us,metal_us,pass\n");
         int failures = 0;
         for (long long M = 8; M <= m_max; M *= 2) {
-            struct ggml_init_params ip = { 512ull << 20, nullptr, false };
+            struct ggml_init_params ip = { 1024ull << 20, nullptr, false };
             struct ggml_context * gctx = ggml_init(ip);
             if (!gctx) { fprintf(stderr, "ggml init failed\n"); return 1; }
             struct ggml_tensor * wq = ggml_new_tensor(gctx, GGML_TYPE_Q8_0, 2, (int64_t[]){K, N});
