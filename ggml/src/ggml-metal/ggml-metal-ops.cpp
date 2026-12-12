@@ -6446,13 +6446,23 @@ static int ggml_metal_op_mul_mat_id_grp(ggml_metal_op_t ctx, int idx) {
 }
 
 // the ids of an argsort's top k (the MoE routing) are never -1: no row of a skipped slot needs zeroing. The same holds for
-// the top k with qwen4exp's shared expert slot appended (a CONCAT with the graph input "shexp_ids", always n_expert)
+// the top k with qwen4exp's shared expert slot appended (a CONCAT with the graph input "shexp_ids", always n_expert, or a
+// view of it). In a scheduled graph the column is the scheduler's copy of the input on this backend: a leaf named
+// "<backend>#<name>#<copy>" without the input flag
+static bool ggml_metal_op_mmid_is_shexp_ids(const ggml_tensor * t) {
+    const ggml_tensor * col = t->view_src ? t->view_src : t;
+    if ((col->flags & GGML_TENSOR_FLAG_INPUT) && strcmp(col->name, "shexp_ids") == 0) {
+        return true;
+    }
+    const char * p = strchr(col->name, '#');
+    return col->op == GGML_OP_NONE && col->view_src == nullptr && p != nullptr && strncmp(p + 1, "shexp_ids", 9) == 0 &&
+        (p[10] == '#' || p[10] == ' ');
+}
+
 static bool ggml_metal_op_mmid_ids_all_valid(const ggml_tensor * ids) {
     const ggml_tensor * base = ids->view_src ? ids->view_src : ids;
     if (base->op == GGML_OP_CONCAT && base->src[0] && base->src[1]) {
-        const ggml_tensor * col = base->src[1]->view_src ? base->src[1]->view_src : base->src[1];
-        return ggml_metal_op_mmid_ids_all_valid(base->src[0]) && (col->flags & GGML_TENSOR_FLAG_INPUT) &&
-            strcmp(col->name, "shexp_ids") == 0;
+        return ggml_metal_op_mmid_ids_all_valid(base->src[0]) && ggml_metal_op_mmid_is_shexp_ids(base->src[1]);
     }
     return base->op == GGML_OP_ARGSORT || base->op == GGML_OP_TOP_K;
 }
@@ -6887,9 +6897,216 @@ static int ggml_metal_op_mul_mat_id_srt_glu(ggml_metal_op_t ctx, int idx, int n_
     return n_fuse;
 }
 
+// GGML_METAL_FUSION_MOE_SRT of a prompt ubatch on the int8 matrix units (kernel_moe_i8): repacked q8_0 gate, up and down,
+// one f32 input row a token, from GGML_METAL_MOE_I8_MIN tokens (256); GGML_METAL_MOE_I8=0 keeps the half kernels. Tiles of
+// up to MOE_I8_NP pairs read each expert's weights once per 64 pairs
+#define GGML_METAL_MOE_I8_NP 64
+
+static bool ggml_metal_op_moe_i8_ok(const ggml_tensor * glu, const ggml_tensor * down) {
+    static const bool    on      = getenv("GGML_METAL_MOE_I8") == nullptr || atoi(getenv("GGML_METAL_MOE_I8")) != 0;
+    static const int64_t min_tok = getenv("GGML_METAL_MOE_I8_MIN") ? atoi(getenv("GGML_METAL_MOE_I8_MIN")) : 256;
+
+    // takes the activations and the GLU rows as int8: a src1 precision request (ggml_prec_set_src) below that on any of
+    // the three keeps the half kernels
+    if (!ggml_metal_op_src1_prec_allows(glu->src[0], GGML_PREC_Q8) || !ggml_metal_op_src1_prec_allows(glu->src[1], GGML_PREC_Q8) ||
+        !ggml_metal_op_src1_prec_allows(down, GGML_PREC_Q8)) {
+        return false;
+    }
+
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    const ggml_tensor * src1 = gate->src[1];
+    const ggml_tensor * ids  = gate->src[2];
+
+    const int64_t ne00 = gate->src[0]->ne[0]; // inputs
+    const int64_t nf   = gate->src[0]->ne[1]; // GLU width
+    const int64_t ne02 = gate->src[0]->ne[2]; // experts
+    const int64_t nh   = down->src[0]->ne[1]; // outputs
+    const int64_t ne20 = ids->ne[0];          // slots
+    const int64_t ne21 = ids->ne[1];          // tokens
+
+    if (!on || ne21 < min_tok) {
+        return false;
+    }
+
+    if (!ggml_metal_tensor_is_r32(gate->src[0]) || !ggml_metal_tensor_is_r32(up->src[0]) || !ggml_metal_tensor_is_r32(down->src[0]) ||
+        !ggml_are_same_shape(gate->src[0], up->src[0]) || gate->src[0]->nb[1] != up->src[0]->nb[1] || gate->src[0]->nb[2] != up->src[0]->nb[2]) {
+        return false;
+    }
+
+    if (ne00 % 32 != 0 || nf % 64 != 0 || nh % 128 != 0 || down->src[0]->ne[0] != nf || down->src[0]->ne[2] != ne02) {
+        return false;
+    }
+
+    if (src1->type != GGML_TYPE_F32 || src1->ne[0] != ne00 || src1->ne[1] != 1 || src1->ne[2] != ne21 || src1->nb[0] != sizeof(float) ||
+        src1->nb[2] % 16 != 0 || ggml_metal_op_mul_mat_id_extra_in_half(gate) == 0) {
+        return false;
+    }
+
+    if (down->type != GGML_TYPE_F32 || down->ne[0] != nh || down->ne[1] != ne20 || !ggml_is_contiguous(down)) {
+        return false;
+    }
+
+    // the GLU rows in sorted order (one padding entry an expert) in the GLU node's buffer: int8, then a float scale per 32
+    const int64_t nsrt = ne20*ne21 + ne02;
+
+    return (size_t) GGML_PAD(nsrt*nf, 16) + (size_t) nsrt*(nf/32)*sizeof(float) <= ggml_nbytes(glu);
+}
+
+static int ggml_metal_op_moe_i8(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * glu  = ctx->node(idx + n_fuse - 2);
+    const ggml_tensor * down = ctx->node(idx + n_fuse - 1);
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    const ggml_tensor * src1 = gate->src[1];
+
+    ggml_metal_op_fusion_concurrency(ctx, idx, n_fuse);
+
+    const int32_t ne00 = (int32_t) gate->src[0]->ne[0];
+    const int32_t nf   = (int32_t) gate->src[0]->ne[1];
+    const int32_t ne02 = (int32_t) gate->src[0]->ne[2];
+    const int32_t nh   = (int32_t) down->src[0]->ne[1];
+    const int32_t ne20 = (int32_t) gate->src[2]->ne[0];
+    const int32_t ne21 = (int32_t) gate->src[2]->ne[1];
+
+    ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(src1);
+    ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(gate->src[2]);
+    ggml_metal_buffer_id bid_glu  = ggml_metal_get_buffer_id(glu);
+    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(down);
+
+    // after the GLU output: the tile list, the entry list, then the int8 input rows where the half copy of the input goes
+    ggml_metal_buffer_id bid_tpe = bid_glu;
+    bid_tpe.offs += ggml_nbytes(glu);
+
+    ggml_metal_buffer_id bid_ids = bid_tpe;
+    bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(gate);
+
+    ggml_metal_buffer_id bid_q = bid_ids;
+    bid_q.offs += ggml_metal_op_mul_mat_id_extra_ids(gate);
+    bid_q.offs  = GGML_PAD(bid_q.offs, 16);
+
+    ggml_metal_buffer_id bid_qs = bid_q;
+    bid_qs.offs += GGML_PAD((size_t) ne21*ne00, 16);
+
+    // the GLU rows by sorted entry and their scales
+    const int64_t nsrt = (int64_t) ne20*ne21 + ne02;
+
+    ggml_metal_buffer_id bid_glus = bid_glu;
+    bid_glus.offs += GGML_PAD((size_t) nsrt*nf, 16);
+
+    const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(gate, GGML_METAL_MOE_I8_NP);
+
+    ggml_metal_buffer_id bid_grid_gu = bid_tpe;
+    bid_grid_gu.offs += sizeof(uint32_t)*(1 + 3*max_tiles);
+
+    ggml_metal_buffer_id bid_grid_dn = bid_grid_gu;
+    bid_grid_dn.offs += 3*sizeof(uint32_t);
+
+    ggml_metal_op_mul_mat_id_map(ctx, gate, bid_src2, bid_tpe, bid_ids, GGML_METAL_MOE_I8_NP, 1 + 3*max_tiles, nf/64, nh/128);
+
+    // beside the sort: the input rows as int8
+    {
+        ggml_metal_kargs_moe_i8_in args = {
+            /*.ne10 =*/ ne00,
+            /*.nb12 =*/ src1->nb[2],
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline(lib, "kernel_moe_i8_in");
+        if (!pipeline.pipeline) {
+            pipeline = ggml_metal_library_compile_pipeline(lib, "kernel_moe_i8_in", "kernel_moe_i8_in", nullptr);
+        }
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_q,    2);
+        ggml_metal_encoder_set_buffer  (enc, bid_qs,   3);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne00 + 2047)/2048, ne21, 1, 256, 1, 1);
+    }
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool gu = pass == 0;
+
+        const ggml_tensor * w = gu ? gate->src[0] : down->src[0];
+
+        ggml_metal_kargs_moe_i8 args = {
+            /*.ne00 =*/ gu ? ne00 : nf,
+            /*.nkb  =*/ (gu ? ne00 : nf)/32,
+            /*.ne0  =*/ gu ? nf : nh,
+            /*.ne20 =*/ ne20,
+            /*.nb01 =*/ w->nb[1],
+            /*.nb02 =*/ w->nb[2],
+        };
+
+        const char * name = gu ? "kernel_moe_i8_gu" : "kernel_moe_i8_dn";
+
+        auto pipeline = ggml_metal_library_get_pipeline(lib, name);
+        if (!pipeline.pipeline) {
+            pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        }
+
+        // the gate/up pass reads the tile list and the int8 input, the down pass the GLU rows
+        ggml_metal_op_concurrency_reset(ctx);
+
+        // beside the down pass, which writes only the rows of the pairs in its tiles: zeros in the rows of skipped slots
+        // (ids -1). After the gate/up pass: dst may take the memory of src1
+        if (!gu && !ggml_metal_op_mmid_ids_all_valid(gate->src[2])) {
+            ggml_metal_kargs_mul_mm_id_zero zargs = {
+                /*.ne0  =*/ nh,
+                /*.nb1  =*/ down->nb[1],
+                /*.nb2  =*/ down->nb[2],
+                /*.nb21 =*/ gate->src[2]->nb[1],
+            };
+
+            auto zpipeline = ggml_metal_library_get_pipeline_mul_mm_id_zero(lib);
+
+            ggml_metal_encoder_set_pipeline(enc, zpipeline);
+            ggml_metal_encoder_set_bytes   (enc, &zargs, sizeof(zargs), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
+        }
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tpe, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_ids, 2);
+        ggml_metal_encoder_set_buffer  (enc, gu ? bid_q  : bid_glu,  3);
+        ggml_metal_encoder_set_buffer  (enc, gu ? bid_qs : bid_glus, 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w), 5);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gu ? up->src[0] : w), 6);
+        ggml_metal_encoder_set_buffer  (enc, gu ? bid_glu  : bid_dst, 7);
+        ggml_metal_encoder_set_buffer  (enc, bid_glus, 8);
+
+        // the double-buffered operands; the gate/up pass parks the gate sums of its 64 pairs x 64 columns there
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, gu ? 16384 : 13312, 0);
+
+        if (ggml_metal_op_mmid_indirect()) {
+            ggml_metal_encoder_dispatch_threadgroups_indirect(enc, gu ? bid_grid_gu : bid_grid_dn, 32, 4, 1);
+        } else {
+            ggml_metal_encoder_dispatch_threadgroups(enc, gu ? nf/64 : nh/128, 1, max_tiles, 32, 4, 1);
+        }
+    }
+
+    if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+        GGML_LOG_DEBUG("%s: fuse: MUL_MAT_ID + MUL_MAT_ID + GLU + MUL_MAT_ID (int8)\n", __func__);
+    }
+
+    return n_fuse;
+}
+
 // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU + MUL_MAT_ID (down), see GGML_METAL_FUSION_MOE_SRT: the gate/up pass sorts the
 // pairs and leaves the tile list after the GLU output, and the down pass reads it instead of sorting them again
 static int ggml_metal_op_moe_srt(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    if (ggml_metal_op_moe_i8_ok(ctx->node(idx + n_fuse - 2), ctx->node(idx + n_fuse - 1))) {
+        return ggml_metal_op_moe_i8(ctx, idx, n_fuse);
+    }
+
     ggml_metal_buffer_id tiles[2];
     ggml_metal_op_mul_mat_id_srt_glu(ctx, idx, n_fuse - 1, tiles, ctx->node(idx + n_fuse - 1));
 

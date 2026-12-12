@@ -916,6 +916,23 @@ typedef struct {
     uint64_t nb_src;
 } ggml_metal_kargs_mul_mm_id_in_half;
 
+// kernel_moe_i8_in: the f32 input rows (ne10 values, nb12 bytes apart) as int8 rows and a float scale per 32 values
+typedef struct {
+    int32_t  ne10;
+    uint64_t nb12;
+} ggml_metal_kargs_moe_i8_in;
+
+// kernel_moe_i8: the expert weights (repacked q8_0 tiles, rows nb01 and experts nb02 bytes apart), ne00 inputs in nkb
+// blocks of 32, output rows of ne0 values, ids of entries token*ne20 + slot
+typedef struct {
+    int32_t  ne00;
+    int32_t  nkb;
+    int32_t  ne0;
+    int32_t  ne20;
+    uint64_t nb01;
+    uint64_t nb02;
+} ggml_metal_kargs_moe_i8;
+
 typedef struct {
     int32_t  ne0;
     uint64_t nb1;

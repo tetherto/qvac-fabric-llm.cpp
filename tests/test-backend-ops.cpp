@@ -12962,12 +12962,13 @@ static const char * mmid_repack_variant_name(mmid_repack_variant v) {
 // to 1024 the sorted matrix-unit kernel, more mul_mm_id. m is the rows of one weight (of each half for glu_stacked)
 struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     const mmid_repack_variant variant;
+    const bool skew; // glu_split_down: router-like popularity of the experts, the last one always picked (a shared expert)
     bool roundtrip_ok = true;
     mutable bool has_label = false;
 
     test_mul_mat_id_metal_repack(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k,
-                                 mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false) :
-        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant) {}
+                                 mmid_repack_variant variant = mmid_repack_variant::plain, bool skip = false, bool skew = false) :
+        test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, false, skip), variant(variant), skew(skew) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -12975,7 +12976,7 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
     }
 
     std::string vars() override {
-        return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant);
+        return test_mul_mat_id::vars() + ",variant=" + mmid_repack_variant_name(variant) + (skew ? ",skew=1" : "");
     }
 
     bool run_whole_graph() override { return true; }
@@ -13115,6 +13116,22 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
 
         // valid weights again for the matmul
         init_mul_mat_id_tensors(ctx, n_mats, skip);
+
+        // the top-k of log p_e plus Gumbel noise samples n_used experts in proportion to p_e without replacement:
+        // p_e ~ 1/(rank + 4)^0.9 over a fixed permutation of the routed experts, and the last expert always first
+        ggml_tensor * logits = skew ? ggml_get_tensor(ctx, "logits") : nullptr;
+        if (logits != nullptr) {
+            std::vector<float> v(ggml_nelements(logits));
+            std::mt19937 rng(1234);
+            std::uniform_real_distribution<double> u(1e-12, 1.0);
+            for (int64_t t = 0; t < logits->ne[1]; ++t) {
+                for (int e = 0; e < n_mats; ++e) {
+                    const int rank = (e*97) % (n_mats - 1);
+                    v[t*n_mats + e] = e == n_mats - 1 ? 1e4f : (float) (-0.9*log(rank + 4.0) - log(-log(u(rng))));
+                }
+            }
+            ggml_backend_tensor_set(logits, v.data(), 0, ggml_nbytes(logits));
+        }
     }
 
     double err(const float * a, const float * b, size_t n) override {
@@ -23089,6 +23106,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true, 96, 20, 256, mmid_repack_variant::glu_split_down));
+    // from 256 tokens on the int8 matrix units (Metal kernel_moe_i8, tiles of 64 pairs): partial and full tiles, the
+    // 257 experts of Qwen4-35B-A3B with router-like picks
+    for (int64_t n : { 256, 300, 1024 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 517, 2048, mmid_repack_variant::glu_split_down, false, true));
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
@@ -25389,6 +25412,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int n : {1, 4, 8, 16}) {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}));
+        }
+    }
+    // Qwen4-35B-A3B MoE experts of a prompt ubatch: gate, up, SWIGLU and down of 9 of 257 experts (Q8_0, Metal repacked),
+    // uniform and router-like (skew) picks
+    for (int n : {64, 128, 256, 512, 1024, 2048}) {
+        for (bool skew : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, skew));
         }
     }
     add_single_query_softmax_tests(test_cases, true);
