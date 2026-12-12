@@ -451,16 +451,24 @@ int main(int argc, char ** argv) {
                 // violating wall >= max(ffn, metal) - tol as instrument-invalid
                 // (finite=2), never a perf claim.
                 dispatch_group_t g = dispatch_group_create();
+                static NSError * ffn_bg_err = nil; // debug: surface the background prediction's error
+                ffn_bg_err = nil;
                 t0 = now_ms();
                 dispatch_group_enter(g);
                 dispatch_async(q, ^{
                     NSError * berr = nil; // block-local: capturing &aerr by reference is const under ARC
                     [ffn predictionFromFeatures:fp error:&berr];
+                    ffn_bg_err = berr;
                     dispatch_group_leave(g);
                 });
-                metal_attention_sim_us(M);
+                double mc_t0 = now_ms();
+                double mc_us = metal_attention_sim_us(M);
+                double metal_call_us = (now_ms() - mc_t0) * 1000.0;
                 dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
                 double wall = now_ms() - t0;
+                if (getenv("GGML_COREML_ASYNC_DEBUG"))
+                    printf("DBG %lld mc_us=%.0f wall=%.0f err=%s\n", M, metal_call_us, wall,
+                           ffn_bg_err.localizedDescription.UTF8String ? ffn_bg_err.localizedDescription.UTF8String : "none");
                 double tol = (ffn_us > metal_us ? ffn_us : metal_us) * 0.2 + 100.0;
                 double floor_us = (ffn_us > metal_us ? ffn_us : metal_us) - tol;
                 int valid = (wall >= floor_us);
