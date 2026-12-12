@@ -205,7 +205,7 @@ int main(int argc, char ** argv) {
                 IOSurfaceRef xs = IOSurfaceCreate((CFDictionaryRef) xprops);
                 IOSurfaceRef ws = IOSurfaceCreate((CFDictionaryRef) wprops);
                 IOSurfaceLock(xs, kIOSurfaceLockReadOnly, nullptr);
-                memcpy(IOSurfaceGetBaseAddress(xs), ad.data(), (size_t) M * K * sizeof(uint16_t));
+                memcpy(IOSurfaceGetBaseAddress(xs), ad, (size_t) M * K * sizeof(uint16_t));
                 IOSurfaceUnlock(xs, kIOSurfaceLockReadOnly, nullptr);
                 IOSurfaceLock(ws, kIOSurfaceLockReadOnly, nullptr);
                 memcpy(IOSurfaceGetBaseAddress(ws), wf16->data, (size_t) K * N * sizeof(uint16_t));
@@ -289,7 +289,7 @@ int main(int argc, char ** argv) {
                     ad[i] = ggml_fp32_to_fp16(((float)((s2 >> 16) & 0x7fff) / 16384.0f - 1.0f) * 0.2f);
                 }
                 struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){M, K});
-                memcpy(a->data, ad.data(), M * K * sizeof(uint16_t));
+                memcpy(a->data, ad, M * K * sizeof(uint16_t));
                 struct ggml_tensor * wf16 = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, N});
                 const block_q8_0 * qblocks = (const block_q8_0 *) wq->data;
                 uint16_t * wd16 = (uint16_t *) wf16->data;
@@ -309,7 +309,7 @@ int main(int argc, char ** argv) {
                 MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
                 [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
                     (void) size; (void) strides;
-                    memcpy(bytes, ad.data(), (size_t) M * K * sizeof(uint16_t));
+                    memcpy(bytes, ad, (size_t) M * K * sizeof(uint16_t));
                 }];
                 MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"x": [MLFeatureValue featureValueWithMultiArray:xa] } error:&err];
                 double t0 = now_ms();

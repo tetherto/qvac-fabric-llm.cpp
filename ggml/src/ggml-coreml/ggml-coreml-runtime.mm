@@ -168,7 +168,8 @@ bool rt_load_int8(long long K, long long N, long long m_max) {
         which.standardOutput = [NSPipe pipe];
         [which launch];
         [which waitUntilExit];
-        NSString * cc = ((NSPipe *) which.standardOutput).fileHandleForReading.readDataToEndOfFile;
+        NSData * ccData = ((NSPipe *) which.standardOutput).fileHandleForReading.readDataToEndOfFile;
+        NSString * cc = [[NSString alloc] initWithData:ccData encoding:NSUTF8StringEncoding];
         cc = [cc stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSTask * task = [[NSTask alloc] init];
         task.launchPath = cc;
