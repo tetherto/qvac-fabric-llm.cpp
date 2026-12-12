@@ -125,7 +125,7 @@ int main(int argc, char ** argv) {
                 if (dev) {
                     ggml_backend_t bmet = ggml_backend_dev_init(dev, nullptr);
                     if (bmet) {
-                        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, ggml_backend_dev_get_default_buffer_type(dev));
+                        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, ggml_backend_get_default_buffer_type(bmet));
                         if (buf) {
                             ggml_backend_synchronize(bmet);
                             double tm0 = now_ms();
