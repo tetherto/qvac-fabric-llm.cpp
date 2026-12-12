@@ -6,6 +6,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <numeric>
 #include <cassert>
 #include <cmath>
 #include <iterator>
@@ -429,6 +430,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+    uint32_t n_pool_seq_max = 0; // the most pools one token can see: its sequence's, with that sequence's tree pools
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
     uint32_t n_pool_g    = 64; // the graphs' pool count: n_pool_ub padded, further for decode-size ubatches (kpool_pad)
@@ -680,6 +682,9 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
+        // never a dense step (qwen4exp), whose graph lacks the indexer: the reserve sizes the buffers for the larger graph,
+        // and the fused-op probes look for the indexer nodes in it
+        st.n_pool_seq_max = UINT32_MAX;
         // the largest graph pool count: a decode-size ubatch pads its count up to this (kpool_pad)
         st.n_pool_g    = kpool_pad_base(st.n_pool_ub);
         st.n_new   = st.n_pool_real;
@@ -816,6 +821,10 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
     return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_n_kpool_seq_max() const {
+    return kpool_cur().n_pool_seq_max;
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)
@@ -992,6 +1001,15 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     st.n_pool_ub += (uint32_t) st.tree_pools.size();
 
+    // a token sees the pools of its own sequence only, the tree's among them
+    st.n_pool_seq_max = 0;
+    for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+        const llama_seq_id s = ubatch.seq_id_unq[i];
+        const uint32_t n_tree = (uint32_t) std::count_if(st.tree_pools.begin(), st.tree_pools.end(),
+                [s](const kpool_state::tree_pool & tp) { return tp.seq == s; });
+        st.n_pool_seq_max = std::max(st.n_pool_seq_max, (uint32_t) lay.seqs[s].pools.size() + n_tree);
+    }
+
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
     // a tree ends at most a pool per token, after the pools its accepted predecessor re-pools
@@ -1021,7 +1039,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, uint32_t n_kv_graph) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, uint32_t n_kv_graph, ggml_tensor * dense_top_k) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -1245,6 +1263,17 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
+    // the dense picks: every visible pool, then n_pool, which no pool index reaches
+    int32_t * dtop  = nullptr;
+    uint32_t  n_dtop = 0;
+    if (dense_top_k != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(dense_top_k->buffer));
+        GGML_ASSERT(dense_top_k->type == GGML_TYPE_I32 && dense_top_k->ne[1] == (int64_t) n_tokens);
+        GGML_ASSERT(dense_top_k->nb[1] == dense_top_k->ne[0]*sizeof(int32_t));
+        dtop   = (int32_t *) dense_top_k->data;
+        n_dtop = (uint32_t) dense_top_k->ne[0];
+    }
+
     // a pool is visible when it belongs to the token's sequence and ends at or before it
     auto fill_mask = [&](auto * data) {
         using T = std::remove_pointer_t<decltype(data)>;
@@ -1264,12 +1293,25 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
             std::fill(row + p0, row + p0 + nv, keep);
 
+            int32_t * drow = dtop != nullptr ? dtop + (size_t) i*n_dtop : nullptr;
+            if (drow != nullptr) {
+                GGML_ASSERT(nv <= n_dtop && "a dense step's token sees more pools than the indexer picks");
+                std::iota(drow, drow + nv, (int32_t) p0);
+            }
+
             // a tree token also sees the tree pools that end on its path
             for (int32_t a = st.tree ? (int32_t) i : -1; a >= 0; a = ubatch->tree_parent[a]) {
                 if (st.tree_pool_of[a] >= 0) {
                     row[tree_ip[st.tree_pool_of[a]]] = keep;
+                    if (drow != nullptr) {
+                        GGML_ASSERT(nv < n_dtop && "a dense step's token sees more pools than the indexer picks");
+                        drow[nv] = (int32_t) tree_ip[st.tree_pool_of[a]];
+                    }
                     ++nv;
                 }
+            }
+            if (drow != nullptr) {
+                std::fill(drow + nv, drow + n_dtop, (int32_t) n_pool);
             }
 
             // Finite visible pools occupy the first min(nv, n_top) ranked slots.

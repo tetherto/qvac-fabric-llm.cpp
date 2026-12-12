@@ -4293,6 +4293,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(sched_gf ? sched_gf : sched.get()),
         /*.res         =*/ res,
+        /*.sched_per_shape =*/ sched_gf != nullptr && sched_gf == sched_cache_ub,
     };
 }
 

@@ -209,13 +209,17 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool_seq_max() const; // The most pools one token of the ubatch can see, UINT32_MAX when reserving.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     // n_kv_graph: the n_kv of the graph's cell lists, whose sentinel marks the padded and absent cells (0: get_n_kv())
+    // dense_top_k (I32 [n_top, n_tokens], can be null): each token's visible pools, then n_pool for the empty slots, the
+    // picks of a step whose tokens see at most n_top pools each (get_n_kpool_seq_max), which the indexer would all pick
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, uint32_t n_kv_graph = 0) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, uint32_t n_kv_graph = 0,
+                         ggml_tensor * dense_top_k = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
