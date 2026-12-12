@@ -14,6 +14,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-backend.h"
 #include "ggml-quants.h"
 
 #include <algorithm>
@@ -117,6 +118,33 @@ int main(int argc, char ** argv) {
             double cpu_us = (now_ms() - t0) * 1000.0 / REPS;
             memcpy(ref->data, mm->data, sizeof(float) * M * N);
 
+            // Metal timing: the same graph on the ggml Metal device
+            double metal_us = -1.0;
+            {
+                ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                if (dev) {
+                    ggml_backend_t bmet = ggml_backend_dev_init(dev, nullptr);
+                    if (bmet) {
+                        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, ggml_backend_dev_get_default_buffer_type(dev));
+                        if (buf) {
+                            ggml_backend_synchronize(bmet);
+                            double tm0 = now_ms();
+                            ggml_backend_graph_compute(bmet, g);
+                            ggml_backend_synchronize(bmet);
+                            for (int r = 0; r < REPS; r++) {
+                                tm0 = now_ms();
+                                ggml_backend_graph_compute(bmet, g);
+                                ggml_backend_synchronize(bmet);
+                                metal_us += (now_ms() - tm0) * 1000.0;
+                            }
+                            metal_us = metal_us / REPS;
+                            ggml_backend_buffer_free(buf);
+                        }
+                        ggml_backend_free(bmet);
+                    }
+                }
+            }
+
             // ANE prediction (a compiled model per M; the disk cache absorbs
             // everything but the first pass)
             if (!ggml_coreml_rt::rt_load(K, N, M)) {
@@ -166,7 +194,7 @@ int main(int argc, char ** argv) {
             double kl = kl_rows(ane.data(), (const float *) ref->data, M, N);
             int pass = kl <= 4e-4;
             if (!pass) failures++;
-            printf("%lld,%.6f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, pass ? "PASS" : "FAIL");
+            printf("%lld,%.6f,%.1f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, metal_us, pass ? "PASS" : "FAIL");
             ggml_free(gctx);
         }
         return failures ? 5 : 0;
