@@ -66,7 +66,7 @@ static NSString * write_package(NSString * dir, NSString * mil, long long K, lon
 
 static long long pick_template_m(long long m_max) {
     long long t = 8;
-    while (t < m_max && t < 1024) t *= 2;
+    while (t < m_max && t < 2048) t *= 2;
     return t;
 }
 
