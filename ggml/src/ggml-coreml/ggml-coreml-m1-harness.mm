@@ -198,10 +198,12 @@ int main(int argc, char ** argv) {
             if (xa == nil || wa == nil) {
                 xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
                 wa = [[MLMultiArray alloc] initWithShape:@[@(K), @(N)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
-                [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size) {
+                [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
+                    (void) size; (void) strides;
                     memcpy(bytes, ad, (size_t) M * K * sizeof(uint16_t));
                 }];
-                [wa getMutableBytesWithHandler:^(void * bytes, NSInteger size) {
+                [wa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
+                    (void) size; (void) strides;
                     memcpy(bytes, wf16->data, (size_t) K * N * sizeof(uint16_t));
                 }];
             }
