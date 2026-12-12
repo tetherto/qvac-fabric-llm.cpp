@@ -80,8 +80,18 @@ static NSString * compile_program(long long K, long long N, long long m_max) {
     [fm createDirectoryAtPath:pkg_root withIntermediateDirectories:YES attributes:nil error:nil];
     NSString * pkg = [pkg_root stringByAppendingFormat:@"/int8matmul_K%lld_N%lld_Mmax%lld.mlpackage", K, N, m_max];
     write_package(pkg, mil_text(K, N, m_max), K, N);
+    NSTask * which = [[NSTask alloc] init];
+    which.launchPath = @"/usr/bin/xcrun";
+    which.arguments = @[@"-f", @"coremlcompiler"];
+    which.standardOutput = [NSPipe pipe];
+    [which launch];
+    [which waitUntilExit];
+    NSData * wout = ((NSPipe *) which.standardOutput).fileHandleForReading.readDataToEndOfFile;
+    NSString * cc = [[[NSString alloc] initWithData:wout encoding:NSUTF8StringEncoding]
+                     stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (which.terminationStatus != 0 || cc.length == 0) cc = @"/usr/bin/coremlcompiler";
     NSTask * t = [[NSTask alloc] init];
-    t.launchPath = @"/usr/bin/coremlcompiler";
+    t.launchPath = cc;
     t.arguments = @[@"compile", pkg, [pkg_root stringByAppendingPathComponent:@"out"]];
     [t launch];
     [t waitUntilExit];
