@@ -6,6 +6,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#ifdef SMALL_K
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 #ifdef MUL_MAT_ID
 #define EXPERT_COUNT 8
@@ -93,6 +96,14 @@ layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
+#ifdef MUL_MAT_ID
+// the scale of this workgroup's expert slot: per slot, and per token too when the flag is set
+uint slot_scale_index(const uint per_token_flag) {
+    const uint expert_i0 = gl_GlobalInvocationID.y;
+    return (p.fusion_flags & per_token_flag) != 0 ? expert_i0 + p.expert_i1 * p.nei0 : expert_i0;
+}
+#endif
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -109,12 +120,10 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                     temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse0[slot_scale_index(MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN)]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse1[slot_scale_index(MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN)]);
                 }
                 if (expert_skip) {
                     temp[j][n] = FLOAT_TYPE(0);
@@ -167,12 +176,10 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse0[slot_scale_index(MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN)]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse1[slot_scale_index(MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN)]);
                 }
                 if (expert_skip) {
                     temp[j][n] = FLOAT_TYPE(0);
@@ -215,12 +222,10 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[slot_scale_index(MAT_VEC_FUSION_FLAGS_SCALE0_PER_TOKEN)]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse1[slot_scale_index(MAT_VEC_FUSION_FLAGS_SCALE1_PER_TOKEN)]);
                 }
                 if (expert_skip) {
                     tmpsh[j][n][0] = FLOAT_TYPE(0);

@@ -4383,14 +4383,7 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
-    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
-    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-    cb(s_slot_rev, "s_slot_rev", -1);
-
-    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+    ggml_tensor * slot_order = build_conv_slot_order(K, Kw);
 
     // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
     // consecutive windows start one element apart, so they overlap
@@ -4406,6 +4399,21 @@ void llm_graph_context::build_conv_state_store(
             cell_offs);
 
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+}
+
+ggml_tensor * llm_graph_context::build_conv_slot_order(int64_t K, int64_t Kw) const {
+    if (conv_slot_order == nullptr) {
+        // the size K never depends on the ubatch, so the reserved graph covers every tail {Kw-1, ..., 0}; the first
+        // store's set_rows adds it to the graph, at the same place for every ubatch size
+        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+        cb(s_slot_rev, "s_slot_rev", -1);
+
+        conv_slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+    }
+    GGML_ASSERT(conv_slot_order->ne[0] == Kw && conv_slot_order->view_src->ne[0] == K);
+    return conv_slot_order;
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

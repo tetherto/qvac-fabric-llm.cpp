@@ -1,0 +1,201 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#if NORMALIZE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+#if HC_PRODUCER_Q8
+#define HC_SCRATCH_BINDING 8
+#include "hc_producer_pack.glsl"
+#define HC_CHUNKS 2 // HC down takes exactly 2048 channels/stream
+#else
+#define HC_CHUNKS 3
+#endif
+
+// One workgroup owns a token. Each lane gathers four adjacent channels of each expert
+// together and reuses their F32 sum across all four residual streams.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+    uint width4;       // hidden channels / 4
+    uint used;
+    uint has_router;
+    uint reuse_slots;  // allocator reused this token's packed row for an output
+    uint gamma_stride; // vec4s between streams (zero for broadcast)
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly buffer Slots    { uvec2 slots[]; }; // 4 binary16 values per uvec2
+layout(binding = 1, std430) readonly buffer Router   { float router[]; };
+layout(binding = 2, std430) readonly buffer SharedFF { vec4 shared_ff[]; };
+layout(binding = 3, std430) readonly buffer Residual { vec4 residual[]; };
+layout(binding = 4, std430) readonly buffer Post     { vec4 post[]; };
+layout(binding = 5, std430) writeonly buffer Hc      { vec4 hc[]; };
+#if NORMALIZE
+layout(binding = 6, std430) readonly buffer Gamma    { vec4 gamma[]; };
+#if NORM_F16
+layout(binding = 7, std430) writeonly buffer Norm    { f16vec4 norm[]; };
+#else
+layout(binding = 7, std430) writeonly buffer Norm    { vec4 norm[]; };
+#endif
+shared vec4 wave_sums[8]; // 256 lanes / wave32, one sum per stream
+#endif
+
+#if DEFER_POST || SHARED_GATE
+// Append only the physical inputs this variant uses, after the optional outputs.
+#if HC_PRODUCER_Q8
+#define EXTRA_BINDING 10
+#elif NORMALIZE
+#define EXTRA_BINDING 8
+#else
+#define EXTRA_BINDING 6
+#endif
+#if DEFER_POST
+layout(binding = EXTRA_BINDING,     std430) readonly buffer AttnBlock { vec4 attn_block[]; };
+layout(binding = EXTRA_BINDING + 1, std430) readonly buffer AttnPost  { vec4 attn_post[]; };
+
+// The attention producer (both hc_post_x and hc_producer) permits contraction;
+// unlike the MoE update, it does not force fma. Keep that scalar expression.
+float replay_post(float block, float weight, float base) {
+    float x = block * weight;
+    x += base;
+    return x;
+}
+#endif
+#if SHARED_GATE
+layout(binding = EXTRA_BINDING + 2 * DEFER_POST, std430) readonly buffer SharedLogit { float shared_logit[]; };
+#endif
+#endif
+
+vec4 sum_experts(uint first, uint col, uint count) {
+    precise vec4 sum = vec4(0.0);
+    [[unroll]] for (uint k = 0; k < count; ++k) {
+        const uvec2 halves = slots[(first + k) * p.width4 + col];
+        const vec4 value = vec4(unpackHalf2x16(halves.x), unpackHalf2x16(halves.y));
+        const float w = p.has_router != 0 ? router[first + k] : 1.0;
+        sum = fma(value, vec4(w), sum);
+    }
+    return sum;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint first = t * p.used;
+    const vec4 post_w = post[t];
+#if DEFER_POST
+    const vec4 attn_w = attn_post[t];
+#endif
+#if SHARED_GATE
+    // Same sigmoid as multi_add.comp (MOE_GATE_ADD).
+    const float gate = 1.0f / (1.0f + exp(-shared_logit[t]));
+#endif
+    // As in the routed down, the graph owns the buffer but only its packed prefix is used.
+    // Keep the block output in registers; in particular do not round the weighted sum to half.
+    vec4 block_out[HC_CHUNKS];
+    [[unroll]] for (uint c = 0; c < HC_CHUNKS; ++c) {
+        const uint col = 256 * c + lane;
+        if (col < p.width4) {
+            const vec4 sum = p.used == 8 ? sum_experts(first, col, 8) : sum_experts(first, col, p.used);
+#if SHARED_GATE
+            // The standalone MUL rounds to F32 before ADD reads its output.
+            precise vec4 product = gate * shared_ff[t * p.width4 + col];
+            block_out[c] = sum + product;
+#else
+            block_out[c] = sum + shared_ff[t * p.width4 + col]; // already gated by the graph
+#endif
+        }
+    }
+    if (p.reuse_slots != 0) {
+        // All packed reads for this token must finish before any lane overwrites them.
+        memoryBarrierBuffer();
+        barrier();
+    }
+
+#if NORMALIZE
+    vec4 values[HC_CHUNKS][4];
+    precise vec4 ss = vec4(0.0);
+#endif
+    [[unroll]] for (uint c = 0; c < HC_CHUNKS; ++c) {
+        const uint col = 256 * c + lane;
+        if (col < p.width4) {
+#if DEFER_POST
+            const vec4 attn = attn_block[t * p.width4 + col];
+#endif
+            [[unroll]] for (uint s = 0; s < 4; ++s) {
+                const uint idx = (t * 4 + s) * p.width4 + col;
+#if DEFER_POST
+                const vec4 r = residual[idx];
+                const vec4 prior = vec4(replay_post(attn.x, attn_w[s], r.x), replay_post(attn.y, attn_w[s], r.y),
+                                        replay_post(attn.z, attn_w[s], r.z), replay_post(attn.w, attn_w[s], r.w));
+                const vec4 x = fma(block_out[c], vec4(post_w[s]), prior);
+#else
+                const vec4 x = fma(block_out[c], vec4(post_w[s]), residual[idx]);
+#endif
+                hc[idx] = x; // the next HC and any other residual readers need this F32 output
+#if NORMALIZE
+                values[c][s] = x;
+                // Keep the routed combine's per-lane F32 rounding boundaries.
+                if (s == 3) {
+                    ss[s] = fma(x.w, x.w, ss[s]);
+                    ss[s] = fma(x.y, x.y, ss[s]);
+                    ss[s] = fma(x.z, x.z, ss[s]);
+                    ss[s] = fma(x.x, x.x, ss[s]);
+                } else {
+                    if (s == 0 && c == 0) {
+                        ss[s] = x.y * x.y;
+                        ss[s] = fma(x.x, x.x, ss[s]);
+                    } else {
+                        ss[s] = fma(x.x, x.x, ss[s]);
+                        ss[s] = fma(x.y, x.y, ss[s]);
+                    }
+                    ss[s] = fma(x.z, x.z, ss[s]);
+                    ss[s] = fma(x.w, x.w, ss[s]);
+                }
+#endif
+            }
+        }
+    }
+#if NORMALIZE
+    // Four independent RMS norms across hidden channels, not one norm across streams.
+    [[unroll]] for (uint offset = 16; offset != 0; offset >>= 1) {
+        ss += subgroupShuffleXor(ss, offset);
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        wave_sums[gl_SubgroupID] = ss;
+    }
+    barrier();
+    precise vec4 total = vec4(0.0);
+    [[unroll]] for (uint wave = 0; wave < 8; ++wave) {
+        total += wave_sums[wave];
+    }
+    const vec4 scale = inversesqrt(total / float(4 * p.width4) + p.eps);
+    [[unroll]] for (uint c = 0; c < HC_CHUNKS; ++c) {
+        const uint col = 256 * c + lane;
+#if HC_PRODUCER_Q8
+        // Each 256-lane pass owns one HC GEMM inject part. Keep this part's
+        // stream FMAs in registers; no global norm read or half staging.
+        vec4 dots = vec4(0.0);
+        [[unroll]] for (uint s = 0; s < 4; ++s) {
+            const vec4 a = (scale[s] * values[c][s]) * gamma[s * p.gamma_stride + col];
+#if NORM_Q8
+            // The Q8 tiles written below are the only normalized output.
+#elif NORM_F16
+            norm[(t * 4 + s) * p.width4 + col] = f16vec4(a);
+#else
+            norm[(t * 4 + s) * p.width4 + col] = a;
+#endif
+            hc_producer_add(a, t, s, col, dots);
+        }
+        hc_producer_finish(t, c, lane / 32u, dots);
+#else
+        if (col < p.width4) {
+            [[unroll]] for (uint s = 0; s < 4; ++s) {
+                norm[(t * 4 + s) * p.width4 + col] = (scale[s] * values[c][s]) * gamma[s * p.gamma_stride + col];
+            }
+        }
+#endif
+    }
+#endif
+}

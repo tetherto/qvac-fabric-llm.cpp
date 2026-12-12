@@ -42,6 +42,15 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Plan the graph slots of one-sequence ubatches of 1..n_tokens tokens that output every token (speculative verify
+// widths) now, after any reserve that a context setting left pending, and again after each later reserve.
+// n_tokens is capped at the number of graph slots. The output buffer keeps room for n_tokens outputs from now on.
+// Returns the number of planned slots.
+LLAMA_API int32_t llama_graph_slots_warm(struct llama_context * ctx, int32_t n_tokens);
+
+// The number of graph slots planned for a ubatch shape so far.
+LLAMA_API int32_t llama_graph_slots_planned(const struct llama_context * ctx);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 
@@ -159,6 +168,9 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+
+// Pack whole, equal-width sequence blocks per ubatch. Each row has one owner; each block must fit n_ubatch.
+LLAMA_API void llama_batch_ext_set_seq_blocks(struct llama_batch_ext * batch);
 
 //
 // model/context data extraction

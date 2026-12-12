@@ -1,0 +1,120 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#if USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#define HC_PRODUCER_Q8 1
+#if DEFER_POST
+#define HC_SCRATCH_BINDING 5
+#elif HC_POST
+#define HC_SCRATCH_BINDING 6
+#else
+#define HC_SCRATCH_BINDING 3
+#endif
+#include "hc_producer_pack.glsl"
+
+layout(local_size_x = 512) in;
+layout(push_constant) uniform Params {
+    float eps;
+    uint gamma_stride; // floats between streams (zero for broadcast)
+} p;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+#if NORM_F16
+layout(std430, binding = 2) writeonly buffer Norm { f16vec4 norm[]; };
+#else
+layout(std430, binding = 2) writeonly buffer Norm { vec4 norm[]; };
+#endif
+#if HC_POST
+layout(std430, binding = 3) readonly buffer Block { float block_out[]; };
+layout(std430, binding = 4) readonly buffer Post { vec4 post[]; };
+#if !DEFER_POST
+layout(std430, binding = 5) writeonly buffer Hc { float hc[]; };
+#endif
+#endif
+
+#if USE_SUBGROUP_ADD
+shared float sumsh[16]; // 512 lanes / native wave32 or wave64
+#else
+shared float sumsh[512];
+#endif
+shared float norm_row[2048];
+
+// Same lane, column and reduction order as rms_norm(4, true) at BLOCK_SIZE=512.
+float rms_scale(float sum, uint tid) {
+#if USE_SUBGROUP_ADD
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) { sumsh[gl_SubgroupID] = sum; }
+    barrier();
+    // 8 or 16 full native waves, so baseline RMS uses its second subgroupAdd.
+    sum = 0.0;
+    for (uint w = gl_SubgroupInvocationID; w < gl_NumSubgroups; w += gl_SubgroupSize) {
+        sum += sumsh[w];
+    }
+    sum = subgroupAdd(sum);
+#else
+    sumsh[tid] = sum;
+    barrier();
+    [[unroll]] for (uint offset = 256u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            sum += sumsh[tid + offset];
+            sumsh[tid] = sum;
+        }
+        barrier();
+    }
+    sum = sumsh[0];
+#endif
+    return inversesqrt(sum / 2048.0 + p.eps);
+}
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col4 = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#if HC_POST
+    const vec4 post_w = post[tok];
+    float block[4];
+    [[unroll]] for (uint i = 0; i < 4; ++i) { block[i] = block_out[tok * 2048u + i * 512u + tid]; }
+#endif
+    vec4 dots = vec4(0.0);
+    for (uint s = 0; s < 4; ++s) {
+        const uint base = (tok * 4u + s) * 2048u;
+        float xc[4], wc[4];
+        float sum = 0.0;
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint col = i * 512u + tid;
+#if HC_POST
+            // Match hc_post_x: allow the same multiply/add contraction.
+            float xi = block[i] * post_w[s];
+            xi += x[base + col];
+#if !DEFER_POST
+            hc[base + col] = xi;
+#endif
+#else
+            const float xi = x[base + col];
+#endif
+            xc[i] = xi;
+            wc[i] = gamma[s * p.gamma_stride + col];
+            sum += xi * xi;
+        }
+        const float scale = rms_scale(sum, tid);
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            norm_row[i * 512u + tid] = (scale * xc[i]) * wc[i];
+        }
+        barrier();
+        // RMS owns four strided scalars; the HC GEMM needs four consecutive scalars.
+        // The next stream's RMS reduction barriers precede its norm_row writes.
+        const uint j = col4 * 4u;
+        const vec4 a = vec4(norm_row[j], norm_row[j + 1u], norm_row[j + 2u], norm_row[j + 3u]);
+#if NORM_Q8
+        // The Q8 tiles written below are the only normalized output.
+#elif NORM_F16
+        norm[base / 4u + col4] = f16vec4(a);
+#else
+        norm[base / 4u + col4] = a;
+#endif
+        hc_producer_add(a, tok, s, col4, dots);
+    }
+    hc_producer_finish(tok, col4 / 256u, (col4 / 32u) % 8u, dots);
+}

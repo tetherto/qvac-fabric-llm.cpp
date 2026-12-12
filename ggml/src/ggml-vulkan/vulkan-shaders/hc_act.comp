@@ -1,0 +1,92 @@
+#version 450
+
+#ifdef Q8_FOLD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "types.glsl"
+#endif
+
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer Src { float src[]; };
+layout(binding = 1, std430) writeonly buffer Low { float low[]; };
+layout(binding = 2, std430) writeonly buffer Inject { float inject[]; };
+#ifdef Q8_FOLD
+layout(binding = 3, std430) writeonly buffer Q { block_q8_1_x4 data_q[]; };
+#endif
+layout(push_constant) uniform Params {
+    uint count, width, low_width;
+    uint src_offset, low_offset, inject_offset;
+    float scale_in, bias_in, scale_out, bias_out;
+#ifdef Q8_FOLD
+    uint perturb;
+#endif
+} p;
+
+#ifndef Q8_FOLD
+
+void main() {
+    // Same grid as ggml_vk_elementwise_dispatch (512 x 512 panels).
+    uint i = gl_GlobalInvocationID.z * 262144u + gl_GlobalInvocationID.y * 512u + gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    uint token = i / p.width;
+    uint row = i - token * p.width;
+    float x = src[p.src_offset + i] * p.scale_in + p.bias_in;
+    float denominator = 1.0f + exp(-x);
+    if (row < p.low_width) {
+        low[p.low_offset + token * p.low_width + row] = x / denominator;
+    } else {
+        float sigmoid = 1.0f / denominator;
+        inject[p.inject_offset + token * (p.width - p.low_width) + (row - p.low_width)] = sigmoid * p.scale_out + p.bias_out;
+    }
+}
+
+#else
+
+// Same arithmetic as quantize_q8_1.comp (QBLOCK_X4, USE_SUBGROUPS): lane l holds element l mod 32 of its q8_1 block,
+// so l mod 4 is also the element's position inside its packed int.
+void quantize_store(uint e, float v) {
+    const uint lane = gl_LocalInvocationID.x;
+    const float amax = subgroupClusteredMax(abs(v), 32);
+    const float d = amax / 127.0;
+    const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
+    const float scaled = v * d_inv;
+    const float q = p.perturb != 0u ? floor(scaled) : round(scaled);
+    const float sum = subgroupClusteredAdd(q, 32);
+    const uint word = subgroupClusteredOr((uint(int(q)) & 0xFFu) << (8u * (lane & 3u)), 4);
+
+    const uint ib = e / 32;
+    const uint outer = ib / 4, inner = ib % 4;
+    if ((lane & 3u) == 0u) {
+        data_q[outer].qs[inner * 8 + (e % 32) / 4] = int(word);
+    }
+    if ((lane & 31u) == 0u) {
+        data_q[outer].ds[inner] = f16vec2(vec2(d, sum * d));
+    }
+}
+
+// One workgroup per token; low_width is a multiple of 128 (host checked), so every lane reaches every
+// subgroup operation.
+void main() {
+    const uint token = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint row = tid; row < p.low_width; row += 128u) {
+        const uint i = token * p.width + row;
+        float x = src[p.src_offset + i] * p.scale_in + p.bias_in;
+        float denominator = 1.0f + exp(-x);
+        const float activated = x / denominator;
+        low[p.low_offset + token * p.low_width + row] = activated;
+        quantize_store(token * p.low_width + row, activated);
+    }
+    const uint tail = p.width - p.low_width;
+    if (tid < tail) {
+        const uint i = token * p.width + p.low_width + tid;
+        float x = src[p.src_offset + i] * p.scale_in + p.bias_in;
+        float denominator = 1.0f + exp(-x);
+        float sigmoid = 1.0f / denominator;
+        inject[p.inject_offset + token * tail + tid] = sigmoid * p.scale_out + p.bias_out;
+    }
+}
+
+#endif

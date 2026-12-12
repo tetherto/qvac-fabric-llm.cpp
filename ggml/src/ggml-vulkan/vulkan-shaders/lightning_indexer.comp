@@ -33,6 +33,10 @@ layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
 layout(binding = 2) readonly buffer WBuf { float weights[]; };
 layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
 layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+#ifdef ROWS
+// the K row of each scored position: k rows are read through this list instead of in order
+layout(binding = 5) readonly buffer RowsBuf { uint k_rows[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint n_kv;
@@ -78,7 +82,11 @@ void main() {
 
         vec4 v = vec4(0.0);
         if (ik0 + r < n_kv) {
+#ifdef ROWS
+            const uint k_offset = k_rows[ik0 + r] * k_nb2;
+#else
             const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+#endif
             const uint e = k_offset / k_elem_bytes + c4 * 4;
 
             if (FaTypeK == GGML_TYPE_F16) {

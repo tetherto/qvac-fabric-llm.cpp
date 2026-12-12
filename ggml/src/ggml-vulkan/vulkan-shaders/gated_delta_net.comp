@@ -1,7 +1,11 @@
 #version 450
 #include "gated_delta_net_base.glsl"
 
+#if GDN_GATED_NORM
+layout(local_size_x_id = 4, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(push_constant) uniform Parameters {
     uint H;
@@ -15,17 +19,57 @@ layout(push_constant) uniform Parameters {
     float scale;
     uint K;
     uint state_slot_stride;
+#if GDN_GATED_NORM
+    uint z1, z2, z3;
+    uint z_off, gamma_off, dst_off;
+    float eps;
+#endif
 };
 
 layout(binding = 6) buffer DstBuf { FLOAT_TYPE data_dst[]; };
 // the state snapshots: the dst tail, or the recurrent cache when the cache CPY is fused
 layout(binding = 7) buffer StateOutBuf { FLOAT_TYPE data_state_out[]; };
 
+#if GDN_GATED_NORM
+layout(binding = 8) readonly buffer ZBuf { float data_z[]; };
+layout(binding = 9) readonly buffer GammaBuf { float data_gamma[]; };
+
+// Exchange one row per subgroup so all subgroups can normalize a full tile in parallel.
+const uint TILE_ROWS = S_V / COLS_PER_WG;
+shared float tile[TILE_ROWS * S_V];
+
+void store_gated_row(uint head, uint seq, uint token) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_SubgroupID * S_V;
+    const uint z_base = z_off + seq * z3 + token * z2 + head * z1;
+    const uint out_base = dst_off + ((seq * n_tokens + token) * H + head) * S_V;
+
+    float x[S_V / SUBGROUP_SIZE];
+    float sum = 0.0f;
+    [[unroll]] for (uint i = 0; i < S_V / SUBGROUP_SIZE; ++i) {
+        x[i] = tile[row + lane + i * SUBGROUP_SIZE];
+        sum += x[i] * x[i];
+    }
+    sum = subgroupAdd(sum);
+    const float inv_rms = inversesqrt(sum / float(S_V) + eps);
+    [[unroll]] for (uint i = 0; i < S_V / SUBGROUP_SIZE; ++i) {
+        const uint col = lane + i * SUBGROUP_SIZE;
+        const float y = inv_rms * x[i] * data_gamma[gamma_off + col];
+        const float gate = 1.0f / (1.0f + exp(-data_z[z_base + col]));
+        data_dst[out_base + col] = y * gate;
+    }
+}
+#endif
+
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
+#if GDN_GATED_NORM
+    const uint col = gl_SubgroupID * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+#else
     const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+#endif
 
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
@@ -44,7 +88,9 @@ void main() {
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
+#if !GDN_GATED_NORM
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
+#endif
 
     for (uint t = 0; t < n_tokens; t++) {
         const uint q_off = iq3 * sq3 + t * sq2 + iq1 * sq1;
@@ -92,11 +138,27 @@ void main() {
         }
         FLOAT_TYPE attn_col = reduce_partial(attn_partial);
 
+#if GDN_GATED_NORM
+        const uint tile_row = t % TILE_ROWS;
+        if (lane == 0) {
+            tile[tile_row * S_V + col] = attn_col * scale;
+        }
+        if (tile_row + 1 == TILE_ROWS || t + 1 == n_tokens) {
+            barrier();
+            if (gl_SubgroupID <= tile_row) {
+                store_gated_row(head_id, seq_id, t - tile_row + gl_SubgroupID);
+            }
+            if (t + 1 < n_tokens) {
+                barrier();
+            }
+        }
+#else
         if (lane == 0) {
             data_dst[attn_off + col] = attn_col * scale;
         }
 
         attn_off += S_V * H;
+#endif
 
         if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);

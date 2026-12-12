@@ -35,7 +35,11 @@ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {uint data_a[];};
 layout (binding = 1) writeonly buffer D {uint data_d[];};
+#ifdef DST_F16
+layout (binding = 2) writeonly buffer DST {float16_t data_dst[];};
+#else
 layout (binding = 2) writeonly buffer DST {float data_dst[];};
+#endif
 
 shared uint vals[EXPERTS_PER_CHUNK];
 shared uint offsets[EXPERTS_PER_CHUNK];
@@ -81,7 +85,11 @@ void zero_skipped_rows() {
         for (uint r = 0; r < n_skipped; ++r) {
             const uint d_off = offsets[r];
             for (uint i = tid; i < p.ne0_dst; i += BLOCK_SIZE) {
+#ifdef DST_F16
+                data_dst[d_off + i] = float16_t(0.0f);
+#else
                 data_dst[d_off + i] = 0.0f;
+#endif
             }
         }
         barrier();

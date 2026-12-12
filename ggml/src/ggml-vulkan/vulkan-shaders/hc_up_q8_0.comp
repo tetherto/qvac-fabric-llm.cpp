@@ -1,0 +1,213 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W32 { uint words[]; };
+layout(std430, binding = 0) readonly buffer W16 { uint16_t halves[]; };
+layout(std430, binding = 1) readonly buffer B { uvec4 low_half8[]; };
+layout(std430, binding = 2) writeonly buffer D { float dst[]; };
+layout(std430, binding = 2) writeonly buffer D4 { vec4 dst4[]; };
+#if NORM_Q8
+layout(std430, binding = 3) readonly buffer Xq { uint tile_words[]; };
+#elif NORM_F16
+layout(std430, binding = 3) readonly buffer X4 { f16vec4 hx4[]; };
+#else
+layout(std430, binding = 3) readonly buffer X { float hx[]; };
+layout(std430, binding = 3) readonly buffer X4 { vec4 hx4[]; };
+#endif
+
+layout(push_constant) uniform parameter {
+    uint N, a_offset; // a_offset in bytes; hx/hd offsets and strides in scalar elements
+    uint hx_offset, hx_stride, hd_offset, hd_stride;
+    float hc_scale;
+} p;
+
+const uint H = 2048, K = 256, BM = 256, BN = 128, BK = 32, F = 16;
+const uint WM = 4, WN = 2, MF = BM / (WM * F), NF = BN / (WN * F);
+#define W_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseA>
+#define B_FRAG coopmat<float16_t, gl_ScopeSubgroup, F, F, gl_MatrixUseB>
+#define ACC    coopmat<float, gl_ScopeSubgroup, F, F, gl_MatrixUseAccumulator>
+ACC acc[MF][NF];
+
+// One K32 slab (24 KiB), reused for the gate transpose after the last WMMA.
+const uint CHUNKS = BK / 8;
+shared uvec4 slab[(BM + BN) * CHUNKS];
+uint slot(uint row, uint chunk) { return row * CHUNKS + (chunk ^ ((row >> 1) & 3u)); }
+
+struct WeightBlock { uint word[9]; bool high_scale; };
+WeightBlock fetch_weight(uint addr) {
+    // Eight naturally aligned dwords and one halfword, all inside this 34-byte block.
+    WeightBlock w;
+    w.high_scale = (addr & 2u) != 0;
+    [[unroll]] for (uint i = 0; i < 8; ++i) { w.word[i] = words[((addr + 2) >> 2) + i]; }
+    w.word[8] = uint(halves[(addr >> 1) + (w.high_scale ? 0 : 16)]);
+    return w;
+}
+
+uvec2 decode4(uint codes, float16_t d) {
+    // Insert q + 128 in the low mantissa of 1024h, subtract 1152h: no rounding of the signed code.
+    uint u = codes ^ 0x80808080u;
+    uint lo = 0x64006400u | (u & 255u) | ((u & 0xff00u) << 8);
+    uint hi = 0x64006400u | ((u >> 16) & 255u) | ((u >> 8) & 0xff0000u);
+    f16vec4 q = f16vec4(unpackFloat2x16(lo), unpackFloat2x16(hi)) - float16_t(1152.0);
+    f16vec4 v = fma(q, f16vec4(d), f16vec4(0));
+    return uvec2(packFloat2x16(v.xy), packFloat2x16(v.zw));
+}
+
+uvec2 dequant(const WeightBlock w, uint i, float16_t d) {
+    uint codes = w.high_scale ? w.word[i] : ((w.word[i] >> 16) | (w.word[i + 1] << 16));
+    return decode4(codes, d);
+}
+
+void stage_weight(const WeightBlock w, uint row) {
+    float16_t d = unpackFloat2x16(w.high_scale ? w.word[8] : w.word[0]).x;
+    [[unroll]] for (uint c = 0; c < CHUNKS; ++c) {
+        slab[slot(row, c)] = uvec4(dequant(w, 2 * c, d), dequant(w, 2 * c + 1, d));
+    }
+}
+
+void fetch_low(uint i, bool live, out uvec4 chunks[2]) {
+    [[unroll]] for (uint c = 0; c < 2; ++c) {
+        chunks[c] = live ? low_half8[i / 8 + c] : uvec4(0);
+    }
+}
+
+// GFX11 wave32 WMMA: lane % 16 selects the row of W (column of B); each
+// lane carries a complete K16 in both input matrices, replicated in the other half-wave.
+f16mat4 load_k16(uint row, uint kf) {
+    f16mat4 v;
+    [[unroll]] for (uint c = 0; c < 2; ++c) {
+        uvec4 h = slab[slot(row, 2 * kf + c)];
+        v[2 * c]     = f16vec4(unpackFloat2x16(h.x), unpackFloat2x16(h.y));
+        v[2 * c + 1] = f16vec4(unpackFloat2x16(h.z), unpackFloat2x16(h.w));
+    }
+    return v;
+}
+
+void project(uint m0, uint n0, uint tid, uint wr, uint wt) {
+    // Interleave the four gate streams only in LDS; keep the GGUF row order in memory.
+    uint r = m0 + tid, weight_row = (r % 4) * H + r / 4;
+    uint addr = p.a_offset + weight_row * (K / BK) * 34;
+    uint token = tid / 2, first_chunk = (tid % 2) * 2;
+    uint bi = (n0 + token) * K + first_chunk * 8;
+    bool live = n0 + token < p.N;
+    uint lane16 = gl_SubgroupInvocationID % F;
+    WeightBlock w_next = fetch_weight(addr);
+    uvec4 b_next[2];
+    fetch_low(bi, live, b_next);
+    for (uint s = 0; s < K / BK; ++s) {
+        stage_weight(w_next, tid);
+        [[unroll]] for (uint c = 0; c < 2; ++c) { slab[slot(BM + token, first_chunk + c)] = b_next[c]; }
+        barrier();
+        if (s + 1 < K / BK) {
+            addr += 34;
+            bi += BK;
+            w_next = fetch_weight(addr);
+            fetch_low(bi, live, b_next);
+        }
+        // Q8_0 takes one ordered FP32 chain: low K16, then high K16 of each block.
+        [[unroll]] for (uint kf = 0; kf < BK / F; ++kf) {
+            W_FRAG w[MF];
+            [[unroll]] for (uint i = 0; i < MF; ++i) {
+                f16mat4 v = load_k16((wr * MF + i) * F + lane16, kf);
+                [[unroll]] for (uint k = 0; k < F; ++k) { w[i][k] = v[k / 4][k % 4]; }
+            }
+            [[unroll]] for (uint j = 0; j < NF; ++j) {
+                f16mat4 v = load_k16(BM + (wt * NF + j) * F + lane16, kf);
+                B_FRAG b;
+                [[unroll]] for (uint k = 0; k < F; ++k) { b[k] = v[k / 4][k % 4]; }
+                [[unroll]] for (uint i = 0; i < MF; ++i) { acc[i][j] = coopMatMulAdd(w[i], b, acc[i][j]); }
+            }
+        }
+        barrier();
+    }
+}
+
+#if NORM_Q8
+// The producer's Q8 tiles (hc_down_layout.glsl): 16 tokens x K32 per 144 words, two K16 planes of
+// packed int8 words, then sixteen F32 scales. Four consecutive channels are one word.
+vec4 residual4_q8(uint token, uint k) {
+    const uint tile = ((token / 16u) * (8192u / 32u) + k / 32u) * 144u;
+    const uint in_block = k % 32u;
+    const int word = int(tile_words[tile + (in_block / 16u) * 64u + (token % 16u) * 4u + (in_block % 16u) / 4u]);
+    const float d = uintBitsToFloat(tile_words[tile + 128u + token % 16u]);
+    return vec4(bitfieldExtract(word, 0, 8), bitfieldExtract(word, 8, 8),
+                bitfieldExtract(word, 16, 8), bitfieldExtract(word, 24, 8)) * d;
+}
+
+#else
+vec4 residual4(uint i) {
+#if NORM_F16
+    // The private norm binding and each stream start on a four-element boundary.
+    return vec4(hx4[i / 4]);
+#else
+    vec4 v;
+    if ((i & 3u) == 0) { v = hx4[i / 4]; }
+    else                { v = vec4(hx[i], hx[i + 1], hx[i + 2], hx[i + 3]); }
+    // A register f32 -> f16 -> f32 round trip, which RADV's compiler folds away; only the
+    // NORM_F16 binding guarantees F16 values. Sigmoid, stream FMAs and scale run in F32.
+    return vec4(f16vec4(v));
+#endif
+}
+#endif
+
+void epilogue(uint m0, uint n0, uint tid, uint wr, uint wt) {
+    const uint hidden4 = BM / (4 * 4), stride = hidden4 + 1, plane = F * stride; // uvec4 units
+    uint lane = gl_SubgroupInvocationID, token = tid / hidden4, h4 = tid % hidden4;
+    uint h = m0 / 4 + h4 * 4;
+    [[unroll]] for (uint j = 0; j < NF; ++j) {
+        [[unroll]] for (uint g = 0; g < WN; ++g) {
+            uint first = n0 + (g * NF + j) * F;
+            if (first >= p.N) { continue; } // uniform over the entire workgroup
+            if (wt == g) {
+                // In acc[i][j][e], the lane carries row 2*e + lane/16 and
+                // token lane%16. Every other e is the next channel of the same stream.
+                [[unroll]] for (uint i = 0; i < MF; ++i) {
+                    uint base = lane % F * stride + wr * MF + i;
+                    [[unroll]] for (uint a = 0; a < 2; ++a) {
+                        uint stream = 2 * a + lane / F;
+                        vec4 gate = vec4(acc[i][j][a], acc[i][j][a + 2], acc[i][j][a + 4], acc[i][j][a + 6]);
+                        slab[stream * plane + base] = floatBitsToUint(gate);
+                    }
+                }
+            }
+            barrier();
+            uint t = first + token;
+            if (t < p.N) {
+                vec4 value = vec4(0);
+                [[unroll]] for (uint stream = 0; stream < 4; ++stream) {
+                    vec4 gate = uintBitsToFloat(slab[stream * plane + token * stride + h4]);
+#if NORM_Q8
+                    vec4 x = residual4_q8(p.hx_offset + t, stream * H + h);
+#else
+                    vec4 x = residual4(p.hx_offset + t * p.hx_stride + stream * H + h);
+#endif
+                    value = fma(x, 1.0 / (1.0 + exp(-gate)), value);
+                }
+                value *= p.hc_scale;
+                uint di = p.hd_offset + t * p.hd_stride + h;
+                if ((di & 3u) == 0) { dst4[di / 4] = value; }
+                else { [[unroll]] for (uint c = 0; c < 4; ++c) { dst[di + c] = value[c]; } }
+            }
+            barrier();
+        }
+    }
+}
+
+void main() {
+    // X runs through all 32 row tiles of one 128-token tile before Y advances.
+    uint m0 = gl_WorkGroupID.x * BM, n0 = gl_WorkGroupID.y * BN;
+    uint wr = gl_SubgroupID / WN, wt = gl_SubgroupID % WN;
+    uint tid = gl_SubgroupID * 32 + gl_SubgroupInvocationID;
+    [[unroll]] for (uint i = 0; i < MF; ++i) {
+        [[unroll]] for (uint j = 0; j < NF; ++j) { acc[i][j] = ACC(0.0); }
+    }
+    project(m0, n0, tid, wr, wt);
+    epilogue(m0, n0, tid, wr, wt);
+}

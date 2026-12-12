@@ -1,0 +1,65 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "hc_down_layout.glsl"
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X4 { vec4 data_x4[]; };
+layout(std430, binding = 0) readonly buffer X1 { float data_x1[]; };
+layout(std430, binding = 1) writeonly buffer Q { uint words[]; };
+layout(std430, binding = 2) readonly buffer WeightHalves { uint16_t weights16[]; };
+layout(std430, binding = 3) writeonly buffer Partials { float partials[]; }; // [token][part][output]
+
+const uint STREAMS = 4u, HIDDEN = 2048u;
+shared float wave_sum[STREAMS][8];
+
+vec4 hc_input4(uint tok, uint k) {
+    const uint i = p.b_offset + tok * HC_K_BLOCKS * 32u + k;
+    if ((p.b_offset & 3u) == 0u) {
+        return data_x4[i / 4u];
+    }
+    return vec4(data_x1[i], data_x1[i + 1], data_x1[i + 2], data_x1[i + 3]);
+}
+
+#define HC_WEIGHT_HALF_OFFSET (p.a_offset / 2u)
+#include "hc_down_pack.glsl"
+
+void main() {
+    const uint part = gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID, tid = gl_SubgroupID * 32u + lane;
+    const uint k0 = (part * 256u + tid) * 4u;
+    precise float dot[STREAMS];
+    [[unroll]] for (uint o = 0; o < STREAMS; ++o) { dot[o] = 0.0; }
+    [[unroll]] for (uint s = 0; s < STREAMS; ++s) {
+        const uint k = s * HIDDEN + k0;
+        const vec4 a = hc_input4(tok, k);
+        // The same norm read feeds two distinct representations: full-F32
+        // absmax/codes for rank; half-rounded norms for the inject FMAs.
+        quantize4(a, tok, k / 32u, lane);
+        const vec4 v = vec4(unpackHalf2x16(packHalf2x16(a.xy)), unpackHalf2x16(packHalf2x16(a.zw)));
+        [[unroll]] for (uint o = 0; o < STREAMS; ++o) {
+            const vec4 w = inject_weight4(o, k);
+            dot[o] = s == 0 ? w.x * v.x : fma(w.x, v.x, dot[o]);
+            dot[o] = fma(w.y, v.y, dot[o]);
+            dot[o] = fma(w.z, v.z, dot[o]);
+            dot[o] = fma(w.w, v.w, dot[o]);
+        }
+    }
+    [[unroll]] for (uint o = 0; o < STREAMS; ++o) {
+        [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u) {
+            dot[o] += subgroupShuffle(dot[o], lane ^ mask);
+        }
+        if (lane == 0u) { wave_sum[o][gl_SubgroupID] = dot[o]; }
+    }
+    barrier();
+    if (tid < STREAMS) {
+        precise float sum = 0.0;
+        [[unroll]] for (uint w = 0; w < 8; ++w) { sum += wave_sum[tid][w]; }
+        partials[(tok * 2u + part) * STREAMS + tid] = sum;
+    }
+}

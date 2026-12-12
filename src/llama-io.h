@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct ggml_tensor;
 
@@ -12,7 +13,8 @@ public:
     virtual ~llama_io_write_i() = default;
 
     virtual void write(const void * src, size_t size) = 0;
-    virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
+    // offset is physical; size is serialized bytes. Nonzero packed_row excludes each row's trailing padding.
+    virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row = 0) = 0;
 
     // F32 tensor rows computed on the host; writers that only keep bytes treat them as write()
     virtual void write_f32(const float * src, size_t size) { write(src, size); }
@@ -21,6 +23,12 @@ public:
     virtual size_t n_bytes() = 0;
 
     void write_string(const std::string & str);
+
+protected:
+    void get_tensor_data(const ggml_tensor * tensor, void * dst, size_t offset, size_t size, size_t packed_row);
+
+private:
+    std::vector<uint8_t> row_buffer;
 };
 
 class llama_io_read_i {
@@ -42,7 +50,7 @@ public:
     // tensor convenience that upstream b9341 dropped. The base implements it on
     // top of read(); the host/device readers (added upstream after b9341)
     // override it to batch the backend copies, so it must stay virtual.
-    virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size);
+    virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size, size_t packed_row = 0);
 
     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
     virtual void discard() {}
@@ -51,4 +59,10 @@ public:
     virtual size_t n_bytes() = 0;
 
     void read_string(std::string & str);
+
+protected:
+    void set_tensor_data(ggml_tensor * tensor, const void * src, size_t offset, size_t size, size_t packed_row);
+
+private:
+    std::vector<uint8_t> row_buffer;
 };

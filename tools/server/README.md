@@ -155,7 +155,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-j, --json-schema SCHEMA` | JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
 | `-jf, --json-schema-file FILE` | File containing a JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
 | `-bs, --backend-sampling` | enable backend sampling (experimental) (default: disabled)<br/>(env: LLAMA_ARG_BACKEND_SAMPLING) |
-| `--backend-sampling-auto, --no-backend-sampling-auto` | sample greedy requests on the backend when this picks the same token as the CPU samplers (default: enabled) |
+| `--backend-sampling-auto, --no-backend-sampling-auto` | sample greedy requests on the backend when this picks the same token as the CPU samplers; graph slots stay unused while a backend sampler is attached to the context (default: enabled) |
 
 
 ### Server-specific params
@@ -271,6 +271,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
 | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
 | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, 5 with --spec-type draft-dflash, draft-dflash2 or draft-lilicorr)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
+| `--spec-ngram-rs-max N` | cap n-gram rollback slots per sequence when a model drafter is configured (default: 15, 0 = model budget only); n-gram-only decoding allocates no rollback slots<br/>(env: LLAMA_ARG_SPEC_NGRAM_RS_MAX) |
 | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding; greedy drafts only, a draft sampled with<br/>--spec-draft-sampling probabilistic is kept at any length (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
 | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
 | `--spec-synth-len L` | target mean synthetic acceptance length, including the target token (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_LEN) |
@@ -281,6 +282,10 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-long-cost R` | time of a step with more than --spec-draft-n-short drafts relative to one with --spec-draft-n-short drafts<br/>(default: 1.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_LONG_COST) |
 | `--spec-draft-vocab B:E[,B:E...]` | token id ranges [B, E) a DFlash2 drafter may propose; the target still verifies over the full vocabulary<br/>(default: full vocabulary)<br/>(env: LLAMA_ARG_SPEC_DRAFT_VOCAB) |
 | `--spec-draft-n-auto, --no-spec-draft-n-auto` | pick the draft length (up to --spec-draft-n-max) per step from measured step times and acceptance, so that slots draft less when many generate at once (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO) |
+| `--spec-draft-n-auto-confidence, --no-spec-draft-n-auto-confidence` | with `--spec-draft-n-auto`, price greedy DFlash2 verification widths after drafting on a single slot (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_AUTO_CONFIDENCE) |
+| `--spec-draft-widths LIST` | allowed DFlash2 rate-policy widths, ascending and unique (default: empty, all widths from 1 to n-max)<br/>(env: LLAMA_ARG_SPEC_DRAFT_WIDTHS) |
+| `--spec-draft-width-prior {reference,flat}` | initial acceptance prior for the rate policy (default: reference)<br/>(env: LLAMA_ARG_SPEC_DRAFT_WIDTH_PRIOR) |
+| `--spec-draft-block-full` | decode the full configured DFlash2 block even when the draft length is capped (default: disabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BLOCK_FULL) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
 | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
@@ -608,7 +613,7 @@ These words will not be included in the completion, so make sure to add them to 
 
 `id_slot`: Assign the completion task to an specific slot. If is -1 the task will be assigned to a Idle slot.  Default: `-1`
 
-`cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: `true`
+`cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. When `false`, a model that keeps context checkpoints (recurrent, hybrid or SWA) makes none for the request and processes its prompt in whole batches. Default: `true`
 
 `return_tokens`: Return the raw generated token ids in the `tokens` field. Otherwise `tokens` remains empty. Default: `false`
 

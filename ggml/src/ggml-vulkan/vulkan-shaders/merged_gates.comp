@@ -1,0 +1,24 @@
+#version 450
+
+// Each packed row is [beta | alpha]; emit both dense results at the same (head, row).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer BA { float ba[]; };
+layout(binding = 1) readonly buffer DT { float dt[]; };
+layout(binding = 2) readonly buffer A  { float a[]; };
+layout(binding = 3) writeonly buffer B { float beta[]; };
+layout(binding = 4) writeonly buffer G { float gate[]; };
+layout(push_constant) uniform PushConstants { uint heads, ba_off, dt_off, a_off, b_off, g_off; };
+
+void main() {
+    const uint h = gl_GlobalInvocationID.x;
+    if (h >= heads) {
+        return;
+    }
+    const uint row = gl_GlobalInvocationID.y * heads;
+    const uint src = ba_off + 2 * row + h;
+    // The ADD rounds to F32 before unary.comp's op_softplus and its UNARY_MUL_FUSION multiply.
+    precise float x = ba[src + heads] + dt[dt_off + h];
+    const float sp = (x > 20.0f) ? x : log(1.0f + exp(x));
+    gate[g_off + row + h] = sp * a[a_off + h];
+    beta[b_off + row + h] = 1.0f / (1.0f + exp(-ba[src]));
+}

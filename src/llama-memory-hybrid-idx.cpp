@@ -4,10 +4,13 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-context.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -17,6 +20,8 @@
 //
 
 namespace {
+
+constexpr uint32_t kpool_alignment = 64;
 
 // Private rows (see kpool_layout_update): kv_size/kpool for each sequence but the
 // lowest, and only in a unified cache, since that's the only one that shares cells.
@@ -94,12 +99,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
+        const char * pad_env = std::getenv("LLAMA_IDX_ROW_PAD");
+        const bool pad_rows = model.arch == LLM_ARCH_QWEN4EXP && ggml_blck_size(type_k) == 1 &&
+                (!pad_env || std::strcmp(pad_env, "0") != 0);
+        const uint32_t k_pad = pad_rows ? llama_idx_row_pad(ggml_row_size(type_k, hparams_idx.n_embd_head_k_full),
+                hparams_idx.indexer_kpool, ggml_type_size(type_k)) : 0;
+
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified));
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified), k_pad);
     }()),
     n_kpool_priv(filter_idx == nullptr ? 0 : kpool_n_priv(model.hparams, kv_size, n_seq_max, unified)),
     n_kpool_spare(filter_idx == nullptr ? 0 : kv_size*kpool_n_stream_spare(model.hparams, kv_size, n_seq_max, unified)) {}
@@ -171,6 +182,13 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
     return std::make_unique<llama_memory_hybrid_idx_context>(this);
+}
+
+llama_memory_context_ptr llama_memory_hybrid_idx::init_full_select_all() {
+    if (!mem_idx || get_kpool() == 0 || get_kpool_budget() < kpool_alignment) {
+        return nullptr;
+    }
+    return std::make_unique<llama_memory_hybrid_idx_context>(this, true);
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
@@ -399,15 +417,39 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+    uint32_t pad_base    = kpool_alignment; // see kpool_pad_base
+    uint32_t pad_cap     = UINT32_MAX;      // the padded count of the full cache, the size graph reserve planned
+
+    uint32_t n_padded() const;
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
 };
 
 namespace {
 
+constexpr uint32_t KPOOL_PAD_BASE_SMALL_UBATCH   = 256;
+constexpr uint32_t KPOOL_SMALL_UBATCH_MAX_TOKENS = 16;
+
+bool kpool_pad_enabled() {
+    const char * env = getenv("LLAMA_KPOOL_PAD");
+    return llama_graph_slots_from_env() > 0 && (env == nullptr || atoi(env) != 0);
+}
+
+// Small ubatches of a graph-slot run pad coarser, so their graphs survive the pool count growing within a request.
+// A budget that is not a multiple of the base keeps the base-aligned pad: a coarser pad would move the point where the
+// padded count passes the budget, and with it the choice between selecting all pools and scoring them.
+uint32_t kpool_pad_base(uint32_t n_tokens, uint32_t budget) {
+    if (n_tokens <= KPOOL_SMALL_UBATCH_MAX_TOKENS && budget % KPOOL_PAD_BASE_SMALL_UBATCH == 0 && kpool_pad_enabled()) {
+        static const bool logged = (LLAMA_LOG_INFO("kpool small-ubatch pad base %u active\n", KPOOL_PAD_BASE_SMALL_UBATCH), true);
+        GGML_UNUSED(logged);
+        return KPOOL_PAD_BASE_SMALL_UBATCH;
+    }
+    return kpool_alignment;
+}
+
 // The last padded pool is always unused.
-uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+uint32_t kpool_pad(uint32_t n_pool, uint32_t base) {
+    return std::max(base, GGML_PAD(n_pool + 1, base));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -563,7 +605,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
-llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem) :
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool select_all) :
     llama_memory_hybrid_context(mem),
     mem(mem),
     // graph reservation walks a full context, and qwen4exp builds the sparse attention only when this is set
@@ -577,11 +619,17 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
         const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+        GGML_ASSERT(n_pool_max <= UINT32_MAX - kpool_alignment);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
+        if (select_all) {
+            const uint32_t padded_budget = mem->get_kpool_budget() / kpool_alignment * kpool_alignment;
+            GGML_ASSERT(padded_budget >= kpool_alignment);
+            // Cap only the scored pool dimension: edits can re-pool keys from other sequences.
+            st.n_pool_ub = std::min(st.n_pool_ub, padded_budget - 1);
+        }
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -672,10 +720,10 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
-    // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
-    const int64_t n_tok = k->ne[0] - n_embd;
-    GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(
+        ggml_context * ctx, ggml_tensor * k, int64_t n_embd, uint32_t row_slots) : ctx(ctx) {
+    const int64_t n_tok = (int64_t(row_slots) - 1) * n_embd;
+    GGML_ASSERT(n_tok > 0 && n_tok + n_embd <= k->ne[0]);
 
     const int64_t n_cells = k->ne[1]*k->ne[2];
 
@@ -701,7 +749,7 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd, mem->get_kpool_row());
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)
@@ -784,6 +832,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     }
     GGML_ASSERT(ip == st.is_new.size());
 
+    st.pad_base = kpool_pad_base(ubatch.n_tokens, mem->get_kpool_budget());
+
     // the indexer scores only the pools of the ubatch's sequences
     st.n_pool_ub = 0;
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
@@ -823,8 +873,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
+    st.pad_cap = kpool_pad(n_pool_max, kpool_alignment);
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
-    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, std::min(kpool_pad(st.n_pool_real, st.pad_base), st.pad_cap) - 1, n_pool_max})});
+}
+
+uint32_t llama_memory_hybrid_idx_context::kpool_state::n_padded() const {
+    // a pad past the full cache's would outgrow the reserved graph
+    return std::min(kpool_pad(n_pool_ub, pad_base), std::max(pad_cap, kpool_pad(n_pool_ub, kpool_alignment)));
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -834,11 +890,16 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    const auto & st = kpool_cur();
+    return st.n_padded();
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
+}
+
+bool llama_memory_hybrid_idx_context::can_skip_kpool_indexer() const {
+    return kpool_track() && get_n_kpool() <= mem->get_kpool_budget();
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
@@ -864,7 +925,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == st.n_padded());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);

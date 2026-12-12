@@ -8,6 +8,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#if RMS_NORM_HC_POST_Q8
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 
 layout (constant_id = 3) const int BLOCK_SIZE = 512;
 layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
@@ -46,6 +49,55 @@ layout (binding = 4) readonly buffer E {float data_e[];};
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
+#elif RMS_NORM_HC_POST_FUSION
+
+// the identity-comb hc post in front of the norm: x = block_out*post + residual (binding 0), also written to binding 5.
+// block_out [ncols, nchannels, nsamples], post [nrows, nchannels, nsamples] and x are contiguous.
+layout (binding = 3) readonly buffer C {float data_c[];};
+layout (binding = 4) readonly buffer E {float data_e[];};
+#if !DEFER_POST
+layout (binding = 5) writeonly buffer H {float data_h[];};
+#endif
+#if RMS_NORM_HC_POST_Q8
+// the normalized rows again as q8_1 x4 blocks, for the mat-vec that reads them
+layout (binding = 6) writeonly buffer Q {block_q8_1_x4 data_q[];};
+
+// Same arithmetic as quantize_q8_1.comp (QBLOCK_X4, USE_SUBGROUPS) on one element per lane. The host only picks this
+// pipeline when ncols is a multiple of BLOCK_SIZE, so a column index is lane (mod 32) within its 32-wide block.
+void quantize_store(uint e, float v) {
+    const uint lane = gl_LocalInvocationID.x;
+    const float amax = subgroupClusteredMax(abs(v), 32);
+    const float d = amax / 127.0;
+    const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
+    const float scaled = v * d_inv;
+    const float q = p.param3 != 0 ? floor(scaled) : round(scaled);
+    const float sum = subgroupClusteredAdd(q, 32);
+    const uint word = subgroupClusteredOr((uint(int(q)) & 0xFFu) << (8u * (lane & 3u)), 4);
+
+    const uint ib = e / 32;
+    const uint outer = ib / 4, inner = ib % 4;
+    if ((lane & 3u) == 0u) {
+        data_q[outer].qs[inner * 8 + (e % 32) / 4] = int(word);
+    }
+    if ((lane & 31u) == 0u) {
+        data_q[outer].ds[inner] = f16vec2(vec2(d, sum * d));
+    }
+}
+#endif
+
+// the mul-then-add of dsv4_hc_post.comp, so the driver contracts both the same way
+FLOAT_TYPE hc_post_x(uint a_idx, uint c_idx, FLOAT_TYPE post) {
+    FLOAT_TYPE x = FLOAT_TYPE(data_c[c_idx]) * post;
+    x += FLOAT_TYPE(data_a[a_idx]);
+    return x;
+}
+
+#endif
+
+#if RMS_NORM_HC_POST_FUSION
+#define LOAD_X(col) hc_post_x(a_offset + (col), c_offset + (col), post)
+#else
+#define LOAD_X(col) FLOAT_TYPE(data_a[a_offset + (col)])
 #endif
 
 layout (constant_id = 1) const bool do_multiply = false;
@@ -87,6 +139,11 @@ void rms_norm(uint num_iters, bool cached) {
 #else
             uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
 #endif
+#if RMS_NORM_HC_POST_FUSION
+            const uint32_t c_offset = (samp*nchannels + channel)*ncols;
+            const uint32_t h_offset = ((samp*nchannels + channel)*nrows + row)*ncols;
+            const FLOAT_TYPE post = FLOAT_TYPE(data_e[(samp*nchannels + channel)*nrows + row]);
+#endif
             FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
             FLOAT_TYPE xc[RMS_NORM_CACHED_ITERS];
             FLOAT_TYPE wc[RMS_NORM_CACHED_ITERS];
@@ -95,7 +152,10 @@ void rms_norm(uint num_iters, bool cached) {
             [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
                 FLOAT_TYPE xi = FLOAT_TYPE(0);
                 if (col < ncols) {
-                    xi = FLOAT_TYPE(data_a[a_offset + col]);
+                    xi = LOAD_X(col);
+#if RMS_NORM_HC_POST_FUSION && !DEFER_POST
+                    data_h[h_offset + col] = xi;
+#endif
                     if (cache_w) {
                         wc[idx] = FLOAT_TYPE(data_b[b_offset + col]);
                     }
@@ -148,7 +208,7 @@ void rms_norm(uint num_iters, bool cached) {
                         if (col >= ncols) {
                             continue;
                         }
-                        FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
+                        FLOAT_TYPE value = scale * LOAD_X(col) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
 #if RMS_NORM_ADD_FUSION
                         value += FLOAT_TYPE(data_c[d_offset + col]);
                         if (do_post_multiply) {
@@ -156,13 +216,16 @@ void rms_norm(uint num_iters, bool cached) {
                         }
 #endif
                         data_d[d_offset + col] = D_TYPE(value);
+#if RMS_NORM_HC_POST_Q8
+                        quantize_store(h_offset + col, float(value));
+#endif
                     }
                 } else {
                     [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
                         if (col >= ncols) {
                             continue;
                         }
-                        const FLOAT_TYPE xi = cached ? xc[idx] : FLOAT_TYPE(data_a[a_offset + col]);
+                        const FLOAT_TYPE xi = cached ? xc[idx] : LOAD_X(col);
                         const FLOAT_TYPE wi = cached ? wc[idx] : FLOAT_TYPE(data_b[b_offset + col]);
                         FLOAT_TYPE value = scale * xi * wi;
 #if RMS_NORM_ADD_FUSION
@@ -172,6 +235,9 @@ void rms_norm(uint num_iters, bool cached) {
                         }
 #endif
                         data_d[d_offset + col] = D_TYPE(value);
+#if RMS_NORM_HC_POST_Q8
+                        quantize_store(h_offset + col, float(value));
+#endif
                     }
                 }
             } else {
@@ -179,8 +245,11 @@ void rms_norm(uint num_iters, bool cached) {
                     if (col >= ncols) {
                         continue;
                     }
-                    const FLOAT_TYPE xi = cached ? xc[idx] : FLOAT_TYPE(data_a[a_offset + col]);
+                    const FLOAT_TYPE xi = cached ? xc[idx] : LOAD_X(col);
                     data_d[d_offset + col] = D_TYPE(scale * xi);
+#if RMS_NORM_HC_POST_Q8
+                    quantize_store(h_offset + col, float(scale * xi));
+#endif
                 }
             }
 #if RMS_NORM_ROPE_FUSION

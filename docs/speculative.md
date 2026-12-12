@@ -137,7 +137,7 @@ It decides from transitions past the drafts it keeps, so a sampled draft would n
 The expected accepted tokens come from the lattice's own transition probabilities, and `--spec-draft-long-cost R` is the time of a step with more than N drafts relative to a step with N drafts.
 The rule uses the same R for every path longer than N, including one that `--spec-draft-p-min` stops before `--spec-draft-n-max`, so set N where the verify cost jumps, for example 7 on Metal.
 Take R from two runs, one with `--spec-draft-n-max` at each value.
-Every step still decodes the full draft block, so compare the result with `--spec-draft-n-max N` alone.
+When the keep decision needs the full path it still decodes the full block. Otherwise a causal DFlash2 drafter can skip rows past the slot or model cap. Use `--spec-draft-block-full` to compare with full-block decoding at the same proposal width.
 
 See:
 
@@ -164,9 +164,38 @@ Reconvert older DFlash2 GGUFs for image or video inputs; the draft needs the tar
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+For a single greedy server slot, `--spec-draft-n-auto --spec-draft-n-auto-confidence` selects how
+many DFlash2 tokens to verify after seeing their probabilities. A preceding n-gram copy is not capped.
+`--spec-draft-widths 2,4,7` restricts model widths; use ascending unique integers up to
+`--spec-draft-n-max`, or the empty string for all positive widths. If none fits the remaining
+budget, no model token is verified. This rule replaces the greedy `p-min`, `n-min` and `n-short` cuts.
+`--spec-draft-width-prior reference|flat` initializes the acceptance estimates for each request.
+The rule uses fixed single-slot Strix Halo costs; sampled requests and multiple slots keep `n-auto`.
+Without the confidence flag, neither fixed widths nor `n-auto` change.
+
 See:
 
 - #27816, #30663
+
+#### Qwen4-35B-A3B
+
+Convert the original [RadixArk DFlash2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) using only the Qwen4 configuration and tokenizer from the target repository. Use a matching [Qwen4-35B-A3B GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) for inference.
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+    --local-dir qwen4-dflash2-hf
+hf download Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer_config.json \
+    tokenizer-compat/chat_template.jinja tokenizer-compat/merges.txt tokenizer-compat/tokenizer.json \
+    tokenizer-compat/tokenizer_config.json tokenizer-compat/vocab.json \
+    --local-dir qwen4-target-meta
+python convert_hf_to_gguf.py qwen4-dflash2-hf \
+    --target-model-dir qwen4-target-meta --outtype bf16 --outfile Qwen4-35B-A3B-DFlash2-BF16.gguf
+
+llama-server -m Qwen4-35B-A3B-Q6_K.gguf -md Qwen4-35B-A3B-DFlash2-BF16.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 5 -fa on --jinja
+```
+
+The converter also supports `--outtype q8_0` for this draft. The RadixArk checkpoint lists layers 19, 23, 27, 31 and 35. DFlash2 reads the mixed attention inputs of the following blocks (20, 24, 28, 32 and 36). Regular Qwen4 layer-input capture returns the mean of the residual streams.
 
 ### DSpark (`draft-dspark`)
 
@@ -336,6 +365,14 @@ If a draft model is combined with a draftless decoding the draftless decoding ha
 Use `--backend-sampling` to run supported target-model samplers on the model backend. Draft-model sampling uses the backend by default and can be controlled with `--spec-draft-backend-sampling` and `--no-spec-draft-backend-sampling`.
 
 Unsupported samplers and device layouts fall back to CPU sampling. Tensor split mode does not support backend sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
+
+### Graph Slots
+
+Speculative decoding verifies a different number of tokens from step to step, and each new shape rebuilds the compute graph.
+A context keeps up to `LLAMA_GRAPH_SLOTS` planned graphs (default 12, `0` turns them off), one per decode shape of up to 16 tokens per sequence, so a shape that comes back reuses its graph.
+
+Slots stay unused with pipeline parallelism, a `cb_eval` callback, the MoE cache, a sampler attached to the context, injected embeddings, or the DeepSeek V4 memory layout.
+When a context is freed it logs `graph_steps ... reused=N rebuilt=N slots_cfg=N planned=N`: graph steps that reused or rebuilt a graph, the configured slot count, and the slots planned.
 
 ### Synthetic Acceptance
 

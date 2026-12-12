@@ -142,6 +142,7 @@ struct llama_batch_ext {
     std::vector<token> tokens;
     std::vector<float> embd;
     std::vector<float> state;
+    bool whole_seq_blocks = false;
 
     llama_batch_ext(llama_context * ctx);
 
@@ -223,6 +224,9 @@ public:
 private:
     void clear();
 
+    // Pack complete blocks of one width. Multi-stream KV also requires consecutive sequence ids.
+    llama_ubatch split_blocks(uint32_t n_ubatch, bool sequential);
+
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
     // seq_lens: the token counts of the sequence sets of a ragged ubatch (else null)
@@ -272,6 +276,7 @@ private:
 
     // helper flag to quickly determine if there are any coupled sequences in the batch
     bool has_cpl = false;
+    bool whole_blocks = false;
 
     std::vector<pos_set_t> seq_pos; // seq_pos[s]: the set of positions in sequence s
     std::vector<seq_cpl_t> seq_cpl; // seq_cpl[s0][s1]: if sequence s0 is coupled to sequence s1

@@ -51,6 +51,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
     LLM_FUSED_OP_FLASH_ATTN_IDX_BIAS,
     LLM_FUSED_OP_LIGHTNING_INDEXER,
+    LLM_FUSED_OP_LIGHTNING_INDEXER_ROWS,
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
@@ -1192,6 +1193,9 @@ struct llm_graph_context {
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
+    // the rollback slot order of build_conv_state_store, built once per graph by the const builders
+    mutable ggml_tensor * conv_slot_order = nullptr;
+
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 
@@ -1564,6 +1568,9 @@ struct llm_graph_context {
             ggml_tensor * conv_x,
                 int64_t   n_cols,
                  size_t   offs) const;
+
+    // the slot order {Kw-1, ..., 0} of the rollback stores, a view of {K-1, ..., 0}; the first call adds it to the graph
+    ggml_tensor * build_conv_slot_order(int64_t K, int64_t Kw) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,

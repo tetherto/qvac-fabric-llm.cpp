@@ -1,0 +1,28 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer X       { float x[]; };
+layout(binding = 1) readonly buffer Weights { float w[]; };
+layout(binding = 2) buffer History          { float hist[]; };
+layout(binding = 3) writeonly buffer Output { float out_data[]; };
+layout(push_constant) uniform PushConstants { uint channels; uint x_seq_stride; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= channels) {
+        return;
+    }
+    const uint s = gl_WorkGroupID.y;
+    const uint row = s * channels + c;
+    const uint h = 3 * row;
+    const uint k = 4 * c;
+    // One invocation owns the entire history of (sequence, channel). Take its
+    // snapshot before shifting it; no other invocation reads these locations.
+    const vec4 v = vec4(hist[h], hist[h + 1], hist[h + 2], x[s * x_seq_stride + c]);
+    // Same four-tap dot and SiLU as ssm_conv.comp, with no reassociation.
+    float sum = dot(v, vec4(w[k], w[k + 1], w[k + 2], w[k + 3]));
+    out_data[row] = sum / (1.0f + exp(-sum));
+    hist[h]     = v.y;
+    hist[h + 1] = v.z;
+    hist[h + 2] = v.w;
+}

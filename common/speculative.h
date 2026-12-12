@@ -6,6 +6,7 @@
 #include <random>
 
 struct common_speculative;
+struct common_spec_draft_rate;
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -36,6 +37,20 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
+
+// maximum initialized model draft length, or -1 unless the chain also has a non-model drafter
+int32_t common_speculative_n_max_mixed_model(const common_speculative * spec);
+
+// whether the initialized chain includes a DFlash2 selector (not the DSpine lattice)
+bool common_speculative_has_dflash2(const common_speculative * spec);
+
+// Maximum draft that needs no checkpoint; a missing draft context imposes no limit.
+inline uint32_t common_speculative_rollback_limit(common_context_seq_rm_type rm, llama_context * ctx) {
+    if (rm == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+        return 0;
+    }
+    return rm == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? llama_n_rs_seq(ctx) : UINT32_MAX;
+}
 
 // draft-dflash, draft-dflash2 and draft-lilicorr draft n_max_dflash tokens unless n_max is explicit or the draft has a Markov
 // head (DSpark); call once the spec types and the draft model path are final
@@ -106,6 +121,9 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // borrowed for this call; clear probs before drafting, observe the returned prefix after verification
+    common_spec_draft_rate * rate_policy = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -120,8 +138,11 @@ void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id s
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
-// generate drafts for the sequences specified with `common_speculative_get_draft_params`
-void common_speculative_draft(common_speculative * spec);
+// generate drafts for the requested sequences; n_max_model caps only model drafters (0 skips them, -1 has no effect)
+void common_speculative_draft(common_speculative * spec, int32_t n_max_model = -1);
+
+// whether the most recent draft attempt for this sequence produced a nonempty model draft
+bool common_speculative_drafted_by_model(const common_speculative * spec, llama_seq_id seq_id);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

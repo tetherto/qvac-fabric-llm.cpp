@@ -1,9 +1,12 @@
 #pragma once
 
 #include "server-common.h"
+#include "spec-draft-rate.h"
+#include "speculative.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 // --spec-draft-n-auto
@@ -12,6 +15,7 @@
 // E[len(k)] / T(n_gen * (k + 1) rows), from measured step times and per-position acceptance
 // once the verify batch is compute bound, more slots means each slot should draft less
 struct server_spec_n_auto {
+    bool model_only = false;
     int32_t n_seq      = 0;
     int32_t n_max      = 0;
     int32_t k_min      = 1; // shortest non-empty draft (--spec-draft-n-min), shorter ones come back empty
@@ -40,6 +44,7 @@ struct server_spec_n_auto {
     static constexpr int64_t probe_every = 32;   // re-time a neighbor of the best k every this many steps
 
     void init(int32_t n_seq_, int32_t n_max_, int32_t n_min_) {
+        model_only = false;
         n_seq      = std::max(1, n_seq_);
         n_max      = std::max(0, n_max_);
         k_min      = std::max(1, n_min_);
@@ -52,6 +57,12 @@ struct server_spec_n_auto {
         n_hit        .assign(n_max, 0.0);
         n_reached_seq.assign((size_t) n_seq * n_max, 0.0);
         n_hit_seq    .assign((size_t) n_seq * n_max, 0.0);
+    }
+
+    void init(int32_t n_seq_, const common_speculative * spec, int32_t n_min_) {
+        const int32_t model_max = common_speculative_n_max_mixed_model(spec);
+        init(n_seq_, model_max >= 0 ? model_max : common_speculative_n_max(spec), n_min_);
+        model_only = model_max >= 0;
     }
 
     bool ready() const {
@@ -157,6 +168,11 @@ struct server_spec_n_auto {
         return k_best;
     }
 
+    // In a mixed step equal row totals can hide a copy in one slot and a short model draft in another.
+    bool planned_draft(const common_speculative * spec, llama_seq_id seq, int32_t k, int32_t n_draft, bool replay) const {
+        return !model_only || (!replay && n_draft == k && (k == 0 || common_speculative_drafted_by_model(spec, seq)));
+    }
+
     // rows: the rows of a step that ran exactly the picked k on every generating slot
     void observe_step(int32_t rows, double t) {
         if (rows < 1 || rows > n_rows_max) {
@@ -177,8 +193,8 @@ struct server_spec_n_auto {
         std::fill(n_hit_seq    .begin() + (size_t) seq * n_max, n_hit_seq    .begin() + (size_t) (seq + 1) * n_max, 0.0);
     }
 
-    void observe_verify(int32_t seq, int32_t n_draft, int32_t n_accepted) {
-        if (seq < 0 || seq >= n_seq) {
+    void observe_verify(int32_t seq, int32_t n_draft, int32_t n_accepted, const common_speculative * spec = nullptr) {
+        if (seq < 0 || seq >= n_seq || (model_only && !common_speculative_drafted_by_model(spec, seq))) {
             return;
         }
         double * reached = n_reached_seq.data() + (size_t) seq * n_max;
@@ -190,5 +206,29 @@ struct server_spec_n_auto {
             reached[i]   = p_decay_seq * reached[i]   + 1.0;
             hit[i]       = p_decay_seq * hit[i]       + a;
         }
+    }
+};
+
+struct server_spec_width {
+    server_spec_n_auto history;
+    std::optional<common_spec_draft_rate> rate;
+
+    void begin_request(const common_params_speculative_draft & draft, const common_params_sampling & sampling, bool eligible) {
+        rate.reset();
+        if (!draft.n_auto_confidence || !eligible || sampling.temp > 0 || sampling.dynatemp_range > 0 || sampling.mirostat != 0) {
+            return;
+        }
+        const auto has = [&](common_sampler_type type) {
+            return std::find(sampling.samplers.begin(), sampling.samplers.end(), type) != sampling.samplers.end();
+        };
+        if (has(COMMON_SAMPLER_TYPE_TEMPERATURE) && !has(COMMON_SAMPLER_TYPE_ADAPTIVE_P) &&
+                !(sampling.xtc_probability > 0 && sampling.xtc_threshold <= 0.5f && has(COMMON_SAMPLER_TYPE_XTC))) {
+            rate.emplace(draft.width_prior_flat);
+        }
+    }
+
+    // A rate-controlled proposal is priced after the lattice walk; history must not cap it beforehand.
+    server_spec_n_auto * before_draft(bool n_auto) {
+        return n_auto && !rate ? &history : nullptr;
     }
 };

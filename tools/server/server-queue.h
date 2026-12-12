@@ -28,17 +28,18 @@ private:
     // note: kept as a member so that cleanup_pending_task() can also reach them
     std::deque<server_task> queue_tasks_unhandled;
 
-    std::mutex mutex_tasks;
+    mutable std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
 
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
         std::thread             thread;
-        std::condition_variable cv;        // the worker sleeps on this until a yield starts
+        std::condition_variable cv;        // the worker sleeps on this until a yield has tasks to process
         std::exception_ptr      exception; // exception thrown while processing tasks, if any
         bool stop     = false;
-        bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
+        bool busy     = false; // the worker is processing tasks, set and cleared by the worker
         bool yielding = false; // work() is still running on the start_loop() thread
+        size_t wakeups = 0;
     };
     worker_t worker;
 
@@ -114,6 +115,12 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // times the worker woke up to process tasks during a yield
+    size_t worker_wakeups() const {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return worker.wakeups;
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
@@ -151,6 +158,7 @@ private:
 
     // for worker_t
     void worker_loop();
+    void wake_worker(); // caller must hold mutex_tasks
     void worker_stop();
 };
 

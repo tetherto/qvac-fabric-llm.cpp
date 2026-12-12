@@ -48,6 +48,11 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// graph slots of a context when LLAMA_GRAPH_SLOTS is not set
+inline constexpr uint32_t LLAMA_GRAPH_SLOTS_DEFAULT = 12;
+
+uint32_t llama_graph_slots_from_env();
+
 struct llama_compute_state {
     ggml_backend_sched_t sched = nullptr;
     uint64_t generation = 0;
@@ -135,7 +140,7 @@ struct llama_context {
     bool set_coreml_model(const char * directory, int32_t max_inflight);
     bool set_coreml_ffn(const llama_coreml_ffn_params * params, char * error, size_t error_size);
     void set_embeddings_nextn(bool value, bool masked);
-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
     void set_embeddings_layer_inp_dev(bool value);
     void set_embeddings_layer_inp_pos_min(llama_seq_id seq_id, llama_pos pos_min);
 
@@ -309,6 +314,7 @@ private:
 
 public:
     uint32_t graph_max_nodes() const;
+    uint32_t n_tokens_reserve() const;
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -324,11 +330,68 @@ public:
     // plan the compute buffers for the worst-case graph of ragged (or equal-split) ubatches
     bool sched_plan_ragged(bool ragged);
 
+    // plan the graph slots of one-sequence ubatches of 1..n_tokens tokens that output every token (speculative verify
+    // widths), n_tokens capped at the number of graph slots; the output buffer keeps room for n_tokens outputs from now
+    // on. returns the number of planned slots
+    int32_t graph_slots_warm(uint32_t n_tokens);
+
+    // the number of slots planned for a ubatch shape
+    int32_t graph_slots_planned() const;
+
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
     bool set_sampler_active(llama_seq_id seq_id, bool active);
 
 private:
     llm_graph_result * get_gf_res_prev();
+
+    bool qsa_select_all(const llama_memory_context_i * mctx) const;
+    bool sched_plan_qsa(bool select_all);
+
+    // injection ubatches (embeddings without token ids in a context paired through ctx_other, e.g. a draft taking the
+    // target's features) run on their own scheduler, so they and the other graphs each keep their plan and graph
+    enum class injection_outputs { none, some, all };
+
+    // the topology of an injection graph apart from its row count
+    struct injection_kind {
+        llm_graph_type    gtype       = LLM_GRAPH_TYPE_DEFAULT;
+        bool              with_memory = false;
+        bool              equal_seqs  = false;
+        bool              ragged      = false;
+        bool              embd        = false;
+        bool              embd_row    = false;
+        bool              embd_state  = false;
+        uint32_t          n_seqs      = 0; // 0 for an unequal split, which has one set per token
+        uint32_t          n_seqs_unq  = 0;
+        injection_outputs outputs     = injection_outputs::none;
+
+        bool operator==(const injection_kind & other) const;
+    };
+
+    // restores the main scheduler when decode or encode returns
+    struct sched_main_guard {
+        llama_context & ctx;
+
+        explicit sched_main_guard(llama_context & ctx);
+        ~sched_main_guard();
+    };
+
+    bool is_injection(const llama_ubatch & ubatch) const;
+
+    injection_kind get_injection_kind(const llama_ubatch & ubatch, llm_graph_type gtype, bool with_memory) const;
+
+    // a ubatch of n_rows rows of the kind, for planning its worst case; embd holds its embeddings
+    llama_ubatch injection_ubatch_reserve(const injection_kind & kind, uint32_t n_rows, std::vector<float> & embd) const;
+
+    // put the injection or the main scheduler in front, with its graph results; the injection one is made on first use
+    void sched_select(bool injection);
+
+    // plan the injection scheduler for the worst case (n_ubatch rows) of the kind of ubatch, unless it is planned for it
+    bool sched_plan_injection(const llama_ubatch & ubatch, llm_graph_type gtype, bool with_memory);
+
+    // plan the main scheduler with the full memory for a paired context's graph that differs from the planned one
+    bool sched_plan_graph(const llama_ubatch & ubatch, llm_graph_type gtype, ggml_cgraph * gf);
+
+    void sched_drop_injection();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -354,6 +417,32 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+
+    ggml_backend_sched_ptr sched_create(const sched_params & params);
+
+    struct graph_slot_shape;
+
+    // graph slots: whether a ubatch uses one, the slot planned for a ubatch shape (-1: none), the slot for a new shape
+    // (a new or the least recently used one), adding a slot (-1 if its scheduler cannot share the main one's compute
+    // buffers), making a slot's scheduler (or the main one, -1) the active one, and dropping the slot graphs
+    bool    graph_slot_eligible(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx) const;
+    int32_t graph_slot_of(const graph_slot_shape & shape) const;
+    int32_t graph_slot_victim();
+    int32_t graph_slot_add();
+    void    graph_slot_activate(int32_t i);
+    void    graph_slots_clear();
+
+    // a slot is planned for its shape over the full memory, so later graphs of that shape fit without a new plan
+    bool    graph_slot_reserve(const llama_ubatch & ubatch, llm_graph_type gtype, bool select_all);
+    // the slots of one-sequence ubatches of 1..graph_slot_warm_tokens tokens with every output, planned before use
+    int32_t graph_slots_warm_all();
+    bool    graph_slot_warm(uint32_t n_tokens);
+    graph_slot_shape graph_slot_shape_of(const llama_ubatch & ubatch, llm_graph_type gtype, bool select_all) const;
+    // plans the slot of a shape unless one is planned already; the active slot changes
+    bool    graph_slot_plan_shape(const llama_ubatch & ubatch, llm_graph_type gtype, bool select_all);
+
+    // build the graph of a ubatch in res, for the active scheduler
+    ggml_cgraph * graph_build(llm_graph_result * res, const llm_graph_params & gparams);
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -457,6 +546,46 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // decoder graphs of small ubatches, one per shape, each kept allocated by a scheduler of its own in the main
+    // scheduler's compute buffers, so that steps alternating between shapes (speculative verify widths) reuse their
+    // graphs instead of rebuilding them. the shape names every property of a graph that its inputs do not check, so a
+    // slot never serves a graph of another variant
+    struct graph_slot_shape {
+        uint32_t n_tokens   = 0;
+        uint32_t n_seqs     = 0;
+        uint32_t n_seqs_unq = 0;
+        uint32_t n_outputs  = 0;
+        bool     embd       = false;
+        bool     embd_row   = false; // rows of ctx_other's layer input device buffer, a draft absorb
+        bool     ragged     = false;
+        bool     select_all = false; // the Qwen4 sparse attention scores no pools, see qsa_select_all
+        llm_graph_type gtype = LLM_GRAPH_TYPE_DEFAULT;
+
+        bool operator==(const graph_slot_shape & other) const {
+            return n_tokens == other.n_tokens && n_seqs == other.n_seqs && n_seqs_unq == other.n_seqs_unq &&
+                   n_outputs == other.n_outputs && embd == other.embd && embd_row == other.embd_row &&
+                   ragged == other.ragged && select_all == other.select_all && gtype == other.gtype;
+        }
+    };
+
+    struct graph_slot {
+        ggml_backend_sched_ptr sched;             // empty while this slot's scheduler is the active one in sched
+        llm_graph_result_ptr   res;
+        graph_slot_shape       shape;             // the ubatch shape the scheduler is planned for
+        bool                   planned   = false;
+        bool                   built     = false; // res is built and allocated in the slot's scheduler
+        uint64_t               last_used = 0;
+    };
+
+    std::vector<graph_slot> graph_slots;
+    ggml_backend_sched_ptr  sched_main;          // the main scheduler while a slot's scheduler is active
+    int32_t                 graph_slot_cur = -1; // the slot whose scheduler is in sched, -1 for the main one
+    uint64_t                graph_slot_tick = 0;
+    uint32_t                n_graph_slots = 0;
+    uint32_t                graph_slot_warm_tokens = 0;
+    int32_t                 n_outputs_warmed = 0; // outputs every later output buffer allocation keeps room for (graph_slots_warm)
+
     std::shared_ptr<llama_compute_state> compute_state = std::make_shared<llama_compute_state>();
     std::weak_ptr<llama_compute_state> ctx_compute;
     uint64_t compute_generation = 0;
@@ -465,6 +594,7 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool sched_qsa_select_all = false;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
@@ -496,6 +626,9 @@ private:
 
     // the compute buffers are planned for the worst-case graph of ragged ubatches (else of equal-split ones)
     bool sched_ragged = false;
+
+    // the node count of the graph that the main scheduler was last planned for
+    int32_t sched_plan_nodes = -1;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -532,6 +665,16 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // the scheduler that is not in front, with its graph results: the injection one, or the main one while
+    // injection ubatches are processed
+    ggml_backend_sched_ptr              sched_back;
+    std::array<llm_graph_result_ptr, 2> gf_res_back;
+    llm_graph_result *                  gf_res_back_active = nullptr;
+
+    bool           sched_inj_front   = false;
+    bool           sched_inj_planned = false;
+    injection_kind sched_inj_kind;
+
     // the model's Hadamard transforms plus the target's when tensors are borrowed through ctx_other
     std::unique_ptr<llama_hadamard> hdmd; // llama_hadamard is incomplete here
 
@@ -551,6 +694,9 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+
+    // reader side: this context recorded ctx_other's read event since its last synchronize
+    bool layer_inp_read_pending = false;
 
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
@@ -592,6 +738,10 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // graph steps over the context's lifetime, unlike n_reused not cleared by llama_perf_context_reset
+    int32_t n_graphs_reused  = 0;
+    int32_t n_graphs_rebuilt = 0;
 };
 
 // qvac: defined in llama-context.cpp but was missing a declaration after the rebase

@@ -7,6 +7,12 @@
 
 #define LLAMA_MAX_SEQ 256
 
+enum llama_layer_input : uint8_t {
+    LLAMA_LAYER_INPUT_NONE,
+    LLAMA_LAYER_INPUT_DEFAULT,
+    LLAMA_LAYER_INPUT_ATTN_MIX,
+};
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -43,12 +49,16 @@ struct llama_cparams {
     bool auto_fa;
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;
+    bool fused_lid_rows;     // score the k-pool in place through its row list (ggml_lightning_indexer_rows), small graphs only
+    bool auto_flidr;
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool qsa_skip_indexer;  // skip scoring when every QSA pool fits the budget
+    bool qsa_output_rows;   // a QSA last layer attends for the output rows only
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool fused_fa_idx_bias;  // relative-position bias as an indexed bias of flash attention (ggml_flash_attn_ext_add_indexed_bias)
@@ -65,7 +75,7 @@ struct llama_cparams {
     bool   prefetch_weights;
     bool   moe_cache_auto;
 
-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 

@@ -1,4 +1,5 @@
 #include "server-spec-n-auto.h"
+#include "speculative.h"
 
 #include <cmath>
 #include <cstdio>
@@ -198,11 +199,202 @@ static bool check_converges() {
     return true;
 }
 
-int main() {
+// Fixed full-width outcomes and row times. Golden bytes cover bootstrap, hysteresis and both probe directions.
+static bool check_default_width_stream() {
+    constexpr char expected[] =
+        "00776655443322666666666666666666"
+        "67777777777777777777777777777777"
+        "76777777777777777777777777777777";
+    constexpr int32_t matches[] = {7, 7, 0, 2, 7, 7, 7, 0};
+    common_params_speculative_draft draft;
+    draft.n_max = 7;
+    draft.n_auto = true;
+    common_params_sampling sampling;
+    sampling.temp = 0;
+    server_spec_width width;
+    width.begin_request(draft, sampling, true);
+    width.history.init(1, draft.n_max, 0);
+    const std::vector<int32_t> seqs = {0};
+    for (size_t i = 0; i < sizeof(expected) - 1; ++i) {
+        auto * history = width.before_draft(draft.n_auto);
+        int32_t k;
+        if (history) {
+            k = history->pick(seqs);
+            history->observe_step(k + 1, (k == 0 ? 20.0 : 23.0 + 2.0 * k) / 1000);
+            history->observe_verify(0, k, std::min(k, matches[i % 8]));
+        } else if (width.rate) {
+            width.rate->probs.assign(draft.n_max, 0.8f);
+            k = (int32_t) width.rate->choose(draft.widths);
+            width.rate->probs.resize(k);
+            width.rate->observe(std::min(k, matches[i % 8]));
+        } else {
+            k = draft.n_max;
+        }
+        if (k != expected[i] - '0') {
+            fprintf(stderr, "default width at step %zu: expected %c, got %d\n", i, expected[i], k);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool check_request_width_modes() {
+    common_params_speculative_draft draft;
+    common_params_sampling sampling;
+    sampling.temp = 0;
+    server_spec_width width;
+    width.begin_request(draft, sampling, true);
+    if (width.rate || width.before_draft(draft.n_auto)) {
+        return false; // fixed width
+    }
+    draft.n_auto = draft.n_auto_confidence = true;
+    width.begin_request(draft, sampling, true);
+    if (!width.rate || width.before_draft(draft.n_auto)) {
+        return false;
+    }
+    width.begin_request(draft, sampling, false);
+    if (width.rate || !width.before_draft(draft.n_auto)) {
+        return false;
+    }
+    sampling.temp = 1;
+    width.begin_request(draft, sampling, true);
+    return !width.rate && width.before_draft(draft.n_auto);
+}
+
+static void check_mixed(const char * path) {
+    constexpr int32_t model_max = 7, copy_max = 15, n_seq = 2;
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t cpu_only[] = { nullptr };
+    mp.devices = cpu_only;
+    mp.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_load_from_file(path, mp));
+    GGML_ASSERT(model);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = cp.n_ubatch = 64;
+    cp.n_threads = cp.n_threads_batch = 1;
+    cp.n_seq_max = n_seq;
+    llama_context_ptr target(llama_init_from_model(model.get(), cp));
+    llama_context_ptr draft(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(target && draft);
+    auto mem = llama_get_memory(draft.get());
+
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    params.ngram_simple.size_n = 2;
+    params.ngram_simple.size_m = copy_max;
+    params.draft.n_max = model_max;
+    params.draft.n_min = 1;
+    params.draft.p_min = 0;
+
+    // Both slots end in 8. The sampled 7 in slot 0 completes an earlier [8,7]; slot 1 samples 10 and misses.
+    constexpr llama_pos anchor = 24;
+    llama_tokens prompt(anchor, 9);
+    prompt[1] = prompt.back() = 8;
+    prompt[2] = 7;
+    llama_tokens proposals[n_seq];
+    common_speculative_ptr spec(common_speculative_init(params, n_seq));
+    GGML_ASSERT(spec);
+    auto propose = [&](int32_t k, int32_t limit0, int32_t limit1) {
+        for (llama_seq_id seq = 0; seq < n_seq; ++seq) {
+            GGML_ASSERT(llama_memory_seq_rm(mem, seq, anchor, -1));
+            proposals[seq].clear();
+            auto & dp = common_speculative_get_draft_params(spec.get(), seq);
+            dp.n_max = seq == 0 ? limit0 : limit1;
+            dp.drafting = dp.n_max > 0;
+            dp.id_last = seq == 0 ? 7 : 10;
+            dp.pos0 = anchor;
+            dp.prompt = &prompt;
+            dp.result = &proposals[seq];
+        }
+        common_speculative_draft(spec.get(), k);
+    };
+    server_spec_n_auto sa;
+    auto planned = [&](llama_seq_id seq, int32_t k, bool replay = false) {
+        return sa.planned_draft(spec.get(), seq, k, (int32_t) proposals[seq].size(), replay);
+    };
+
+    // A requested DFlash without a draft context is not an initialized model drafter.
+    sa.init(n_seq, spec.get(), 1);
+    GGML_ASSERT(sa.n_max == copy_max);
+    propose(-1, 3, 0);
+    GGML_ASSERT(proposals[0] == llama_tokens(3, 9) && planned(0, 3));
+    sa.observe_verify(0, 3, 3, spec.get());
+    GGML_ASSERT(sa.n_hit[2] == 1);
+
+    params.types.back() = COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+    params.draft.ctx_tgt = target.get();
+    params.draft.ctx_dft = draft.get();
+    spec.reset(common_speculative_init(params, n_seq));
+    GGML_ASSERT(spec);
+    sa.init(n_seq, spec.get(), 1);
+    GGML_ASSERT(sa.n_max == model_max && sa.allowed(model_max) && !sa.allowed(model_max + 1));
+
+    common_batch batch(target.get());
+    for (llama_seq_id seq = 0; seq < n_seq; ++seq) {
+        common_speculative_begin(spec.get(), seq, prompt);
+        for (llama_pos pos = 0; pos < anchor; ++pos) {
+            batch.add(prompt[pos], pos, seq, false);
+        }
+    }
+    GGML_ASSERT(common_speculative_process(spec.get(), batch));
+    const int32_t first = sa.pick({0, 1});
+    GGML_ASSERT(first == 0);
+    propose(first, copy_max, copy_max);
+    GGML_ASSERT(proposals[0] == llama_tokens(copy_max, 9) && proposals[1].empty());
+    GGML_ASSERT(llama_memory_seq_pos_max(mem, 1) == anchor - 1);
+    GGML_ASSERT(!planned(0, first) && planned(1, first));
+
+    // A miss while slot 1 generates alone supplies the one-row bootstrap measurement.
+    propose(0, 0, copy_max);
+    GGML_ASSERT(proposals[1].empty() && planned(1, 0));
+    time_rows(sa, 1, 0.01);
+    const int32_t positive = sa.pick({0});
+    GGML_ASSERT(positive > 0 && positive <= model_max);
+    propose(positive, copy_max, 0);
+    GGML_ASSERT(proposals[0] == llama_tokens(copy_max, 9));
+
+    // Both slots fill the planned rows, but only slot 1 ran the model for those rows.
+    constexpr int32_t k = 3;
+    propose(k, k, copy_max);
+    GGML_ASSERT(proposals[0] == llama_tokens(k, 9) && proposals[1].size() == k);
+    GGML_ASSERT(!common_speculative_drafted_by_model(spec.get(), 0) && common_speculative_drafted_by_model(spec.get(), 1));
+    GGML_ASSERT(llama_memory_seq_pos_max(mem, 0) == anchor - 1 && llama_memory_seq_pos_max(mem, 1) == anchor + k - 1);
+    GGML_ASSERT(!planned(0, k) && planned(1, k) && !planned(1, k, true));
+
+    sa.observe_verify(1, k, k - 1, spec.get());
+    GGML_ASSERT(sa.n_reached[k - 1] == 1 && sa.n_hit[0] == 1 &&
+                sa.n_reached_seq[model_max + k - 1] == 1 && sa.n_hit_seq[model_max] == 1);
+    const auto reached = sa.n_reached, hit = sa.n_hit, reached_seq = sa.n_reached_seq, hit_seq = sa.n_hit_seq;
+    sa.observe_verify(0, k, k, spec.get());
+    GGML_ASSERT(sa.n_reached == reached && sa.n_hit == hit && sa.n_reached_seq == reached_seq && sa.n_hit_seq == hit_seq);
+
+    // The long copy and short model still total exactly 2*(k+1) rows; neither slot ran the plan.
+    propose(k, k + 1, k - 1);
+    GGML_ASSERT(proposals[0] == llama_tokens(k + 1, 9) && proposals[1].size() == k - 1);
+    GGML_ASSERT(!planned(0, k) && !planned(1, k));
+    propose(k, 0, copy_max);
+    GGML_ASSERT(planned(1, k) && !planned(1, k - 1));
+    time_rows(sa, k + 1, 0.03);
+    GGML_ASSERT(sa.t_meas(k + 1) == 0.03 && sa.t_meas(1) == 0.01);
+    propose(0, 0, copy_max);
+    GGML_ASSERT(proposals[1].empty() && planned(1, 0) && llama_memory_seq_pos_max(mem, 1) == anchor - 1);
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 2) {
+        llama_backend_init();
+        check_mixed(argv[1]);
+        llama_backend_free();
+        return 0;
+    }
+    GGML_ASSERT(argc == 1);
     const struct {
         bool (*fn)();
         const char * name;
     } checks[] = {
+        { check_default_width_stream, "confidence flags unset: byte-identical n_auto width stream" },
+        { check_request_width_modes,  "fixed, rate and history request routing" },
         { check_first_pick,   "nothing measured: k = 0 first, first sample dropped" },
         { check_window_min,   "estimate is the minimum of the last samples" },
         { check_estimate,     "unmeasured rows take the nearest smaller measured time" },
