@@ -1776,7 +1776,7 @@ static int test_qsa_graph_slots(size_t seed, float stdev) {
     // the steps share graphs apart from the ones a shape change has to rebuild
     const uint32_t n_steps    = tokens.size() - n_prompt;
     const uint32_t n_rebuilds = n_steps - (uint32_t) (llama_perf_context(slots.get()).n_reused - reused_before);
-    constexpr uint32_t rebuilds_max = 2; // the first graph of each variant
+    constexpr uint32_t rebuilds_max = 3; // the first graph of each variant and the step that crosses a 256-cell pad boundary
     printf("QSA graph slots test: %u steps, %u rebuilds, worst nmse %g\n", n_steps, n_rebuilds, nmse_worst);
     GGML_ASSERT(n_rebuilds <= rebuilds_max);
 

@@ -92,7 +92,6 @@ llama_kv_cache::llama_kv_cache(
                  uint32_t   n_stream_k_extra,
                  uint32_t   k_pad) :
     model(model), hparams(hparams), v_trans(v_trans),
-    graph_slot_padding(llama_graph_slots_from_env() > 0),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -1440,14 +1439,7 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
-// With graph slots, small ubatches keep the same attention shape over more decode steps.
-static constexpr uint32_t N_KV_SMALL_UBATCH_MAX_TOKENS = 16;
-static constexpr uint32_t N_KV_PAD_BASE                = 256;
-static constexpr uint32_t N_KV_PAD_BASE_SMALL_UBATCH   = 1024;
-
-uint32_t llama_kv_cache::get_pad_base(size_t n_tokens) const {
-    return graph_slot_padding && n_tokens <= N_KV_SMALL_UBATCH_MAX_TOKENS ? N_KV_PAD_BASE_SMALL_UBATCH : N_KV_PAD_BASE;
-}
+static constexpr uint32_t N_KV_PAD_BASE = 256;
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
@@ -1462,7 +1454,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         // also pad to at least 1/16 of the used cells: when many sequences grow at once, the padded size (and the
         // graph) then changes every ~30 ubatches instead of every few. the pad is the first power of two from the base
         // that reaches used/16, so past 16 x the base it stays under used/8: less than 12.5% more masked cells
-        uint32_t n_pad = get_pad_base(sinfo.idxs[s].size());
+        uint32_t n_pad = N_KV_PAD_BASE;
         while ((n_pad & (n_pad - 1)) == 0 && n_pad < used / 16) {
             n_pad *= 2;
         }
@@ -1545,7 +1537,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = get_pad_base(ubatch.n_tokens/n_slices);
+    const uint32_t n_pad_cur = N_KV_PAD_BASE;
 
     uint32_t n_max = 0;
 

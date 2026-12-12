@@ -294,9 +294,6 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
-    const bool graph_slot_padding;
-
-    uint32_t get_pad_base(size_t n_tokens) const;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
