@@ -310,7 +310,7 @@ int main(int argc, char ** argv) {
                 MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
                 [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
                     (void) size; (void) strides;
-                    memcpy(bytes, ad.data(), (size_t) M * K * sizeof(uint16_t));
+                    memcpy(bytes, ad, (size_t) M * K * sizeof(uint16_t));
                 }];
                 MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"x": [MLFeatureValue featureValueWithMultiArray:xa] } error:&err];
                 double t0 = now_ms();
