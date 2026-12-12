@@ -145,14 +145,14 @@ int main(int argc, char ** argv) {
             if (!fp) { fprintf(stderr, "features failed: %s\n", err.localizedDescription.UTF8String); return 3; }
 
             t0 = now_ms();
-            id<MLPrediction> p = [model predictionFromFeatures:fp options:[[MLPredictionOptions alloc] init] error:&err];
+            id<MLFeatureProvider> p = [model predictionFromFeatures:fp error:&err];
             if (!p) { fprintf(stderr, "prediction failed: %s\n", err.localizedDescription.UTF8String); return 4; }
             double ane_first = (now_ms() - t0) * 1000.0;
             t0 = now_ms();
             double ane_us = ane_first;
             for (int r = 0; r < REPS; r++) {
                 t0 = now_ms();
-                p = [model predictionFromFeatures:fp options:[[MLPredictionOptions alloc] init] error:&err];
+                p = [model predictionFromFeatures:fp error:&err];
                 ane_us += (now_ms() - t0) * 1000.0;
             }
             ane_us = ane_us / REPS;
