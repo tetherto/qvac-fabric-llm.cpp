@@ -874,6 +874,10 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 
 class vk_memory_logger;
 
+// rms_norm pipelines come in rms_norm_block_variants workgroup sizes; the smallest one that covers the row is used
+static constexpr uint32_t rms_norm_block_variants = 3;
+static constexpr uint32_t rms_norm_block_size_at(uint32_t i) { return 128u << i; }
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -1148,6 +1152,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_hc_post_f32;
     vk_pipeline pipeline_rms_norm_hc_post_defer_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_hc_post_q8_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add_mul_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
@@ -1290,6 +1295,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f32;
     std::array<vk_pipeline, select_mask_capacities.size()> pipeline_select_mask;
     vk_pipeline pipeline_hc_act_f32;
+    vk_pipeline pipeline_hc_act_q8_f32;
     vk_pipeline pipeline_situ_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
@@ -2151,6 +2157,11 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> select_mask_count {};
     std::atomic<uint64_t> attn_gate_pack_fusion_count {};
     std::atomic<uint64_t> hc_act_fusion_count {};
+    std::atomic<uint64_t> quantize_dispatch_count {};
+    std::atomic<uint64_t> hc_q8_fold_norm_count {};
+    std::atomic<uint64_t> hc_q8_fold_act_count {};
+    bool hc_q8_fold = false;
+    bool hc_q8_fold_perturb = false;
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> merged_gates_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};

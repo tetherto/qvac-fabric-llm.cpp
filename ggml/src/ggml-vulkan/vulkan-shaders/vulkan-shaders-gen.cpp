@@ -1247,6 +1247,9 @@ void process_shaders() {
         string_to_spv("rms_norm_f32" + suffix, "rms_norm.comp", rms_dict);
         string_to_spv("rms_norm_mul_add_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
         string_to_spv("rms_norm_hc_post_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_HC_POST_FUSION", "1"}}));
+        if (use_subgroups) {
+            string_to_spv("rms_norm_hc_post_q8_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_HC_POST_FUSION", "1"}, {"RMS_NORM_HC_POST_Q8", "1"}}));
+        }
         string_to_spv("rms_norm_hc_post_defer_f32" + suffix, "rms_norm.comp",
                       merge_maps(rms_dict, {{"RMS_NORM_HC_POST_FUSION", "1"}, {"DEFER_POST", "1"}}));
         string_to_spv("rms_norm_set_rows_f32_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_SET_ROWS_FUSION", "1"}}));
@@ -1610,6 +1613,7 @@ void process_shaders() {
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("hc_act_f32", "hc_act.comp", {});
+    string_to_spv("hc_act_q8_f32", "hc_act.comp", {{"Q8_FOLD", "1"}});
     moe_hc_shaders("moe_hc_combine",      {{"NORMALIZE", "0"}});
     moe_hc_shaders("moe_hc_combine_norm", {{"NORMALIZE", "1"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});

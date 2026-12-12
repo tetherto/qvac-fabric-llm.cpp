@@ -2828,6 +2828,8 @@ struct test_geglu_back : public test_case {
 
 using backend_counter_fn   = uint64_t (*)(ggml_backend_t);
 using backend_supported_fn = bool (*)(ggml_backend_t);
+using backend_flag_fn      = void (*)(ggml_backend_t, bool);
+using backend_reads_q8_fn  = bool (*)(ggml_backend_t, const ggml_tensor *);
 
 template <typename T>
 static T backend_proc(ggml_backend_t backend, const char * name) {
@@ -16108,6 +16110,193 @@ struct test_hc_post_rms_norm : public test_case {
     }
 };
 
+// HC producers also write the q8_1 blocks of the Q8_0 mat-vec that reads them: outputs and prealloc_y must equal the
+// GGML_VK_HC_Q8_FOLD=0 run bit for bit (red: perturb hook floors); intervene: an overwriting mat-vec in between.
+struct test_hc_q8_fold : public test_case {
+    enum producer { act, norm };
+    enum layout { plain, intervene };
+    static constexpr int64_t hc_streams = 4, down_rows = 260, low_rows = 256, up_rows = 8192;
+    static constexpr size_t q8_x4_bytes = 144; // block_q8_1_x4: 4 x f16vec2 + 32 int8 x4
+
+    const producer source;
+    const int64_t n_embd, n_tokens;
+    const layout kind;
+    ggml_tensor * x = nullptr, * residual = nullptr, * src = nullptr;
+    ggml_tensor * consumer = nullptr;
+    std::vector<ggml_tensor *> outputs;
+
+    test_hc_q8_fold(producer source, int64_t n_tokens, layout kind = plain, int64_t n_embd = 2048) :
+        source(source), n_embd(n_embd), n_tokens(n_tokens), kind(kind) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_Q8_FOLD"; }
+    std::string vars() override {
+        return std::string("producer=") + (source == act ? "act" : "norm") + ",n_embd=" + std::to_string(n_embd) +
+               ",n_tokens=" + std::to_string(n_tokens) + ",case=" + (kind == plain ? "plain" : "intervene");
+    }
+    bool run_whole_graph() override { return true; }
+    bool use_host_reference() override { return true; }
+    bool skip_backend(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") != 0;
+    }
+    bool needs_graph_optimizer(ggml_backend_t) override { return true; }
+
+    ggml_tensor * build_other(ggml_context * ctx) {
+        ggml_tensor * other_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, n_tokens);
+        ggml_set_name(other_in, "other_in");
+        ggml_tensor * other = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 64), other_in);
+        ggml_set_name(other, "other");
+        outputs.push_back(other);
+        if (gf) { ggml_build_forward_expand(gf, other); }
+        return other;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        if (source == act) {
+            src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, low_rows + hc_streams, n_tokens);
+            ggml_set_name(src, "src");
+            ggml_tensor * scaled = ggml_scale(ctx, src, 1.0f / (float) hc_streams);
+            ggml_tensor * low = ggml_silu(ctx, ggml_view_2d(ctx, scaled, low_rows, n_tokens, scaled->nb[1], 0));
+            ggml_tensor * hi = ggml_view_2d(ctx, scaled, hc_streams, n_tokens, scaled->nb[1], low_rows * sizeof(float));
+            ggml_tensor * inject = ggml_scale(ctx, ggml_sigmoid(ctx, hi), 2.0f);
+            ggml_set_name(low, "hc_low");
+            ggml_set_name(inject, "hc_inject");
+            if (gf) { ggml_build_forward_expand(gf, low); }
+            if (kind == intervene) { build_other(ctx); }
+            consumer = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, low_rows, up_rows), low);
+            ggml_set_name(consumer, "consumer");
+            if (gf) { ggml_build_forward_expand(gf, consumer); }
+            outputs.insert(outputs.begin(), { low, inject });
+            outputs.push_back(consumer);
+            return inject;
+        } else {
+            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(x, "x");
+            residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc_streams, n_tokens);
+            ggml_set_name(residual, "residual");
+            ggml_tensor * inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc_streams, n_tokens);
+            ggml_set_name(inject, "inject");
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc_streams);
+            ggml_set_name(w, "w");
+            ggml_tensor * post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+            ggml_tensor * comb = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, comb, 1e-6f), w);
+            ggml_set_name(comb, "comb");
+            ggml_set_name(xn, "xn");
+            if (gf) { ggml_build_forward_expand(gf, xn); }
+            if (kind == intervene) { build_other(ctx); }
+            ggml_tensor * flat = ggml_reshape_2d(ctx, xn, n_embd * hc_streams, n_tokens);
+            consumer = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd * hc_streams, down_rows), flat);
+            outputs.insert(outputs.begin(), { comb, xn });
+        }
+        ggml_set_name(consumer, "consumer");
+        outputs.push_back(consumer);
+        return consumer;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) { continue; }
+            if (t == src) {
+                // wide dynamic range, exact zeros, and a fully zero token (all-zero q8_1 blocks)
+                std::vector<float> data(ggml_nelements(src));
+                std::mt19937 rng(7);
+                std::uniform_real_distribution<float> small(-6.0f, 6.0f), big(-900.0f, 900.0f);
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = i % 17 == 0 ? big(rng) : i % 11 == 0 ? 0.0f : small(rng);
+                }
+                if (n_tokens > 1) { std::fill_n(data.begin(), src->ne[0], 0.0f); }
+                ggml_backend_tensor_set(src, data.data(), 0, ggml_nbytes(src));
+            } else {
+                init_tensor_uniform(t);
+                if ((t == x || t == residual) && n_tokens > 1) {
+                    std::vector<float> zero(t->ne[0] * (t == residual ? hc_streams : 1), 0.0f);
+                    ggml_backend_tensor_set(t, zero.data(), 0, zero.size() * sizeof(float));
+                }
+            }
+        }
+    }
+
+    struct snapshot {
+        std::vector<std::vector<uint8_t>> bytes;
+        std::vector<uint8_t> q8;
+        uint64_t quantized = 0, folded = 0;
+    };
+
+    static std::string read_failure() { return "cannot read prealloc_y"; }
+
+    std::string execute(ggml_backend_t backend, const char * fold_env, bool perturb, snapshot & out, bool read_q8) {
+        using read_fn = bool (*)(ggml_backend_t, void *, size_t);
+        const auto read_y = backend_proc<read_fn>(backend, "ggml_backend_vk_prealloc_y_read");
+        const auto quantized = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_quantize_dispatch_count");
+        const auto folded = backend_proc<backend_counter_fn>(
+            backend, source == act ? "ggml_backend_vk_hc_q8_fold_act_count" : "ggml_backend_vk_hc_q8_fold_norm_count");
+        const auto set_perturb = backend_proc<backend_flag_fn>(backend, "ggml_backend_vk_hc_q8_fold_set_perturb");
+        if (!read_y || !quantized || !folded || !set_perturb) { return "missing HC q8 fold test procs"; }
+        if (set_test_env("GGML_VK_HC_Q8_FOLD", fold_env)) { return "cannot set GGML_VK_HC_Q8_FOLD"; }
+        for (ggml_tensor * t : outputs) { ggml_backend_tensor_memset(t, 0xff, 0, ggml_nbytes(t)); }
+        const uint64_t q0 = quantized(backend), f0 = folded(backend);
+        set_perturb(backend, perturb);
+        const ggml_status status = ggml_backend_graph_compute(backend, gf);
+        set_perturb(backend, false);
+        if (status != GGML_STATUS_SUCCESS) { return "graph compute failed"; }
+        out.bytes.clear();
+        for (ggml_tensor * t : outputs) {
+            out.bytes.emplace_back(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, out.bytes.back().data(), 0, out.bytes.back().size());
+        }
+        if (read_q8) {
+            out.q8.assign(((ggml_nelements(consumer->src[1]) + 127) / 128) * q8_x4_bytes, 0);
+            if (!read_y(backend, out.q8.data(), out.q8.size())) { return read_failure(); }
+        }
+        out.quantized = quantized(backend) - q0;
+        out.folded = folded(backend) - f0;
+        return {};
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        const auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_hc_q8_fold_supported");
+        if (!supported) { return "missing ggml_backend_vk_hc_q8_fold_supported"; }
+        const char * original = getenv("GGML_VK_HC_Q8_FOLD");
+        const std::string saved = original ? original : "";
+        const auto reads_q8 = backend_proc<backend_reads_q8_fn>(backend, "ggml_backend_vk_hc_q8_fold_reads_q8");
+        if (!reads_q8) { return "missing ggml_backend_vk_hc_q8_fold_reads_q8"; }
+        const bool can_fold = supported(backend) && reads_q8(backend, consumer);
+        if (!can_fold) { fprintf(stderr, "HC_Q8_FOLD q8 compare skipped: consumer does not read q8 at n_tokens=%d\n", (int) n_tokens); }
+        snapshot on, off, red, standard;
+        std::string error = execute(backend, "1", false, on, can_fold);
+        if (error.empty()) { error = execute(backend, "0", false, off, can_fold); }
+        if (error.empty()) { error = execute(backend, nullptr, false, standard, can_fold); }
+        if (error.empty() && can_fold && kind == plain) { error = execute(backend, "1", true, red, true); }
+        set_test_env("GGML_VK_HC_Q8_FOLD", original ? saved.c_str() : nullptr);
+        if (!error.empty()) { return error; }
+        if (standard.bytes != on.bytes || standard.q8 != on.q8 || standard.folded != on.folded || standard.quantized != on.quantized) {
+            return "default run differs from GGML_VK_HC_Q8_FOLD=1 (the fold must be on by default)";
+        }
+        return compare(on, off, red, can_fold);
+    }
+
+    std::string compare(const snapshot & on, const snapshot & off, const snapshot & red, bool can_fold) const {
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            if (on.bytes[i] != off.bytes[i]) { return std::string("fold changed output ") + outputs[i]->name; }
+        }
+        if (on.q8 != off.q8) { return "fold changed the q8_1 bytes in prealloc_y"; }
+        if (off.folded != 0) { return "fold fired with the switch off"; }
+        if (!can_fold) {
+            return on.folded == 0 && on.quantized == off.quantized ? "" : "fold fired where the consumer is not a quantized mat-vec";
+        }
+        if (on.folded != 1) { return "fold count " + std::to_string(on.folded) + ", expected 1"; }
+        if (kind == plain) {
+            if (on.quantized != 0 || off.quantized != 1) {
+                return "quantize dispatches on/off " + std::to_string(on.quantized) + "/" + std::to_string(off.quantized) + ", expected 0/1";
+            }
+            if (red.q8 == off.q8) { return "red control: floor-rounding fold left the q8_1 bytes unchanged"; }
+            if (red.folded != 1) { return "red control did not fold"; }
+        }
+        return {};
+    }
+};
+
 // SIGMOID(z) -> RMS_NORM -> MUL(gamma) -> MUL(gate), the GDN gated output norm in the order graph_optimize gives it; z is
 // the z part of the fused qkvz projection rows. Vulkan applies the sigmoid inside the gated norm pass.
 // self_compare: the same chain with an unrelated node after the sigmoid (no fusion), bit for bit on the same backend.
@@ -24702,6 +24891,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_act(37, 5, n_tokens)); // ragged boundary and row pitch; non-power-of-two scale
     }
     test_cases.emplace_back(new test_hc_act(256, 4, 8, true));
+    // the HC producers' q8_1 fold: decode widths, n = 1 and 9 (consumer is not a quantized mat-vec), an intervening mat-vec
+    for (int64_t n_tokens : {1, 2, 4, 5, 8, 9}) {
+        test_cases.emplace_back(new test_hc_q8_fold(test_hc_q8_fold::act, n_tokens));
+        test_cases.emplace_back(new test_hc_q8_fold(test_hc_q8_fold::norm, n_tokens));
+    }
+    test_cases.emplace_back(new test_hc_q8_fold(test_hc_q8_fold::act, 5, test_hc_q8_fold::intervene));
+    test_cases.emplace_back(new test_hc_q8_fold(test_hc_q8_fold::norm, 5, test_hc_q8_fold::intervene));
+    test_cases.emplace_back(new test_hc_q8_fold(test_hc_q8_fold::norm, 4, test_hc_q8_fold::plain, 2560));
     test_cases.emplace_back(new test_attn_gate_pack(128, 32, 65)); // crosses the dispatch Z boundary
     test_cases.emplace_back(new test_attn_gate_pack(13, 5, 11));
     for (auto probe : {attn_gate_pack_probe::read_pack, attn_gate_pack_probe::shifted_gate, attn_gate_pack_probe::overwrite,

@@ -612,6 +612,11 @@ struct vk_op_hc_act_push_constants {
     float scale_in, bias_in, scale_out, bias_out;
 };
 
+// the q8_1 fold variant; perturb != 0 floors instead of rounding (test red control)
+struct vk_op_hc_act_q8_push_constants : vk_op_hc_act_push_constants {
+    uint32_t perturb;
+};
+
 // the scale and bias of the four SCALE nodes of situ_pattern, in graph order
 struct vk_op_situ_push_constants {
     vk_op_binary_push_constants bin;
