@@ -68,7 +68,7 @@ static double kl_rows(const uint16_t * ane_f16, const float * ref, int64_t m, in
 int main(int argc, char ** argv) {
     @autoreleasepool {
         long long m_max = (argc > 1) ? atoll(argv[1]) : 1024;
-        struct ggml_init_params ip = { 300ull << 20, nullptr, false };
+        struct ggml_init_params ip = { 1024ull << 20, nullptr, false };
         struct ggml_context * gctx = ggml_init(ip);
         if (!gctx) { fprintf(stderr, "ggml init failed\n"); return 1; }
 
