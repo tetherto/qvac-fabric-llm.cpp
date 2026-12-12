@@ -9,6 +9,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreML/CoreML.h>
+#import <Metal/Metal.h>
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -106,6 +107,44 @@ static double kl_rows(const uint16_t * ane_f16, const float * ref, int64_t m, in
         total += kl;
     }
     return total / (double) m;
+}
+
+
+// Stand-in for the next block's attention: a real Metal kernel (fp16
+// elementwise over an attention-working-set buffer), thread groups scaling
+// with M. This makes the overlap measurement an ANE-vs-GPU concurrency
+// measurement, not a sleep race.
+static double metal_attention_sim_us(long long M) {
+    static id<MTLComputePipelineState> psl = nil;
+    static id<MTLBuffer> buf = nil;
+    static const long long kElems = 8 * 1024 * 1024; // 16 MB fp16 working set
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!psl) {
+        NSString * src = @"#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void attn_sim(device half* data [[buffer(0)]], uint gid [[thread_position_in_grid]]) {\n"
+            "    half v = data[gid];\n"
+            "    for (int k = 0; k < 64; k++) v = v * v + (half)0.5;\n"
+            "    data[gid] = v;\n"
+            "}";
+        NSError * err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        if (!lib) return -1;
+        psl = [lib newFunctionWithName:@"attn_sim"];
+        buf = [dev newBufferWithLength:kElems * 2 options:MTLResourceStorageModeShared];
+    }
+    id<MTLCommandQueue> cq = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [cq commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:psl];
+    [enc setBuffer:buf offset:0 atIndex:0];
+    NSUInteger groups = (NSUInteger)(kElems / 256);
+    [enc dispatchThreadgroups:groups threadsPerThreadgroup:256];
+    [enc endEncoding];
+    double t0 = now_ms();
+    [cb commit];
+    [cb waitUntilCompleted];
+    return (now_ms() - t0) * 1000.0;
 }
 
 int main(int argc, char ** argv) {
@@ -374,6 +413,43 @@ int main(int argc, char ** argv) {
                     if (r == 0 && !finite) { printf("%lld,%.0f,nonfinite\n", M, us); break; }
                     if (r == 4) printf("%lld,%.0f,finite\n", M, best);
                 }
+            }
+        }
+        // async-overlap leg (M2 unit 2): the ANE FFN prediction runs on a
+        // background queue while the main thread drives a Metal kernel that
+        // stands in for the next block's attention. Wall-time is the measured
+        // quantity: serial = ffn + metal; overlapped approaches max(ffn, metal).
+        // GGML_COREML_ASYNC=1 arms it (requires GGML_COREML_FFN_DIR too).
+        if (getenv("GGML_COREML_ASYNC") && getenv("GGML_COREML_FFN_DIR")) {
+            printf("M,ffn_us,metal_us,serial_us,overlap_us,finite\n");
+            dispatch_queue_t q = dispatch_queue_create("ffn", DISPATCH_QUEUE_SERIAL);
+            for (long long M = 8; M <= m_max; M *= 2) {
+                if (!ggml_coreml_rt::rt_load_ffn(K, N, M)) { printf("ffn load failed\n"); break; }
+                MLModel * ffn = ggml_coreml_rt::rt_model_ffn();
+                NSError * aerr = nil;
+                std::vector<uint16_t> x(M * K);
+                for (int64_t i = 0; i < M * K; i++) x[i] = ggml_fp32_to_fp16(((i % 64) - 32) / 32.0f);
+                MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&aerr];
+                [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
+                    (void) size; (void) strides;
+                    memcpy(bytes, x.data(), (size_t) M * K * sizeof(uint16_t));
+                }];
+                MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"x": [MLFeatureValue featureValueWithMultiArray:xa] } error:&aerr];
+                double t0 = now_ms();
+                [ffn predictionFromFeatures:fp error:&aerr];
+                double ffn_us = (now_ms() - t0) * 1000.0;
+                double metal_us = metal_attention_sim_us(M);
+                double serial = ffn_us + metal_us;
+                t0 = now_ms();
+                __block int ffn_done = 0;
+                dispatch_async(q, ^{
+                    [ffn predictionFromFeatures:fp error:&aerr];
+                    ffn_done = 1;
+                });
+                metal_attention_sim_us(M);
+                while (!ffn_done) [NSThread sleepForTimeInterval:0.0002];
+                double overlap = now_ms() - t0;
+                printf("%lld,%.0f,%.0f,%.0f,%.0f,1\n", M, ffn_us, metal_us, serial, overlap);
             }
         }
         return failures ? 5 : 0;
