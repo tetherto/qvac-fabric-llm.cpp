@@ -1875,11 +1875,22 @@ bool llama_context::set_draft_vocab(const int32_t * ranges, int32_t n_ranges) {
     }
 
     if (cparams.draft_vocab != draft_vocab) {
+        // a vocabulary within the reserved one only changes the graph, which can_reuse compares: a step that switches
+        // the tier rebuilds its graph, where a reserve would re-plan every buffer (~100 ms on Qwen4-35B-A3B)
+        const bool fits = !draft_vocab.empty() && draft_vocab.size() == draft_vocab_reserve.size() &&
+                llama_draft_vocab_n_ids(draft_vocab) <= llama_draft_vocab_n_ids(draft_vocab_reserve);
         cparams.draft_vocab = std::move(draft_vocab);
-        sched_need_reserve  = true;
+        if (!fits) {
+            draft_vocab_reserve = cparams.draft_vocab;
+            sched_need_reserve  = true;
+        }
     }
 
     return true;
+}
+
+bool llama_context::sched_reserve_pending() const {
+    return sched_need_reserve;
 }
 
 void llama_context::layer_inp_dev_alloc() {
@@ -4148,11 +4159,23 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
+    // the buffers fit the reserved draft vocabulary, which every tier set_draft_vocab switches to without a reserve fits in
+    std::vector<int32_t> draft_vocab_cur;
+    const bool draft_vocab_swap = !draft_vocab_reserve.empty() && cparams.draft_vocab != draft_vocab_reserve;
+    if (draft_vocab_swap) {
+        draft_vocab_cur     = cparams.draft_vocab;
+        cparams.draft_vocab = draft_vocab_reserve;
+    }
+
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    if (draft_vocab_swap) {
+        cparams.draft_vocab = std::move(draft_vocab_cur);
+    }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!hdmd->rot.empty() || !hdmd->inv.empty())) {

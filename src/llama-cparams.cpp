@@ -23,6 +23,14 @@ bool llama_draft_vocab_is_valid(const std::vector<int32_t> & ranges, int32_t n_v
     return ranges.empty() || n_ids >= n_min_ids;
 }
 
+int32_t llama_draft_vocab_n_ids(const std::vector<int32_t> & ranges) {
+    int32_t n = 0;
+    for (size_t r = 0; r + 1 < ranges.size(); r += 2) {
+        n += ranges[r + 1] - ranges[r];
+    }
+    return n;
+}
+
 std::vector<int32_t> llama_draft_vocab_ids(const std::vector<int32_t> & ranges) {
     std::vector<int32_t> ids;
     for (size_t r = 0; r < ranges.size(); r += 2) {

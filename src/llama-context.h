@@ -74,6 +74,9 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    // a reserve of the compute buffers is due before the next graph
+    bool sched_reserve_pending() const;
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -537,6 +540,11 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // the draft vocabulary the compute buffers were reserved for. set_draft_vocab switches to one of as many ranges and
+    // no more tokens without a reserve (the DFlash2 drafter's vocabulary tiers, which change per step), and
+    // graph_reserve sizes the buffers for this one, whichever is set
+    std::vector<int32_t> draft_vocab_reserve;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
