@@ -148,20 +148,32 @@ MLModel * rt_model(void) {
 // the baked-int8 (x-only) program: same copy+compile flow, separate slot
 static rt_state g_state8;
 
+static MLModel * load_model_path(NSString * path, NSError ** err) {
+    MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsAll;
+    return [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:path] configuration:cfg error:err];
+}
+
 bool rt_load_int8(long long K, long long N, long long m_max) {
     if (g_state8.model && g_state8.k == K && g_state8.n == N && g_state8.m_max >= m_max) return true;
     const char * d_env = getenv("GGML_COREML_INT8_DIR");
-    fprintf(stderr, "rt_load_int8: dir=%s\n", d_env ? d_env : "(unset)");
     if (!d_env) return false;
     long long tm = pick_template_m(m_max);
     NSString * pkg_root = [[NSString stringWithUTF8String:d_env] stringByAppendingPathComponent:@"mil"];
     NSString * modelc = [pkg_root stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodelc", K, N, tm];
+    NSString * mlmodel = [pkg_root stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+    NSString * tpl = [[NSString stringWithUTF8String:d_env]
+        stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
     NSFileManager * fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:modelc]) {
-        [fm createDirectoryAtPath:pkg_root withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString * tpl = [[NSString stringWithUTF8String:d_env]
-            stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
-        NSString * mlmodel = [pkg_root stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+    [fm createDirectoryAtPath:pkg_root withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![fm fileExistsAtPath:modelc]) [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
+    NSError * err = nil;
+    MLModel * model = load_model_path(modelc, &err);
+    if (!model) {
+        // coremlcompiler nests the package under the SOURCE basename; a
+        // stale modelc from a differently-named source breaks both loads.
+        // Purge, re-copy, re-compile once, then retry outer and inner.
+        [fm removeItemAtPath:modelc error:nil];
         [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
         NSTask * which = [[NSTask alloc] init];
         which.launchPath = @"/usr/bin/xcrun";
@@ -169,8 +181,8 @@ bool rt_load_int8(long long K, long long N, long long m_max) {
         which.standardOutput = [NSPipe pipe];
         [which launch];
         [which waitUntilExit];
-        NSData * ccData = ((NSPipe *) which.standardOutput).fileHandleForReading.readDataToEndOfFile;
-        NSString * cc = [[NSString alloc] initWithData:ccData encoding:NSUTF8StringEncoding];
+        NSData * wout = ((NSPipe *) which.standardOutput).fileHandleForReading.readDataToEndOfFile;
+        NSString * cc = [[NSString alloc] initWithData:wout encoding:NSUTF8StringEncoding];
         cc = [cc stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSTask * task = [[NSTask alloc] init];
         task.launchPath = cc;
@@ -184,35 +196,10 @@ bool rt_load_int8(long long K, long long N, long long m_max) {
         fprintf(stderr, "int8 compile rc=%d: %s\n", task.terminationStatus,
                 eo.UTF8String ? eo.UTF8String : "(no stderr)");
         if (task.terminationStatus != 0) return false;
-    }
-    NSURL * url = [NSURL fileURLWithPath:modelc];
-    MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
-    cfg.computeUnits = MLComputeUnitsAll;
-    NSError * err = nil;
-    MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-    if (!model) {
-        // coremlcompiler nests the package under the SOURCE basename; a
-        // stale modelc from a differently-named source breaks both loads.
-        // Purge, re-copy, re-compile once, then retry outer and inner.
-        [fm removeItemAtPath:modelc error:nil];
-        [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
-        NSTask * redo = [[NSTask alloc] init];
-        redo.launchPath = cc;
-        redo.arguments = @[ @"compile", mlmodel, modelc ];
-        NSPipe * redoErr = [NSPipe pipe];
-        redo.standardError = redoErr;
-        [redo launch];
-        [redo waitUntilExit];
-        NSString * eo = [[NSString alloc] initWithData:redoErr.fileHandleForReading.readDataToEndOfFile
-                                              encoding:NSUTF8StringEncoding];
-        fprintf(stderr, "int8 recompile rc=%d: %s\n", redo.terminationStatus,
-                eo.UTF8String ? eo.UTF8String : "(no stderr)");
-        if (redo.terminationStatus != 0) return false;
-        model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+        model = load_model_path(modelc, &err);
         if (!model) {
-            NSURL * inner = [url URLByAppendingPathComponent:
-                [[mlmodel lastPathComponent] stringByAppendingPathExtension:@"mlmodelc"]];
-            model = [MLModel modelWithContentsOfURL:inner configuration:cfg error:&err];
+            NSString * innerName = [[mlmodel lastPathComponent] stringByDeletingPathExtension];
+            model = load_model_path([modelc stringByAppendingPathComponent:[innerName stringByAppendingPathExtension:@"mlmodelc"]], &err);
             if (!model) return false;
         }
     }
