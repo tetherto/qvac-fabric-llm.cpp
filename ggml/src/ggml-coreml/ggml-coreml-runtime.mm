@@ -148,22 +148,24 @@ MLModel * rt_model(void) {
 // the baked-int8 (x-only) program: same copy+compile flow, separate slot
 static rt_state g_state8;
 
+static rt_state g_state16;
+
 static MLModel * load_model_path(NSString * path, NSError ** err) {
     MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
     cfg.computeUnits = MLComputeUnitsAll;
     return [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:path] configuration:cfg error:err];
 }
 
-bool rt_load_int8(long long K, long long N, long long m_max) {
-    if (g_state8.model && g_state8.k == K && g_state8.n == N && g_state8.m_max >= m_max) return true;
-    const char * d_env = getenv("GGML_COREML_INT8_DIR");
+bool rt_load_xonly(long long K, long long N, long long m_max, const char * env_name, const char * prefix, rt_state * st) {
+    if (st->model && st->k == K && st->n == N && st->m_max >= m_max) return true;
+    const char * d_env = getenv(env_name);
     if (!d_env) return false;
     long long tm = pick_template_m(m_max);
     NSString * pkg_root = [[NSString stringWithUTF8String:d_env] stringByAppendingPathComponent:@"mil"];
-    NSString * modelc = [pkg_root stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodelc", K, N, tm];
-    NSString * mlmodel = [pkg_root stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+    NSString * modelc = [pkg_root stringByAppendingFormat:@"/%@_K%lld_N%lld_M%lld.mlmodelc", [NSString stringWithUTF8String:prefix], K, N, tm];
+    NSString * mlmodel = [pkg_root stringByAppendingFormat:@"/%@_K%lld_N%lld_M%lld.mlmodel", [NSString stringWithUTF8String:prefix], K, N, tm];
     NSString * tpl = [[NSString stringWithUTF8String:d_env]
-        stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+        stringByAppendingFormat:@"/%@_K%lld_N%lld_M%lld.mlmodel", [NSString stringWithUTF8String:prefix], K, N, tm];
     NSFileManager * fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:pkg_root withIntermediateDirectories:YES attributes:nil error:nil];
     if (![fm fileExistsAtPath:modelc]) [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
@@ -203,9 +205,21 @@ bool rt_load_int8(long long K, long long N, long long m_max) {
             if (!model) return false;
         }
     }
-    g_state8.model = model;
-    g_state8.k = K; g_state8.n = N; g_state8.m_max = m_max;
+    st->model = model;
+    st->k = K; st->n = N; st->m_max = m_max;
     return true;
+}
+
+bool rt_load_int8(long long K, long long N, long long m_max) {
+    return rt_load_xonly(K, N, m_max, "GGML_COREML_INT8_DIR", "int8", &g_state8);
+}
+
+bool rt_load_fp16w(long long K, long long N, long long m_max) {
+    return rt_load_xonly(K, N, m_max, "GGML_COREML_FP16W_DIR", "fp16w", &g_state16);
+}
+
+MLModel * rt_model_fp16w(void) {
+    return g_state16.model;
 }
 
 MLModel * rt_model_int8(void) {

@@ -44,4 +44,16 @@ for M in shapes:
                            quant_scale=np.array([0.01], dtype=np.float32),
                            quant_bias=np.array([0], dtype=np.float32), nbits=8)
     save_spec(b2.spec, os.path.join(outdir, f"int8_K{K}_N{N}_M{M}.mlmodel"))
+    # the fp16-baked sibling with the SAME W: the valid numerics gate is
+    # y_int8 vs y_fp16w (same weights, quantization error only)
+    Wf = np.frombuffer(W, dtype=np.int8).astype(np.float32).reshape(N, K) * 0.01
+    b3 = NeuralNetworkBuilder(
+        input_features=[("x", datatypes.Array(M, K))],
+        output_features=[("y", datatypes.Array(M, N))],
+        disable_rank5_shape_mapping=True)
+    b3.add_batched_mat_mul(name="mm", input_names=["x"], output_name="y",
+                           transpose_a=False, transpose_b=True,
+                           weight_matrix_rows=K, weight_matrix_columns=N,
+                           W=Wf, is_quantized_weight=False)
+    save_spec(b3.spec, os.path.join(outdir, f"fp16w_K{K}_N{N}_M{M}.mlmodel"))
     print(f"saved K{K} N{N} M{M}")

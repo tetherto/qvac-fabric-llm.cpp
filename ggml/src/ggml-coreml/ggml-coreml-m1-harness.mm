@@ -32,6 +32,8 @@ bool rt_load(long long K, long long N, long long m_max);
 MLModel * rt_model(void);
 bool rt_load_int8(long long K, long long N, long long m_max);
 MLModel * rt_model_int8(void);
+bool rt_load_fp16w(long long K, long long N, long long m_max);
+MLModel * rt_model_fp16w(void);
 }
 
 static int64_t K = 2048;
@@ -306,6 +308,8 @@ int main(int argc, char ** argv) {
                 ggml_graph_compute_with_ctx(gctx, g, 4);
                 if (!ggml_coreml_rt::rt_load_int8(K, N, M)) { printf("int8 load failed\n"); ggml_free(gctx); break; }
                 MLModel * i8 = ggml_coreml_rt::rt_model_int8();
+                if (!ggml_coreml_rt::rt_load_fp16w(K, N, M)) { printf("fp16w load failed\n"); ggml_free(gctx); break; }
+                MLModel * f16w = ggml_coreml_rt::rt_model_fp16w();
                 NSError * err = nil;
                 MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
                 [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
@@ -317,11 +321,17 @@ int main(int argc, char ** argv) {
                 id<MLFeatureProvider> p = [i8 predictionFromFeatures:fp error:&err];
                 double ane8 = now_ms() - t0;
                 if (!p) { printf("int8 predict failed\n"); ggml_free(gctx); break; }
+                // the fp16-baked sibling on the same x: y_int8 vs y_fp16w is
+                // the VALID quantization-error gate (same baked W)
+                id<MLFeatureProvider> pq = [f16w predictionFromFeatures:fp error:&err];
+                if (!pq) { printf("fp16w predict failed\n"); ggml_free(gctx); break; }
                 MLMultiArray * ya = [p featureValueForName:@"y"].multiArrayValue;
-                std::vector<uint16_t> out(M * N);
+                MLMultiArray * yq = [pq featureValueForName:@"y"].multiArrayValue;
+                std::vector<uint16_t> out(M * N), outq(M * N);
                 for (int64_t i = 0; i < M * N; i++) out[i] = ggml_fp32_to_fp16([ya[i] floatValue]);
-                double kl8 = kl_rows(out.data(), (const float *) ref->data, M, N);
-                printf("%lld,%.6f,%0.f,%0.f\n", M, kl8, ane8, ane8);
+                for (int64_t i = 0; i < M * N; i++) outq[i] = ggml_fp32_to_fp16([yq[i] floatValue]);
+                double kl8 = kl_rows(out.data(), outq.data(), M, N);
+                printf("%lld,%.6f,%.0f,%.0f\n", M, kl8, ane8, ane8);
                 ggml_free(gctx);
             }
         }
