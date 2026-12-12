@@ -3156,6 +3156,70 @@ struct temp_files {
 
 // the ranges a load with no_alloc records are the ones a load that maps the file wraps, and a tied token embedding
 // that the CPU and a device both map is reported as wrapped by both
+// an embedding graph has no logits head, so neither the output buffer nor the weights may hold one
+static int test_embedding_context_memory() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    const std::string prefix = (std::filesystem::temp_directory_path() /
+        ("test-embedding-context-memory-" + std::to_string(std::random_device{}()) + "-")).string();
+    temp_files files = { { prefix + "tied.gguf" } };
+    const std::string & path_tied = files.paths[0];
+    {
+        auto metadata = get_gguf_ctx(LLM_ARCH_GEMMA_EMBEDDING, false);
+        auto model = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+        gguf_context_ptr tied(gguf_init_empty());
+        gguf_set_kv(tied.get(), metadata.get());
+        for (const auto & [name, tensor] : model.first->tensors_by_name) {
+            if (name != "output.weight" && gguf_find_tensor(tied.get(), tensor->name) < 0) {
+                gguf_add_tensor(tied.get(), tensor);
+            }
+        }
+        gguf_write_to_file(tied.get(), path_tied.c_str(), false);
+    }
+
+    auto mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_load_from_file(path_tied.c_str(), mparams));
+    if (!model) {
+        printf("FAIL: could not load the tied embedding model\n");
+        return 1;
+    }
+    if (model->output != nullptr) {
+        printf("FAIL: the model holds an output head that its graph never uses\n");
+        return 1;
+    }
+
+    auto cparams = llama_context_default_params();
+    cparams.embeddings   = true;
+    cparams.pooling_type = LLAMA_POOLING_TYPE_MEAN;
+    cparams.n_ctx        = 128;
+    cparams.n_batch      = cparams.n_ubatch = 128;
+    cparams.n_seq_max    = 8;
+    cparams.kv_unified   = true;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    if (!ctx) {
+        printf("FAIL: could not create the embedding context\n");
+        return 1;
+    }
+    if (llama_get_logits(ctx.get()) != nullptr) {
+        printf("FAIL: the embedding context reserved logits\n");
+        return 1;
+    }
+
+    std::vector<llama_token> tokens = get_tokens(16, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+    if (llama_encode(ctx.get(), llama_batch_get_one(tokens.data(), tokens.size())) != 0) {
+        printf("FAIL: llama_encode failed\n");
+        return 1;
+    }
+    const float * embd = llama_get_embeddings_seq(ctx.get(), 0);
+    if (embd == nullptr || !std::isfinite(embd[0])) {
+        printf("FAIL: no embedding for the sequence\n");
+        return 1;
+    }
+    printf("embedding context memory test passed\n");
+    return 0;
+}
+
 static int test_fit_mapped_ranges() {
     const size_t seed = 1234;
     init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
@@ -3590,6 +3654,9 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--fit-mapped-ranges") == 0) {
         return test_fit_mapped_ranges();
+    }
+    if (argc == 2 && strcmp(argv[1], "--embedding-context-memory") == 0) {
+        return test_embedding_context_memory();
     }
     if (argc == 2 && strcmp(argv[1], "--moe-no-output-ubatches") == 0) {
         return test_moe_no_output_ubatches();
