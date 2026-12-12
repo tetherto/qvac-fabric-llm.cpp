@@ -43,5 +43,8 @@ for M in shapes:
                           transpose_a=False, transpose_b=True,
                           weight_matrix_rows=I, weight_matrix_columns=D,
                           W=Wd.T.copy(), bias=None)
-    save_spec(b.spec, os.path.join(outdir, f"ffn_D{D}_I{I}_M{M}.mlmodel"))
+    # name ffn_K<N>_N<N>_M<M>: rt_load_ffn resolves by (K, N, M) and composes
+    # its pkg_root as $GGML_COREML_FFN_DIR/mil, so the flat template must use
+    # the resolver's exact tokens (D is the model dim = K; I the FFN width = N).
+    save_spec(b.spec, os.path.join(outdir, f"ffn_K{D}_N{I}_M{M}.mlmodel"))
     print(f"saved ffn D{D} I{I} M{M}")
