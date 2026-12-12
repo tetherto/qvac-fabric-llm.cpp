@@ -291,7 +291,7 @@ int main(int argc, char ** argv) {
                 struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){M, K});
                 memcpy(a->data, ad.data(), M * K * sizeof(uint16_t));
                 struct ggml_tensor * wq = ggml_new_tensor(gctx, GGML_TYPE_Q8_0, 2, (int64_t[]){K, N});
-                memcpy(wq->data, wq_bytes.data(), wq_bytes.size());
+                memcpy(wq->data, wq_bytes.data(), K * N * 9 / 8);   /* exact nbytes; the +64 pad must not spill into the next tensor */
                 struct ggml_tensor * wf16 = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, N});
                 const block_q8_0 * qblocks = (const block_q8_0 *) wq->data;
                 uint16_t * wd16 = (uint16_t *) wf16->data;
