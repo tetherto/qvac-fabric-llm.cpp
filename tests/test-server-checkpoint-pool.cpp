@@ -13,9 +13,10 @@ static constexpr int64_t  N_TOKENS    = 100;
 
 using checkpoint_list = server_checkpoint_pool::checkpoint_list;
 
-static std::shared_ptr<common_prompt_checkpoint> make_checkpoint() {
-    auto ckpt = std::make_shared<common_prompt_checkpoint>();
-    ckpt->id_task = ID_TASK_OLD;
+static std::shared_ptr<server_prompt_checkpoint> make_checkpoint() {
+    auto ckpt            = std::make_shared<server_prompt_checkpoint>();
+    ckpt->id_task        = ID_TASK_OLD;
+    ckpt->qvac_user_turn = true;
     ckpt->update_pos(N_TOKENS, 0, (llama_pos) N_TOKENS - 1);
     ckpt->data_tgt.assign(TGT_BYTES, 1);
     ckpt->data_dft.assign(DFT_BYTES, 2);
@@ -45,7 +46,8 @@ static bool check_add_reuses_storage() {
     auto & cur = pool.add(checkpoints);
 
     const bool reset = checkpoints.size() == 1 && &cur == checkpoints.back().get() && pool.spare.empty() &&
-        cur.empty() && cur.data_dft.empty() && cur.data_spec.empty() && cur.id_task == -1 && cur.n_tokens == 0;
+                       !cur.qvac_user_turn && cur.empty() && cur.data_dft.empty() && cur.data_spec.empty() &&
+                       cur.id_task == -1 && cur.n_tokens == 0;
 
     // what update_tgt() and update_dft() do with a checkpoint of the same size
     cur.data_tgt.resize(TGT_BYTES);
@@ -65,8 +67,8 @@ static bool check_discard_releases_shared() {
 
     const auto & kept = *cached.front();
 
-    return pool.spare.empty() && checkpoints.size() == 1 && &cur != &kept &&
-        kept.id_task == ID_TASK_OLD && kept.data_tgt.size() == TGT_BYTES && kept.data_spec.size() == SPEC_BYTES;
+    return pool.spare.empty() && checkpoints.size() == 1 && &cur != &kept && kept.qvac_user_turn &&
+           kept.id_task == ID_TASK_OLD && kept.data_tgt.size() == TGT_BYTES && kept.data_spec.size() == SPEC_BYTES;
 }
 
 static bool check_add_without_spare() {

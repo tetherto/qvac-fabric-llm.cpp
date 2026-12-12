@@ -72,6 +72,7 @@ struct server_context {
     // load the model and initialize llama_context
     // returns true on success
     bool load_model(common_params & params);
+    std::string qvac_last_load_error() const;
 
     // this function will block main thread until termination
     void start_loop();
@@ -102,6 +103,10 @@ struct server_context {
     // limit is rejected as an invalid request. 0 means no limit.
     // note: call after load_model() and before requests arrive
     void qvac_set_media_limits(uint64_t max_image_pixels, uint64_t max_audio_seconds);
+    // Apply the addon's even per-sequence quota after fitting resolves the pool size.
+    // Call after load_model(), before starting the context loop.
+    void qvac_limit_slots();
+    void qvac_set_checkpoint_policy(uint64_t max_bytes, const std::string & directory);
 };
 
 
@@ -154,14 +159,23 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
-private:
-    std::unique_ptr<server_res_generator> handle_completions_impl(
-            const server_http_req & req,
-            server_task_type type,
-            const json & data,
-            const std::vector<raw_buffer> & files,
-            task_response_type res_type,
-            const common_chat_session & chat_session = {});
+    // Embedded QVAC requests retain raw model output and carry media out of band.
+    server_http_res_ptr qvac_chat(const server_http_req & req,
+                                  std::vector<raw_buffer> files,
+                                  server_tokens *         prepared_tokens = nullptr,
+                                  server_task_admission * admission       = nullptr);
+    server_tokens       qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files);
+
+  private:
+    json qvac_prepare(const server_http_req & req, std::vector<raw_buffer> & files, common_chat_session & session);
+    std::unique_ptr<server_res_generator> handle_completions_impl(const server_http_req &         req,
+                                                                  server_task_type                type,
+                                                                  const json &                    data,
+                                                                  const std::vector<raw_buffer> & files,
+                                                                  task_response_type              res_type,
+                                                                  const common_chat_session &     chat_session = {},
+                                                                  server_tokens *         prepared_tokens = nullptr,
+                                                                  server_task_admission * admission       = nullptr);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

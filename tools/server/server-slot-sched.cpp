@@ -5,6 +5,9 @@
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
+#include <fstream>
+#include <random>
 
 //
 // server_prompt
@@ -66,14 +69,14 @@ server_checkpoint_pool::checkpoint_list::iterator server_checkpoint_pool::discar
     // a checkpoint shared with the prompt cache is still read from there, only the slot's reference goes
     if (it->use_count() == 1) {
         // add() and the slot restore create every checkpoint non-const, the list only hands out const views
-        spare.push_back(std::const_pointer_cast<common_prompt_checkpoint>(*it));
+        spare.push_back(std::const_pointer_cast<server_prompt_checkpoint>(*it));
     }
     return checkpoints.erase(it);
 }
 
-common_prompt_checkpoint & server_checkpoint_pool::add(checkpoint_list & checkpoints) {
+server_prompt_checkpoint & server_checkpoint_pool::add(checkpoint_list & checkpoints) {
     if (spare.empty()) {
-        auto cur = std::make_shared<common_prompt_checkpoint>();
+        auto cur = std::make_shared<server_prompt_checkpoint>();
         checkpoints.push_back(cur);
         return *cur;
     }
@@ -188,14 +191,19 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-        },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
+        /*.prompt =*/{
+                      /*.tokens      =*/prompt.tokens.clone(),
+                      /*.checkpoints =*/prompt.checkpoints,
+                      },
+        /*.data   =*/
+        {
+                      /*.main =*/std::move(state_data_tgt),
+                      /*.drft =*/std::move(state_data_dft),
+                      },
+        /*.qvac_spec =*/
+        {                                       },
+        /*.qvac_files =*/
+        {},
     });
 
     return &states.back();
@@ -452,4 +460,160 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     update_cache = update_cache && !task.is_stateless();
 
     return { ret->id, update_cache };
+}
+
+server_checkpoint_directory::server_checkpoint_directory(const std::string & base) {
+    const auto parent = std::filesystem::u8path(base);
+    if (!std::filesystem::is_directory(parent)) {
+        throw std::invalid_argument("cache_checkpoint_dir must be a directory");
+    }
+    std::random_device random;
+    for (int i = 0; i < 64; ++i) {
+        auto candidate = parent / ("qvac-server-ckpt-" + std::to_string(random()) + "-" + std::to_string(random()));
+        if (!std::filesystem::create_directory(candidate)) {
+            continue;
+        }
+        path = std::move(candidate);
+        std::filesystem::permissions(path, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
+        return;
+    }
+    throw std::runtime_error("cannot create private checkpoint directory");
+}
+
+server_checkpoint_directory::~server_checkpoint_directory() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+}
+
+server_checkpoint_file::~server_checkpoint_file() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+void server_prompt_checkpoint::clear() {
+    qvac_user_turn = false;
+    backing.reset();
+    common_prompt_checkpoint::clear();
+}
+
+void server_prompt_checkpoint::clear_dft() {
+    if (backing) {
+        backing->draft_size = 0;
+    }
+    common_prompt_checkpoint::clear_dft();
+}
+
+size_t server_prompt_checkpoint::size() const {
+    return common_prompt_checkpoint::size() + (backing ? backing->target_size + backing->draft_size : 0);
+}
+
+void server_prompt_checkpoint::spill(const std::shared_ptr<server_checkpoint_directory> & directory) {
+    if (!directory || backing || (data_tgt.empty() && data_dft.empty())) {
+        return;
+    }
+    static std::atomic<uint64_t> sequence{ 0 };
+    auto                         file = std::make_shared<server_checkpoint_file>();
+    file->directory                   = directory;
+    file->path                        = directory->path / (std::to_string(sequence.fetch_add(1)) + ".bin");
+    std::ofstream out(file->path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(data_tgt.data()), data_tgt.size());
+    out.write(reinterpret_cast<const char *>(data_dft.data()), data_dft.size());
+    out.close();
+    if (!out) {
+        throw std::runtime_error("cannot write checkpoint payload");
+    }
+    file->target_size = data_tgt.size();
+    file->draft_size  = data_dft.size();
+    backing           = std::move(file);
+    common_state_data{}.swap(data_tgt);
+    common_state_data{}.swap(data_dft);
+}
+
+static common_state_data read_checkpoint(const server_checkpoint_file & file, bool draft) {
+    common_state_data bytes(draft ? file.draft_size : file.target_size);
+    if (bytes.empty()) {
+        return bytes;
+    }
+    std::ifstream in(file.path, std::ios::binary);
+    if (draft) {
+        in.seekg(file.target_size);
+    }
+    in.read(reinterpret_cast<char *>(bytes.data()), bytes.size());
+    if (!in) {
+        throw std::runtime_error("cannot read checkpoint payload");
+    }
+    return bytes;
+}
+
+common_state_data server_prompt_checkpoint::target_data() const {
+    return backing ? read_checkpoint(*backing, false) : data_tgt;
+}
+
+common_state_data server_prompt_checkpoint::draft_data() const {
+    return backing ? read_checkpoint(*backing, true) : data_dft;
+}
+
+bool server_prompt_checkpoint::load_tgt(llama_context * ctx, llama_seq_id seq, llama_state_seq_flags flags) const try {
+    if (!backing) {
+        return common_prompt_checkpoint::load_tgt(ctx, seq, flags);
+    }
+    const auto bytes = target_data();
+    return ctx && !bytes.empty() &&
+           llama_state_seq_set_data_ext(ctx, bytes.data(), bytes.size(), seq, flags) == bytes.size();
+} catch (const std::exception &) {
+    return false;
+}
+
+bool server_prompt_checkpoint::load_dft(llama_context * ctx, llama_seq_id seq, llama_state_seq_flags flags) const try {
+    if (!backing) {
+        return common_prompt_checkpoint::load_dft(ctx, seq, flags);
+    }
+    const auto bytes = draft_data();
+    return bytes.empty() ||
+           (ctx && llama_state_seq_set_data_ext(ctx, bytes.data(), bytes.size(), seq, flags) == bytes.size());
+} catch (const std::exception &) {
+    return false;
+}
+
+server_state_files::server_state_files(std::shared_ptr<server_checkpoint_directory> directory) :
+    directory(std::move(directory)) {
+    static std::atomic<uint64_t> sequence{ 0 };
+    const auto                   name = "state-" + std::to_string(sequence.fetch_add(1));
+    target                            = this->directory->path / (name + "-target.bin");
+    draft                             = this->directory->path / (name + "-draft.bin");
+}
+
+server_state_files::~server_state_files() {
+    std::error_code ec;
+    std::filesystem::remove(target, ec);
+    std::filesystem::remove(draft, ec);
+}
+
+static std::string qvac_state_filename(const std::filesystem::path & path) {
+    const auto value = path.u8string();
+    return { value.begin(), value.end() };
+}
+
+bool server_state_files::save(llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq) {
+    target_bytes = llama_state_seq_save_file(ctx_tgt, qvac_state_filename(target).c_str(), seq, nullptr, 0);
+    if (!target_bytes) {
+        return false;
+    }
+    if (ctx_dft) {
+        draft_bytes = llama_state_seq_save_file(ctx_dft, qvac_state_filename(draft).c_str(), seq, nullptr, 0);
+        if (!draft_bytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool server_state_files::load(llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq) const {
+    llama_token unused;
+    size_t      count = 0;
+    if (!llama_state_seq_load_file(ctx_tgt, qvac_state_filename(target).c_str(), seq, &unused, 1, &count)) {
+        return false;
+    }
+    return !draft_bytes ||
+           (ctx_dft && llama_state_seq_load_file(ctx_dft, qvac_state_filename(draft).c_str(), seq, &unused, 1, &count));
 }
