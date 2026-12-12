@@ -22,6 +22,30 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 // Work buffer size for im2col operations in CONV2D
 #define GGML_IM2COL_WORK_SIZE (16 * 1024 * 1024)
 
+// cblas_sgemm does its own blocking, simd_gemm needs the packed input in cache
+#if defined(GGML_USE_ACCELERATE)
+#define GGML_CONV_2D_PACK_SIZE (4 * 1024 * 1024)
+#define GGML_CONV_2D_CHUNK_MAX 1024
+#else
+#define GGML_CONV_2D_PACK_SIZE (256 * 1024)
+#define GGML_CONV_2D_CHUNK_MAX 256
+#endif
+#define GGML_CONV_2D_CHUNK_MIN 32
+
+static inline int64_t ggml_conv_2d_chunk_pixels(int64_t knl_n) {
+    int64_t n = GGML_CONV_2D_PACK_SIZE / (knl_n * (int64_t) sizeof(float));
+    n -= n % GGML_CONV_2D_CHUNK_MIN;
+    if (n < GGML_CONV_2D_CHUNK_MIN) n = GGML_CONV_2D_CHUNK_MIN;
+    if (n > GGML_CONV_2D_CHUNK_MAX) n = GGML_CONV_2D_CHUNK_MAX;
+    return n;
+}
+
+static inline size_t ggml_conv_2d_work_size(int64_t knl_n, int64_t c_out, bool kernel_is_f32, int n_tasks) {
+    const size_t per_thread = (size_t) (knl_n + c_out) * ggml_conv_2d_chunk_pixels(knl_n) * sizeof(float);
+    const size_t kernel     = kernel_is_f32 ? 0 : (size_t) knl_n * c_out * sizeof(float);
+    return kernel + per_thread * n_tasks;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif

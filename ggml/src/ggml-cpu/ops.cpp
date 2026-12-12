@@ -8312,12 +8312,140 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
     }
 }
 
+// [lo, hi): the x in [x0, x1) with 0 <= x * stride + off < size
+static inline void ggml_window_range(int64_t off, int64_t stride, int64_t size, int64_t x0, int64_t x1, int64_t & lo, int64_t & hi) {
+    const auto first_at = [&](int64_t col) { return col > off ? (col - off + stride - 1) / stride : 0; };
+    lo = std::min(std::max(first_at(0),    x0), x1);
+    hi = std::min(std::max(first_at(size), lo), x1);
+}
+
+static inline void ggml_conv_2d_pack_tap(float * out, const float * src_row, int64_t src_w, int64_t x0, int64_t n, int64_t off, int64_t stride) {
+    if (!src_row) {
+        std::fill(out, out + n, 0.0f);
+        return;
+    }
+    int64_t lo;
+    int64_t hi;
+    ggml_window_range(off, stride, src_w, x0, x0 + n, lo, hi);
+    std::fill(out, out + (lo - x0), 0.0f);
+    if (stride == 1) {
+        memcpy(out + (lo - x0), src_row + lo + off, (hi - lo) * sizeof(float));
+    } else {
+        for (int64_t x = lo; x < hi; ++x) {
+            out[x - x0] = src_row[x * stride + off];
+        }
+    }
+    std::fill(out + (hi - x0), out + n, 0.0f);
+}
+
+// per chunk of n output pixels: out[c_out][n] = kernel[c_out][knl_n] x pack[knl_n][n]
+static void ggml_compute_forward_conv_2d_packed(const ggml_compute_params * params,
+                                                const ggml_tensor *         kernel,  // [KW, KH, IC, OC]
+                                                const ggml_tensor *         src,     // [W, H, C, N]
+                                                ggml_tensor *               dst) {   // [OW, OH, OC, N]
+    const int32_t s0 = dst->op_params[0];
+    const int32_t s1 = dst->op_params[1];
+    const int32_t p0 = dst->op_params[2];
+    const int32_t p1 = dst->op_params[3];
+    const int32_t d0 = dst->op_params[4];
+    const int32_t d1 = dst->op_params[5];
+
+    const int64_t c_in   = src->ne[2];
+    const int64_t c_out  = kernel->ne[3];
+    const int64_t src_w  = src->ne[0];
+    const int64_t src_h  = src->ne[1];
+    const int64_t knl_w  = kernel->ne[0];
+    const int64_t knl_h  = kernel->ne[1];
+    const int64_t dst_w  = dst->ne[0];
+    const int64_t dst_h  = dst->ne[1];
+    const int64_t knl_hw = knl_w * knl_h;
+    const int64_t knl_n  = knl_hw * c_in;
+    const int64_t chunk  = ggml_conv_2d_chunk_pixels(knl_n);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    char *        wdata = (char *) params->wdata;
+    const float * knl   = (const float *) kernel->data;
+
+    if (kernel->type == GGML_TYPE_F16) {
+        float * knl_f32  = (float *) wdata;
+        const int64_t r0 = c_out * ith / nth;
+        const int64_t r1 = c_out * (ith + 1) / nth;
+        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) kernel->data + r0 * knl_n, knl_f32 + r0 * knl_n, (r1 - r0) * knl_n);
+        ggml_barrier(params->threadpool);
+        knl    = knl_f32;
+        wdata += c_out * knl_n * sizeof(float);
+    }
+
+    float * pack = (float *) (wdata + (size_t) ith * (knl_n + c_out) * chunk * sizeof(float));
+    float * out  = pack + knl_n * chunk;
+
+    const int64_t rows_per_chunk = dst_w >= chunk ? 1 : chunk / dst_w;
+    const int64_t cols_per_chunk = dst_w >= chunk ? chunk : dst_w;
+
+    const int64_t rows_total = dst->ne[3] * dst_h;
+    const int64_t row0       = rows_total * ith / nth;
+    const int64_t row1       = rows_total * (ith + 1) / nth;
+
+    for (int64_t row = row0, nr = 0; row < row1; row += nr) {
+        const int64_t b = row / dst_h;
+        const int64_t y = row % dst_h;
+        nr = std::min(rows_per_chunk, std::min(row1 - row, dst_h - y));
+
+        for (int64_t x0 = 0; x0 < dst_w; x0 += cols_per_chunk) {
+            const int64_t nc = std::min(cols_per_chunk, dst_w - x0);
+            const int64_t n  = nr * nc;
+
+            for (int64_t ic = 0; ic < c_in; ++ic) {
+                const char * plane = (const char *) src->data + b * src->nb[3] + ic * src->nb[2];
+                for (int64_t ky = 0; ky < knl_h; ++ky) {
+                    for (int64_t kx = 0; kx < knl_w; ++kx) {
+                        float * tap = pack + (ic * knl_hw + ky * knl_w + kx) * n;
+                        for (int64_t r = 0; r < nr; ++r) {
+                            const int64_t sy      = (y + r) * s1 + ky * d1 - p1;
+                            const float * src_row = sy >= 0 && sy < src_h ? (const float *) (plane + sy * src->nb[1]) : nullptr;
+                            ggml_conv_2d_pack_tap(tap + r * nc, src_row, src_w, x0, nc, kx * d0 - p0, s0);
+                        }
+                    }
+                }
+            }
+
+            float * dst0 = (float *) ((char *) dst->data + b * dst->nb[3] + y * dst->nb[1]) + x0;
+#if defined(GGML_USE_ACCELERATE)
+            // ACCELERATE_NEW_LAPACK selects a cblas_sgemm that exists from these releases
+            if (__builtin_available(macOS 13.3, iOS 16.4, tvOS 16.4, watchOS 9.4, *)) {
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int) c_out, (int) n, (int) knl_n,
+                            1.0f, knl, (int) knl_n, pack, (int) n, 0.0f, dst0, (int) (dst->nb[2] / sizeof(float)));
+                continue;
+            }
+#endif
+            memset(out, 0, c_out * n * sizeof(float));
+            simd_gemm(out, knl, pack, (int) c_out, (int) knl_n, (int) n);
+            for (int64_t oc = 0; oc < c_out; ++oc) {
+                memcpy((char *) dst0 + oc * dst->nb[2], out + oc * n, n * sizeof(float));
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_conv_2d(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+
+    const bool packed = !params->use_ref
+        && ggml_is_contiguous(src0)
+        && src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float)
+        && dst->type  == GGML_TYPE_F32 && ggml_is_contiguous(dst)
+        && params->wsize >= ggml_conv_2d_work_size(src0->ne[0] * src0->ne[1] * src0->ne[2], src0->ne[3],
+                                                   src0->type == GGML_TYPE_F32, params->nth);
+    if (packed) {
+        ggml_compute_forward_conv_2d_packed(params, src0, src1, dst);
+        return;
+    }
 
     ggml_compute_forward_conv_2d_impl(params, src0, src1, dst, src0->type);
 }
@@ -8861,6 +8989,44 @@ void ggml_compute_forward_pool_1d(
 
 // ggml_compute_forward_pool_2d
 
+template <typename src_t>
+static void ggml_pool_2d_row(float * out, const ggml_tensor * src, const char * plane, int64_t n, int64_t oy, ggml_op_pool op,
+                             int k0, int k1, int s0, int s1, int p0, int p1) {
+    constexpr auto to_f32 = type_conversion_table<src_t>::to_f32;
+    const bool     is_max = op == GGML_OP_POOL_MAX;
+
+    std::fill(out, out + n, is_max ? -FLT_MAX : 0.0f);
+
+    for (int ky = 0; ky < k1; ++ky) {
+        const int64_t iy = oy * s1 - p1 + ky;
+        if (iy < 0 || iy >= src->ne[1]) {
+            continue;
+        }
+        const src_t * src_row = (const src_t *) (plane + iy * src->nb[1]);
+        for (int kx = 0; kx < k0; ++kx) {
+            const int64_t off = kx - p0;
+            int64_t lo;
+            int64_t hi;
+            ggml_window_range(off, s0, src->ne[0], 0, n, lo, hi);
+            if (is_max) {
+                for (int64_t x = lo; x < hi; ++x) {
+                    out[x] = std::max(to_f32(src_row[x * s0 + off]), out[x]);
+                }
+            } else {
+                for (int64_t x = lo; x < hi; ++x) {
+                    out[x] += to_f32(src_row[x * s0 + off]);
+                }
+            }
+        }
+    }
+
+    if (!is_max) {
+        for (int64_t x = 0; x < n; ++x) {
+            out[x] /= k0 * k1;
+        }
+    }
+}
+
 void ggml_compute_forward_pool_2d(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -8868,10 +9034,6 @@ void ggml_compute_forward_pool_2d(
     const ggml_tensor * src = dst->src[0];
 
     assert(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
-
-    if (params->ith != 0) {
-        return;
-    }
 
     const int32_t * opts = (const int32_t *)dst->op_params;
 
@@ -8882,67 +9044,26 @@ void ggml_compute_forward_pool_2d(
     const int s1 = opts[4];
     const int p0 = opts[5];
     const int p1 = opts[6];
-    const char * cdata = (const char*)src->data;
-    const char * const data_end = cdata + ggml_nbytes(src);
+
+    if (op != GGML_OP_POOL_AVG && op != GGML_OP_POOL_MAX) {
+        GGML_ABORT("fatal error");
+    }
 
     const int64_t px = dst->ne[0];
     const int64_t py = dst->ne[1];
     const int64_t pa = px * py;
 
-    float * dplane = (float *)dst->data;
+    const int64_t n_planes = src->ne[2] * src->ne[3];
+    const int64_t plane0   = n_planes * params->ith / params->nth;
+    const int64_t plane1   = n_planes * (params->ith + 1) / params->nth;
 
-    const int ka = k0 * k1;
-    const int offset0 = -p0;
-    const int offset1 = -p1;
+    const auto pool_row = src->type == GGML_TYPE_F32 ? ggml_pool_2d_row<float> : ggml_pool_2d_row<ggml_fp16_t>;
 
-    while (cdata < data_end) {
-        for (int oy = 0; oy < py; ++oy) {
-            float * const drow = dplane + oy * px;
-            float * const out  = drow;
-
-            for (int ox = 0; ox < px; ++ox) {
-                float res = 0;
-                switch (op) {
-                    case GGML_OP_POOL_AVG: res = 0;        break;
-                    case GGML_OP_POOL_MAX: res = -FLT_MAX; break;
-                    case GGML_OP_POOL_COUNT: GGML_ABORT("fatal error");
-                }
-
-                const int ix = offset0 + ox * s0;
-                const int iy = offset1 + oy * s1;
-
-                for (int ky = 0; ky < k1; ++ky) {
-                    if (iy + ky < 0 || iy + ky >= src->ne[1]) {
-                        continue;
-                    }
-
-                    const void * srow = (const void *)(cdata + src->nb[1] * (iy + ky));
-                    for (int kx = 0; kx < k0; ++kx) {
-                        int j = ix + kx;
-                        if (j < 0 || j >= src->ne[0]) {
-                            continue;
-                        }
-
-                        const float srow_j = (src->type == GGML_TYPE_F32) ? ((const float*)srow)[j] : GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t*)srow)[j]);
-                        switch (op) {
-                            case GGML_OP_POOL_AVG: res += srow_j;                break;
-                            case GGML_OP_POOL_MAX: res =  std::max(srow_j, res); break;
-                            case GGML_OP_POOL_COUNT:               GGML_ABORT("fatal error");
-                        }
-                    }
-                }
-                switch (op) {
-                    case GGML_OP_POOL_AVG:           res /= ka; break;
-                    case GGML_OP_POOL_MAX:                      break;
-                    case GGML_OP_POOL_COUNT: GGML_ABORT("fatal error");
-                }
-
-                out[ox] = res;
-            }
+    for (int64_t ip = plane0; ip < plane1; ++ip) {
+        const char * plane = (const char *) src->data + (ip / src->ne[2]) * src->nb[3] + (ip % src->ne[2]) * src->nb[2];
+        for (int64_t oy = 0; oy < py; ++oy) {
+            pool_row((float *) dst->data + ip * pa + oy * px, src, plane, px, oy, op, k0, k1, s0, s1, p0, p1);
         }
-
-        cdata  += src->nb[2];
-        dplane += pa;
     }
 }
 
