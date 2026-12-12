@@ -2286,6 +2286,8 @@ typedef struct {
     size_t                          dst_nb2;
     uint32_t                        start_row;
     uint32_t                        cne1;
+    uint32_t                        scale_shift;
+    bool                            at_limit[HTP_MAX_NHVX];
 } output_transfer_scattered_task_state_t;
 
 static void transfer_activation_chunk_gathered_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void *data) {
@@ -2334,10 +2336,10 @@ static void transfer_output_chunk_scattered_worker_fn(const htp_thread_t * th, u
     int n_rows = hex_smin(st->cne1 - start_row, chunk_size);
     if (n_rows > 0) {
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, chunk_idx);
-        transfer_output_chunk_fp16_to_fp32_scattered(
+        st->at_limit[i] = transfer_output_chunk_fp16_to_fp32_scattered(
             st->dst, st->vtcm_src, start_row, vtcm_start_row, n_rows, st->n_cols,
             st->matrix_rows, st->cur_a, st->mapping_stride,
-            st->dst_nb1, st->dst_nb2, st->cne1);
+            st->dst_nb1, st->dst_nb2, st->cne1, st->scale_shift);
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, chunk_idx);
     }
 }
@@ -3481,7 +3483,7 @@ static void transfer_activation_chunk_gathered_threaded(
     work_queue_run(ctx->hvx_queue, worker_fn, &state, actual_hvx);
 }
 
-static void transfer_output_chunk_scattered_threaded(
+static bool transfer_output_chunk_scattered_threaded(
             struct htp_context *ctx,
             float *dst,
             const __fp16 *vtcm_src,
@@ -3494,8 +3496,9 @@ static void transfer_output_chunk_scattered_threaded(
             size_t dst_nb1,
             size_t dst_nb2,
             int cne1,
-            int n_hvx) {
-    if (n_rows <= 0) return;
+            int n_hvx,
+            uint32_t scale_shift) {
+    if (n_rows <= 0) return false;
     int chunks_per_hvx = hmx_ceil_div(n_rows, n_hvx);
     chunks_per_hvx = hex_align_up(chunks_per_hvx, 2);
 
@@ -3515,9 +3518,17 @@ static void transfer_output_chunk_scattered_threaded(
         .dst_nb2           = dst_nb2,
         .start_row         = start_row,
         .cne1              = cne1,
+        .scale_shift       = scale_shift,
     };
 
     work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &state, actual_hvx);
+
+    for (int i = 0; i < actual_hvx; ++i) {
+        if (state.at_limit[i]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int hmx_mm_id_2d_f32(struct htp_context *ctx,
@@ -3660,15 +3671,32 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                dma_dst_stride, dma_src_stride, dma_width_bytes, height_next);
             }
 
-            // C: HMX Compute (Queue-based)
+            // Compute and store at unit scale first to keep the precision of in-range results.
             hmx_matmul_job_init(&job, vtcm_output, vtcm_f16_act, (__fp16 *) vtcm_weight_bufs[i % 2], vtcm_scales, n_row_tiles, n_col_tiles, k / HTP_MM_HMX_TILE_N_ROWS);
-            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job));
-            hmx_queue_pop(ctx->hmx_queue);
+            uint32_t scale_shift = 0;
+            for (;;) {
+                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job));
+                hmx_queue_pop(ctx->hmx_queue);
 
-            // D: Output Store
-            transfer_output_chunk_scattered_threaded(
-                ctx, dst + nc, vtcm_output, (int) mr, (int) n_rows, (int) n_cols,
-                matrix_rows, cur_a, mapping_stride, dst_nb1, dst_nb2, cne1, n_hvx);
+                if (!transfer_output_chunk_scattered_threaded(
+                        ctx, dst + nc, vtcm_output, (int) mr, (int) n_rows, (int) n_cols,
+                        matrix_rows, cur_a, mapping_stride, dst_nb1, dst_nb2, cne1, n_hvx, scale_shift)) {
+                    break;
+                }
+
+                if (scale_shift == 24) {
+                    // Keep the stored results, including lanes that could not be recovered by scaling.
+                    break;
+                }
+
+                // Retry at a lower multiplier. The high FP16 half remains zero for the bias.
+                scale_shift += 4;
+                const uint32_t scale_fp16 = scale_shift <= 14 ? (15 - scale_shift) << 10 : 1u << (24 - scale_shift);
+                hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(scale_fp16));
+            }
+            if (scale_shift) {
+                hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+            }
         }
     }
 

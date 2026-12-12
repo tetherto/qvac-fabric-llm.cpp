@@ -2617,6 +2617,13 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
 
+        struct mix_input {
+            ggml_tensor * states = nullptr;
+            ggml_tensor * transposed_states = nullptr;
+        };
+        mix_input build_mix_input(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur);
+        ggml_tensor * mix(const mix_input & input, ggml_tensor * query);
+
         // the normalized state stacks of mix(), keyed by their tensors
         ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;

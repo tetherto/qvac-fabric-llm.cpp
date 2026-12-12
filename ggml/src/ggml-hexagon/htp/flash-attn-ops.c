@@ -122,7 +122,7 @@ struct hmx_fa_context {
     const struct htp_tensor *      sinks;  // attention sinks (src[4]), NULL if absent
     const struct htp_tensor *      k;
     const struct htp_tensor *      v;
-    bool         pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2
+    bool         pipeline;  // use the double-buffered HMX layout
     uint32_t     n_hvx;
 
     // Op parameters
@@ -174,12 +174,13 @@ struct hmx_fa_context {
     HVX_Vector * vtcm_row_bufs;        // Per-HVX softmax row scratch [n_hvx][2][Bc/64]
     uint8_t *    vtcm_hmx_scales_id;   // HMX output scales (identity)
     uint8_t *    vtcm_hmx_scales_qk;   // HMX output scales (qk_scale)
-    __fp16 *     vtcm_mask_buf;        // VTCM mask buffer [Br * m_line], DMA'd per KV block
+    __fp16 *     vtcm_mask_buf;        // Base of the mask staging slots
     __fp16 *     vtcm_slopes;          // ALiBi slopes [g_br]
     float *      vtcm_sinks;           // Attention sinks
     __fp16 *     ddr_slopes;           // ALiBi slopes staging buffer in DDR [g_br]
     size_t       row_buf_stride;       // HVX vectors per row buffer (Bc/64)
     size_t       mask_buf_row_stride;  // elements (__fp16) per row in mask buffer
+    size_t       mask_buf_slot_bytes;
     size_t       q_tile_bytes;
     size_t       k_tile_bytes;
     size_t       o_tile_bytes;
@@ -1919,6 +1920,10 @@ static __attribute__((noinline)) void fa_compute_slopes(
     hvx_copy_f16_aa((uint8_t *)slopes, (const uint8_t *)temp_slopes, n_rows_g);
 }
 
+static inline __fp16 * fa_mask_slot(const struct hmx_fa_context * factx, size_t slot) {
+    return (__fp16 *) ((uint8_t *) factx->vtcm_mask_buf + slot * factx->mask_buf_slot_bytes);
+}
+
 static void fa_push_mask_dma_gqa(
     dma_queue *               dma_q,
     const struct htp_tensor * mask,
@@ -1930,14 +1935,16 @@ static void fa_push_mask_dma_gqa(
     uint32_t                  m_line_bytes,
     uint32_t                  kv_rows,
     uint32_t                  n_rows_q,
-    struct hmx_fa_context *   factx
+    const struct hmx_fa_context * factx,
+    size_t                    slot
 ) {
+    uint8_t * mask_buf = (uint8_t *) fa_mask_slot(factx, slot);
     for (uint32_t g = 0; g < G; ++g) {
         const uint32_t h_idx = kv_head * G + g;
         const uint32_t im2 = fastmodulo(h_idx, mask->ne[2], &factx->src3_div2);
         const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] +
                                   im2 * mask->nb[2] + im3 * mask->nb[3] + kv_start * sizeof(__fp16);
-        uint8_t * ms_dst = (uint8_t *) factx->vtcm_mask_buf + g * m_line_bytes;
+        uint8_t * ms_dst = mask_buf + g * m_line_bytes;
         dma_queue_push(dma_q, dma_make_data(ms_dst, ms_src), G * m_line_bytes, mask->nb[1], kv_rows * sizeof(__fp16), n_rows_q);
     }
 }
@@ -1964,7 +1971,7 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor 
             const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + prefetch_start * sizeof(__fp16);
             dma_cache_fa_push(dma_q, factx->m_cache, ms_src, m_line_bytes, mask->nb[1], prefetch_rows * sizeof(__fp16), n_rows_q);
         } else {
-            fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, prefetch_start, kv_head, G, m_line_bytes, prefetch_rows, n_rows_q, factx);
+            fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, prefetch_start, kv_head, G, m_line_bytes, prefetch_rows, n_rows_q, factx, prefetch_buf);
         }
     }
 }
@@ -2129,7 +2136,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // Build the VTCM layout once (shared with the host estimator) and place every
     // scratch buffer at its computed offset. Padded head dims size the HMX tiles.
     struct hmx_fa_vtcm_layout L;
-    hmx_fa_vtcm_layout_build(&L, G, DK_pad, DV_pad, Br, Bc, n_hvx, pipeline, factx.is_q_fp32, factx.sinks != NULL, factx.n_heads);
+    const bool mask_per_head = mask && !factx.mask_broadcast;
+    hmx_fa_vtcm_layout_build(&L, G, DK_pad, DV_pad, Br, Bc, n_hvx, pipeline, factx.is_q_fp32, factx.sinks != NULL, factx.n_heads, mask_per_head);
 
     if (L.total_bytes > ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -2166,6 +2174,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.vtcm_hmx_scales_qk  = VTCM_LAYOUT_PTR(uint8_t, base, L.off_hmx_scales_qk);
     factx.vtcm_mask_buf       = VTCM_LAYOUT_PTR(__fp16, base, L.off_mask_buf);
     factx.mask_buf_row_stride = L.mask_buf_row_stride;
+    factx.mask_buf_slot_bytes = L.m_buf_slot_bytes;
     factx.q_tile_bytes        = L.q_tile_bytes;
     factx.k_tile_bytes        = L.k_tile_bytes;
     factx.o_tile_bytes        = L.o_tile_bytes;
@@ -2183,7 +2192,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
     factx.ddr_slopes = ddr->slopes;
     factx.m_cache    = &octx->dma_cache_fa[0];
-    dma_cache_fa_init(factx.m_cache, (uint8_t *) factx.vtcm_mask_buf, L.m_buf_slot_bytes, HMX_FA_DMA_CACHE_SIZE);
+    if (factx.mask_broadcast) {
+        dma_cache_fa_init(factx.m_cache, (uint8_t *) factx.vtcm_mask_buf, L.m_buf_slot_bytes, HMX_FA_DMA_CACHE_SIZE);
+    }
 
     // Head-dim padding: the K/V DMA staging buffers and the flat-Q buffer are laid out
     // with padded row strides (size_{k,v,q}_row_padded, covering D_pad columns) but the
@@ -2286,7 +2297,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
                             } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
+                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx, 0);
                             }
                         }
                     }
@@ -2355,7 +2366,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 current_mask_vtcm = (__fp16 *) dma_queue_pop(dma_q).dst;
                             } else {
                                 fa_pop_mask_dma_gqa(dma_q, G);
-                                current_mask_vtcm = factx.vtcm_mask_buf;
+                                current_mask_vtcm = fa_mask_slot(&factx, buf_idx);
                             }
                         }
 
@@ -2487,7 +2498,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + kv_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], kv_rows * sizeof(__fp16), n_rows_q);
                             } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, kv_start, kv_head, G, m_line_bytes, kv_rows, n_rows_q, &factx);
+                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, kv_start, kv_head, G, m_line_bytes, kv_rows, n_rows_q, &factx, 0);
                             }
                         }
 
@@ -2611,7 +2622,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
                                 dma_cache_fa_push(dma_q, factx.m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
                             } else {
-                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, next_kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
+                                fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, next_kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx, 0);
                             }
                         }
                     }

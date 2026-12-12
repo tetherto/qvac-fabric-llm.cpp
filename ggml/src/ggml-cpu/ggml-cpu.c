@@ -3403,6 +3403,74 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static int ggml_cpu_try_sum_expert_views(const struct ggml_cgraph * graph, int index,
+                                       const struct ggml_compute_params * params) {
+    enum { N_EXPERT_VIEWS = 8 };
+    const enum ggml_op adds[] = {
+        GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD,
+    };
+    const struct ggml_tensor * first = graph->nodes[index];
+    const struct ggml_tensor * sources[N_EXPERT_VIEWS] = { first->src[0], first->src[1] };
+    const struct ggml_tensor * packed = sources[0]->view_src;
+    if (!packed || sources[1]->view_src != packed ||
+            packed->type != GGML_TYPE_F32 || packed->ne[1] != N_EXPERT_VIEWS ||
+            !ggml_can_fuse(graph, index, adds, N_EXPERT_VIEWS - 1)) {
+        return 0;
+    }
+
+    const struct ggml_tensor * dst = graph->nodes[index + N_EXPERT_VIEWS - 2];
+    if (dst->ne[2] != 1 || dst->ne[3] != 1 || !ggml_is_contiguous(dst)) {
+        return 0;
+    }
+    const uintptr_t packed_start = (uintptr_t) packed->data;
+    const uintptr_t packed_end = packed_start + ggml_nbytes(packed);
+    for (int i = 0; i < N_EXPERT_VIEWS - 1; ++i) {
+        const struct ggml_tensor * add = graph->nodes[index + i];
+        const uintptr_t start = (uintptr_t) add->data;
+        if (add->type != GGML_TYPE_F32 || add->nb[0] != sizeof(float) ||
+                (start < packed_end && packed_start < start + ggml_nbytes(add)) ||
+                (i > 0 && add->src[0] != graph->nodes[index + i - 1])) {
+            return 0;
+        }
+        sources[i + 1] = add->src[1];
+    }
+    for (int i = 0; i < N_EXPERT_VIEWS; ++i) {
+        if (sources[i]->type != GGML_TYPE_F32 || sources[i]->view_src != packed ||
+                sources[i]->nb[0] != sizeof(float) || !ggml_are_same_shape(sources[i], dst)) {
+            return 0;
+        }
+    }
+
+    const int64_t cols = (dst->ne[0] + params->nth - 1) / params->nth;
+    const int64_t end = MIN(dst->ne[0], cols * (params->ith + 1));
+    for (int64_t row = 0; row < dst->ne[1]; ++row) {
+        float * output = (float *) ((char *) dst->data + row * dst->nb[1]);
+        const float * input[N_EXPERT_VIEWS];
+        for (int i = 0; i < N_EXPERT_VIEWS; ++i) {
+            input[i] = (const float *) ((const char *) sources[i]->data + row * sources[i]->nb[1]);
+        }
+        int64_t col = cols * params->ith;
+        // Preserve the left-to-right ADD order for each element.
+        for (; col + 4 <= end; col += 4) {
+            float32x4_t sum = vld1q_f32(input[0] + col);
+            for (int i = 1; i < N_EXPERT_VIEWS; ++i) {
+                sum = vaddq_f32(sum, vld1q_f32(input[i] + col));
+            }
+            vst1q_f32(output + col, sum);
+        }
+        for (; col < end; ++col) {
+            float sum = input[0][col];
+            for (int i = 1; i < N_EXPERT_VIEWS; ++i) {
+                sum += input[i][col];
+            }
+            output[col] = sum;
+        }
+    }
+    return N_EXPERT_VIEWS - 2;
+}
+#endif
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3414,6 +3482,12 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (node->op == GGML_OP_ADD) {
+        return ggml_cpu_try_sum_expert_views(cgraph, node_n, params);
+    }
+#endif
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion

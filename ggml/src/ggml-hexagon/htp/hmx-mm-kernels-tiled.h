@@ -1856,7 +1856,19 @@ static void transfer_activation_chunk_fp32_to_fp16_gathered_flat(
     }
 }
 
-static void transfer_output_chunk_fp16_to_fp32_scattered(
+static inline void hmx_store_scattered_row(float *dst, HVX_Vector value, HVX_Vector scale, bool retry) {
+    if (retry) {
+        const HVX_Vector previous = hvx_vmemu(dst);
+        const HVX_Vector magnitude = Q6_V_vand_VV(previous, Q6_V_vsplat_R(0x7fffffff));
+        // Preserve lanes below the FP32 encoding of the FP16 limit (65504).
+        const HVX_VectorPred at_limit = Q6_Q_vcmp_gt_VuwVuw(magnitude, Q6_V_vsplat_R(0x477fdfff));
+        const HVX_Vector restored = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(value, scale));
+        value = Q6_V_vmux_QVV(at_limit, restored, previous);
+    }
+    hvx_vmemu(dst) = value;
+}
+
+static bool transfer_output_chunk_fp16_to_fp32_scattered(
             float *restrict dst,
             const __fp16 *restrict vtcm_src,
             uint32_t start_row,
@@ -1868,11 +1880,16 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
             uint32_t mapping_stride,
             size_t dst_nb1,
             size_t dst_nb2,
-            uint32_t cne1) {
+            uint32_t cne1,
+            uint32_t scale_shift) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
     const size_t tile_row_stride = (n_cols / HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS;
 
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
+    const HVX_Vector scale = Q6_V_vsplat_R((127 + scale_shift) << 23);
+    const HVX_Vector first_row = Q6_V_vsplat_R(0x0000ffff); // even halfwords belong to the first row
+    const bool retry = scale_shift != 0;
+    HVX_Vector peak = Q6_V_vzero();
 
     for (size_t r = 0; r < n_rows; r += 2) {
         uint32_t r_idx0 = start_row + r + 0;
@@ -1898,12 +1915,23 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
             const size_t c0 = c / HTP_MM_HMX_TILE_N_COLS;
             const __fp16 *tile = row_base + c0 * HTP_MM_HMX_TILE_N_ELMS;
             HVX_Vector v = ((const HVX_Vector *) tile)[r1];
+            HVX_Vector magnitude = hvx_vec_abs_f16(v);
+            if (!output_row1) {
+                magnitude = Q6_V_vand_VV(first_row, magnitude);
+            }
+            peak = Q6_Vuh_vmax_VuhVuh(peak, magnitude);
             HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
 
-            hvx_vmemu(output_row0 + c) = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+            hmx_store_scattered_row(output_row0 + c, Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp)), scale, retry);
             if (output_row1) {
-                hvx_vmemu(output_row1 + c) = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+                hmx_store_scattered_row(output_row1 + c, Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp)), scale, retry);
             }
         }
     }
+
+    // Unsigned bit comparisons catch both saturation at 65504 and non-finite results.
+    for (int width = sizeof(__fp16); width < VLEN; width *= 2) {
+        peak = Q6_Vuh_vmax_VuhVuh(peak, Q6_V_vror_VR(peak, width));
+    }
+    return (Q6_R_vextract_VR(peak, 0) & 0xffff) >= 0x7bff;
 }

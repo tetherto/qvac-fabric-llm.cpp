@@ -2884,6 +2884,34 @@ struct test_get_rows_repeat_overwrite : public test_get_rows_repeat {
     }
 };
 
+struct test_get_rows_repeat_alias : public test_get_rows_repeat {
+    test_get_rows_repeat_alias() : test_get_rows_repeat(1, 128, 8, 13) {}
+
+    std::string vars() override { return test_get_rows_repeat::vars() + ",alias=1"; }
+
+    bool expect_fusion() override { return false; }
+    bool expect_no_fusion() override { return has_fusion_counter; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_get_rows_repeat::build_graph(ctx);
+        // REPEAT has finished reading the source when the unfused GET_ROWS runs.
+        out->view_src = out->src[0]->src[0];
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_get_rows_repeat::initialize_tensors(ctx);
+        std::vector<float> scales(m);
+        std::iota(scales.begin(), scales.end(), 1.0f);
+        std::vector<int32_t> indices(r * tokens);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            indices[i] = i % 2 == 0 ? m - 1 : 0;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "in"), scales.data(), 0, scales.size() * sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rows"), indices.data(), 0, indices.size() * sizeof(int32_t));
+    }
+};
+
 struct test_get_rows : public test_case {
     const ggml_type type;
     const int n; // cols
@@ -11661,6 +11689,34 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// HMX stores routed dot products in FP16 tiles before widening them to FP32.
+struct test_mul_mat_id_hmx_large_sums : public test_mul_mat_id {
+    explicit test_mul_mat_id_hmx_large_sums(ggml_type type)
+        : test_mul_mat_id(type, GGML_TYPE_F32, 2, 2, true, 32, 9, 1024) {}
+
+    std::string vars() override { return test_mul_mat_id::vars() + ",hmx_large_sums=1"; }
+
+    bool skip_backend(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return std::strcmp(ggml_backend_reg_name(reg), "HTP") != 0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        auto * weights = ggml_get_tensor(ctx, "as");
+        auto * activation = ggml_get_tensor(ctx, "b");
+        init_tensor_uniform(weights, -1.0f, -1.0f);
+        init_mul_mat_id_ids(ctx, n_mats);
+
+        // Mix in-range and out-of-range results within the same tile, including its last row.
+        const std::array<float, 9> values = {128, -2048, 0x1p-10f, 16, 0, 32, 1024, 0x1p-11f, -128};
+        std::vector<float> row(k);
+        for (size_t i = 0; i < values.size(); ++i) {
+            std::fill(row.begin(), row.end(), values[i]);
+            ggml_backend_tensor_set(activation, row.data(), i * activation->nb[2], row.size() * sizeof(float));
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -19159,6 +19215,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_get_rows_repeat(67, 16, 4, 33));
     test_cases.emplace_back(new test_get_rows_repeat_overwrite());
+    test_cases.emplace_back(new test_get_rows_repeat_alias());
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
@@ -21636,6 +21693,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32, 1024, 10, false, 256, n, 128));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
+    test_cases.emplace_back(new test_mul_mat_id_hmx_large_sums(GGML_TYPE_Q2_0));
+    test_cases.emplace_back(new test_mul_mat_id_hmx_large_sums(GGML_TYPE_NVFP4));
 
     // multiple blocks per row: exercises the block-stride loop and the
     // per-expert base offset, which k == 256 alone leaves untested
@@ -23053,6 +23112,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 512, 3, true, true, 8, 10, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
+    // Inkling 2 Mini prefill and a wider GQA group with a per-head mask.
+    for (int nh_kv : {8, 4}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh_kv, {24 / nh_kv, 1}, 1024, 35, true, true, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0, 0, 24));
+    }
+    // With 320 KiB of VTCM and four HVX workers, only the non-pipelined HMX layout fits.
+    test_cases.emplace_back(new test_flash_attn_ext(192, 192, 8, {3, 1}, 1024, 35, true, false, 0, 0, GGML_PREC_F32,
+        GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0, 0, 24));
 
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -23381,6 +23448,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
+    test_cases.emplace_back(new test_moe_reduce(63,  8,  1));
+    test_cases.emplace_back(new test_moe_reduce(63,  8, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
