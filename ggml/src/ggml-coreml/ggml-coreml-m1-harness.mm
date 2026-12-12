@@ -82,7 +82,7 @@ int main(int argc, char ** argv) {
         }
 
 
-        printf("M,KL(ANE||ref),ane_us,cpu_us,metal_us,pass\n");
+        printf("M,KL(ANE_vs_ref),ane_us,cpu_ref_us,pass\n");
         int failures = 0;
         for (long long M = 8; M <= m_max; M *= 2) {
             struct ggml_init_params ip = { 1024ull << 20, nullptr, false };
