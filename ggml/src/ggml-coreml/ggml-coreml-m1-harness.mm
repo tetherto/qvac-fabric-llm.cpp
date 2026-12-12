@@ -39,6 +39,41 @@ static double now_ms(void) {
     return [NSDate date].timeIntervalSince1970 * 1000.0;
 }
 
+// Time the same matmul on the ggml Metal device (backend-device pattern:
+// no_alloc ctx, device buffer, tensor_set upload, backend graph compute).
+static double metal_time(const uint16_t * a_f16, const uint16_t * w_f16,
+                         int64_t M, int64_t K, int64_t N, int reps) {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) return -1.0;
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    if (!be) return -1.0;
+    double out = -1.0;
+    struct ggml_init_params ip = { 32ull << 20, nullptr, true };
+    struct ggml_context * ctx = ggml_init(ip);
+    struct ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F16, 2, (int64_t[]){K, M});
+    struct ggml_tensor * w = ggml_new_tensor(ctx, GGML_TYPE_F16, 2, (int64_t[]){K, N});
+    struct ggml_tensor * y = ggml_mul_mat(ctx, a, w);
+    struct ggml_cgraph * g = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g, y);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_get_default_buffer_type(be));
+    if (buf) {
+        ggml_backend_tensor_set(a, a_f16, 0, ggml_nbytes(a));
+        ggml_backend_tensor_set(w, w_f16, 0, ggml_nbytes(w));
+        ggml_backend_graph_compute(be, g);
+        double t0 = now_ms();
+        for (int r = 0; r < reps; r++) {
+            t0 = now_ms();
+            ggml_backend_graph_compute(be, g);
+            out = (out < 0 ? 0 : out) + (now_ms() - t0) * 1000.0;
+        }
+        out = out / reps;
+        ggml_backend_buffer_free(buf);
+    }
+    ggml_free(ctx);
+    ggml_backend_free(be);
+    return out;
+}
+
 // KL(p || q) between row softmaxes, fp32; averaged over rows.
 static double kl_rows(const uint16_t * ane_f16, const float * ref, int64_t m, int64_t n) {
     std::vector<float> pa(n), qa(n);
@@ -84,7 +119,7 @@ int main(int argc, char ** argv) {
         }
 
 
-        printf("M,KL(ANE_vs_ref),ane_us,cpu_ref_us,pass\n");
+        printf("M,KL(ANE_vs_ref),ane_us,cpu_ref_us,metal_us,pass\n");
         int failures = 0;
         for (long long M = 8; M <= m_max; M *= 2) {
             struct ggml_init_params ip = { 1024ull << 20, nullptr, false };
@@ -120,9 +155,8 @@ int main(int argc, char ** argv) {
             double cpu_us = (now_ms() - t0) * 1000.0 / REPS;
             memcpy(ref->data, mm->data, sizeof(float) * M * N);
 
-            // Metal-device timing lands with M2's backend-device integration
-            // (host-pool tensors cannot re-alloc into a device buffer here).
-            double metal_us = -1.0;
+            // M2: the Metal-device column (backend-device pattern)
+            double metal_us = metal_time(ad, (const uint16_t *) wf16->data, M, K, N, REPS);
 
             // ANE prediction (a compiled model per M; the disk cache absorbs
             // everything but the first pass)
@@ -170,7 +204,7 @@ int main(int argc, char ** argv) {
             double kl = kl_rows(ane.data(), (const float *) ref->data, M, N);
             int pass = kl <= 4e-4;
             if (!pass) failures++;
-            printf("%lld,%.6f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, pass ? "PASS" : "FAIL");
+            printf("%lld,%.6f,%.1f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, metal_us, pass ? "PASS" : "FAIL");
             ggml_free(gctx);
         }
         return failures ? 5 : 0;
