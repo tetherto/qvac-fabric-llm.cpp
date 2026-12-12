@@ -105,10 +105,19 @@ int main(int argc, char ** argv) {
                 ad[i] = ggml_fp32_to_fp16(((float)((s2 >> 16) & 0x7fff) / 16384.0f - 1.0f) * 0.2f);
             }
 
-            // CPU reference + timing
+            // CPU reference: f16 x f16 (the same dequantized weights the ANE feeds)
+            struct ggml_tensor * wf16 = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, N});
+            const block_q8_0 * qblocks = (const block_q8_0 *) wq->data;
+            uint16_t * wd16 = (uint16_t *) wf16->data;
+            for (int64_t n = 0; n < N; n++)
+                for (int64_t kb = 0; kb < K / 32; kb++) {
+                    const block_q8_0 * b = &qblocks[n * (K / 32) + kb];
+                    for (int q = 0; q < 32; q++)
+                        wd16[(kb * 32 + q) * N + n] = ggml_fp32_to_fp16(b->d * b->qs[q]);
+                }
             struct ggml_tensor * ref = ggml_new_tensor(gctx, GGML_TYPE_F32, 2, (int64_t[]){M, N});
             struct ggml_cgraph * g = ggml_new_graph(gctx);
-            struct ggml_tensor * mm = ggml_mul_mat(gctx, a, wq);
+            struct ggml_tensor * mm = ggml_mul_mat(gctx, a, wf16);
             ggml_build_forward_expand(g, mm);
             ggml_graph_compute_with_ctx(gctx, g, 4);
             double t0 = now_ms();
