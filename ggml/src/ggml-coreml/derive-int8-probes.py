@@ -37,14 +37,6 @@ else:
     row_max = np.abs(wf).max(axis=1)
     row_s = np.maximum(row_max / 127.0, 1e-12).astype(np.float32)
 q = np.clip(np.rint(wf / row_s.reshape(-1, 1)), -127, 127).astype(np.int8)
-# INT8_SCALE_RANK selects the quant_scale array rank: 0=(N,) default,
-# 1=(N,1) column, 2=(1,N) row — the M>=32 per-row nan may be an implicit
-# broadcast-vs-tiling break; the sweep picks the finite form empirically.
-SCALE_RANK = int(os.environ.get("INT8_SCALE_RANK", "0"))
-if SCALE_RANK == 1:
-    row_s = row_s.reshape(-1, 1)
-elif SCALE_RANK == 2:
-    row_s = row_s.reshape(1, -1)
 
 for M in shapes:
     # A: dynamic int8 quantization in-graph (x and w fed fp16)
