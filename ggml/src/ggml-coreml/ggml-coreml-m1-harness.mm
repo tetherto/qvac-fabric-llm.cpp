@@ -109,11 +109,18 @@ int main(int argc, char ** argv) {
         // the Q8_0 weights (raw bytes; each per-M context re-wraps them)
         std::vector<uint8_t> wq_bytes(K * N * 9 / 8 + 64, 0);   // Q8_0: 36 bytes per 32 elements
         {
+            // M2 battery: per-row log-uniform scales (magnitude spread across
+            // 1e-3..1e+1) so the KL gate can actually fail on bad dequant or
+            // per-row-scale mishandling — the M1 fixture could not.
             std::vector<float> wf(K * N);
             unsigned seed = 42;
-            for (int64_t i = 0; i < K * N; i++) {
+            for (int64_t n = 0; n < N; n++) {
                 seed = seed * 1103515245 + 12345;
-                wf[i] = ((float)((seed >> 16) & 0x7fff) / 16384.0f - 1.0f) * 0.05f;
+                float row_scale = exp2f(-10.0f + 13.3f * ((float)((seed >> 16) & 0x7fff) / 16384.0f));
+                for (int64_t k = 0; k < K; k++) {
+                    seed = seed * 1103515245 + 12345;
+                    wf[n * K + k] = row_scale * (((float)((seed >> 16) & 0x7fff) / 16384.0f - 1.0f));
+                }
             }
             ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq_bytes.data(), 0, N, K, nullptr);
         }
