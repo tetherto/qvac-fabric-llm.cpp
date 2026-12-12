@@ -31,8 +31,8 @@ bool rt_load(long long K, long long N, long long m_max);
 MLModel * rt_model(void);
 }
 
-static const int64_t K = 2048;
-static const int64_t N = 6144;
+static int64_t K = 2048;
+static int64_t N = 6144;
 static const int REPS = 12;
 
 static double now_ms(void) {
@@ -69,6 +69,8 @@ static double kl_rows(const uint16_t * ane_f16, const float * ref, int64_t m, in
 int main(int argc, char ** argv) {
     @autoreleasepool {
         long long m_max = (argc > 1) ? atoll(argv[1]) : 1024;
+        if (argc > 3) { K = atoll(argv[2]); N = atoll(argv[3]); }
+        if (K % 32 || N % 32) { fprintf(stderr, "K and N must be multiples of 32\n"); return 9; }
         // the Q8_0 weights (raw bytes; each per-M context re-wraps them)
         std::vector<uint8_t> wq_bytes(K * N * 9 / 8 + 64, 0);   // Q8_0: 36 bytes per 32 elements
         {
@@ -130,19 +132,20 @@ int main(int argc, char ** argv) {
             }
             MLModel * model = ggml_coreml_rt::rt_model();
             NSError * err = nil;
-            MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)]
-                                                          dataType:MLMultiArrayDataTypeFloat16 error:&err];
-            for (int64_t i = 0; i < K * M; i++) xa[i] = @(ggml_fp16_to_fp32(ad[i]));
-            MLMultiArray * wa = [[MLMultiArray alloc] initWithShape:@[@(K), @(N)]
-                                                          dataType:MLMultiArrayDataTypeFloat16 error:&err];
-            const block_q8_0 * blocks = (const block_q8_0 *) wq->data;
-            for (int64_t n = 0; n < N; n++) {
-                for (int64_t kb = 0; kb < K / 32; kb++) {
-                    const block_q8_0 * b = &blocks[n * (K / 32) + kb];
-                    for (int q = 0; q < 32; q++)
-                        wa[(kb * 32 + q) * N + n] = @(b->d * b->qs[q]);
-                }
-            }
+            // M2: zero-copy feeds (the arrays wrap our fp16 buffers directly;
+            // no per-element Objective-C message traffic, no extra copies)
+            MLMultiArray * xa = [[MLMultiArray alloc] initWithDataPointer:(void *) ad
+                                                                    shape:@[@(M), @(K)]
+                                                                 strides:@[@(K), @(1)]
+                                                                dataType:MLMultiArrayDataTypeFloat16
+                                                             deallocator:nil
+                                                                   error:&err];
+            MLMultiArray * wa = [[MLMultiArray alloc] initWithDataPointer:(void *) wf16->data
+                                                                    shape:@[@(K), @(N)]
+                                                                 strides:@[@(N), @(1)]
+                                                                dataType:MLMultiArrayDataTypeFloat16
+                                                             deallocator:nil
+                                                                   error:&err];
             MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
                 @"x": [MLFeatureValue featureValueWithMultiArray:xa],
                 @"w": [MLFeatureValue featureValueWithMultiArray:wa],
