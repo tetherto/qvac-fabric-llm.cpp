@@ -24,6 +24,7 @@
 #include <cstring>
 #include <vector>
 #include <mutex>
+#import <IOSurface/IOSurface.h>
 
 // the runtime (part 1)
 namespace ggml_coreml_rt {
@@ -181,6 +182,42 @@ int main(int argc, char ** argv) {
             // class-cluster does not implement the selector, so fall back to
             // the M1 memcpy feed (bytes copied once per rep, as in M1).
             MLMultiArray * xa = nil, * wa = nil;
+            // the IOSurface feed (GGML_COREML_IOSURFACE=1): wrap the fp16
+            // rows in IOSurfaces so the write happens once per M and the
+            // prediction reads ANE-visible memory with no framework copy.
+            // The current memcpy path also copies once per M (creation
+            // time, amortized over REPS) — IOSurface's win is single-shot
+            // latency and the M3 int8-resident-weights path, not the
+            // amortized REPS numbers.
+            if (getenv("GGML_COREML_IOSURFACE") != nullptr) @try {
+                NSDictionary * xprops = @{
+                    (id)kIOSurfaceWidth: @(K),
+                    (id)kIOSurfaceHeight: @(M),
+                    (id)kIOSurfaceBytesPerElement: @(2),
+                    (id)kIOSurfaceIsGlobal: @YES,
+                };
+                NSDictionary * wprops = @{
+                    (id)kIOSurfaceWidth: @(N),
+                    (id)kIOSurfaceHeight: @(K),
+                    (id)kIOSurfaceBytesPerElement: @(2),
+                    (id)kIOSurfaceIsGlobal: @YES,
+                };
+                IOSurfaceRef xs = IOSurfaceCreate((CFDictionaryRef) xprops);
+                IOSurfaceRef ws = IOSurfaceCreate((CFDictionaryRef) wprops);
+                IOSurfaceLock(xs, kIOSurfaceLockReadOnly, nullptr);
+                memcpy(IOSurfaceGetBaseAddress(xs), ad.data(), (size_t) M * K * sizeof(uint16_t));
+                IOSurfaceUnlock(xs, kIOSurfaceLockReadOnly, nullptr);
+                IOSurfaceLock(ws, kIOSurfaceLockReadOnly, nullptr);
+                memcpy(IOSurfaceGetBaseAddress(ws), wf16->data, (size_t) K * N * sizeof(uint16_t));
+                IOSurfaceUnlock(ws, kIOSurfaceLockReadOnly, nullptr);
+                xa = [[MLMultiArray alloc] initWithIOSurface:xs];
+                wa = [[MLMultiArray alloc] initWithIOSurface:ws];
+                CFRelease(xs); CFRelease(ws);
+                if (!xa || !wa) { xa = nil; wa = nil; }
+            } @catch (NSException * iosurface_unavailable) {
+                xa = nil; wa = nil;
+            }
+            if (xa == nil || wa == nil)
             @try {
                 xa = [[MLMultiArray alloc] initWithDataPointer:(void *) ad
                                                         shape:@[@(M), @(K)]
