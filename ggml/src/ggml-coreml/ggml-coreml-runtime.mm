@@ -175,8 +175,14 @@ bool rt_load_int8(long long K, long long N, long long m_max) {
         NSTask * task = [[NSTask alloc] init];
         task.launchPath = cc;
         task.arguments = @[ @"compile", mlmodel, modelc ];
+        NSPipe * errPipe = [NSPipe pipe];
+        task.standardError = errPipe;
         [task launch];
         [task waitUntilExit];
+        NSString * eo = [[NSString alloc] initWithData:errPipe.fileHandleForReading.readDataToEndOfFile
+                                              encoding:NSUTF8StringEncoding];
+        fprintf(stderr, "int8 compile rc=%d: %s\n", task.terminationStatus,
+                eo.UTF8String ? eo.UTF8String : "(no stderr)");
         if (task.terminationStatus != 0) return false;
     }
     NSURL * url = [NSURL fileURLWithPath:modelc];
