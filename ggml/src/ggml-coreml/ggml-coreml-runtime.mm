@@ -59,7 +59,7 @@ static NSString * write_package(NSString * dir, NSString * mil, long long K, lon
     NSString * coreml = [dir stringByAppendingPathComponent:@"coreml"];
     [fm createDirectoryAtPath:coreml withIntermediateDirectories:YES attributes:nil error:nil];
     [mil writeToFile:[coreml stringByAppendingPathComponent:@"program"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSString * manifest = @"{\"fileType\": \"mlpackage\", \"sourceLanguage\": \"python\", \"program\": \"coreml/program\"}\n";
+    NSString * manifest = @"{\"fileFormatVersion\": \"1.0.0\", \"program\": \"coreml/program\", \"sourceLanguage\": \"python\"}\n";
     [manifest writeToFile:[dir stringByAppendingPathComponent:@"Manifest.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     return dir;
 }
