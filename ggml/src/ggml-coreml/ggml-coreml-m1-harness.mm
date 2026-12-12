@@ -68,7 +68,7 @@ static double kl_rows(const uint16_t * ane_f16, const float * ref, int64_t m, in
 int main(int argc, char ** argv) {
     @autoreleasepool {
         long long m_max = (argc > 1) ? atoll(argv[1]) : 1024;
-        struct ggml_init_params ip = { 512ull << 20, nullptr, false };
+        struct ggml_init_params ip = { 300ull << 20, nullptr, false };
         struct ggml_context * gctx = ggml_init(ip);
         if (!gctx) { fprintf(stderr, "ggml init failed\n"); return 1; }
 
@@ -96,6 +96,7 @@ int main(int argc, char ** argv) {
 
         printf("M,KL(ANE||ref),ane_us,cpu_us,metal_us,pass\n");
         int failures = 0;
+        bool wd16_done = false;
         for (long long M = 8; M <= m_max; M *= 2) {
             struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, M});
             uint16_t * ad = (uint16_t *) a->data;
@@ -109,12 +110,15 @@ int main(int argc, char ** argv) {
             struct ggml_tensor * wf16 = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, N});
             const block_q8_0 * qblocks = (const block_q8_0 *) wq->data;
             uint16_t * wd16 = (uint16_t *) wf16->data;
-            for (int64_t n = 0; n < N; n++)
-                for (int64_t kb = 0; kb < K / 32; kb++) {
-                    const block_q8_0 * b = &qblocks[n * (K / 32) + kb];
-                    for (int q = 0; q < 32; q++)
-                        wd16[(kb * 32 + q) * N + n] = ggml_fp32_to_fp16(b->d * b->qs[q]);
-                }
+            if (!wd16_done) {
+                for (int64_t n = 0; n < N; n++)
+                    for (int64_t kb = 0; kb < K / 32; kb++) {
+                        const block_q8_0 * b = &qblocks[n * (K / 32) + kb];
+                        for (int q = 0; q < 32; q++)
+                            wd16[(kb * 32 + q) * N + n] = ggml_fp32_to_fp16(b->d * b->qs[q]);
+                    }
+                wd16_done = true;
+            }
             struct ggml_tensor * ref = ggml_new_tensor(gctx, GGML_TYPE_F32, 2, (int64_t[]){M, N});
             struct ggml_cgraph * g = ggml_new_graph(gctx);
             struct ggml_tensor * mm = ggml_mul_mat(gctx, a, wf16);
