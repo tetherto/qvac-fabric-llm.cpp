@@ -198,8 +198,12 @@ int main(int argc, char ** argv) {
             if (xa == nil || wa == nil) {
                 xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
                 wa = [[MLMultiArray alloc] initWithShape:@[@(K), @(N)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
-                [xa getBytes:(void *) ad length:M * K * sizeof(uint16_t)];
-                [wa getBytes:(void *) wf16->data length:K * N * sizeof(uint16_t)];
+                [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size) {
+                    memcpy(bytes, ad, (size_t) M * K * sizeof(uint16_t));
+                }];
+                [wa getMutableBytesWithHandler:^(void * bytes, NSInteger size) {
+                    memcpy(bytes, wf16->data, (size_t) K * N * sizeof(uint16_t));
+                }];
             }
             MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
                 @"x": [MLFeatureValue featureValueWithMultiArray:xa],
