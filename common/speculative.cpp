@@ -2062,6 +2062,14 @@ public:
     }
 };
 
+// the default DFlash2 draft vocabulary of a 248320-token vocabulary (Qwen3.5 and later): tokens [0, 148288) and the
+// special tokens from 248000, Splash's kQwenDraftVocabulary. Its narrower tier is Splash's kQwenNarrowDraftVocabulary:
+// the tokens below 95744 hold every Latin-script and code token of it, 95744 to 148288 are CJK, so the tier's head has
+// 35% fewer rows. A step drafts from the tier while every drafting sequence's last QWEN_DRAFT_VOCAB_WINDOW tokens lie in it
+static constexpr int32_t QWEN_DRAFT_VOCAB[4]        = { 0, 148288, 248000, 248320 };
+static constexpr int32_t QWEN_DRAFT_VOCAB_NARROW[4] = { 0,  95744, 248000, 248320 };
+static constexpr size_t  QWEN_DRAFT_VOCAB_WINDOW    = 64;
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -2070,6 +2078,43 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // the narrower tier of the default draft vocabulary (QWEN_DRAFT_VOCAB_NARROW): on while every sequence of the
+    // step's draft can take it, by its tokens at its last draft() call. The target verifies every proposal, so a tier
+    // that misses a token costs acceptance, never output; llama_set_draft_vocab switches without a reserve
+    bool vocab_tiers  = false;
+    bool vocab_narrow = false;
+    std::vector<uint8_t> vocab_narrow_ok;
+
+    static bool in_narrow_vocab(llama_token t) {
+        return (t >= QWEN_DRAFT_VOCAB_NARROW[0] && t < QWEN_DRAFT_VOCAB_NARROW[1]) ||
+               (t >= QWEN_DRAFT_VOCAB_NARROW[2] && t < QWEN_DRAFT_VOCAB_NARROW[3]);
+    }
+
+    // the token a sequence drafts from and the ones before it, QWEN_DRAFT_VOCAB_WINDOW in all, lie in the narrower tier
+    static bool narrow_vocab_ok(const common_speculative_draft_params & dp) {
+        if (!in_narrow_vocab(dp.id_last)) {
+            return false;
+        }
+        if (dp.prompt) {
+            const auto & p = *dp.prompt;
+            const size_t n = std::min(p.size(), QWEN_DRAFT_VOCAB_WINDOW - 1);
+            return std::all_of(p.end() - n, p.end(), in_narrow_vocab);
+        }
+        return true;
+    }
+
+    void set_vocab_tier(bool narrow) {
+        if (!vocab_tiers || narrow == vocab_narrow) {
+            return;
+        }
+        if (llama_set_draft_vocab(params.ctx_dft, narrow ? QWEN_DRAFT_VOCAB_NARROW : QWEN_DRAFT_VOCAB, 2)) {
+            vocab_narrow = narrow;
+        } else {
+            LOG_WRN("%s: the draft context refused the %s draft vocabulary, keeping the default\n", __func__, narrow ? "narrower" : "default");
+            vocab_tiers = false;
+        }
+    }
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
@@ -2077,6 +2122,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        vocab_tiers = params.draft.vocab_tiers;
+        vocab_narrow_ok.assign(n_seq, 0);
         if (this->params.probabilistic && this->params.n_short > 0) {
             LOG_WRN("%s: --spec-draft-n-short applies to greedy drafts only, a sampled draft is never shortened by it\n", __func__);
         }
@@ -2184,7 +2231,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return false;
         }
 
-        // the draft: nb rows a sequence, placed after the inject rows; the device moves them after the accepted path
+        // the draft: nb rows a sequence, placed after the inject rows; the device moves them after the accepted path.
+        // The accepted path's tokens are the tree's, the token after it is not known yet
+        if (vocab_tiers) {
+            bool narrow = true;
+            for (const auto & sq : seqs) {
+                narrow = narrow && vocab_narrow_ok[sq.seq_id];
+                for (int32_t r = sq.root; narrow && r < sq.root + sq.n_rows; ++r) {
+                    narrow = in_narrow_vocab(tree[2*r]);
+                }
+            }
+            set_vocab_tier(narrow);
+        }
         batch.clear();
         for (const auto & sq : seqs) {
             deferred_beg[sq.seq_id] = batch.size();
@@ -2215,6 +2273,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         // record where each block starts and its size
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
+
+        if (vocab_tiers) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    vocab_narrow_ok[seq_id] = narrow_vocab_ok(dparams[seq_id]);
+                }
+            }
+        }
 
         // a tree of the most likely draft tokens instead of the greedy chain for the sequences whose caller asks for one
         // (result_parents: the server picks them, see common_spec_tree_env), of LLAMA_SPEC_TREE_N nodes (default: as many
@@ -2260,6 +2326,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         auto decode_blocks = [&]() -> bool {
             if (batch.size() == 0) {
                 return true;
+            }
+            if (vocab_tiers) {
+                bool narrow = true;
+                for (llama_seq_id seq_id = 0; narrow && seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    narrow = i_block_beg[seq_id] < 0 || vocab_narrow_ok[seq_id];
+                }
+                set_vocab_tier(narrow);
             }
             const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
@@ -4138,7 +4211,7 @@ common_speculative_output_limits common_speculative_get_output_limits(
 }
 
 // --spec-draft-vocab restricts a DFlash2 drafter only; it is applied before any speculative state changes, so a rejected value leaves the contexts as they were
-static void common_speculative_apply_draft_vocab(const common_params_speculative & params) {
+static void common_speculative_apply_draft_vocab(common_params_speculative & params) {
     // draft-dflash runs DFlash2 drafts too (the head of the draft picks the driver)
     const bool has_dflash = std::any_of(params.types.begin(), params.types.end(), [](common_speculative_type t) {
         return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
@@ -4168,9 +4241,12 @@ static void common_speculative_apply_draft_vocab(const common_params_speculative
                 return;
             }
         }
-        const int32_t def[4] = { 0, 148288, 248000, 248320 };
-        if (llama_set_draft_vocab(params.draft.ctx_dft, def, 2)) {
-            LOG_INF("%s: draft vocabulary: tokens [0, 148288) and [248000, 248320) (default, --spec-draft-vocab all for every token)\n", __func__);
+        if (llama_set_draft_vocab(params.draft.ctx_dft, QWEN_DRAFT_VOCAB, 2)) {
+            // the narrower tier: Qwen4-35B-A3B + DFlash2 on an M5 Ultra, see the commit that added it
+            static const char * env = getenv("LLAMA_SPEC_DRAFT_NARROW");
+            params.draft.vocab_tiers = !env || atoi(env) != 0;
+            LOG_INF("%s: draft vocabulary: tokens [0, 148288) and [248000, 248320)%s (default, --spec-draft-vocab all for every token)\n",
+                    __func__, params.draft.vocab_tiers ? ", [0, 95744) while the recent tokens lie in it" : "");
         }
         return;
     }

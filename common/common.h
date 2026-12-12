@@ -370,6 +370,8 @@ struct common_params_speculative_draft {
     std::vector<int32_t> vocab_ranges; // [begin, end) token id pairs a DFlash2 drafter may propose (empty = the default:
                                        // the Qwen subset for a 248320-token vocabulary, else all)
     bool vocab_full = false;           // --spec-draft-vocab all: the whole vocabulary, no default subset
+    bool vocab_tiers = false;          // set by common_speculative_init with the default Qwen subset: a step drafts from
+                                       // its narrower Latin and code tier while it can (LLAMA_SPEC_DRAFT_NARROW=0 never)
 
     common_params_model mparams;
 
