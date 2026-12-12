@@ -68,28 +68,27 @@ static double kl_rows(const uint16_t * ane_f16, const float * ref, int64_t m, in
 int main(int argc, char ** argv) {
     @autoreleasepool {
         long long m_max = (argc > 1) ? atoll(argv[1]) : 1024;
-        struct ggml_init_params ip = { 1024ull << 20, nullptr, false };
-        struct ggml_context * gctx = ggml_init(ip);
-        if (!gctx) { fprintf(stderr, "ggml init failed\n"); return 1; }
-
-        // operands: activations fp16 [M, K] (max M), weights Q8_0 [N, K]
-        struct ggml_tensor * wq = ggml_new_tensor(gctx, GGML_TYPE_Q8_0, 2, (int64_t[]){K, N});
+        // the Q8_0 weights (raw bytes; each per-M context re-wraps them)
+        std::vector<uint8_t> wq_bytes(7 * K * N / 8 + 64, 0);   // Q8_0: 32 blocks/row
         {
-            // deterministic pseudo-random weights
             std::vector<float> wf(K * N);
             unsigned seed = 42;
             for (int64_t i = 0; i < K * N; i++) {
                 seed = seed * 1103515245 + 12345;
                 wf[i] = ((float)((seed >> 16) & 0x7fff) / 16384.0f - 1.0f) * 0.05f;
             }
-            ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq->data, 0, N, K, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq_bytes.data(), 0, N, K, nullptr);
         }
 
 
         printf("M,KL(ANE||ref),ane_us,cpu_us,metal_us,pass\n");
         int failures = 0;
-        bool wd16_done = false;
         for (long long M = 8; M <= m_max; M *= 2) {
+            struct ggml_init_params ip = { 256ull << 20, nullptr, false };
+            struct ggml_context * gctx = ggml_init(ip);
+            if (!gctx) { fprintf(stderr, "ggml init failed\n"); return 1; }
+            struct ggml_tensor * wq = ggml_new_tensor(gctx, GGML_TYPE_Q8_0, 2, (int64_t[]){K, N});
+            memcpy(wq->data, wq_bytes.data(), wq_bytes.size());
             struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, M});
             uint16_t * ad = (uint16_t *) a->data;
             unsigned s2 = 7 + (unsigned) M;
@@ -171,8 +170,8 @@ int main(int argc, char ** argv) {
             int pass = kl <= 4e-4;
             if (!pass) failures++;
             printf("%lld,%.6f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, pass ? "PASS" : "FAIL");
+            ggml_free(gctx);
         }
-        ggml_free(gctx);
         return failures ? 5 : 0;
     }
 }
