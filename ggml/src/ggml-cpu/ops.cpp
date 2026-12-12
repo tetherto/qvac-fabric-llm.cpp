@@ -8436,7 +8436,13 @@ void ggml_compute_forward_conv_2d(
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
-    const bool packed = !params->use_ref
+#if defined(GGML_SIMD_GEMM_SCALAR) && !defined(GGML_USE_ACCELERATE)
+    const bool fast_gemm = false; // e.g. SVE builds: a scalar GEMM is slower than the dot products of the previous path
+#else
+    const bool fast_gemm = true;
+#endif
+
+    const bool packed = fast_gemm && !params->use_ref
         && ggml_is_contiguous(src0)
         && src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float)
         && dst->type  == GGML_TYPE_F32 && ggml_is_contiguous(dst)
