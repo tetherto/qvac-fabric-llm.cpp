@@ -183,7 +183,14 @@ bool rt_load_int8(long long K, long long N, long long m_max) {
     cfg.computeUnits = MLComputeUnitsAll;
     NSError * err = nil;
     MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-    if (!model) return false;
+    if (!model) {
+        // coremlcompiler nests the package under the source basename for
+        // quantized NeuralNetwork specs; try the inner layout too.
+        NSURL * inner = [url URLByAppendingPathComponent:
+            [[modelc lastPathComponent] stringByAppendingPathExtension:@"mlmodelc"]];
+        model = [MLModel modelWithContentsOfURL:inner configuration:cfg error:&err];
+        if (!model) return false;
+    }
     g_state8.model = model;
     g_state8.k = K; g_state8.n = N; g_state8.m_max = m_max;
     return true;
