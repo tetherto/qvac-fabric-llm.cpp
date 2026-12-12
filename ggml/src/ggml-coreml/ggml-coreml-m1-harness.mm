@@ -448,7 +448,8 @@ int main(int argc, char ** argv) {
                 t0 = now_ms();
                 __block int ffn_done = 0;
                 dispatch_async(q, ^{
-                    [ffn predictionFromFeatures:fp error:&aerr];
+                    NSError * berr = nil; // block-local: capturing &aerr by reference is const under ARC
+                    [ffn predictionFromFeatures:fp error:&berr];
                     ffn_done = 1;
                 });
                 metal_attention_sim_us(M);
