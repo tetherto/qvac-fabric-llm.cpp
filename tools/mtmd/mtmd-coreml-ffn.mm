@@ -23,8 +23,11 @@ constexpr int hidden_size = 1024;
 constexpr int ffn_channels = 4096;
 constexpr int coreml_channels = 3072;
 constexpr int metal_channels = ffn_channels - coreml_channels;
-// each chunk adds about 7 graph nodes per layer; keep the graph within its fixed max_nodes
+// larger encodes keep the normal FFN: their speed with the sidecar is not measured, and a layer's GPU wait lasts all
+// of its chunks
 constexpr int max_chunks = 32;
+// upper bound on waiting for the GPU to reach a layer: a stall fails the encode instead of hanging
+constexpr uint64_t input_wait_ms = 60000;
 std::mutex registry_mutex;
 size_t registered_runtimes = 0;
 
@@ -123,29 +126,47 @@ bool execute(ggml_backend_t backend, ggml_tensor * dst, void * userdata) {
         try {
             if (call.finish) {
                 require(!layer.started.empty(), "Core ML FFN finish without start");
-                ggml_backend_metal_shared_event(backend, (__bridge void *) state.done, layer.started.front(), true);
+                const uint64_t value = layer.started.front();
+                // a GPU wait committed long before its event fires hits the GPU timeout: commit it once the GPU reaches this layer
+                require([state.ready waitUntilSignaledValue:value timeoutMS:input_wait_ms], "Core ML FFN input wait timed out");
+                ggml_backend_metal_shared_event(backend, (__bridge void *) state.done, value, true);
                 layer.started.pop_front();
                 return true;
             }
-            auto * x = dst->src[0];
-            require(ggml_backend_metal_tensor_is_shared(x) && ggml_backend_metal_tensor_is_shared(dst),
-                "Core ML FFN requires shared Metal tensors");
-            NSError * failure = nil;
-            MLMultiArray * array = bind_array(static_cast<float *>(x->data), hidden, &failure);
-            require(array, failure_message(failure, "Core ML input binding failed"));
-            MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": array} error:&failure];
-            require(features, failure_message(failure, "Core ML input provider failed"));
+            // one start per layer: src[0] is the layer input, src[1] the padded last chunk, dst one block of rows per chunk
+            auto * input = dst->src[0];
+            auto * padded = dst->src[1];
+            const int64_t chunks = dst->ne[1] / rows;
+            const int64_t full = padded ? chunks - 1 : chunks;
+            require(ggml_backend_metal_tensor_is_shared(input) && (!padded || ggml_backend_metal_tensor_is_shared(padded)) &&
+                ggml_backend_metal_tensor_is_shared(dst), "Core ML FFN requires shared Metal tensors");
+            NSMutableArray<MLDictionaryFeatureProvider *> * inputs = [NSMutableArray arrayWithCapacity:chunks];
+            for (int64_t c = 0; c < chunks; ++c) {
+                void * x = c < full ? static_cast<char *>(input->data) + c * rows * input->nb[1] : padded->data;
+                NSError * failure = nil;
+                MLMultiArray * array = bind_array(static_cast<float *>(x), hidden, &failure);
+                require(array, failure_message(failure, "Core ML input binding failed"));
+                MLDictionaryFeatureProvider * features = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x": array} error:&failure];
+                require(features, failure_message(failure, "Core ML input provider failed"));
+                [inputs addObject:features];
+            }
             const uint64_t value = ++state.sequence;
             layer.started.push_back(value);
             ggml_backend_metal_shared_event(backend, (__bridge void *) state.ready, value, false);
             ffn_layer * worker = &layer;
             mtmd_coreml_ffn * owner = &state;
-            float * output = static_cast<float *>(dst->data);
+            char * output = static_cast<char *>(dst->data);
+            const size_t stride = rows * dst->nb[1];
             dispatch_async(state.queue, ^{
                 @autoreleasepool {
                     try {
-                        require([owner->ready waitUntilSignaledValue:value timeoutMS:60000], "Core ML FFN input wait timed out");
-                        predict(worker->model, features, output, hidden);
+                        require([owner->ready waitUntilSignaledValue:value timeoutMS:input_wait_ms], "Core ML FFN input wait timed out");
+                        for (int64_t c = 0; c < chunks; ++c) {
+                            // drain each prediction's temporaries before the next chunk
+                            @autoreleasepool {
+                                predict(worker->model, inputs[NSUInteger(c)], reinterpret_cast<float *>(output + c * stride), hidden);
+                            }
+                        }
                     } catch (const std::exception & e) { owner->fail(e.what()); }
                     owner->done.signaledValue = value;
                 }
@@ -286,34 +307,29 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
     const int64_t channels = runtime->channels;
     const int64_t m = metal_channels;
     const int64_t n = ggml_nrows(input);
-    const int64_t chunks = n / rows + (n % rows >= min_tokens ? 1 : 0);
+    const int64_t full = n / rows;
+    const int64_t chunks = full + (n % rows >= min_tokens ? 1 : 0);
     if (n < min_tokens || chunks > max_chunks) {
         return nullptr;
     }
     input = ggml_reshape_2d(ctx, input, hidden, n);
     auto & layer = *runtime->layers[il];
-    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> started;
-    for (int64_t c = 0; c < chunks; ++c) {
-        const int64_t count = std::min<int64_t>(rows, n - c * rows);
-        auto * x = ggml_view_2d(ctx, input, hidden, count, input->nb[1], c * rows * input->nb[1]);
-        if (count < rows) { x = ggml_pad(ctx, x, 0, rows - count, 0, 0); }
-        auto * start = ggml_custom_4d(ctx, GGML_TYPE_F32, hidden, rows, 1, 1, &x, 1, coreml_op_cpu, 1, &layer.start);
-        ggml_build_forward_expand(graph, start);
-        started.emplace_back(start, x);
+    // one start and one finish per layer, so the GPU waits once whatever the chunk count
+    ggml_tensor * args[] = {input, nullptr};
+    if (chunks > full) {
+        const int64_t count = n - full * rows;
+        args[1] = ggml_pad(ctx, ggml_view_2d(ctx, input, hidden, count, input->nb[1], full * rows * input->nb[1]), 0, rows - count, 0, 0);
     }
+    const int n_args = args[1] ? 2 : 1;
+    auto * start = ggml_custom_4d(ctx, GGML_TYPE_F32, hidden, chunks * rows, 1, 1, args, n_args, coreml_op_cpu, 1, &layer.start);
+    ggml_build_forward_expand(graph, start);
     auto * u = ggml_add(ctx, ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, m, up->nb[1], 0), input), ggml_view_1d(ctx, up_b, m, 0));
     auto * gpu = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, m, down->ne[1], down->nb[1], 0), ggml_gelu(ctx, u));
     ggml_build_forward_expand(graph, gpu);
-    std::vector<ggml_tensor *> parts;
-    for (int64_t c = 0; c < chunks; ++c) {
-        // the identity op waits on the GPU and keeps the input alive until the worker has read it
-        ggml_tensor * dependencies[] = {started[c].second, gpu};
-        auto * finish = ggml_custom_inplace(ctx, started[c].first, dependencies, 2, coreml_op_cpu, 1, &layer.finish);
-        auto * partial = ggml_view_2d(ctx, finish, hidden, rows, finish->nb[1], 0);
-        const int64_t count = std::min<int64_t>(rows, n - c * rows);
-        if (count < rows) { partial = ggml_view_2d(ctx, partial, hidden, count, partial->nb[1], 0); }
-        parts.push_back(partial);
-    }
+    // the identity op waits on the GPU and keeps the inputs alive until the worker has read them
+    ggml_tensor * dependencies[] = {input, gpu, args[1]};
+    auto * finish = ggml_custom_inplace(ctx, start, dependencies, n_args + 1, coreml_op_cpu, 1, &layer.finish);
+    auto * ane = ggml_view_2d(ctx, finish, hidden, std::min(n, chunks * rows), finish->nb[1], 0);
     if (chunks * rows < n) {
         // rows after the last chunk run the Core ML channels on Metal
         const int64_t first = chunks * rows, count = n - first, rest = channels - m;
@@ -321,15 +337,7 @@ ggml_tensor * mtmd_coreml_ffn_build(mtmd_coreml_ffn * runtime, ggml_context * ct
         auto * ut = ggml_add(ctx, ggml_mul_mat(ctx, ggml_view_2d(ctx, up, hidden, rest, up->nb[1], m * up->nb[1]), x),
             ggml_view_1d(ctx, up_b, rest, m * ggml_element_size(up_b)));
         auto * dt = ggml_mul_mat(ctx, ggml_view_2d(ctx, down, rest, hidden, down->nb[1], ggml_row_size(down->type, m)), ggml_gelu(ctx, ut));
-        parts.push_back(dt);
+        ane = ggml_concat(ctx, ane, dt, 1);
     }
-    // join neighbours pairwise so each row is copied about log2(parts) times; the finish ops keep the start order
-    while (parts.size() > 1) {
-        size_t joined = 0;
-        for (size_t i = 0; i < parts.size(); i += 2) {
-            parts[joined++] = i + 1 < parts.size() ? ggml_concat(ctx, parts[i], parts[i + 1], 1) : parts[i];
-        }
-        parts.resize(joined);
-    }
-    return ggml_add(ctx, ggml_add(ctx, gpu, parts[0]), down_b);
+    return ggml_add(ctx, ggml_add(ctx, gpu, ane), down_b);
 }
