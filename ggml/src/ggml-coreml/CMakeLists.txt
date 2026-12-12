@@ -25,6 +25,7 @@ if (APPLE)
     target_include_directories(ggml-coreml-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
     add_executable(ggml-coreml-m1-harness ggml-coreml-m1-harness.mm ggml-coreml-runtime.mm)
     target_link_libraries(ggml-coreml-m1-harness PRIVATE ggml ${COREML_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+    target_link_options(ggml-coreml-m1-harness PRIVATE "-framework" "IOSurface")
     target_include_directories(ggml-coreml-m1-harness PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
         ${CMAKE_CURRENT_SOURCE_DIR}/..)   # ggml-quants.h (this ggml keeps the API surface in src/)
