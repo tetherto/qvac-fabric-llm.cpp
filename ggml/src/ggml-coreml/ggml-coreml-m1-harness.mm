@@ -175,18 +175,32 @@ int main(int argc, char ** argv) {
             NSError * err = nil;
             // M2: zero-copy feeds (the arrays wrap our fp16 buffers directly;
             // no per-element Objective-C message traffic, no extra copies)
-            MLMultiArray * xa = [[MLMultiArray alloc] initWithDataPointer:(void *) ad
-                                                                    shape:@[@(M), @(K)]
-                                                                 strides:@[@(K), @(1)]
-                                                                dataType:MLMultiArrayDataTypeFloat16
-                                                             deallocator:nil
-                                                                   error:&err];
-            MLMultiArray * wa = [[MLMultiArray alloc] initWithDataPointer:(void *) wf16->data
-                                                                    shape:@[@(K), @(N)]
-                                                                 strides:@[@(N), @(1)]
-                                                                dataType:MLMultiArrayDataTypeFloat16
-                                                             deallocator:nil
-                                                                   error:&err];
+            // zero-copy dataPointer feeds; this macOS build's MLMultiArray
+            // class-cluster does not implement the selector, so fall back to
+            // the M1 memcpy feed (bytes copied once per rep, as in M1).
+            MLMultiArray * xa = nil, * wa = nil;
+            @try {
+                xa = [[MLMultiArray alloc] initWithDataPointer:(void *) ad
+                                                        shape:@[@(M), @(K)]
+                                                     strides:@[@(K), @(1)]
+                                                    dataType:MLMultiArrayDataTypeFloat16
+                                                 deallocator:nil
+                                                       error:&err];
+                wa = [[MLMultiArray alloc] initWithDataPointer:(void *) wf16->data
+                                                        shape:@[@(K), @(N)]
+                                                     strides:@[@(N), @(1)]
+                                                    dataType:MLMultiArrayDataTypeFloat16
+                                                 deallocator:nil
+                                                       error:&err];
+            } @catch (NSException * zero_copy_unavailable) {
+                xa = nil; wa = nil;
+            }
+            if (xa == nil || wa == nil) {
+                xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+                wa = [[MLMultiArray alloc] initWithShape:@[@(K), @(N)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+                [xa getBytes:(void *) ad length:M * K * sizeof(uint16_t)];
+                [wa getBytes:(void *) wf16->data length:K * N * sizeof(uint16_t)];
+            }
             MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
                 @"x": [MLFeatureValue featureValueWithMultiArray:xa],
                 @"w": [MLFeatureValue featureValueWithMultiArray:wa],
