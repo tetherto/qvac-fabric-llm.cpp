@@ -83,7 +83,14 @@ static NSString * compile_program(long long K, long long N, long long m_max) {
     const char * tpl_env = getenv("GGML_COREML_TEMPLATES");
     NSString * tpl_dir = tpl_env ? [NSString stringWithUTF8String:tpl_env]
                                  : [@"/tmp" stringByAppendingPathComponent:@"mil-iter/templates"];
-    NSString * tpl = [tpl_dir stringByAppendingFormat:@"/m1template_M%lld.mlmodel", tm];
+    // the generator names the primary shape m1template_M*, diverse shapes
+    // m2template_K<N>_N<N>_M* (derive-templates.py)
+    NSString * tpl;
+    if (K == 2048 && N == 6144) {
+        tpl = [tpl_dir stringByAppendingFormat:@"/m1template_M%lld.mlmodel", tm];
+    } else {
+        tpl = [tpl_dir stringByAppendingFormat:@"/m2template_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+    }
     NSString * mlmodel = [pkg_root stringByAppendingFormat:@"/matmul_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
     [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
     NSTask * which = [[NSTask alloc] init];
