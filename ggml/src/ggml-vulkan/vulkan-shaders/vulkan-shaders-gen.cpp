@@ -880,14 +880,20 @@ void process_shaders() {
             string_to_spv("hc_producer_post_defer" + suffix + (half ? "_norm_f16" : ""), "hc_producer.comp",
                           {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "1"}, {"DEFER_POST", "1"}, {"NORM_F16", half ? "1" : "0"}});
         }
+        string_to_spv("hc_producer_rms" + suffix + "_norm_q8",  "hc_producer.comp", {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "0"}, {"NORM_F16", "1"}, {"NORM_Q8", "1"}});
+        string_to_spv("hc_producer_post" + suffix + "_norm_q8", "hc_producer.comp", {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "1"}, {"NORM_F16", "1"}, {"NORM_Q8", "1"}});
+        string_to_spv("hc_producer_post_defer" + suffix + "_norm_q8", "hc_producer.comp",
+                      {{"USE_SUBGROUP_ADD", add}, {"HC_POST", "1"}, {"DEFER_POST", "1"}, {"NORM_F16", "1"}, {"NORM_Q8", "1"}});
     }
     moe_hc_shaders("moe_hc_combine_norm_q8", {{"NORMALIZE", "1"}, {"HC_PRODUCER_Q8", "1"}});
     moe_hc_shaders("moe_hc_combine_norm_q8_norm_f16", {{"NORMALIZE", "1"}, {"HC_PRODUCER_Q8", "1"}, {"NORM_F16", "1"}});
+    moe_hc_shaders("moe_hc_combine_norm_q8_norm_q8", {{"NORMALIZE", "1"}, {"HC_PRODUCER_Q8", "1"}, {"NORM_F16", "1"}, {"NORM_Q8", "1"}});
     string_to_spv("hc_down32",     "hc_down.comp", {{"HC_DOWN_BM", "32"}}, true, true);
     string_to_spv("hc_down64",     "hc_down.comp", {{"HC_DOWN_BM", "64"}}, true, true);
     string_to_spv("hc_down_edge",  "hc_down_edge.comp", {});
     string_to_spv("hc_up_q8_0",    "hc_up_q8_0.comp", {}, true, true);
     string_to_spv("hc_up_q8_0_norm_f16", "hc_up_q8_0.comp", {{"NORM_F16", "1"}}, true, true);
+    string_to_spv("hc_up_q8_0_norm_q8", "hc_up_q8_0.comp", {{"NORM_F16", "1"}, {"NORM_Q8", "1"}}, true, true);
 #endif
     string_to_spv("ssm_in_conv", "ssm_in_conv.comp", {}, true, true);
     string_to_spv("ssm_in_conv_boundary", "ssm_in_conv_boundary.comp", {});

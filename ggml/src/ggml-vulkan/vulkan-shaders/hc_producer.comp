@@ -107,7 +107,9 @@ void main() {
         // The next stream's RMS reduction barriers precede its norm_row writes.
         const uint j = col4 * 4u;
         const vec4 a = vec4(norm_row[j], norm_row[j + 1u], norm_row[j + 2u], norm_row[j + 3u]);
-#if NORM_F16
+#if NORM_Q8
+        // The Q8 tiles written below are the only normalized output.
+#elif NORM_F16
         norm[base / 4u + col4] = f16vec4(a);
 #else
         norm[base / 4u + col4] = a;

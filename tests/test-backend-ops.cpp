@@ -15107,6 +15107,11 @@ struct test_hc_norm_f16 : public test_hc_producer_q8 {
     // The F16 route rounds x for the HC_PRE epilogue; an F32 replay may not (RADV folds that round trip),
     // so PRE and its SCALE reader may move within this bound.
     static constexpr double hc_pre_f16_max_nmse = 1e-6;
+    // GGML_VK_HC_NORM_Q8 reads x from the Q8 tiles: the F32 replay arm may move by that quantization noise,
+    // and the Q8 replay below must match the candidate far tighter than the F16 replay does.
+    static constexpr double hc_pre_q8_max_nmse = 1e-3, hc_q8_replay_nmse = 1e-9, hc_q8_f16_gap_nmse = 1e-8;
+    backend_dispatch_counter q8_reads{"ggml_backend_vk_hc_norm_q8_count"};
+    bool q8_on = false;
 
     ggml_tensor * up_weights, * up, * low, * inject, * tail, * overwrite;
     backend_dispatch_counter triples{"ggml_backend_vk_hc_norm_f16_count"};
@@ -15243,6 +15248,7 @@ struct test_hc_norm_f16 : public test_hc_producer_q8 {
     }
     uint64_t begin_fusion_check(ggml_backend_t backend) override {
         triples.sample(backend);
+        q8_reads.sample(backend);
         return test_hc_producer_q8::begin_fusion_check(backend);
     }
 
@@ -15341,6 +15347,38 @@ struct test_hc_norm_f16 : public test_hc_producer_q8 {
         }
         return {};
     }
+    // Q8_0 tile contents exactly as the producer packs them: block max / 127, ties away from zero.
+    static void q8_dequant_row(const float * x, int width, float * out) {
+        for (int b = 0; b < width/32; ++b) {
+            float mx = 0.f;
+            for (int j = 0; j < 32; ++j) { mx = std::max(mx, std::fabs(x[32*b+j])); }
+            const float d = mx / 127.f, inv = d == 0.f ? 0.f : 1.f/d;
+            for (int j = 0; j < 32; ++j) { out[32*b+j] = float(int(std::round(x[32*b+j] * inv))) * d; }
+        }
+    }
+    // The candidate read the Q8 tiles: it must match the Q8 replay of the F32 rows and sit apart from the F16 replay.
+    std::string check_q8_replay(const std::vector<float> & candidate_mixed) {
+        const auto rows = fetch(normalized);
+        const int width = m*streams;
+        std::vector<float> xq(width), x16(width), via_q8(264+m), via_f16(264+m);
+        std::vector<float> expect_q8(size_t(tokens)*m), expect_f16(size_t(tokens)*m);
+        for (int t = 0; t < tokens; ++t) {
+            const float * x32 = rows.data() + size_t(t)*width;
+            q8_dequant_row(x32, width, xq.data());
+            for (int i = 0; i < width; ++i) { x16[i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x32[i])); }
+            replay_token(x32, [&](int i) { return xq[i]; }, via_q8.data());
+            replay_token(x32, [&](int i) { return x16[i]; }, via_f16.data());
+            std::copy(via_q8.begin()+264, via_q8.end(), expect_q8.begin() + size_t(t)*m);
+            std::copy(via_f16.begin()+264, via_f16.end(), expect_f16.begin() + size_t(t)*m);
+        }
+        const double to_q8 = nmse(expect_q8.data(), candidate_mixed.data(), expect_q8.size());
+        const double to_f16 = nmse(expect_f16.data(), candidate_mixed.data(), expect_f16.size());
+        const std::string detail = " (q8 replay " + std::to_string(to_q8) + ", f16 replay " + std::to_string(to_f16) + ")";
+        printf("    hc_norm_q8 replay nmse: tokens=%d q8_oracle=%.3e f16_replay=%.3e\n", tokens, to_q8, to_f16);
+        if (!(to_q8 <= hc_q8_replay_nmse)) { return "HC_PRE does not match the Q8 tile replay" + detail; }
+        if (!(to_f16 > hc_q8_f16_gap_nmse)) { return "HC_PRE is indistinguishable from the F16 replay" + detail; }
+        return {};
+    }
     std::string check_outputs(ggml_backend_t backend) override {
         if (cpu) { return cpu_replay(backend); }
         if (support == missing_proc) { return "missing Vulkan HC capability proc"; }
@@ -15350,9 +15388,15 @@ struct test_hc_norm_f16 : public test_hc_producer_q8 {
         const unsigned hc_gemms = layout == output_gate ? 1 : 2;
         auto counts = [&](bool planned, bool q8) {
             auto e = check_counts(backend, q8, hc_gemms, source == moe);
-            return e.empty() ? check_delta(backend, triples, planned) : e;
+            if (e.empty()) { e = check_delta(backend, triples, planned); }
+            return e.empty() && q8_on ? check_delta(backend, q8_reads, planned) : e;
         };
         const bool planned = half_capable && layout == plain && enabled("GGML_VK_HC_NORM_F16");
+        const auto q8_enabled = backend_proc<bool (*)(ggml_backend_t)>(backend, "ggml_backend_vk_hc_norm_q8_enabled");
+        const char * q8_env = getenv("GGML_VK_HC_NORM_Q8");
+        q8_on = !q8_env || atoi(q8_env) != 0;
+        if (q8_on && !q8_enabled) { return "the HC Q8 route is on but the backend has no Q8 switch proc"; }
+        if (q8_enabled && q8_enabled(backend) != q8_on) { return "backend and test disagree on GGML_VK_HC_NORM_Q8"; }
         auto error = counts(planned, packed);
         if (!error.empty()) { return error; }
         const auto outputs = fusion_test_nodes();
@@ -15378,7 +15422,8 @@ struct test_hc_norm_f16 : public test_hc_producer_q8 {
                 const auto data = fetch(outputs[i]);
                 if (!memcmp(data.data(), first[i].data(), ggml_nbytes(outputs[i]))) { continue; }
                 const bool rounded = planned && (outputs[i] == mixed || outputs[i] == tail);
-                if (!rounded || !(nmse(first[i].data(), data.data(), data.size()) <= hc_pre_f16_max_nmse)) {
+                const double bound = q8_on ? hc_pre_q8_max_nmse : hc_pre_f16_max_nmse;
+                if (!rounded || !(nmse(first[i].data(), data.data(), data.size()) <= bound)) {
                     return std::string(ggml_op_desc(outputs[i])) + ": Vulkan replay changed output bytes";
                 }
             }
@@ -15391,6 +15436,7 @@ struct test_hc_norm_f16 : public test_hc_producer_q8 {
         error = counts(false, packed);
         if (error.empty()) { error = compare(); }
         if (error.empty() && !all_finite(fetch(normalized))) { return "F32 replay did not materialize output x"; }
+        if (error.empty() && q8_on && planned) { error = check_q8_replay(first[3]); }
         if (error.empty() && !tiles.empty()) {
             std::vector<uint8_t> reference(tiles.size());
             if (!read_pack(backend, true, tokens, reference.data(), reference.size())) { return "cannot read F32 producer tiles"; }

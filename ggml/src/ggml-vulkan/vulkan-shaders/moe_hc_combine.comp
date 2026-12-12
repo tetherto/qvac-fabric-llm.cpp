@@ -179,7 +179,9 @@ void main() {
         vec4 dots = vec4(0.0);
         [[unroll]] for (uint s = 0; s < 4; ++s) {
             const vec4 a = (scale[s] * values[c][s]) * gamma[s * p.gamma_stride + col];
-#if NORM_F16
+#if NORM_Q8
+            // The Q8 tiles written below are the only normalized output.
+#elif NORM_F16
             norm[(t * 4 + s) * p.width4 + col] = f16vec4(a);
 #else
             norm[(t * 4 + s) * p.width4 + col] = a;

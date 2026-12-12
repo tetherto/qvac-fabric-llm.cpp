@@ -2818,6 +2818,24 @@ static bool ggml_vk_hc_norm_enabled() {
     return enabled;
 }
 
+// HC_PRE reads the Q8 tiles of the HC GEMM instead of a private F16 copy of the normalized input; GGML_VK_HC_NORM_Q8=0 turns it off.
+static bool ggml_vk_hc_norm_q8_enabled() {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_HC_NORM_Q8");
+        return !value || atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+// GGML_VK_HC_NORM_Q8_REPORT=1 logs, per graph, how many HC_PRE GEMMs read the Q8 tiles.
+static bool ggml_vk_hc_norm_q8_report_enabled() {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_HC_NORM_Q8_REPORT");
+        return value && atoi(value) != 0;
+    }();
+    return enabled;
+}
+
 static bool ggml_vk_hc_defer_post_enabled() {
     static const bool enabled = [] {
         const char * value = getenv("GGML_VK_HC_DEFER_POST");
@@ -4545,8 +4563,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             create(device->pipeline_hc_down64, "hc_down64", hc_down64_cm1_len, hc_down64_cm1_data, 3, sizeof(vk_hc_down_pc));
                             create(device->pipeline_hc_down_edge, "hc_down_edge", hc_down_edge_len, hc_down_edge_data, 4, sizeof(vk_hc_down_pc));
                             create(device->pipeline_hc_up, "hc_up_q8_0", hc_up_q8_0_cm1_len, hc_up_q8_0_cm1_data, 4, sizeof(vk_hc_up_pc));
-                            create(device->pipeline_hc_up_norm_f16, "hc_up_q8_0_norm_f16", hc_up_q8_0_norm_f16_cm1_len,
-                                   hc_up_q8_0_norm_f16_cm1_data, 4, sizeof(vk_hc_up_pc));
+                            const bool norm_q8 = ggml_vk_hc_norm_q8_enabled();
+                            if (norm_q8) {
+                                create(device->pipeline_hc_up_norm_f16, "hc_up_q8_0_norm_q8", hc_up_q8_0_norm_q8_cm1_len,
+                                       hc_up_q8_0_norm_q8_cm1_data, 4, sizeof(vk_hc_up_pc));
+                            } else {
+                                create(device->pipeline_hc_up_norm_f16, "hc_up_q8_0_norm_f16", hc_up_q8_0_norm_f16_cm1_len,
+                                       hc_up_q8_0_norm_f16_cm1_data, 4, sizeof(vk_hc_up_pc));
+                            }
                             const auto & limits = device->properties.limits;
                             const uint32_t bindings = std::min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers);
                             const bool sg = ggml_vk_rms_norm_uses_subgroups(device);
@@ -4559,31 +4583,59 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 create(device->pipeline_hc_producer_post, "hc_producer_post",
                                        sg ? hc_producer_post_subgroup_len : hc_producer_post_len,
                                        sg ? hc_producer_post_subgroup_data : hc_producer_post_data, 8, sizeof(vk_hc_producer_pc), rms_wave);
-                                create(device->pipeline_hc_producer_rms_norm_f16, "hc_producer_rms_norm_f16",
-                                       sg ? hc_producer_rms_subgroup_norm_f16_len : hc_producer_rms_norm_f16_len,
-                                       sg ? hc_producer_rms_subgroup_norm_f16_data : hc_producer_rms_norm_f16_data,
-                                       5, sizeof(vk_hc_producer_pc), rms_wave);
-                                create(device->pipeline_hc_producer_post_norm_f16, "hc_producer_post_norm_f16",
-                                       sg ? hc_producer_post_subgroup_norm_f16_len : hc_producer_post_norm_f16_len,
-                                       sg ? hc_producer_post_subgroup_norm_f16_data : hc_producer_post_norm_f16_data,
-                                       8, sizeof(vk_hc_producer_pc), rms_wave);
+                                if (norm_q8) {
+                                    create(device->pipeline_hc_producer_rms_norm_f16, "hc_producer_rms_norm_q8",
+                                           sg ? hc_producer_rms_subgroup_norm_q8_len : hc_producer_rms_norm_q8_len,
+                                           sg ? hc_producer_rms_subgroup_norm_q8_data : hc_producer_rms_norm_q8_data,
+                                           5, sizeof(vk_hc_producer_pc), rms_wave);
+                                } else {
+                                    create(device->pipeline_hc_producer_rms_norm_f16, "hc_producer_rms_norm_f16",
+                                           sg ? hc_producer_rms_subgroup_norm_f16_len : hc_producer_rms_norm_f16_len,
+                                           sg ? hc_producer_rms_subgroup_norm_f16_data : hc_producer_rms_norm_f16_data,
+                                           5, sizeof(vk_hc_producer_pc), rms_wave);
+                                }
+                                if (norm_q8) {
+                                    create(device->pipeline_hc_producer_post_norm_f16, "hc_producer_post_norm_q8",
+                                           sg ? hc_producer_post_subgroup_norm_q8_len : hc_producer_post_norm_q8_len,
+                                           sg ? hc_producer_post_subgroup_norm_q8_data : hc_producer_post_norm_q8_data,
+                                           8, sizeof(vk_hc_producer_pc), rms_wave);
+                                } else {
+                                    create(device->pipeline_hc_producer_post_norm_f16, "hc_producer_post_norm_f16",
+                                           sg ? hc_producer_post_subgroup_norm_f16_len : hc_producer_post_norm_f16_len,
+                                           sg ? hc_producer_post_subgroup_norm_f16_data : hc_producer_post_norm_f16_data,
+                                           8, sizeof(vk_hc_producer_pc), rms_wave);
+                                }
                                 create(device->pipeline_hc_producer_post_defer[0], "hc_producer_post_defer",
                                        sg ? hc_producer_post_defer_subgroup_len : hc_producer_post_defer_len,
                                        sg ? hc_producer_post_defer_subgroup_data : hc_producer_post_defer_data,
                                        7, sizeof(vk_hc_producer_pc), rms_wave);
-                                create(device->pipeline_hc_producer_post_defer[1], "hc_producer_post_defer_norm_f16",
-                                       sg ? hc_producer_post_defer_subgroup_norm_f16_len : hc_producer_post_defer_norm_f16_len,
-                                       sg ? hc_producer_post_defer_subgroup_norm_f16_data : hc_producer_post_defer_norm_f16_data,
-                                       7, sizeof(vk_hc_producer_pc), rms_wave);
+                                if (norm_q8) {
+                                    create(device->pipeline_hc_producer_post_defer[1], "hc_producer_post_defer_norm_q8",
+                                           sg ? hc_producer_post_defer_subgroup_norm_q8_len : hc_producer_post_defer_norm_q8_len,
+                                           sg ? hc_producer_post_defer_subgroup_norm_q8_data : hc_producer_post_defer_norm_q8_data,
+                                           7, sizeof(vk_hc_producer_pc), rms_wave);
+                                } else {
+                                    create(device->pipeline_hc_producer_post_defer[1], "hc_producer_post_defer_norm_f16",
+                                           sg ? hc_producer_post_defer_subgroup_norm_f16_len : hc_producer_post_defer_norm_f16_len,
+                                           sg ? hc_producer_post_defer_subgroup_norm_f16_data : hc_producer_post_defer_norm_f16_data,
+                                           7, sizeof(vk_hc_producer_pc), rms_wave);
+                                }
                             }
                             if (bindings >= 10) {
                                 create(device->pipeline_hc_producer_moe, "moe_hc_combine_norm_q8",
                                        moe_hc_combine_norm_q8_len, moe_hc_combine_norm_q8_data, 10, sizeof(vk_moe_hc_combine_push_constants));
-                                create(device->pipeline_hc_producer_moe_norm_f16, "moe_hc_combine_norm_q8_norm_f16",
-                                       moe_hc_combine_norm_q8_norm_f16_len, moe_hc_combine_norm_q8_norm_f16_data,
-                                       10, sizeof(vk_moe_hc_combine_push_constants));
                                 CREATE_HC_VARIANTS(moe_hc_combine_norm_q8, 2);
-                                CREATE_HC_VARIANTS(moe_hc_combine_norm_q8_norm_f16, 3);
+                                if (norm_q8) {
+                                    create(device->pipeline_hc_producer_moe_norm_f16, "moe_hc_combine_norm_q8_norm_q8",
+                                           moe_hc_combine_norm_q8_norm_q8_len, moe_hc_combine_norm_q8_norm_q8_data,
+                                           10, sizeof(vk_moe_hc_combine_push_constants));
+                                    CREATE_HC_VARIANTS(moe_hc_combine_norm_q8_norm_q8, 3);
+                                } else {
+                                    create(device->pipeline_hc_producer_moe_norm_f16, "moe_hc_combine_norm_q8_norm_f16",
+                                           moe_hc_combine_norm_q8_norm_f16_len, moe_hc_combine_norm_q8_norm_f16_data,
+                                           10, sizeof(vk_moe_hc_combine_push_constants));
+                                    CREATE_HC_VARIANTS(moe_hc_combine_norm_q8_norm_f16, 3);
+                                }
                             }
                         }
 #endif
@@ -12317,7 +12369,8 @@ static void ggml_vk_prepare_hc_side(ggml_backend_vk_context * ctx, vk_context & 
     const size_t bytes = ggml_vk_hc_tile_bytes(n) + ggml_vk_hc_partial_bytes(n);
     const size_t alignment = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
     const size_t half_offset = GGML_PAD(bytes, alignment);
-    const size_t half_bytes = plan.up ? size_t(n) * hc_width * sizeof(ggml_fp16_t) : 0;
+    const bool norm_q8 = plan.up && ggml_vk_hc_norm_q8_enabled();
+    const size_t half_bytes = plan.up && !norm_q8 ? size_t(n) * hc_width * sizeof(ggml_fp16_t) : 0;
     const size_t capacity = plan.up ? half_offset + half_bytes : bytes;
     if (ctx->hc_producer_bytes < capacity) {
         ctx->hc_producer_bytes = capacity;
@@ -12328,7 +12381,8 @@ static void ggml_vk_prepare_hc_side(ggml_backend_vk_context * ctx, vk_context & 
     }
     side.tiles = {ctx->hc_producer_tiles, 0, bytes};
     if (plan.up) {
-        side.norm_half = {ctx->hc_producer_tiles, half_offset, half_bytes};
+        // The Q8 producers never store to their norm binding; it only needs to name a valid range.
+        side.norm_half = norm_q8 ? side.tiles : vk_subbuffer{ctx->hc_producer_tiles, half_offset, half_bytes};
         ctx->hc_norm_offset = half_offset;
         ctx->hc_norm = plan;
     }
@@ -12796,11 +12850,14 @@ static bool ggml_vk_hc_gemm(ggml_backend_vk_context * ctx, vk_context & subctx, 
         }
         const uint32_t n = uint32_t(mm->ne[1]);
         const auto half = ggml_vk_hc_low_half(ctx, subctx, b);
+        const bool norm_q8 = packed && ggml_vk_hc_norm_q8_enabled();
+        // Q8 tiles are addressed by absolute token: the slice start is added to x_offset in tokens.
         const vk_hc_up_pc pc {n, get_misalign_bytes(ctx, a),
-                              packed ? 0u : get_misalign_bytes(ctx, hc.x) / 4u, uint32_t(hc.x->nb[2] / 4),
+                              packed ? 0u : get_misalign_bytes(ctx, hc.x) / 4u, norm_q8 ? 1u : uint32_t(hc.x->nb[2] / 4),
                               get_misalign_bytes(ctx, hc.out) / 4u, uint32_t(hc.out->nb[1] / 4), hc.scale};
-        const auto x = packed ? vk_subbuffer{ctx->hc_producer_tiles, ctx->hc_norm_offset, ggml_nbytes(hc.x) / 2} :
-                                ggml_vk_tensor_subbuffer(ctx, hc.x, true);
+        const auto x = norm_q8 ? vk_subbuffer{ctx->hc_producer_tiles, 0, ggml_vk_hc_tile_bytes(n)} :
+                       packed  ? vk_subbuffer{ctx->hc_producer_tiles, ctx->hc_norm_offset, ggml_nbytes(hc.x) / 2} :
+                                 ggml_vk_tensor_subbuffer(ctx, hc.x, true);
         const auto out = ggml_vk_tensor_subbuffer(ctx, hc.out, true);
         ggml_vk_hc_pre_sync(ctx, subctx, x, out);
         auto & gemm = packed ? ctx->device->pipeline_hc_up_norm_f16 : ctx->device->pipeline_hc_up;
@@ -12815,6 +12872,9 @@ static bool ggml_vk_hc_gemm(ggml_backend_vk_context * ctx, vk_context & subctx, 
             ctx->hc_norm = {};
             ctx->hc_producer_need_sync = true; // next producer must wait for this private read
             ctx->hc_norm_f16_count.fetch_add(1, std::memory_order_relaxed);
+            if (norm_q8) {
+                ctx->hc_norm_q8_count.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     ctx->hc_gemm_count.fetch_add(1, std::memory_order_relaxed);
@@ -27005,6 +27065,7 @@ static int32_t find_first_set(uint32_t x) {
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    const uint64_t hc_norm_q8_before = ctx->hc_norm_q8_count.load(std::memory_order_relaxed);
 
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
@@ -27823,6 +27884,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     if (!ctx->device->support_async) {
         ggml_vk_synchronize(ctx);
+    }
+
+    if (const uint64_t reads = ctx->hc_norm_q8_count.load(std::memory_order_relaxed) - hc_norm_q8_before; reads && ggml_vk_hc_norm_q8_report_enabled()) {
+        GGML_LOG_WARN("ggml_vulkan: hc_norm_q8: %llu HC_PRE GEMMs read the Q8 tiles (approximate x)\n", (unsigned long long) reads);
     }
 
     return GGML_STATUS_SUCCESS;
@@ -31175,6 +31240,16 @@ static bool ggml_backend_vk_hc_norm_f16_supported(ggml_backend_t backend, bool m
            dev->pipeline_hc_producer_rms_norm_f16 && dev->pipeline_hc_producer_post_norm_f16);
 }
 
+static uint64_t ggml_backend_vk_hc_norm_q8_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return static_cast<ggml_backend_vk_context *>(backend->context)->hc_norm_q8_count.load(std::memory_order_relaxed);
+}
+
+static bool ggml_backend_vk_hc_norm_q8_enabled(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_hc_norm_q8_enabled();
+}
+
 static uint64_t ggml_backend_vk_hc_norm_f16_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return static_cast<ggml_backend_vk_context *>(backend->context)->hc_norm_f16_count.load(std::memory_order_relaxed);
@@ -31955,6 +32030,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_hc_norm_f16_count") == 0) {
         return (void *) ggml_backend_vk_hc_norm_f16_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_hc_norm_q8_count") == 0) {
+        return (void *) ggml_backend_vk_hc_norm_q8_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_hc_norm_q8_enabled") == 0) {
+        return (void *) ggml_backend_vk_hc_norm_q8_enabled;
     }
     if (strcmp(name, "ggml_backend_vk_hc_norm_f16_supported") == 0) {
         return (void *) ggml_backend_vk_hc_norm_f16_supported;

@@ -2118,6 +2118,7 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> hc_gemm_count {};
     std::atomic<uint64_t> hc_producer_q8_count {};
     std::atomic<uint64_t> hc_norm_f16_count {};
+    std::atomic<uint64_t> hc_norm_q8_count {};
     std::atomic<uint64_t> gdn_cache_fusion_count {};
     std::atomic<uint64_t> gdn_gated_norm_count {};
     std::atomic<uint64_t> norm_imrope_count {};
