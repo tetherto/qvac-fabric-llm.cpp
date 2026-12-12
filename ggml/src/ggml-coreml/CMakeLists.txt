@@ -24,7 +24,6 @@ if (APPLE)
     target_link_libraries(ggml-coreml-runtime PRIVATE ${COREML_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
     target_include_directories(ggml-coreml-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
     add_executable(ggml-coreml-m1-harness ggml-coreml-m1-harness.mm ggml-coreml-runtime.mm)
-    set_source_files_properties(ggml-coreml-runtime.mm PROPERTIES COMPILE_OPTIONS "-x objective-c++")
     target_link_libraries(ggml-coreml-m1-harness PRIVATE ggml ${COREML_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
     target_include_directories(ggml-coreml-m1-harness PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
