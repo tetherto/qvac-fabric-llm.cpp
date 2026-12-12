@@ -163,11 +163,51 @@ static void test_streaming_resampler() {
 
 }
 
+static double bessel_i0_ref(double x) {
+    double sum = 1.0, term = 1.0;
+    for (int k = 1; k < 60; ++k) {
+        term *= (x / (2.0 * k)) * (x / (2.0 * k));
+        sum += term;
+    }
+    return sum;
+}
+
+static void test_against_direct_evaluation() {
+    std::printf("\nresample_sinc against the filter evaluated per sample:\n");
+
+    std::vector<float> in(3000);
+    for (size_t i = 0; i < in.size(); ++i) {
+        in[i] = (float) (0.5 * std::sin(0.11 * (double) i) + 0.4 * std::sin(1.3 * (double) i + 0.7));
+    }
+    for (const auto & r : {std::pair<int, int>{44100, 24000}, {44100, 16000}, {24000, 44100}, {24000, 11025}, {44100, 22051}}) {
+        const std::vector<float> out = resample_sinc(in, r.first, r.second);
+        const double fc = 0.5 * std::min(r.first, r.second) / r.first;
+        double worst = out.empty() ? 1.0 : 0.0;
+        for (size_t n = 0; n < out.size(); ++n) {
+            const long long pos    = (long long) n * r.first;
+            const long long center = pos / r.second;
+            const double    frac   = (double) (pos % r.second) / r.second;
+            double sum = 0.0;
+            for (int k = -16; k <= 16; ++k) {
+                if (center + k < 0 || center + k >= (long long) in.size()) continue;
+                const double x   = frac - k;
+                const double arg = 2.0 * M_PI * fc * x;
+                const double win = std::fabs(x) <= 16.0 ? bessel_i0_ref(8.6 * std::sqrt(1.0 - x * x / 256.0)) / bessel_i0_ref(8.6) : 0.0;
+                sum += 2.0 * fc * (x == 0.0 ? 1.0 : std::sin(arg) / arg) * win * in[center + k];
+            }
+            worst = std::max(worst, std::fabs(sum - out[n]));
+        }
+        std::printf("  %d -> %d: worst error %.2e\n", r.first, r.second, worst);
+        CHECK(worst < 1e-6, "matches direct evaluation");
+    }
+}
+
 int main(int argc, char ** argv) {
     (void)argc; (void)argv;
 
     test_output_helpers();
     test_streaming_resampler();
+    test_against_direct_evaluation();
 
     // A short multi-tone signal is sufficient to measure the steady-state filter.
     const int sr = 24000;
