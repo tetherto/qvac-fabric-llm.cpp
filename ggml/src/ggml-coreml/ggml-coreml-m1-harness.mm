@@ -282,14 +282,13 @@ int main(int argc, char ** argv) {
             for (long long M = 8; M <= m_max; M *= 2) {
                 struct ggml_init_params ip2 = { /*mem*/ 512ull * 1024 * 1024, NULL, false };
                 struct ggml_context * gctx = ggml_init(ip2);
-                std::vector<uint16_t> ad(M * K);
+                struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, M});
+                uint16_t * ad = (uint16_t *) a->data;
                 unsigned s2 = 42;
                 for (int64_t i = 0; i < K * M; i++) {
                     s2 = s2 * 1103515245 + 12345;
                     ad[i] = ggml_fp32_to_fp16(((float)((s2 >> 16) & 0x7fff) / 16384.0f - 1.0f) * 0.2f);
                 }
-                struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){M, K});
-                memcpy(a->data, ad.data(), M * K * sizeof(uint16_t));
                 struct ggml_tensor * wq = ggml_new_tensor(gctx, GGML_TYPE_Q8_0, 2, (int64_t[]){K, N});
                 memcpy(wq->data, wq_bytes.data(), K * N * 9 / 8);   /* exact nbytes; the +64 pad must not spill into the next tensor */
                 struct ggml_tensor * wf16 = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, N});
