@@ -145,4 +145,51 @@ MLModel * rt_model(void) {
     return g_state.model;
 }
 
+// the baked-int8 (x-only) program: same copy+compile flow, separate slot
+static rt_state g_state8;
+
+bool rt_load_int8(long long K, long long N, long long m_max) {
+    if (g_state8.model && g_state8.k == K && g_state8.n == N && g_state8.m_max >= m_max) return true;
+    const char * d_env = getenv("GGML_COREML_INT8_DIR");
+    if (!d_env) return false;
+    long long tm = pick_template_m(m_max);
+    NSString * pkg_root = [[NSString stringWithUTF8String:d_env] stringByAppendingPathComponent:@"mil"];
+    NSString * modelc = [pkg_root stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodelc", K, N, tm];
+    NSFileManager * fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:modelc]) {
+        [fm createDirectoryAtPath:pkg_root withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString * tpl = [[NSString stringWithUTF8String:d_env]
+            stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+        NSString * mlmodel = [pkg_root stringByAppendingFormat:@"/int8_K%lld_N%lld_M%lld.mlmodel", K, N, tm];
+        [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
+        NSTask * which = [[NSTask alloc] init];
+        which.launchPath = @"/usr/bin/xcrun";
+        which.arguments = @[@"-f", @"coremlcompiler"];
+        which.standardOutput = [NSPipe pipe];
+        [which launch];
+        [which waitUntilExit];
+        NSString * cc = ((NSPipe *) which.standardOutput).fileHandleForReading.readDataToEndOfFile;
+        cc = [cc stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSTask * task = [[NSTask alloc] init];
+        task.launchPath = cc;
+        task.arguments = @[ @"compile", mlmodel, modelc ];
+        [task launch];
+        [task waitUntilExit];
+        if (task.terminationStatus != 0) return false;
+    }
+    NSURL * url = [NSURL fileURLWithPath:modelc];
+    MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsAll;
+    NSError * err = nil;
+    MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+    if (!model) return false;
+    g_state8.model = model;
+    g_state8.k = K; g_state8.n = N; g_state8.m_max = m_max;
+    return true;
+}
+
+MLModel * rt_model_int8(void) {
+    return g_state8.model;
+}
+
 } // namespace ggml_coreml_rt

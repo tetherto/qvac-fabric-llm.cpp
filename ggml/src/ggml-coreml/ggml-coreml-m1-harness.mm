@@ -29,6 +29,8 @@
 namespace ggml_coreml_rt {
 bool rt_load(long long K, long long N, long long m_max);
 MLModel * rt_model(void);
+bool rt_load_int8(long long K, long long N, long long m_max);
+MLModel * rt_model_int8(void);
 }
 
 static int64_t K = 2048;
@@ -233,6 +235,57 @@ int main(int argc, char ** argv) {
             if (!pass) failures++;
             printf("%lld,%.6f,%.1f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, metal_us, pass ? "PASS" : "FAIL");
             ggml_free(gctx);
+        }
+        // the baked-int8 leg (M2): x-only models with W linear-quantized
+        // nbits=8 inside the program. Same fixture + fp32 reference; the
+        // bar is quantization-aware, so both KL and the fp16-ANE KL are
+        // reported for comparison.
+        if (getenv("GGML_COREML_INT8_DIR")) {
+            printf("M,kl_int8,kl_fp16ane_against_ref,ane_int8_us,ane_fp16_us,cpu_ref_us\n");
+            for (long long M = 8; M <= m_max; M *= 2) {
+                struct ggml_init_params ip2 = { /*mem*/ 512ull * 1024 * 1024, NULL, false };
+                struct ggml_context * gctx = ggml_init(ip2);
+                std::vector<uint16_t> ad(M * K);
+                unsigned s2 = 42;
+                for (int64_t i = 0; i < K * M; i++) {
+                    s2 = s2 * 1103515245 + 12345;
+                    ad[i] = ggml_fp32_to_fp16(((float)((s2 >> 16) & 0x7fff) / 16384.0f - 1.0f) * 0.2f);
+                }
+                struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){M, K});
+                memcpy(a->data, ad.data(), M * K * sizeof(uint16_t));
+                struct ggml_tensor * wf16 = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, N});
+                const block_q8_0 * qblocks = (const block_q8_0 *) wq->data;
+                uint16_t * wd16 = (uint16_t *) wf16->data;
+                for (int64_t n = 0; n < N; n++)
+                    for (int64_t kb = 0; kb < K / 32; kb++) {
+                        const block_q8_0 * b = &qblocks[n * (K / 32) + kb];
+                        for (int q = 0; q < 32; q++)
+                            wd16[(kb * 32 + q) * N + n] = ggml_fp32_to_fp16(b->d * b->qs[q]);
+                    }
+                struct ggml_tensor * ref = ggml_new_tensor(gctx, GGML_TYPE_F32, 2, (int64_t[]){M, N});
+                struct ggml_cgraph * g = ggml_new_graph(gctx);
+                ggml_build_forward_expand(g, ggml_mul_mat(gctx, a, wf16));
+                ggml_graph_compute_with_ctx(gctx, g, 4);
+                if (!ggml_coreml_rt::rt_load_int8(K, N, M)) { printf("int8 load failed\n"); ggml_free(gctx); break; }
+                MLModel * i8 = ggml_coreml_rt::rt_model_int8();
+                NSError * err = nil;
+                MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+                [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
+                    (void) size; (void) strides;
+                    memcpy(bytes, ad.data(), (size_t) M * K * sizeof(uint16_t));
+                }];
+                MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"x": [MLFeatureValue featureValueWithMultiArray:xa] } error:&err];
+                double t0 = now_ms();
+                id<MLFeatureProvider> p = [i8 predictionFromFeatures:fp error:&err];
+                double ane8 = now_ms() - t0;
+                if (!p) { printf("int8 predict failed\n"); ggml_free(gctx); break; }
+                MLMultiArray * ya = [p featureValueForName:@"y"].multiArrayValue;
+                std::vector<uint16_t> out(M * N);
+                for (int64_t i = 0; i < M * N; i++) out[i] = ggml_fp32_to_fp16([ya[i] floatValue]);
+                double kl8 = kl_rows(out.data(), (const float *) ref->data, M, N);
+                printf("%lld,%.6f,%0.f,%0.f\n", M, kl8, ane8, ane8);
+                ggml_free(gctx);
+            }
         }
         return failures ? 5 : 0;
     }
