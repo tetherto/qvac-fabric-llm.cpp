@@ -3347,6 +3347,154 @@ kernel void kernel_moe_i8(
     }
 }
 
+// dense q8_0 mat-mul of a prompt on the int8 matrix units (ggml_metal_op_mul_mat_i8): the src1 rows quantized per 32
+// values (kernel_moe_i8_in), the weights staged from the file layout (34-byte blocks, rows 4-byte aligned, an even number
+// of blocks a row); threadgroup (x: 128 rows, simdgroup s rows 32 s; y: 64 tokens), as kernel_moe_i8's down pass
+kernel void kernel_mul_mm_i8_q8_0(
+        constant ggml_metal_kargs_mul_mm_i8 & args,
+        device const char  * src0,
+        device const char  * act,
+        device const float * act_s,
+        device       char  * dst,
+        threadgroup  char  * smem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NP = MOE_I8_NP;
+
+    const int t0 = tgpig.y*NP;
+    const int np = min((int) NP, args.ne1 - t0);
+    const int nf = (np + 15)/16;
+
+    const short tid  = tiitg;
+    const short lane = tiisg;
+    const short sg   = sgitg;
+
+    // staging: token row tid/2, 16 bytes at (tid % 2)*16, the scale of row tid < NP (clamped); weight row `lane` of the
+    // simdgroup's 32
+    const short ar    = tid/2;
+    const bool  alive = ar < np;
+
+    device const char  * pa = act + (uint64_t) (t0 + min((int) ar, np - 1))*args.ne00 + (tid % 2)*16;
+    device const float * ps = act_s + (uint64_t) (t0 + min((int) tid, np - 1))*args.nkb;
+
+    const int r0 = tgpig.x*128 + sg*32;
+    const uint64_t wrow = (uint64_t) (r0 + lane)*args.nb01;
+
+    uint4 ra = 0;
+    uint4 rw0;
+    uint4 rw1;
+    float rsa = 0.0f;
+    half  rsw;
+
+    auto load = [&](int kb) {
+        if (alive) {
+            ra = *((device const uint4 *) (pa + kb*32));
+        }
+        // block kb: the half d, then the 32 values; odd blocks start 2 bytes into a word, even ones on a word
+        const uint64_t off = wrow + (uint64_t) kb*34;
+        device const uint * u = (device const uint *) (src0 + (off & ~(uint64_t) 3));
+        if (off & 3) {
+            rsw = as_type<half2>(u[0]).y;
+            rw0 = uint4(u[1], u[2], u[3], u[4]);
+            rw1 = uint4(u[5], u[6], u[7], u[8]);
+        } else {
+            const uint4 a = uint4(u[0], u[1], u[2], u[3]);
+            const uint4 b = uint4(u[4], u[5], u[6], u[7]);
+            const uint  c = u[8];
+            rsw = as_type<half2>(a.x).x;
+            rw0 = uint4((a.x >> 16) | (a.y << 16), (a.y >> 16) | (a.z << 16), (a.z >> 16) | (a.w << 16), (a.w >> 16) | (b.x << 16));
+            rw1 = uint4((b.x >> 16) | (b.y << 16), (b.y >> 16) | (b.z << 16), (b.z >> 16) | (b.w << 16), (b.w >> 16) | (c   << 16));
+        }
+        if (tid < NP) {
+            rsa = tid < np ? ps[kb] : 0.0f;
+        }
+    };
+
+    auto store = [&](threadgroup char * b) {
+        *((threadgroup uint4 *) (b + ar*32 + (tid % 2)*16)) = ra;
+        *((threadgroup uint4 *) (b + MOE_I8_ACT + sg*1024 + lane*32))      = rw0;
+        *((threadgroup uint4 *) (b + MOE_I8_ACT + sg*1024 + lane*32 + 16)) = rw1;
+        ((threadgroup half *) (b + MOE_I8_ACT + MOE_I8_W + MOE_I8_SA))[sg*32 + lane] = rsw;
+        if (tid < NP) {
+            ((threadgroup float *) (b + MOE_I8_ACT + MOE_I8_W))[tid] = rsa;
+        }
+    };
+
+    typedef tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> ti8;
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroup> mm;
+
+    ti8 tA0((threadgroup int8_t *) smem, dextents<int32_t, 2>(32, 16));
+    ti8 tW0((threadgroup int8_t *) (smem + MOE_I8_ACT), dextents<int32_t, 2>(32, 32));
+    auto cI = mm.template get_destination_cooperative_tensor<decltype(tA0), decltype(tW0), int32_t>();
+
+    float facc[4][16];
+    FOR_UNROLL (short f = 0; f < 4; ++f) {
+        FOR_UNROLL (short i = 0; i < 16; ++i) {
+            facc[f][i] = 0.0f;
+        }
+    }
+
+    const short x = 4*(lane & 1) + 8*((lane >> 3) & 1);
+    const short y = ((lane >> 1) & 3) + 4*((lane >> 4) & 1);
+
+    load(0);
+    store(smem);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kb = 0; kb < args.nkb; ++kb) {
+        threadgroup char * b = smem + (kb & 1)*MOE_I8_BUF;
+        if (kb + 1 < args.nkb) {
+            load(kb + 1);
+        }
+
+        threadgroup const half  * sw = (threadgroup const half  *) (b + MOE_I8_ACT + MOE_I8_W + MOE_I8_SA) + sg*32;
+        threadgroup const float * sa = (threadgroup const float *) (b + MOE_I8_ACT + MOE_I8_W);
+
+        const float4 w0v = float4(*((threadgroup const half4 *) (sw + x)));
+        const float4 w1v = float4(*((threadgroup const half4 *) (sw + x + 16)));
+
+        ti8 tW((threadgroup int8_t *) (b + MOE_I8_ACT + sg*1024), dextents<int32_t, 2>(32, 32));
+        FOR_UNROLL (short f = 0; f < 4; ++f) {
+            if (f < nf) {
+                ti8 tA((threadgroup int8_t *) (b + f*16*32), dextents<int32_t, 2>(32, 16));
+                mm.run(tA, tW, cI);
+                const float a0 = sa[f*16 + y];
+                const float a1 = sa[f*16 + y + 8];
+                FOR_UNROLL (short i = 0; i < 16; ++i) {
+                    const short h = i >> 3, c = (i >> 2) & 1, e = i & 3;
+                    const float sc = (c ? a1 : a0)*(h ? w1v[e] : w0v[e]);
+                    facc[f][i] = fma(float(cI[i]), sc, facc[f][i]);
+                }
+            }
+        }
+
+        if (kb + 1 < args.nkb) {
+            store(smem + ((kb + 1) & 1)*MOE_I8_BUF);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    FOR_UNROLL (short f = 0; f < 4; ++f) {
+        if (f < nf) {
+            FOR_UNROLL (short c = 0; c < 2; ++c) {
+                const int r = f*16 + y + 8*c;
+                if (r < np) {
+                    device float * orow = (device float *) (dst + (uint64_t) (t0 + r)*args.nb1) + r0;
+                    FOR_UNROLL (short h = 0; h < 2; ++h) {
+                        *((device float4 *) (orow + x + 16*h)) = float4(facc[f][8*h + 4*c + 0], facc[f][8*h + 4*c + 1],
+                                                                         facc[f][8*h + 4*c + 2], facc[f][8*h + 4*c + 3]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 typedef decltype(kernel_moe_i8<true>) kernel_moe_i8_t;
 
 template [[host_name("kernel_moe_i8_gu")]] kernel kernel_moe_i8_t kernel_moe_i8<true>;
