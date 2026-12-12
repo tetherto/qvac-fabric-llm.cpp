@@ -85,14 +85,6 @@ int main(int argc, char ** argv) {
             ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq->data, 0, N, K, nullptr);
         }
 
-        // the CPU reference timing path runs through a ggml graph per M
-        if (!ggml_coreml_rt::rt_load(K, N, m_max)) {
-            fprintf(stderr, "runtime load failed\n");
-            return 2;
-        }
-        MLModel * model = ggml_coreml_rt::rt_model();
-        MLDictionaryFeatureProvider * in_x = nil, * in_w = nil, * in_s = nil;
-        (void) in_x; (void) in_w; (void) in_s;
 
         printf("M,KL(ANE||ref),ane_us,cpu_us,metal_us,pass\n");
         int failures = 0;
@@ -129,7 +121,13 @@ int main(int argc, char ** argv) {
             double cpu_us = (now_ms() - t0) * 1000.0 / REPS;
             memcpy(ref->data, mm->data, sizeof(float) * M * N);
 
-            // ANE prediction
+            // ANE prediction (a compiled model per M; the disk cache absorbs
+            // everything but the first pass)
+            if (!ggml_coreml_rt::rt_load(K, N, M)) {
+                fprintf(stderr, "runtime load failed\n");
+                return 2;
+            }
+            MLModel * model = ggml_coreml_rt::rt_model();
             NSError * err = nil;
             // M1 feeds dequantized fp16 (the int8-on-ANE program is M2);
             // w is K-major: y = x @ W, W[k][n] = deq(block[n/32... per row n])
