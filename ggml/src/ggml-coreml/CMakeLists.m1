@@ -3,7 +3,8 @@
 if (APPLE)
     find_library(COREML_FRAMEWORK CoreML)
     find_library(FOUNDATION_FRAMEWORK Foundation)
-    find_library(IOSURFACE_FRAMEWORK IOSurface)
+    # IOSurface resists find_library on some SDK layouts; link by name.
+    set(IOSURFACE_FRAMEWORK "-framework IOSurface")
     add_library(ggml-coreml-runtime OBJECT ggml-coreml-runtime.mm)
     target_link_libraries(ggml-coreml-runtime PRIVATE ${COREML_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
     target_include_directories(ggml-coreml-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
