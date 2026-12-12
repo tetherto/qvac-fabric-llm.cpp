@@ -15,11 +15,28 @@ N = int(sys.argv[3]) if len(sys.argv) > 3 else 6144
 shapes = [int(v) for v in sys.argv[4:]] or [8, 16, 32, 64, 128, 256, 512, 1024]
 os.makedirs(outdir, exist_ok=True)
 
-rng = np.random.default_rng(42)
-# linear int8: the runtime dequant is w = q * quant_scale; quant_scale 0.01
-# mirrors the Q8_0 fixture's per-tensor scale. The int8 leg's numerics bar is
-# quantization-aware: the KL is reported next to the fp16 KL, not vs 4e-4.
-W = ((rng.standard_normal((N, K)) * 8).round().clip(-127, 127)).astype(np.int8).tobytes()
+# The harness's EXACT weight fixture (same LCG, same per-row scales): the
+# fp16w sibling bakes wf exactly; the int8 sibling bakes wf quantized
+# per-row at 8 bits. y_int8 vs y_fp16w is then the TRUE quantization
+# error of 8-bit on the real weight distribution — the gate Main asked
+# for against the 4e-4 bar.
+wf = np.empty((N, K), dtype=np.float32)
+seed = 42
+for n in range(N):
+    seed = (seed * 1103515245 + 12345) & 0xFFFFFFFF
+    row_scale = np.exp2(-10.0 + 13.3 * ((seed >> 16) & 0x7FFF) / 16384.0)
+    for k in range(K):
+        seed = (seed * 1103515245 + 12345) & 0xFFFFFFFF
+        wf[n, k] = row_scale * (((seed >> 16) & 0x7FFF) / 16384.0 - 1.0)
+if os.environ.get("INT8_PER_TENSOR"):
+    # per-tensor scale: finite on ANE at every M (the per-row variant's
+    # M>=32 programs miscompile — see the M2 report); the KL then carries
+    # the real per-tensor quantization error, not parity.
+    row_s = np.array([max(np.abs(wf).max() / 127.0, 1e-12)], dtype=np.float32)
+else:
+    row_max = np.abs(wf).max(axis=1)
+    row_s = np.maximum(row_max / 127.0, 1e-12).astype(np.float32)
+q = np.clip(np.rint(wf / row_s.reshape(-1, 1)), -127, 127).astype(np.int8)
 
 for M in shapes:
     # A: dynamic int8 quantization in-graph (x and w fed fp16)
@@ -39,14 +56,14 @@ for M in shapes:
     b2.add_batched_mat_mul(name="mm", input_names=["x"], output_name="y",
                            transpose_a=False, transpose_b=True,
                            weight_matrix_rows=K, weight_matrix_columns=N,
-                           W=W, is_quantized_weight=True,
+                           W=q.tobytes(), is_quantized_weight=True,
                            quantization_type="linear",
-                           quant_scale=np.array([0.01], dtype=np.float32),
-                           quant_bias=np.array([0], dtype=np.float32), nbits=8)
+                           quant_scale=row_s, quant_bias=np.zeros(N, dtype=np.float32),
+                           nbits=8)
     save_spec(b2.spec, os.path.join(outdir, f"int8_K{K}_N{N}_M{M}.mlmodel"))
     # the fp16-baked sibling with the SAME W: the valid numerics gate is
     # y_int8 vs y_fp16w (same weights, quantization error only)
-    Wf = np.frombuffer(W, dtype=np.int8).astype(np.float32).reshape(N, K) * 0.01
+    Wf = wf.T.copy()   # the fp32 path takes (K,N): the transpose was the 7.2-KL bug
     b3 = NeuralNetworkBuilder(
         input_features=[("x", datatypes.Array(M, K))],
         output_features=[("y", datatypes.Array(M, N))],

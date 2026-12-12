@@ -218,6 +218,16 @@ bool rt_load_fp16w(long long K, long long N, long long m_max) {
     return rt_load_xonly(K, N, m_max, "GGML_COREML_FP16W_DIR", "fp16w", &g_state16);
 }
 
+static rt_state g_state_ffn;
+
+bool rt_load_ffn(long long K, long long N, long long m_max) {
+    return rt_load_xonly(K, N, m_max, "GGML_COREML_FFN_DIR", "ffn", &g_state_ffn);
+}
+
+MLModel * rt_model_ffn(void) {
+    return g_state_ffn.model;
+}
+
 MLModel * rt_model_fp16w(void) {
     return g_state16.model;
 }

@@ -34,6 +34,8 @@ bool rt_load_int8(long long K, long long N, long long m_max);
 MLModel * rt_model_int8(void);
 bool rt_load_fp16w(long long K, long long N, long long m_max);
 MLModel * rt_model_fp16w(void);
+bool rt_load_ffn(long long K, long long N, long long m_max);
+MLModel * rt_model_ffn(void);
 }
 
 static int64_t K = 2048;
@@ -338,6 +340,39 @@ int main(int argc, char ** argv) {
                 double kl8 = kl_rows(out.data(), outq.data(), M, N);
                 printf("%lld,%.6f,%.0f,%.0f\n", M, kl8, ane8, ane8);
                 ggml_free(gctx);
+            }
+        }
+        // the fused multi-op FFN leg (M2): gate+up+SiLU+down in ONE ANE
+        // call; the deliverable is the per-call dispatch gap vs the
+        // 3-single-matmul analog. D=K (model dim), I=N (intermediate).
+        if (getenv("GGML_COREML_FFN_DIR")) {
+            printf("M,ffn_us,finite\n");
+            for (long long M = 8; M <= m_max; M *= 2) {
+                if (!ggml_coreml_rt::rt_load_ffn(K, N, M)) { printf("ffn load failed\n"); break; }
+                MLModel * ffn = ggml_coreml_rt::rt_model_ffn();
+                NSError * err = nil;
+                std::vector<uint16_t> x(M * K);
+                for (int64_t i = 0; i < M * K; i++) x[i] = ggml_fp32_to_fp16(((i % 64) - 32) / 32.0f);
+                MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+                [xa getMutableBytesWithHandler:^(void * bytes, NSInteger size, NSArray<NSNumber *> * strides) {
+                    (void) size; (void) strides;
+                    memcpy(bytes, x.data(), (size_t) M * K * sizeof(uint16_t));
+                }];
+                MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"x": [MLFeatureValue featureValueWithMultiArray:xa] } error:&err];
+                double best = 1e30;
+                for (int r = 0; r < 5; r++) {
+                    double t0 = now_ms();
+                    id<MLFeatureProvider> p = [ffn predictionFromFeatures:fp error:&err];
+                    if (!p) { printf("ffn predict failed\n"); break; }
+                    MLMultiArray * ya = [p featureValueForName:@"y"].multiArrayValue;
+                    int finite = 1;
+                    for (int64_t i = 0; i < M * N; i++)
+                        if (![ya[i] floatValue] == [ya[i] floatValue] || [ya[i] floatValue] - [ya[i] floatValue] != 0) { finite = 0; break; }
+                    double us = now_ms() - t0;
+                    if (us < best) best = us;
+                    if (r == 0 && !finite) { printf("%lld,%.0f,nonfinite\n", M, us); break; }
+                    if (r == 4) printf("%lld,%.0f,finite\n", M, best);
+                }
             }
         }
         return failures ? 5 : 0;
