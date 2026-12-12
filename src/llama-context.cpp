@@ -2106,6 +2106,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
+        // the first graph of the planned kind after one that replaced the worst-case plan: restore that plan once,
+        // else each larger graph after it is planned alone, and every plan waits for the previous ubatch
+        // the reserve resets the graph results, so the graph is built again
+        if (gf && sched_plan_replaced && !res->replaces_plan) {
+            sched_plan_replaced = false;
+            if (!sched_plan_ragged(sched_ragged)) {
+                LLAMA_LOG_ERROR("%s: failed to plan the compute buffers\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+            gf = model.build_graph(gparams);
+        }
+
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -2119,6 +2136,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        sched_plan_replaced = sched_plan_replaced || res->replaces_plan;
     }
 
     // set the input data for the input tensors

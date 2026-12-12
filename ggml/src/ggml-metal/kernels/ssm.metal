@@ -246,6 +246,50 @@ kernel void kernel_ssm_conv_state_norm_f32(
 
 // Batched version: each threadgroup processes multiple tokens for better efficiency
 // Thread layout: each thread handles one token, threadgroup covers BATCH_SIZE tokens
+// the prompt version of kernel_ssm_conv_state_f32: the window of token t is the concat of the 3 state columns and the
+// T new columns at t..t+3, read where they are instead of from a materialized concat. one thread per (channel, token),
+// channels fastest, so the reads of x and the writes of y are coalesced; the thread of the last token writes the new
+// state, the last 3 window columns. the state must not alias the new state (see the fusion check)
+kernel void kernel_ssm_conv_state_prefill_f32(
+        constant ggml_metal_kargs_ssm_conv_state_prefill & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device       char * dst,
+        device       char * dst_s,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int c  = tgpig.x*ntg.x + tpitg;
+    const int t  = tgpig.y;
+    const int is = tgpig.z;
+
+    if (c >= args.C) {
+        return;
+    }
+
+    device const float * s  = (device const float *) (src0 + c*args.nb01 + is*args.nb02);
+    device const char  * xc = src1 + c*args.nb11 + is*args.nb12;
+
+    // column j of the concat
+    auto col = [&](int j) -> float {
+        return j < 3 ? s[j] : *(device const float *) (xc + (j - 3)*args.nb10);
+    };
+
+    const float4 v = float4(col(t), col(t + 1), col(t + 2), col(t + 3));
+
+    const float sumf = dot(v, ((device const float4 *) src2)[c]);
+
+    *(device float *) (dst + c*sizeof(float) + t*args.nb1 + is*args.nb2) = sumf/(1.0f + exp(-sumf));
+
+    if (t == args.T - 1) {
+        device float * so = (device float *) (dst_s + is*args.nbs1) + 3*c;
+        so[0] = col(args.T);
+        so[1] = col(args.T + 1);
+        so[2] = col(args.T + 2);
+    }
+}
+
 kernel void kernel_ssm_conv_f32_f32_batched(
         constant ggml_metal_kargs_ssm_conv & args,
         device const  void * src0,

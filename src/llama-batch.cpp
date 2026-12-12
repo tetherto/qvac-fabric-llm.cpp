@@ -728,6 +728,31 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
+    // For one-token verification, keep each rollback pair whole and run all pairs in the same ubatch.
+    const uint32_t n_left = batch.n_tokens - n_used;
+    if (!sequential && !has_cpl && n_keep_tail >= 2 && n_seqs < n_left && n_left < 2*n_seqs) {
+        auto is_pair = [&](uint32_t s) {
+            return seq_set_map[cur_seq_set[s]].size() - cur_idx[s] == 2;
+        };
+
+        uint32_t n_pairs = 0;
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            n_pairs += is_pair(s);
+        }
+
+        // Each sequence has at least one row. This equality rules out longer sequences.
+        if (n_left == n_seqs + n_pairs && n_pairs <= n_ubatch/2) {
+            uint32_t dst = 0;
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                if (is_pair(s)) {
+                    cur_seq_set[dst] = cur_seq_set[s];
+                    cur_idx[dst++] = cur_idx[s];
+                }
+            }
+            n_seqs = n_pairs;
+        }
+    }
+
     // the list of batch indices for each sequence set
     // at the end we will concat these to get the final ubatch
     std::vector<idx_vec_t> idxs_per_seq(n_seqs);

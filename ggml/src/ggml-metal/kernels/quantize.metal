@@ -35,6 +35,20 @@ kernel void kernel_cpy_t_t(
     }
 }
 
+// contiguous conversion, four elements per thread
+template<typename T0, typename T1>
+kernel void kernel_cpy_c4(
+        constant ggml_metal_kargs_cpy_c4 & args,
+        device const vec<T0, 4> * src0,
+        device       vec<T1, 4> * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    if ((int64_t) tpig < args.n4) {
+        dst[tpig] = (vec<T1, 4>) src0[tpig];
+    }
+}
+
+template [[host_name("kernel_cpy_c4_f32_f16")]] kernel void kernel_cpy_c4<float, half>(constant ggml_metal_kargs_cpy_c4 &, device const float4 *, device half4 *, uint);
+
 typedef decltype(kernel_cpy_t_t<float, float>) kernel_cpy_t;
 
 template [[host_name("kernel_cpy_f32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   float>;

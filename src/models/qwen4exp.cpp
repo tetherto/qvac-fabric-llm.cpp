@@ -731,6 +731,9 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+        if (dense_mask.raw) {
+            mctx->get_attn()->set_input_attn_mask(dense_mask, ubatch, causal_attn);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -752,7 +755,28 @@ public:
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
 
+        const bool dense = use_dense(mctx, params.cparams, params.ubatch, n_top_pool_max);
+        res &= dense == (dense_mask.raw != nullptr);
+        if (dense && dense_mask.raw) {
+            const int64_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
+            res &= dense_mask.raw->ne[0] == mctx->get_attn()->get_n_kv();
+            res &= dense_mask.raw->ne[1] == params.ubatch.n_tokens/n_stream;
+            res &= dense_mask.raw->ne[3] == n_stream;
+        }
+
         return res;
+    }
+
+    // every complete pool of the ubatch's sequence fits in the top-k, so QSA keeps every cell a token can see:
+    // the attention is the dense causal one. one sequence only: the dense mask spans the cells of every sequence in
+    // the cache, where the row lists read a sequence's own. not for embeddings input: cells sharing an M-RoPE
+    // position (images) are ordered by rank in QSA, while the dense mask compares positions
+    bool use_dense(const llama_memory_hybrid_idx_context * mctx, const llama_cparams & cparams,
+            const llama_ubatch & ubatch, uint32_t n_top_pool_max) const {
+        static const bool disabled = getenv("LLAMA_QSA_DENSE_DISABLE") != nullptr;
+        return !disabled && cparams.flash_attn && !cparams.training && ubatch.token != nullptr &&
+            ubatch.n_seqs_unq == 1 && mctx->get_n_kpool_ub() <= n_top_pool_max &&
+            (!cparams.kv_unified || mctx->get_attn()->get_n_kv() <= std::max<uint64_t>(256, (uint64_t(mctx->get_n_kpool_ub()) + 1)*kpool*3/2));
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -785,8 +809,13 @@ public:
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
 
+    // with use_dense: the KV cache's causal mask [n_kv, n_tokens/n_stream, 1, n_stream], in place of the selection
+    llm_attn_mask dense_mask;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    uint32_t n_top_pool_max = 0; // pools the top-k keeps
+    bool causal_attn = true;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -823,6 +852,22 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_top_pool_max = hparams.indexer_top_k / kpool;
+    inp->causal_attn    = cparams.causal_attn;
+
+    if (inp->use_dense(mctx_hyb, cparams, ubatch, inp->n_top_pool_max)) {
+        // laid out like the KV cache's own mask, which fills it
+        const auto * mctx_attn = mctx_hyb->get_attn();
+        const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+
+        inp->dense_mask.raw = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, mctx_attn->get_n_kv(), n_tokens/n_stream, 1, n_stream);
+        ggml_set_input(inp->dense_mask.raw);
+        ggml_set_name(inp->dense_mask.raw, "attn_inp_kq_mask_qsa_dense");
+        inp->dense_mask.n_kv = mctx_attn->get_n_kv();
+
+        // planned alone, see llm_graph_result::replaces_plan
+        res->replaces_plan = true;
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -888,6 +933,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, the older pools are in the rows earlier ubatches wrote
     ggml_tensor * pooled_all = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep); // [idx_dim, n_rows]
     ggml_build_forward_expand(gf, pooled_all);
+
+    // every pool is picked: the keys above stay cached for later ubatches, the scoring is not needed
+    if (inp_kpool->dense_mask.raw) {
+        return nullptr;
+    }
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -1153,6 +1203,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+    } else if (qsa && inp_kpool->dense_mask.raw) {
+        // the dense causal attention over the cache, on the dense flash attention kernels (no n_kv_max hint)
+        ggml_tensor * mask = inp_kpool->dense_mask.raw;
+        mask = ggml_reshape_2d(ctx0, mask, mask->ne[0], mask->ne[1]*mask->ne[3]);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, mask, nullptr, 0, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
@@ -1216,6 +1271,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
+    // the node order of the qwen35 graphs, which the Metal decode fusions of the gates, the conv step and the q/k
+    // norms match
+    ggml_build_forward_expand(gf, qkv_mixed);
+    ggml_build_forward_expand(gf, z);
+    ggml_build_forward_expand(gf, beta);
+    ggml_build_forward_expand(gf, alpha);
+
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
@@ -1240,15 +1302,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
             conv_kernel_size - 1, conv_channels, il);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    cb(state, "state_predelta", il);
-
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
+
+    // right after the conv state copy, so backends can fuse the conv step with it
+    ggml_build_forward_expand(gf, conv_output_silu);
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
@@ -1282,6 +1343,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
     k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+
+    // right after the conv step, so backends can fuse the norms with it
+    ggml_build_forward_expand(gf, q_conv);
+    ggml_build_forward_expand(gf, k_conv);
+
+    // the state gather goes before the gates, so the gate ops lead straight into the delta net
+    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_build_forward_expand(gf, state);
+    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    cb(state, "state_predelta", il);
 
     cb(q_conv, "q_conv_predelta", il);
     cb(k_conv, "k_conv_predelta", il);

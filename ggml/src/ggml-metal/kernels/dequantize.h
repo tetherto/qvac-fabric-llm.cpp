@@ -626,6 +626,25 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
     const float dl = d * sc[0];
     const float ml = min * sc[1];
 
+    if (is_same<type4x4, half4x4>::value) {
+        // a half tile (the mat-mul staging): half math, two values per 16-bit load, the upper nibble scaled by dl/256
+        const half dlh  = (half) dl;
+        const half dlh2 = (half) (dl/256.f);
+        const half mlh  = (half) ml;
+
+        const ushort mask0 = il < 2 ? 0x000F : 0x00F0;
+        const ushort mask1 = mask0 << 8;
+
+        device const ushort * q2 = (device const ushort *) q;
+
+        for (int i = 0; i < 8; ++i) {
+            const ushort w = q2[i];
+            reg[i/2][2*(i%2) + 0] = (half) (w & mask0) * dlh  - mlh;
+            reg[i/2][2*(i%2) + 1] = (half) (w & mask1) * dlh2 - mlh;
+        }
+        return;
+    }
+
     const ushort mask = il < 2 ? 0x0F : 0xF0;
     for (int i = 0; i < 16; ++i) {
         reg[i/4][i%4] = dl * (q[i] & mask) - ml;
@@ -677,6 +696,23 @@ void dequantize_q6_K(device const block_q6_K *xb, short il, thread type4x4 & reg
     const uint8_t shr_h = il>2 ? 2 : 0;
     const uint8_t shl_h = il>1 ? 0 : (il>0 ? 2 : 4);
     const uint8_t shr_l = il>1 ? 4 : 0;
+    if (is_same<type4x4, half4x4>::value) {
+        // a half tile (the mat-mul staging): the bytes shifted down and converted to half, half math
+        const half dlh = (half) dl0;
+        const half mlh = (half) ml;
+
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t  low = (ql[2*i] | (uint32_t)(ql[2*i+1] << 16)) & kmask2;
+            const uint32_t high = (qh[2*i] | (uint32_t)(qh[2*i+1] << 16)) & kmask1;
+            const uint32_t q = ((high << shl_h) >> shr_h) | (low >> shr_l);
+            reg[i][0] = (half) ( q        & 0xFF) * dlh - mlh;
+            reg[i][1] = (half) ((q >>  8) & 0xFF) * dlh - mlh;
+            reg[i][2] = (half) ((q >> 16) & 0xFF) * dlh - mlh;
+            reg[i][3] = (half) ( q >> 24        ) * dlh - mlh;
+        }
+        return;
+    }
+
     for (int i = 0; i < 4; ++i) {
         const uint32_t  low = (ql[2*i] | (uint32_t)(ql[2*i+1] << 16)) & kmask2;
         const uint32_t high = (qh[2*i] | (uint32_t)(qh[2*i+1] << 16)) & kmask1;

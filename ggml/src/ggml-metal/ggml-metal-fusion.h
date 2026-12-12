@@ -44,6 +44,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA or one-row PQ2_0/Q4_0/MXFP4 mat-vec store)
+    GGML_METAL_FUSION_MUL_MM_SCALE_SILU, // MUL_MAT + SCALE + VIEW + UNARY (silu of leading rows), in the mat-mul store (qwen4exp hc mix)
     GGML_METAL_FUSION_MUL_MV_GLU,   // MUL_MAT(_ID) up + gate + GLU (swiglu), single-token decode
     GGML_METAL_FUSION_MUL_MV_ID_MUL, // MUL_MAT_ID + MUL (routing weights), mat-vec path; yields to MOE_REDUCE
     GGML_METAL_FUSION_UNARY_MUL,    // UNARY (silu/sigmoid/softplus) + MUL
@@ -62,6 +63,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SITU,            // (SCALE + UNARY(tanh) + SCALE) x 2 + UNARY(sigmoid) + MUL x 2 (MoE situ on the gate_up halves)
     GGML_METAL_FUSION_DEPTH_MIX,       // [RMS_NORM] [CONCAT] [REPEAT] MUL_MAT + SOFT_MAX + CONT + MUL_MAT [+ CONT] (Inkling 2's depth mix)
     GGML_METAL_FUSION_LOOP_CTRL,       // CONCAT + RMS_NORM + MUL_MAT x 3 + UNARY(tanh) x 2 + MUL x 2 + SUB + ADD (Inkling 2 loop controller)
+    GGML_METAL_FUSION_HC_POST_GATE,    // SCALE + UNARY(sigmoid) + SCALE + DSV4_HC_POST (folds the gate into hc_post)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

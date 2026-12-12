@@ -127,8 +127,8 @@ kernel void kernel_flash_attn_ext_vec(
     static_assert(DK4 % NL == 0, "DK4 must be divisible by NL");
     static_assert(DV4 % NL == 0, "DV4 must be divisible by NL");
 
-    // each head has SMEM, then NSG*C ints of K/V row indices with kv_rows (the host groups heads only without sparse indices)
-    const int SMEM_IDX = FC_flash_attn_ext_vec_has_rows ? 2*NSG*C : 0;
+    // each head has SMEM, then NSG*C ints of K/V row indices with kv_rows or sparse indices
+    const int SMEM_IDX = (FC_flash_attn_ext_vec_has_rows || FC_flash_attn_ext_vec_has_sparse) ? 2*NSG*C : 0;
 
     shmem_f16 += ihg*(SMEM + SMEM_IDX);
 

@@ -379,6 +379,10 @@ typedef struct {
 } ggml_metal_kargs_cpy;
 
 typedef struct {
+    int64_t n4; // number of 4-element groups
+} ggml_metal_kargs_cpy_c4;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -690,6 +694,9 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    float    epi_scale; // FC_mul_mm_epi: the scale of dst and the rows of dst2 with their row size
+    int32_t  epi_n;
+    uint64_t epi_nb1;
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
@@ -780,14 +787,10 @@ typedef struct {
 } ggml_metal_kargs_mul_mv_ext;
 
 typedef struct {
-    int32_t  ne10;
-    int32_t  ne11;  // n_expert_used (bcast)
-    uint64_t nb11;
-    uint64_t nb12;
+    int32_t  ne20; // n_expert_used
     int32_t  ne21; // n_tokens
-    int32_t  ne20;  // n_expert_used
     uint64_t nb21;
-} ggml_metal_kargs_mul_mm_id_map0;
+} ggml_metal_kargs_mul_mm_id_map;
 
 typedef struct {
     int32_t  ne0;
@@ -1385,6 +1388,19 @@ typedef struct {
 } ggml_metal_kargs_ssm_conv_state;
 
 typedef struct {
+    int32_t  C;     // channels
+    int32_t  T;     // new columns
+    uint64_t nb01;  // conv state [3, C, n_seqs] strides
+    uint64_t nb02;
+    uint64_t nb10;  // new input [T, C, n_seqs] strides
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;   // dst [C, T, n_seqs] strides
+    uint64_t nb2;
+    uint64_t nbs1;  // new conv state [3*C, n_seqs] row stride
+} ggml_metal_kargs_ssm_conv_state_prefill;
+
+typedef struct {
     int32_t  hd;    // head size (channels per simdgroup), at most 128
     int32_t  n_q;   // leading heads L2-normalized into dst_q
     int32_t  n_k;   // next heads L2-normalized into dst_k
@@ -1926,6 +1942,8 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    float    gate_scale_in;
+    float    gate_scale_out;
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

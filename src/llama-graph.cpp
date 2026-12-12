@@ -1534,6 +1534,8 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 }
 
 void llm_graph_result::reset() {
+    replaces_plan = false;
+
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;

@@ -8330,8 +8330,13 @@ struct test_ssm_conv_state : public test_case {
         return has_fusion_label ? (uint64_t) count : 0;
     }
 
-    bool expect_fusion()    override { return has_fusion_label &&   n_t == 1 && !extra_reader;  }
-    bool expect_no_fusion() override { return has_fusion_label && !(n_t == 1 && !extra_reader); }
+    // several new columns fuse only in the plain conv step, and only when the state is not updated in place
+    bool fuses() const {
+        return !extra_reader && (n_t == 1 || (n_norm == 0 && !resid && !inplace));
+    }
+
+    bool expect_fusion()    override { return has_fusion_label &&  fuses(); }
+    bool expect_no_fusion() override { return has_fusion_label && !fuses(); }
 
     test_ssm_conv_state(int64_t channels = 64, int64_t n_t = 1, int64_t n_s = 1, bool inplace = false, bool extra_reader = false,
             int64_t n_norm = 0, int64_t hd = 128, bool resid = false, bool res_add = false)
@@ -14382,6 +14387,52 @@ static std::string var_to_str(mul_mat_add_mode mode) {
 }
 
 // mul_mat followed by an add of a residual, which backends may fuse into the mat-mul
+// MUL_MAT -> SCALE -> SILU of the leading rows, the hyper-connection mix of qwen4exp: Metal folds the scale and the silu
+// into the store of the tiled mat-mul (not with the tensor API). The output also carries the scaled trailing rows, which
+// the fused kernel writes too
+struct test_mul_mat_scale_silu : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t m_silu;
+
+    test_mul_mat_scale_silu(ggml_type type_a = GGML_TYPE_BF16, int64_t m = 260, int64_t n = 128, int64_t k = 512, int64_t m_silu = 256)
+        : type_a(type_a), m(m), n(n), k(k), m_silu(m_silu) {
+        GGML_ASSERT(m_silu < m);
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, m_silu);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SCALE_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a,        k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+
+        ggml_tensor * sc  = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), 0.25f);
+        ggml_tensor * lo  = ggml_silu(ctx, ggml_view_2d(ctx, sc, m_silu, n, sc->nb[1], 0));
+        ggml_tensor * hi  = ggml_cont(ctx, ggml_view_2d(ctx, sc, m - m_silu, n, sc->nb[1], ggml_row_size(sc->type, m_silu)));
+        ggml_tensor * out = ggml_concat(ctx, lo, hi, 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_mul_mat_add : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -19805,6 +19856,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {256, 4, 3, 3}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_BF16, GGML_TYPE_BF16, {256, 4, 3, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {256, 4, 1, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
+    // contiguous F32 -> F16 (the four-per-thread path), an odd element count, and rows that are not a multiple of 4
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {512, 8, 33, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {7, 3, 5, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {30, 2, 3, 1}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {256, 4, 1, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_BF16, GGML_TYPE_BF16, {256, 4, 1, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_I32, GGML_TYPE_I32, {256, 4, 1, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
@@ -21028,6 +21083,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_PQ2_0, 1000, 1, 1024, mode));
     }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_PQ2_0, 2048, 1, 2048, MUL_MAT_ADD_B_INPLACE));
+    for (ggml_type type_a : { GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 128, 512, 256));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 300, 129, 512, 200)); // partial tiles
+    }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_PQ2_0, 5120, 1, 6144));
 
     // RMS_NORM + MUL folded into the consuming mat-vecs
@@ -22701,6 +22760,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    // a prompt batch with the hint (qwen4exp QSA prefill): over more than 3x the selection, the vec kernel with the
+    // query heads of a KV head grouped in one threadgroup; up to 3x, the tiled kernels over the whole mask (Metal)
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 1024, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+
     // flash attention over a list of K/V rows per slice (unified KV cache)
     for (int64_t nb : {1, 3, 8, 64, 512}) {
         for (int64_t n_slices : {1, 4}) {
@@ -23444,7 +23508,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv_state(130,   1, ns, inplace));
             test_cases.emplace_back(new test_ssm_conv_state(10240, 1, ns, inplace));
         }
-        test_cases.emplace_back(new test_ssm_conv_state(130, 2, 1, inplace));       // two new columns: no fusion
+        // a prompt: fused unless the state is updated in place; fewer new columns than the state has, and qwen4exp's 8192
+        test_cases.emplace_back(new test_ssm_conv_state(130,  2,    1, inplace));
+        test_cases.emplace_back(new test_ssm_conv_state(130,  7,    2, inplace));
+        test_cases.emplace_back(new test_ssm_conv_state(8192, 2048, 1, inplace));
         test_cases.emplace_back(new test_ssm_conv_state(130, 1, 1, inplace, true)); // another concat reader: no fusion
         // with the q/k L2 norms: 16 q + 16 k heads of 128 as in Qwen3.5 27B, and smaller heads
         for (int64_t ns : {1, 2}) {

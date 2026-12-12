@@ -803,6 +803,30 @@ static void test_keep_tail(testing & t) {
         t.assert_equal(0u, ba.split_equal(4, false, 2).n_tokens);
     });
 
+    t.test("groups_verification_pairs", [&](testing & t) {
+        batch_builder bb;
+        make_batch(bb, {2, 1, 2, 1});
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        llama_ubatch ub = ba.split_equal(4, false, 2);
+        t.assert_equal(4u, ub.n_tokens);
+        t.assert_equal(2u, ub.n_seq_tokens);
+        t.assert_equal(0, ub.seq_id[0][0]);
+        t.assert_equal(2, ub.seq_id[2][0]);
+        t.assert_equal(3, ub.data->batch_idxs[2]);
+        t.assert_equal(4, ub.data->batch_idxs[3]);
+
+        ub = ba.split_equal(4, false, 2);
+        t.assert_equal(2u, ub.n_tokens);
+        t.assert_equal(1u, ub.n_seq_tokens);
+        t.assert_equal(1, ub.seq_id[0][0]);
+        t.assert_equal(3, ub.seq_id[1][0]);
+        t.assert_equal(6u, ba.get_n_used());
+        t.assert_equal(0u, ba.split_equal(4, false, 2).n_tokens);
+    });
+
     t.test("defers_seq_with_short_remainder", [&](testing & t) {
         batch_builder bb;
         make_batch(bb, {2, 3});
