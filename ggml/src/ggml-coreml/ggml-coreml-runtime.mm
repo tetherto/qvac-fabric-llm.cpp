@@ -1,0 +1,127 @@
+// ggml-coreml runtime: the M1 CoreML EP for int8 weight-only MUL_MAT.
+//
+// Strategy (the no-Python path): hand-write a one-op ML Program in MIL text
+// with int8 weights as runtime inputs (dequantize -> matmul, fp16), wrap it
+// as an .mlpackage, compile with /usr/bin/coremlcompiler (ships with macOS),
+// execute with MLModel pinned to the ANE. Shape-keyed compile cache on disk;
+// weights stay runtime inputs for M1 so one program serves the bench grid
+// (M flexible), and M2 bakes weights per weight-set into the cache.
+//
+// Numerics bar: <= 4e-4 KL divergence vs the ggml CPU reference on the same
+// operands (the sidecar's published bar).
+
+#import <Foundation/Foundation.h>
+#import <CoreML/CoreML.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <sys/stat.h>
+
+extern "C" {
+#include "ggml.h"
+}
+
+#define GGML_LOG_RT(...) do { fprintf(stderr, __VA_ARGS__); } while (0)
+
+namespace ggml_coreml_rt {
+
+static NSString * cache_root(void) {
+    const char * env = getenv("GGML_COREML_CACHE");
+    NSString * root = env ? [NSString stringWithUTF8String:env]
+                          : [NSHomeDirectory() stringByAppendingPathComponent:@".cache/ggml-coreml"];
+    return root;
+}
+
+// The MIL text: x [M, K] fp16, w [N, K] int8, scales [N, 1] fp16 ->
+// y [M, N] fp16 = matmul(x, dequantize(w, scale=scales)^T)
+static NSString * mil_text(long long K, long long N, long long m_max) {
+    NSMutableString * s = [NSMutableString string];
+    [s appendFormat:@"program(ios18) {\n    version 1;\n    block main() {\n"];
+    [s appendFormat:@"        %%x: (%lld, %lld)*fp16 = input(name=\"x\", distributions=[fixed, flexible(size=[1, %lld])]);\n", m_max, K, m_max];
+    [s appendFormat:@"        %%wq: (%lld, %lld)*int8 = input(name=\"wq\");\n", N, K];
+    [s appendFormat:@"        %%scales: (%lld, 1)*fp16 = input(name=\"scales\");\n", N];
+    [s appendFormat:@"        %%wf: (%lld, %lld)*fp16 = dequantize(%%wq, scale=%%scales);\n", N, K];
+    [s appendFormat:@"        %%wt: (%lld, %lld)*fp16 = transpose(%%wf, dim=1, transpose_to=[1, 0]);\n", K, N];
+    [s appendFormat:@"        %%y: (%lld, %lld)*fp16 = matmul(%%x, %%wt);\n", m_max, N];
+    [s appendFormat:@"        %%y.0 = output(name=\"y\", source=%%y);\n"];
+    [s appendString:@"    }\n}\n"];
+    return s;
+}
+
+static NSString * write_package(NSString * dir, NSString * mil, long long K, long long N) {
+    NSFileManager * fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:dir error:nil];
+    NSString * data = [dir stringByAppendingPathComponent:@"Data"];
+    [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString * mil_path = [data stringByAppendingPathComponent:@"model.mil"];
+    [mil writeToFile:mil_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString * manifest = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        @"<plist version=\"1.0\">\n<dict>\n"
+        @"    <key>Functions</key>\n    <array>\n"
+        @"        <dict><key>FunctionName</key><string>main</string></dict>\n"
+        @"    </array>\n"
+        @"    <key>ProgramIdentifier</key><string>ggml.coreml.int8matmul.K%lld.N%lld</string>\n"
+        @"    <key>Version</key><string>1.0</string>\n"
+        @"</dict>\n</plist>\n", K, N];
+    [manifest writeToFile:[dir stringByAppendingPathComponent:@"Manifest.plist"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return dir;
+}
+
+static NSString * compile_program(long long K, long long N, long long m_max) {
+    NSString * root = cache_root();
+    NSString * pkg_root = [root stringByAppendingPathComponent:@"mil"];
+    NSString * modelc = [pkg_root stringByAppendingFormat:@"/int8matmul_K%lld_N%lld_Mmax%lld.mlmodelc", K, N, m_max];
+    NSFileManager * fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:modelc]) return modelc;
+    [fm createDirectoryAtPath:pkg_root withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString * pkg = [pkg_root stringByAppendingFormat:@"/int8matmul_K%lld_N%lld_Mmax%lld.mlpackage", K, N, m_max];
+    write_package(pkg, mil_text(K, N, m_max), K, N);
+    NSTask * t = [[NSTask alloc] init];
+    t.launchPath = @"/usr/bin/coremlcompiler";
+    t.arguments = @[@"compile", pkg, [pkg_root stringByAppendingPathComponent:@"out"]];
+    [t launch];
+    [t waitUntilExit];
+    if (t.terminationStatus != 0) {
+        GGML_LOG_RT("ggml-coreml: coremlcompiler failed rc=%ld\n", (long) t.terminationStatus);
+        return nil;
+    }
+    NSString * produced = [pkg_root stringByAppendingPathComponent:@"out/int8matmul.mlmodelc"];
+    if (![fm fileExistsAtPath:produced]) return nil;
+    [fm moveItemAtPath:produced toPath:modelc error:nil];
+    return modelc;
+}
+
+struct rt_state {
+    MLModel * model = nullptr;
+    long long k = 0, n = 0, m_max = 0;
+};
+
+static rt_state g_state;
+
+bool rt_load(long long K, long long N, long long m_max) {
+    if (g_state.model && g_state.k == K && g_state.n == N && g_state.m_max >= m_max) return true;
+    NSString * modelc = compile_program(K, N, m_max);
+    if (!modelc) return false;
+    NSURL * url = [NSURL fileURLWithPath:modelc];
+    MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsAll;
+    NSError * err = nil;
+    MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+    if (!model) {
+        GGML_LOG_RT("ggml-coreml: MLModel load failed: %@\n", err.localizedDescription);
+        return false;
+    }
+    g_state.model = model;
+    g_state.k = K; g_state.n = N; g_state.m_max = m_max;
+    return true;
+}
+
+MLModel * rt_model(void) {
+    return g_state.model;
+}
+
+} // namespace ggml_coreml_rt
