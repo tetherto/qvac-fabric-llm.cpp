@@ -366,6 +366,14 @@ Use `--backend-sampling` to run supported target-model samplers on the model bac
 
 Unsupported samplers and device layouts fall back to CPU sampling. Tensor split mode does not support backend sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
 
+### Graph Slots
+
+Speculative decoding verifies a different number of tokens from step to step, and each new shape rebuilds the compute graph.
+A context keeps up to `LLAMA_GRAPH_SLOTS` planned graphs (default 12, `0` turns them off), one per decode shape of up to 16 tokens per sequence, so a shape that comes back reuses its graph.
+
+Slots stay unused with pipeline parallelism, a `cb_eval` callback, the MoE cache, a sampler attached to the context, injected embeddings, or the DeepSeek V4 memory layout.
+When a context is freed it logs `graph_steps ... reused=N rebuilt=N slots_cfg=N planned=N`: graph steps that reused or rebuilt a graph, the configured slot count, and the slots planned.
+
 ### Synthetic Acceptance
 
 `llama-server` and `llama-cli` can replace normal speculative verification with synthetic decisions for benchmarking. The generated output is not valid model output because accepted draft tokens do not have to match the target model.

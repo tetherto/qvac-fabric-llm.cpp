@@ -1695,6 +1695,36 @@ static double logits_nmse(const float * actual, const float * expected, uint32_t
 
 // small ubatches run in graph slots and pad the pools to 256: crossing the budget of the QSA indexer skip moves a
 // slot between the select-all graph and the scoring one, each planned in a slot of its own
+struct graph_steps_line {
+    int32_t  reused    = -1;
+    int32_t  rebuilt   = -1;
+    uint32_t slots_cfg = UINT32_MAX;
+    int32_t  planned   = -1;
+};
+
+static void append_log_text(ggml_log_level, const char * text, void * user_data) {
+    static_cast<std::string *>(user_data)->append(text);
+}
+
+// frees the context and parses the graph_steps line its destructor logs
+static graph_steps_line free_context_and_read_graph_steps(llama_context_ptr & ctx) {
+    ggml_log_callback log_old_callback = nullptr;
+    void *            log_old_data     = nullptr;
+    llama_log_get(&log_old_callback, &log_old_data);
+
+    std::string log_text;
+    llama_log_set(append_log_text, &log_text);
+    ctx.reset();
+    llama_log_set(log_old_callback, log_old_data);
+
+    graph_steps_line line;
+    const char * start = strstr(log_text.c_str(), "graph_steps ");
+    GGML_ASSERT(start != nullptr);
+    GGML_ASSERT(sscanf(start, "graph_steps ctx=%*s arch=%*s reused=%d rebuilt=%d slots_cfg=%u planned=%d",
+                       &line.reused, &line.rebuilt, &line.slots_cfg, &line.planned) == 4);
+    return line;
+}
+
 static int test_qsa_graph_slots(size_t seed, float stdev) {
     auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     constexpr uint32_t pool_size    = 2;
@@ -1749,6 +1779,16 @@ static int test_qsa_graph_slots(size_t seed, float stdev) {
     constexpr uint32_t rebuilds_max = 2; // the first graph of each variant
     printf("QSA graph slots test: %u steps, %u rebuilds, worst nmse %g\n", n_steps, n_rebuilds, nmse_worst);
     GGML_ASSERT(n_rebuilds <= rebuilds_max);
+
+    const int32_t reused_total = llama_perf_context(slots.get()).n_reused;
+    const graph_steps_line slots_line = free_context_and_read_graph_steps(slots);
+    GGML_ASSERT(slots_line.reused == reused_total);
+    GGML_ASSERT(slots_line.rebuilt >= (int32_t) n_rebuilds && slots_line.rebuilt >= 1);
+    GGML_ASSERT(slots_line.slots_cfg == 12 && slots_line.planned == 2);
+
+    const graph_steps_line plain_line = free_context_and_read_graph_steps(plain);
+    GGML_ASSERT(plain_line.rebuilt >= 1);
+    GGML_ASSERT(plain_line.slots_cfg == 0 && plain_line.planned == 0);
     return 0;
 }
 

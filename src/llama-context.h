@@ -738,6 +738,10 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // graph steps over the context's lifetime, unlike n_reused not cleared by llama_perf_context_reset
+    int32_t n_graphs_reused  = 0;
+    int32_t n_graphs_rebuilt = 0;
 };
 
 // qvac: defined in llama-context.cpp but was missing a declaration after the rebase

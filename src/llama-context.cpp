@@ -753,6 +753,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    LLAMA_LOG_INFO("%s: graph_steps ctx=%p arch=%s reused=%d rebuilt=%d slots_cfg=%u planned=%d\n", __func__, (void *) this,
+            llm_arch_name(model.arch), n_graphs_reused, n_graphs_rebuilt, n_graph_slots, graph_slots_planned());
+
     compute_state.reset();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
@@ -2164,6 +2167,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     const bool reuse = slot >= 0 ? slot_hit : !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+
+    (reuse ? n_graphs_reused : n_graphs_rebuilt)++;
 
     if (reuse) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);

@@ -2403,7 +2403,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--backend-sampling-auto"},
         {"--no-backend-sampling-auto"},
-        string_format("sample greedy requests on the backend when this picks the same token as the CPU samplers (default: %s)", params.sampling.backend_sampling_auto ? "enabled" : "disabled"),
+        string_format("sample greedy requests on the backend when this picks the same token as the CPU samplers; graph slots stay unused while a backend sampler is attached to the context (default: %s)", params.sampling.backend_sampling_auto ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.sampling.backend_sampling_auto = value;
         }

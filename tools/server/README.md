@@ -155,7 +155,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-j, --json-schema SCHEMA` | JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
 | `-jf, --json-schema-file FILE` | File containing a JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
 | `-bs, --backend-sampling` | enable backend sampling (experimental) (default: disabled)<br/>(env: LLAMA_ARG_BACKEND_SAMPLING) |
-| `--backend-sampling-auto, --no-backend-sampling-auto` | sample greedy requests on the backend when this picks the same token as the CPU samplers (default: enabled) |
+| `--backend-sampling-auto, --no-backend-sampling-auto` | sample greedy requests on the backend when this picks the same token as the CPU samplers; graph slots stay unused while a backend sampler is attached to the context (default: enabled) |
 
 
 ### Server-specific params
