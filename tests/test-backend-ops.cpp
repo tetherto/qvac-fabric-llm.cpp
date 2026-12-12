@@ -23426,6 +23426,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 517, 2048, mmid_repack_variant::glu_split_down, false, true));
+    // dense q8_0 prompt mat-muls (Metal kernel_mul_mm_i8_q8_0 under GGML_METAL_MM_I8=1, from 256 tokens): partial token tiles,
+    // several 128-row tiles, an odd number of blocks never reaches it (k = 96)
+    for (int64_t n : { 256, 300, 1030 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 384, n, 2048, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 300, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 300,   96, {1, 1}, {1, 1}));
 
     // Shapes taken from the MoE experts of a real deployed model (n_embd=1280,
     // n_ff_exp=896, 6 of 64 experts used), which the small shapes above miss.
@@ -25778,6 +25785,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}));
         }
     }
+    // Qwen4-35B-A3B's dense q8_0 projections of a 2048-token prompt ubatch
+    for (auto mk : std::vector<std::array<int64_t, 2>>{ {12288, 2048}, {2048, 4096}, {8192, 2048} }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 2048, mk[1], {1, 1}, {1, 1}));
+    }
+
     // Qwen4-35B-A3B MoE experts of a prompt ubatch: gate, up, SWIGLU and down of 9 of 257 experts (Q8_0, Metal repacked),
     // uniform and router-like (skew) picks
     for (int n : {64, 128, 256, 512, 1024, 2048}) {

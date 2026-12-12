@@ -934,6 +934,17 @@ typedef struct {
     uint64_t nb02;
 } ggml_metal_kargs_moe_i8;
 
+// kernel_mul_mm_i8_q8_0: q8_0 weights in the file layout (rows nb01 bytes apart), ne00 inputs in nkb blocks of 32, ne01
+// rows, ne1 tokens, dst rows nb1 bytes apart
+typedef struct {
+    int32_t  ne00;
+    int32_t  nkb;
+    int32_t  ne01;
+    int32_t  ne1;
+    uint64_t nb01;
+    uint64_t nb1;
+} ggml_metal_kargs_mul_mm_i8;
+
 typedef struct {
     int32_t  ne0;
     uint64_t nb1;
