@@ -366,7 +366,8 @@ int main(int argc, char ** argv) {
                     if (!p) { printf("ffn predict failed\n"); break; }
                     MLMultiArray * ya = [p featureValueForName:@"y"].multiArrayValue;
                     int finite = 1;
-                    for (int64_t i = 0; i < M * N; i++)
+                    int64_t yn = (int64_t) [ya count]; // y is [M, D]; do not overrun it with M*N
+                    for (int64_t i = 0; i < yn; i++)
                         if (![ya[i] floatValue] == [ya[i] floatValue] || [ya[i] floatValue] - [ya[i] floatValue] != 0) { finite = 0; break; }
                     double us = now_ms() - t0;
                     if (us < best) best = us;
