@@ -327,9 +327,10 @@ int main(int argc, char ** argv) {
                 if (!pq) { printf("fp16w predict failed\n"); ggml_free(gctx); break; }
                 MLMultiArray * ya = [p featureValueForName:@"y"].multiArrayValue;
                 MLMultiArray * yq = [pq featureValueForName:@"y"].multiArrayValue;
-                std::vector<uint16_t> out(M * N), outq(M * N);
+                std::vector<uint16_t> out(M * N);
+                std::vector<float> outq(M * N);
                 for (int64_t i = 0; i < M * N; i++) out[i] = ggml_fp32_to_fp16([ya[i] floatValue]);
-                for (int64_t i = 0; i < M * N; i++) outq[i] = ggml_fp32_to_fp16([yq[i] floatValue]);
+                for (int64_t i = 0; i < M * N; i++) outq[i] = [yq[i] floatValue];
                 double kl8 = kl_rows(out.data(), outq.data(), M, N);
                 printf("%lld,%.6f,%.0f,%.0f\n", M, kl8, ane8, ane8);
                 ggml_free(gctx);
