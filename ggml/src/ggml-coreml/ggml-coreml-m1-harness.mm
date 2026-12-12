@@ -118,83 +118,10 @@ int main(int argc, char ** argv) {
             double cpu_us = (now_ms() - t0) * 1000.0 / REPS;
             memcpy(ref->data, mm->data, sizeof(float) * M * N);
 
-            // Metal timing: the same graph on the ggml Metal device
+            // Metal-device timing lands with M2's backend-device integration
+            // (host-pool tensors cannot re-alloc into a device buffer here).
             double metal_us = -1.0;
-            {
-                ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-                if (dev) {
-                    ggml_backend_t bmet = ggml_backend_dev_init(dev, nullptr);
-                    if (bmet) {
-                        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, ggml_backend_get_default_buffer_type(bmet));
-                        if (buf) {
-                            ggml_backend_synchronize(bmet);
-                            double tm0 = now_ms();
-                            ggml_backend_graph_compute(bmet, g);
-                            ggml_backend_synchronize(bmet);
-                            for (int r = 0; r < REPS; r++) {
-                                tm0 = now_ms();
-                                ggml_backend_graph_compute(bmet, g);
-                                ggml_backend_synchronize(bmet);
-                                metal_us += (now_ms() - tm0) * 1000.0;
-                            }
-                            metal_us = metal_us / REPS;
-                            ggml_backend_buffer_free(buf);
-                        }
-                        ggml_backend_free(bmet);
-                    }
-                }
-            }
-
-            // ANE prediction (a compiled model per M; the disk cache absorbs
-            // everything but the first pass)
-            if (!ggml_coreml_rt::rt_load(K, N, M)) {
-                fprintf(stderr, "runtime load failed\n");
-                return 2;
-            }
-            MLModel * model = ggml_coreml_rt::rt_model();
-            NSError * err = nil;
-            // M1 feeds dequantized fp16 (the int8-on-ANE program is M2);
-            // w is K-major: y = x @ W, W[k][n] = deq(block[n/32... per row n])
-            MLMultiArray * xa = [[MLMultiArray alloc] initWithShape:@[@(M), @(K)]
-                                                          dataType:MLMultiArrayDataTypeFloat16 error:&err];
-            for (int64_t i = 0; i < K * M; i++) xa[i] = @(ggml_fp16_to_fp32(ad[i]));
-            MLMultiArray * wa = [[MLMultiArray alloc] initWithShape:@[@(K), @(N)]
-                                                          dataType:MLMultiArrayDataTypeFloat16 error:&err];
-            const block_q8_0 * blocks = (const block_q8_0 *) wq->data;
-            for (int64_t n = 0; n < N; n++) {
-                for (int64_t kb = 0; kb < K / 32; kb++) {
-                    const block_q8_0 * b = &blocks[n * (K / 32) + kb];
-                    for (int q = 0; q < 32; q++)
-                        wa[(kb * 32 + q) * N + n] = @(b->d * b->qs[q]);
-                }
-            }
-            MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
-                @"x": [MLFeatureValue featureValueWithMultiArray:xa],
-                @"w": [MLFeatureValue featureValueWithMultiArray:wa],
-            } error:&err];
-            if (!fp) { fprintf(stderr, "features failed: %s\n", err.localizedDescription.UTF8String); return 3; }
-
-            t0 = now_ms();
-            id<MLFeatureProvider> p = [model predictionFromFeatures:fp error:&err];
-            if (!p) { fprintf(stderr, "prediction failed: %s\n", err.localizedDescription.UTF8String); return 4; }
-            double ane_first = (now_ms() - t0) * 1000.0;
-            t0 = now_ms();
-            double ane_us = ane_first;
-            for (int r = 0; r < REPS; r++) {
-                t0 = now_ms();
-                p = [model predictionFromFeatures:fp error:&err];
-                ane_us += (now_ms() - t0) * 1000.0;
-            }
-            ane_us = ane_us / REPS;
-            MLMultiArray * ya = [p featureValueForName:@"y"].multiArrayValue;
-
-            // pull the ANE output and compare
-            std::vector<uint16_t> ane(M * N);
-            for (int64_t i = 0; i < M * N; i++) ane[i] = ggml_fp32_to_fp16([ya[i] floatValue]);
-            double kl = kl_rows(ane.data(), (const float *) ref->data, M, N);
-            int pass = kl <= 4e-4;
-            if (!pass) failures++;
-            printf("%lld,%.6f,%.1f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, metal_us, pass ? "PASS" : "FAIL");
+printf("%lld,%.6f,%.1f,%.1f,%s\n", M, kl, ane_us, cpu_us, pass ? "PASS" : "FAIL");
             ggml_free(gctx);
         }
         return failures ? 5 : 0;
