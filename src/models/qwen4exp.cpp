@@ -752,7 +752,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, n_kv);
+                              ubatch, new_pool_pos, n_kv, dense_top_k);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -775,6 +775,7 @@ public:
         res &= n_kv              == graph_n_kv(params.cparams, idx, n_group_cur);
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == n_group_cur;
+        res &= dense             == is_dense(params.sched_per_shape, mctx, n_group_cur, n_top_pool);
 
         return res;
     }
@@ -783,6 +784,18 @@ public:
     // (kv_view_all, the decode-size ubatches) the cache size, the sentinel of the padded and absent cells
     static uint32_t graph_n_kv(const llama_cparams & cparams, const llama_kv_cache_context * idx, uint32_t n_group) {
         return n_group == 1 && cparams.kv_view_all ? idx->get_size() : idx->get_n_kv();
+    }
+
+    // a dense step: per-token lists (decode-size ubatches) whose tokens each see at most the n_top_pool pools the indexer
+    // picks, as below top_k + kpool - 1 cells of a sequence (2051 for Qwen4-35B-A3B). The indexer would pick every
+    // visible pool whatever its score, so the step skips the indexer query, its scores and the top-k, and takes its lists
+    // from the visible pools (dense_top_k), once for all QSA layers. Reserve graphs are never dense, see
+    // get_n_kpool_seq_max, and only graphs with a scheduler of their own shape are (the graph cache): the main scheduler
+    // plans the worst-case graph of each kind, and a dense graph it planned at its own size would be planned again for
+    // the next larger one. LLAMA_QSA_DENSE=0 never
+    static bool is_dense(bool sched_per_shape, const llama_memory_hybrid_idx_context * mctx, uint32_t n_group, uint32_t n_top_pool) {
+        static const bool enabled = !getenv("LLAMA_QSA_DENSE") || atoi(getenv("LLAMA_QSA_DENSE")) != 0;
+        return enabled && sched_per_shape && n_group == 1 && n_top_pool > 0 && mctx->get_n_kpool_seq_max() <= n_top_pool;
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -828,6 +841,7 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * dense_top_k   = nullptr; // I32 [n_top_pool, n_tokens] a dense step's picks: the visible blocks
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -835,6 +849,8 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    uint32_t n_top_pool = 0; // the blocks the indexer picks a token
+    bool     dense = false;  // see is_dense
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -870,6 +886,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
     inp->n_kv  = llm_graph_input_kpool::graph_n_kv(cparams, mctx_idx, inp->n_group);
+    inp->n_top_pool = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
+    inp->dense = llm_graph_input_kpool::is_dense(sched_per_shape, mctx_hyb, inp->n_group, inp->n_top_pool);
+    if (inp->dense) {
+        inp->dense_top_k = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_top_pool, n_tokens);
+        ggml_set_input(inp->dense_top_k);
+        ggml_build_forward_expand(gf, inp->dense_top_k);
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -940,6 +963,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, the older pools are in the rows earlier ubatches wrote
     ggml_tensor * pooled_all = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep); // [idx_dim, n_rows]
     ggml_build_forward_expand(gf, pooled_all);
+
+    // a dense step (llm_graph_input_kpool::is_dense): the lists of the visible blocks, the same for every QSA layer.
+    // Splash skips its indexer query below 2052 visible tokens too (#1044)
+    if (inp_kpool->dense) {
+        GGML_ASSERT(inp_kpool->n_group == 1);
+        GGML_ASSERT(kpool*inp_kpool->n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+        if (!qsa_dense_rows) {
+            const int64_t   n_res     = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, 1);
+            const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+            qsa_dense_rows = ggml_top_k_rows(ctx0, inp_kpool->dense_top_k, nullptr, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                    inp_kpool->n_kv, n_res, 1, GGML_TYPE_I32); // [n_res, n_tokens]
+            cb(qsa_dense_rows, "indexer_sel_rows", il);
+            qsa_dense_sel = ggml_top_k_rows(ctx0, inp_kpool->dense_top_k, nullptr, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                    inp_kpool->n_kv, n_res, 1, type_mask);
+            cb(qsa_dense_sel, "indexer_sel", il);
+
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, qsa_dense_rows, il});
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, qsa_dense_sel,  il});
+        }
+        *sel_rows = qsa_dense_rows;
+        return qsa_dense_sel;
+    }
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);

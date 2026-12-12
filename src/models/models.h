@@ -3079,6 +3079,10 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * qsa_idx_weights = nullptr;
         ggml_tensor * qsa_keep        = nullptr;
 
+        // a dense step's cell lists and their mask (llm_graph_input_kpool::dense), the same for every QSA layer
+        ggml_tensor * qsa_dense_rows = nullptr;
+        ggml_tensor * qsa_dense_sel  = nullptr;
+
         // the expert slot of the shared expert (n_expert, see load_shexp_slots) for every token, I32 [1, n_tokens]
         ggml_tensor * shexp_ids = nullptr;
 
