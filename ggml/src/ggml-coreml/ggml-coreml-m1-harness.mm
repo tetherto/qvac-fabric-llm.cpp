@@ -147,8 +147,8 @@ int main(int argc, char ** argv) {
                 }
             }
             MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
-                @"x": [[MLFeatureValue alloc] initWithMultiArray:xa],
-                @"w": [[MLFeatureValue alloc] initWithMultiArray:wa],
+                @"x": [MLFeatureValue featureValueWithMultiArray:xa],
+                @"w": [MLFeatureValue featureValueWithMultiArray:wa],
             } error:&err];
             if (!fp) { fprintf(stderr, "features failed: %s\n", err.localizedDescription.UTF8String); return 3; }
 
