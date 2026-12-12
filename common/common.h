@@ -636,6 +636,7 @@ struct common_params {
     std::string coreml_ffn_cache;   // compiled Core ML FFN programs, empty = <cache dir>/coreml-ffn
     int32_t coreml_ffn_metal    = 0; // Metal channels per FFN, 0 = automatic selection
     int32_t coreml_ffn_packages = 0; // Core ML programs per FFN, 0 = automatic selection
+    int32_t coreml_ffn_min_tokens = 0; // smallest batch for the Core ML FFN, 0 = automatic selection
     bool training          = false; // build the context for training (see llama_opt_init)
     bool prefetch_weights      = false; // prefetch weight transfers to overlap CPU->GPU copies with compute
     bool prefetch_weights_auto = true;  // enable weight prefetch when fitting a dense model
@@ -1003,6 +1004,8 @@ std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
 // --coreml-ffn-cache, or <cache dir>/coreml-ffn
 std::string common_coreml_ffn_cache(const common_params & params);
+// applies --coreml-ffn and its options to a context; for tools that create the context without common_init_from_params
+void common_set_coreml_ffn(const common_params & params, const llama_model * model, llama_context * lctx);
 std::filesystem::path fs_get_config_directory();
 
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
