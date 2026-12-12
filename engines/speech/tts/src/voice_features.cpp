@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -68,10 +69,60 @@ static double bessel_i0(double x) {
     return sum;
 }
 
-// Greatest common divisor.
-static int gcd_int(int a, int b) {
-    while (b) { int t = a % b; a = b; b = t; }
-    return a;
+static std::vector<float> sinc_row(double frac, double fc, int taps_half) {
+    const double beta = 8.6;   // Kaiser, ~ -90 dB sidelobe
+    const double inv_i0_beta = 1.0 / bessel_i0(beta);
+
+    std::vector<float> row(2 * taps_half + 1);
+    for (int k = -taps_half; k <= taps_half; ++k) {
+        const double offset = frac - (double)k;               // distance in input-sample units
+        const double sinc_arg = 2.0 * M_PI * fc * offset;
+        const double sinc = (std::fabs(offset) < 1e-12)
+            ? 1.0
+            : std::sin(sinc_arg) / sinc_arg;
+        const double wrel = offset / (double)taps_half;
+        const double win  = (std::fabs(wrel) <= 1.0)
+            ? bessel_i0(beta * std::sqrt(1.0 - wrel * wrel)) * inv_i0_beta
+            : 0.0;
+        row[k + taps_half] = (float)(2.0 * fc * sinc * win);
+    }
+    return row;
+}
+
+static size_t resampled_size(size_t n_in, int sr_in, int sr_out) {
+    const double rate = (double)sr_out / (double)sr_in;
+    return (size_t)std::floor((double)n_in * rate);
+}
+
+// the fraction of n * sr_in / sr_out takes sr_out / gcd values, so `rows` keeps one row of coefficients for each
+static std::vector<float> resample_range(const std::vector<float> & in, int sr_in, int sr_out, int taps_half,
+                                         std::vector<std::vector<float>> & rows, size_t first, size_t last) {
+    const int64_t div  = std::gcd(sr_in, sr_out);
+    const int64_t step = sr_in / div;
+    const int64_t den  = sr_out / div;
+    const int64_t size = (int64_t)in.size();
+    const double  fc   = 0.5 * std::min(sr_in, sr_out) / (double)sr_in; // fraction of input rate
+
+    rows.resize(den);
+    std::vector<float> out;
+    out.reserve(last - first);
+    for (size_t n = first; n < last; ++n) {
+        const int64_t center = (int64_t)n * step / den;
+        const int64_t phase  = (int64_t)n * step % den;
+        if (rows[phase].empty()) {
+            rows[phase] = sinc_row((double)phase / (double)den, fc, taps_half);
+        }
+        const float * row = rows[phase].data() + taps_half;
+
+        const int64_t lo = std::max<int64_t>(-taps_half, -center);
+        const int64_t hi = std::min<int64_t>(taps_half, size - 1 - center);
+        float acc = 0.0f;
+        for (int64_t k = lo; k <= hi; ++k) {
+            acc += row[k] * in[center + k];
+        }
+        out.push_back(acc);
+    }
+    return out;
 }
 
 std::vector<float> resample_sinc(const std::vector<float> & in,
@@ -79,46 +130,9 @@ std::vector<float> resample_sinc(const std::vector<float> & in,
                                  int taps_half)
 {
     if (sr_in == sr_out) return in;
-    if (in.empty()) return {};
-    (void)gcd_int;  // historical helper, no longer needed
 
-    // Straight sinc interpolation: for each output sample at fractional input
-    // position t, accumulate h((t - k)) * x[k] over a window of 2*taps_half+1
-    // surrounding input indices.  Cutoff at min(sr_in, sr_out)/2 prevents
-    // aliasing when downsampling and keeps upsampling bandlimited.
-    const double fc  = 0.5 * std::min(sr_in, sr_out) / (double)sr_in; // fraction of input rate
-    const double beta = 8.6;   // Kaiser, ~ -90 dB sidelobe
-    const double inv_i0_beta = 1.0 / bessel_i0(beta);
-
-    const double rate  = (double)sr_out / (double)sr_in;
-    const size_t L_in  = in.size();
-    const size_t L_out = (size_t)std::floor((double)L_in * rate);
-    std::vector<float> out(L_out, 0.0f);
-
-    for (size_t n = 0; n < L_out; ++n) {
-        const double t_in  = (double)n / rate;                    // fractional input index
-        const long long center = (long long)std::floor(t_in);
-        const double frac  = t_in - (double)center;
-
-        float acc = 0.0f;
-        for (int k = -taps_half; k <= taps_half; ++k) {
-            const long long idx = center + k;
-            if (idx < 0 || idx >= (long long)L_in) continue;
-
-            const double offset = frac - (double)k;               // distance in input-sample units
-            const double sinc_arg = 2.0 * M_PI * fc * offset;
-            const double sinc = (std::fabs(offset) < 1e-12)
-                ? 1.0
-                : std::sin(sinc_arg) / sinc_arg;
-            const double wrel = offset / (double)taps_half;
-            const double win  = (std::fabs(wrel) <= 1.0)
-                ? bessel_i0(beta * std::sqrt(1.0 - wrel * wrel)) * inv_i0_beta
-                : 0.0;
-            acc += (float)(2.0 * fc * sinc * win) * in[(size_t)idx];
-        }
-        out[n] = acc;
-    }
-    return out;
+    std::vector<std::vector<float>> rows;
+    return resample_range(in, sr_in, sr_out, taps_half, rows, 0, resampled_size(in.size(), sr_in, sr_out));
 }
 
 // ============================================================================
@@ -180,30 +194,23 @@ std::vector<float> OutputResampler::process(const std::vector<float> & native_ch
     // Conservative count of stable outputs: every n < stable has n < (max_center
     // + 1) * rate, hence floor(n / rate) <= max_center.
     std::size_t stable = (std::size_t) std::floor((double) (max_center + 1) * rate);
-    if (stable <= emitted_) {
-        return {};
-    }
-
-    std::vector<float> full_out = resample_sinc(native_, native_sr_, target_sr_, taps_half_);
-    if (stable > full_out.size()) {
-        stable = full_out.size();
-    }
-    std::vector<float> out(full_out.begin() + emitted_, full_out.begin() + stable);
-    emitted_ = stable;
-    return out;
+    return emit_until(stable);
 }
 
 std::vector<float> OutputResampler::finish() {
     if (passthrough_) {
         return {};
     }
-    std::vector<float> full_out = resample_sinc(native_, native_sr_, target_sr_, taps_half_);
-    if (emitted_ >= full_out.size()) {
-        emitted_ = full_out.size();
+    return emit_until(resampled_size(native_.size(), native_sr_, target_sr_));
+}
+
+std::vector<float> OutputResampler::emit_until(std::size_t end) {
+    end = std::min(end, resampled_size(native_.size(), native_sr_, target_sr_));
+    if (end <= emitted_) {
         return {};
     }
-    std::vector<float> out(full_out.begin() + emitted_, full_out.end());
-    emitted_ = full_out.size();
+    std::vector<float> out = resample_range(native_, native_sr_, target_sr_, taps_half_, rows_, emitted_, end);
+    emitted_ = end;
     return out;
 }
 
