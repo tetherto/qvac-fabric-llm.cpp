@@ -168,6 +168,20 @@ static void check_file(testing & t, const std::filesystem::path & path, bool use
     }
 }
 
+static void check_positional_read(testing & t, const std::filesystem::path & path) {
+    llama_file_disk file(path.string().c_str(), "rb");
+    uint8_t buffer[32];
+    constexpr size_t position = 23;
+    constexpr size_t offset = LLAMA_DIRECT_IO_BUFFER_SIZE - 11;
+    file.seek(position, SEEK_SET);
+    t.assert_equal(sizeof(buffer), file.read_raw_unsafe_at(buffer, sizeof(buffer), offset));
+    t.assert_true("positional read expected bytes", matches(buffer, offset, sizeof(buffer)));
+    t.assert_equal(size_t(3), file.read_raw_unsafe_at(buffer, sizeof(buffer), test_file_size - 3));
+    t.assert_true("partial positional read expected bytes", matches(buffer, test_file_size - 3, 3));
+    t.assert_equal(size_t(0), file.read_raw_unsafe_at(buffer, sizeof(buffer), test_file_size));
+    t.assert_equal(position, file.tell());
+}
+
 static void check_direct_io_fallback(testing & t, const std::filesystem::path & path) {
     llama_file_disk file(path.string().c_str(), "rb", true);
     if (!file.has_direct_io()) {
@@ -225,6 +239,7 @@ int main() {
     t.test("write_test_file", [&] (testing &) { write_test_file(test_file.path); });
 
     t.test("llama_file.buffered", [&] (testing & t) { check_file(t, test_file.path, false); });
+    t.test("llama_file.positional_read", [&] (testing & t) { check_positional_read(t, test_file.path); });
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });

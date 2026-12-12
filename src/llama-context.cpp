@@ -693,6 +693,9 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        if (model.n_file_experts() && cparams.moe_cache_size == 0) {
+            throw std::runtime_error("file-backed experts require a GPU MoE cache");
+        }
         if (cparams.moe_cache_size > 0) {
             if (cparams.training_ctx) {
                 throw std::runtime_error("MoE cache does not support training");
@@ -3718,7 +3721,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e) {
+            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
@@ -3729,11 +3732,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0) {
+        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
 
         first = last + 1;
+    }
+
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
@@ -6008,6 +6015,14 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+llama_moe_cache_stats llama_context::moe_cache_stats() const {
+    return moe_cache ? moe_cache->get_stats() : llama_moe_cache_stats{};
+}
+
+llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx) {
+    return ctx->moe_cache_stats();
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

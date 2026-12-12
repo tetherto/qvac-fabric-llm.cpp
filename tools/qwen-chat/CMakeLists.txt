@@ -1,0 +1,10 @@
+add_executable(qwen-chat qwen-chat.cpp)
+target_link_libraries(qwen-chat PRIVATE llama-common)
+target_include_directories(qwen-chat PRIVATE ../../src)
+target_compile_features(qwen-chat PRIVATE cxx_std_20)
+
+if (BUILD_TESTING)
+    add_executable(test-qwen-chat-terminal test_qwen_chat_terminal.cpp)
+    target_compile_features(test-qwen-chat-terminal PRIVATE cxx_std_20)
+    add_test(NAME test-qwen-chat-terminal COMMAND test-qwen-chat-terminal)
+endif()

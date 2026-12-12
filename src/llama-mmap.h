@@ -32,10 +32,8 @@ struct llama_file {
 
     virtual void read_raw(void * ptr, size_t len) = 0;
     virtual void read_raw_unsafe(void * ptr, size_t len) { read_raw(ptr, len); }
-#ifndef _WIN32
-    // Position-independent read; returns zero if unsupported. Direct IO requires aligned arguments.
+    // Position-independent read; returns zero if unsupported.
     virtual size_t read_raw_unsafe_at(void *, size_t, size_t) const { return 0; }
-#endif
     virtual void read_aligned_chunk(void * dest, size_t size) { read_raw(dest, size); }
     virtual uint32_t read_u32() = 0;
 
@@ -43,6 +41,7 @@ struct llama_file {
     virtual void write_u32(uint32_t val) const = 0;
 
     virtual size_t read_alignment() const { return 1; }
+    virtual const char * path() const { return ""; }
     virtual bool has_direct_io() const { return false; }
 
     /// @return contiguous in-memory contents, or nullptr if not memory-backed
@@ -62,9 +61,7 @@ struct llama_file_disk : public llama_file {
 
     void read_raw(void * ptr, size_t len) override;
     void read_raw_unsafe(void * ptr, size_t len) override;
-#ifndef _WIN32
     size_t read_raw_unsafe_at(void * ptr, size_t len, size_t offset) const override;
-#endif
     void read_aligned_chunk(void * dest, size_t size) override;
     uint32_t read_u32() override;
 
@@ -72,6 +69,7 @@ struct llama_file_disk : public llama_file {
     void write_u32(uint32_t val) const override;
 
     size_t read_alignment() const override;
+    const char * path() const override;
     bool has_direct_io() const override;
 private:
     struct impl;
@@ -156,6 +154,7 @@ struct llama_mmap {
 
     size_t size() const;
     void * addr() const;
+    bool matches_file(const llama_file & file) const;
 
     void unmap_fragment(size_t first, size_t last);
 

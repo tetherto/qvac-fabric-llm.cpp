@@ -10,7 +10,10 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <array>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <streambuf>
 
 #ifdef __has_include
@@ -673,6 +676,9 @@ struct llama_file_disk::impl {
         return alignment;
     }
 
+#ifdef _WIN32
+    std::mutex positional_read_mutex;
+#endif
     size_t alignment = 1;
 
     FILE * fp{};
@@ -689,6 +695,7 @@ size_t llama_file_disk::tell() const { return pimpl->tell(); }
 size_t llama_file_disk::size() const { return pimpl->size; }
 
 size_t llama_file_disk::read_alignment() const { return pimpl->read_alignment(); }
+const char * llama_file_disk::path() const { return pimpl->fname.c_str(); }
 bool llama_file_disk::has_direct_io() const { return pimpl->has_direct_io(); }
 
 int llama_file_disk::file_id() const {
@@ -709,11 +716,27 @@ int llama_file_disk::file_id() const {
 void llama_file_disk::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file_disk::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file_disk::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
-#ifndef _WIN32
 size_t llama_file_disk::read_raw_unsafe_at(void * ptr, size_t len, size_t offset) const {
+#ifdef _WIN32
+    const std::lock_guard<std::mutex> lock(pimpl->positional_read_mutex);
+    if (offset >= pimpl->size) {
+        return 0;
+    }
+    const size_t position = pimpl->tell();
+    const size_t count = std::min(len, pimpl->size - offset);
+    pimpl->seek(offset, SEEK_SET);
+    try {
+        pimpl->read_raw(ptr, count);
+    } catch (...) {
+        pimpl->seek(position, SEEK_SET);
+        throw;
+    }
+    pimpl->seek(position, SEEK_SET);
+    return count;
+#else
     return pimpl->read_raw_unsafe_at(ptr, len, offset);
-}
 #endif
+}
 
 #ifdef _WIN32
 void llama_file_disk::read_aligned_chunk(void * dest, size_t size) { pimpl->read_raw(dest, size); }
@@ -932,6 +955,24 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 }
 #endif
 
+static std::optional<std::array<uint64_t, 2>> llama_file_identity(int fd) {
+#if defined(_WIN32)
+    BY_HANDLE_FILE_INFORMATION info = {};
+    if (GetFileInformationByHandle((HANDLE) _get_osfhandle(fd), &info)) {
+        const uint64_t index = (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+        return std::array<uint64_t, 2>{ info.dwVolumeSerialNumber, index };
+    }
+#elif defined(_POSIX_MAPPED_FILES)
+    struct stat info = {};
+    if (fstat(fd, &info) == 0) {
+        return std::array<uint64_t, 2>{ uint64_t(info.st_dev), uint64_t(info.st_ino) };
+    }
+#else
+    GGML_UNUSED(fd);
+#endif
+    return std::nullopt;
+}
+
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
@@ -939,6 +980,7 @@ struct llama_mmap::impl {
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
+        identity = llama_file_identity(fd);
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
@@ -1049,6 +1091,7 @@ struct llama_mmap::impl {
         size = file->size();
 
         HANDLE hFile = (HANDLE) _get_osfhandle(file->file_id());
+        identity = llama_file_identity(file->file_id());
 
         hMapping = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
 
@@ -1131,6 +1174,7 @@ struct llama_mmap::impl {
 
     void * addr;
     size_t size;
+    std::optional<std::array<uint64_t, 2>> identity;
 };
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
@@ -1139,6 +1183,9 @@ llama_mmap::~llama_mmap() = default;
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
+bool llama_mmap::matches_file(const llama_file & file) const {
+    return pimpl->identity && pimpl->identity == llama_file_identity(file.file_id());
+}
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
