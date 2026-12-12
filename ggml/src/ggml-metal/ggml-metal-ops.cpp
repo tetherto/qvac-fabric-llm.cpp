@@ -2552,8 +2552,10 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k_rows ? k_rows : op), 6);
 
-    // few heads in prompt-size batches on a GPU without the tensor API (Qwen4-35B-A3B's QSA, 4 heads): the queries of a
-    // simdgroup's tokens stay in registers and the threadgroup stages its keys once (kernel_lightning_indexer_fh).
+    // few heads in prompt-size batches (Qwen4-35B-A3B's QSA, 4 heads): the queries of a simdgroup's tokens stay in
+    // registers and the threadgroup stages its keys once (kernel_lightning_indexer_fh). It wins on GPUs with the tensor
+    // API too: on an M5 Ultra all prompt-size cases of 2/4/8 heads run 1.58-2.37x faster (QSA at 2048 tokens and 32k
+    // 1993 -> 855 us), server prefill +1.0/+1.9/+6.6% at 9k/33k/129k.
     // GGML_METAL_LI_FH=0 keeps kernel_lightning_indexer, GGML_METAL_LI_FH_NSG=8/16 sets the simdgroups
     {
         static const bool fh_enabled = getenv("GGML_METAL_LI_FH") == nullptr || atoi(getenv("GGML_METAL_LI_FH")) != 0;
@@ -2561,7 +2563,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
 
         const int64_t nh = q->ne[1];
 
-        if (fh_enabled && !ggml_metal_device_get_props(ctx->dev)->has_tensor && (nh == 2 || nh == 4 || nh == 8) && q->ne[2] >= 64) {
+        if (fh_enabled && (nh == 2 || nh == 4 || nh == 8) && q->ne[2] >= 64) {
             const int nk  = OP_LIGHTNING_INDEXER_FH_NK;
             const int ntg = fh_nsg*(8/nh); // tokens of a threadgroup
 
