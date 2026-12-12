@@ -56,18 +56,11 @@ static NSString * write_package(NSString * dir, NSString * mil, long long K, lon
     [fm removeItemAtPath:dir error:nil];
     NSString * data = [dir stringByAppendingPathComponent:@"Data"];
     [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString * mil_path = [data stringByAppendingPathComponent:@"model.mil"];
-    [mil writeToFile:mil_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSString * manifest = [NSString stringWithFormat:
-        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        @"<plist version=\"1.0\">\n<dict>\n"
-        @"    <key>Functions</key>\n    <array>\n"
-        @"        <dict><key>FunctionName</key><string>main</string></dict>\n"
-        @"    </array>\n"
-        @"    <key>ProgramIdentifier</key><string>ggml.coreml.int8matmul.K%lld.N%lld</string>\n"
-        @"    <key>Version</key><string>1.0</string>\n"
-        @"</dict>\n</plist>\n", K, N];
-    [manifest writeToFile:[dir stringByAppendingPathComponent:@"Manifest.plist"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString * coreml = [dir stringByAppendingPathComponent:@"coreml"];
+    [fm createDirectoryAtPath:coreml withIntermediateDirectories:YES attributes:nil error:nil];
+    [mil writeToFile:[coreml stringByAppendingPathComponent:@"program"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString * manifest = @"{\"fileType\": \"mlpackage\", \"sourceLanguage\": \"python\", \"program\": \"coreml/program\"}\n";
+    [manifest writeToFile:[dir stringByAppendingPathComponent:@"Manifest.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     return dir;
 }
 
