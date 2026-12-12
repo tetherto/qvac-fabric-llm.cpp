@@ -637,6 +637,13 @@ endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 
+if (GGML_COREML)
+    add_executable(test-coreml-reg test-coreml-reg.cpp)
+    target_link_libraries(test-coreml-reg PRIVATE ggml)
+    target_include_directories(test-coreml-reg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+    llama_test(test-coreml-reg)
+endif()
+
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)

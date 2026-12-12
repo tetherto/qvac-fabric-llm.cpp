@@ -98,6 +98,7 @@ set(GGML_BACKEND_DIR "" CACHE PATH "ggml: directory to load dynamic backends fro
 
 if (APPLE)
     set(GGML_METAL_DEFAULT ON)
+    set(GGML_COREML_DEFAULT ON)
     set(GGML_BLAS_DEFAULT ON)
     set(GGML_BLAS_VENDOR_DEFAULT "Apple")
 else()
@@ -196,6 +197,7 @@ option(GGML_SCHED_NO_REALLOC                "ggml: disallow reallocations in ggm
 
 # 3rd party libs / backends
 option(GGML_ACCELERATE                      "ggml: enable Accelerate framework"               ON)
+option(GGML_COREML                          "ggml: use CoreML (ANE matmul)"                   ${GGML_COREML_DEFAULT})
 option(GGML_BLAS                            "ggml: use BLAS"                                  ${GGML_BLAS_DEFAULT})
 set(GGML_BLAS_VENDOR ${GGML_BLAS_VENDOR_DEFAULT} CACHE STRING
                                             "ggml: BLAS library vendor")
@@ -364,6 +366,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-alloc.h
     include/ggml-backend.h
     include/ggml-blas.h
+    include/ggml-coreml.h
     include/ggml-cann.h
     include/ggml-cpp.h
     include/ggml-cuda.h
