@@ -130,7 +130,11 @@ static double metal_attention_sim_us(long long M) {
         NSError * err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
         if (!lib) return -1;
-        psl = [lib newFunctionWithName:@"attn_sim"];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"attn_sim"];
+        if (!fn) return -1;
+        NSError * perr = nil;
+        psl = [dev newComputePipelineStateWithFunction:fn error:&perr];
+        if (!psl) return -1;
         buf = [dev newBufferWithLength:kElems * 2 options:MTLResourceStorageModeShared];
     }
     id<MTLCommandQueue> cq = [dev newCommandQueue];
@@ -138,8 +142,9 @@ static double metal_attention_sim_us(long long M) {
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:psl];
     [enc setBuffer:buf offset:0 atIndex:0];
-    NSUInteger groups = (NSUInteger)(kElems / 256);
-    [enc dispatchThreadgroups:groups threadsPerThreadgroup:256];
+    MTLSize groups = MTLSizeMake(kElems / 256, 1, 1);
+    MTLSize tpg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:groups threadsPerThreadgroup:tpg];
     [enc endEncoding];
     double t0 = now_ms();
     [cb commit];
