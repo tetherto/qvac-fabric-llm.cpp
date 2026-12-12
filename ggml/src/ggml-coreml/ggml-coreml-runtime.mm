@@ -191,12 +191,30 @@ bool rt_load_int8(long long K, long long N, long long m_max) {
     NSError * err = nil;
     MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
     if (!model) {
-        // coremlcompiler nests the package under the source basename for
-        // quantized NeuralNetwork specs; try the inner layout too.
-        NSURL * inner = [url URLByAppendingPathComponent:
-            [[modelc lastPathComponent] stringByAppendingPathExtension:@"mlmodelc"]];
-        model = [MLModel modelWithContentsOfURL:inner configuration:cfg error:&err];
-        if (!model) return false;
+        // coremlcompiler nests the package under the SOURCE basename; a
+        // stale modelc from a differently-named source breaks both loads.
+        // Purge, re-copy, re-compile once, then retry outer and inner.
+        [fm removeItemAtPath:modelc error:nil];
+        [fm copyItemAtPath:tpl toPath:mlmodel error:nil];
+        NSTask * redo = [[NSTask alloc] init];
+        redo.launchPath = cc;
+        redo.arguments = @[ @"compile", mlmodel, modelc ];
+        NSPipe * redoErr = [NSPipe pipe];
+        redo.standardError = redoErr;
+        [redo launch];
+        [redo waitUntilExit];
+        NSString * eo = [[NSString alloc] initWithData:redoErr.fileHandleForReading.readDataToEndOfFile
+                                              encoding:NSUTF8StringEncoding];
+        fprintf(stderr, "int8 recompile rc=%d: %s\n", redo.terminationStatus,
+                eo.UTF8String ? eo.UTF8String : "(no stderr)");
+        if (redo.terminationStatus != 0) return false;
+        model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+        if (!model) {
+            NSURL * inner = [url URLByAppendingPathComponent:
+                [[mlmodel lastPathComponent] stringByAppendingPathExtension:@"mlmodelc"]];
+            model = [MLModel modelWithContentsOfURL:inner configuration:cfg error:&err];
+            if (!model) return false;
+        }
     }
     g_state8.model = model;
     g_state8.k = K; g_state8.n = N; g_state8.m_max = m_max;
