@@ -133,7 +133,6 @@ int main(int argc, char ** argv) {
                         wa[(kb * 32 + q) * N + n] = @(b->d * b->qs[q]);
                 }
             }
-            MLDictionaryFeatureProvider * fp_in = fp; (void) fp_in;
             MLDictionaryFeatureProvider * fp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
                 @"x": [[MLFeatureValue alloc] initWithMultiArray:xa],
                 @"w": [[MLFeatureValue alloc] initWithMultiArray:wa],
