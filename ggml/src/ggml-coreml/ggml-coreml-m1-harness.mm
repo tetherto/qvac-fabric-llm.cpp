@@ -286,10 +286,14 @@ int main(int argc, char ** argv) {
                 struct ggml_context * gctx = ggml_init(ip2);
                 struct ggml_tensor * a = ggml_new_tensor(gctx, GGML_TYPE_F16, 2, (int64_t[]){K, M});
                 uint16_t * ad = (uint16_t *) a->data;
+                if (getenv("GGML_COREML_CONST_X")) {
+                    for (int64_t i = 0; i < K * M; i++) ad[i] = ggml_fp32_to_fp16(1.0f);
+                } else {
                 unsigned s2 = 42;
                 for (int64_t i = 0; i < K * M; i++) {
                     s2 = s2 * 1103515245 + 12345;
                     ad[i] = ggml_fp32_to_fp16(((float)((s2 >> 16) & 0x7fff) / 16384.0f - 1.0f) * 0.2f);
+                }
                 }
                 struct ggml_tensor * wq = ggml_new_tensor(gctx, GGML_TYPE_Q8_0, 2, (int64_t[]){K, N});
                 memcpy(wq->data, wq_bytes.data(), K * N * 9 / 8);   /* exact nbytes; the +64 pad must not spill into the next tensor */
