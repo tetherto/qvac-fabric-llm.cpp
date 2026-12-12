@@ -445,17 +445,26 @@ int main(int argc, char ** argv) {
                 double ffn_us = (now_ms() - t0) * 1000.0;
                 double metal_us = metal_attention_sim_us(M);
                 double serial = ffn_us + metal_us;
+                // Completion barrier: wall = start-of-both → both done (dispatch
+                // group, no polling). Physics: a completed concurrent pair can
+                // never finish before the slower component does alone; mark rows
+                // violating wall >= max(ffn, metal) - tol as instrument-invalid
+                // (finite=2), never a perf claim.
+                dispatch_group_t g = dispatch_group_create();
                 t0 = now_ms();
-                __block int ffn_done = 0;
+                dispatch_group_enter(g);
                 dispatch_async(q, ^{
                     NSError * berr = nil; // block-local: capturing &aerr by reference is const under ARC
                     [ffn predictionFromFeatures:fp error:&berr];
-                    ffn_done = 1;
+                    dispatch_group_leave(g);
                 });
                 metal_attention_sim_us(M);
-                while (!ffn_done) [NSThread sleepForTimeInterval:0.0002];
-                double overlap = now_ms() - t0;
-                printf("%lld,%.0f,%.0f,%.0f,%.0f,1\n", M, ffn_us, metal_us, serial, overlap);
+                dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+                double wall = now_ms() - t0;
+                double tol = (ffn_us > metal_us ? ffn_us : metal_us) * 0.2 + 100.0;
+                double floor_us = (ffn_us > metal_us ? ffn_us : metal_us) - tol;
+                int valid = (wall >= floor_us);
+                printf("%lld,%.0f,%.0f,%.0f,%.0f,%d\n", M, ffn_us, metal_us, serial, wall, valid);
             }
         }
         return failures ? 5 : 0;
