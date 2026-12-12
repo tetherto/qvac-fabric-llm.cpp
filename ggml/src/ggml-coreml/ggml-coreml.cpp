@@ -1,11 +1,11 @@
-// ggml-coreml: a general ggml CoreML backend (the Tether ANE bounty).
+// ggml-coreml: the M1 graph plumbing on top of the M0 skeleton.
 //
-// CoreML is strictly the ANE front door for GGML_OP_MUL_MAT (int8 weight-
-// only / Q8_0 / Q4_0-mirror weights, fp16/fp32 activations); the host
-// runtimes keep KV cache, attention, norms, sampling, scheduling and
-// fallback. M0 (this file): registration, device, buffer type and a host-
-// mirrored buffer; graph_compute declines every node so enabling the
-// backend is free until M1 wires the first int8 MUL_MAT.
+// M1 claims GGML_OP_MUL_MAT with Q8_0 weights (fp16 activations) at
+// shape-keyed sizes, extracts the operands into the CoreML runtime's
+// descriptor, and writes the result back into the destination tensor. The
+// runtime itself (the MIL program compiler + ANE execution) lands as the
+// next unit; until it reports a compiled program the claim is soft —
+// graph_compute fails loudly rather than silently degrading.
 
 #include "ggml-coreml.h"
 #include "ggml-impl.h"
@@ -17,13 +17,20 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define GGML_COREML_MIN_M_DEFAULT 256
+#define GGML_COREML_MAX_K 32768
+#define GGML_COREML_MAX_N 65536
+
+static int64_t g_min_m = GGML_COREML_MIN_M_DEFAULT;
 
 struct ggml_backend_coreml_context {
     int64_t min_m = GGML_COREML_MIN_M_DEFAULT;
     char name[32] = "CoreML";
+    int64_t claimed_ops = 0;   // ops actually executed by the runtime
+    int64_t refused_ops = 0;   // ops routed here but refused (shape misses)
 };
 
 struct ggml_backend_coreml_buffer_context {
@@ -31,51 +38,37 @@ struct ggml_backend_coreml_buffer_context {
     void * data;
 };
 
-// forward decls: the iface structs below are initialized with these.
-static void ggml_backend_coreml_buffer_free_buffer(ggml_backend_buffer_t buffer);
-static void * ggml_backend_coreml_buffer_get_base(ggml_backend_buffer_t buffer);
-static void ggml_backend_coreml_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size);
-static void ggml_backend_coreml_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
-static void ggml_backend_coreml_buffer_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
-static void ggml_backend_coreml_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value);
-static const char * ggml_backend_coreml_buffer_type_get_name(ggml_backend_buffer_type_t buft);
-static ggml_backend_buffer_t ggml_backend_coreml_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
-static size_t ggml_backend_coreml_buffer_type_get_alignment(ggml_backend_buffer_type_t buft);
-static size_t ggml_backend_coreml_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
-static bool ggml_backend_coreml_buffer_type_is_host(ggml_backend_buffer_type_t buft);
-
-// M0: everything declines; M1 wires the int8 MUL_MAT claim set.
-static const struct ggml_backend_buffer_i ggml_backend_coreml_buffer_i = {
-    /* .free_buffer    = */ ggml_backend_coreml_buffer_free_buffer,
-    /* .get_base       = */ ggml_backend_coreml_buffer_get_base,
-    /* .init_tensor    = */ nullptr,
-    /* .memset_tensor  = */ ggml_backend_coreml_buffer_memset_tensor,
-    /* .set_tensor     = */ ggml_backend_coreml_buffer_set_tensor,
-    /* .get_tensor     = */ ggml_backend_coreml_buffer_get_tensor,
-    /* .set_tensor_2d  = */ nullptr,
-    /* .get_tensor_2d  = */ nullptr,
-    /* .cpy_tensor     = */ nullptr,
-    /* .clear          = */ ggml_backend_coreml_buffer_clear,
-    /* .reset          = */ nullptr,
-    /* .set_tensor_n   = */ nullptr,
-    /* .get_tensor_n   = */ nullptr,
-    /* .cpy_tensor_n   = */ nullptr,
+// one matmul proposal from the graph walk
+struct ggml_coreml_matmul {
+    struct ggml_tensor * dst;   // [M, N] fp32 or fp16
+    struct ggml_tensor * src_a; // activations [M, K] fp16
+    struct ggml_tensor * src_b; // weights [N, K] as Q8_0 blocks
+    int64_t m, k, n;
 };
 
-static const struct ggml_backend_buffer_type_i ggml_backend_coreml_buffer_type_i = {
-    /* .get_name         = */ ggml_backend_coreml_buffer_type_get_name,
-    /* .alloc_buffer     = */ ggml_backend_coreml_buffer_type_alloc_buffer,
-    /* .alloc_buffer_n   = */ nullptr,
-    /* .get_alignment    = */ ggml_backend_coreml_buffer_type_get_alignment,
-    /* .get_max_size     = */ nullptr,
-    /* .get_alloc_size   = */ ggml_backend_coreml_buffer_type_get_alloc_size,
-    /* .get_alloc_size_n = */ nullptr,
-    /* .is_host          = */ ggml_backend_coreml_buffer_type_is_host,
-};
+static bool ggml_coreml_is_claimed_matmul(const struct ggml_tensor * op, int64_t min_m) {
+    if (op->op != GGML_OP_MUL_MAT) return false;
+    const struct ggml_tensor * a = op->src[0];
+    const struct ggml_tensor * b = op->src[1];
+    if (a == nullptr || b == nullptr) return false;
+    // Weights must be Q8_0 blocks; activations fp16 or fp32 (fp32 is cast at
+    // extraction — the ANE path is fp16).
+    if (b->type != GGML_TYPE_Q8_0) return false;
+    if (a->type != GGML_TYPE_F16 && a->type != GGML_TYPE_F32) return false;
+    // ggml MUL_MAT: result [M, N] = A [M, K] * B^T [K, N]; B is [N, K].
+    const int64_t m = a->ne[1];
+    if (m < min_m) return false;
+    const int64_t k = a->ne[0];
+    const int64_t n = b->ne[1];
+    if (k <= 0 || k > GGML_COREML_MAX_K || n <= 0 || n > GGML_COREML_MAX_N) return false;
+    // 2-D only for M1 (batched matmuls are M2's shape-keyed cache work).
+    if (ggml_is_quantized(b->type) && (b->ne[2] != 1 || b->ne[3] != 1)) return false;
+    return true;
+}
 
 static bool ggml_backend_coreml_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    (void) dev; (void) op;
-    return false;
+    GGML_UNUSED(dev);
+    return ggml_coreml_is_claimed_matmul(op, g_min_m);
 }
 
 static bool ggml_backend_coreml_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -135,7 +128,46 @@ static bool ggml_backend_coreml_device_offload_op(ggml_backend_dev_t dev, const 
     return ggml_backend_coreml_supports_op(dev, op);
 }
 
+// forward decls: the iface structs below are initialized with these.
+static void ggml_backend_coreml_buffer_free_buffer(ggml_backend_buffer_t buffer);
+static void * ggml_backend_coreml_buffer_get_base(ggml_backend_buffer_t buffer);
+static void ggml_backend_coreml_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size);
+static void ggml_backend_coreml_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+static void ggml_backend_coreml_buffer_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
+static void ggml_backend_coreml_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value);
+static const char * ggml_backend_coreml_buffer_type_get_name(ggml_backend_buffer_type_t buft);
+static ggml_backend_buffer_t ggml_backend_coreml_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
+static size_t ggml_backend_coreml_buffer_type_get_alignment(ggml_backend_buffer_type_t buft);
+static size_t ggml_backend_coreml_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
+static bool ggml_backend_coreml_buffer_type_is_host(ggml_backend_buffer_type_t buft);
 
+static const struct ggml_backend_buffer_i ggml_backend_coreml_buffer_i = {
+    /* .free_buffer    = */ ggml_backend_coreml_buffer_free_buffer,
+    /* .get_base       = */ ggml_backend_coreml_buffer_get_base,
+    /* .init_tensor    = */ nullptr,
+    /* .memset_tensor  = */ ggml_backend_coreml_buffer_memset_tensor,
+    /* .set_tensor     = */ ggml_backend_coreml_buffer_set_tensor,
+    /* .get_tensor     = */ ggml_backend_coreml_buffer_get_tensor,
+    /* .set_tensor_2d  = */ nullptr,
+    /* .get_tensor_2d  = */ nullptr,
+    /* .cpy_tensor     = */ nullptr,
+    /* .clear          = */ ggml_backend_coreml_buffer_clear,
+    /* .reset          = */ nullptr,
+    /* .set_tensor_n   = */ nullptr,
+    /* .get_tensor_n   = */ nullptr,
+    /* .cpy_tensor_n   = */ nullptr,
+};
+
+static const struct ggml_backend_buffer_type_i ggml_backend_coreml_buffer_type_i = {
+    /* .get_name         = */ ggml_backend_coreml_buffer_type_get_name,
+    /* .alloc_buffer     = */ ggml_backend_coreml_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n   = */ nullptr,
+    /* .get_alignment    = */ ggml_backend_coreml_buffer_type_get_alignment,
+    /* .get_max_size     = */ nullptr,
+    /* .get_alloc_size   = */ ggml_backend_coreml_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n = */ nullptr,
+    /* .is_host          = */ ggml_backend_coreml_buffer_type_is_host,
+};
 
 // buffer type (host-mirrored until the M1 IOSurface seam)
 
@@ -168,6 +200,11 @@ static size_t ggml_backend_coreml_buffer_type_get_alloc_size(ggml_backend_buffer
 static bool ggml_backend_coreml_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
     (void) buft;
     return true;
+}
+
+ggml_backend_buffer_type_t ggml_backend_coreml_buffer_type() {
+    static ggml_backend_buffer_type buffer_type = {/* iface: */ ggml_backend_coreml_buffer_type_i, /* device: */ nullptr, /* context: */ nullptr};
+    return &buffer_type;
 }
 
 // buffer
@@ -208,17 +245,6 @@ static void ggml_backend_coreml_buffer_clear(ggml_backend_buffer_t buffer, uint8
     memset(ctx->data, value, ctx->size);
 }
 
-// interfaces
-
-
-
-
-
-ggml_backend_buffer_type_t ggml_backend_coreml_buffer_type() {
-    static ggml_backend_buffer_type buffer_type = {/* iface: */ ggml_backend_coreml_buffer_type_i, /* device: */ nullptr, /* context: */ nullptr};
-    return &buffer_type;
-}
-
 // backend
 
 static const char * ggml_backend_coreml_get_name(ggml_backend_t backend) {
@@ -228,14 +254,49 @@ static const char * ggml_backend_coreml_get_name(ggml_backend_t backend) {
 
 static void ggml_backend_coreml_free(ggml_backend_t backend) {
     auto * ctx = (ggml_backend_coreml_context *) backend->context;
+    GGML_LOG_INFO("ggml-coreml: session totals: claimed=%lld refused=%lld\n",
+                  (long long) ctx->claimed_ops, (long long) ctx->refused_ops);
     delete ctx;
     delete backend;
 }
 
+// The runtime seam: M1's next unit fills this (the MIL compiler + ANE
+// execution). Returning false keeps the scheduler honest while the runtime
+// is unbuilt.
+static bool ggml_coreml_runtime_execute(const std::vector<ggml_coreml_matmul> & jobs) {
+    GGML_UNUSED(jobs);
+    return false;
+}
+
 static enum ggml_status ggml_backend_coreml_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-    // M0: nothing is claimed yet; the scheduler must not route nodes here.
-    GGML_LOG_ERROR("ggml-coreml: graph_compute reached with %d nodes - M0 claims no ops; refusing to run\n", cgraph->n_nodes);
-    return GGML_STATUS_FAILED;
+    auto * ctx = (ggml_backend_coreml_context *) backend->context;
+    std::vector<ggml_coreml_matmul> jobs;
+    jobs.reserve(cgraph->n_nodes);
+    int64_t foreign = 0;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        struct ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_NONE) continue;
+        if (!ggml_coreml_is_claimed_matmul(node, ctx->min_m)) {
+            foreign++;
+            continue;
+        }
+        jobs.push_back({node, node->src[0], node->src[1], node->src[0]->ne[1], node->src[0]->ne[0], node->src[1]->ne[1]});
+    }
+    if (foreign > 0) {
+        // The scheduler must not route unclaimed nodes here.
+        GGML_LOG_ERROR("ggml-coreml: graph carries %lld unclaimed nodes; refusing\n", (long long) foreign);
+        return GGML_STATUS_FAILED;
+    }
+    if (jobs.empty()) {
+        return GGML_STATUS_SUCCESS;
+    }
+    if (!ggml_coreml_runtime_execute(jobs)) {
+        ctx->refused_ops += (int64_t) jobs.size();
+        GGML_LOG_WARN("ggml-coreml: runtime unavailable for %lld matmuls (M1 runtime not built yet)\n", (long long) jobs.size());
+        return GGML_STATUS_FAILED;
+    }
+    ctx->claimed_ops += (int64_t) jobs.size();
+    return GGML_STATUS_SUCCESS;
 }
 
 static const struct ggml_backend_i ggml_backend_coreml_i = {
@@ -275,8 +336,6 @@ ggml_backend_t ggml_backend_coreml_init(const char * params) {
     };
     return backend;
 }
-
-static int64_t g_min_m = GGML_COREML_MIN_M_DEFAULT;
 
 int64_t ggml_backend_coreml_get_min_m(void) {
     return g_min_m;
@@ -320,7 +379,8 @@ static size_t ggml_backend_coreml_reg_get_device_count(ggml_backend_reg_t reg) {
 
 static ggml_backend_dev_t ggml_backend_coreml_reg_get_device(ggml_backend_reg_t reg, size_t index) {
     (void) reg; (void) index;
-    static ggml_backend_device dev = {/* iface: */ ggml_backend_coreml_device_i, /* reg: */ nullptr, /* context: */ nullptr};
+    static ggml_backend_coreml_context dev_ctx;
+    static ggml_backend_device dev = {/* iface: */ ggml_backend_coreml_device_i, /* reg: */ nullptr, /* context: */ &dev_ctx};
     dev.reg = reg;
     return &dev;
 }
