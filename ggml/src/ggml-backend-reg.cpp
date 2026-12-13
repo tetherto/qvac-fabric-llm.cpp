@@ -78,6 +78,10 @@
 #include "ggml-blas.h"
 #endif
 
+#ifdef GGML_USE_COREML
+#include "ggml-coreml.h"
+#endif
+
 #ifdef GGML_USE_RPC
 #include "ggml-rpc.h"
 #endif
@@ -150,6 +154,11 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_METAL
         register_backend(ggml_backend_metal_reg());
+#endif
+#ifdef GGML_USE_COREML
+        if (!ggml_backend_disabled_by_env("coreml")) {
+            register_backend(ggml_backend_coreml_reg());
+        }
 #endif
 #ifdef GGML_USE_SYCL
         register_backend(ggml_backend_sycl_reg());
