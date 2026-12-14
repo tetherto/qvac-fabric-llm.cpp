@@ -1486,22 +1486,23 @@ static void save_qwen35_merged_inputs(const std::string & src_path, const std::s
         GGML_ASSERT(t);
 
         // blk.<il>.<part>.<suffix>
-        int il = -1;
-        char part[32] = {};
-        char suffix[32] = {};
-        if (sscanf(name.c_str(), "blk.%d.%31[^.].%31s", &il, part, suffix) == 3) {
-            const std::string blk = "blk." + std::to_string(il) + ".";
+        const size_t il_end   = name.rfind("blk.", 0) == 0 ? name.find('.', 4) : std::string::npos;
+        const size_t part_end = il_end == std::string::npos ? std::string::npos : name.find('.', il_end + 1);
+        if (part_end != std::string::npos) {
+            const std::string blk    = name.substr(0, il_end + 1);
+            const std::string part   = name.substr(il_end + 1, part_end - il_end - 1);
+            const std::string suffix = name.substr(part_end + 1);
             const auto get = [&](const char * p) { return ggml_get_tensor(src_data, (blk + p + ".weight").c_str()); };
             const bool qkv_pair  = get("attn_qkv") && get("attn_gate");
             const bool beta_pair = get("ssm_beta") && get("ssm_alpha");
-            const bool in_qkv    = qkv_pair  && (strcmp(part, "attn_qkv") == 0 || strcmp(part, "attn_gate") == 0);
-            const bool in_beta   = beta_pair && (strcmp(part, "ssm_beta") == 0 || strcmp(part, "ssm_alpha") == 0);
+            const bool in_qkv    = qkv_pair  && (part == "attn_qkv" || part == "attn_gate");
+            const bool in_beta   = beta_pair && (part == "ssm_beta" || part == "ssm_alpha");
             if (in_qkv || in_beta) {
                 // the merged weight replaces both halves; per-tensor scales have no merged form, so they go too
-                if (strcmp(suffix, "weight") == 0 && strcmp(part, "attn_qkv") == 0) {
+                if (suffix == "weight" && part == "attn_qkv") {
                     merge(t, get("attn_gate"), blk + "attn_qkv_gate.weight");
                     ++n_merged;
-                } else if (strcmp(suffix, "weight") == 0 && strcmp(part, "ssm_beta") == 0) {
+                } else if (suffix == "weight" && part == "ssm_beta") {
                     merge(t, get("ssm_alpha"), blk + "ssm_beta_alpha.weight");
                     ++n_merged;
                 }
