@@ -2642,10 +2642,11 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
 }
 
 static bool ggml_vk_is_gfx1151(const vk_device & device) {
-    const std::string device_name = device->properties.deviceName.data();
+    // RADV names Strix Halo either GFX1151 or STRIX_HALO, depending on the Mesa version.
+    const char * name = device->properties.deviceName.data();
     return device->vendor_id == VK_VENDOR_ID_AMD &&
            device->driver_id == vk::DriverId::eMesaRadv &&
-           device_name.find("GFX1151") != std::string::npos;
+           (strstr(name, "GFX1151") != nullptr || strstr(name, "STRIX_HALO") != nullptr);
 }
 
 static bool ggml_vk_is_radv_rdna3(const vk_device & device) {
@@ -7285,7 +7286,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->properties = props2.properties;
         device->vendor_id = device->properties.vendorID;
         device->driver_id = driver_props.driverID;
-        device->radv_gfx11 = ggml_vk_is_radv_rdna3(device) && strstr(device->properties.deviceName.data(), "GFX11") != nullptr;
+        device->radv_gfx11 = ggml_vk_is_radv_rdna3(device) &&
+                             (strstr(device->properties.deviceName.data(), "GFX11") != nullptr || ggml_vk_is_gfx1151(device));
         device->shared_avail_to_barriers = ggml_vk_shared_avail_rewrite_enabled(driver_props, device->properties.driverVersion);
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
