@@ -4039,7 +4039,7 @@ kernel void kernel_moe_sp(
         if (sgitg != 1) {
             return;
         }
-        // the part's gate and up sums of each pair (kernel_moe_sp_glu adds the parts)
+        // the part's gate and up sums of each pair (kernel_moe_sp_glu adds the parts), or with one part the GLU rows
         for (int i = 0; i < np; ++i) {
             const int tok = col ? i : ents[first + i]/args.ne20;
             float g = 0.0f;
@@ -4048,9 +4048,14 @@ kernel void kernel_moe_sp(
                 g += pk0[(2*p    )*PKS + tok*32 + r];
                 v += pk0[(2*p + 1)*PKS + tok*32 + r];
             }
-            device float * o = (device float *) dst + ((uint64_t) pg*args.nsrt + first + i)*2*args.ne0 + rg*32 + r;
-            o[0]         = g;
-            o[args.ne0]  = v;
+            if (args.kpg == 1) {
+                // one threadgroup K part: the GLU row directly
+                ((device half *) dst)[(uint64_t) (first + i)*args.ne0 + rg*32 + r] = (half) (g/(1.0f + exp(-g))*v);
+            } else {
+                device float * o = (device float *) dst + ((uint64_t) pg*args.nsrt + first + i)*2*args.ne0 + rg*32 + r;
+                o[0]         = g;
+                o[args.ne0]  = v;
+            }
         }
     } else {
         if (part != 0) {
