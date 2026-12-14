@@ -7371,7 +7371,7 @@ static int ggml_metal_op_moe_sp(ggml_metal_op_t ctx, int idx, int n_fuse) {
         char name[64];
         // at most 32 KB of stages
         int kp = gu ? kp_gu : kp_dn;
-        while (kp > 1 && 2*kp*(32*40 + rr*72)*sizeof(uint16_t) > 32768) {
+        while (kp > 1 && 2*kp*(32*40 + rr*72)*sizeof(uint16_t) > 32768 - 1024) {
             kp /= 2;
         }
         snprintf(name, sizeof(name), "kernel_moe_sp_%s_%s_%d_%d", gu ? "gu" : "dn", ggml_type_name(w->type), rr, kp);

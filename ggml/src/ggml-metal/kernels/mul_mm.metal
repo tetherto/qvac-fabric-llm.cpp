@@ -4500,6 +4500,12 @@ template [[host_name("kernel_moe_i8_dn_iq4_xs")]] kernel kernel_moe_i8_t kernel_
 // pass's rows: the gate/up pass takes all the step's token rows (at most R) and keeps the rows of its pairs, so it needs
 // no gather (Splash's narrow steps), the down pass the tile's GLU rows, which the gate/up pass wrote in sorted order.
 #define MOE_SP_Q6_K 4
+
+// the bytes b0..b3 of q as the halves 1024 + b0 .. 1024 + b3, in order
+static inline half4 mmid_sp_bytes(uint q) {
+    const half4 t = as_type<half4>(uint2((q & 0x00FF00FF) | 0x64006400, ((q >> 8) & 0x00FF00FF) | 0x64006400));
+    return t.xzyw;
+}
 #define MOE_SP_KS  32
 #define MOE_SP_SST (MOE_SP_KS + 8)
 // the activation stage of a simdgroup: R rows of a 64-input unit, padded
@@ -4534,6 +4540,15 @@ kernel void kernel_moe_sp(
     const int np    = (int) tpe[1 + 3*tgpig.z + 2];
 
     device const int32_t * ents = (device const int32_t *) hids;
+
+    // iq4_xs: the values of a quant byte's two nibbles, one threadgroup lookup instead of two indexed constant reads
+    threadgroup half2 lut[WT == MOE_I8_IQ4_XS ? 256 : 1];
+    if (WT == MOE_I8_IQ4_XS) {
+        for (short i = 32*sgitg + tiisg; i < 256; i += 32*2*KP) {
+            lut[i] = half2((half) kvalues_iq4nl_f[i & 0xF], (half) kvalues_iq4nl_f[i >> 4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
     // gate/up: grid x = column tile + (ne0/32)*(threadgroup K part)
     const int   nct  = args.ne0/32;
@@ -4666,8 +4681,7 @@ kernel void kernel_moe_sp(
                     const uint2 ql = hh ? q2[kc] : q[kc];
                     FOR_UNROLL (short c = 0; c < 2; ++c) {
                         const uint b = (((c ? ql.y : ql.x) >> sl) & 0x0F0F0F0F) | ((((c ? qh[kc].y : qh[kc].x) >> sh) & 0x03030303) << 4);
-                        const float4 f = float4(as_type<uchar4>(b)) - 32.0f;
-                        v[hh][4*c + kc] = half4(f*(d*(float) sc[2*hh + c]));
+                        v[hh][4*c + kc] = (mmid_sp_bytes(b) - 1056.0h)*(half) (d*(float) sc[2*hh + c]);
                     }
                 }
             }
@@ -4677,26 +4691,27 @@ kernel void kernel_moe_sp(
             FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
                 const short j  = 2*jp + hh;
                 const int   ls = ((h.y >> 4*j) & 0xF) | (((shs >> 2*j) & 3) << 4);
-                const float dl = d*(ls - 32);
+                const half  dl = (half) (d*(ls - 32));
                 FOR_UNROLL (short kc = 0; kc < 4; ++kc) {
                     const uchar4 b = as_type<uchar4>(hh ? q[kc].y : q[kc].x);
-                    v[hh][kc]     = half4(dl*float4(kvalues_iq4nl_f[b.x & 0xF], kvalues_iq4nl_f[b.y & 0xF], kvalues_iq4nl_f[b.z & 0xF], kvalues_iq4nl_f[b.w & 0xF]));
-                    v[hh][4 + kc] = half4(dl*float4(kvalues_iq4nl_f[b.x >> 4],  kvalues_iq4nl_f[b.y >> 4],  kvalues_iq4nl_f[b.z >> 4],  kvalues_iq4nl_f[b.w >> 4]));
+                    const half2 t0 = lut[b.x], t1 = lut[b.y], t2 = lut[b.z], t3 = lut[b.w];
+                    v[hh][kc]     = dl*half4(t0.x, t1.x, t2.x, t3.x);
+                    v[hh][4 + kc] = dl*half4(t0.y, t1.y, t2.y, t3.y);
                 }
             }
         } else
         FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
             const uint2 sm = mmid_mm_scale_min_h(h, 2*jp + hh);
-            const float dl = dd.x*sm.x, ml = -dd.y*sm.y;
+            // the quant bytes as halves 1024 + q without conversions, 1024 off exactly
+            const half dl = (half) (dd.x*sm.x);
+            const half ml = (half) (-dd.y*sm.y);
             FOR_UNROLL (short kc = 0; kc < 4; ++kc) {
                 FOR_UNROLL (short c = 0; c < 2; ++c) {
-                    const uint x = ((c ? q[kc].y : q[kc].x) >> 4*hh) & 0x0F0F0F0F;
-                    float4 f = float4(as_type<uchar4>(x));
+                    uint x = ((c ? q[kc].y : q[kc].x) >> 4*hh) & 0x0F0F0F0F;
                     if (WT == MOE_I8_Q5_K) {
-                        const uint b = (c ? qh[kc].y : qh[kc].x) >> (2*jp + hh);
-                        f += 16.0f*float4(as_type<uchar4>(b & 0x01010101));
+                        x |= (((c ? qh[kc].y : qh[kc].x) >> (2*jp + hh)) & 0x01010101) << 4;
                     }
-                    v[hh][2*kc + c] = half4(fma(f, dl, ml));
+                    v[hh][2*kc + c] = (mmid_sp_bytes(x) - 1024.0h)*dl + ml;
                 }
             }
         }
