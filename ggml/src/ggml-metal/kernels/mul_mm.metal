@@ -2653,7 +2653,7 @@ static inline void vmv_pass(
 // with the tokens of a tile as an inner loop, so the weight loads and their decode serve all of them. A threadgroup per
 // 32 rows and tile of the sorted list; passes of 2 entries, a last odd entry a pass of 1 (no padded dots). GLU: gate and
 // up in the same lanes (src0 gate, src0b up). Same arguments and grid as kernel_mul_mm_id_vsrt
-template<bool Q5, bool GLU>
+template<bool Q5, bool GLU, short MX>
 kernel void kernel_mul_mm_id_vmv(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
@@ -2689,7 +2689,13 @@ kernel void kernel_mul_mm_id_vmv(
     threadgroup float * part = (threadgroup float *) shmem;
 
     for (short cc = 0; cc < nc; ) {
-        if (nc - cc >= 2) {
+        if (MX >= 8 && nc - cc >= 8) {
+            vmv_pass<Q5, GLU, 8>(args, src1, dst, ents, ent0, cc, tg, tu, part, r0, m0, kb, tiisg, sgitg, nsg, hin);
+            cc += 8;
+        } else if (MX >= 4 && nc - cc >= 4) {
+            vmv_pass<Q5, GLU, 4>(args, src1, dst, ents, ent0, cc, tg, tu, part, r0, m0, kb, tiisg, sgitg, nsg, hin);
+            cc += 4;
+        } else if (nc - cc >= 2) {
             vmv_pass<Q5, GLU, 2>(args, src1, dst, ents, ent0, cc, tg, tu, part, r0, m0, kb, tiisg, sgitg, nsg, hin);
             cc += 2;
         } else {
@@ -2699,12 +2705,20 @@ kernel void kernel_mul_mm_id_vmv(
     }
 }
 
-typedef decltype(kernel_mul_mm_id_vmv<false, false>) mul_mm_id_vmv_t;
+typedef decltype(kernel_mul_mm_id_vmv<false, false, 2>) mul_mm_id_vmv_t;
 
-template [[host_name("kernel_mul_mm_id_vsrt_q4_K_r32_f32_mv")]]     kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, false>;
-template [[host_name("kernel_mul_mm_id_vsrt_q5_K_r32_f32_mv")]]     kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true,  false>;
-template [[host_name("kernel_mul_mm_id_vsrt_glu_q4_K_r32_f32_mv")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, true>;
-template [[host_name("kernel_mul_mm_id_vsrt_glu_q5_K_r32_f32_mv")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true,  true>;
+template [[host_name("kernel_mul_mm_id_vsrt_q4_K_r32_f32_mv")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, false, 2>;
+template [[host_name("kernel_mul_mm_id_vsrt_q5_K_r32_f32_mv")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true, false, 2>;
+template [[host_name("kernel_mul_mm_id_vsrt_glu_q4_K_r32_f32_mv")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, true, 2>;
+template [[host_name("kernel_mul_mm_id_vsrt_glu_q5_K_r32_f32_mv")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true, true, 2>;
+template [[host_name("kernel_mul_mm_id_vsrt_q4_K_r32_f32_mv4")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, false, 4>;
+template [[host_name("kernel_mul_mm_id_vsrt_q5_K_r32_f32_mv4")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true, false, 4>;
+template [[host_name("kernel_mul_mm_id_vsrt_glu_q4_K_r32_f32_mv4")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, true, 4>;
+template [[host_name("kernel_mul_mm_id_vsrt_glu_q5_K_r32_f32_mv4")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true, true, 4>;
+template [[host_name("kernel_mul_mm_id_vsrt_q4_K_r32_f32_mv8")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, false, 8>;
+template [[host_name("kernel_mul_mm_id_vsrt_q5_K_r32_f32_mv8")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true, false, 8>;
+template [[host_name("kernel_mul_mm_id_vsrt_glu_q4_K_r32_f32_mv8")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<false, true, 8>;
+template [[host_name("kernel_mul_mm_id_vsrt_glu_q5_K_r32_f32_mv8")]] kernel mul_mm_id_vmv_t kernel_mul_mm_id_vmv<true, true, 8>;
 
 // dense few-row mat-mul on the matrix units (ggml_metal_op_mul_mat_mpp): a threadgroup computes 32 src0 rows for 16*NCT src1 rows
 // (tokens), its simdgroups splitting K; each K step's weights are decoded once in registers for all NCT token tiles, laid

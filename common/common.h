@@ -422,6 +422,10 @@ struct common_spec_tree_env {
 
 const common_spec_tree_env & common_spec_tree_env_get();
 
+// LLAMA_SPEC_LOOKUP_N: the most tokens of the prompt-lookup chain the server adds to a tree draft (0: none): the tokens
+// after the latest earlier occurrence of the last 3 or more tokens of the sequence
+int32_t common_spec_lookup_n();
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -464,7 +468,8 @@ struct common_params_speculative {
         const common_spec_tree_env & tree = common_spec_tree_env_get();
         const int32_t n_tree = tree.mode != 0 ? tree.n : 0;
 
-        return (uint32_t) std::max<int32_t>(draft.n_max, n_tree);
+        // the server's prompt-lookup chain adds up to LLAMA_SPEC_LOOKUP_N nodes to a tree (common_spec_lookup_n)
+        return (uint32_t) (std::max<int32_t>(draft.n_max, n_tree) + (tree.mode != 0 ? common_spec_lookup_n() : 0));
     }
 };
 
