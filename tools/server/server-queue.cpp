@@ -136,6 +136,7 @@ void server_queue::release_inflight() {
 
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
+    terminated = true;
     running = false;
     condition_tasks.notify_all();
 }
@@ -281,8 +282,14 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {
-    running = true;
-    time_last_task = ggml_time_ms();
+    {
+        std::lock_guard<std::mutex> lock(mutex_tasks);
+        if (terminated) {
+            return;
+        }
+        running        = true;
+        time_last_task = ggml_time_ms();
+    }
 
     // spawn the worker thread used by yield_to_queue()
     GGML_ASSERT(!worker.thread.joinable() && "start_loop() is already running");

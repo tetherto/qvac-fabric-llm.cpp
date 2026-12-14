@@ -1620,6 +1620,11 @@ bool ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     if (sched->diagnostics && (sched->diagnostics_splits++ < 4 || sched->context_buffer == nullptr)) {
         ggml_sched_trace(sched, "split_begin", graph->size);
     }
+    if (sched->context_buffer == nullptr) {
+        GGML_LOG_ERROR("%s: could not allocate %zu bytes for scheduler metadata\n",
+                       __func__, sched->context_buffer_size);
+        return false;
+    }
     // Invariants the inlined hash-set bitset accesses below assume; observed NULL on iOS
     // (iPhone 17 Gemma 4 mtmd path) crashing at ggml_bitset_get's ldr [used + idx*4].
     GGML_ASSERT(sched->hash_set.used != NULL);

@@ -72,6 +72,7 @@ struct server_context {
     // load the model and initialize llama_context
     // returns true on success
     bool load_model(common_params & params);
+    bool        qvac_load_model(common_params & params);
     std::string qvac_last_load_error() const;
 
     // this function will block main thread until termination
@@ -162,8 +163,9 @@ struct server_routes {
     // Embedded QVAC requests retain raw model output and carry media out of band.
     server_http_res_ptr qvac_chat(const server_http_req & req,
                                   std::vector<raw_buffer> files,
-                                  server_tokens *         prepared_tokens = nullptr,
-                                  server_task_admission * admission       = nullptr);
+                                  server_tokens *         prepared_tokens,
+                                  server_task_admission * admission,
+                                  std::string &           reasoning_prefix);
     server_tokens       qvac_tokenize(const server_http_req & req, std::vector<raw_buffer> files);
 
   private:
