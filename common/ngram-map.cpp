@@ -91,6 +91,140 @@ llama_tokens common_ngram_simple_draft(
 }
 
 
+// Find a repeated sequence of literal tokens and decimal fields. Only
+// suggest a continuation when each field follows an arithmetic progression.
+// As with a literal copy, the target must verify every proposed token.
+llama_tokens common_ngram_series_draft(const common_ngram_simple_config & config,
+        const llama_tokens & digits, const llama_tokens & tokens, llama_token sampled) {
+    const size_t total = tokens.size() + 1;
+    if (digits.size() != 10 || config.size_mgram == 0 || config.size_ngram == 0 || total < config.size_ngram) {
+        return {};
+    }
+
+    const auto at = [&](size_t i) { return i < tokens.size() ? tokens[i] : sampled; };
+    struct field {
+        size_t      start;
+        llama_token literal;
+        int         width; // zero for a literal
+        int64_t     value;
+    };
+
+    // Bound the work on long prompts. Twelve decimal digits and the
+    // 16-bit draft length also leave ample headroom for signed arithmetic.
+    constexpr size_t window = 512;
+    constexpr size_t max_period = 64;
+    constexpr size_t min_cycles = 4;
+    constexpr int64_t limit = 1000000000000LL;
+    const size_t begin = total > window ? total - window : 0;
+    std::vector<field> fields;
+    fields.reserve(total - begin);
+    bool skip_number = begin != 0 && std::find(digits.begin(), digits.end(), at(begin - 1)) != digits.end();
+    for (size_t i = begin; i < total; ++i) {
+        const llama_token token = at(i);
+        if (token < 0) {
+            fields.clear();
+            skip_number = false;
+            continue;
+        }
+        const auto it = std::find(digits.begin(), digits.end(), token);
+        if (it == digits.end()) {
+            skip_number = false;
+            fields.push_back({ i, token, 0, 0 });
+        } else if (!skip_number) {
+            if (fields.empty() || !fields.back().width) {
+                fields.push_back({ i, LLAMA_TOKEN_NULL, 0, 0 });
+            }
+            auto & number = fields.back();
+            if (++number.width > 12) {
+                fields.clear();
+                skip_number = true;
+            } else {
+                number.value = number.value * 10 + (it - digits.begin());
+            }
+        }
+    }
+    if (fields.empty()) {
+        return {};
+    }
+
+    // The last number might only be a partial prefix of a predicted field.
+    size_t end = total;
+    if (fields.back().width) {
+        end = fields.back().start;
+        fields.pop_back();
+    }
+    const size_t count = fields.size();
+    const auto padded = [&](const field & f) { return f.width > 1 && at(f.start) == digits.front(); };
+    for (size_t period = 1; period <= max_period && period * min_cycles <= count; ++period) {
+        size_t cycles = min_cycles;
+        while ((cycles + 1) * period <= count && total - fields[count - cycles * period].start < config.size_ngram) {
+            ++cycles;
+        }
+        const size_t start = count - period;
+        if (total - fields[count - cycles * period].start < config.size_ngram ||
+                (end < total && !fields[start].width)) {
+            continue;
+        }
+        bool valid = true;
+        bool changed = false;
+        for (size_t i = start; i < count && valid; ++i) {
+            const auto & last = fields[i];
+            const int64_t delta = last.value - fields[i - period].value;
+            changed |= delta != 0;
+            for (size_t j = 1; j < cycles; ++j) {
+                const auto & prev = fields[i - j * period];
+                if (last.literal != prev.literal || last.value - prev.value != int64_t(j) * delta ||
+                        ((padded(prev) || padded(last)) && prev.width != last.width)) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (!valid || !changed) {
+            continue;
+        }
+
+        llama_tokens result;
+        result.reserve(config.size_mgram);
+        size_t next = end;
+        const auto emit = [&](llama_token token) {
+            if (next < total) {
+                valid &= at(next++) == token;
+            } else if (result.size() < config.size_mgram) {
+                result.push_back(token);
+            }
+        };
+        for (int64_t j = 1; valid && result.size() < config.size_mgram; ++j) {
+            for (size_t i = start; i < count && valid && result.size() < config.size_mgram; ++i) {
+                const auto & f = fields[i];
+                if (!f.width) {
+                    emit(f.literal);
+                    continue;
+                }
+                const int64_t value = f.value + j * (f.value - fields[i - period].value);
+                if (value < 0 || value >= limit) {
+                    valid = false;
+                    break;
+                }
+                const auto s = std::to_string(value);
+                if (padded(f)) {
+                    for (size_t k = s.size(); k < size_t(f.width); ++k) {
+                        emit(digits.front());
+                    }
+                }
+                for (char c : s) {
+                    emit(digits[c - '0']);
+                }
+            }
+        }
+        if (valid) {
+            return result;
+        }
+    }
+    return {};
+}
+
+
 // n-gram map
 //
 

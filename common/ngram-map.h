@@ -32,6 +32,11 @@ llama_tokens common_ngram_simple_draft(
         const llama_tokens & tokens, llama_token sampled);
 
 
+// Optional verified continuation of a token pattern with decimal fields.
+// digits[i] is the token encoding decimal digit i.
+llama_tokens common_ngram_series_draft(const common_ngram_simple_config & config,
+        const llama_tokens & digits, const llama_tokens & tokens, llama_token sampled);
+
 // n-gram map
 //
 

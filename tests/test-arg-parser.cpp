@@ -294,6 +294,14 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
 
+    for (auto example : { LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SPECULATIVE }) {
+        common_params series_params;
+        assert(!series_params.speculative.ngram_simple_series);
+        argv = {"binary_name", "-m", "abc.gguf", "--spec-type", "ngram-simple", "--spec-ngram-simple-series"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), series_params, example));
+        assert(series_params.speculative.ngram_simple_series);
+    }
+
     {
         common_params dflash_params;
         argv = {"binary_name", "-m", "abc.gguf", "--spec-type", "draft-dflash"};

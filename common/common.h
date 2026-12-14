@@ -437,6 +437,7 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
+    bool ngram_simple_series = false;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
     int32_t ngram_rs_max = 15; // maximum recurrent history requested by copy drafters, per sequence

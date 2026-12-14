@@ -3291,6 +3291,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_simple_config config;
+    llama_tokens digits;
 
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
@@ -3299,6 +3300,24 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         , params(params.ngram_simple)
         , config(config)
     {
+        if (params.ngram_simple_series && params.draft.ctx_tgt) {
+            // Only tokenizers that encode each digit separately are supported.
+            auto * ctx = params.draft.ctx_tgt;
+            digits = common_tokenize(ctx, "0123456789", false);
+            if (digits.size() == 10) {
+                for (size_t i = 0; i < digits.size(); ++i) {
+                    const auto token = common_tokenize(ctx, std::to_string(i), false);
+                    if (token.size() != 1 || token.front() != digits[i] ||
+                            std::find(digits.begin(), digits.begin() + i, digits[i]) != digits.begin() + i) {
+                        digits.clear();
+                        break;
+                    }
+                }
+            } else {
+                digits.clear();
+            }
+        }
+
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
@@ -3323,6 +3342,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             }
 
             *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            if (dp.result->empty() && !digits.empty()) {
+                *dp.result = common_ngram_series_draft(config, digits, *dp.prompt, dp.id_last);
+            }
         }
     }
 
