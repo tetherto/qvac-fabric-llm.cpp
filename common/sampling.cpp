@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "sampling-argmax.h"
 
 #include "common.h"
 #include "fit.h"
@@ -110,70 +111,6 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
-// index of the largest value, or -1 if it is not unique or any value is NaN: the sampler chain's reductions keep a
-// NaN that comes first and skip later ones, so the chain decides whenever a NaN is present
-static int32_t argmax_unique(const float * x, int32_t n) {
-    // independent lanes keep the compare/select loops vectorizable
-    constexpr int32_t L = 32;
-
-    float m[L];
-    int32_t nan[L];
-    for (int32_t j = 0; j < L; ++j) {
-        m[j] = -INFINITY;
-        nan[j] = 0;
-    }
-    int32_t i = 0;
-    for (; i + L <= n; i += L) {
-        for (int32_t j = 0; j < L; ++j) {
-            m[j] = x[i + j] > m[j] ? x[i + j] : m[j];
-            nan[j] |= x[i + j] != x[i + j];
-        }
-    }
-    float mx = -INFINITY;
-    int32_t any_nan = 0;
-    for (int32_t j = 0; j < L; ++j) {
-        mx = m[j] > mx ? m[j] : mx;
-        any_nan |= nan[j];
-    }
-    for (; i < n; ++i) {
-        mx = x[i] > mx ? x[i] : mx;
-        any_nan |= x[i] != x[i];
-    }
-    if (any_nan) {
-        return -1;
-    }
-
-    // locate the max and make sure no other value equals it
-    int32_t id = -1;
-    for (i = 0; i + L <= n; i += L) {
-        int32_t c = 0;
-        for (int32_t j = 0; j < L; ++j) {
-            c += x[i + j] == mx;
-        }
-        if (c == 0) {
-            continue;
-        }
-        if (c > 1 || id >= 0) {
-            return -1;
-        }
-        for (int32_t j = 0; j < L; ++j) {
-            if (x[i + j] == mx) {
-                id = i + j;
-            }
-        }
-    }
-    for (; i < n; ++i) {
-        if (x[i] == mx) {
-            if (id >= 0) {
-                return -1;
-            }
-            id = i;
-        }
-    }
-
-    return id;
-}
-
 struct common_sampler {
     common_params_sampling params;
 
@@ -218,7 +155,7 @@ struct common_sampler {
         // (which also defers ties and NaN rows to the chain)
         const int32_t id_backend = llama_get_argmax_ith(ctx, idx);
 
-        const llama_token id = id_backend >= 0 && id_backend < n_vocab ? id_backend : argmax_unique(logits, n_vocab);
+        const llama_token id = id_backend >= 0 && id_backend < n_vocab ? id_backend : common_argmax_unique(logits, n_vocab);
         if (id < 0 || std::find(greedy_lowered.begin(), greedy_lowered.end(), id) != greedy_lowered.end()) {
             return LLAMA_TOKEN_NULL;
         }
