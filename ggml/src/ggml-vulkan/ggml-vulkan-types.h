@@ -1370,6 +1370,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
     vk_pipeline pipeline_ssm_conv_tail_f32;
     vk_pipeline pipeline_ssm_conv_silu_state_f32;
+    vk_pipeline pipeline_dflash2_conv;
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_short_conv_state_f32;
     vk_pipeline pipeline_short_conv_state_dyn_f32;
@@ -2111,6 +2112,7 @@ struct ggml_backend_vk_context {
         int64_t head_size;
     };
     std::vector<short_conv_dyn_match> short_conv_dyn_matches;
+    int fused_dflash2_conv_steps {};
     int fused_short_conv_dyn {-1};  // current SCALE runs a dynamic-tap conv (index into short_conv_dyn_matches)
     bool fused_fwht_signed {};
     bool fused_ple_tap {};
@@ -2224,6 +2226,7 @@ struct ggml_backend_vk_context {
     bool hc_q8_fold_perturb = false;
     std::atomic<uint64_t> get_rows_bcast_fusion_count {};
     std::atomic<uint64_t> merged_gates_fusion_count {};
+    std::atomic<uint64_t> dflash2_conv_fusion_count {};
     std::atomic<uint64_t> short_conv_dyn_fusion_count {};
     std::atomic<uint64_t> short_conv_state_add_fusion_count {};
 

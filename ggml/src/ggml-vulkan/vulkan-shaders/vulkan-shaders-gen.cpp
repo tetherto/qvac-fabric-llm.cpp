@@ -1818,6 +1818,7 @@ void process_shaders() {
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
     string_to_spv("ssm_conv_silu_state_f32", "ssm_conv_silu_state.comp", {});
+    string_to_spv("dflash2_conv", "dflash2_conv.comp", {});
     string_to_spv("short_conv_f32", "short_conv.comp", {});
     string_to_spv("short_conv_state_f32", "short_conv.comp", {{"WITH_STATE", "1"}});
     string_to_spv("short_conv_state_dyn_f32", "short_conv.comp", {{"WITH_STATE", "1"}, {"DYNAMIC", "1"}});

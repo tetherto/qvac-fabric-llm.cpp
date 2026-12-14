@@ -6917,6 +6917,58 @@ struct test_situ : public test_case {
 };
 
 // (cur + ssm_conv(concat(past, cur^T), w)) * scale, built like Inkling 2's convolve() so backends can fuse the chain
+// DFlash2 builds a two-tap causal convolution as primitive ops. The left
+// pad resets at sequence boundaries. Either side can read the same dynamic
+// coefficient tensor and the two sides have independent static weights.
+struct test_dflash2_conv_vk : public test_case {
+    const int64_t block, n_seqs, side;
+    const bool shared_tap;
+    bool counter_available = false;
+
+    test_dflash2_conv_vk(int64_t block, int64_t n_seqs, int64_t side, bool shared_tap = false)
+        : block(block), n_seqs(n_seqs), side(side), shared_tap(shared_tap) {}
+
+    std::string op_desc(ggml_tensor *) override { return "DFLASH2_CONV"; }
+    std::string vars() override { return VARS_TO_STR4(block, n_seqs, side, shared_tap); }
+    bool run_whole_graph() override { return true; }
+
+    uint64_t fusion_count(ggml_backend_t backend) override {
+        auto counter = backend_proc<backend_counter_fn>(backend, "ggml_backend_vk_dflash2_conv_fusion_count");
+        counter_available = counter != nullptr && (side == 0 || 1024 % binding_alignment(backend) == 0);
+        return counter ? counter(backend) : 0;
+    }
+
+    bool expect_fusion() override { return counter_available && !shared_tap; }
+    bool expect_no_fusion() override { return counter_available && shared_tap; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t width = 2048;
+        constexpr int64_t group = 16;
+        constexpr int64_t groups = width / group;
+        const int64_t n = block * n_seqs;
+        ggml_tensor * seq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, block, n_seqs);
+        ggml_tensor * coeffs = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, groups, 2, 2, n);
+        ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 2, 2);
+        ggml_tensor * delta = ggml_view_4d(ctx, coeffs, 1, groups, 2, n,
+                coeffs->nb[0], coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+        ggml_tensor * taps = ggml_add(ctx, ggml_repeat_4d(ctx, delta, group, groups, 2, n),
+                ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, 2 * width, side * base->nb[2]), group, groups, 2, 1));
+        auto term = [&](int lag) {
+            ggml_tensor * values = seq;
+            if (lag == 1) {
+                auto * prev = ggml_view_3d(ctx, seq, width, block - 1, n_seqs, seq->nb[1], seq->nb[2], 0);
+                values = ggml_pad_ext(ctx, prev, 0, 0, 1, 0, 0, 0, 0, 0);
+            }
+            auto * x = ggml_reshape_4d(ctx, values, group, groups, 1, n);
+            auto * w = ggml_view_4d(ctx, taps, group, groups, 1, n, taps->nb[1], taps->nb[2], taps->nb[3], lag * taps->nb[2]);
+            return ggml_reshape_2d(ctx, ggml_mul(ctx, x, w), width, n);
+        };
+        ggml_tensor * first = term(0);
+        ggml_tensor * out = ggml_add(ctx, first, term(1));
+        return shared_tap ? ggml_add(ctx, out, first) : out;
+    }
+};
+
 struct test_short_conv : public test_case {
     const int64_t n_channels;
     const int64_t n_seq_tokens;
@@ -27689,6 +27741,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_situ({67, 3, 1}));
     test_cases.emplace_back(new test_situ({1152, 8, 4}));
     test_cases.emplace_back(new test_situ({1152, 8, 64}));
+    for (int side = 0; side <= 1; ++side) {
+        test_cases.emplace_back(new test_dflash2_conv_vk(8, 1, side));
+        test_cases.emplace_back(new test_dflash2_conv_vk(8, 3, side));
+        test_cases.emplace_back(new test_dflash2_conv_vk(3, 2, side));
+        test_cases.emplace_back(new test_dflash2_conv_vk(8, 1, side, true));
+    }
+
     test_cases.emplace_back(new test_short_conv(67, 5, 3));
     test_cases.emplace_back(new test_short_conv(1024, 1, 1));
     test_cases.emplace_back(new test_short_conv(2304, 1, 1));

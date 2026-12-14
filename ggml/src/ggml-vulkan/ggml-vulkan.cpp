@@ -6847,6 +6847,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_direct_silu_f32, "ssm_conv_direct_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {64, 32, 1}, {64, 4, 0, 1, 1, 8}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tail_f32,        "ssm_conv_tail_f32",        ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1}, {256, 1, 0, 0, 2, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_state_f32, "ssm_conv_silu_state_f32", ssm_conv_silu_state_f32_len, ssm_conv_silu_state_f32_data, "main", 4, sizeof(vk_op_ssm_conv_silu_state_push_constants), {64, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dflash2_conv, "dflash2_conv", dflash2_conv_len,
+                            dflash2_conv_data, "main", 4, 4 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_f32, "short_conv_f32", short_conv_f32_len, short_conv_f32_data, "main", 4, sizeof(vk_op_short_conv_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_f32, "short_conv_state_f32", short_conv_state_f32_len, short_conv_state_f32_data, "main", 5, sizeof(vk_op_short_conv_state_push_constants), {32, 16, 1}, {32, 16}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_state_dyn_f32, "short_conv_state_dyn_f32", short_conv_state_dyn_f32_len, short_conv_state_dyn_f32_data, "main", 6, sizeof(vk_op_short_conv_dyn_push_constants), {32, 16, 1}, {32, 16}, 1);
@@ -22340,7 +22342,20 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_ADD:
-        if (ctx->num_additional_fused_ops) {
+        if (ctx->fused_dflash2_conv_steps > 0) {
+            vk_pipeline & pipeline = ctx->device->pipeline_dflash2_conv;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            const auto ** a = ctx->fused_extra_srcs;
+            const uint32_t width4 = node->ne[0] / 4;
+            const std::array<uint32_t, 4> pc {
+                width4, uint32_t(a[0]->ne[0] / 4), uint32_t(ctx->fused_dflash2_conv_steps), uint32_t(a[1]->nb[3] / 4)
+            };
+            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
+                { ggml_vk_tensor_subbuffer(ctx, a[0]), ggml_vk_tensor_subbuffer(ctx, a[1]),
+                  ggml_vk_tensor_subbuffer(ctx, a[2]), ggml_vk_tensor_subbuffer(ctx, node) },
+                pc, { width4, uint32_t(node->ne[1]), 1 });
+            ctx->dflash2_conv_fusion_count.fetch_add(1, std::memory_order_relaxed);
+        } else if (ctx->num_additional_fused_ops) {
             ggml_vk_multi_add(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_add(ctx, compute_ctx, src0, src1, node);
@@ -27064,6 +27079,126 @@ static bool ggml_vk_is_f32(const ggml_tensor * t) {
     return t != nullptr && t->type == GGML_TYPE_F32;
 }
 
+struct vk_dflash2_conv_match {
+    const ggml_tensor * src[3];
+    int end;
+    int index[5];
+    int steps;
+};
+
+// Match the two terms of a depthwise causal convolution with a shared
+// per-group correction to the static weights. PAD and REPEAT are independent
+// and the optimizer can interleave work from the next block with both.
+static bool ggml_vk_dflash2_conv_match(const ggml_cgraph * g, int end, vk_dflash2_conv_match & m) {
+    const ggml_tensor * out = g->nodes[end];
+    if (out->op != GGML_OP_ADD || !ggml_is_matrix(out) || out->ne[1] < 2 || out->ne[1] > 4096 ||
+        out->ne[0] % 4 || out->ne[0] > 16384 || out->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(out) || out->view_src || !(out->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        return false;
+    }
+    const auto child = [](const ggml_tensor * t, int idx, ggml_op op) -> const ggml_tensor * {
+        const auto * src = t ? t->src[idx] : nullptr;
+        return src && src->op == op ? src : nullptr;
+    };
+    const auto * a = child(out, 0, GGML_OP_RESHAPE);
+    const auto * b = child(out, 1, GGML_OP_RESHAPE);
+    const auto * mul0 = child(a, 0, GGML_OP_MUL);
+    const auto * mul1 = child(b, 0, GGML_OP_MUL);
+    const auto * v0 = child(mul0, 1, GGML_OP_VIEW);
+    const auto * v1 = child(mul1, 1, GGML_OP_VIEW);
+    const auto * w = child(v0, 0, GGML_OP_ADD);
+    const auto * repeat = child(w, 0, GGML_OP_REPEAT);
+    const auto * x = child(mul0, 0, GGML_OP_RESHAPE);
+    const auto * shifted = child(mul1, 0, GGML_OP_RESHAPE);
+    const auto * pad = child(shifted, 0, GGML_OP_PAD);
+    const auto * prev = child(pad, 0, GGML_OP_VIEW);
+    if (!repeat || !prev || !v1 || !x || v1->src[0] != w || prev->src[0] != x->src[0]) {
+        return false;
+    }
+    const auto * coeff = repeat->src[0];
+    const auto * base = w->src[1];
+    if (!ggml_vk_is_f32(coeff) || !ggml_vk_is_f32(base) || !ggml_vk_is_f32(prev) ||
+        !ggml_vk_is_f32(x->src[0]) || !ggml_vk_is_f32(x) || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(base) || !ggml_is_contiguous(w) || !ggml_are_same_shape(out, a) ||
+        !ggml_are_same_shape(out, b) || !ggml_are_same_shape(x, shifted) || !ggml_are_same_shape(x, v0) ||
+        !ggml_are_same_shape(x, v1) || !ggml_are_same_shape(w, repeat)) {
+        return false;
+    }
+    const int64_t c = out->ne[0], n = out->ne[1], r = x->ne[0], groups = x->ne[1];
+    const size_t bytes = c * sizeof(float);
+    if (r < 4 || r % 4 || groups <= 0 || !ggml_is_contiguous(shifted) || !ggml_is_contiguous(pad) ||
+        !ggml_is_contiguous(mul0) || !ggml_is_contiguous(mul1) || !ggml_is_contiguous(x->src[0]) ||
+        v0->nb[0] != sizeof(float) || v1->nb[0] != sizeof(float) || prev->nb[0] != sizeof(float) ||
+        prev->ne[0] != c || prev->ne[1] + 1 != pad->ne[1] || prev->ne[2] != pad->ne[2] || prev->ne[3] != 1 ||
+        r * groups != c || x->ne[2] != 1 || x->ne[3] != n ||
+        base->ne[0] != r || base->ne[1] != groups || base->ne[2] != 2 || base->ne[3] != 1 ||
+        w->ne[0] != r || w->ne[1] != groups || w->ne[2] != 2 || w->ne[3] != n ||
+        coeff->ne[0] != 1 || coeff->ne[1] != groups || coeff->ne[2] != 2 || coeff->ne[3] != n ||
+        coeff->nb[1] != sizeof(float) || coeff->nb[2] != groups * sizeof(float) ||
+        coeff->nb[3] != 4 * groups * sizeof(float) ||
+        v0->view_offs != 0 || v1->view_offs != bytes ||
+        v0->nb[1] != w->nb[1] || v1->nb[1] != w->nb[1] ||
+        v0->nb[3] != w->nb[3] || v1->nb[3] != w->nb[3] ||
+        prev->view_offs != x->view_offs || prev->nb[1] != bytes || prev->nb[2] != pad->nb[2] ||
+        pad->ne[0] != c || pad->ne[1] < 2 || pad->ne[1] * pad->ne[2] != n || pad->ne[3] != 1) {
+        return false;
+    }
+    for (int i = 0; i < 9; ++i) {
+        if (ggml_get_op_params_i32(pad, i) != (i == 2)) {
+            return false;
+        }
+    }
+    for (const auto * t : { a, b, mul0, mul1, v0, v1, w, repeat, pad, shifted }) {
+        if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) || t->type != GGML_TYPE_F32 ||
+            ggml_vk_use_count(g, t) != (t == w ? 2 : 1)) {
+            return false;
+        }
+    }
+    m = {{x, coeff, base}, end, {}, int(pad->ne[1])};
+    const ggml_tensor * skip[] = { repeat, w, pad, mul0, mul1 };
+    int found = 0;
+    for (int i = end - 1; i >= 0 && i >= end - 40; --i) {
+        for (int j = 0; j < 5; ++j) {
+            if (g->nodes[i] == skip[j]) {
+                if (skip[j]->view_src || !(skip[j]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                    return false;
+                }
+                m.index[j] = i;
+                if (++found == 5) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool ggml_vk_dflash2_conv_safe(const ggml_backend_vk_context * ctx, const ggml_cgraph * g, const vk_dflash2_conv_match & m) {
+    const ggml_tensor * dst = g->nodes[m.end];
+    if (!dst->buffer || get_misalign_bytes(ctx, dst)) {
+        return false;
+    }
+    for (const auto * t : m.src) {
+        if (!t->buffer || get_misalign_bytes(ctx, t) || ggml_vk_tensors_overlap(t, dst, false)) {
+            return false;
+        }
+    }
+    const int start[] = { std::min(m.index[2], m.index[3]), m.index[0], m.index[1] };
+    for (int j = 0; j < 3; ++j) {
+        for (int i = start[j]; i < m.end; ++i) {
+            const ggml_tensor * t = g->nodes[i];
+            if (ggml_op_is_empty(t->op) || std::find(m.index, m.index + 5, i) != m.index + 5) {
+                continue;
+            }
+            if (!t->buffer || ggml_vk_tensors_overlap(t, m.src[j], false)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+
 // tap `lag` of a dynamic-tap block: term = reshape(window * tap), window = reshape(cont(transpose(view(cc)))) at
 // concat column 3 - lag, tap = view(reshape(taps)) at row lag. Sets taps and the head size from the first tap.
 static bool ggml_vk_short_conv_dyn_tap_ok(const ggml_cgraph * cgraph, const ggml_tensor * term, const ggml_tensor * cc, int lag,
@@ -27967,7 +28102,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->hc_q8_fold = !(fold && strcmp(fold, "0") == 0);
     }
     ctx->short_conv_dyn_matches.clear();
+    std::vector<vk_dflash2_conv_match> dflash2_conv;
+    size_t dflash2_conv_pos = 0;
     ctx->skip_node.assign(cgraph->n_nodes, 0);
+    if (ggml_vk_fuse_short_conv_dyn_enabled() && !ctx->device->disable_fusion) {
+        for (int end = 0; end < cgraph->n_nodes; ++end) {
+            vk_dflash2_conv_match m;
+            if (ggml_vk_dflash2_conv_match(cgraph, end, m) && ggml_vk_dflash2_conv_safe(ctx, cgraph, m)) {
+                dflash2_conv.push_back(m);
+                for (int j : m.index) {
+                    ctx->skip_node[j] = 1;
+                }
+            }
+        }
+    }
     ctx->moe_hc = {};
     ctx->moe_gate_add = {};
     const bool moe_gate_add_enabled = ggml_vk_moe_gate_add_enabled(ctx);
@@ -28166,6 +28314,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_ssm_conv_direct = -1;
         std::fill(std::begin(ctx->fused_extra_srcs), std::end(ctx->fused_extra_srcs), nullptr);
         ctx->fused_extra_dst = nullptr;
+        ctx->fused_dflash2_conv_steps = 0;
         ctx->fused_short_conv_dyn = -1;
         ctx->fused_skip_node = false;
         ctx->fused_fa_bias_sub = nullptr;
@@ -28187,6 +28336,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MMID_MOE_HC_F16";
             } else if (ctx->skip_node[i]) {
                 ctx->fused_skip_node = true;  // part of a block whose fused pass runs at a later node
+            } else if (dflash2_conv_pos < dflash2_conv.size() && dflash2_conv[dflash2_conv_pos].end == i) {
+                const auto & m = dflash2_conv[dflash2_conv_pos++];
+                std::copy_n(m.src, 3, ctx->fused_extra_srcs);
+                ctx->fused_dflash2_conv_steps = m.steps;
+                fusion_string = "DFLASH2_CONV";
             } else if (ctx->moe_hc.hc == i) {
                 const auto & m = ctx->moe_hc;
                 ctx->num_additional_fused_ops = m.norm ? 2 : 0;
@@ -30406,6 +30560,17 @@ static void ggml_vk_graph_optimize_impl(ggml_backend_t backend, ggml_cgraph * gr
     }
     if (ggml_vk_fa_bias_fold_enabled(ctx->device) && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_fa_bias_fold_add_alloc_deps(ctx, graph, params);
+    }
+    if (ggml_vk_fuse_short_conv_dyn_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            vk_dflash2_conv_match m;
+            if (ggml_vk_dflash2_conv_match(graph, i, m)) {
+                for (const auto * t : m.src) {
+                    auto * root = const_cast<ggml_tensor *>(t->view_src ? t->view_src : t);
+                    params->add_alloc_dep(params->user_data, root, graph->nodes[i]);
+                }
+            }
+        }
     }
     if (ggml_vk_fuse_short_conv_dyn_enabled() && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
         ggml_vk_short_conv_dyn_add_alloc_deps(ctx, graph, params);
@@ -32937,6 +33102,12 @@ static uint64_t ggml_backend_vk_merged_gates_fusion_count(ggml_backend_t backend
     return ctx->merged_gates_fusion_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_dflash2_conv_fusion_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    auto * ctx = (ggml_backend_vk_context *) backend->context;
+    return ctx->dflash2_conv_fusion_count.load(std::memory_order_relaxed);
+}
+
 static uint64_t ggml_backend_vk_short_conv_dyn_fusion_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -33459,6 +33630,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_merged_gates_fusion_count") == 0) {
         return (void *) ggml_backend_vk_merged_gates_fusion_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_dflash2_conv_fusion_count") == 0 && ggml_vk_fuse_short_conv_dyn_enabled()) {
+        return (void *) ggml_backend_vk_dflash2_conv_fusion_count;
     }
     if (strcmp(name, "ggml_backend_vk_short_conv_dyn_fusion_count") == 0 && ggml_vk_fuse_short_conv_dyn_enabled()) {
         return (void *) ggml_backend_vk_short_conv_dyn_fusion_count;
