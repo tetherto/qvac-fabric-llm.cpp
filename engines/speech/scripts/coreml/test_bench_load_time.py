@@ -111,6 +111,19 @@ class ManifestTest(unittest.TestCase):
             ("unknown set", lambda m: m["measurements"]["load"].update(sets=["w5"]), "unknown sidecar set"),
             ("units", lambda m: m["protocol"].update(units="ane"), "protocol.units"),
             ("sharing units", lambda m: m["measurements"]["load"].update(sharing_units=["gpu"]), "sharing_units"),
+            ("moss runs", lambda m: m["workloads"]["moss-transcribe"]["runs"].pop("metal"), "moss-transcribe.runs"),
+            ("moss cached startup", lambda m: m["workloads"]["moss-transcribe"]["runs"].pop("cached_startup"),
+             "moss-transcribe.runs"),
+            ("moss warm processes", lambda m: m["workloads"]["moss-transcribe"]["runs"].update(warm_processes=1),
+             "moss-transcribe.runs"),
+            ("moss audio", lambda m: m["workloads"]["moss-transcribe"]["audio"].update(sha256="0" * 64),
+             "moss-transcribe.audio"),
+            ("cosyvoice runs", lambda m: m["workloads"]["cosyvoice3"]["runs"].pop("warm"), "cosyvoice3.runs"),
+            ("cosyvoice fixture", lambda m: m["workloads"]["cosyvoice3"]["fixture"].update(script="missing.py"),
+             "cosyvoice3.fixture.script"),
+            ("cosyvoice voice", lambda m: m["workloads"]["cosyvoice3"]["fixture"].update(voice_sha256="x"),
+             "cosyvoice3.fixture.voice_sha256"),
+            ("cosyvoice flow", lambda m: m["workloads"]["cosyvoice3"]["flow"].pop("sha256"), "cosyvoice3.flow"),
         ]
         for name, mutate, needle in cases:
             with self.subTest(name):
@@ -128,6 +141,15 @@ class ManifestTest(unittest.TestCase):
                     data = f"{k}-{v['sidecar_stem']}".encode()
                     p.write_bytes(data)
                     v[k].update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+            moss = m["workloads"]["moss-transcribe"]["model"]
+            (root / moss["path"]).parent.mkdir(parents=True, exist_ok=True)
+            (root / moss["path"]).write_bytes(b"moss")
+            moss.update(sha256=hashlib.sha256(b"moss").hexdigest(), bytes=4)
+            for key in ("flow", "hift", "llm"):
+                e = m["workloads"]["cosyvoice3"][key]
+                (root / e["path"]).parent.mkdir(parents=True, exist_ok=True)
+                (root / e["path"]).write_bytes(key.encode())
+                e.update(sha256=hashlib.sha256(key.encode()).hexdigest(), bytes=len(key))
             self.assertEqual(blt.validate(m, models=root, check_models=True), [])
             # Not checked unless asked.
             self.assertEqual(blt.validate(m, models=root / "missing"), [])
