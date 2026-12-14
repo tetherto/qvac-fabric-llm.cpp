@@ -25507,6 +25507,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split, false, false, t));
         }
     }
+    // all pairs of 8 tokens on 8 shared experts: the weights from cache, the decode's ALU cost (tiles)
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(8, 8, false, 512, 8, 2048, mmid_repack_variant::plain, false, false, t));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(8, 8, false, 2048, 8, 512, mmid_repack_variant::plain, false, false, t));
+    }
     // Qwen4-35B-A3B hyper-connection mixer: down (+ inject) [8192 -> 260] and up [256 -> 8192] at 1 to 16 tokens
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (int n : {1, 4, 8, 16}) {

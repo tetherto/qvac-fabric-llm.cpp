@@ -71,6 +71,8 @@ bool ggml_metal_tensor_is_r32(const struct ggml_tensor * t);
 bool ggml_metal_mul_mv_id_q8_0_rows   (const struct ggml_tensor * op);
 int  ggml_metal_mul_mv_id_kq_rg      (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
+// the sorted pass of a few tokens on the SIMD units (kernel_mul_mm_id_vsrt): k-quant expert tiles below the sorted minimum
+bool ggml_metal_op_mul_mat_id_use_vsrt(const struct ggml_tensor * op);
 int  ggml_metal_mul_mv_mma_id_rt      (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 

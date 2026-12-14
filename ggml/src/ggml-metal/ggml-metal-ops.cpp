@@ -6625,6 +6625,12 @@ static ggml_metal_mmid_srt_cfg ggml_metal_op_mmid_srt_cfg(const ggml_tensor * op
     res.r   = gate_up ? (r_gu > 0 ? r_gu : ggml_metal_tensor_is_r32(op->src[0]) ? 2 : 1) : r_dn;
     res.nsg = gate_up ? nsg_gu : nsg_dn;
 
+    // the few-token SIMD pass takes one row tile a threadgroup and picks its simdgroups
+    if (ggml_metal_op_mul_mat_id_use_vsrt(op)) {
+        res.r   = 1;
+        res.nsg = 0;
+    }
+
     const int64_t tiles = op->src[0]->ne[1]/32;
     if (res.r < 1 || op->src[0]->ne[1] % 32 != 0 || tiles % res.r != 0) {
         res.r = 1;

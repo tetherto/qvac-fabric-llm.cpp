@@ -1624,9 +1624,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(gg
     // row tiles: llama-bench 16/32/64-token steps -0.7/-0.7/-1.5%); GGML_METAL_MMID_PF=0 turns it off
     const int pf = !sorted ? 0 : pf_env >= 0 ? (pf_env & 2) : r32 ? 2 : 0;
 
+    // a few tokens of k-quant tiles: kernel_mul_mm_id_vsrt (the same interface, one row tile a threadgroup)
+    const bool vsrt = sorted && ggml_metal_op_mul_mat_id_use_vsrt(op);
+    GGML_ASSERT(!vsrt || r == 1);
+
     char base[256];
-    snprintf(base, 256, "kernel_mul_mm_id_%s%s_%s%s_%s", sorted ? "srt" : "grp", glu ? "_glu" : "", ggml_type_name(op->src[0]->type),
-            r32 ? "_r32" : "", ggml_type_name(op->src[1]->type));
+    // GGML_METAL_MMID_VSRT_V: the pass variant of kernel_mul_mm_id_vsrt (mc2, mc3, mc21)
+    // q4_K/q5_K default to mv (kernel_mul_mm_id_vmv; col: kernel_mul_mm_id_vcol, one row a lane), the others to mc2
+    static const char * vv_env = getenv("GGML_METAL_MMID_VSRT_V");
+    const bool vcol_type = op->src[0]->type == GGML_TYPE_Q4_K || op->src[0]->type == GGML_TYPE_Q5_K;
+    const char * vv = vv_env ? vv_env : vcol_type ? "mv" : "mc2";
+    const bool vcol = vsrt && vcol_type && strcmp(vv, "col") == 0;
+    snprintf(base, 256, "kernel_mul_mm_id_%s%s_%s%s_%s%s%s", vsrt ? "vsrt" : sorted ? "srt" : "grp", glu ? "_glu" : "", ggml_type_name(op->src[0]->type),
+            r32 ? "_r32" : "", ggml_type_name(op->src[1]->type), vsrt ? "_" : "", vsrt ? vv : "");
     snprintf(name, 256, "%s_r%d_pf%d_h%d", base, r, pf, h);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -1641,6 +1651,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(gg
 
     int nsg = op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] >= GGML_METAL_MM_ID_GRP_LONG_K ?
         GGML_METAL_MM_ID_GRP_NSG_LONG_K : GGML_METAL_MM_ID_GRP_NSG;
+    if (vcol) {
+        // GGML_METAL_MMID_VCOL_P (2048-input experts) / _P_SHORT (512): the K parts, times 2 with glu (gate, up)
+        static const int vp  = getenv("GGML_METAL_MMID_VCOL_P")       ? atoi(getenv("GGML_METAL_MMID_VCOL_P"))       : 2;
+        static const int vps = getenv("GGML_METAL_MMID_VCOL_P_SHORT") ? atoi(getenv("GGML_METAL_MMID_VCOL_P_SHORT")) : 1;
+        nsg = (op->src[0]->ne[0] >= 2048 ? vp : vps)*(glu ? 2 : 1);
+    } else if (vsrt) {
+        // GGML_METAL_MMID_VSRT_NSG (2048-input experts) / _NSG_SHORT (512): the K split
+        static const int vn  = getenv("GGML_METAL_MMID_VSRT_NSG")       ? atoi(getenv("GGML_METAL_MMID_VSRT_NSG"))       : 8;
+        static const int vns = getenv("GGML_METAL_MMID_VSRT_NSG_SHORT") ? atoi(getenv("GGML_METAL_MMID_VSRT_NSG_SHORT")) : 4;
+        nsg = op->src[0]->ne[0] >= 2048 ? vn : vns;
+    }
     if (nsg_force > 0) {
         nsg = nsg_force;
     }
@@ -1657,6 +1678,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(gg
     res.nr0  = 32;
     res.nr1  = 16;
     res.smem = std::max((size_t) 256*2*sizeof(uint16_t), (size_t) (glu ? 2 : 1)*(nsg - 1)*32*16*sizeof(float));
+    if (vcol) {
+        // the parts of every simdgroup: [nsg][16 entries][32 rows]
+        res.smem = (size_t) nsg*16*32*sizeof(float);
+    } else if (vsrt) {
+        // kernel_mul_mm_id_vsrt keeps the table beside the parts
+        res.smem = 256*2*sizeof(uint16_t) + (size_t) (glu ? 2 : 1)*(nsg - 1)*32*16*sizeof(float);
+    }
 
     return res;
 }
