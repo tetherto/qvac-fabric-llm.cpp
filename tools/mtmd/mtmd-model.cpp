@@ -784,6 +784,18 @@ struct mtmd_model_loader {
                             get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         }
                         hparams.warmup_image_size = hparams.image_size; // warmup at actual tile size to match inference graph shape
+                        // Without tiles, Qwen3VL encodes the whole image at up to image_max_pixels, so
+                        // the tile size undersizes the warmup, and the memory mtmd_get_memory_usage
+                        // reports from it. A caller that bounds the image gets the warmup at that bound,
+                        // the largest square that fits it; the model's own bound is kept out of the
+                        // warmup, which would otherwise run at 4096 tokens.
+                        if (model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
+                                hparams.image_tile_mode == MTMD_IMAGE_TILE_MODE_DISABLED &&
+                                hparams.custom_image_max_tokens > 0) {
+                            const int align = hparams.patch_size * hparams.n_merge;
+                            const int side  = static_cast<int>(std::sqrt(static_cast<double>(hparams.image_max_pixels)));
+                            hparams.warmup_image_size = std::max(align, side / align * align);
+                        }
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
@@ -1472,6 +1484,9 @@ struct mtmd_model_loader {
                 }
                 if (hparams.preproc_max_tiles > 0) {
                     LOG_INF("%s: preproc_tiles:      %d - %d\n", __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles);
+                }
+                if (hparams.warmup_image_size > 0) {
+                    LOG_INF("%s: warmup_image_size:  %d\n", __func__, hparams.warmup_image_size);
                 }
             } else if (is_audio) {
                 LOG_INF("\n--- audio hparams ---\n");
