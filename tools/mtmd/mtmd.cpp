@@ -9,6 +9,7 @@
 
 #include "llama.h"
 #include "../src/llama-ext.h"
+#include "../../ggml/src/qvac-vm-trace.h"
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1522,6 +1523,10 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
     try {
+        if (qvac_vm_trace_enabled()) {
+            qvac_vm_trace([](const char * line) { LOG_ERR("%s\n", line); },
+                          "projector_load_begin", text_model, 0, 0);
+        }
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
@@ -4338,6 +4343,10 @@ static void stub_log_callback(enum ggml_log_level, const char *, void *) {
 
 mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                                         struct mtmd_context_params ctx_params) {
+    if (qvac_vm_trace_enabled()) {
+        qvac_vm_trace([](const char * line) { LOG_ERR("%s\n", line); },
+                      "projector_probe_begin", nullptr, 0, 0);
+    }
     mtmd::context_ptr ctx;
     auto saved_log_callback = g_logger_state.log_callback;
     auto saved_log_user_data = g_logger_state.log_callback_user_data;
