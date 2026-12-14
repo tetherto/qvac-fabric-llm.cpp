@@ -1386,6 +1386,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                                 }
 
                                 dev->props.has_tensor_mmid = ok;
+                                ggml_metal_op_moe_sp_set_supported(ok);
                                 if (!ok) {
                                     GGML_LOG_INFO("%s: matmul2d cooperative tensor layout differs from the expected one - the tensor MUL_MAT_ID kernel is disabled\n", __func__);
                                 }

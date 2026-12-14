@@ -73,6 +73,7 @@ int  ggml_metal_mul_mv_id_kq_rg      (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_id_use_srt (const struct ggml_tensor * op);
 // kernel_moe_sp: a few-token gate/up MUL_MAT_ID that it takes, a fused gate/up/GLU/down group, and its sorted GLU rows
 // after the half copy of the input (bytes, 0 = none)
+void   ggml_metal_op_moe_sp_set_supported(bool ok);
 bool   ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate);
 bool   ggml_metal_op_moe_sp_ok     (const struct ggml_tensor * glu, const struct ggml_tensor * down);
 size_t ggml_metal_op_moe_sp_extra  (const struct ggml_tensor * gate);
