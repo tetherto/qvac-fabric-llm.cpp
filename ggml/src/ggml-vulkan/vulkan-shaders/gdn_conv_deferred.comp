@@ -36,11 +36,20 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint c  = ih * HEAD_DIM + tid;
 
-    const uint pending = uint(clamp(data_idx[3 * is], 0, int(K)));
-    const uint h_in    = uint(data_idx[3 * is + 1]) * s_hist;
-    const uint h_out   = uint(data_idx[3 * is + 2]) * s_hist;
+    // A zero width selects per-sequence offsets and lengths in rec_idx.
+    const bool packed_rows = n_tokens == 0;
+    const uint idx = (packed_rows ? 5u : 3u) * is;
+    const uint batch = packed_rows ? 0u : is;
+    const uint off = packed_rows ? uint(data_idx[idx + 3]) : 0u;
+    const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
+    if (t >= count) {
+        return;
+    }
+    const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
+    const uint h_in    = uint(data_idx[idx + 1]) * s_hist;
+    const uint h_out   = uint(data_idx[idx + 2]) * s_hist;
 
-    const uint xs = x_off + is * sx2 + c;
+    const uint xs = x_off + batch * sx2 + off * sx1 + c;
 
     // conv input column i: the window for i < 3, then the new inputs
     float ci[4];
@@ -69,10 +78,10 @@ void main() {
         y *= 1.0 / sqrt(sh[0] + eps);
     }
 
-    data_dst[t * s1 + is * s2 + c] = y;
+    data_dst[(off + t) * s1 + batch * s2 + c] = y;
 
-    // keep the last R + 3 conv input columns, i.e. column i - (n_tokens - R) for i >= n_tokens - R
-    const uint i0 = n_tokens - min(n_tokens, K);
+    // keep the last R + 3 conv input columns, i.e. column i - (count - R) for i >= count - R
+    const uint i0 = count - min(count, K);
     if (t + 3 >= i0) {
         data_hist[h_out + (t + 3 - i0) * C + c] = ci[3];
     }

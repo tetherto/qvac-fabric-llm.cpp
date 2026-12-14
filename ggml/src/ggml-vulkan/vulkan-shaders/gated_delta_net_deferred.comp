@@ -63,9 +63,15 @@ void main() {
         s_shard[r] = FLOAT_TYPE(data_state[s_base + r * LANES_PER_COLUMN + lane]);
     }
 
-    const uint pending = uint(clamp(data_idx[3 * seq_id], 0, int(K)));
-    const uint rin     = uint(data_idx[3 * seq_id + 1]) * s_rec;
-    const uint rout    = uint(data_idx[3 * seq_id + 2]) * s_rec;
+    // A zero width selects per-sequence offsets and lengths in rec_idx.
+    const bool packed_rows = n_tokens == 0;
+    const uint idx = (packed_rows ? 5u : 3u) * seq_id;
+    const uint xseq = packed_rows ? 0u : seq_id;
+    const uint xoff = packed_rows ? uint(data_idx[idx + 3]) : 0u;
+    const uint count = packed_rows ? uint(data_idx[idx + 4]) : n_tokens;
+    const uint pending = uint(clamp(data_idx[idx], 0, int(K)));
+    const uint rin     = uint(data_idx[idx + 1]) * s_rec;
+    const uint rout    = uint(data_idx[idx + 2]) * s_rec;
 
     FLOAT_TYPE k_reg[ROWS_PER_LANE];
     FLOAT_TYPE q_reg[ROWS_PER_LANE];
@@ -89,26 +95,26 @@ void main() {
         gdn_step(k_reg, g_exp, data_rec[rin + rec_v + (p * H + head_id) * S_V + col], data_rec[rin + rec_b + p * H + head_id]);
     }
 
-    const uint R      = min(n_tokens, K);
-    const uint t_base = n_tokens - R;
+    const uint R      = min(count, K);
+    const uint t_base = count - R;
 
     const uint base_base = base_off + (seq_id * H + head_id) * S_V * S_V + col * S_V;
-    uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
+    uint attn_off = ((xseq * n_tokens + xoff) * H + head_id) * S_V;
 
     const FLOAT_TYPE dt_h = gates != 0 ? data_dt[head_id] : FLOAT_TYPE(0.0);
     const FLOAT_TYPE a_h  = gates != 0 ? data_a[head_id]  : FLOAT_TYPE(0.0);
 
-    for (uint t = 0; t < n_tokens; t++) {
+    for (uint t = 0; t < count; t++) {
         if (t == t_base) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_base_out[base_base + r * LANES_PER_COLUMN + lane] = s_shard[r];
             }
         }
 
-        const uint qo = q_off + seq_id * sq3 + t * sq2 + hk * sq1;
-        const uint ko = k_off + seq_id * sq3 + t * sq2 + hk * sq1;
-        const uint vo = v_off + seq_id * sv3 + t * sv2 + head_id * sv1;
-        const uint go = g_off + seq_id * sg3 + t * sg2 + head_id * sg1;
+        const uint qo = q_off + xseq * sq3 + (t + xoff) * sq2 + hk * sq1;
+        const uint ko = k_off + xseq * sq3 + (t + xoff) * sq2 + hk * sq1;
+        const uint vo = v_off + xseq * sv3 + (t + xoff) * sv2 + head_id * sv1;
+        const uint go = g_off + xseq * sg3 + (t + xoff) * sg2 + head_id * sg1;
 
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             const uint i = r * LANES_PER_COLUMN + lane;
@@ -119,7 +125,7 @@ void main() {
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[vo + col]);
 
         // raw gates (gates != 0): g = softplus(g + dt) * a, beta = sigmoid(beta)
-        FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[b_off + seq_id * sb3 + t * sb2 + head_id * sb1]);
+        FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[b_off + xseq * sb3 + (t + xoff) * sb2 + head_id * sb1]);
         FLOAT_TYPE g_val    = FLOAT_TYPE(data_g[go]);
         if (gates != 0) {
             const FLOAT_TYPE x = g_val + dt_h;

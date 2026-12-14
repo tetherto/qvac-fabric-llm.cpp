@@ -18456,7 +18456,8 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
     const uint32_t S_v      = (uint32_t) v->ne[0];
     const uint32_t H        = (uint32_t) v->ne[1];
     const uint32_t n_tokens = (uint32_t) v->ne[2];
-    const uint32_t n_seqs   = (uint32_t) v->ne[3];
+    const uint32_t n_seqs   = (uint32_t) state->ne[3];
+    const bool packed       = ggml_get_op_params_i32(dst, 2) != 0;
     const uint32_t H_k      = (uint32_t) k->ne[1];
     const uint32_t G        = (uint32_t) g->ne[0];
     const uint32_t K        = (uint32_t) ggml_get_op_params_i32(dst, 0);
@@ -18484,7 +18485,7 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
     // the new base goes to the dst tail, or straight to the cache view of a fused cache CPY
     const ggml_tensor * cache = ctx->fused_gdn_cache;
     const vk_subbuffer base_out_buf = cache != nullptr ? ggml_vk_tensor_subbuffer(ctx, cache, true) : dst_buf;
-    const uint32_t base_off = cache != nullptr ? off(cache) : S_v * H * n_tokens * n_seqs;
+    const uint32_t base_off = cache != nullptr ? off(cache) : S_v * H * n_tokens * v->ne[3];
     if (cache != nullptr) {
         ctx->gdn_cache_fusion_count.fetch_add(1, std::memory_order_relaxed);
     }
@@ -18494,7 +18495,7 @@ static void ggml_vk_gated_delta_net_deferred(ggml_backend_vk_context * ctx, vk_c
     const uint32_t rec_b = rec_g + K * G * H;
 
     const vk_op_gated_delta_net_deferred_push_constants pc = {
-        H, H_k, n_tokens, K,
+        H, H_k, packed ? 0 : n_tokens, K,
         fs(q->nb[1]), fs(q->nb[2]), fs(q->nb[3]),
         fs(v->nb[1]), fs(v->nb[2]), fs(v->nb[3]),
         fs(g->nb[1]), fs(g->nb[2]), fs(g->nb[3]),
@@ -18520,7 +18521,8 @@ static void ggml_vk_gdn_conv_deferred(ggml_backend_vk_context * ctx, vk_context&
 
     const uint32_t C        = (uint32_t) x->ne[0];
     const uint32_t n_tokens = (uint32_t) x->ne[1];
-    const uint32_t n_seqs   = (uint32_t) x->ne[2];
+    const uint32_t n_seqs   = (uint32_t) ggml_nrows(dst->src[3]);
+    const bool packed       = ggml_get_op_params_i32(dst, 4) != 0;
 
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, x, dst->src[1], hist, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
@@ -18530,7 +18532,7 @@ static void ggml_vk_gdn_conv_deferred(ggml_backend_vk_context * ctx, vk_context&
     const auto fs = [](size_t nb) { return (uint32_t) (nb / sizeof(float)); };
 
     const vk_op_gdn_conv_deferred_push_constants pc = {
-        C, n_tokens, (uint32_t) ggml_get_op_params_i32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 1),
+        C, packed ? 0 : n_tokens, (uint32_t) ggml_get_op_params_i32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 1),
         ggml_get_op_params_f32(dst, 3),
         fs(x->nb[1]), fs(x->nb[2]),
         fs(dst->nb[1]), fs(dst->nb[2]),
@@ -24327,7 +24329,8 @@ static bool ggml_vk_is_gdn_state_tail(const ggml_tensor * gdn, const ggml_tensor
 static bool ggml_vk_is_gdn_cache_view(const ggml_tensor * gdn, const ggml_tensor * view) {
     const ggml_tensor * v = gdn->src[2];
     const int64_t D = v->ne[0] * v->ne[0] * v->ne[1];
-    const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, v->ne[3], ggml_vk_gdn_cache_slot_count(gdn), 1 };
+    const int64_t n_seqs = gdn->op == GGML_OP_GATED_DELTA_NET_DEFERRED ? gdn->src[5]->ne[3] : v->ne[3];
+    const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, ggml_vk_gdn_cache_slot_count(gdn), 1 };
     return view->op == GGML_OP_VIEW && view->type == GGML_TYPE_F32 &&
            std::equal(expected_ne.begin(), expected_ne.end(), view->ne) &&
            view->nb[0] == ggml_type_size(GGML_TYPE_F32) && view->nb[1] == ggml_row_size(GGML_TYPE_F32, D);
@@ -31781,15 +31784,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 // q and k share strides in the shader; offsets must be whole floats
-                // no tree layout of rec_idx (tree verify) yet
+                // no tree layout of rec_idx (tree verify) yet: {pending, read_row, write_row}, then {tok_off, n_tok} if ragged
                 return ggml_are_same_stride(op->src[0], op->src[1]) && op->src[0]->nb[0] == sizeof(float) &&
                     op->src[5]->nb[0] == sizeof(float) && op->type == GGML_TYPE_F32 &&
-                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) && op->src[7]->ne[0] == 3;
+                    ggml_backend_dev_supports_inplace_src(dev, op->src[6]) &&
+                    op->src[7]->ne[0] == (ggml_get_op_params_i32(op, 2) != 0 ? 5 : 3);
             }
         case GGML_OP_GDN_CONV_DEFERRED:
             return ggml_get_op_params_i32(op, 2) == 128 && op->src[1]->ne[0] == 4 && op->src[0]->nb[0] == sizeof(float) &&
                 op->src[0]->ne[0] % 128 == 0 && ggml_backend_dev_supports_inplace_src(dev, op->src[2]) &&
-                op->src[3]->ne[0] == 3;
+                op->src[3]->ne[0] == (ggml_get_op_params_i32(op, 4) != 0 ? 5 : 3);
         case GGML_OP_GATED_DELTA_NET:
             {
                 const uint32_t S_v = op->src[2]->ne[0];
