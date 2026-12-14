@@ -1,0 +1,76 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+// Strix Halo wave32 fragments. Two waves split K for a 16-row vocabulary
+// tile. The activation fragment repeats its eight tokens to fill 16 rows.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Params { uint rows; } p;
+layout(binding = 0, std430) readonly buffer Scales { float scale[]; };
+layout(binding = 0, std430) readonly buffer Weights { uvec4 packed[]; };
+layout(binding = 1, std430) readonly buffer Codes { uvec4 x[]; };
+layout(binding = 1, std430) readonly buffer InputScales { float act_scale[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+
+#define A coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared vec4 partial[32];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = lane % 16;
+    const uint parity = lane / 16;
+    const uint wave = gl_SubgroupID;
+    const uint tile = gl_WorkGroupID.x;
+    vec4 acc = vec4(0.0);
+    for (uint group = wave; group < 16; group += 2) {
+        const uint base = (tile * 16 + group) * 144;
+        const float dw = scale[base + 128 + row];
+        vec4 dx;
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            dx[j] = act_scale[4096 + group * 8 + 2 * j + parity];
+        }
+        uvec4 codes[2];
+        codes[0] = packed[base / 4 + row];
+        codes[1] = packed[base / 4 + 16 + row];
+        C sum = C(0);
+        [[unroll]] for (uint k = 0; k < 8; ++k) {
+            // Offset binary bytes give signed {-3, -1, 1, 3} without
+            // borrowing between adjacent elements of a packed word.
+            uvec4 q = (codes[k / 4] >> (2 * (k % 4))) & 0x03030303u;
+            uvec4 weights = (q * 2u + 0x7d7d7d7du) ^ 0x80808080u;
+            uvec4 activations = x[(group * 8 + k) * 8 + row % 8];
+            A a;
+            B b;
+            [[unroll]] for (uint j = 0; j < 4; ++j) {
+                i8vec4 av = unpack8(int32_t(activations[j]));
+                i8vec4 bv = unpack8(int32_t(weights[j]));
+                [[unroll]] for (uint l = 0; l < 4; ++l) {
+                    a[j * 4 + l] = av[l];
+                    b[j * 4 + l] = bv[l];
+                }
+            }
+            sum = coopMatMulAdd(a, b, sum);
+        }
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            acc[j] += float(sum[j]) * dw * dx[j];
+        }
+    }
+    if (wave == 1) {
+        partial[lane] = acc;
+    }
+    barrier();
+    if (wave == 0) {
+        acc += partial[lane];
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            y[(2 * j + parity) * p.rows + tile * 16 + row] = acc[j];
+        }
+    }
+}

@@ -11868,6 +11868,54 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// The draft head ranks a shortlist using four levels per group. Exercise
+// that layout with representable values and independently randomized input
+// rows. A normal multiplication on the CPU is the reference.
+struct test_draft_shortlist : public test_case {
+    const bool prefix;
+    explicit test_draft_shortlist(bool prefix) : prefix(prefix) {}
+    std::string op_desc(ggml_tensor *) override { return "DRAFT_SHORTLIST"; }
+    std::string vars() override { return VARS_TO_STR1(prefix); }
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * weights) override {
+        ggml_tensor * head = ggml_new_tensor_2d(weights, GGML_TYPE_Q6_K, 2048, prefix ? 2064 : 2048);
+        ggml_set_name(head, "draft_head");
+        if (prefix) {
+            head = ggml_view_2d(ctx, head, 2048, 2048, head->nb[1], 0);
+        }
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 8);
+        ggml_tensor * scores = ggml_mul_mat(ctx, head, input);
+        ggml_mul_mat_set_hint(scores, GGML_HINT_DRAFT_SHORTLIST);
+        return scores;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * head = ggml_get_tensor(ctx, "draft_head");
+        if (!head) {
+            return;
+        }
+        std::mt19937 gen(0x6a09e667);
+        std::vector<float> data(ggml_nelements(head));
+        // Each pair of 128-element half-blocks has independent levels.
+        for (size_t i = 0; i < data.size(); i += 128) {
+            const float scale = float(1 + gen() % 4) / 16;
+            for (size_t j = 0; j < 128; ++j) {
+                data[i + j] = float(2 * int(gen() % 4) - 3) * scale;
+            }
+        }
+        std::vector<uint8_t> packed(ggml_nbytes(head));
+        ggml_quantize_chunk(head->type, data.data(), packed.data(), 0, head->ne[1], head->ne[0], nullptr);
+        ggml_backend_tensor_set(head, packed.data(), 0, packed.size());
+    }
+
+    // Quantization to the Q6_K source can move both inner and outer levels.
+    double max_nmse_err() override { return 2e-3; }
+};
+
 // quantizes random rows of k weights into data, each at a multiple of row_stride bytes
 static void init_quantized_rows(ggml_type type, int64_t k, int64_t n_rows, size_t row_stride, std::vector<uint8_t> & data,
                                 std::default_random_engine::result_type seed = std::random_device{}()) {
@@ -30178,6 +30226,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_draft_shortlist(false));
+    test_cases.emplace_back(new test_draft_shortlist(true));
+
     // Eight-token draft projections, with weights in a persistent buffer.
     for (int k : {2048, 6144, 10240}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, k,

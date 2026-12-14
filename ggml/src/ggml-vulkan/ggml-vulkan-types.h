@@ -1099,6 +1099,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vecq_max_cols];
     vk_pipeline pipeline_mmvq_wmma_wide[GGML_TYPE_COUNT][mul_mat_vecq_wmma_wide_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_draft_head_pack, pipeline_draft_head_act, pipeline_draft_head;
     vk_pipeline pipeline_mmvq_q4_k_pack, pipeline_mmvq_q4_k_tile;
     vk_pipeline pipeline_mmvq_id_q45_k[2];
     // One lookup per short K, keyed by the already selected (possibly fused) base pipeline.
@@ -1985,6 +1986,13 @@ struct ggml_backend_vk_context {
     // Per-context Q4_K copies use the same buffer write tracker.
     std::map<vk_bf16_weight_key, vk_q4_k_tiles> q4_k_tiles;
     size_t q4_k_bytes = 0;
+
+    struct {
+        vk_buffer buffer;
+        size_t offset = 0;
+        uint64_t epoch = 0;
+        uint32_t rows = 0;
+    } draft_head[2];
 
     struct buffer_range {
         vk_buffer buffer;
