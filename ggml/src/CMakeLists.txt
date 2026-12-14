@@ -550,7 +550,7 @@ if (GGML_CPU_ALL_VARIANTS)
         ggml_add_cpu_backend_variant(cannonlake         SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI)
         ggml_add_cpu_backend_variant(cascadelake        SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VNNI)
         ggml_add_cpu_backend_variant(icelake            SSE42 AVX F16C FMA AVX2 BMI2 AVX512 AVX512_VBMI AVX512_VNNI)
-        if (NOT MSVC)
+        if (NOT MSVC OR CMAKE_C_COMPILER_ID STREQUAL "Clang") # MSVC is also set for clang-cl, which supports BF16
             # MSVC 2022 doesn't support BF16 intrinsics without `/arch:AVX10.1` ?!
             # https://learn.microsoft.com/en-us/cpp/intrinsics/x64-amd64-intrinsics-list?view=msvc-170
             # https://learn.microsoft.com/en-us/cpp/build/reference/arch-x64?view=msvc-170
