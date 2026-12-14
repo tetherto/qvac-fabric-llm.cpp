@@ -297,6 +297,12 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 )
             endforeach()
             set(CMAKE_REQUIRED_FLAGS ${CMAKE_REQUIRED_FLAGS_SAVE})
+
+            # iOS compiles for A7 (no dotprod): only the repack kernels get it, and they run only where ggml_cpu_has_dotprod() finds it
+            if (APPLE AND NOT HAVE_DOTPROD)
+                set_source_files_properties(ggml-cpu/arch/arm/repack.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8-a+dotprod")
+                target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_CPU_RUNTIME_DOTPROD)
+            endif()
         endif()
     elseif (GGML_SYSTEM_ARCH STREQUAL "x86")
         message(STATUS "x86 detected")

@@ -214,6 +214,7 @@ typedef pthread_t ggml_thread_t;
 #include <unistd.h>
 #include <mach/mach.h>
 #include <TargetConditionals.h>
+#include <sys/sysctl.h>
 #endif
 
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -4153,6 +4154,10 @@ int ggml_cpu_has_neon(void) {
 int ggml_cpu_has_dotprod(void) {
 #if defined(__ARM_ARCH) && defined(__ARM_FEATURE_DOTPROD)
     return 1;
+#elif defined(GGML_CPU_RUNTIME_DOTPROD)
+    int    has_dotprod = 0;
+    size_t size        = sizeof(has_dotprod);
+    return sysctlbyname("hw.optional.arm.FEAT_DotProd", &has_dotprod, &size, NULL, 0) == 0 && has_dotprod;
 #else
     return 0;
 #endif
