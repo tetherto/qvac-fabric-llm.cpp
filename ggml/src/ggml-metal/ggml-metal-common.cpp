@@ -348,7 +348,6 @@ static bool ggml_metal_moe_sp_type(enum ggml_type t) {
 bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
     static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
     static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
-    static const int64_t mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
 
     if (!on || !ggml_metal_has_tensor_mmid() || gate->op != GGML_OP_MUL_MAT_ID) {
         return false;
@@ -360,7 +359,7 @@ bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
 
     const int64_t ne21 = ids->ne[1];
 
-    return ne21 >= mn && ne21 <= mx && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
+    return ne21 >= mn && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
         w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] <= 1024 &&
         src1->type == GGML_TYPE_F32 && src1->ne[0] == w->ne[0] && src1->ne[1] == 1 && src1->ne[2] == ne21 &&
         src1->nb[0] == sizeof(float) && src1->nb[2] % 16 == 0 && ids->nb[0] == sizeof(int32_t);
@@ -379,6 +378,13 @@ bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_t
     const ggml_tensor * wd = down->src[0];
 
     const int64_t nf = wg->ne[1];
+
+    // past GGML_METAL_MOE_SP_MAX tokens only for a q6_K down projection, which has no int8 tiles: its half kernels
+    // are slower (M5 Ultra, Qwen4-35B-A3B UD-Q4_K_M q5_K/q6_K layers at 2048 tokens 3.64 -> 2.78 ms)
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
+    if (gate->src[2]->ne[1] > mx && wd->type != GGML_TYPE_Q6_K) {
+        return false;
+    }
 
     return wu->type == wg->type && ggml_metal_tensor_is_r32(wu) && ggml_are_same_shape(wg, wu) && wg->nb[1] == wu->nb[1] &&
         wg->nb[2] == wu->nb[2] && up->src[1] == gate->src[1] && up->src[2] == gate->src[2] &&
@@ -400,7 +406,8 @@ size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
     // the GLU rows by sorted entry (one padding entry an expert), half, then the gate/up pass's partial sums of
     // GGML_METAL_MOE_SP_KPG_MAX (8) threadgroup K parts, f32
     const int64_t nsrt = ne20*ne21 + ne02;
-    return 32 + sizeof(uint16_t)*nf*(nsrt + 16) + sizeof(float)*8*nsrt*2*nf;
+    static const bool parts = getenv("GGML_METAL_MOE_SP_KPG") && atoi(getenv("GGML_METAL_MOE_SP_KPG")) > 1;
+    return 32 + sizeof(uint16_t)*nf*(nsrt + 16) + (parts ? sizeof(float)*8*nsrt*2*nf : 0);
 }
 
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
