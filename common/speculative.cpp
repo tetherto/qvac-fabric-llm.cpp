@@ -2107,7 +2107,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> n_block    (n_seq,  0);
 
         // a tree of the most likely draft tokens instead of the greedy chain for the sequences whose caller asks for one
-        // (result_parents: the server, with LLAMA_SPEC_TREE=1), of LLAMA_SPEC_TREE_N nodes (default: as many as the chain)
+        // (result_parents: the server picks them, see common_spec_tree_env), of LLAMA_SPEC_TREE_N nodes (default: as many
+        // as the chain)
         const int32_t spec_tree_n = common_spec_tree_env_get().n;
 
         // a causal draft computes each row of a block from the rows before it only (the attention and the convs look
@@ -3715,6 +3716,21 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
     }
 
     return n_max;
+}
+
+bool common_speculative_drafts_trees(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return false;
+    }
+
+    // the DFlash2 lattice is the only one that grows trees (common_speculative_lattice_tree)
+    for (const auto & impl : spec->impls) {
+        if (impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 int32_t common_speculative_n_max(const common_speculative * spec) {

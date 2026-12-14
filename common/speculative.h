@@ -37,6 +37,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// true if every drafter of spec can draft a tree for a caller that asks for one (result_parents): DFlash2
+bool common_speculative_drafts_trees(const common_speculative * spec);
+
 // draft-dflash, draft-dflash2 and draft-lilicorr draft n_max_dflash tokens unless n_max is explicit or the draft has a Markov
 // head (DSpark); call once the spec types and the draft model path are final
 void common_speculative_set_default_n_max(common_params_speculative & spec);
@@ -119,8 +122,9 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
-    // tree drafts (LLAMA_SPEC_TREE=1, DFlash2 greedy): set to receive the parent of each token of result, an index into
-    // result or -1 for the token after id_last. Tokens come by depth (positions pos0 + 1 + depth). Left empty for a chain
+    // tree drafts (DFlash2 greedy, unless LLAMA_SPEC_TREE=0): set to receive the parent of each token of result, an
+    // index into result or -1 for the token after id_last. Tokens come by depth (positions pos0 + 1 + depth). Left empty
+    // for a chain
     std::vector<int32_t> * result_parents = nullptr;
 
     // tree drafts: set to receive the estimate that the target accepts each token's path (see common_speculative_lattice_tree)
