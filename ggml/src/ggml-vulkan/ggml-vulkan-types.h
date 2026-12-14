@@ -1062,6 +1062,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_mat_q8_0_bk64_f32acc;
     vk_pipeline pipeline_ssm_in_conv, pipeline_ssm_in_conv_boundary;
     vk_pipeline pipeline_ssm_in_conv_l2, pipeline_ssm_in_conv_boundary_l2;
+    vk_pipeline pipeline_ssm_in_conv_pack, pipeline_ssm_in_conv_l2_packed;
     vk_pipeline pipeline_q8_0_wmma_pw;
     vk_pipeline pipeline_q8_0_wmma_pw_wide;
     vk_pipeline pipeline_q8_0_wmma_hc_pre;

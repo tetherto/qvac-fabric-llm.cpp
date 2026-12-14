@@ -10,9 +10,14 @@
 #include "ssm_in_conv.glsl"
 
 layout(local_size_x = 256) in;
+#ifdef PACKED_F16
+struct WeightTile { uvec4 plane[8]; };
+layout(std430, binding = 0) readonly buffer Weights { uvec4 planes[]; };
+#else
 // Two consecutive 34-byte Q8_0 blocks occupy exactly 17 aligned dwords.
-struct Q8Pair { uint word[17]; };
-layout(std430, binding = 0) readonly buffer Weights { Q8Pair weights[]; };
+struct WeightTile { uint word[17]; };
+layout(std430, binding = 0) readonly buffer Weights { WeightTile weights[]; };
+#endif
 layout(binding = 1) readonly buffer Activations { uvec4 x8[]; };
 layout(binding = 2) readonly buffer Filter { mat4 filter4[]; };
 layout(binding = 3) writeonly buffer Raw { vec4 raw[]; };
@@ -30,6 +35,20 @@ const uint OUT_STRIDE = (ROWS + 4) / 4;  // uvec4 per token, including bank padd
 shared uvec4 slab[WAVES * TILE_T * OUT_STRIDE];
 ACC acc[NF][2];
 
+WeightTile load_tile(uint row, uint step, uint steps) {
+#ifdef PACKED_F16
+    const uint tile = (row / 32) * steps + step;
+    WeightTile a;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        a.plane[i] = planes[(tile * 8 + i) * 32 + row % 32];
+    }
+    return a;
+#else
+    return weights[row * steps + step];
+#endif
+}
+
+#ifndef PACKED_F16
 // With the sign bit flipped, inserting a byte into the low mantissa of 1024h
 // gives 1024 + (q + 128) exactly; subtracting 1152h recovers the signed code.
 uvec2 decode4(uint codes, float16_t d) {
@@ -40,17 +59,25 @@ uvec2 decode4(uint codes, float16_t d) {
     const f16vec4 h = fma(q, f16vec4(d), f16vec4(0));
     return uvec2(packFloat2x16(h.xy), packFloat2x16(h.zw));
 }
+#endif
 
 // GFX11 wave32: fragment element k is K index k. Lane % 16 names a
 // weight row in A (a token column in B); the two half waves must agree.
 // Each lane fetches one distinct row. XOR 16 exchanges its rounded values
 // with the owner of the same row in the wave's other M16 fragment.
-void weight_fragments(Q8Pair pair, uint kf, out W_FRAG w[2]) {
+void weight_fragments(WeightTile pair, uint kf, out W_FRAG w[2]) {
+#ifndef PACKED_F16
     const float16_t d = kf < 2 ? unpackFloat2x16(pair.word[0]).x : unpackFloat2x16(pair.word[8]).y;
+#endif
     [[unroll]] for (uint i = 0; i < 4; ++i) {
+#ifdef PACKED_F16
+        const uvec4 v8 = pair.plane[2 * kf + i / 2];
+        const uvec2 own = i % 2 == 0 ? v8.xy : v8.zw;
+#else
         const uint j = (kf % 2) * 4 + i;
         const uint codes = kf < 2 ? ((pair.word[j] >> 16) | (pair.word[j + 1] << 16)) : pair.word[9 + j];
         const uvec2 own = decode4(codes, d);
+#endif
         const uvec2 peer = subgroupShuffleXor(own, F);
         [[unroll]] for (uint r = 0; r < 2; ++r) {
             const uvec2 v = gl_SubgroupInvocationID / F == r ? own : peer;
@@ -88,19 +115,19 @@ void fetch_x(uint offset, bool live, out uvec4 chunks[4]) {
 
 void project(bool full, uint m0, uint n0) {
     const uint tid = gl_SubgroupID * 32 + gl_SubgroupInvocationID;
-    const uint stages = p.K / BK, w_base = (m0 + tid) * stages;
+    const uint stages = p.K / BK;
     const uint t = tid / 2, kb = tid % 2;
     const uint x_base = (n0 + t) * (p.K / 8) + kb * 4;
     const bool live = full || n0 + t < p.N;
-    Q8Pair next_w = weights[w_base];
+    WeightTile next_w = load_tile(m0 + tid, 0, stages);
     uvec4 next_x[4];
     fetch_x(x_base, live, next_x);
     for (uint s = 0; s < stages; ++s) {
         [[unroll]] for (uint i = 0; i < 4; ++i) { slab[x_slot(kb, t, i)] = next_x[i]; }
-        const Q8Pair cur_w = next_w;
+        const WeightTile cur_w = next_w;
         barrier();
         if (s + 1 < stages) {
-            next_w = weights[w_base + s + 1];
+            next_w = load_tile(m0 + tid, s + 1, stages);
             fetch_x(x_base + (s + 1) * (BK / 8), live, next_x);
         }
         // One ascending K16 WMMA chain per output, no block scaling or split-K.

@@ -12299,7 +12299,8 @@ struct test_ssm_in_conv : public test_case {
 };
 
 struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
-    static constexpr int64_t dim = 128, heads = 2, width = dim * heads;
+    static constexpr int64_t dim = 128;
+    const int64_t heads, v_heads, width;
     test_ssm_in_conv conv;
     const bool extra_q_reader;
     ggml_tensor * q, * k, * v, * g, * beta, * state, * gdn, * z, * reader;
@@ -12308,14 +12309,15 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
     uint32_t reference_width = 0;
     bool have_procs = false;
 
-    test_ssm_in_conv_l2(int64_t n, bool extra_q_reader = false) :
+    test_ssm_in_conv_l2(int64_t n, bool extra_q_reader = false, int64_t heads = 2, int64_t v_heads = 2, int64_t k = 64) :
         test_vk_glue_fusion("GGML_VK_FUSE_GDN_L2", "ggml_backend_vk_gdn_l2_count", 0),
-        conv(n, 4 * width, 3 * width, 64), extra_q_reader(extra_q_reader) {}
+        heads(heads), v_heads(v_heads), width(dim * heads),
+        conv(n, 2 * width + 2 * dim * v_heads, 2 * width + dim * v_heads, k), extra_q_reader(extra_q_reader) {}
 
     std::string op_desc(ggml_tensor *) override { return "SSM_IN_CONV_L2"; }
     std::string vars() override {
         const int64_t n = conv.n;
-        return VARS_TO_STR2(n, extra_q_reader);
+        return VARS_TO_STR4(n, extra_q_reader, heads, v_heads);
     }
     bool use_host_reference() override { return false; } // run the whole graph on the CPU too
     double max_nmse_err() override { return conv.max_nmse_err(); }
@@ -12326,7 +12328,7 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
         z = conv.build_graph(ctx);
         const size_t row = conv.silu->nb[1];
         auto slice = [&](int i) {
-            return ggml_view_4d(ctx, conv.silu, dim, heads, conv.n, 1, dim * sizeof(float),
+            return ggml_view_4d(ctx, conv.silu, dim, i == 2 ? v_heads : heads, conv.n, 1, dim * sizeof(float),
                                 row, row * conv.n, i * width * sizeof(float));
         };
         auto norm = [&](int i) {
@@ -12335,9 +12337,9 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
         q = norm(0);
         k = norm(1);
         v = slice(2);
-        g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, heads, conv.n);
+        g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, v_heads, conv.n);
         beta = ggml_dup_tensor(ctx, g);
-        state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, dim, heads);
+        state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, dim, v_heads);
         gdn = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, 1);
         ggml_set_name(q, "normalized_q");
         ggml_set_name(k, "normalized_k");
@@ -12367,7 +12369,7 @@ struct test_ssm_in_conv_l2 : test_vk_glue_fusion {
     std::vector<uint8_t> snapshot(ggml_tensor * t) override {
         if (t != v) { return test_vk_glue_fusion::snapshot(t); }
         // The holes in V are raw Q/K on the baseline but need not be materialized by the fused shader.
-        constexpr size_t row = width * sizeof(float);
+        const size_t row = dim * v_heads * sizeof(float);
         std::vector<uint8_t> data(conv.n * row);
         ggml_backend_tensor_get_2d(v, data.data(), 0, row, conv.n, v->nb[2], row);
         return data;
@@ -32710,6 +32712,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ssm_in_conv_l2(n));
     }
     test_cases.emplace_back(new test_ssm_in_conv_l2(257, true));
+    // Qwen4-35B-A3B packed projection, including a partial final tile. Only
+    // request the full-size reference graph in dedicated Vulkan runs.
+    const char * require_ssm = getenv("GGML_TEST_VK_REQUIRE_SSM_IN_CONV");
+    if (require_ssm && atoi(require_ssm)) {
+        test_cases.emplace_back(new test_ssm_in_conv_l2(3073, false, 16, 32, 2048));
+    }
 
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {3, 1, 7}));
     test_cases.emplace_back(new test_ssm_conv_ragged(256, 4, {1, 1, 1, 2}, false));

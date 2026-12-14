@@ -4816,6 +4816,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                         sizeof(vk_ssm_in_conv_push_constants), {4 * ssm_threads, 32, 1}, {}, 1);
                 if (device->subgroup_arithmetic && (device->subgroup_size == 32 || device->subgroup_size == 64) &&
                     std::min(limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers) >= 8) {
+                    const char * pack = getenv("GGML_VK_SSM_IN_CONV_PACK");
+                    if (ggml_vk_is_gfx1151(device) && (!pack || atoi(pack) != 0)) {
+                        ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_pack, "ssm_in_conv_pack",
+                                                ssm_in_conv_pack_len, ssm_in_conv_pack_data, "main", 2,
+                                                sizeof(vk_ssm_in_conv_push_constants), {128, 1, 1}, {}, 1);
+                        ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_l2_packed, "ssm_in_conv_l2_packed",
+                                                ssm_in_conv_l2_packed_cm1_len, ssm_in_conv_l2_packed_cm1_data, "main", 8,
+                                                sizeof(vk_ssm_in_conv_l2_push_constants), {128, 256, 1}, {}, 1, false, true, wmma_subgroup_size);
+                    }
                     ggml_vk_create_pipeline(device, device->pipeline_ssm_in_conv_l2, "ssm_in_conv_l2", ssm_in_conv_l2_cm1_len,
                                             ssm_in_conv_l2_cm1_data, "main", 8, sizeof(vk_ssm_in_conv_l2_push_constants),
                                             {128, 256, 1}, {}, 1, false, true, wmma_subgroup_size);
@@ -13036,13 +13045,28 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
     const vk_ssm_in_conv_push_constants pc {
         uint32_t(mm->ne[0]), uint32_t(mm->ne[1]), uint32_t(x->ne[0]), uint32_t(w->ne[1]), ctx->ssm_in_conv_tail_from
     };
+    // On Strix Halo the Qwen4 input projection can reuse a 48 MiB staging
+    // buffer across all recurrent layers. Short prompts have too few column
+    // tiles to pay for a separate pass over the weights.
+    const bool stage = l2 && ctx->device->pipeline_ssm_in_conv_l2_packed && pc.k == 2048 && pc.m == 12288 && pc.n >= 3072;
+    const size_t weight_bytes = stage ? size_t(pc.k) * pc.m * sizeof(ggml_fp16_t) : 0;
     const size_t bytes = ggml_nelements(x) * sizeof(ggml_fp16_t);
-    if (ctx->prealloc_size_y < bytes) {
-        ctx->prealloc_size_y = bytes;
+    if (ctx->prealloc_size_y < bytes || ctx->prealloc_size_x < weight_bytes) {
+        ctx->prealloc_size_y = std::max(ctx->prealloc_size_y, bytes);
+        ctx->prealloc_size_x = std::max(ctx->prealloc_size_x, weight_bytes);
         ggml_vk_preallocate_buffers(ctx, subctx);
     }
-    if (ctx->prealloc_y_need_sync) {
+    if (ctx->prealloc_y_need_sync || (stage && ctx->prealloc_x_need_sync)) {
         ggml_vk_sync_buffers(ctx, subctx);
+    }
+    vk_subbuffer weights = ggml_vk_tensor_subbuffer(ctx, mm->src[0]);
+    if (stage) {
+        vk_pipeline & pre = ctx->device->pipeline_ssm_in_conv_pack;
+        const vk_subbuffer tiles {ctx->prealloc_x, 0, weight_bytes};
+        ggml_pipeline_request_descriptor_sets(ctx, pre, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pre, {weights, tiles}, pc, {pc.m * (pc.k / 64), 1, 1});
+        weights = tiles;
+        // The activation conversion below ends with a barrier over both buffers.
     }
     const vk_subbuffer half {ctx->prealloc_y, 0, bytes};
     vk_pipeline & pack = ctx->device->pipeline_contig_cpy_f32_f16;
@@ -13052,10 +13076,10 @@ static void ggml_vk_ssm_in_conv(ggml_backend_vk_context * ctx, vk_context & subc
 
     const vk_subbuffer raw = ggml_vk_tensor_subbuffer(ctx, mm), taps = ggml_vk_tensor_subbuffer(ctx, w);
     const vk_subbuffer silu = ggml_vk_tensor_subbuffer(ctx, out);
-    vk_pipeline & gemm = l2 ? ctx->device->pipeline_ssm_in_conv_l2 : ctx->device->pipeline_ssm_in_conv;
+    vk_pipeline & gemm = stage ? ctx->device->pipeline_ssm_in_conv_l2_packed :
+                         l2    ? ctx->device->pipeline_ssm_in_conv_l2 : ctx->device->pipeline_ssm_in_conv;
     vk_pipeline & edge = l2 ? ctx->device->pipeline_ssm_in_conv_boundary_l2 : ctx->device->pipeline_ssm_in_conv_boundary;
-    vk::DescriptorBufferInfo main_buf[8] = {ggml_vk_tensor_subbuffer(ctx, mm->src[0]), half, taps, raw, silu,
-                                             ggml_vk_tensor_subbuffer(ctx, cc)};
+    vk::DescriptorBufferInfo main_buf[8] = {weights, half, taps, raw, silu, ggml_vk_tensor_subbuffer(ctx, cc)};
     vk::DescriptorBufferInfo edge_buf[6] = {raw, taps, ggml_vk_tensor_subbuffer(ctx, cc->src[0]), silu};
     const auto dispatch = [&](const auto & push) {
         ggml_pipeline_request_descriptor_sets(ctx, gemm, 1);
