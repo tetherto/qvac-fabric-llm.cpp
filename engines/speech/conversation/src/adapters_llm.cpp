@@ -145,7 +145,7 @@ std::vector<llama_token> tokenize_tool_prompt(const llama_vocab * vocab, const c
 
 common_chat_templates_inputs tool_chat_inputs(const std::vector<Message> & messages,
         const std::vector<common_chat_msg> & history, const std::vector<common_chat_tool> & definitions,
-        std::string_view recovery) {
+        std::string_view recovery, bool reasoning) {
     common_chat_templates_inputs inputs;
     for (const auto & message : messages) {
         if (message.role != "system" && message.role != "user" && message.role != "assistant") {
@@ -162,13 +162,15 @@ common_chat_templates_inputs tool_chat_inputs(const std::vector<Message> & messa
             system.role = "system";
             inputs.messages.insert(inputs.messages.begin(), std::move(system));
         }
-        inputs.messages.front().content += "\n" + std::string(recovery) +
-            " Reply to the user without calling tools. Use any earlier tool results and continue any reply already started.";
+        inputs.messages.front().content += "\n" + std::string(recovery);
+        if (definitions.empty()) {
+            inputs.messages.front().content += " Reply to the user without calling tools. Use any earlier tool results and continue any reply already started.";
+        }
     }
     inputs.messages.insert(inputs.messages.end(), history.begin(), history.end());
     inputs.tools = definitions;
     inputs.tool_choice = definitions.empty() ? COMMON_CHAT_TOOL_CHOICE_NONE : COMMON_CHAT_TOOL_CHOICE_AUTO;
-    inputs.enable_thinking = false;
+    inputs.enable_thinking = reasoning;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     return inputs;
 }
@@ -176,13 +178,13 @@ common_chat_templates_inputs tool_chat_inputs(const std::vector<Message> & messa
 ToolPrompt fit_tool_prompt(const llama_vocab * vocab, const common_chat_templates * templates,
                           std::vector<Message> messages, const std::vector<common_chat_msg> & history,
                           const std::vector<common_chat_tool> & definitions, std::string_view recovery,
-                          std::size_t token_limit, Cancellation & cancellation) {
+                          std::size_t token_limit, Cancellation & cancellation, bool reasoning) {
     if (messages.empty()) throw std::invalid_argument("LLM requires a conversation");
     const auto system_prompt = detail::speech_system_prompt(messages);
     do {
         if (cancellation.cancelled()) return {};
         detail::refresh_speech_outcome_context(messages, system_prompt);
-        common_chat_session chat(templates, nullptr, tool_chat_inputs(messages, history, definitions, recovery));
+        common_chat_session chat(templates, nullptr, tool_chat_inputs(messages, history, definitions, recovery, reasoning));
         auto tokens = tokenize_tool_prompt(vocab, chat.prompt());
         if (!tokens.empty() && tokens.size() <= token_limit) return {std::move(tokens), std::move(chat)};
     } while (trim_tool_history(messages));
@@ -341,10 +343,15 @@ private:
         answer.message.role = "assistant";
         const auto * vocab = llama_model_get_vocab(model_.get());
         const bool allow_tools = !definitions.empty();
-        const auto budget = allow_tools ? std::min<int>(config_.tool_max_tokens, llama_n_ctx(context_.get()) / 4) :
-            config_.max_tokens;
-        auto prompt = fit_tool_prompt(vocab, tool_templates_.get(), messages, history, definitions,
-            recovery, llama_n_ctx(context_.get()) - budget, cancellation);
+        const auto context_tokens = llama_n_ctx(context_.get());
+        const auto tool_budget = allow_tools ? std::min<int>(config_.tool_max_tokens, context_tokens / 4) : 0;
+        const auto private_budget = config_.reasoning ? config_.reasoning_tokens : 0;
+        const auto reserve = reply_token_reserve({config_.max_tokens, private_budget}) + tool_budget;
+        ToolPrompt prompt;
+        if (reserve < context_tokens) {
+            prompt = fit_tool_prompt(vocab, tool_templates_.get(), messages, history, definitions, recovery,
+                context_tokens - reserve, cancellation, config_.reasoning);
+        }
         if (prompt.tokens.empty()) {
             answer.status = ToolReplyStatus::context_limit;
             answer.error = "The tool prompt exceeded the model context.";
@@ -362,11 +369,23 @@ private:
             return answer.status != ToolReplyStatus::stopped;
         }, detail::maximum_tool_payload_bytes);
         auto position = static_cast<llama_pos>(prompt.tokens.size());
-        int used = 0;
-        sample_output(vocab, position, sampler.get(), output, cancellation, budget, false, used);
+        int used_private = 0;
+        if (!sample_private_reasoning(vocab, position, sampler.get(), output, cancellation, private_budget, used_private)) {
+            return answer;
+        }
+        // Stop the visible phase at a tool opener so payload tokens use their own budget.
+        int used_visible = answer.message.content.empty() ? 0 : 1;
+        if (output.tool_frame() == detail::ResponseFilter::ToolFrame::none) {
+            sample_output(vocab, position, sampler.get(), output, cancellation, config_.max_tokens,
+                false, used_visible, allow_tools);
+        }
+        if (allow_tools && output.tool_frame() == detail::ResponseFilter::ToolFrame::incomplete) {
+            int used_tool = 0;
+            sample_output(vocab, position, sampler.get(), output, cancellation, tool_budget, false, used_tool);
+        }
         output.finish();
         if (!cancellation.cancelled() && answer.status != ToolReplyStatus::stopped) {
-            detail::parse_tool_frame(answer, output, prompt.chat, allow_tools);
+            detail::parse_tool_frame(answer, output, prompt.chat, allow_tools, config_.reasoning);
         }
         return answer;
     }
@@ -403,23 +422,27 @@ private:
 
     void sample_reply(const llama_vocab * vocab, llama_pos position, llama_sampler * sampler,
                       const TokenCallback & callback, Cancellation & cancellation, detail::GenerationBudget budget) {
-        const bool hidden_reasoning = budget.private_tokens > 0;
         detail::ResponseFilter response(callback, tools_.empty() ? 0 : detail::maximum_tool_payload_bytes);
-        if (hidden_reasoning) response.consume("<think>");
         int used_private = 0;
-        if (hidden_reasoning) {
-            if (!sample_output(vocab, position, sampler, response, cancellation, budget.private_tokens, true, used_private)) return;
-            if (response.reasoning_pending() && !close_reasoning(vocab, position, sampler, response, cancellation)) return;
-        }
+        if (!sample_private_reasoning(vocab, position, sampler, response, cancellation, budget.private_tokens, used_private)) return;
         int used_answer = 0;
         sample_output(vocab, position, sampler, response, cancellation,
             budget.remaining_answer_tokens(used_private), false, used_answer);
         response.finish();
     }
 
+    bool sample_private_reasoning(const llama_vocab * vocab, llama_pos & position, llama_sampler * sampler,
+                                  detail::ResponseFilter & response, Cancellation & cancellation,
+                                  int token_limit, int & used_tokens) {
+        if (token_limit == 0) return true;
+        if (!response.consume("<think>") ||
+            !sample_output(vocab, position, sampler, response, cancellation, token_limit, true, used_tokens)) return false;
+        return !response.reasoning_pending() || close_reasoning(vocab, position, sampler, response, cancellation);
+    }
+
     bool sample_output(const llama_vocab * vocab, llama_pos & position, llama_sampler * sampler,
                        detail::ResponseFilter & response, Cancellation & cancellation,
-                       int token_limit, bool private_phase, int & used_tokens) {
+                       int token_limit, bool private_phase, int & used_tokens, bool stop_at_tool = false) {
         for (; used_tokens < token_limit && !cancellation.cancelled(); ++used_tokens) {
             if (private_phase && !response.reasoning_pending()) break;
             const auto token = llama_sampler_sample(sampler, context_.get(), -1);
@@ -431,6 +454,7 @@ private:
             if (cancellation.cancelled()) return false;
             fill_batch(batch_.get(), &token, 1, position++);
             if (!decode(cancellation)) return false;
+            if (stop_at_tool && response.tool_frame() == detail::ResponseFilter::ToolFrame::incomplete) break;
         }
         return !cancellation.cancelled();
     }

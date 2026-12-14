@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <filesystem>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -21,6 +23,26 @@ void test_missing_weights() {
         return;
     }
     throw std::runtime_error("Missing AmphionLive weights were accepted");
+}
+
+void test_oversized_weights_are_rejected_before_parsing() {
+    namespace fs = std::filesystem;
+    constexpr std::uintmax_t maximum_bytes = 128ull * 1024 * 1024;
+    const auto path = fs::temp_directory_path() / ("amphionlive-oversized-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code error; fs::remove(path, error); }
+    } cleanup{path};
+    std::ofstream(path, std::ios::binary) << "Invalid GGUF header";
+    fs::resize_file(path, maximum_bytes + 1);
+    try {
+        AmphionLiveYieldHead oversized(path.string(), "cpu", 1);
+    } catch (const std::runtime_error & error) {
+        if (std::string(error.what()) == "AmphionLive yield GGUF exceeds its size limit") return;
+        throw;
+    }
+    throw std::runtime_error("Oversized AmphionLive weights were accepted");
 }
 
 void check_parity(const char * model, const char * fixture, const std::string & backend) {
@@ -56,7 +78,10 @@ void check_parity(const char * model, const char * fixture, const std::string & 
 int main(int argc, char ** argv) {
     try {
         if (argc == 3 || argc == 4) check_parity(argv[1], argv[2], argc == 4 ? argv[3] : "cpu");
-        else if (argc == 1) test_missing_weights();
+        else if (argc == 1) {
+            test_missing_weights();
+            test_oversized_weights_are_rejected_before_parsing();
+        }
         else throw std::invalid_argument("Usage: test-conversation-amphionlive-yield [MODEL FIXTURE [BACKEND]]");
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';

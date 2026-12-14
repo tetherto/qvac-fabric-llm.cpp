@@ -52,8 +52,9 @@ struct CaptureOptions {
 class TurnDetector {
 public:
     explicit TurnDetector(CaptureOptions options);
-    bool push(const float * samples, std::size_t count);
+    bool push(const float * samples, std::size_t count, bool hold_candidate = false);
     bool has_speech() const;
+    void accept_candidate();
     const std::vector<float> & audio_samples() const noexcept { return audio_; }
     bool voiced_last_frame() const noexcept { return voiced_last_frame_; }
     bool exceeded_limit() const noexcept { return exceeded_limit_; }

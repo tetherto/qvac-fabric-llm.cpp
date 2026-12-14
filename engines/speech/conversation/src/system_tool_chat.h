@@ -10,7 +10,7 @@ constexpr std::size_t maximum_tool_payload_bytes = 20 * 1024;
 // The shared Qwen parser can expose partial calls during streaming. Only submit
 // a complete bounded frame, and keep its unparsed bytes out of the speech callback.
 inline void parse_tool_frame(ToolReply & reply, const ResponseFilter & output,
-                             common_chat_session & chat, bool allow_tools) {
+                             common_chat_session & chat, bool allow_tools, bool reasoning = false) {
     using Frame = ResponseFilter::ToolFrame;
     const auto frame = output.tool_frame();
     if (frame == Frame::none) return;
@@ -22,7 +22,7 @@ inline void parse_tool_frame(ToolReply & reply, const ResponseFilter & output,
     } else if (frame == Frame::complete && allow_tools) {
         try {
             const auto & message = chat.finish(
-                common_chat_input("<tool_call>" + output.tool_payload() + "</tool_call>"));
+                common_chat_input(std::string(reasoning ? "</think><tool_call>" : "<tool_call>") + output.tool_payload() + "</tool_call>"));
             if (message.tool_calls.size() == 1 && message.content.empty()) {
                 reply.message.tool_calls = message.tool_calls;
                 reply.status = ToolReplyStatus::call;

@@ -158,6 +158,9 @@ Argument schema failures can be corrected by the model. A malformed,
 incomplete, oversized, or unknown call gets one recovery reply with tools
 disabled. The wire payload is limited to 20 KiB and callback results to 24 KiB.
 Tool markup is kept out of speech.
+With local Qwen4, `--max-tokens` limits the spoken reply and the tool budget
+applies once the model starts a call. `--reasoning` retains its private token
+budget when tools are registered.
 
 ```cpp
 config.tools.push_back({
@@ -543,6 +546,11 @@ detection only. Replay uses a fixed input threshold and the software echo
 reference path. Use a live mic and speakers to check the device and room.
 
 ### AmphionLive barge-in
+
+A learned interruption can retain speech shorter than the ordinary onset
+threshold. Capture holds finished overlap audio while the score is pending
+within the learned gate's quiet window. Encoder backlog clears stale work
+and uses duration-based detection for that overlap.
 
 The experimental detector uses the released AmphionLive 1.0 1.7B yield weights
 and Nemotron 3.5 ASR streaming encoder. It scores continuous 16 kHz audio on

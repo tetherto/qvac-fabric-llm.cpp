@@ -1,8 +1,11 @@
 #include "system_tool_chat.h"
 #include "host_tools.h"
+#include "workspace_publish.h"
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 
@@ -74,6 +77,49 @@ void test_workspace_turn() {
             }
         });
     require(step == 9, "Tool turn stopped before it completed");
+}
+
+void test_concurrent_workspace_creation_is_preserved() {
+    Workspace workspace;
+    const auto destination = workspace.path / "report.txt";
+    const auto staged = workspace.path / "staged.txt";
+    require(!fs::exists(destination), "Test destination already existed");
+    std::ofstream(staged) << "tool";
+    std::thread writer([&] { std::ofstream(destination) << "other writer"; });
+    writer.join();
+    require(!app::detail::publish_document(staged, destination, false), "Publication overwrote a competing file");
+    std::ifstream input(destination);
+    const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    require(content == "other writer", "The competing file's content changed");
+}
+
+void test_workspace_reads_use_the_pinned_directory() {
+#if defined(__unix__) || defined(__APPLE__)
+    Workspace workspace;
+    const auto active = workspace.path / "active";
+    const auto moved = workspace.path / "moved";
+    const auto outside = workspace.path / "outside";
+    fs::create_directories(active);
+    fs::create_directories(outside);
+    std::ofstream(active / "report.txt") << "original workspace";
+    std::ofstream(outside / "report.txt") << "outside workspace";
+    auto tools = app::make_host_tools(false, active.string());
+    const auto read = std::find_if(tools.begin(), tools.end(), [](const ConversationTool & tool) {
+        return tool.name == "read_file";
+    });
+    require(read != tools.end(), "Workspace read tool was not registered");
+    fs::rename(active, moved);
+    fs::create_directory_symlink(outside, active);
+    fs::create_symlink(outside / "report.txt", moved / "link.txt");
+    std::ofstream(moved / "large.txt") << std::string(17 * 1024, 'x');
+    Cancellation cancellation;
+    const auto result = [&](const char * filename) {
+        return ToolJson::parse(read->handler(ToolJson({{"filename", filename}}).dump(), cancellation));
+    };
+    require(result("report.txt").at("content") == "original workspace", "Read escaped the pinned directory");
+    require(result("link.txt").contains("error"), "Read followed a workspace symlink");
+    require(result("large.txt").contains("error"), "Read accepted an oversized file");
+#endif
 }
 
 common_chat_templates_ptr qwen4_template() {
@@ -284,6 +330,8 @@ void test_recovery_and_cancellation() {
 int main() {
     try {
         test_workspace_turn();
+        test_concurrent_workspace_creation_is_preserved();
+        test_workspace_reads_use_the_pinned_directory();
         test_native_tool_markup();
         test_caller_registration();
         test_schema_rejections();

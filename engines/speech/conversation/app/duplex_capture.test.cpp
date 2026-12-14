@@ -1,3 +1,4 @@
+#include "../src/amphionlive_queue.h"
 #include "duplex_capture.h"
 #include "live_input.h"
 #include "conversation/pipeline.h"
@@ -104,17 +105,19 @@ void test_playback_barge_in() {
     require(processor.push(speech.data(), speech.size()).interrupted, "Speech before playback should use the original confirmation");
 }
 
-void test_learned_barge_in_accepts_a_short_candidate() {
+void test_learned_barge_in_accepts_a_short_candidate(int silence_ms) {
     CaptureOptions options;
     options.priming_ms = 0;
     options.adaptive_threshold = false;
-    options.silence_ms = 600;
+    options.silence_ms = silence_ms;
+    constexpr int short_candidate_frames = 8; // 160 ms, below the normal capture minimum.
+    constexpr int pending_quiet_frames = 6; // The score arrives after a 100 ms endpoint.
     bool fire = false;
     int requests = 0;
-    options.playback_yield = [&](const float *, std::size_t, bool active) -> std::optional<float> {
+    options.playback_yield = [&](const float *, std::size_t, bool active) -> AmphionLiveDecision {
         if (active) ++requests;
-        if (active && fire) return 1.0f;
-        return std::nullopt;
+        if (active && fire) return {1.0f};
+        return {};
     };
     DuplexCaptureProcessor processor(options, true);
     const auto speech = tone(0.15f, 200);
@@ -122,16 +125,51 @@ void test_learned_barge_in_accepts_a_short_candidate() {
     processor.push(quiet.data(), quiet.size());
     processor.set_responding(true);
     processor.record_playback(speech.data(), speech.size(), capture_sample_rate);
-    for (int frame = 0; frame < 13; ++frame) {
+    for (int frame = 0; frame < short_candidate_frames; ++frame) {
         require(!processor.push(speech.data(), speech.size()).interrupted, "Learned mode ignored the inactive score");
     }
-    require(requests == 13, "Overlap PCM was not offered to the learned gate");
-    feed(processor, quiet, 8);
+    require(requests == short_candidate_frames, "Overlap PCM was not offered to the learned gate");
+    const auto pending = feed(processor, quiet, pending_quiet_frames);
+    require(!pending.interrupted && !pending.completed, "Capture published an overlap before the learned decision");
     fire = true;
     const auto cut = processor.push(quiet.data(), quiet.size());
     require(cut.interrupted && cut.speech_started && !cut.live_samples.empty(),
             "A delayed learned score should interrupt and retain the short overlap");
-    require(feed(processor, quiet, 30).completed, "Learning-based interruption lost the user's next turn");
+    const auto completed = cut.completed ? cut : feed(processor, quiet, silence_ms / 20 + 1);
+    require(completed.completed && !completed.discarded &&
+            completed.samples.size() >= short_candidate_frames * speech.size(),
+            "Learning-based interruption lost the user's next turn");
+}
+
+void test_encoder_backlog_falls_back_to_duration() {
+    constexpr int queued_frames = 3;
+    constexpr int onset_frames = 10;
+    qvac::conversation::detail::AmphionLiveQueue queue(frame_samples * queued_frames);
+    CaptureOptions options;
+    options.priming_ms = 0;
+    options.adaptive_threshold = false;
+    options.playback_yield = [&](const float * pcm, std::size_t count, bool active) {
+        return queue.push(pcm, count, active);
+    };
+    DuplexCaptureProcessor processor(options, true);
+    const auto speech = tone(0.15f, 200);
+    const std::vector<float> quiet(frame_samples);
+    processor.push(quiet.data(), quiet.size());
+    qvac::conversation::detail::AmphionLiveQueue::Frame stalled;
+    require(queue.take(stalled) && !stalled.active, "Idle PCM was not processed before the stall");
+    processor.set_responding(true);
+    processor.record_playback(speech.data(), speech.size(), capture_sample_rate);
+    require(!processor.push(speech.data(), speech.size()).interrupted, "Overlap stopped before its duration threshold");
+    require(queue.take(stalled) && stalled.active, "The stalled encoder never received the candidate");
+    for (int frame = 1; frame < onset_frames - 1; ++frame) {
+        require(!processor.push(speech.data(), speech.size()).interrupted, "Backlog accepted sub-threshold speech");
+    }
+    queue.publish(stalled.generation, 1.0f);
+    const auto cut = processor.push(speech.data(), speech.size());
+    require(cut.interrupted && cut.speech_started && !cut.playback_yield_score,
+            "Backlog failed to fall back to duration or exposed a stale score");
+    const auto turn = feed(processor, quiet, options.silence_ms / 20 + 1);
+    require(turn.completed && !turn.samples.empty(), "Capture did not complete after encoder saturation");
 }
 
 class CaptureLengthRecognizer final : public Recognizer {
@@ -878,7 +916,9 @@ int main(int argc, char ** argv) {
         }
         test_quiet_first_words();
         test_playback_barge_in();
-        test_learned_barge_in_accepts_a_short_candidate();
+        test_learned_barge_in_accepts_a_short_candidate(600);
+        test_learned_barge_in_accepts_a_short_candidate(100);
+        test_encoder_backlog_falls_back_to_duration();
         test_final_recognition_uses_trimmed_capture();
         test_speech_during_priming_is_retained();
         test_priming_preserves_multiple_turn_boundaries();
