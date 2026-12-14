@@ -1118,9 +1118,7 @@ static void lattice_walk(const float * rows, size_t row_stride, int32_t n_rows, 
         result.push_back((llama_token) row[predecessor]);
     }
     if (rate_policy) {
-        const size_t k = rate_policy->choose(params.widths);
-        result.resize(k);
-        path_p.resize(k);
+        // Price the full proposal after all walks in the draft batch.
         return;
     }
     if (save_p) {
@@ -2456,6 +2454,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 return false;
             }
 
+            std::vector<common_spec_draft_rate *> policies;
+            std::vector<llama_tokens *> proposals;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_block_beg[seq_id] < 0) {
                     continue;
@@ -2490,6 +2490,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     lattice_walk(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_rows, selector_top_k, n_min,
                             params, sample ? &dflash2_rng[seq_id] : nullptr, dp.temp, result, sample ? dp.result_q : nullptr,
                             greedy_rate_policy(dp));
+                    if (auto * rate = greedy_rate_policy(dp)) {
+                        if (n_seq == 1 || !params.widths.empty()) {
+                            const size_t k = rate->choose(params.widths);
+                            result.resize(k);
+                            rate->probs.resize(k);
+                        } else {
+                            policies.push_back(rate);
+                            proposals.push_back(&result);
+                        }
+                    }
+                }
+            }
+
+            if (policies.size() == 1) {
+                const size_t k = policies.front()->choose(params.widths);
+                proposals.front()->resize(k);
+                policies.front()->probs.resize(k);
+            } else if (!policies.empty()) {
+                const auto widths = common_spec_draft_rate::choose_packed(policies);
+                for (size_t i = 0; i < widths.size(); ++i) {
+                    proposals[i]->resize(widths[i]);
+                    policies[i]->probs.resize(widths[i]);
                 }
             }
 

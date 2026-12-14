@@ -8,7 +8,7 @@
 #include <limits>
 #include <vector>
 
-// Greedy, single-slot DFlash2 width policy. Costs are fixed; only acceptance and the long-run rate learn.
+// Greedy DFlash2 width policy. Costs are fixed; only acceptance and the long-run rate learn.
 struct common_spec_draft_rate {
     explicit common_spec_draft_rate(bool flat) {
         constexpr std::array<double, n_bins> prior = {
@@ -50,6 +50,65 @@ struct common_spec_draft_rate {
             }
         }
         return best;
+    }
+
+    // A packed verification step pays one fixed cost and a marginal cost
+    // per row. The probability of keeping token j is the probability that
+    // the entire prefix through j matches. These probabilities decrease
+    // within a proposal, so a stable sort gives legal prefixes at every
+    // budget, including ties. Keep an anchor and at least one draft per slot.
+    static std::vector<std::size_t> choose_packed(const std::vector<common_spec_draft_rate *> & policies) {
+        struct candidate {
+            double probability;
+            std::size_t seq;
+        };
+        const std::size_t n = policies.size();
+        std::vector<candidate> candidates;
+        std::vector<std::size_t> widths(n, 0);
+        std::size_t base = n;
+        double mass = double(n);
+        for (std::size_t seq = 0; seq < n; ++seq) {
+            const auto & policy = *policies[seq];
+            double survival = 1.0;
+            for (float p : policy.probs) {
+                const std::size_t b = bin(p);
+                survival *= policy.hits[b] / policy.seen[b];
+                if (widths[seq] == 0) {
+                    ++widths[seq];
+                    ++base;
+                    mass += survival;
+                } else {
+                    candidates.push_back({survival, seq});
+                }
+            }
+        }
+        std::stable_sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
+            return a.probability > b.probability;
+        });
+
+        // Approximate DFlash2 step time (ms) on Strix Halo. Marginal
+        // cost drops as the verifier switches to matrix kernels above 32.
+        const auto step = [n](double rows) {
+            return 17.7 + 1.6*n + 2.0*rows + 0.5*std::max(0.0, rows - 6.0) - 1.6*std::max(0.0, rows - 32.0);
+        };
+        double best_rate = mass / step(base);
+        std::size_t best = 0;
+        for (std::size_t k = 1; k <= candidates.size(); ++k) {
+            mass += candidates[k - 1].probability;
+            // Prefer a small set of reusable graph sizes. Always consider the full batch.
+            if ((base + k) % 2 && k != candidates.size()) {
+                continue;
+            }
+            const double rate = mass / step(base + k);
+            if (rate > best_rate) {
+                best = k;
+                best_rate = rate;
+            }
+        }
+        for (std::size_t k = 0; k < best; ++k) {
+            ++widths[candidates[k].seq];
+        }
+        return widths;
     }
 
     void observe(std::size_t kept) {

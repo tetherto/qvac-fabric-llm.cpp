@@ -283,9 +283,16 @@ struct server_spec_width {
     }
 
     // A rate-controlled proposal is priced after the lattice walk; history must not cap it beforehand.
-    // Keep equal model widths for concurrent generators so their target
-    // rows can be verified together in one recurrent batch.
-    server_spec_n_auto * before_draft(bool n_auto, const std::vector<int32_t> & seqs) {
-        return n_auto && !(seqs.size() == 1 && rate_for(seqs.front())) ? &history : nullptr;
+    // A packed verifier can handle independent widths. With mixed sampling
+    // modes or an equal-width verifier, choose a common model width up front.
+    server_spec_n_auto * before_draft(bool n_auto, const std::vector<int32_t> & seqs, bool packed = false) {
+        if (!n_auto) {
+            return nullptr;
+        }
+        if (!seqs.empty() && (seqs.size() == 1 || packed) &&
+                std::all_of(seqs.begin(), seqs.end(), [&](int32_t seq) { return rate_for(seq) != nullptr; })) {
+            return nullptr;
+        }
+        return &history;
     }
 };

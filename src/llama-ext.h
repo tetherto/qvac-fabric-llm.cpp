@@ -137,6 +137,9 @@ LLAMA_API bool llama_memory_gdn_deferred(const llama_memory_t mem);
 // the deferred gdn commit also verifies trees (llama_batch_ext_set_tree_parent)
 LLAMA_API bool llama_memory_gdn_tree(const llama_memory_t mem);
 
+// whether the target can verify unequal recurrent sequences in one batch
+LLAMA_API bool llama_memory_gdn_packed(const llama_memory_t mem);
+
 // a seq state split into the bytes the memory writes itself and the tensor rows it copies, decoded to F32
 LLAMA_API bool llama_memory_seq_state_split(const llama_memory_t mem, llama_seq_id seq_id, llama_state_seq_flags flags,
         std::vector<uint8_t> & meta, std::vector<float> & values);

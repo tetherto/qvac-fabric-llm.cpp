@@ -293,12 +293,14 @@ static bool check_reserved_slots() {
     }
     rate->probs = {0.4f};
     width.begin_request(2, draft, sampling, true);
-    if (!width.rate_for(2) || width.before_draft(true, {2, 6}) != &width.history) {
+    if (!width.rate_for(2) || width.before_draft(true, {2, 6}) != &width.history ||
+            width.before_draft(true, {2, 6}, true)) {
         return false;
     }
     sampling.temp = 1;
     width.begin_request(2, draft, sampling, true);
     if (width.rate_for(2) || !width.before_draft(true, {2}) || width.before_draft(true, {6}) ||
+            width.before_draft(true, {2, 6}, true) != &width.history ||
             width.rate_for(6) != rate || rate->probs != std::vector<float>{0.4f}) {
         return false;
     }

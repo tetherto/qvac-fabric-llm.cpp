@@ -2292,7 +2292,9 @@ private:
         if (params_base.speculative.draft.n_auto_confidence) {
             const char * policy = "n_auto";
             if (spec_width.rate_for(slot.id)) {
-                policy = slots.size() == 1 ? "rate" : "rate when alone";
+                const bool packed = params_base.speculative.draft.widths.empty() &&
+                        llama_memory_gdn_packed(llama_get_memory(ctx_tgt));
+                policy = slots.size() == 1 ? "rate" : packed ? "rate with packed greedy requests" : "rate when alone";
             }
             SLT_INF(slot, "DFlash2 width policy: %s\n", policy);
         }
@@ -4133,7 +4135,9 @@ private:
                 timed = timed && (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING);
             }
 
-            history        = spec_width.before_draft(params_base.speculative.draft.n_auto, seqs);
+            const bool packed = seqs.size() > 1 && params_base.speculative.draft.widths.empty() &&
+                    llama_memory_gdn_packed(llama_get_memory(ctx_tgt));
+            history        = spec_width.before_draft(params_base.speculative.draft.n_auto, seqs, packed);
             history_policy = history != nullptr;
             if (!history && !tree_slots.empty()) {
                 history = &spec_width.history;
