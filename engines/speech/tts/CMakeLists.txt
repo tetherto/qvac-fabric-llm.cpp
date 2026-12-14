@@ -14,6 +14,7 @@ else()
 endif()
 
 option(TTS_CPP_BUILD_LIBRARY     "tts-cpp: build the tts-cpp library"                        ON)
+option(TTS_CPP_QWEN3_TTS          "tts-cpp: build Qwen3-TTS with the Fabric llama and mtmd libraries" OFF)
 option(TTS_CPP_BUILD_SHARED      "tts-cpp: build tts-cpp as a SHARED library (otherwise STATIC). Defaults to OFF; the test harnesses (test-mtl-tokenizer, test-supertonic-*) link against tts-cpp directly and use detail-namespaced symbols outside the TTS_CPP_API public surface, so SHARED hides them and disables those targets. Decoupled from BUILD_SHARED_LIBS because ggml's own CMake declares its own option(BUILD_SHARED_LIBS) which pollutes the cache with a platform-dependent default once any configure has run; using a project-namespaced option keeps the two independent and prevents a second configure from silently flipping linkage." OFF)
 option(TTS_CPP_BUILD_EXECUTABLES "tts-cpp: build tts-cli, mel2wav, CosyVoice, Supertonic, Parler, LavaSR, and Audio8 command-line tools" ${TTS_CPP_STANDALONE_DEFAULT})
 option(TTS_CPP_BUILD_TESTS       "tts-cpp: build per-stage numerical validation harnesses"   ${TTS_CPP_STANDALONE_DEFAULT})
@@ -516,6 +517,22 @@ if (TTS_CPP_BUILD_LIBRARY)
                   "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-w64"
                   "${CMAKE_CURRENT_SOURCE_DIR}/coreml-templates/supertonic-vocoder-pw2d-w64")
     target_link_libraries(tts-cpp PUBLIC ggml)
+    if (TTS_CPP_QWEN3_TTS)
+        target_sources(tts-cpp PRIVATE src/qwen3tts/engine.cpp)
+        target_compile_definitions(tts-cpp PUBLIC TTS_CPP_HAS_QWEN3_TTS=1)
+        if (TARGET llama)
+            target_link_libraries(tts-cpp PRIVATE llama mtmd)
+        else()
+            find_package(llama CONFIG REQUIRED)
+            if (TARGET llama::mtmd)
+                get_target_property(mtmd_qwen3tts_abi llama::mtmd LLAMA_MTMD_QWEN3TTS_ABI)
+            endif()
+            if (NOT TARGET llama::mtmd OR NOT mtmd_qwen3tts_abi STREQUAL "2")
+                message(FATAL_ERROR "TTS_CPP_QWEN3_TTS requires Fabric libmtmd with Qwen3-TTS ABI 2")
+            endif()
+            target_link_libraries(tts-cpp PRIVATE llama::mtmd)
+        endif()
+    endif()
     find_package(Threads REQUIRED)
     target_link_libraries(tts-cpp PRIVATE Threads::Threads)
 
@@ -762,6 +779,29 @@ if (TTS_CPP_BUILD_TESTS)
     enable_testing()
     include(CTest)
     include(cmake/tts-cpp-test-environment.cmake)
+
+    if (TTS_CPP_QWEN3_TTS AND TARGET tts-cpp)
+        add_executable(test-qwen3tts-engine test/qwen3tts/test_engine.cpp)
+        target_link_libraries(test-qwen3tts-engine PRIVATE tts-cpp)
+        if (TARGET llama)
+            target_link_libraries(test-qwen3tts-engine PRIVATE mtmd)
+        else()
+            target_link_libraries(test-qwen3tts-engine PRIVATE llama::mtmd)
+        endif()
+        if (GGML_BACKEND_DL AND TARGET ggml-cpu)
+            set(qwen3tts_test_backends_dir "${CMAKE_CURRENT_BINARY_DIR}/test-qwen3tts-backends/$<CONFIG>")
+            add_dependencies(test-qwen3tts-engine ggml-cpu)
+            add_custom_command(TARGET test-qwen3tts-engine POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${qwen3tts_test_backends_dir}"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:ggml-cpu>" "${qwen3tts_test_backends_dir}"
+                VERBATIM)
+            add_test(NAME test-qwen3tts-backend-directory
+                COMMAND ${CMAKE_COMMAND} -E env "GGML_BACKEND_PATH=$<TARGET_FILE:ggml-cpu>"
+                    "$<TARGET_FILE:test-qwen3tts-engine>" "${qwen3tts_test_backends_dir}")
+        endif()
+        add_test(NAME test-qwen3tts-engine COMMAND test-qwen3tts-engine)
+        set_tests_properties(test-qwen3tts-engine PROPERTIES SKIP_RETURN_CODE 77 LABELS "model;behavior")
+    endif()
 
     # Roots that the test registrations below resolve fixture paths against.
     # All three are CACHE PATHs so CI / package builds can point them at
@@ -4787,6 +4827,13 @@ if (TTS_CPP_INSTALL AND TTS_CPP_BUILD_LIBRARY)
         ${CMAKE_CURRENT_BINARY_DIR}/tts-cppConfig.cmake
         INSTALL_DESTINATION ${CMAKE_INSTALL_DATADIR}/tts-cpp
     )
+    if (TTS_CPP_BUILD_TESTS AND TTS_CPP_QWEN3_TTS)
+        add_test(NAME test-qwen3tts-package
+            COMMAND ${CMAKE_COMMAND}
+                "-Dtts_config=${CMAKE_CURRENT_BINARY_DIR}/tts-cppConfig.cmake"
+                "-Dtest_dir=${CMAKE_CURRENT_BINARY_DIR}/test-qwen3tts-package"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/test/qwen3tts/test_package.cmake")
+    endif()
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/tts-cppConfigVersion.cmake
         VERSION ${PROJECT_VERSION}
