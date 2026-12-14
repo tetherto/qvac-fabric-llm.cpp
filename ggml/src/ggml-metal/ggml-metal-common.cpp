@@ -337,7 +337,8 @@ int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
 // tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
 // expert to 32 tokens
 // kernel_moe_sp (Splash's few-row expert tiles on the r32 k-quant tiles), on devices with the tensor MUL_MAT_ID
-// kernels unless GGML_METAL_MOE_SP=0, from GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to 16.
+// kernels unless GGML_METAL_MOE_SP=0, from GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to
+// GGML_METAL_MOE_SP_MAX (256; the int8 tiles win from 384).
 // ggml_metal_has_tensor_mmid: every Metal device has them, false after a device disables its tensor kernels
 
 static bool ggml_metal_moe_sp_type(enum ggml_type t) {
@@ -347,6 +348,7 @@ static bool ggml_metal_moe_sp_type(enum ggml_type t) {
 bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
     static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
     static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
 
     if (!on || !ggml_metal_has_tensor_mmid() || gate->op != GGML_OP_MUL_MAT_ID) {
         return false;
@@ -358,7 +360,7 @@ bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
 
     const int64_t ne21 = ids->ne[1];
 
-    return ne21 >= mn && ne21 <= 16 && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
+    return ne21 >= mn && ne21 <= mx && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
         w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] <= 1024 &&
         src1->type == GGML_TYPE_F32 && src1->ne[0] == w->ne[0] && src1->ne[1] == 1 && src1->ne[2] == ne21 &&
         src1->nb[0] == sizeof(float) && src1->nb[2] % 16 == 0 && ids->nb[0] == sizeof(int32_t);
