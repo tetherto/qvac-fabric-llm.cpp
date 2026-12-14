@@ -795,7 +795,10 @@ struct mtmd_model_loader {
                             get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         }
                         hparams.set_default_max_tokens(46*46);
-                        hparams.warmup_image_size = std::max(hparams.warmup_image_size, hparams.image_size);
+                        // a whole image has at most that many tokens, tiled Qwen3VL also encodes tiles of image_size
+                        if (model.proj_type == PROJECTOR_TYPE_QWEN3VL && hparams.image_tile_mode != MTMD_IMAGE_TILE_MODE_DISABLED) {
+                            hparams.warmup_image_size = std::max(hparams.warmup_image_size, hparams.image_size);
+                        }
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
@@ -1630,6 +1633,9 @@ struct mtmd_model_loader {
                 }
                 if (hparams.preproc_max_tiles > 0) {
                     LOG_INF("%s: preproc_tiles:      %d - %d\n", __func__, hparams.preproc_min_tiles, hparams.preproc_max_tiles);
+                }
+                if (hparams.warmup_image_size > 0) {
+                    LOG_INF("%s: warmup_image_size:  %d\n", __func__, hparams.warmup_image_size);
                 }
             } else if (is_audio) {
                 LOG_INF("\n--- audio hparams ---\n");

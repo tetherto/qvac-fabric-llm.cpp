@@ -916,6 +916,11 @@ if (LLAMA_MTMD)
         # QVAC-23075: preprocessing metadata rejected at load, on generated metadata-only mmprojs.
         llama_build_and_test(test-clip-preproc-metadata.cpp LINK mtmd)
         target_include_directories(test-clip-preproc-metadata PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
+
+        # Qwen3VL warmup image size, which sizes the compute reserve and mtmd_get_memory_usage,
+        # on a generated metadata-only mmproj.
+        llama_build_and_test(test-mtmd-warmup-size.cpp LINK mtmd)
+        target_include_directories(test-mtmd-warmup-size PRIVATE ${PROJECT_SOURCE_DIR}/tools/mtmd)
     endif()
 endif()
 
