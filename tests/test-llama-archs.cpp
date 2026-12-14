@@ -213,6 +213,7 @@ static void usage(char ** argv) {
     LOG("  --layer-inp-pos-min      Run only the layer-input pos_min copy test\n");
     LOG("  --layer-inp-mix          Run only the qwen4exp layer-input stream-mix test\n");
     LOG("  --tree-verify-support    Run only the test of which contexts take tree batches\n");
+    LOG("  --shexp-gate-up-repack   Run only the qwen4exp shared expert gate/up test on CPU-repacked weights\n");
     LOG("  --moe-no-output-ubatches Run only the MoE no-output ubatch realloc test (must be the sole argument)\n");
     LOG("  --hexagon-moe-overlap <device> <model>  Compare cold and warm single-token decode on a tiled Qwen4 MoE GGUF\n\n");
     LOG("Examples:\n");
@@ -4226,6 +4227,127 @@ static int test_hexagon_moe_overlap(const char * device, const char * model_path
     return 0;
 }
 
+#ifdef LLAMA_TEST_INTERNALS
+// qwen4exp reads the shared expert's gate and up weights as one matrix over their bytes when they lie back to back
+// (qwen4exp_shexp_gate_up), which only holds for weights in the file layout. Q4_0 weights the CPU repacks into its own
+// layout (CPU_REPACK) keep their two matmuls: loaded with the extra buffer types, they give the logits of the same weights
+// loaded without them. The model drops the gate and up scales (.scale, .input_scale), which keep the two matmuls too
+static int test_shexp_gate_up_repack() {
+    const size_t seed = 1234;
+    init_normal_pool(seed, 0.1f); // fill_normal draws from the shared pool (upstream 8542e94350f)
+    // unique per run, so that concurrent runs do not share the files
+    const std::string prefix = (std::filesystem::temp_directory_path() /
+        ("test-shexp-gate-up-" + std::to_string(std::random_device{}()) + "-")).string();
+    temp_files files = { { prefix + "f32.gguf", prefix + "q4_0.gguf" } };
+    {
+        auto metadata = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        auto model = get_model_and_ctx(metadata.get(), nullptr, seed, 0.1f, {});
+        llama_model_save_to_file(model.first.get(), files.paths[0].c_str());
+    }
+    // the shared expert's gate and up weights in Q4_0, a type the CPU repacks, the rest as saved
+    {
+        ggml_context * ctx_data = nullptr;
+        gguf_context_ptr src(gguf_init_from_file(files.paths[0].c_str(), { /*.no_alloc =*/ false, /*.ctx =*/ &ctx_data }));
+        ggml_context_ptr ctx_data_ptr(ctx_data);
+        GGML_ASSERT(src && ctx_data);
+        gguf_context_ptr dst(gguf_init_empty());
+        gguf_set_kv(dst.get(), src.get());
+        std::vector<ggml_context_ptr> quantized_contexts;
+        for (int64_t i = 0; i < gguf_get_n_tensors(src.get()); ++i) {
+            const std::string name = gguf_get_tensor_name(src.get(), i);
+            ggml_tensor * t = ggml_get_tensor(ctx_data, name.c_str());
+            GGML_ASSERT(t != nullptr);
+            const bool gate_up = name.find("ffn_gate_shexp.") != std::string::npos || name.find("ffn_up_shexp.") != std::string::npos;
+            if (gate_up && (name.find(".scale") != std::string::npos || name.find(".input_scale") != std::string::npos)) {
+                continue;
+            }
+            if (!gate_up || name.find(".weight") == std::string::npos) {
+                gguf_add_tensor(dst.get(), t);
+                continue;
+            }
+            GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) == 0);
+            ggml_init_params params = { ggml_row_size(GGML_TYPE_Q4_0, t->ne[0])*ggml_nrows(t) + ggml_tensor_overhead(), nullptr, false };
+            ggml_context_ptr ctx(ggml_init(params));
+            GGML_ASSERT(ctx);
+            ggml_tensor * q = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, t->ne[0], t->ne[1]);
+            ggml_set_name(q, name.c_str());
+            ggml_quantize_chunk(GGML_TYPE_Q4_0, (const float *) t->data, q->data, 0, ggml_nrows(t), t->ne[0], nullptr);
+            gguf_add_tensor(dst.get(), q);
+            quantized_contexts.emplace_back(std::move(ctx));
+        }
+        GGML_ASSERT(gguf_write_to_file(dst.get(), files.paths[1].c_str(), false));
+    }
+
+    std::vector<float> logits[2];
+    for (int extra = 1; extra >= 0; --extra) {
+        // every layer on the CPU, through its buffer types: without a host buffer type the CPU weights take the extra
+        // buffer types, the repacking one included
+        ggml_backend_dev_t no_devs[] = { nullptr };
+        llama_model_params mparams = llama_model_default_params();
+        mparams.devices           = no_devs;
+        mparams.n_gpu_layers      = 0;
+        mparams.no_host           = true;
+        mparams.use_extra_bufts   = extra != 0;
+        mparams.progress_callback = silent_model_load_progress;
+        llama_model_ptr model(llama_model_load_from_file(files.paths[1].c_str(), mparams));
+        if (!model) {
+            printf("FAIL: could not load the Q4_0 model\n");
+            return 1;
+        }
+
+        // the layers whose gate and up weights the loader repacked and placed back to back, where the merged matrix
+        // would read them
+        int n_shexp = 0;
+        int n_repacked_adjacent = 0;
+        for (const auto & layer : model->layers) {
+            const ggml_tensor * gate = layer.ffn_gate_shexp;
+            const ggml_tensor * up   = layer.ffn_up_shexp;
+            if (gate == nullptr || up == nullptr) {
+                continue;
+            }
+            GGML_ASSERT(layer.ffn_gate_shexp_s == nullptr && layer.ffn_up_shexp_s == nullptr);
+            n_shexp++;
+            if (model->has_backend_layout(gate) && gate->buffer == up->buffer &&
+                (const char *) up->data == (const char *) gate->data + ggml_nbytes(gate)) {
+                n_repacked_adjacent++;
+            }
+        }
+        if (n_shexp == 0) {
+            printf("FAIL: the model has no shared expert weights\n");
+            return 1;
+        }
+        if (extra && n_repacked_adjacent == 0) {
+            printf("shared expert gate/up repack test skipped: this CPU repacks no Q4_0 weights, or not back to back\n");
+            return 0;
+        }
+        GGML_ASSERT(extra || n_repacked_adjacent == 0);
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 0;
+        cparams.n_ubatch        = 64;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.op_offload      = false;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+        if (!lctx) {
+            printf("FAIL: could not create a context\n");
+            return 1;
+        }
+        const auto tokens = get_tokens(16, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+        logits[extra] = get_logits(model.get(), lctx.get(), tokens);
+    }
+
+    // the repacked kernels sum in another order: far below the error of reading repacked bytes as Q4_0 blocks
+    const double err = nmse(logits[0], logits[1]);
+    if (!(err < 1e-6)) {
+        printf("FAIL: shared expert gate/up repack test: logits with and without the extra buffer types differ, nmse %g\n", err);
+        return 1;
+    }
+    printf("shared expert gate/up repack test passed (nmse %.3g)\n", err);
+    return 0;
+}
+#endif // LLAMA_TEST_INTERNALS
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -4257,6 +4379,14 @@ int main(int argc, char ** argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--tree-verify-support") == 0) {
         return test_tree_verify_support();
+    }
+    if (argc == 2 && strcmp(argv[1], "--shexp-gate-up-repack") == 0) {
+#ifdef LLAMA_TEST_INTERNALS
+        return test_shexp_gate_up_repack();
+#else
+        printf("shared expert gate/up repack test: skipped, it needs llama internals this build does not export\n");
+        return 0;
+#endif
     }
     if (argc == 2 && strcmp(argv[1], "--fit-borrowing-draft") == 0) {
         return test_fit_borrowing_draft();

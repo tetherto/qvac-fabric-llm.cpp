@@ -1458,6 +1458,18 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->props.use_shared_buffers = true;
                 }
 
+                // the REPACK buffer type holds Q8_0 MUL_MAT_ID weights in the tile layout of kernel_mul_mm_id_grp, which
+                // needs has_tensor_mmid. Repacked weights are copied at load instead of mapped from the file, so they are
+                // the process's own memory (its footprint): iOS counts that against an app's memory limit, where pages
+                // mapped from the file do not count, so there the REPACK is opt-in
+                dev->props.use_repack = dev->props.has_tensor_mmid;
+#if TARGET_OS_IPHONE
+                dev->props.use_repack = dev->props.use_repack && getenv("GGML_METAL_REPACK_ENABLE") != NULL;
+#endif
+                if (getenv("GGML_METAL_REPACK_DISABLE") != NULL) {
+                    dev->props.use_repack = false;
+                }
+
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
 
                 dev->props.op_offload_min_batch_size  = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
@@ -2546,6 +2558,7 @@ const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_de
 static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
     dev->props.has_tensor      = false;
     dev->props.has_tensor_mmid = false;
+    dev->props.use_repack      = false;
 
     ggml_metal_set_tensor_mmid(false);
 }

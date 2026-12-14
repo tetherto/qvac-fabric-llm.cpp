@@ -2090,6 +2090,11 @@ static bool ggml_metal_fusion_check_mul_mv_glu_stacked(
     }
 
     const int64_t n_ff = gate_up->ne[0] / 2;
+    // weights repacked into tiles of GGML_METAL_R32_ROWS rows: the up half, at row n_ff, must start a tile, as the tile
+    // mat-vec reads its weights from a tile boundary
+    if (ggml_metal_tensor_is_r32(gate_up->src[0]) && n_ff % GGML_METAL_R32_ROWS != 0) {
+        return false;
+    }
     if (v0->ne[0] != n_ff || v1->ne[0] != n_ff ||
         v0->ne[1] != gate_up->ne[1] || v0->ne[2] != gate_up->ne[2] || v0->ne[3] != gate_up->ne[3] ||
         v1->ne[1] != gate_up->ne[1] || v1->ne[2] != gate_up->ne[2] || v1->ne[3] != gate_up->ne[3] ||

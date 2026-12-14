@@ -75,6 +75,11 @@
 #define N_SG_Q8_0_R32     4
 #define N_SG_Q8_0_R32_GLU 8
 
+// kernel_shexp_gate_f32: the threads of a token's threadgroup, and its simdgroups of 32 threads (N_SIMDWIDTH), whose
+// partial sums over K meet in threadgroup memory, one float per simdgroup
+#define GGML_METAL_SHEXP_GATE_NTH 256
+#define GGML_METAL_SHEXP_GATE_NSG (GGML_METAL_SHEXP_GATE_NTH/32)
+
 #define N_R0_MXFP4 4
 #define N_SG_MXFP4 2
 
