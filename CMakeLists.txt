@@ -3,8 +3,11 @@ project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
 option(LLAMA_COREML "llama: build optional Core ML support (EmbeddingGemma, Qwen FFN and Qwen3.5 vision FFN sidecars)" OFF)
-option(MTMD_QWEN3TTS_COREML "mtmd: enable the Qwen3-TTS Core ML code predictor sidecar" ${LLAMA_COREML})
-# empty follows LLAMA_COREML on every configure; an option() default would stay at its first cached value
+# Empty values follow LLAMA_COREML on each configure.
+set(MTMD_QWEN3TTS_COREML "" CACHE STRING "mtmd: build the Qwen3-TTS Core ML code predictor (ON, OFF, or empty to follow LLAMA_COREML)")
+if (MTMD_QWEN3TTS_COREML STREQUAL "")
+    set(MTMD_QWEN3TTS_COREML ${LLAMA_COREML})
+endif()
 set(LLAMA_COREML_FFN "" CACHE STRING "llama: build optional in-graph Core ML FFN support (ON, OFF, or empty to follow LLAMA_COREML)")
 if (LLAMA_COREML_FFN STREQUAL "")
     set(LLAMA_COREML_FFN ${LLAMA_COREML})

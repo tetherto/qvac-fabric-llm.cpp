@@ -89,6 +89,24 @@ def test_qwen3tts_voice_design_and_interleaved_text(qwen_server):
     assert prefilled != interleaved
 
 
+@pytest.mark.parametrize("qwen_server", ["0.6B-CustomVoice"], indirect=True)
+def test_qwen3tts_boolean_fields(qwen_server):
+    for route in ("/tts", "/v1/audio/speech"):
+        for field in ("stream", "interleave_text"):
+            for invalid in ("tru", "", 1, None):
+                response = request_audio(qwen_server, route, **{field: invalid})
+                assert response.status_code == 400, response.text
+                assert f"{field} must be true or false" in response.json()["error"]["message"]
+            response = requests.post(
+                qwen_server.make_url(route),
+                files={"input": (None, "Hello."), field: (None, "tru")},
+                timeout=DEFAULT_REQUEST_TIMEOUT,
+            )
+            assert response.status_code == 400, response.text
+            assert f"{field} must be true or false" in response.json()["error"]["message"]
+        assert read_audio(request_audio(qwen_server, route, stream="false", interleave_text="true"))
+
+
 @pytest.mark.parametrize("qwen_server", ["0.6B-Base-ICL"], indirect=True)
 def test_qwen3tts_transcript_reference_duration_limit(qwen_server):
     sample_rate = 24000

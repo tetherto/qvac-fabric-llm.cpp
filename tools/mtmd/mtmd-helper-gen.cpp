@@ -434,25 +434,22 @@ private:
 
         std::vector<prompt_row> prompt;
         if (has_instructions) {
-            const auto ids = tokenize_prompt("<|im_start|>user\n" + std::string(inp.instructions) + "<|im_end|>\n");
-            if (ids.empty()) {
+            const auto instructions = tokenize_prompt(inp.instructions, false);
+            if (instructions.empty() ||
+                    !append_prompt_tokens("<|im_start|>user\n", prompt)) {
                 return false;
             }
-            for (llama_token token : ids) {
+            for (llama_token token : instructions) {
                 prompt.push_back({ token });
+            }
+            if (!append_prompt_tokens("<|im_end|>\n", prompt)) {
+                return false;
             }
         }
 
-        const auto ids = tokenize_prompt("<|im_start|>assistant\n" + std::string(inp.prompt, inp.prompt_len) +
-                                         "<|im_end|>\n<|im_start|>assistant\n");
-        // The reference slices three role tokens and five trailing chat tokens from this wrapper.
-        constexpr size_t role_tokens = 3;
-        constexpr size_t trailing_tokens = 5;
-        if (ids.size() <= role_tokens + trailing_tokens) {
+        const auto ids = tokenize_prompt(std::string(inp.prompt, inp.prompt_len), false);
+        if (ids.empty() || !append_prompt_tokens("<|im_start|>assistant\n", prompt)) {
             return false;
-        }
-        for (size_t i = 0; i < role_tokens; i++) {
-            prompt.push_back({ ids[i] });
         }
         mtmd::bitmap_ptr default_voice;
         mtmd_bitmap * speaker_ref = inp.speaker_ref;
@@ -470,7 +467,6 @@ private:
         }
 
         prompt.push_back({ tts_bos, codec_pad });
-        const auto text_end = ids.end() - trailing_tokens;
         std::vector<llama_token> trailing;
         size_t reference_frames = 0;
         if (inp.speaker_ref_text && inp.speaker_ref_text[0]) {
@@ -479,16 +475,16 @@ private:
                 LOG_ERR("mtmd_helper_gen_audio: Qwen3-TTS reference audio is invalid or exceeds the tokenizer length limit\n");
                 return false;
             }
-            if (!append_icl_prompt(inp, {ids.begin() + role_tokens, text_end}, reference_frames, prompt, trailing)) {
+            if (!append_icl_prompt(inp, ids, reference_frames, prompt, trailing)) {
                 return false;
             }
         } else if (inp.interleave_text) {
-            prompt.push_back({ ids[role_tokens], codec_bos });
-            trailing.assign(ids.begin() + role_tokens + 1, text_end);
+            prompt.push_back({ ids.front(), codec_bos });
+            trailing.assign(ids.begin() + 1, ids.end());
             trailing.push_back(tts_eos);
         } else {
-            for (auto it = ids.begin() + role_tokens; it != text_end; ++it) {
-                prompt.push_back({ *it, codec_pad });
+            for (llama_token token : ids) {
+                prompt.push_back({ token, codec_pad });
             }
             prompt.push_back({ tts_eos, codec_pad });
             prompt.push_back({ tts_pad, codec_bos });
@@ -516,14 +512,11 @@ private:
 
     bool append_icl_prompt(const mtmd_helper_gen_audio_inp & inp, const std::vector<llama_token> & text,
                            size_t n_frames, std::vector<prompt_row> & prompt, std::vector<llama_token> & trailing) {
-        constexpr size_t role_tokens = 3;
-        constexpr size_t suffix_tokens = 2;
-        const auto ref_ids = tokenize_prompt("<|im_start|>assistant\n" + std::string(inp.speaker_ref_text) + "<|im_end|>\n");
-        if (ref_ids.size() <= role_tokens + suffix_tokens) {
+        auto combined = tokenize_prompt(inp.speaker_ref_text, false);
+        if (combined.empty()) {
             LOG_ERR("mtmd_helper_gen_audio: invalid Qwen3-TTS reference transcript\n");
             return false;
         }
-        std::vector<llama_token> combined(ref_ids.begin() + role_tokens, ref_ids.end() - suffix_tokens);
         combined.insert(combined.end(), text.begin(), text.end());
         combined.push_back(tts_eos);
 
@@ -585,18 +578,26 @@ private:
         return false;
     }
 
-    std::vector<llama_token> tokenize_prompt(const std::string & text) const {
+    bool append_prompt_tokens(const char * wrapper, std::vector<prompt_row> & prompt) const {
+        const auto ids = tokenize_prompt(wrapper, true);
+        for (llama_token token : ids) {
+            prompt.push_back({ token });
+        }
+        return !ids.empty();
+    }
+
+    std::vector<llama_token> tokenize_prompt(const std::string & text, bool parse_special) const {
         if (text.size() >= INT32_MAX) {
             return {};
         }
         const int32_t len = (int32_t) text.size();
-        const int32_t required = llama_tokenize(vocab, text.c_str(), len, nullptr, 0, false, true);
+        const int32_t required = llama_tokenize(vocab, text.c_str(), len, nullptr, 0, false, parse_special);
         if (required >= 0 || required == INT32_MIN || (uint32_t) -required >= llama_n_ctx_seq(lctx)) {
             LOG_ERR("mtmd_helper_gen_audio: Qwen3-TTS prompt tokenization failed or exceeds context\n");
             return {};
         }
         std::vector<llama_token> ids(-required);
-        if (llama_tokenize(vocab, text.c_str(), len, ids.data(), -required, false, true) != -required) {
+        if (llama_tokenize(vocab, text.c_str(), len, ids.data(), -required, false, parse_special) != -required) {
             return {};
         }
         return ids;

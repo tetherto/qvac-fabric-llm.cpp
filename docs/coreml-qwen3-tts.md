@@ -2,11 +2,11 @@
 
 On Apple Silicon, libmtmd can run the Qwen3-TTS code predictor through Core ML with `CPU_AND_NE` compute units. The code predictor generates the 15 acoustic codes following each talker code. The talker, speaker encoder, and streaming waveform decoder use their selected GGML backends.
 
-Build with `-DMTMD_QWEN3TTS_COREML=ON`. A fresh build with `-DLLAMA_COREML=ON` enables it by default. The sidecar requires macOS 15 or iOS 18 and an available Apple Neural Engine.
+Build with `-DMTMD_QWEN3TTS_COREML=ON`. An empty `MTMD_QWEN3TTS_COREML` follows `LLAMA_COREML` on each configure. The sidecar requires macOS 15 or iOS 18 and an available Apple Neural Engine.
 
 ## Export and run
 
-Use Python 3.11 or later with `coremltools`, `torch`, and `numpy`. Export from the same GGUF projector file that libmtmd will load, including its quantization. The sidecar uses FP16 weights and compute. The exporter embeds the projector's SHA-256 in the compiled model metadata so a sidecar created from different weights is rejected.
+Use Python 3.11 or later with `coremltools`, `torch`, and `numpy`. Export from the same GGUF projector file that libmtmd will load, including its quantization. The sidecar uses FP16 weights and compute. Each prediction evaluates the prefix and projects only the requested acoustic head. Re-export and compile any older sidecar to use this contract. The exporter embeds the projector's SHA-256 in the compiled model metadata so a sidecar created from different weights is rejected.
 
 ```sh
 python tools/mtmd/export_qwen3tts_coreml.py "$MMPROJ" code-predictor.mlpackage

@@ -1851,6 +1851,12 @@ class GGUFWriter:
     def add_gen_audio_default_voice(self, value: str) -> None:
         self.add_string(Keys.ClipGenAudio.DEFAULT_VOICE, value)
 
+    def add_gen_audio_qwen3tts_supports_instructions(self, value: bool) -> None:
+        self.add_bool(Keys.ClipGenAudio.QWEN3TTS_SUPPORTS_INSTRUCTIONS, value)
+
+    def add_gen_audio_qwen3tts_voice_language(self, speaker: str, value: str) -> None:
+        self.add_string(Keys.ClipGenAudio.QWEN3TTS_VOICE_LANGUAGE.format(speaker=speaker), value)
+
     def add_xielu_alpha_p(self, values: Sequence[float]):
         self.add_array(Keys.xIELU.ALPHA_P, values)
 

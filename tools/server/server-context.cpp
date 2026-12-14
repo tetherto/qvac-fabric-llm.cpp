@@ -5837,8 +5837,13 @@ static json parse_tts_body(const server_http_req & req) {
         }
     }
     for (const char * k : { "stream", "interleave_text" }) {
-        if (body.contains(k) && body[k].is_string()) {
+        if (!body.contains(k) || body[k].is_boolean()) {
+            continue;
+        }
+        if (body[k] == "true" || body[k] == "false") {
             body[k] = body[k] == "true";
+        } else {
+            throw std::invalid_argument(std::string(k) + " must be true or false");
         }
     }
     return body;

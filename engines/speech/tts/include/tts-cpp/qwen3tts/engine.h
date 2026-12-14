@@ -37,6 +37,7 @@ struct SynthesisOptions {
     int top_k = 50;
     float top_p = 1.0f;
     float repetition_penalty = 1.05f;
+    uint32_t max_reference_seconds = 30; // positive; transcript cloning also obeys the codec limit
 };
 
 struct SynthesisResult {
@@ -63,6 +64,8 @@ public:
     SynthesisResult synthesize(const std::string & text, const SynthesisOptions & options = {});
     SynthesisResult synthesize_stream(const std::string & text, const AudioCallback & callback,
                                       const SynthesisOptions & options = {});
+    // Cancels the request active at the time of the call. Calls while idle have no effect.
+    // File loading and decoding run to completion before cancellation takes effect.
     void cancel() noexcept;
 
     int sample_rate() const noexcept;

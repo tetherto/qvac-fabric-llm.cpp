@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gguf-py"))
 from gguf import GGUFReader, dequantize  # noqa: E402
 
 
-CONTRACT_VERSION = "1"
+CONTRACT_VERSION = "2"
 ROPE_THETA = 1_000_000.0  # same as the Qwen3-TTS model loader
 CAUSAL_MASK_VALUE = -10_000.0  # stays finite when converted to FP16
 
@@ -135,12 +135,17 @@ class CodePredictor(torch.nn.Module):
                              if "a.gen.code.proj_in.bias" in weights.tensors else None)
         self.register_buffer("mask", torch.triu(torch.full((self.positions, self.positions), CAUSAL_MASK_VALUE), 1))
 
-    def forward(self, prefix, selector):
+    def encode_prefix(self, prefix):
         x = F.linear(prefix, self.projection, self.projection_bias) if self.projection is not None else prefix
         for layer in self.layers:
             x = layer(x, self.mask)
-        hidden = rms_norm(torch.matmul(selector, x), self.norm, self.eps)
-        return torch.cat([F.linear(hidden, head) for head in self.heads.unbind()], dim=1)
+        return x
+
+    def forward(self, prefix, head_index):
+        x = self.encode_prefix(prefix)
+        hidden = rms_norm(torch.index_select(x, 1, head_index + 1), self.norm, self.eps)
+        head = torch.index_select(self.heads, 0, head_index)
+        return torch.matmul(hidden, head.transpose(-1, -2))
 
 
 def export_model(mmproj: Path, output: Path):
@@ -150,14 +155,13 @@ def export_model(mmproj: Path, output: Path):
 
     model = CodePredictor(weights).eval()
     prefix = torch.zeros((1, model.positions, model.input_dim))
-    selector = torch.zeros((1, 1, model.positions))
-    selector[0, 0, 1] = 1.0
+    head_index = torch.zeros((1,), dtype=torch.int32)
     with torch.inference_mode():
-        traced = torch.jit.trace(model, (prefix, selector))
+        traced = torch.jit.trace(model, (prefix, head_index))
     converted = ct.convert(
         traced,
         inputs=[ct.TensorType(name="prefix", shape=prefix.shape, dtype=np.float32),
-                ct.TensorType(name="selector", shape=selector.shape, dtype=np.float32)],
+                ct.TensorType(name="head_index", shape=head_index.shape, dtype=np.int32)],
         outputs=[ct.TensorType(name="logits", dtype=np.float32)],
         minimum_deployment_target=ct.target.iOS18,
         compute_precision=ct.precision.FLOAT16,

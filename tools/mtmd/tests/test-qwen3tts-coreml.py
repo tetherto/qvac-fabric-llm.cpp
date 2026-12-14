@@ -12,7 +12,7 @@ import wave
 from coremltools.models.compute_plan import MLComputePlan
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_qwen3tts_coreml import CodePredictor, GGUFReader, PredictorWeights, ct, np, torch  # noqa: E402
+from export_qwen3tts_coreml import CodePredictor, GGUFReader, PredictorWeights, ct, np, rms_norm, torch  # noqa: E402
 
 
 COREML_ENV = "MTMD_QWEN3TTS_COREML_MODEL"
@@ -42,11 +42,14 @@ def check_logits(path, mmproj):
     for position in (1, reference.positions // 2, reference.positions - 1):
         prefix = np.zeros((1, reference.positions, reference.input_dim), dtype=np.float32)
         prefix[0, :position + 1] = rng.normal(0, 0.5, size=(position + 1, reference.input_dim))
-        selector = np.zeros((1, 1, reference.positions), dtype=np.float32)
-        selector[0, 0, position] = 1.0
+        head_index = np.array([position - 1], dtype=np.int32)
         with torch.inference_mode():
-            reference_logits = reference(torch.from_numpy(prefix), torch.from_numpy(selector)).numpy()[0, position - 1]
-        output_logits = model.predict({"prefix": prefix, "selector": selector})["logits"][0, position - 1]
+            hidden = reference.encode_prefix(torch.from_numpy(prefix))[0, position]
+            hidden = rms_norm(hidden, reference.norm, reference.eps)
+            reference_logits = torch.nn.functional.linear(hidden, reference.heads[position - 1]).numpy()
+        logits = model.predict({"prefix": prefix, "head_index": head_index})["logits"]
+        assert logits.shape == (1, 1, reference_logits.size)
+        output_logits = logits[0, 0]
         cosine = np.dot(reference_logits, output_logits) / np.linalg.norm(reference_logits) / np.linalg.norm(output_logits)
         assert cosine > COSINE_THRESHOLD, f"position {position}: logit cosine {cosine}"
         print(f"position {position}: logit cosine {cosine:.6f}")

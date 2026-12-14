@@ -1,3 +1,4 @@
+#include "gguf.h"
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-graph.h"
@@ -5,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -210,9 +213,88 @@ static bool test_memory_estimate(const char * projector) {
 
     const size_t predictor_bytes = ggml_backend_sched_get_buffer_size(predictor.get(), backends.backend_cpu);
     const size_t decoder_bytes = ggml_backend_sched_get_buffer_size(backends.sched.get(), backends.backend_cpu);
-    const size_t both = model.mem_weights.at(cpu) + predictor_bytes + decoder_bytes;
+    size_t reference_bytes = 0;
+    if (model.has_ref_encoder()) {
+        const int max_samples = mtmd_hparams::qwen3tts_max_ref_seconds * model.hparams.audio_sample_rate;
+        batch.entries.front().set_size({max_samples, 1}, true, true);
+        mtmd_subctx_encode_params reference;
+        reference.gen_process = MTMD_SUBCTX_GEN_PROCESS_TOKENIZE;
+        auto reference_graph = mtmd_get_graph_builder(&context, batch, &reference, &decoder_meta);
+        std::vector<size_t> sizes(backends.ptrs.size());
+        auto probe = backends.create_scheduler(model.max_nodes);
+        if (!probe || !ggml_backend_sched_reserve_size(probe.get(), reference_graph->build(), sizes.data())) {
+            return false;
+        }
+        reference_bytes = sizes.front();
+        if (reference_bytes == 0) {
+            return false;
+        }
+    }
+    const size_t both = model.mem_weights.at(cpu) + predictor_bytes + std::max({predictor_bytes, decoder_bytes, reference_bytes});
     const auto actual = estimate.backend_mem_usage.find(cpu);
     return predictor_bytes > 0 && decoder_bytes > 0 && actual != estimate.backend_mem_usage.end() && actual->second >= both;
+}
+
+static bool test_reference_codebook_shapes(const char * projector) {
+    ggml_context * tensor_ctx = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> original(
+        gguf_init_from_file(projector, {true, &tensor_ctx}), gguf_free);
+    ggml_context_ptr tensors(tensor_ctx);
+    if (!original) {
+        return false;
+    }
+    if (!ggml_get_tensor(tensors.get(), "a.gen.enc.quant.rest.codebook.weight")) {
+        return true; // Speaker-embedding-only projector.
+    }
+
+    const char * names[] = {
+        "a.gen.wav.quant.first.codebook.weight",
+        "a.gen.wav.quant.rest.codebook.weight",
+        "a.gen.wav.quant.rest.codebook.weight",
+    };
+    const int axes[] = {1, 1, 2};
+    ggml_context_ptr replacement(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+    const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() / ("qwen3tts-codebook-shape-" + std::to_string(timestamp) + ".gguf");
+    struct RemoveFile {
+        const std::filesystem::path & path;
+        ~RemoveFile() {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    } remove_file{path};
+
+    mtmd_model_params params;
+    params.no_alloc = true;
+    const auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    for (size_t i = 0; i < std::size(names); ++i) {
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> header(gguf_init_empty(), gguf_free);
+        gguf_set_kv(header.get(), original.get());
+        ggml_reset(replacement.get());
+        for (auto * tensor = ggml_get_first_tensor(tensors.get()); tensor; tensor = ggml_get_next_tensor(tensors.get(), tensor)) {
+            if (std::string_view(tensor->name) == names[i]) {
+                std::array<int64_t, GGML_MAX_DIMS> extents;
+                std::copy_n(tensor->ne, extents.size(), extents.begin());
+                extents[axes[i]] /= 2;
+                auto * smaller = ggml_new_tensor(replacement.get(), tensor->type, ggml_n_dims(tensor), extents.data());
+                gguf_add_tensor(header.get(), ggml_set_name(smaller, tensor->name));
+            } else {
+                gguf_add_tensor(header.get(), tensor);
+            }
+        }
+        if (!gguf_write_to_file(header.get(), path.string().c_str(), true)) {
+            return false;
+        }
+        try {
+            mtmd_model_load(path.string().c_str(), params, ggml_backend_dev_buffer_type(cpu));
+            return false;
+        } catch (const std::runtime_error & e) {
+            if (std::string_view(e.what()).find("unexpected reference encoder shape") == std::string_view::npos) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 static bool test_qkv_packing_retry() {
@@ -261,7 +343,11 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
     if (!test_memory_estimate(mmproj_path)) {
-        std::fprintf(stderr, "Qwen3-TTS memory estimate did not cover both GGML scheduler reservations\n");
+        std::fprintf(stderr, "Qwen3-TTS memory estimate did not cover the shared peak and cached predictor\n");
+        return 1;
+    }
+    if (!test_reference_codebook_shapes(mmproj_path)) {
+        std::fprintf(stderr, "Qwen3-TTS did not reject an incompatible decoder codebook\n");
         return 1;
     }
     auto model_params = llama_model_default_params();

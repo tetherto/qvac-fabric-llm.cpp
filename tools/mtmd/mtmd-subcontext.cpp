@@ -279,13 +279,21 @@ std::map<ggml_backend_dev_t, size_t> mtmd_subcontext::estimate_qwen3tts_compute(
     batch.entries.emplace_back().set_size({1, 1}, false, true);
     const auto decoder_sizes = measure(batch, decoder);
 
-    // The shared scheduler also reserves the predictor warmup graph.
-    // Its peak reservation can coexist with the cached predictor.
+    std::vector<size_t> reference_sizes(backends.ptrs.size());
+    if (model.has_ref_encoder()) {
+        mtmd_subctx_encode_params reference;
+        reference.gen_process = MTMD_SUBCTX_GEN_PROCESS_TOKENIZE;
+        const int max_samples = mtmd_hparams::qwen3tts_max_ref_seconds * model.hparams.audio_sample_rate;
+        batch.entries.front().set_size({max_samples, 1}, true, true);
+        reference_sizes = measure(batch, reference);
+    }
+
+    // The shared scheduler's peak reservation can coexist with the cached predictor.
     std::map<ggml_backend_dev_t, size_t> result;
     for (size_t i = 0; i < backends.ptrs.size(); ++i) {
         auto backend = backends.ptrs[i];
         const size_t shared_size = ggml_backend_sched_get_buffer_size(backends.sched.get(), backend);
-        const size_t shared_peak = std::max({shared_size, decoder_sizes[i], predictor_sizes[i]});
+        const size_t shared_peak = std::max({shared_size, decoder_sizes[i], predictor_sizes[i], reference_sizes[i]});
         result[ggml_backend_get_device(backend)] += shared_peak + predictor_sizes[i];
     }
     return result;
