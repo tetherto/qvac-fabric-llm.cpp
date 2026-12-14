@@ -13,6 +13,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "qvac-vm-trace.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -2621,7 +2622,17 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->prev_graph_size = 0;
 
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*4*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+    const bool tracing = qvac_vm_trace_enabled();
+    const auto trace = [](const char * line) { GGML_LOG_ERROR("%s\n", line); };
+    if (tracing) {
+        qvac_vm_trace(trace, "scheduler_alloc_begin", sched, sched->context_buffer_size, 0, 0, graph_size);
+    }
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+    if (tracing) {
+        const int error = sched->context_buffer ? 0 : errno;
+        qvac_vm_trace(trace, "scheduler_alloc_end", sched, sched->context_buffer_size,
+                      reinterpret_cast<uintptr_t>(sched->context_buffer), error, graph_size, !sched->context_buffer);
+    }
 
     const int initial_splits_capacity = 16;
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
@@ -2680,7 +2691,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->leaf_backend_ids);
     free(sched->prev_node_backend_ids);
     free(sched->prev_leaf_backend_ids);
+    const bool tracing = qvac_vm_trace_enabled();
+    const auto address = reinterpret_cast<uintptr_t>(sched->context_buffer);
     free(sched->context_buffer);
+    if (tracing) {
+        qvac_vm_trace([](const char * line) { GGML_LOG_ERROR("%s\n", line); },
+                      "scheduler_free", sched, sched->context_buffer_size, address);
+    }
     free(sched->graph.nodes);
     free(sched->graph.leafs);
     free(sched);

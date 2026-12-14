@@ -1,6 +1,7 @@
 #include "llama-mmap.h"
 
 #include "llama-impl.h"
+#include "../ggml/src/qvac-vm-trace.h"
 
 #include "ggml.h"
 
@@ -949,9 +950,19 @@ struct llama_mmap::impl {
         // MAP_POPULATE would fault in the lazy ranges too
         if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
 #endif
+        const bool tracing = qvac_vm_trace_enabled();
+        const auto trace = [](const char * line) { LLAMA_LOG_ERROR("%s\n", line); };
+        if (tracing) {
+            qvac_vm_trace(trace, "model_mmap_begin", this, size, 0, 0, 0, true);
+        }
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
+        const int map_error = addr == MAP_FAILED ? errno : 0;
+        if (tracing) {
+            qvac_vm_trace(trace, "model_mmap_end", this, size,
+                          addr == MAP_FAILED ? 0 : reinterpret_cast<uintptr_t>(addr), map_error, 0, addr == MAP_FAILED);
+        }
         if (addr == MAP_FAILED) {
-            throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
+            throw std::runtime_error(format("mmap failed: %s", strerror(map_error)));
         }
 
         // page-aligned madvise over [beg, end), clamped to the file
@@ -1012,9 +1023,7 @@ struct llama_mmap::impl {
 
         void * next_page_start = (uint8_t *) addr + first;
 
-        if (munmap(next_page_start, len)) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
-        }
+        unmap(next_page_start, len);
 
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
@@ -1033,11 +1042,21 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+    void unmap(void * start, size_t length) {
+        const auto address = reinterpret_cast<uintptr_t>(start);
+        const int error = munmap(start, length) == 0 ? 0 : errno;
+        if (qvac_vm_trace_enabled()) {
+            qvac_vm_trace([](const char * line) { LLAMA_LOG_ERROR("%s\n", line); },
+                          "model_munmap", this, length, address, error);
+        }
+        if (error) {
+            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(error));
+        }
+    }
+
     ~impl() {
         for (const auto & frag : mapped_fragments) {
-            if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
-                LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
-            }
+            unmap((char *) addr + frag.first, frag.second - frag.first);
         }
     }
 #elif defined(_WIN32)
