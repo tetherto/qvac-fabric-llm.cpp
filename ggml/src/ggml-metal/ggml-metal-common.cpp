@@ -351,9 +351,13 @@ bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
     // drops from 2240 to 2217 t/s on Qwen4-35B-A3B Q8_0)
     static const int64_t srt_max = getenv("GGML_METAL_MMID_SRT_MAX") ? atoi(getenv("GGML_METAL_MMID_SRT_MAX")) : GGML_METAL_MMID_SRT_MAX;
 
+    // GGML_METAL_MMID_SRT_MIN_KQ / _KQ_SHORT: the k-quant minimums (long and short rows)
+    static const int64_t min_kq  = getenv("GGML_METAL_MMID_SRT_MIN_KQ")       ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ"))       : GGML_METAL_MMID_SRT_MIN;
+    static const int64_t min_kqs = getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT") ? atoi(getenv("GGML_METAL_MMID_SRT_MIN_KQ_SHORT")) : GGML_METAL_MMID_SRT_MIN_SHORT;
+
     const int64_t min_tokens =
         src0->type == GGML_TYPE_Q8_0 ? GGML_METAL_MMID_SRT_MIN_Q8_0 :
-        src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? GGML_METAL_MMID_SRT_MIN_SHORT : GGML_METAL_MMID_SRT_MIN;
+        src0->ne[0] <= GGML_METAL_MMID_SRT_SHORT_K ? min_kqs : min_kq;
 
     return ggml_metal_has_tensor_mmid() && type_ok && ggml_metal_mmid_map0_ok(ids->ne[0]) &&
         src0->ne[0] % 32 == 0 && src0->ne[0] >= 64 && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&

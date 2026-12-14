@@ -2131,6 +2131,13 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
             break;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
+            // the tile kernels only (kernel_mul_mv_k6_r32_f32_impl, kernel_mul_mm_id_srt_glu)
+            if (!ggml_metal_tensor_is_r32(src0)) {
+                return false;
+            }
+            break;
         default:
             return false;
     }
@@ -2146,9 +2153,9 @@ static bool ggml_metal_fusion_mul_mv_glu_decode_ok(const ggml_tensor * mm, ggml_
         if (mm->op == GGML_OP_MUL_MAT && mm->ne[1] != 1) {
             return false;
         }
-        // several tokens: the mat-vec path, or q8_0 on the sorted kernel (kernel_mul_mm_id_srt_glu)
+        // several tokens: the mat-vec path, or q8_0 and the k-quant tiles on the sorted kernel (kernel_mul_mm_id_srt_glu)
         if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] != 1 && !ggml_metal_fusion_mul_mv_id_glu_tokens_ok(mm) &&
-            !(src0->type == GGML_TYPE_Q8_0 && ggml_metal_op_mul_mat_id_use_srt(mm))) {
+            !((src0->type == GGML_TYPE_Q8_0 || ggml_metal_tensor_is_r32(src0)) && ggml_metal_op_mul_mat_id_use_srt(mm))) {
             return false;
         }
     }
@@ -2249,6 +2256,11 @@ static bool ggml_metal_fusion_check_moe_srt(
     if (down->src[1] != glu || down->src[2] != gate->src[2] || gate->ne[2] <= 1 || down->ne[2] != gate->ne[2] ||
         down->src[0]->ne[2] != gate->src[0]->ne[2] ||
         !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
+        return false;
+    }
+    // the down pass reads the gate/up pass's tile list: both weights in tiles or neither (a tiled q4_K gate with a q6_K
+    // down in rows gave garbage)
+    if (ggml_metal_tensor_is_r32(gate->src[0]) != ggml_metal_tensor_is_r32(down->src[0])) {
         return false;
     }
 
