@@ -477,7 +477,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         ggml_tensor * output = build_recurrent_ragged(inp, qkv_mixed, conv_kernel, gate, beta,
                 head_k_dim, num_k_heads, head_v_dim, num_v_heads, il);
 
-        ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
+        // z is a strided view with merged qkv|z weights (attn_qkv_gate), as in the path below
+        ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
         ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
         ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
         cur = build_lora_mm(model.layers[il].ssm_out, final_output);
