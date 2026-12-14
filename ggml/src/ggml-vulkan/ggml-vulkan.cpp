@@ -14339,10 +14339,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     // the same rows of each expert so a repeated expert can hit the L2 cache
     // before unrelated rows evict it. One workgroup still computes the same
     // rows, with the same dot products, reduction order and epilogue.
-    static const int batch_kb = [] {
+    // Use wider stripes for larger batches so each stripe still covers
+    // enough adjacent rows to amortize fetching the expert ids.
+    static const auto stripe_kb = []() -> std::array<int, 2> {
         const char * env = getenv("GGML_VK_MMID_BATCH_KB");
-        return env ? atoi(env) : 4096;
+        return env ? std::array<int, 2>{atoi(env), atoi(env)} : std::array<int, 2>{4096, 16384};
     }();
+    const int batch_kb = stripe_kb[nei1 > 8];
     const bool batch = batch_kb != 0 && nei0 == 8 && nei1 > 1 && ggml_vk_is_gfx1151(ctx->device) &&
             (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
     const uint32_t n_dispatches = batch ? 1 : (uint32_t) nei1;
@@ -14519,6 +14522,17 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 // The most tokens at which MUL_MAT_ID runs the per-token mat-vec. On RADV RDNA3 it beats the GEMM's one-row-per-expert
 // tiles up to 16 tokens (Qwen4-35B-A3B experts at a speculative verify).
 static uint32_t ggml_vk_mul_mat_vec_id_max_tokens(const vk_device & device) {
+    // Packed verification often just crosses the usual 16-token cutoff.
+    // On Strix Halo the per-token kernel is faster there. This changes
+    // rounding vs GEMM, so keep the wider range opt-in.
+    static const uint32_t strix_max = [] {
+        const char * env = getenv("GGML_VK_MMID_VEC_MAX");
+        return env ? uint32_t(std::clamp(atoi(env), int(mul_mat_vec_id_max_tokens_radv_rdna3), 32)) :
+                     mul_mat_vec_id_max_tokens_radv_rdna3;
+    }();
+    if (strix_max > mul_mat_vec_id_max_tokens_radv_rdna3 && ggml_vk_is_gfx1151(device)) {
+        return strix_max;
+    }
     return ggml_vk_is_radv_rdna3(device) ? mul_mat_vec_id_max_tokens_radv_rdna3 : mul_mat_vec_id_max_tokens;
 }
 

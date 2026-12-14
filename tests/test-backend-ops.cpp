@@ -31114,6 +31114,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Boundary of the optional wider Strix Halo verification path.
+    for (int bs : {28, 29}) {
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, true, 512, bs, 2048));
+        }
+        for (ggml_type type : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(with_vec_scale_check(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512, 1, true)));
+        }
+    }
+
     // MUL_MAT_ID+MUL on the GEMM path (router weights applied in the int8 MMQ epilogue on Vulkan):
     // ragged expert counts, ragged M (packed vec4 tail) and odd M (per-element store)
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K}) {
