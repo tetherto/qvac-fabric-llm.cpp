@@ -5765,6 +5765,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    const char * q8_0_8 = getenv("GGML_VK_MMVQ_Q8_0_8");
+    if (ggml_vk_is_gfx1151(device) && device->integer_dot_product && device->subgroup_basic &&
+        device->subgroup_arithmetic && device->subgroup_size_control && device->subgroup_require_full_support &&
+        device->subgroup_size == 64 && (!q8_0_8 || atoi(q8_0_8) != 0)) {
+        ggml_vk_create_pipeline(device, device->pipeline_mmvq_q8_0_8, "mmvq_q8_0_8",
+                                mmvq_q8_0_8_len, mmvq_q8_0_8_data, "main", 3,
+                                sizeof(uint32_t), {1, 1, 1}, {}, 1, true, true, 64);
+    }
+
     // Use the same 64-lane reduction as the generic matrix-vector product.
     const char * q45 = getenv("GGML_VK_MMID_Q45");
     if (ggml_vk_is_gfx1151(device) && device->integer_dot_product && device->subgroup_basic &&
@@ -11945,6 +11954,20 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             ctx->prealloc_y_need_sync = true;
             return;
         }
+    }
+
+    // Eight-column verification of the Qwen4 input projection. Read the
+    // original Q8_0 blocks directly, including their 16-bit row alignment.
+    if (ctx->device->pipeline_mmvq_q8_0_8 && quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 &&
+        !swap_inputs && !transpose_d && !swiglu && !epilogue_ops && ne11 == 8 && ne00 == 2048 && ne01 == 12288 &&
+        src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        vk_pipeline & pipe = ctx->device->pipeline_mmvq_q8_0_8;
+        ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+        const std::array<uint32_t, 1> pc { uint32_t(ne01) };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { d_X, d_Y, d_Out }, pc, { uint32_t(ne01), 1, 1 });
+        ctx->prealloc_y_need_sync = true;
+        return;
     }
 
     if (ctx->device->pipeline_mmvq_q4_k_tile && quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 &&

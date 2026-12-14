@@ -1,0 +1,54 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "integer_dot.glsl"
+#include "types.glsl"
+
+// A 64-lane wave computes one row of the 2048-wide projection for
+// eight tokens. Each lane consumes eight coefficients of a Q8_0 block.
+// Keep the four partial products in the same order as mul_mat_vecq.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Weights { block_q8_0_packed16 a[]; };
+layout(binding = 1, std430) readonly buffer Inputs { block_q8_1_x4_packed64 b[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint rows; } p;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint part = (lane % 4) * 4;
+    float acc[8];
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        acc[j] = 0.0f;
+    }
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        ivec4 weights;
+        vec2 scales;
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            const uint ix = row * 64 + i * 32 + h * 16 + lane / 4;
+            scales[h] = float(a[ix].d);
+            weights[2 * h    ] = pack32(i16vec2(a[ix].qs[part],     a[ix].qs[part + 1]));
+            weights[2 * h + 1] = pack32(i16vec2(a[ix].qs[part + 2], a[ix].qs[part + 3]));
+        }
+        [[unroll]] for (uint j = 0; j < 8; ++j) {
+            const uint iy = j * 16 + i * 8 + lane / 16;
+            const ivec2 v0 = b[iy].qs[lane % 16];
+            const ivec2 v1 = b[iy + 4].qs[lane % 16];
+            const float d0 = float(b[iy].ds[(lane / 4) % 4].x);
+            const float d1 = float(b[iy + 4].ds[(lane / 4) % 4].x);
+            const int q0 = dotPacked4x8EXT(weights.x, v0.x) + dotPacked4x8EXT(weights.y, v0.y);
+            const int q1 = dotPacked4x8EXT(weights.z, v1.x) + dotPacked4x8EXT(weights.w, v1.y);
+            acc[j] += float(q0) * scales.x * d0;
+            acc[j] += float(q1) * scales.y * d1;
+        }
+    }
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        const float sum = subgroupAdd(acc[j]);
+        if (lane == 0) {
+            y[j * p.rows + row] = sum;
+        }
+    }
+}

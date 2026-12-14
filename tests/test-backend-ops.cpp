@@ -30297,6 +30297,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_draft_shortlist(false));
     test_cases.emplace_back(new test_draft_shortlist(true));
 
+    // Full-width Qwen4 verification and the adjacent general mat-vec path.
+    for (int n : {7, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048,
+                                                {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    }
+
     // Eight-token draft projections, with weights in a persistent buffer.
     for (int k : {2048, 6144, 10240}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, k,
