@@ -255,15 +255,15 @@ jobs:
           # archs = the qvac-fabric vcpkg port's CMAKE_CUDA_ARCHITECTURES (arm64 = DGX Spark only)
           - build: 'x64'
             os: ubuntu-24.04
-            cuda: '13.5.0'
-            label: '13.5'
+            cuda: '13.0.3'
+            label: '13.0'
             archs: '75-virtual;80-real;86-real;89-real;90-virtual;120a-real'
             defines: ''
           # the port's spark-attention.cmake adds the MiniMax-H3 FlashAttention kernels on arm64
           - build: 'arm64'
             os: ubuntu-24.04-arm
-            cuda: '13.5.0'
-            label: '13.5'
+            cuda: '13.0.3'
+            label: '13.0'
             archs: '121a-real'
             defines: '-DGGML_CUDA_H3_FLASH_ATTN=ON'
 
@@ -319,6 +319,8 @@ jobs:
         id: cmake_build
         # CUDA options of the qvac-fabric vcpkg port; Vulkan is built beside CUDA as in the port
         run: |
+          # the port pins nvcc 13.0.88: newer PTX is refused by the DGX Spark driver
+          nvcc --version | grep -q 'V13.0.88' || { nvcc --version; echo "::error::expected nvcc 13.0.88"; exit 1; }
           cmake -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
@@ -552,7 +554,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - cuda: '13.5'
+          - cuda: '13.0'
             arch: x64
             defines: ''
 
@@ -584,6 +586,8 @@ jobs:
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch == 'x64' && 'x64' || 'amd64_arm64' }}
+          rem the port pins nvcc 13.0.88
+          nvcc --version | findstr /C:"V13.0.88" || exit /b 1
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DGGML_BACKEND_DL=ON ^
             -DGGML_CPU=OFF ^
