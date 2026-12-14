@@ -1120,22 +1120,36 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
 
     // a candidate of draft probability q at depth d is accepted, once its parent is, with probability
     // p = sigmoid(slope * logit(q) + b_d) (the last b for deeper rows), capped by what the siblings before it leave of 1.
-    // The nodes are the largest products of p along their paths. The default fits the target's greedy choices on
-    // Qwen4-35B-A3B with the RadixArk DFlash2 draft (3,532 steps of 16 essays): the draft's top candidate at q 0.70 is
-    // accepted at 0.63 at depth 1, at q 0.58 only at 0.35 at depth 7, so trusting q builds chains too deep.
-    // LLAMA_SPEC_TREE_CAL="slope,b_1,..,b_n" ('/' also separates) overrides it, a single value ranks by q
+    // The nodes are the largest products of p along their paths. The default is a fit for one pair only, the target's
+    // greedy choices on Qwen4-35B-A3B with the RadixArk DFlash2 draft (3,532 steps of 16 essays): there the draft's top
+    // candidate at q 0.70 is accepted at 0.63 at depth 1, at q 0.58 only at 0.35 at depth 7, so trusting q builds chains
+    // too deep. Other targets and drafts need their own fit: LLAMA_SPEC_TREE_CAL="slope,b_1,..,b_n" ('/' also
+    // separates) overrides it, a single value ranks by q. A list that does not parse keeps the default
     static const std::vector<float> cal = [] {
-        std::vector<float> v = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
-        if (const char * e = getenv("LLAMA_SPEC_TREE_CAL")) {
-            v.clear();
-            std::string str = e;
-            std::replace(str.begin(), str.end(), '/', ','); // '/' also separates, for env lists split at commas
-            for (const auto & x : string_split<std::string>(str, ',')) {
-                v.push_back(std::stof(x));
+        const std::vector<float> cal_qwen4_35b_a3b_dflash2 = { 0.829f, -0.44f, -0.71f, -0.90f, -0.98f, -1.10f, -1.16f, -1.09f };
+        const char * e = getenv("LLAMA_SPEC_TREE_CAL");
+        if (e == nullptr) {
+            return cal_qwen4_35b_a3b_dflash2;
+        }
+        std::string str = e;
+        std::replace(str.begin(), str.end(), '/', ','); // '/' also separates, for env lists split at commas
+        std::vector<float> v;
+        for (const auto & x : string_split<std::string>(str, ',')) {
+            const std::string s = string_strip(x);
+            char * end = nullptr;
+            const float f = std::strtof(s.c_str(), &end);
+            if (s.empty() || end != s.c_str() + s.size() || !std::isfinite(f)) {
+                LOG_WRN("%s: LLAMA_SPEC_TREE_CAL=\"%s\" is not a list of numbers, the default is kept\n",
+                        "common_speculative_lattice_tree", e);
+                return cal_qwen4_35b_a3b_dflash2;
             }
+            v.push_back(f);
         }
         return v;
     }();
+
+    // q is kept this far inside (0, 1), so that logit(q) stays finite at q = 0 or 1
+    static constexpr float q_eps = 1e-7f;
 
     // log estimates of the candidates of row i (1 .. n_rows - 1) after candidate pred of row i - 1 (row 1: the anchor, pred 0)
     std::vector<float> lp(top_k);
@@ -1161,7 +1175,7 @@ void common_speculative_lattice_tree(const float * rows, size_t row_stride, int3
         std::sort(by_q.begin(), by_q.end(), [&](int32_t a, int32_t c) { return lp[a] > lp[c]; });
         float left = 1.0f;
         for (const int32_t k : by_q) {
-            const float q  = std::min(std::max(std::exp(lp[k]), 1e-7f), 1.0f - 1e-7f);
+            const float q  = std::min(std::max(std::exp(lp[k]), q_eps), 1.0f - q_eps);
             const float pk = std::min(left, 1.0f / (1.0f + std::exp(-(cal[0] * std::log(q / (1.0f - q)) + b))));
             left  -= pk;
             lp[k]  = pk > 0.0f ? std::log(pk) : -INFINITY;
@@ -2092,10 +2106,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
-        // LLAMA_SPEC_TREE=1: a tree of the most likely draft tokens instead of the greedy chain, LLAMA_SPEC_TREE_N nodes
-        // (default: as many as the chain)
-        static const bool    spec_tree   = getenv("LLAMA_SPEC_TREE") && atoi(getenv("LLAMA_SPEC_TREE")) != 0;
-        static const int32_t spec_tree_n = getenv("LLAMA_SPEC_TREE_N") ? atoi(getenv("LLAMA_SPEC_TREE_N")) : 0;
+        // a tree of the most likely draft tokens instead of the greedy chain for the sequences whose caller asks for one
+        // (result_parents: the server, with LLAMA_SPEC_TREE=1), of LLAMA_SPEC_TREE_N nodes (default: as many as the chain)
+        const int32_t spec_tree_n = common_spec_tree_env_get().n;
 
         // a causal draft computes each row of a block from the rows before it only (the attention and the convs look
         // back), so a block of the step's longest draft yields the same lattice rows as a full block, from fewer rows
@@ -2107,7 +2120,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 if (!dp.drafting) {
                     continue;
                 }
-                const bool tree = spec_tree && !(params.probabilistic && dp.result_q) && dp.result_parents;
+                const bool tree = !(params.probabilistic && dp.result_q) && dp.result_parents;
                 n_need = std::max(n_need, tree || dp.n_max <= 0 ? params.n_max : std::min(params.n_max, dp.n_max));
             }
             n_draft = std::max(1, std::min(n_draft, n_need));
@@ -2147,7 +2160,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
                 }
 
-                if (spec_tree && !sample && dp.result_parents) {
+                if (!sample && dp.result_parents) {
                     common_speculative_lattice_tree(lattice + (size_t) beg * n_embd_dec, n_embd_dec, n_block_tokens, selector_top_k,
                             spec_tree_n > 0 ? spec_tree_n : n_block_tokens - 1, result, *dp.result_parents, dp.result_est);
                 } else {
