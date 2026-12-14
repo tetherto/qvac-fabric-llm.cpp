@@ -564,6 +564,7 @@ llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-model-load-meta-only.cpp  LABEL behavior)
 llama_build_and_test(test-speculative-draft-mismatch.cpp LABEL behavior)
 llama_build_and_test(test-speculative-rs-budget.cpp LABEL behavior)
+llama_build_and_test(test-ngram-simple.cpp LABEL behavior)
 llama_build_and_test(test-spec-draft-rate.cpp LABEL behavior)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")

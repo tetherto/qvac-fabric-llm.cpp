@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ngram-map.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -50,65 +51,43 @@ llama_tokens common_ngram_simple_draft(
         const common_ngram_simple_config & config,
         const llama_tokens & tokens, llama_token sampled) {
 
-    // Simple implementation of self-speculative decoding without a draft model.
-    //
-    const size_t cur_len = tokens.size();
+    const size_t n = config.size_ngram;
+    const size_t m = config.size_mgram;
+    const size_t len = tokens.size(); // sampled is the next token, at index len
 
-    const size_t n_draft_min = config.size_ngram; // size of n-gram to lookup in token history
-    const size_t n_draft_max = config.size_mgram; // the m-gram following the found n-gram is used for draft
-
-    // vector for tokens we want to verify.
-    // return empty vector if there is no match.
-    llama_tokens draft_tokens;
-
-    // We need at least n_draft_min + n_draft_max + 1 tokens.
-    if (cur_len <= static_cast<size_t>(n_draft_min + n_draft_max + 1)) {
-        return draft_tokens;
+    if (n == 0 || m == 0 || len < n) {
+        return {};
     }
 
-    // pattern search
-    llama_tokens pattern;
-    pattern.reserve(n_draft_min);
-    for (size_t j = cur_len - n_draft_min + 1; j < cur_len; ++j) {
-        pattern.push_back(tokens[j]);
-    }
-    pattern.push_back(sampled); // add the last token to the pattern
-
-    size_t match_pos = 0; // we ignore position 0, position 0 == no match
-                          // search backwards, but skip the current match (we are currently there)
-    for (size_t j = cur_len - n_draft_min - 1; j > 0; --j) {
-        bool match = true;
-        for (size_t k = 0; k < pattern.size(); ++k) {
-            if (tokens[j + k] != pattern[k]) {
-                match = false;
-                break;
+    // Search from the nearest previous occurrence, comparing the final token first.
+    // An overlapping match (distance <= n) proves that the suffix contains at
+    // least two complete periods. Continue it even if no full m-gram fits in the
+    // history. Each proposed token still goes through the ordinary verifier.
+    const size_t at = len + 1 - n;
+    for (size_t distance = 1; distance <= at; ++distance) {
+        if (tokens[len - distance] != sampled ||
+                !std::equal(tokens.begin() + at, tokens.end(), tokens.begin() + (at - distance))) {
+            continue;
+        }
+        if (distance <= n) {
+            // Avoid extrapolating long runs from just one or two matching tokens.
+            if (n + distance < 6) {
+                continue;
             }
+            llama_tokens draft;
+            draft.reserve(m);
+            for (size_t i = 0; i < m; ++i) {
+                const size_t pos = len + 1 - distance + i % distance;
+                draft.push_back(pos == len ? sampled : tokens[pos]);
+            }
+            return draft;
         }
-        if (match) {
-            match_pos = j;
-            break;
-        }
-    }
-    if (match_pos == 0) {
-        return draft_tokens;
-    }
 
-    const size_t copy_max = std::min(
-            n_draft_max,
-            cur_len - (match_pos + n_draft_min)
-            );
-    if (copy_max < n_draft_min) {
-        return draft_tokens;
+        const size_t count = std::min(m, distance - 1);
+        const auto start = tokens.begin() + (len + 1 - distance);
+        return llama_tokens(start, start + count);
     }
-    LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",
-            __func__, cur_len,
-            match_pos, pattern.size(), copy_max);
-
-    draft_tokens.reserve(copy_max);
-    for (size_t j = 0; j < copy_max; ++j) {
-        draft_tokens.push_back(tokens[match_pos + n_draft_min + j]);
-    }
-    return draft_tokens;
+    return {};
 }
 
 
