@@ -1031,6 +1031,9 @@ void qvac_fabric_server_set_logger(qvac_fabric_server_log_cb callback, void * us
                 (std::strstr(text, "QVAC_MEM_DIAG") || std::strstr(text, "QVAC_SERVER_DIAG"))) {
                 std::fputs(text, stderr);
                 std::fflush(stderr);
+                // Embedded mobile hosts collect the addon log queue rather
+                // than stderr. Relay diagnostics through its unfiltered level.
+                logger(0, text, logger_user);
                 return;
             }
             const int priority = level == GGML_LOG_LEVEL_ERROR ? 0 :
