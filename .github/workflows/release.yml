@@ -93,7 +93,8 @@ jobs:
         uses: ./.github/actions/get-tag-name
 
       - name: Create and push git tag
-        if: ${{ steps.check.outputs.should_release == 'true' }}
+        # only branches the publisher accepts: feature-branch tags can never be deleted
+        if: ${{ steps.check.outputs.should_release == 'true' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/temp-')) }}
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
@@ -218,6 +219,7 @@ jobs:
             ${{ env.QVAC_DL_ARGS }} \
             -DGGML_VULKAN=ON \
             ${{ env.QVAC_LINUX_LIBCXX_ARGS }} \
+            -DLLAMA_BUILD_BORINGSSL=ON \
             ${{ env.CMAKE_ARGS }}
           cmake --build build --config Release -j $(nproc)
 
@@ -328,6 +330,7 @@ jobs:
             ${{ env.QVAC_DL_ARGS }} \
             -DGGML_VULKAN=ON \
             ${{ env.QVAC_LINUX_LIBCXX_ARGS }} \
+            -DLLAMA_BUILD_BORINGSSL=ON \
             ${{ env.QVAC_CUDA_ARGS }} \
             "-DGGML_CUDA_FA_QUANTS=${{ env.QVAC_CUDA_FA_QUANTS }}" \
             "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" \
