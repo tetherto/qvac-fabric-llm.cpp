@@ -43,8 +43,8 @@ env:
   QVAC_CUDA_ARGS: "-DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON -DGGML_CUDA_FA=ON -DGGML_CUDA_CUTLASS=ON -DGGML_CUDA_NVRTC_FUSION=ON -DGGML_CUDA_NCCL=OFF"
   QVAC_CUDA_FA_QUANTS: "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3;q8_0-q4_0;f16-q8_0;f16-q4_0;q4_1-q4_1"
   QVAC_CUDA_X64_ARCHS: "75-virtual;80-real;86-real;89-real;90-virtual;120a-real"
-  # the fabric shared core on Linux needs Clang with libc++ for every C++ target; the CUDA module switches itself back to libstdc++
-  QVAC_LINUX_LIBCXX_ARGS: "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -DCMAKE_SHARED_LINKER_FLAGS=-stdlib=libc++ -DCMAKE_MODULE_LINKER_FLAGS=-stdlib=libc++"
+  # the fabric shared core on Linux needs Clang with libc++; backend modules get their runtime from the fabric CMake (no module linker flags: they would override the CUDA module's libstdc++)
+  QVAC_LINUX_LIBCXX_ARGS: "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -DCMAKE_SHARED_LINKER_FLAGS=-stdlib=libc++"
 
 # note: run this workflow one at a time for better cache reuse
 concurrency:
