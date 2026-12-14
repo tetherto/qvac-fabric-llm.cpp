@@ -1634,7 +1634,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_grp(gg
     static const char * vv_env = getenv("GGML_METAL_MMID_VSRT_V");
     const bool vcol_type = op->src[0]->type == GGML_TYPE_Q4_K || op->src[0]->type == GGML_TYPE_Q5_K;
     const char * vv = vv_env ? vv_env : vcol_type ? "mv" : "mc2";
-    const bool vcol = vsrt && vcol_type && strcmp(vv, "col") == 0;
+    const bool vcol = vsrt && vcol_type && strncmp(vv, "col", 3) == 0;
     snprintf(base, 256, "kernel_mul_mm_id_%s%s_%s%s_%s%s%s", vsrt ? "vsrt" : sorted ? "srt" : "grp", glu ? "_glu" : "", ggml_type_name(op->src[0]->type),
             r32 ? "_r32" : "", ggml_type_name(op->src[1]->type), vsrt ? "_" : "", vsrt ? vv : "");
     snprintf(name, 256, "%s_r%d_pf%d_h%d", base, r, pf, h);
