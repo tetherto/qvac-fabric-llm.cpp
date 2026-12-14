@@ -101,12 +101,21 @@ static std::vector<common_memory_breakdown_row> layer_inp_breakdown(const char *
     return common_memory_breakdown_rows(ctx.get());
 }
 
+// ggml-vulkan's pinned host buffers allocate 32 bytes past the size asked for, which a no-alloc
+// measurement cannot see: a host value may hold that much more than measured, a device value
+// must match exactly
+static bool same_bytes(common_memory_breakdown_row::kind_t kind, size_t measured, size_t held) {
+    const size_t slack = kind == common_memory_breakdown_row::DEVICE ? 0 : 32;
+    return held >= measured && held - measured <= slack;
+}
+
 static bool same_breakdown(const std::vector<common_memory_breakdown_row> & a,
         const std::vector<common_memory_breakdown_row> & b) {
     bool same = !a.empty() && a.size() == b.size();
     for (size_t i = 0; same && i < a.size(); i++) {
-        same = a[i].kind == b[i].kind && a[i].name == b[i].name && a[i].model == b[i].model &&
-            a[i].context == b[i].context && a[i].compute == b[i].compute;
+        const auto kind = a[i].kind;
+        same = kind == b[i].kind && a[i].name == b[i].name && same_bytes(kind, a[i].model, b[i].model) &&
+            same_bytes(kind, a[i].context, b[i].context) && same_bytes(kind, a[i].compute, b[i].compute);
         if (!same) {
             fprintf(stderr, "  %s: model %zu/%zu context %zu/%zu compute %zu/%zu (measured/decoded)\n",
                 a[i].name.c_str(), a[i].model, b[i].model, a[i].context, b[i].context, a[i].compute, b[i].compute);
