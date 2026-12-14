@@ -6014,7 +6014,8 @@ static constexpr int ssm_conv_direct_min_tokens = 8;
 // how far after the concat its readers are looked for: the conv-state copies and the conv sit a few nodes after it
 static constexpr int ssm_conv_direct_reader_window = 64;
 
-static bool ggml_cuda_ssm_conv_direct_match(const ggml_cgraph * cgraph, int i, int * tail_from) {
+static bool ggml_cuda_ssm_conv_direct_match(const ggml_cgraph * cgraph, int i, int * tail_from,
+                                            int64_t min_tokens = ssm_conv_direct_min_tokens) {
     const ggml_tensor * cc = cgraph->nodes[i];
     if (cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cc, 0) != 0 ||
         (cc->flags & GGML_TENSOR_FLAG_OUTPUT) || cc->nb[0] != sizeof(float) || cc->ne[3] != 1 ||
@@ -6025,7 +6026,7 @@ static bool ggml_cuda_ssm_conv_direct_match(const ggml_cgraph * cgraph, int i, i
     const ggml_tensor * tr    = cc->src[1];
     const ggml_tensor * x     = tr->src[0];
     if (state->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || state->nb[0] != sizeof(float) ||
-        x->nb[0] != sizeof(float) || x->ne[3] != 1 || x->ne[1] < ssm_conv_direct_min_tokens ||
+        x->nb[0] != sizeof(float) || x->ne[3] != 1 || x->ne[1] < min_tokens ||
         tr->ne[0] != x->ne[1] || tr->ne[1] != x->ne[0] || tr->ne[2] != x->ne[2] ||
         state->ne[1] != x->ne[0] || state->ne[2] != x->ne[2] || state->ne[3] != 1) {
         return false;
@@ -8573,8 +8574,11 @@ static void ggml_cuda_graph_optimize_fusion_deps(ggml_backend_cuda_context * cud
             }
             continue;
         }
+        // The deps go in for every token count, decode included: the scheduler turns them into graph nodes, and a
+        // node count that differs between prefill and decode graphs makes ggml-alloc replan on every switch,
+        // sized for the current graph, so each later ubatch with a longer KV replans again.
         int tail_from = 0;
-        if (node->op == GGML_OP_CONCAT && ggml_cuda_ssm_conv_direct_match(cgraph, i, &tail_from)) {
+        if (node->op == GGML_OP_CONCAT && ggml_cuda_ssm_conv_direct_match(cgraph, i, &tail_from, 1)) {
             ggml_tensor * conv = nullptr;
             for (int j = i + 1; j < cgraph->n_nodes && conv == nullptr; ++j) {
                 if (cgraph->nodes[j]->op == GGML_OP_SSM_CONV && cgraph->nodes[j]->src[0] == node) {
@@ -8584,7 +8588,9 @@ static void ggml_cuda_graph_optimize_fusion_deps(ggml_backend_cuda_context * cud
             GGML_ASSERT(conv != nullptr);
             params->add_alloc_dep(params->user_data, node->src[0], conv);
             params->add_alloc_dep(params->user_data, node->src[1]->src[0], conv);
-            cuda_ctx->ssm_conv_direct_approved.insert(node);
+            if (node->src[1]->src[0]->ne[1] >= ssm_conv_direct_min_tokens) {
+                cuda_ctx->ssm_conv_direct_approved.insert(node);
+            }
         }
     }
 }
