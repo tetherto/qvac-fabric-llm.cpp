@@ -69,6 +69,8 @@ packages.
 
 ## Model-backed conformance test
 
+Set `QVAC_SERVER_DIAGNOSTICS=1` before loading an engine to trace service preparation and scheduler allocation. `QVAC_SERVER_DIAG` records chat preservation counts, thinking-prefix metadata, fit errors and non-finite training progress at the JSON boundary. `QVAC_MEM_DIAG` records scheduler replacement, allocation sizes/results and the first four graph splits per scheduler; Apple builds also record process virtual size, resident size and physical footprint. Diagnostics are opt-in and do not change inference or allocation policy. Use them for targeted functional reproductions, not performance comparisons.
+
 Configure with `QVAC_SERVER_SERVICE_TESTS=ON`, build
 `test-qvac-server-service`, then run:
 

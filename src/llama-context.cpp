@@ -7,21 +7,22 @@
 
 #include "ggml.h"
 #include "llama-arch.h"
+#include "llama-batch.h"
+#include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
-#include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
-#include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -875,6 +876,14 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 }
 
 void llama_context::sched_new(const sched_params & params) {
+    const char * diagnostics = std::getenv("QVAC_SERVER_DIAGNOSTICS");
+    if (diagnostics && std::strcmp(diagnostics, "1") == 0) {
+        LLAMA_LOG_WARN(
+            "QVAC_MEM_DIAG event=scheduler_request context=%p replace=%d old_nodes=%zu new_nodes=%zu parallel=%d "
+            "n_seq_max=%u n_ctx=%u n_ubatch=%u\n",
+            (void *) this, bool(sched), sched ? sched_params_cur.max_nodes : 0, params.max_nodes, params.parallel,
+            cparams.n_seq_max, cparams.n_ctx, cparams.n_ubatch);
+    }
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
         LLAMA_LOG_DEBUG("%s: reusing scheduler: max_nodes = %zu (current max_nodes = %zu)\n",
