@@ -3,10 +3,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Eight hidden states of length 2048. One wave quantizes 128 values.
+// Batches of eight hidden states of length 2048. One wave quantizes 128 values.
 // Store 16 activation bytes per token for each WMMA K step.
 layout(local_size_x = 128) in;
-layout(push_constant) uniform Params { uint rows; } p;
+layout(push_constant) uniform Params { uint rows, tokens; } p;
 layout(binding = 0, std430) readonly buffer Input { vec4 x[]; };
 layout(binding = 1, std430) writeonly buffer Codes { uint q[]; };
 layout(binding = 1, std430) writeonly buffer Scales { float scales[]; };
@@ -19,7 +19,7 @@ void main() {
     vec4 a = abs(v);
     float peak = max(1e-25, subgroupMax(max(max(a.x, a.y), max(a.z, a.w))));
     if (gl_SubgroupInvocationID == 0) {
-        scales[4096 + group * 8 + token] = peak / 127.0;
+        scales[(512 + group) * p.tokens + token] = peak / 127.0;
     }
-    q[((group * 8 + (i / 4) % 8) * 8 + token) * 4 + i % 4] = packSnorm4x8(v / peak);
+    q[((group * 8 + (i / 4) % 8) * p.tokens + token) * 4 + i % 4] = packSnorm4x8(v / peak);
 }

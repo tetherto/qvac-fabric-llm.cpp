@@ -156,7 +156,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     };
     const char * option = std::getenv("LLAMA_DFLASH2_SHORTLIST");
     if (option && std::strcmp(option, "32") == 0 && g.n_outputs == 0 && !draft_ids &&
-        !model.output && !model.d2t && g.cparams.ctx_other && n_blocks == 1 && n_tokens == 8 &&
+        !model.output && !model.d2t && g.cparams.ctx_other && n_blocks <= 8 && tokens_per_block == 8 &&
         n_embd == 2048 && top_k <= n_short && logits->ne[0] >= 2048 && logits->ne[0] <= 262144 &&
         logits->ne[0] % 16 == 0 && logits->op == GGML_OP_MUL_MAT && is_shared_head() &&
         logits->src[0]->type == GGML_TYPE_Q6_K && ggml_is_contiguous(logits->src[0]) &&

@@ -8,9 +8,10 @@
 #extension GL_KHR_memory_scope_semantics : require
 
 // Strix Halo wave32 fragments. Two waves split K for a 16-row vocabulary
-// tile. The activation fragment repeats its eight tokens to fill 16 rows.
+// tile. A lone draft fills eight activation rows. Two or more
+// drafts use all 16 rows per tile, padding the final tile if needed.
 layout(local_size_x = 64) in;
-layout(push_constant) uniform Params { uint rows; } p;
+layout(push_constant) uniform Params { uint rows, tokens; } p;
 layout(binding = 0, std430) readonly buffer Scales { float scale[]; };
 layout(binding = 0, std430) readonly buffer Weights { uvec4 packed[]; };
 layout(binding = 1, std430) readonly buffer Codes { uvec4 x[]; };
@@ -21,7 +22,8 @@ layout(binding = 2, std430) writeonly buffer Output { float y[]; };
 #define B coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define C coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
-shared vec4 partial[32];
+layout(constant_id = 0) const uint PAIRS = 4;
+shared float partial[32 * PAIRS];
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -29,13 +31,17 @@ void main() {
     const uint parity = lane / 16;
     const uint wave = gl_SubgroupID;
     const uint tile = gl_WorkGroupID.x;
-    vec4 acc = vec4(0.0);
+    const uint first = gl_WorkGroupID.y * (2 * PAIRS);
+    float acc[PAIRS];
+    [[unroll]] for (uint j = 0; j < PAIRS; ++j) {
+        acc[j] = 0.0;
+    }
     for (uint group = wave; group < 16; group += 2) {
         const uint base = (tile * 16 + group) * 144;
         const float dw = scale[base + 128 + row];
-        vec4 dx;
-        [[unroll]] for (uint j = 0; j < 4; ++j) {
-            dx[j] = act_scale[4096 + group * 8 + 2 * j + parity];
+        float dx[PAIRS];
+        [[unroll]] for (uint j = 0; j < PAIRS; ++j) {
+            dx[j] = act_scale[(512 + group) * p.tokens + min(first + 2 * j + parity, p.tokens - 1)];
         }
         uvec4 codes[2];
         codes[0] = packed[base / 4 + row];
@@ -46,7 +52,7 @@ void main() {
             // borrowing between adjacent elements of a packed word.
             uvec4 q = (codes[k / 4] >> (2 * (k % 4))) & 0x03030303u;
             uvec4 weights = (q * 2u + 0x7d7d7d7du) ^ 0x80808080u;
-            uvec4 activations = x[(group * 8 + k) * 8 + row % 8];
+            uvec4 activations = x[(group * 8 + k) * p.tokens + min(first + row, p.tokens - 1)];
             A a;
             B b;
             [[unroll]] for (uint j = 0; j < 4; ++j) {
@@ -59,18 +65,22 @@ void main() {
             }
             sum = coopMatMulAdd(a, b, sum);
         }
-        [[unroll]] for (uint j = 0; j < 4; ++j) {
+        [[unroll]] for (uint j = 0; j < PAIRS; ++j) {
             acc[j] += float(sum[j]) * dw * dx[j];
         }
     }
     if (wave == 1) {
-        partial[lane] = acc;
+        [[unroll]] for (uint j = 0; j < PAIRS; ++j) {
+            partial[j * 32 + lane] = acc[j];
+        }
     }
     barrier();
     if (wave == 0) {
-        acc += partial[lane];
-        [[unroll]] for (uint j = 0; j < 4; ++j) {
-            y[(2 * j + parity) * p.rows + tile * 16 + row] = acc[j];
+        [[unroll]] for (uint j = 0; j < PAIRS; ++j) {
+            const uint token = first + 2 * j + parity;
+            if (token < p.tokens) {
+                y[token * p.rows + tile * 16 + row] = acc[j] + partial[j * 32 + lane];
+            }
         }
     }
 }

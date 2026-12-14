@@ -1099,7 +1099,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vecq_max_cols];
     vk_pipeline pipeline_mmvq_wmma_wide[GGML_TYPE_COUNT][mul_mat_vecq_wmma_wide_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-    vk_pipeline pipeline_draft_head_pack, pipeline_draft_head_act, pipeline_draft_head;
+    vk_pipeline pipeline_draft_head_pack, pipeline_draft_head_act, pipeline_draft_head[2];
     vk_pipeline pipeline_mmvq_q4_k_pack, pipeline_mmvq_q4_k_tile;
     vk_pipeline pipeline_hc_up_pack;
     vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];

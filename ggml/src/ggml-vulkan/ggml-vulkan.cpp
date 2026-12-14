@@ -5730,10 +5730,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 sizeof(uint32_t), {128, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_draft_head_act, "draft_head_act",
                                 draft_head_act_len, draft_head_act_data, "main", 2,
-                                sizeof(uint32_t), {128, 1, 1}, {}, 1, true, true, 32);
-        ggml_vk_create_pipeline(device, device->pipeline_draft_head, "draft_head",
-                                draft_head_cm1_len, draft_head_cm1_data, "main", 3,
-                                sizeof(uint32_t), {16, 1, 1}, {}, 1, false, true, 32);
+                                2 * sizeof(uint32_t), {128, 1, 1}, {}, 1, true, true, 32);
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t tile = i == 0 ? 8 : 16;
+            ggml_vk_create_pipeline(device, device->pipeline_draft_head[i], "draft_head",
+                                    draft_head_cm1_len, draft_head_cm1_data, "main", 3,
+                                    2 * sizeof(uint32_t), {16, tile, 1}, {tile / 2}, 1, false, true, 32);
+        }
     }
 
     // Optional prepack for eight-token drafts. Register layout follows the
@@ -11509,9 +11512,22 @@ static bool ggml_vk_bf16_write_pending(const ggml_backend_vk_context * ctx, ggml
 // An opt-in DFlash2 proposal uses a compact copy of a contiguous Q6_K head.
 // The selector will rescore its shortlist using the original rows. This hint
 // is never set for target verification, sampling or user-requested logits.
-static bool ggml_vk_draft_head(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weight,
-                               const vk_subbuffer & x, const vk_subbuffer & y, const vk_subbuffer & dst) {
-    if (!weight->buffer || !ggml_backend_buffer_is_vk(weight->buffer) ||
+static bool ggml_vk_draft_head(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
+    const ggml_tensor * weight = dst->src[0];
+    const ggml_tensor * hidden = dst->src[1];
+    if (ggml_get_op_params_i32(dst, 1) != GGML_HINT_DRAFT_SHORTLIST || ctx->num_additional_fused_ops ||
+        weight->type != GGML_TYPE_Q6_K || hidden->type != GGML_TYPE_F32 || weight->ne[0] != 2048 ||
+        weight->ne[1] < 2048 || weight->ne[1] > 262144 || weight->ne[1] % 16 != 0 ||
+        hidden->ne[1] < 8 || hidden->ne[1] > 64 || hidden->ne[1] % 8 != 0 ||
+        !ggml_is_matrix(weight) || !ggml_is_matrix(hidden) || !ggml_is_contiguous(weight) ||
+        !ggml_is_contiguous(hidden) || !ggml_is_contiguous(dst) || ggml_vk_tensor_buffer_offset(ctx, hidden) % 16 != 0 ||
+        ggml_nbytes(weight) > ctx->device->properties.limits.maxStorageBufferRange) {
+        return false;
+    }
+
+    const uint32_t tokens = uint32_t(hidden->ne[1]);
+    vk_pipeline & mat = ctx->device->pipeline_draft_head[tokens > 8];
+    if (!mat || !weight->buffer || !ggml_backend_buffer_is_vk(weight->buffer) ||
         ggml_backend_buffer_get_usage(weight->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
         (weight->flags & GGML_TENSOR_FLAG_PARAM) || ggml_vk_bf16_write_pending(ctx, weight->buffer)) {
         return false;
@@ -11521,11 +11537,11 @@ static bool ggml_vk_draft_head(ggml_backend_vk_context * ctx, vk_context & subct
     const uint64_t epoch = buf->bf16_epoch.load(std::memory_order_relaxed);
     const size_t offset = vk_tensor_offset(weight) + weight->view_offs;
     const uint32_t rows = uint32_t(weight->ne[1]);
-    const struct { uint32_t rows; } pc { rows };
+    const struct { uint32_t rows, tokens; } pc { rows, tokens };
     // 16 groups of 128 two-bit codes and one float scale per output row.
     const size_t bytes = size_t(rows) * 16 * (32 + sizeof(float));
     const size_t scratch = ggml_vk_align_size(bytes, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
-    constexpr size_t act_size = 8 * (2048 + 16 * sizeof(float));
+    constexpr size_t act_size = 64 * (2048 + 16 * sizeof(float));
     // Automatic vocabulary selection alternates between a prefix and the
     // full head on multilingual requests. Keep one slot per size class.
     auto & head = ctx->draft_head[rows > 131072];
@@ -11549,18 +11565,17 @@ static bool ggml_vk_draft_head(ggml_backend_vk_context * ctx, vk_context & subct
     if (head.epoch != epoch || head.offset != offset || head.rows != rows) {
         vk_pipeline & pack = ctx->device->pipeline_draft_head_pack;
         ggml_pipeline_request_descriptor_sets(ctx, pack, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pack, { x, packed }, pc, { rows * 16, 1, 1 });
+        ggml_vk_dispatch_pipeline(ctx, subctx, pack, { ggml_vk_tensor_subbuffer(ctx, weight), packed }, std::array<uint32_t, 1>{rows}, { rows * 16, 1, 1 });
         head.epoch = epoch;
         head.offset = offset;
         head.rows = rows;
     }
     vk_pipeline & quant = ctx->device->pipeline_draft_head_act;
-    vk_pipeline & mat   = ctx->device->pipeline_draft_head;
     ggml_pipeline_request_descriptor_sets(ctx, quant, 1);
     ggml_pipeline_request_descriptor_sets(ctx, mat,   1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, quant, { y, act }, pc, { 4096, 1, 1 });
+    ggml_vk_dispatch_pipeline(ctx, subctx, quant, { ggml_vk_tensor_subbuffer(ctx, hidden), act }, pc, { tokens * 512, 1, 1 });
     ggml_vk_sync_buffers(ctx, subctx);
-    ggml_vk_dispatch_pipeline(ctx, subctx, mat, { packed, act, dst }, pc, { rows, 1, 1 });
+    ggml_vk_dispatch_pipeline(ctx, subctx, mat, { packed, act, ggml_vk_tensor_subbuffer(ctx, dst) }, pc, { rows, tokens, 1 });
     return true;
 }
 
@@ -11811,14 +11826,6 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, swiglu ? src1->src[0] : src1);
     vk_subbuffer d_X, d_Y;
-    if (ctx->device->pipeline_draft_head && ggml_get_op_params_i32(dst, 1) == GGML_HINT_DRAFT_SHORTLIST &&
-        !epilogue_ops && !swiglu && !swap_inputs && !transpose_d && ne00 == 2048 && ne11 == 8 &&
-        ne01 >= 2048 && ne01 <= 262144 && ne01 % 16 == 0 && src0->type == GGML_TYPE_Q6_K &&
-        src1->type == GGML_TYPE_F32 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
-        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
-        ggml_vk_tensor_buffer_offset(ctx, src1) % 16 == 0 && ggml_vk_draft_head(ctx, subctx, src0, d_Qx, d_Qy, d_D)) {
-        return;
-    }
 
     if (qx_needs_dequant) {
         d_X = { ctx->prealloc_x, 0, ctx->prealloc_x->size };
@@ -13655,6 +13662,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
+    if (ggml_vk_draft_head(ctx, subctx, dst)) {
+        return;
+    }
     if (ggml_vk_hc_gemm(ctx, subctx, cgraph, node_idx)) {
         return;
     }

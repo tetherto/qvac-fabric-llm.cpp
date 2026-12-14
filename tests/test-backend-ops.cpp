@@ -11930,9 +11930,10 @@ struct test_mul_mat : public test_case {
 // rows. A normal multiplication on the CPU is the reference.
 struct test_draft_shortlist : public test_case {
     const bool prefix;
-    explicit test_draft_shortlist(bool prefix) : prefix(prefix) {}
+    const int tokens;
+    explicit test_draft_shortlist(bool prefix, int tokens = 8) : prefix(prefix), tokens(tokens) {}
     std::string op_desc(ggml_tensor *) override { return "DRAFT_SHORTLIST"; }
-    std::string vars() override { return VARS_TO_STR1(prefix); }
+    std::string vars() override { return VARS_TO_STR2(prefix, tokens); }
     bool use_weight_context() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
@@ -11943,7 +11944,7 @@ struct test_draft_shortlist : public test_case {
         if (prefix) {
             head = ggml_view_2d(ctx, head, 2048, 2048, head->nb[1], 0);
         }
-        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 8);
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
         ggml_tensor * scores = ggml_mul_mat(ctx, head, input);
         ggml_mul_mat_set_hint(scores, GGML_HINT_DRAFT_SHORTLIST);
         return scores;
@@ -30296,6 +30297,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_draft_shortlist(false));
     test_cases.emplace_back(new test_draft_shortlist(true));
+    for (int tokens : {8, 16, 24, 64}) {
+        test_cases.emplace_back(new test_draft_shortlist(false, tokens));
+        test_cases.emplace_back(new test_draft_shortlist(true,  tokens));
+    }
 
     // Full-width Qwen4 verification and the adjacent general mat-vec path.
     for (int n : {7, 8}) {
