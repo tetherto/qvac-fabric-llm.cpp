@@ -3903,10 +3903,15 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // LLAMA_SPEC_TREE=1: a lone greedy slot drafts a tree (the tree verify graph holds one sequence), where the target
-        // verifies trees
+        // a lone greedy slot drafts a tree (the tree verify graph holds one sequence) where the target verifies trees
+        // (spec_tree_tgt): LLAMA_SPEC_TREE=1 always, 0 never; unset, when the drafter grows trees (DFlash2) and the deferred
+        // gdn commit verifies them (qwen4exp on Metal: on an M5 Ultra, Qwen4-35B-A3B + DFlash2 with n-auto, 162 -> 170 t/s
+        // at one request)
+        const int  spec_tree_env = common_spec_tree_env_get().mode;
+        const bool spec_gdn_tree = llama_memory_gdn_tree(llama_get_memory(ctx_tgt));
+        const bool spec_tree     = spec_tree_env < 0 ? spec_gdn_tree && common_speculative_drafts_trees(spec.get()) : spec_tree_env != 0;
         server_slot * tree_slot = nullptr;
-        if (spec && spec_tree_tgt && common_spec_tree_env_get().mode > 0) {
+        if (spec && spec_tree_tgt && spec_tree) {
             int32_t n_active = 0;
             for (auto & slot : slots) {
                 if (slot.state != SLOT_STATE_IDLE) {
