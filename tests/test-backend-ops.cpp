@@ -12511,7 +12511,11 @@ struct test_mul_mat_id_metal_repack : public test_mul_mat_id {
         return (uint64_t) sum;
     }
 
-    bool expect_fusion() override { return has_label && variant != mmid_repack_variant::plain && n < 12; }
+    // the stacked GLU fuses only when the up half starts a tile of 32 rows (GGML_METAL_R32_ROWS)
+    bool expect_fusion() override {
+        return has_label && variant != mmid_repack_variant::plain && n < 12 &&
+            (variant != mmid_repack_variant::glu_stacked || m % 32 == 0);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         return build_graph(ctx, ctx);
@@ -22399,6 +22403,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  64, n, 256, mmid_repack_variant::glu_stacked));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  64, n, 256, mmid_repack_variant::glu_split));
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, n, 256, mmid_repack_variant::mul));
+    }
+    // stacked halves of 48 rows: the weight (96 rows) is repacked, but its up half starts inside a tile, so it runs unfused
+    for (int64_t n : { 1, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  48, n, 256, mmid_repack_variant::glu_stacked));
     }
     for (int64_t n : { 1, 4, 8, 16, 32 }) {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true,  512,  n, 2048, mmid_repack_variant::glu_stacked));

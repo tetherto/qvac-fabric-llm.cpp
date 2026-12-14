@@ -1331,12 +1331,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
+// a weight that the merged gate/up matrix below may stand for. That matrix is a plain tensor over the weight's bytes: it has
+// no backend extra, and lookups keyed on the weight do not find it. So the loader must have kept the weight in the file
+// layout (not repacked or split across devices: has_backend_layout(), and no extra, which CPU_REPACK, OpenCL and split
+// buffers set), and the weight must carry no state of its own: no input rotation (hdmd), activation precision
+// (prec_policy) or op_params (an FP8 input scale)
+static bool qwen4exp_shexp_weight_plain(const llm_graph_context & g, const llama_model & model, const ggml_tensor * w) {
+    if (w->extra != nullptr || model.has_backend_layout(w)) {
+        return false;
+    }
+    for (const int32_t p : w->op_params) {
+        if (p != 0) {
+            return false;
+        }
+    }
+    if (g.hdmd && g.hdmd->rot.count(w) > 0) {
+        return false;
+    }
+    if (g.prec_policy && (g.prec_policy->prec_src1.count(w) > 0 || g.prec_policy->prec_acc.count(w) > 0)) {
+        return false;
+    }
+    return true;
+}
+
 // the shared expert's gate and up weights lie back to back in the GGUF (gate first, as the converter writes them): read as one
-// [n_embd, 2*n_ff] matrix over the same bytes, they take one matmul instead of two. null when they are not adjacent
-static ggml_tensor * qwen4exp_shexp_gate_up(ggml_context * ctx, const ggml_tensor * gate, const ggml_tensor * up) {
+// [n_embd, 2*n_ff] matrix over the same bytes, they take one matmul instead of two. null when they are not adjacent or not
+// plain (qwen4exp_shexp_weight_plain)
+static ggml_tensor * qwen4exp_shexp_gate_up(const llm_graph_context & g, const llama_model & model, ggml_context * ctx,
+        const ggml_tensor * gate, const ggml_tensor * up) {
     if (!gate || !up || gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != 1 || gate->ne[3] != 1 ||
         !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) || gate->buffer == nullptr || gate->buffer != up->buffer ||
-        gate->view_src || up->view_src || (const char *) up->data != (const char *) gate->data + ggml_nbytes(gate)) {
+        gate->view_src || up->view_src || (const char *) up->data != (const char *) gate->data + ggml_nbytes(gate) ||
+        !qwen4exp_shexp_weight_plain(g, model, gate) || !qwen4exp_shexp_weight_plain(g, model, up)) {
         return nullptr;
     }
 
@@ -1381,8 +1407,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     if (model.layers[il].ffn_up_shexp != nullptr) {
         const auto & layer = model.layers[il];
 
+        // scales, a clamp and LoRA deltas apply per weight, and an eval callback names the weights a matmul reads (imatrix
+        // collects per weight): these keep the two weights
         ggml_tensor * gate_up = !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && (!loras || loras->empty()) &&
-            hparams.swiglu_clamp_shexp[il] <= 1e-6f ? qwen4exp_shexp_gate_up(ctx0, layer.ffn_gate_shexp, layer.ffn_up_shexp) : nullptr;
+            cparams.cb_eval == nullptr && hparams.swiglu_clamp_shexp[il] <= 1e-6f ?
+            qwen4exp_shexp_gate_up(*this, model, ctx0, layer.ffn_gate_shexp, layer.ffn_up_shexp) : nullptr;
 
         ggml_tensor * ffn_shexp = nullptr;
         if (gate_up) {

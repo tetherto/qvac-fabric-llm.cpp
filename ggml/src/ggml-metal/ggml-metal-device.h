@@ -388,6 +388,7 @@ struct ggml_metal_device_props {
     bool has_tensor_mmid; // the cooperative tensor layout of kernel_mul_mm_id_grp (checked at init)
     bool use_residency_sets;
     bool use_shared_buffers;
+    bool use_repack; // the REPACK buffer type for Q8_0 MUL_MAT_ID weights (see ggml_backend_metal_device_get_preferred_bufts)
 
     enum ggml_metal_device_id device_id;
     int gpu_family;

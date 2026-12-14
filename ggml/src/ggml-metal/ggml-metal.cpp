@@ -595,8 +595,6 @@ static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_mapped(int devi
 // tile shape are repacked and usable by kernels in it; other tensors (the loader can place a weight without a test op here)
 // are stored as they are and only copied out (see ggml_backend_metal_device_supports_op)
 
-static bool ggml_backend_buffer_is_metal_repack(ggml_backend_buffer_t buffer);
-
 // rows of whole blocks, tiles of 32 rows that do not cross an expert
 static bool ggml_metal_r32_supported(const ggml_tensor * t) {
     return t->type == GGML_TYPE_Q8_0 && t->ne[0] % 32 == 0 && t->ne[1] % GGML_METAL_R32_ROWS == 0 && t->ne[3] == 1 &&
@@ -705,9 +703,12 @@ static void ggml_metal_r32_copy(const ggml_tensor * tensor, uint8_t * file, size
 
     bytes(offset, g0*gsz);
 
-    // a whole expert tensor is hundreds of MiB: split the groups over a few threads
+    // a whole expert tensor is hundreds of MiB: split the groups over a few threads, each converting at least
+    // min_groups_per_thread groups (1-4 MiB for Qwen4-35B-A3B's experts), on at most half of the CPU threads
+    constexpr size_t min_groups_per_thread = 64;
+    const unsigned max_threads = std::max(1u, std::thread::hardware_concurrency()/2);
     const size_t n_groups  = g1 - g0;
-    const int    n_threads = (int) std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()/2), std::max<size_t>(1, n_groups/64));
+    const int    n_threads = (int) std::min<size_t>(max_threads, std::max<size_t>(1, n_groups/min_groups_per_thread));
     if (n_threads <= 1) {
         ggml_metal_r32_groups(tiles, file, offset, nb01, g0, g1, pack);
     } else {
@@ -1552,16 +1553,16 @@ static uint64_t ggml_backend_metal_depth_mix_fusion_count(ggml_backend_t backend
 }
 
 // the REPACK buffer type comes before the default one, so the loader puts the Q8_0 MUL_MAT_ID weights in it; only on
-// devices with the matrix-unit MUL_MAT_ID (has_tensor_mmid), whose lane layout the tiles follow.
-// GGML_METAL_REPACK_DISABLE keeps the weights in their file layout
+// devices with the matrix-unit MUL_MAT_ID (has_tensor_mmid), whose lane layout the tiles follow, and by default not on iOS
+// (use_repack, set at device init: GGML_METAL_REPACK_DISABLE keeps the weights in their file layout,
+// GGML_METAL_REPACK_ENABLE opts in on iOS)
 static ggml_backend_buffer_type_t * ggml_backend_metal_device_get_preferred_bufts(ggml_backend_dev_t dev) {
     static thread_local ggml_backend_buffer_type_t bufts[2] = {};
 
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
 
-    bufts[0] = props_dev->has_tensor_mmid && getenv("GGML_METAL_REPACK_DISABLE") == nullptr ?
-        ggml_backend_metal_buffer_type_repack(props_dev->device) : nullptr;
+    bufts[0] = props_dev->use_repack ? ggml_backend_metal_buffer_type_repack(props_dev->device) : nullptr;
     bufts[1] = nullptr;
 
     return bufts;

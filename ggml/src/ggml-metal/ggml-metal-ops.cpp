@@ -3975,6 +3975,8 @@ static int ggml_metal_op_mul_mv_glu(ggml_metal_op_t ctx, int idx, int n_fuse, co
     ggml_metal_buffer_id bid_w    = norm ? ggml_metal_get_buffer_id(ctx->node(idx + 1)->src[1]) : bid_src1;
 
     if (stacked) {
+        // a tile boundary in repacked weights (see ggml_metal_fusion_check_mul_mv_glu_stacked)
+        GGML_ASSERT(!ggml_metal_tensor_is_r32(src0) || glu->ne[0] % GGML_METAL_R32_ROWS == 0);
         bid_up.offs += (size_t) glu->ne[0] * src0->nb[1];
     }
 
@@ -4439,7 +4441,8 @@ static int ggml_metal_op_shexp_gate(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     auto pipeline = ggml_metal_library_get_pipeline_shexp_gate(ctx->lib);
 
-    const int nth = 256;
+    const int    nth  = GGML_METAL_SHEXP_GATE_NTH;
+    const size_t smem = GGML_PAD(GGML_METAL_SHEXP_GATE_NSG*sizeof(float), 16);
 
     ggml_metal_encoder_t enc = ctx->enc;
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -4449,7 +4452,7 @@ static int ggml_metal_op_shexp_gate(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sh),         3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(moe),        4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add),        5);
-    ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
     ggml_metal_encoder_dispatch_threadgroups(enc, add->ne[1], 1, 1, nth, 1, 1);
 
     return n_fuse;
