@@ -96,6 +96,23 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("gone: listed in golden.txt but not a template directory", out)
 
+    def test_skip_palettized_lists_without_generating(self):
+        run("update", self.tmp, self.gold)
+        # A recipe line the tool cannot generate: the quick check must not run it.
+        recipe = self.tmp / self.rel / "recipe.txt"
+        recipe.write_text(recipe.read_text().replace("end\n", "blob 0 uint6 16 lut_indices(w, 6, 0, 0)\nend\n"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = golden.main(["check", "--tool", ARGS.tool, "--root", str(self.tmp), "--golden", str(self.gold),
+                              "--skip-palettized"])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn(f"skip {self.rel}", out.getvalue())
+        self.write({})
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = golden.main(["check", "--tool", ARGS.tool, "--root", str(self.tmp), "--golden", str(self.gold),
+                              "--skip-palettized"])
+        self.assertEqual(rc, 1, "a palettized template still needs its line")
+
     def test_malformed_line_is_an_error(self):
         self.gold.write_text("x/coreml-templates/a 1 abc\n")
         self.assertEqual(run("check", self.tmp, self.gold)[0], 2)

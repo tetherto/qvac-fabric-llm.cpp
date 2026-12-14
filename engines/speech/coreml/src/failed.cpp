@@ -8,10 +8,13 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <random>
 #include <sstream>
+#include <string>
 
 #include <unistd.h>
 
@@ -19,6 +22,18 @@ namespace QVAC_COREML_NS {
 namespace failed {
 
 namespace fs = std::filesystem;
+
+Error exception_error(const std::exception_ptr & e, const std::string & where) {
+    try {
+        std::rethrow_exception(e);
+    } catch (const std::bad_alloc &) {
+        return Error::transient(where + ": out of memory", ERROR_DOMAIN, OUT_OF_MEMORY);
+    } catch (const std::exception & x) {
+        return Error::transient(where + ": " + x.what());
+    } catch (...) {
+        return Error::transient(where + ": unknown exception");
+    }
+}
 
 const char * to_string(Stage s) {
     switch (s) {

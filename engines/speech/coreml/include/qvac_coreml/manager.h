@@ -77,6 +77,7 @@ struct PlanInput {
     bool prebuilt_present = false;    // adjacent <stem><suffix>.mlmodelc by today's path rules
     bool template_available = false;  // the library embeds a template for this stage
     bool template_matched = false;    // template.json.match accepted the GGUF
+    std::string template_reason;      // why it did not (generation::Candidate::reason), for no_template
     bool multifunction_ane = false;   // template needs macOS 15.7 (F11)
     bool device_excluded = false;     // template prefer_ggml_on matched this device
     std::vector<ComputeUnits> validated_units;  // template.json memory.validated_for units
@@ -121,6 +122,10 @@ public:
     // Blocks until finished, `timeout` or `cancel` (polled every 50 ms).
     PrewarmResult wait(std::optional<Clock::duration> timeout = std::nullopt,
                        const std::atomic<bool> * cancel = nullptr);
+    // Cancels if the caller's counter changes from the value at request time.
+    PrewarmResult wait(std::optional<Clock::duration> timeout,
+                       const std::atomic<uint64_t> & cancel_epoch,
+                       uint64_t observed_epoch);
     PrewarmResult result() const;
 
 private:
@@ -133,6 +138,10 @@ private:
     };
     // Under the runtime mutex; strong references go to the caller's graveyard.
     PrewarmResult collect(bool & finished, detail::Graveyard & gy) const;
+    PrewarmResult wait_impl(std::optional<Clock::duration> timeout,
+                            const std::atomic<bool> * cancel,
+                            const std::atomic<uint64_t> * cancel_epoch,
+                            uint64_t observed_epoch);
 
     GroupKind kind_ = GroupKind::construction;
     std::shared_ptr<detail::Runtime> rt_;

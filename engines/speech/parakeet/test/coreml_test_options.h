@@ -16,10 +16,14 @@ inline parakeet::CoremlOptions coreml_ready_options() {
 }
 
 // True when the engine planned a Core ML sidecar (an adjacent prebuilt
-// `.mlmodelc`, or a generation route), from Engine::coreml_status_json(). A
-// gate that finds Core ML inactive while a sidecar is planned must fail, not
-// skip: a skip there would let the lane go green without exercising Core ML.
+// `.mlmodelc`, or a generated one), from Engine::coreml_status_json(): a
+// stage's route reads `prebuilt`, or `generated` or `cached` once its
+// generated artifact exists (the gates wait at construction). A gate that finds Core ML
+// inactive while a sidecar is planned must fail, not skip: a skip there would
+// let the lane go green without exercising Core ML.
 inline bool coreml_sidecar_planned(const std::string & status_json) {
-    return status_json.find("\"route\":\"prebuilt\"") != std::string::npos ||
-           status_json.find("\"route\":\"generate\"") != std::string::npos;
+    for (const char * route : {"prebuilt", "generated", "cached"}) {
+        if (status_json.find(std::string("\"route\":\"") + route + "\"") != std::string::npos) return true;
+    }
+    return false;
 }

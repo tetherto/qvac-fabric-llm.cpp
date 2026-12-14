@@ -2,7 +2,7 @@
 """Checks overlapped memory schedules against the templates' memory envelope.
 
 Reads the JSON reports of diarizer-coreml-memory (one per run,
-generated schedule) and the templates they exercised, prints one table row per
+generated schedule of diarizers or of an encoder) and the templates they exercised, prints one table row per
 run plus the maxima over the runs, and fails when a measurement exceeds what
 the envelope charges.
 
@@ -19,7 +19,9 @@ compare the raw measurement, since those totals already carry the margin.
     its compile), against the template's prepare transient
     generation_peak_bytes + 8 MiB + compile_peak_bytes;
   - each load and warm increment, against load_peak_bytes for the resolved
-    compute units;
+    compute units. An encoder's load has no warm-up prediction: its first
+    prediction runs on the first Core ML pass, which the report measures
+    separately (first_coreml_pass) and which is held to the same charge;
   - each capacity's resident step (the settled footprint once it is ready,
     less the level before it), against the template's resident part
     runtime_weight_bytes + 2 x I/O + state_bytes + workspace_bytes, and the
@@ -40,11 +42,16 @@ all_ready_s be set), and serve at least one Core ML pass after that, counted
 by the capacity that served it. The compiler's growth is checked over the
 whole run and per load (each load from the service's size when it started, so
 a service that shrank between loads cannot hide a later compile), and a run
-whose compiler grew less than 64 MiB is not a cold run and fails. A stage seen
-more than once in a phase is checked at its largest value. The run must have
-overlapped inference with the background work: among its pass_intervals, a
-ggml pass ran during a prepare (generate or compile) and one during a load or
-warm (one pass spanning both counts for both).
+with a stage on cpu_and_ane whose compiler grew less than 64 MiB is not a cold
+run and fails. Under other compute units Core ML may give the Neural Engine
+only part of the program (the EOU encoder under all on an M4 Max grew the
+compiler by as little as 5 MiB in a cold run), so the growth cannot tell a
+cold run from a warm one there; the harness's fresh signing identity and cache
+directory per run keep those runs cold. A stage seen more than once in a phase
+is checked at its largest value. The run must have overlapped inference with
+the background work: among its pass_intervals, a ggml pass ran during a
+prepare (generate or compile) and one during a load or warm (one pass
+spanning both counts for both).
 
 A null constant means the runtime's default: runtime weights = weight.bin;
 compile 0.5 x weight.bin; load 0.25 x weight.bin for cpu_and_ane and 1.0 x for
@@ -62,7 +69,7 @@ from pathlib import Path
 MIB = 1 << 20
 PREPARE_FIXED = 8 * MIB
 MARGIN = 1.25  # each stage constant is at least 1.25 x the largest measurement
-COLD_COMPILER_FLOOR = 64 * MIB  # a cold run's ANECompilerService grows at least this much
+COLD_COMPILER_FLOOR = 64 * MIB  # a cold cpu_and_ane load grows ANECompilerService at least this much
 
 
 def sh(cmd):
@@ -103,6 +110,18 @@ def charged(template, units):
     resident = (int(m.get("runtime_weight_bytes") or weights) + 2 * io_bytes(t) + int(t.get("state_bytes", 0))
                 + int(m.get("workspace_bytes") or 0))
     return prepare, int(load), reserve, resident
+
+
+def capacity_of(stage, template):
+    """The capacity key coreml_passes_by_capacity counts a stage's passes
+    under: a diarizer stage's frame suffix (diarizer-745), else the frames of
+    the template's first input (an encoder's window)."""
+    suffix = stage.rsplit("-", 1)[-1]
+    if suffix.isdigit():
+        return suffix
+    inputs = (template.get("functions") or [{}])[0].get("inputs") or [{}]
+    shape = inputs[0].get("shape") or [0]
+    return str(int(shape[-1]))
 
 
 def mib(v):
@@ -214,7 +233,7 @@ def check_run(path, r, templates):
             failures.append(f"{path}: {stage} has a compile segment without a generate before it")
         if states.get(stage) != "ready":
             failures.append(f"{path}: {stage} ended the run {states.get(stage)}, not ready")
-        frames = stage.rsplit("-", 1)[-1]
+        frames = capacity_of(stage, template)
         if by_capacity is not None and int(by_capacity.get(frames, 0)) <= 0:
             failures.append(f"{path}: {stage} served no Core ML pass after every capacity was ready")
         margin = margin_of(template)
@@ -230,6 +249,15 @@ def check_run(path, r, templates):
         inc = max((s["increment"] for s in loads), default=0)
         row["load"] = max(row["load"], inc)
         failures.append(over(path, f"{stage} load", inc, margin, l_lim))
+        if stage == "encoder":
+            first = r.get("first_coreml_pass")
+            if not first:
+                failures.append(f"{path}: no first_coreml_pass (an older tool's report): the encoder's first "
+                                f"prediction, its warm-up, is not measured")
+            else:
+                inc = int(first.get("increment", 0))
+                row["first_pass"] = max(row.get("first_pass", 0), inc)
+                failures.append(over(path, f"{stage} first Core ML prediction", inc, margin, l_lim))
         if any("resident_increment" not in s for s in loads):
             failures.append(f"{path}: {stage} load segment without resident_increment (an older tool's report)")
         # Every load in a cold generated schedule is a cold ANE load: the
@@ -253,7 +281,9 @@ def check_run(path, r, templates):
     growth = max(0, peak - int(r.get("ane_compiler_before_loads", 0)))
     row["ane_growth"], row["ane_peak"] = growth, peak
     row["ane_baseline"] = r.get("ane_compiler_baseline", "unknown")
-    if growth < COLD_COMPILER_FLOOR:
+    # A cpu_and_ane stage's whole program is compiled for the Neural Engine.
+    whole_ane = any((units.get(stage) or "cpu_and_ane") == "cpu_and_ane" for stage in templates)
+    if whole_ane and growth < COLD_COMPILER_FLOOR:
         failures.append(f"{path}: ANECompilerService grew {mib(growth)} MiB during the loads, below the "
                         f"{mib(COLD_COMPILER_FLOOR)} MiB of a cold run (a warm run measures no compile)")
     load_growth = row.get("ane_load_growth", 0)
@@ -302,9 +332,10 @@ def main(argv=None):
     rows = []
     print(f"host: {host}")
     print("| Run | Units | Peak increment (MiB) | Fit charge (MiB) | Largest prepare (MiB) | Charged prepare (MiB) "
-          "| Largest load+warm (MiB) | Charged load (MiB) | Largest resident step (MiB) | Charged resident (MiB) "
+          "| Largest load or load+warm (MiB) | First encoder prediction (MiB) | Charged load (MiB) "
+          "| Largest resident step (MiB) | Charged resident (MiB) "
           "| Steady growth (MiB) | ANECompilerService growth (MiB) | Reserve (MiB) |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for path in a.runs:
         row, f = check_run(path, json.loads(Path(path).read_text()), templates)
         failures += f
@@ -313,6 +344,7 @@ def main(argv=None):
         rows.append(row)
         print(f"| {Path(path).name} | {row['units']} | {mib(row['increment'])} | {mib(row['envelope'])} | "
               f"{mib(row['prepare'])} | {mib(row['prepare_lim'] or 0)} | {mib(row['load'])} | "
+              f"{mib(row['first_pass']) if 'first_pass' in row else '-'} | "
               f"{mib(row['load_lim'] or 0)} | {mib(row['resident'])} | {mib(row['resident_lim'] or 0)} | "
               f"{mib(row['steady'])} | {mib(row['ane_growth'])} (peak {mib(row['ane_peak'])}, "
               f"{row['ane_baseline']} baseline) | "
@@ -320,8 +352,11 @@ def main(argv=None):
     if rows:
         worst = {k: max(r[k] for r in rows) for k in ("increment", "prepare", "load", "resident", "steady",
                                                        "ane_growth")}
+        first = [r["first_pass"] for r in rows if "first_pass" in r]
         print(f"maxima: peak increment {mib(worst['increment'])} MiB, prepare {mib(worst['prepare'])} MiB, "
-              f"load+warm {mib(worst['load'])} MiB, resident step {mib(worst['resident'])} MiB, "
+              f"load (+warm) {mib(worst['load'])} MiB, "
+              + (f"first encoder prediction {mib(max(first))} MiB, " if first else "")
+              + f"resident step {mib(worst['resident'])} MiB, "
               f"steady growth {mib(worst['steady'])} MiB, ANECompilerService growth {mib(worst['ane_growth'])} MiB")
     for f in failures:
         print(f"FAIL {f}")

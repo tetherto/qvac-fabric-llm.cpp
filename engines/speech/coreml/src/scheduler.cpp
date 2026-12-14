@@ -1040,6 +1040,10 @@ void Runtime::regenerate(const std::shared_ptr<Job> & j, const Error & e, int li
 void Runtime::requeue(const std::shared_ptr<Job> & j) {
     Graveyard gy;
     std::lock_guard<std::mutex> lk(mu);
+    requeue_locked(j, gy);
+}
+
+void Runtime::requeue_locked(const std::shared_ptr<Job> & j, Graveyard & gy) {
     if (auto r = retired_.find(j->retire_key); j->kind == JobKind::load && r != retired_.end()) {
         // Retired while it ran: a retired key never has a queued load.
         fail_locked(j, Error::deterministic(r->second), SlotState::retired, gy);
@@ -1143,6 +1147,7 @@ void Runtime::run_load(const std::shared_ptr<Job> & j) {
         return;
     }
     if (!r.error.ok() || !r.model) {
+        r.model.reset();
         if (r.lease_fd >= 0) ::close(r.lease_fd);
         fail(j, r.error.ok() ? Error::deterministic("LoadFn returned no model") : r.error);
         return;
@@ -1150,10 +1155,15 @@ void Runtime::run_load(const std::shared_ptr<Job> & j) {
     const Clock::time_point t1 = Clock::now();
     if (j->warm_fn) {
         set_phase(j, SlotState::warming);
-        Error e = j->warm_fn(r.model.get(), j->load);
+        Error e;
+        try {
+            e = j->warm_fn(r.model.get(), j->load);
+        } catch (...) {
+            e = Error::transient("warm-up threw");
+        }
         if (!e.ok()) {
-            if (r.lease_fd >= 0) ::close(r.lease_fd);
             r.model.reset();
+            if (r.lease_fd >= 0) ::close(r.lease_fd);
             fail(j, e);
             return;
         }
@@ -1217,6 +1227,19 @@ void Runtime::run_prepare(const std::shared_ptr<Job> & j) {
     }
     if (r.would_block) {
         requeue(j);
+        return;
+    }
+    if (r.interrupted) {
+        // The generator stopped because nobody waited for it any more. A
+        // subscriber that came back meanwhile gets the job again, not the
+        // interruption; checked under the lock a new subscriber takes.
+        Graveyard gy;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!exiting() && view_locked(*j, gy).live) {
+            requeue_locked(j, gy);
+        } else {
+            fail_locked(j, r.error, SlotState::failed, gy);
+        }
         return;
     }
     if (!r.unsupported.empty()) {

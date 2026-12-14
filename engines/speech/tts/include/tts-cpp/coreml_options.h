@@ -1,8 +1,9 @@
 #pragma once
 
 // Core ML options for tts-cpp engines that load sidecars through the shared
-// Core ML runtime (among them the Parler DAC decoder and the Chatterbox S3Gen
-// encoder, CFM estimator and HiFT decoder).
+// Core ML runtime, including the Parler DAC decoder, Chatterbox S3Gen
+// encoder, CFM estimator and HiFT decoder, Audio8 codec, MOSS speech
+// tokenizer, and MOSS SoundEffect VAE.
 //
 // Every field is unset by default. An engine resolves them once, at
 // construction (or once per call for direct pipeline callers), in this order
@@ -17,8 +18,10 @@
 // hints), the stage's own compute units, strict waits unbounded, no memory
 // budget.
 //
-// Builds without TTS_CPP_COREML accept these options; an explicit invalid
-// compute_units still throws there, and everything else is ignored.
+// Builds without TTS_CPP_COREML still validate options such as compute_units,
+// and use = require still holds there: Audio8 and CosyVoice fail a unit that
+// needs a sidecar, reporting it as unsupported(build). Audio8 fit honours
+// memory_budget_bytes in those builds.
 
 #include <cstdint>
 #include <optional>

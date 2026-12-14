@@ -342,6 +342,10 @@ struct ParakeetCtcModel::Impl {
     // and runs on ggml with today's ggml plan until its slot is ready.
     std::unique_ptr<CoremlSidecars> coreml;
     std::shared_ptr<pcm::Slot> encoder_slot;
+    // The capacity in mel frames of the template the encoder slot generates
+    // from (generated_encoder_mel_frames): set when the slot's route is
+    // generate, 0 when it loads a prebuilt bundle or has no route.
+    int encoder_generated_mel_frames = 0;
     std::shared_ptr<pcm::Slot> bypass_slot;
     // Synchronous encoder sidecar that owns the encoder: loaded before
     // weight allocation when the GGUF has no encoder weights or
@@ -2203,9 +2207,11 @@ static void init_eu_coreml_encoders(const std::string & path, ParakeetCtcModel &
     }
 }
 
-// Runs on the runtime's load lane with the resolved compute units.
+// Runs on the runtime's load lane with the resolved compute units. A
+// generated bundle (request.tmpl set) loads under its cache entry's lease.
 static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
     pcm::LoadResult result;
+    if (!pcm::generation::begin_load(request, result)) return result;
     parakeet_coreml_load_error error{};
     parakeet_coreml_context * ctx = parakeet_coreml_init_with_units_error(
         request.artifact_path.c_str(), pcm::to_string(request.units), &error);
@@ -2214,6 +2220,10 @@ static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
         PARAKEET_LOG_WARN("parakeet: failed to load Core ML %s at '%s' (%s); falling back to ggml\n",
                           request.stage.c_str(), request.artifact_path.c_str(),
                           result.error.message.c_str());
+        // The framework refused a generated bundle: end_load quarantines it,
+        // unless the error is a resource one, and the slot prepares it again.
+        result.rejected = request.tmpl != nullptr;
+        pcm::generation::end_load(request, result);
         return result;
     }
     PARAKEET_LOG_INFO("parakeet: Core ML %s loaded from '%s'\n",
@@ -2221,25 +2231,32 @@ static pcm::LoadResult load_encoder_sidecar(const pcm::LoadRequest & request) {
     result.model = std::shared_ptr<void>(ctx, [](void * p) {
         parakeet_coreml_free(static_cast<parakeet_coreml_context *>(p));
     });
+    pcm::generation::end_load(request, result);
     return result;
 }
 
-static SidecarRequest encoder_sidecar_request(const char * stage, const std::string & path,
-                                              bool minimal) {
-    SidecarRequest request;
-    request.stage = stage;
-    request.path = path;
-    request.present = path_is_directory(path);
+// `generated`: the encoder template probed against the GGUF (may be null),
+// used only when no bundle sits at `path`.
+static SidecarRequest encoder_sidecar_request(const char * stage, const std::string & path, bool minimal,
+                                              const pcm::generation::Candidate * generated = nullptr,
+                                              const pcm::SourceStat & source = {}) {
+    const bool present = path_is_directory(path);
     // The fixed-window Neural Engine export is pinned to CPU and Neural
     // Engine; every other export keeps all processors (today's defaults).
-    request.stage_default = request.present && parakeet_coreml_encoder_prefers_ane(path.c_str())
-        ? pcm::ComputeUnits::cpu_and_ane
-        : pcm::ComputeUnits::all;
-    request.load_fn = &load_encoder_sidecar;
-    request.geometry = sidecar_geometry(std::string(stage) == "bypass-encoder" ? SidecarLoader::bypass_encoder
-                                                                               : SidecarLoader::encoder);
-    request.minimal = minimal;
-    return request;
+    return encoder_request(stage, path, present, present && parakeet_coreml_encoder_prefers_ane(path.c_str()),
+                           minimal, &load_encoder_sidecar, generated, source);
+}
+
+// The model types whose encoder this library has a generation template
+// for: EOU, at its streaming window, and the offline 0.6B encoders at 15 s:
+// TDT (v3), CTC (the English model) and Unified RNN-T. Another GGUF of these
+// types (TDT 1.1B, IndicConformer, ...) matches no template and reports
+// no_template. Every other model's encoder slot stays prebuilt-only, as
+// before generation, and its GGUF is never probed. TranscribePsy EU never
+// gets here (maybe_init_coreml_encoder returns first).
+static bool encoder_template_family(const ParakeetCtcModel & model) {
+    return model.model_type == ParakeetModelType::EOU || model.model_type == ParakeetModelType::TDT ||
+           model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT;
 }
 
 // Registers the encoder sidecar slots. Presence-driven and additive, as
@@ -2299,8 +2316,22 @@ static void maybe_init_coreml_encoder(const std::string & gguf_path,
         model.impl->coreml_diarizers ? model.impl->coreml_diarizers->capacities() : std::vector<int>());
 
     const std::string path = coreml_encoder_sidecar_path(gguf_path);
-    model.impl->encoder_slot = model.impl->coreml->add(
-        encoder_sidecar_request("encoder", path, encoder_minimal));
+    // With no bundle beside the GGUF, the encoder is generated from the
+    // embedded template that matches it (prepared only from the file the
+    // weights were read from: without its identity nothing is generated).
+    std::vector<pcm::generation::Candidate> probed;
+    if (encoder_template_family(model) && !path_is_directory(path)) {
+        probed = probe_encoder_templates(*model.impl->coreml, gguf_path);
+    }
+    pcm::SourceStat loaded = model.impl->source;
+    loaded.changed = loaded.changed || !model.impl->source_ok;
+    const SidecarRequest request = encoder_sidecar_request(
+        "encoder", path, encoder_minimal, pick_encoder_template(probed, model_type_name(model.model_type)), loaded);
+    model.impl->encoder_slot = model.impl->coreml->add(request);
+    // From the request and route that registered the slot, not the probe: a
+    // bundle published beside the GGUF after the probe wins (route prebuilt).
+    model.impl->encoder_generated_mel_frames =
+        generated_encoder_mel_frames(request, model.impl->encoder_slot->spec().route);
     if (verbose) {
         PARAKEET_LOG_INFO("parakeet: Core ML encoder at '%s': %s\n", path.c_str(),
                           pcm::state_label(model.impl->encoder_slot->state(), "").c_str());
@@ -3446,12 +3477,6 @@ int encode_on_context(void *, parakeet_coreml_context * ctx, int n_mel_frames, i
                                         n_enc_frames, d_model, encoder_out);
 }
 
-const EncoderModelOps & encoder_ops() {
-    static const EncoderModelOps ops{&encoder_context_of, &describe_encoder, &encoder_label,
-                                     &encode_on_context};
-    return ops;
-}
-
 // The synchronous context as a route. The owner never retires, and a
 // failure is an error (there are no ggml encoder weights to fall back to).
 // Under use = require it is strict like a slot's route: a dispatch it cannot
@@ -3469,6 +3494,16 @@ EncoderRoute synchronous_route(const ParakeetCtcModel & m, bool strict) {
                                 strict);
 }
 
+}  // namespace
+
+const EncoderModelOps & coreml_encoder_model_ops() {
+    static const EncoderModelOps ops{&encoder_context_of, &describe_encoder, &encoder_label,
+                                     &encode_on_context};
+    return ops;
+}
+
+namespace {
+
 bool resolved_strict(const ParakeetCtcModel & m) {
     return m.impl && m.impl->coreml && m.impl->coreml->resolved().strict();
 }
@@ -3480,7 +3515,7 @@ EncoderRoute ready_encoder_route(const ParakeetCtcModel & m) {
     if (!m.impl) return {};
     if (m.impl->ctx_coreml != nullptr) return synchronous_route(m, /*strict=*/false);
     if (!m.impl->encoder_slot) return {};
-    return route_from_acquired(acquire_if_ready(*m.impl->encoder_slot), encoder_ops(), m.mel_cfg.n_mels,
+    return route_from_acquired(acquire_if_ready(*m.impl->encoder_slot), coreml_encoder_model_ops(), m.mel_cfg.n_mels,
                                /*strict=*/false);
 }
 
@@ -3496,12 +3531,47 @@ EncoderRoute acquire_encoder_route(ParakeetCtcModel & m, const std::atomic<bool>
     // One acquisition per unit: raised to `now`, then the resolved wait mode
     // (none: no blocking; call: until ready or terminal; strict throws).
     return route_from_acquired(m.impl->encoder_slot->acquire(pcm::Demand::now, std::nullopt, cancel),
-                               encoder_ops(), m.mel_cfg.n_mels, m.impl->coreml->resolved().strict());
+                               coreml_encoder_model_ops(), m.mel_cfg.n_mels, m.impl->coreml->resolved().strict());
 #else
     (void) m;
     (void) cancel;
     return {};
 #endif
+}
+
+// The model families whose generated encoder takes no valid-frame mask, so
+// the short-input rule (generated_short_input_on_ggml) applies to them: CTC
+// (the English 0.6B model) and Unified RNN-T.
+[[maybe_unused]] static bool unmasked_generated_family(const ParakeetCtcModel & model) {
+    return model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT;
+}
+
+// The capacity-bound offline families: a fixed-capacity encoder pads a
+// shorter input of theirs and cannot serve a longer one.
+static bool capacity_bound_family(const ParakeetCtcModel & model) {
+    return model.model_type == ParakeetModelType::CTC || model.model_type == ParakeetModelType::RNNT ||
+           model.model_type == ParakeetModelType::TDT;
+}
+
+EncoderRoute acquire_encoder_route_for_input(ParakeetCtcModel & m, const float * mel, int n_mel_frames,
+                                             const std::atomic<bool> * cancel) {
+#ifdef PARAKEET_USE_COREML
+    // A short input to a generated CTC or Unified RNN-T encoder runs on ggml
+    // whether or not the encoder is ready (generated_short_input_on_ggml), so
+    // under wait = call it does not wait for one it will not use. It still
+    // requests the encoder, so its generation and load go on for later calls.
+    if (m.impl && m.impl->coreml && m.impl->encoder_slot && m.impl->ctx_coreml == nullptr && mel != nullptr &&
+        short_input_skips_encoder_wait(m.impl->encoder_generated_mel_frames, unmasked_generated_family(m),
+                                       m.impl->coreml->resolved().strict(), m.encoder_cfg.subsampling_factor,
+                                       valid_mel_frames(mel, n_mel_frames, m.mel_cfg.n_mels), n_mel_frames)) {
+        m.impl->encoder_slot->request(pcm::Priority::now);
+        return EncoderRoute::ggml(/*pending=*/false);
+    }
+#else
+    (void) mel;
+    (void) n_mel_frames;
+#endif
+    return acquire_encoder_route(m, cancel);
 }
 
 void model_set_cancel_flag(ParakeetCtcModel & m, const std::atomic<bool> * cancel) {
@@ -5535,9 +5605,33 @@ static bool coreml_encoder_takes_shape(const ParakeetCtcModel & model,
 // route usable (a capacity miss is not a prediction failure), or throws on a
 // strict route. EOU, Nemotron and the AOSC bypass need the exact compiled
 // shape, so any other length is simply a ggml dispatch.
+//
+// generated_short_input_on_ggml for this model's encoder slot: an input of
+// `n_mel_frames` stored rows, the first `mel_valid` valid, runs on ggml in
+// automatic mode when it leaves a generated CTC or Unified RNN-T encoder's
+// capacity mostly zero padding. The long-form windows fill the capacity and
+// stay on Core ML.
+static bool generated_encoder_leaves_on_ggml(const ParakeetCtcModel & model, const EncoderRoute & route,
+                                             int mel_valid, int n_mel_frames) {
+#ifdef PARAKEET_USE_COREML
+    return model.impl && generated_short_input_on_ggml(route, model.impl->encoder_generated_mel_frames > 0,
+                                                       unmasked_generated_family(model),
+                                                       model.encoder_cfg.subsampling_factor, mel_valid, n_mel_frames);
+#else
+    (void) model;
+    (void) route;
+    (void) mel_valid;
+    (void) n_mel_frames;
+    return false;
+#endif
+}
+
+// `mel_valid`: the input's valid frames (run_encoder's reverse scan); the
+// short-input rule counts them, the capacity check counts the stored rows.
 static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & model,
                                                      const EncoderRoute & route,
                                                      int n_mel_frames,
+                                                     int mel_valid,
                                                      bool all_valid,
                                                      bool capture_intermediates,
                                                      bool allow_coreml_padded) {
@@ -5545,13 +5639,16 @@ static EncoderEligibility coreml_encoder_eligibility(const ParakeetCtcModel & mo
                                     capture_intermediates, allow_coreml_padded)) {
         return EncoderEligibility::ggml;
     }
-    const bool capacity_bound = model.model_type == ParakeetModelType::CTC ||
-                                model.model_type == ParakeetModelType::RNNT ||
-                                model.model_type == ParakeetModelType::TDT;
-    if (capacity_bound && !route_fits_capacity(route, n_mel_frames)) {
+    if (generated_encoder_leaves_on_ggml(model, route, mel_valid, n_mel_frames)) return EncoderEligibility::ggml;
+    if (capacity_bound_family(model) && !route_fits_capacity(route, n_mel_frames)) {
         return EncoderEligibility::cannot_serve;
     }
     return EncoderEligibility::coreml;
+}
+
+bool model_stream_window_pads(const ParakeetCtcModel & m, const EncoderRoute & route) {
+    const bool padded_window_family = m.model_type == ParakeetModelType::CTC || m.model_type == ParakeetModelType::RNNT;
+    return stream_window_pads(route, padded_window_family);
 }
 
 void model_coreml_check_stream_window(ParakeetCtcModel & m, int window_mel_frames,
@@ -5563,11 +5660,13 @@ void model_coreml_check_stream_window(ParakeetCtcModel & m, int window_mel_frame
     const bool owned = m.impl->ctx_coreml != nullptr && m.impl->coreml_owns_encoder;
     if (!owned && !m.impl->coreml->resolved().strict()) return;
     const EncoderRoute route = acquire_encoder_route(m, cancel);
-    // The same eligibility the window's run_encoder computes (every frame
-    // valid, no capture, no padding).
-    const EncoderEligibility eligibility = coreml_encoder_eligibility(
-        m, route, window_mel_frames, /*all_valid=*/true, /*capture_intermediates=*/false,
-        /*allow_coreml_padded=*/false);
+    // The eligibility a window's run_encoder computes (no capture), with the
+    // padding contract process_window applies (model_stream_window_pads): a
+    // CTC or RNN-T window that runs padded is checked by its length alone;
+    // another family's window as a full all-valid window, as before.
+    const EncoderEligibility eligibility =
+        coreml_encoder_eligibility(m, route, window_mel_frames, window_mel_frames, /*all_valid=*/true,
+                                   /*capture_intermediates=*/false, model_stream_window_pads(m, route));
     const std::string reason = strict_stream_window_refusal(route, eligibility, window_mel_frames);
     if (!reason.empty()) route.refuse("Engine::stream_start: " + reason, false);
 #else
@@ -5951,6 +6050,26 @@ static int run_encoder_ggml(ParakeetCtcModel & model, const float * mel, int n_m
                             bool capture_intermediates, const EncoderOutputConsumer & consumer,
                             int mel_valid, bool all_valid);
 
+int valid_mel_frames(const float * mel, int n_mel_frames, int n_mels) {
+    // Scan from the end for the last non-zero mel frame: the mel
+    // pre-processor zeros out trailing pad frames (per-feature CMVN
+    // sets them to 0), and `compute_log_mel` always produces at least
+    // one valid frame. Reverse-scan with early-exit replaces the
+    // worst-case O(n_mel_frames * n_mels) full sweep with the typical
+    // case "the last frame is valid -> 1 inner iteration only" path
+    // -- the fast path for non-streaming `Engine::transcribe()` calls
+    // and the tail of any chunk in Mode 2 / Mode 3 streaming.
+    int mel_valid = 0;
+    for (int t = n_mel_frames - 1; t >= 0; --t) {
+        const float * row = mel + (size_t) t * n_mels;
+        for (int m = 0; m < n_mels; ++m) {
+            if (row[m] != 0.0f) { mel_valid = t + 1; break; }
+        }
+        if (mel_valid != 0) break;
+    }
+    return mel_valid == 0 ? n_mel_frames : mel_valid;
+}
+
 int run_encoder(ParakeetCtcModel   & model,
                 const float        * mel,
                 int                  n_mel_frames,
@@ -5968,23 +6087,7 @@ int run_encoder(ParakeetCtcModel   & model,
     out.encoder_consumed = false;
     if (!model.impl || !model.impl->backend_active) return -1;
 
-    // Scan from the end for the last non-zero mel frame: the mel
-    // pre-processor zeros out trailing pad frames (per-feature CMVN
-    // sets them to 0), and `compute_log_mel` always produces at least
-    // one valid frame. Reverse-scan with early-exit replaces the
-    // worst-case O(n_mel_frames * n_mels) full sweep with the typical
-    // case "the last frame is valid -> 1 inner iteration only" path
-    // -- the fast path for non-streaming `Engine::transcribe()` calls
-    // and the tail of any chunk in Mode 2 / Mode 3 streaming.
-    int mel_valid = 0;
-    for (int t = n_mel_frames - 1; t >= 0; --t) {
-        const float * row = mel + (size_t) t * n_mels;
-        for (int m = 0; m < n_mels; ++m) {
-            if (row[m] != 0.0f) { mel_valid = t + 1; break; }
-        }
-        if (mel_valid != 0) break;
-    }
-    if (mel_valid == 0) mel_valid = n_mel_frames;
+    int mel_valid = valid_mel_frames(mel, n_mel_frames, n_mels);
     if (valid_mel_frames_override > 0 && valid_mel_frames_override <= n_mel_frames)
         mel_valid = valid_mel_frames_override;
     const bool all_valid = (mel_valid == n_mel_frames);
@@ -6020,9 +6123,15 @@ int run_encoder(ParakeetCtcModel   & model,
     // rest of the unit run on ggml with the plan already chosen. A pass over
     // only the first layers (a tap) never goes to the sidecar.
     const bool partial_layers = max_layers >= 0 && max_layers < model.encoder_cfg.n_layers;
+    // An EOU stream window whose last mel frame the preprocessor zeroed is
+    // a full exact-shape call for the Core ML encoder, not a padded one
+    // (coreml_full_window).
+    const bool coreml_all_valid = coreml_full_window(model.model_type == ParakeetModelType::EOU,
+                                                     model.encoder_cfg.causal_downsampling, mel_valid,
+                                                     n_mel_frames);
     const EncoderEligibility eligibility = partial_layers
         ? EncoderEligibility::ggml
-        : coreml_encoder_eligibility(model, route, n_mel_frames, all_valid,
+        : coreml_encoder_eligibility(model, route, n_mel_frames, mel_valid, coreml_all_valid,
                                      capture_intermediates, allow_coreml_padded);
     bool used_coreml = false;
     int coreml_rc = 0;

@@ -389,6 +389,7 @@ PrepareResult result_of(cache::PrepareOutcome & o) {
             break;
         case cache::PrepareOutcome::Kind::failed:
             r.error = o.error.ok() ? Error::transient(o.reason.empty() ? "prepare failed" : o.reason) : o.error;
+            r.interrupted = o.reason == "interrupted";
             break;
     }
     return r;
