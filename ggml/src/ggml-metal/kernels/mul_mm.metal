@@ -4583,9 +4583,12 @@ kernel void kernel_moe_sp(
     // products with each pair's activations in registers, no stage and no matmul; the activation stage then holds
     // the pairs' rows (gate/up: their tokens')
     const bool col = np <= args.ncol;
+    // gate/up: the tile's own token rows (gathered) for the column tile and for steps of more than R tokens, else all
+    // the step's token rows (no gather; the routes' rows are kept)
+    const bool gat = col || args.ne21 > R;
 
     device half * pa = (device half *) act + (GU ? 0 : (uint64_t) first*args.ne00);
-    const int na = GU && !col ? args.ne21 : np;
+    const int na = GU && !gat ? args.ne21 : np;
 
     auto tA = tensor(sa, dextents<int32_t, 2>(64, R), array<int, 2>({1, MOE_SP_AST}));
     auto tS = tensor(st, dextents<int32_t, 2>(KS, 32), array<int, 2>({1, SST}));
@@ -4596,7 +4599,7 @@ kernel void kernel_moe_sp(
     const short ar = tiisg/LPR;
     const short ac = (tiisg%LPR)*(8*NV);
     const bool  av = ar < na;
-    const int   arow = !av ? 0 : GU && col ? ents[first + ar]/args.ne20 : ar;
+    const int   arow = !av ? 0 : GU && gat ? ents[first + ar]/args.ne20 : ar;
     device const uint4 * pav = (device const uint4 *) (pa + (uint64_t) arow*args.ne00 + ac);
 
     float cs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -4782,7 +4785,7 @@ kernel void kernel_moe_sp(
         }
         // the part's gate and up sums of each pair (kernel_moe_sp_glu adds the parts), or with one part the GLU rows
         for (int i = 0; i < np; ++i) {
-            const int tok = col ? i : ents[first + i]/args.ne20;
+            const int tok = gat ? i : ents[first + i]/args.ne20;
             float g = 0.0f;
             float v = 0.0f;
             FOR_UNROLL (short p = 0; p < KP; ++p) {

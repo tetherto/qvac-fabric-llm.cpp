@@ -299,7 +299,8 @@ bool ggml_metal_op_mul_mat_id_use_vsrt(const struct ggml_tensor * op) {
 }
 
 // kernel_moe_sp (Splash's few-row expert tiles on the r32 k-quant tiles), on devices with the tensor MUL_MAT_ID
-// kernels unless GGML_METAL_MOE_SP=0, from GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to 16
+// kernels unless GGML_METAL_MOE_SP=0, from GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to GGML_METAL_MOE_SP_MAX (256; the
+// int8 tiles win from 384)
 static bool g_moe_sp_supported = false;
 
 void ggml_metal_op_moe_sp_set_supported(bool ok) {
@@ -313,6 +314,7 @@ static bool ggml_metal_moe_sp_type(enum ggml_type t) {
 bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
     static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
     static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
+    static const int64_t mx = getenv("GGML_METAL_MOE_SP_MAX") ? atoi(getenv("GGML_METAL_MOE_SP_MAX")) : 256;
 
     if (!on || !g_moe_sp_supported || gate->op != GGML_OP_MUL_MAT_ID) {
         return false;
@@ -324,7 +326,7 @@ bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
 
     const int64_t ne21 = ids->ne[1];
 
-    return ne21 >= mn && ne21 <= 16 && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
+    return ne21 >= mn && ne21 <= mx && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
         w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] <= 1024 &&
         src1->type == GGML_TYPE_F32 && src1->ne[0] == w->ne[0] && src1->ne[1] == 1 && src1->ne[2] == ne21 &&
         src1->nb[0] == sizeof(float) && src1->nb[2] % 16 == 0 && ids->nb[0] == sizeof(int32_t);
