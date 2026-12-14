@@ -103,7 +103,10 @@
 #define GGML_METAL_MOE_I8_NP       64
 #define GGML_METAL_MOE_I8_BUF      (GGML_METAL_MOE_I8_NP*32 + 4*32*32 + GGML_METAL_MOE_I8_NP*4 + 4*32*2)
 #define GGML_METAL_MOE_I8_SMEM     (2*GGML_METAL_MOE_I8_BUF)
-#define GGML_METAL_MOE_I8_SMEM_GU  (2*GGML_METAL_MOE_I8_BUF > 2*GGML_METAL_MOE_I8_NP*32*4 ? 2*GGML_METAL_MOE_I8_BUF : 2*GGML_METAL_MOE_I8_NP*32*4)
+// the k-quant tiles (q4_K/q5_K/iq4_xs): two activation scale arrays (scale, int sum) and float2 weight scales/mins
+#define GGML_METAL_MOE_I8_BUF_KQ   (GGML_METAL_MOE_I8_NP*32 + 4*32*32 + GGML_METAL_MOE_I8_NP*4*2 + 4*32*8)
+#define GGML_METAL_MOE_I8_SMEM_KQ  (2*GGML_METAL_MOE_I8_BUF_KQ)
+#define GGML_METAL_MOE_I8_SMEM_GU  (GGML_METAL_MOE_I8_SMEM_KQ > 2*GGML_METAL_MOE_I8_NP*32*4 ? GGML_METAL_MOE_I8_SMEM_KQ : 2*GGML_METAL_MOE_I8_NP*32*4)
 // simdgroups of the tile mat-vec, which split K: M5 Ultra, Qwen4-35B-A3B Q8_0 (gate and up [2048 -> 512] fused with the GLU,
 // down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8
 #define N_SG_Q8_0_R32     4

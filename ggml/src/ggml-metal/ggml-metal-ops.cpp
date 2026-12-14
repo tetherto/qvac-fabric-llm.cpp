@@ -7205,8 +7205,19 @@ static bool ggml_metal_op_moe_i8_ok(const ggml_metal_device_props * props, const
         return false;
     }
 
-    // repacked q8_0 only (the k-quant tiles have no int8 kernels)
-    if (gate->src[0]->type != GGML_TYPE_Q8_0 || up->src[0]->type != GGML_TYPE_Q8_0 || down->src[0]->type != GGML_TYPE_Q8_0) {
+    // repacked q8_0, q4_K, q5_K or iq4_xs tiles (not q6_K: two scales a 32-K block), gate and up of one type;
+    // GGML_METAL_MOE_I8_KQ=0 keeps the k-quants on the half kernels
+    // (a bit mask: 1 q4_K, 2 q5_K, 4 iq4_xs)
+    // iq4_xs is off by default: on Qwen4-35B-A3B UD-Q4_K_M its layers take int8 inputs worse (PPL +0.65% vs +0.12%)
+    static const int kq = getenv("GGML_METAL_MOE_I8_KQ") ? atoi(getenv("GGML_METAL_MOE_I8_KQ")) : 3;
+    const auto type_ok = [](ggml_type t) {
+        return t == GGML_TYPE_Q8_0 || (t == GGML_TYPE_Q4_K && (kq & 1)) || (t == GGML_TYPE_Q5_K && (kq & 2)) ||
+               (t == GGML_TYPE_IQ4_XS && (kq & 4));
+    };
+    if (!type_ok(gate->src[0]->type) || up->src[0]->type != gate->src[0]->type || !type_ok(down->src[0]->type)) {
+        return false;
+    }
+    if ((gate->src[0]->type != GGML_TYPE_Q8_0 && ne00 % 256 != 0) || (down->src[0]->type != GGML_TYPE_Q8_0 && nf % 256 != 0)) {
         return false;
     }
 
@@ -7324,7 +7335,10 @@ static int ggml_metal_op_moe_i8(ggml_metal_op_t ctx, int idx, int n_fuse) {
             /*.nb02 =*/ w->nb[2],
         };
 
-        const char * name = gu ? "kernel_moe_i8_gu" : "kernel_moe_i8_dn";
+        const bool q8 = w->type == GGML_TYPE_Q8_0;
+
+        char name[64];
+        snprintf(name, sizeof(name), "kernel_moe_i8_%s%s%s", gu ? "gu" : "dn", q8 ? "" : "_", q8 ? "" : ggml_type_name(w->type));
 
         auto pipeline = ggml_metal_library_get_pipeline(lib, name);
         if (!pipeline.pipeline) {
@@ -7366,7 +7380,7 @@ static int ggml_metal_op_moe_i8(ggml_metal_op_t ctx, int idx, int n_fuse) {
         ggml_metal_encoder_set_buffer  (enc, bid_glus, 8);
 
         // the double-buffered operands; the gate/up pass parks the gate sums of its 64 pairs x 64 columns there
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, gu ? GGML_METAL_MOE_I8_SMEM_GU : GGML_METAL_MOE_I8_SMEM, 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, gu ? GGML_METAL_MOE_I8_SMEM_GU : (q8 ? GGML_METAL_MOE_I8_SMEM : GGML_METAL_MOE_I8_SMEM_KQ), 0);
 
         if (ggml_metal_op_mmid_indirect()) {
             ggml_metal_encoder_dispatch_threadgroups_indirect(enc, gu ? bid_grid_gu : bid_grid_dn, 32, 4, 1);
