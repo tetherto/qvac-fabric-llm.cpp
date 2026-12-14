@@ -1,0 +1,333 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+// Few-column q8_1 mat-mul on int8 16x16x16 WMMA in wave32, after mul_mat_q_few_wmma in ggml-cuda/mmq-few.cu.
+// A = activations, B = weights, built in registers in RADV's GFX11 layout: lane l holds row / column l % 16, element i = K i.
+// Up to 48 columns run as 16-column activation tiles that share each weight fragment.
+
+#define MMQ
+#define KVALUES_IQ4NL_I8
+#define B_TYPE block_q8_1_x4
+#define B_TYPEV4 block_q8_1_x4_packed128
+#define USE_SUBGROUP_ADD_NO_SHMEM 1
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+const uint WAVE = 32;
+const uint TILE = 16;
+const uint ROWS_PER_WG = 16;
+const uint MAX_TILES = 3;
+const uint TILES = (NUM_COLS + TILE - 1) / TILE;
+const uint SUB = 32;
+#if defined(DATA_A_Q8_0)
+// a Q8_0 block is one sub-block; two per unit keep every wave busy at K = 256
+#define SUBS_PER_UNIT_N 2
+const uint BLOCKS_PER_UNIT = 2;
+#else
+#define SUBS_PER_UNIT_N 8
+const uint BLOCKS_PER_UNIT = 1;
+#endif
+const uint SUBS_PER_UNIT = SUBS_PER_UNIT_N;
+const uint UNIT = SUBS_PER_UNIT * SUB;
+const uint NWAVES = BLOCK_SIZE / WAVE;
+const uint CM_ELEMS = 8;
+const uint Q8_1_PER_X4 = 4;
+const uint Q45_K_SCALE_BYTES = 12;
+
+// per wave, two slots of unit scales [tile][sub][column parity][8 columns], so a lane reads its 8 columns contiguously
+const uint DS_TILE_U32 = SUBS_PER_UNIT * TILE;
+const uint DS_SLOT_U32 = TILES * DS_TILE_U32;
+const uint DS_WAVE_U32 = 2 * DS_SLOT_U32;
+
+shared uint32_t ds_sh[NWAVES * DS_WAVE_U32];
+shared float red_sh[NWAVES * TILES * CM_ELEMS * WAVE];
+
+uint lane_id;
+uint lane_row;  // weight row of the lane and activation column it loads
+uint lane_half; // half of a sub-block the lane decodes; its accumulator columns are lane_half + 2e
+uint col_q8_1[MAX_TILES]; // first q8_1 block of the activation column of the lane in each tile
+
+coopmat<int8_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA> frag_act[2];
+coopmat<int8_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB> frag_wgt[2];
+
+// orders only shared memory, so the global loads of the next sub-blocks can be issued early
+void shared_barrier() {
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+uint ds_slot(const uint u) {
+    return gl_SubgroupID * DS_WAVE_U32 + (u / NWAVES % 2) * DS_SLOT_U32;
+}
+
+void stage_tile_scales(const uint u, const uint t) {
+    const uint o = ds_slot(u) + t * DS_TILE_U32 + (lane_row % 2) * (TILE / 2) + lane_row / 2;
+#if SUBS_PER_UNIT_N == 8
+    // lane (column lane_row, x4 block lane_half of the unit) copies the four ds of that x4 block
+    const uint xb = (col_q8_1[t] + u * SUBS_PER_UNIT) / Q8_1_PER_X4 + lane_half;
+    [[unroll]] for (uint i = 0; i < Q8_1_PER_X4; ++i) {
+        ds_sh[o + (lane_half * Q8_1_PER_X4 + i) * TILE] = packFloat2x16(data_b_v4[xb].ds[i]);
+    }
+#else
+    // lane (column lane_row, sub-block lane_half of the unit) copies the ds of that sub-block
+    const uint blk = col_q8_1[t] + u * SUBS_PER_UNIT + lane_half;
+    ds_sh[o + lane_half * TILE] = packFloat2x16(data_b_v4[blk / Q8_1_PER_X4].ds[blk % Q8_1_PER_X4]);
+#endif
+}
+
+void stage_unit_scales(const uint u) {
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        if (t < TILES) {
+            stage_tile_scales(u, t);
+        }
+    }
+}
+
+// d and the q8_1 sum of the activation columns lane_half + 2e of tile t for sub-block s
+void load_act_scales(const uint u, const uint s, const uint t, out vec2 ds[CM_ELEMS]) {
+    const uint o = ds_slot(u) + t * DS_TILE_U32 + s * TILE + lane_half * (TILE / 2);
+    [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+        ds[e] = vec2(unpackFloat2x16(ds_sh[o + e]));
+    }
+}
+
+// the values [0, 16) and [16, 32) of a sub-block from the half that each half-wave decoded
+void split_halves(const uvec4 own, out uvec4 lo, out uvec4 hi) {
+    const uvec4 other = subgroupShuffleXor(own, TILE);
+    lo = lane_half == 0 ? own : other;
+    hi = lane_half == 0 ? other : own;
+}
+
+void set_act(const uint hh, const uvec4 v) {
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const i8vec4 b = unpack8(int32_t(v[i]));
+        frag_act[hh][4 * i + 0] = b.x;
+        frag_act[hh][4 * i + 1] = b.y;
+        frag_act[hh][4 * i + 2] = b.z;
+        frag_act[hh][4 * i + 3] = b.w;
+    }
+}
+
+void set_wgt(const uint hh, const uvec4 v) {
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const i8vec4 b = unpack8(int32_t(v[i]));
+        frag_wgt[hh][4 * i + 0] = b.x;
+        frag_wgt[hh][4 * i + 1] = b.y;
+        frag_wgt[hh][4 * i + 2] = b.z;
+        frag_wgt[hh][4 * i + 3] = b.w;
+    }
+}
+
+void build_act(const uint u, const uint s, const uint t) {
+    const uint blk = col_q8_1[t] + u * SUBS_PER_UNIT + s;
+    const uint xb = blk / Q8_1_PER_X4;
+#if SUBS_PER_UNIT_N == 8
+    const uint q8_sub = s % Q8_1_PER_X4;
+#else
+    const uint q8_sub = blk % Q8_1_PER_X4;
+#endif
+    uvec4 lo, hi;
+    split_halves(uvec4(data_b_v4[xb].qs[q8_sub * 2 + lane_half]), lo, hi);
+    set_act(0, lo);
+    set_act(1, hi);
+}
+
+void build_wgt(const uvec4 own) {
+    uvec4 lo, hi;
+    split_halves(own, lo, hi);
+    set_wgt(0, lo);
+    set_wgt(1, hi);
+}
+
+#define acc_mat coopmat<int32_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+
+acc_mat mul_half(const uint hh) {
+    return coopMatMulAdd(frag_act[hh], frag_wgt[hh], acc_mat(0));
+}
+
+acc_mat mul_sub_block() {
+    return coopMatMulAdd(frag_act[1], frag_wgt[1], mul_half(0));
+}
+
+#if defined(DATA_A_Q8_0)
+// the 16 weights [16 lane_half, +16) of a block, from its 2-byte aligned storage
+uvec4 q8_0_values(const uint ib) {
+    const uint o = 8 * lane_half;
+    uvec4 w;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        w[i] = uint(uint16_t(data_a_packed16[ib].qs[o + 2 * i])) | (uint(uint16_t(data_a_packed16[ib].qs[o + 2 * i + 1])) << 16);
+    }
+    return w;
+}
+
+void accumulate_unit(const uint ib, const uint u, inout float sums[MAX_TILES][CM_ELEMS]) {
+    stage_unit_scales(u);
+    shared_barrier();
+
+    [[unroll]] for (uint s = 0; s < SUBS_PER_UNIT; ++s) {
+        const float d = float(data_a_packed16[ib + s].d);
+        build_wgt(q8_0_values(ib + s));
+        [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+            if (t < TILES) {
+                build_act(u, s, t);
+                const acc_mat acc = mul_sub_block();
+                vec2 ds[CM_ELEMS];
+                load_act_scales(u, s, t, ds);
+                [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+                    sums[t][e] += d * ds[e].x * float(acc[e]);
+                }
+            }
+        }
+    }
+}
+#elif defined(DATA_A_Q6_K)
+const uint Q6_K_QL_U16 = 16;
+const uint Q6_K_QH_U16 = 8;
+
+uvec4 q6_k_pairs(const uint ib, const bool qh_half, const uint idx) {
+    uvec4 w;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint lo = qh_half ? uint(data_a_packed16[ib].qh[idx + 2 * i]) : uint(data_a_packed16[ib].ql[idx + 2 * i]);
+        const uint hi = qh_half ? uint(data_a_packed16[ib].qh[idx + 2 * i + 1]) : uint(data_a_packed16[ib].ql[idx + 2 * i + 1]);
+        w[i] = lo | (hi << 16);
+    }
+    return w;
+}
+
+// the 16 signed values of 16-value group 2 s + lane_half of the unit
+uvec4 q6_k_values(const uint ib, const uint s) {
+    // quarter q of a 128-value half H: ql bytes 64 H + 32 (q % 2) + [16 lane_half, +16) shifted by 4 (q / 2), qh bytes 32 H + [16 lane_half, +16) shifted by 2 q
+    const uint hv = s / 4;
+    const uint q = s % 4;
+    const uvec4 ql = q6_k_pairs(ib, false, 32 * hv + (q % 2) * Q6_K_QL_U16 + 8 * lane_half);
+    const uvec4 qh = q6_k_pairs(ib, true, 16 * hv + 8 * lane_half);
+    const uvec4 v = ((ql >> (4 * (q / 2))) & 0x0F0F0F0F) | (((qh >> (2 * q)) & 0x03030303) << 4);
+    return ((v ^ 0x80808080) - 0x20202020) ^ 0x80808080;
+}
+
+void accumulate_unit(const uint ib, const uint u, inout float sums[MAX_TILES][CM_ELEMS]) {
+    const float d = float(data_a_packed16[ib].d);
+    stage_unit_scales(u);
+    shared_barrier();
+
+    float sum_d[MAX_TILES][CM_ELEMS];
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            sum_d[t][e] = 0.0;
+        }
+    }
+    [[unroll]] for (uint s = 0; s < SUBS_PER_UNIT; ++s) {
+        // the two int8 scales of the 16-value groups of sub-block s share one 16-bit word
+        const int sp = int(data_a_packed16[ib].scales[s]);
+        const int sc0 = bitfieldExtract(sp, 0, 8);
+        const int sc1 = bitfieldExtract(sp, 8, 8);
+        build_wgt(q6_k_values(ib, s));
+        [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+            if (t < TILES) {
+                build_act(u, s, t);
+                const acc_mat acc0 = mul_half(0);
+                const acc_mat acc1 = mul_half(1);
+                vec2 ds[CM_ELEMS];
+                load_act_scales(u, s, t, ds);
+                [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+                    sum_d[t][e] += ds[e].x * float(acc0[e] * sc0 + acc1[e] * sc1);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            sums[t][e] += d * sum_d[t][e];
+        }
+    }
+}
+#else
+#error unsupported type
+#endif
+
+void accumulate_units(const uint a_row, inout float sums[MAX_TILES][CM_ELEMS]) {
+    const uint nunits = p.ncols / UNIT;
+    for (uint u = gl_SubgroupID; u < nunits; u += NWAVES) {
+        accumulate_unit(a_row + u * BLOCKS_PER_UNIT, u, sums);
+    }
+}
+
+// waves 1.. hand their sums to wave 0 through shared memory
+void reduce_waves(inout float sums[MAX_TILES][CM_ELEMS]) {
+    if (gl_SubgroupID > 0) {
+        [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+            if (t < TILES) {
+                [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+                    red_sh[((gl_SubgroupID * TILES + t) * CM_ELEMS + e) * WAVE + lane_id] = sums[t][e];
+                }
+            }
+        }
+    }
+    barrier();
+    if (gl_SubgroupID == 0) {
+        for (uint w = 1; w < NWAVES; ++w) {
+            [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+                if (t < TILES) {
+                    [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+                        sums[t][e] += red_sh[((w * TILES + t) * CM_ELEMS + e) * WAVE + lane_id];
+                    }
+                }
+            }
+        }
+    }
+}
+
+void store_outputs(const uint row, const uint d_offset, const float sums[MAX_TILES][CM_ELEMS]) {
+    if (gl_SubgroupID != 0 || row >= p.stride_d) {
+        return;
+    }
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            const uint col = t * TILE + lane_half + 2 * e;
+            if (t < TILES && col < NUM_COLS) {
+                data_d[col * p.batch_stride_d + d_offset + row] = D_TYPE(sums[t][e]);
+            }
+        }
+    }
+}
+
+void main() {
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+    lane_id = gl_SubgroupInvocationID;
+    lane_row = lane_id % TILE;
+    lane_half = lane_id / TILE;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+    b_offset /= QUANT_K_Q8_1;
+    // columns past NUM_COLS load column NUM_COLS - 1; their accumulator rows are never stored
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        col_q8_1[t] = min(t * TILE + lane_row, NUM_COLS - 1) * p.batch_stride_b / QUANT_K_Q8_1 + b_offset;
+    }
+
+    const uint row0 = ROWS_PER_WG * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint row = row0 + lane_row;
+    const uint a_row = min(row, p.stride_d - 1) * (p.ncols / QUANT_K) + a_offset;
+
+    float sums[MAX_TILES][CM_ELEMS];
+    [[unroll]] for (uint t = 0; t < MAX_TILES; ++t) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; ++e) {
+            sums[t][e] = 0.0;
+        }
+    }
+    accumulate_units(a_row, sums);
+    reduce_waves(sums);
+    store_outputs(row, d_offset, sums);
+}

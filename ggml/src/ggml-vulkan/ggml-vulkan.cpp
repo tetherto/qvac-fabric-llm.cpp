@@ -2716,6 +2716,12 @@ static constexpr uint32_t radv_rdna3_mmvq_wide_rows = 2;
 // From this many columns, RADV RDNA3 runs the Q4_K, Q5_K and IQ4_XS q8_1 mat-vec on int8 WMMA (mul_mat_vecq_wmma.comp),
 // whose cost stays flat up to 16 columns while the mat-vec's grows with each column.
 static constexpr uint32_t radv_rdna3_mmvq_wmma_min_cols = 10;
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_min_cols = 9;
+// Bounds of the wide route from the sweep: columns up to N_max, and per type the rows from M_min and K from K_min.
+// Q6_K stays off the route until its sweep sets bounds.
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_max_cols = mul_mat_vecq_wmma_wide_max_cols;
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_min_rows = 512;
+static constexpr uint32_t radv_rdna3_mmvq_wmma_wide_q8_0_min_k = 256;
 static constexpr uint32_t mmvq_wmma_rows = 16;
 static constexpr uint32_t mmvq_wmma_wg_size = 128; // four wave32 waves split K
 static constexpr uint32_t mmvq_wmma_subgroup_size = 32;
@@ -2732,11 +2738,46 @@ static bool ggml_vk_mmvq_wmma_enabled() {
 }
 
 // The shader builds its operands in RADV's GFX11 WMMA register layout and needs full wave32 subgroups.
+// RADV RDNA3 runs Q8_0 at 9 to 48 columns on this WMMA mat-vec, where 16 columns share one weight fragment per tile;
+// GGML_VK_MMVQ_WMMA_WIDE=1 turns the route on; unset or 0 keeps them on the previous routes.
+// With GGML_VK_MMVQ_WMMA_WIDE_F16=1 as well, the f16 route takes the shapes it covers and this route the rest.
+static bool ggml_vk_mmvq_wmma_wide_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_MMVQ_WMMA_WIDE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool ggml_vk_mmvq_wmma_wide_rows_k(ggml_type type, uint32_t m, uint32_t k) {
+    switch (type) {
+        case GGML_TYPE_Q8_0:
+            return m >= radv_rdna3_mmvq_wmma_wide_q8_0_min_rows && k >= radv_rdna3_mmvq_wmma_wide_q8_0_min_k;
+        default:
+            return false;
+    }
+}
+
+// One unit of the shader is 64 K for Q8_0 and 256 K for Q6_K.
+static uint32_t ggml_vk_mmvq_wmma_wide_k_multiple(ggml_type type) {
+    return type == GGML_TYPE_Q8_0 ? 64 : 256;
+}
+
 static bool ggml_vk_mmvq_wmma_device(const vk_device & device) {
     return ggml_vk_mmvq_wmma_enabled() && ggml_vk_is_radv_gfx11(device) && device->coopmat_int_support &&
            device->coopmat_int_m == 16 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16 &&
            device->subgroup_size_control && device->subgroup_require_full_support &&
            device->subgroup_min_size <= mmvq_wmma_subgroup_size && device->subgroup_max_size >= mmvq_wmma_subgroup_size;
+}
+
+static bool ggml_vk_mmvq_wmma_wide_shape(ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
+    return n >= radv_rdna3_mmvq_wmma_wide_min_cols && n <= radv_rdna3_mmvq_wmma_wide_max_cols &&
+           ggml_vk_mmvq_wmma_wide_rows_k(type, m, k) && k % ggml_vk_mmvq_wmma_wide_k_multiple(type) == 0;
+}
+
+static bool ggml_vk_mmvq_wmma_wide(const vk_device & device, ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
+    return ggml_vk_mmvq_wmma_wide_enabled() && ggml_vk_is_radv_rdna3(device) && ggml_vk_mmvq_wmma_device(device) &&
+           ggml_vk_mmvq_wmma_wide_shape(type, m, n, k);
 }
 
 // RADV RDNA3 runs some dense q4_K / q5_K / q6_K / iq4_xs prefill GEMMs faster as f16-B KHR coopmat matmuls than as int8 MMQ
@@ -5570,6 +5611,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             for (uint32_t n = mmvq_wmma_wide_f16_min_cols; n <= mul_mat_vecq_wmma_wide_max_cols; ++n) {
                 ggml_vk_create_pipeline(device, device->pipeline_mmvq_wmma_wide_f16[n - 1], ("mul_mat_vec_q8_0_f32_f32_wmma_f16_n" + std::to_string(n)).c_str(),
                                         mul_mat_vec_q8_0_f32_f32_wmma_f16_cm1_len, mul_mat_vec_q8_0_f32_f32_wmma_f16_cm1_data, "main",
+                                        mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mmvq_wmma_rows, 1, 1},
+                                        {mmvq_wmma_wg_size, mmvq_wmma_rows, n}, 1, true, true, mmvq_wmma_subgroup_size);
+            }
+        }
+#endif
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+        if (w == DMMV_WG_SIZE_SUBGROUP && device->integer_dot_product && ggml_vk_mmvq_wmma_wide_enabled() && ggml_vk_mmvq_wmma_device(device)) {
+            for (uint32_t n = radv_rdna3_mmvq_wmma_wide_min_cols; n <= radv_rdna3_mmvq_wmma_wide_max_cols; ++n) {
+                ggml_vk_create_pipeline(device, device->pipeline_mmvq_wmma_wide[GGML_TYPE_Q8_0][n - 1], ("mul_mat_vec_q8_0_q8_1_f32_wmma_wide_n" + std::to_string(n)).c_str(),
+                                        mul_mat_vec_q8_0_q8_1_f32_wmma_cm1_len, mul_mat_vec_q8_0_q8_1_f32_wmma_cm1_data, "main",
+                                        mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mmvq_wmma_rows, 1, 1},
+                                        {mmvq_wmma_wg_size, mmvq_wmma_rows, n}, 1, true, true, mmvq_wmma_subgroup_size);
+                ggml_vk_create_pipeline(device, device->pipeline_mmvq_wmma_wide[GGML_TYPE_Q6_K][n - 1], ("mul_mat_vec_q6_k_q8_1_f32_wmma_wide_n" + std::to_string(n)).c_str(),
+                                        mul_mat_vec_q6_k_q8_1_f32_wmma_cm1_len, mul_mat_vec_q6_k_q8_1_f32_wmma_cm1_data, "main",
                                         mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {mmvq_wmma_rows, 1, 1},
                                         {mmvq_wmma_wg_size, mmvq_wmma_rows, n}, 1, true, true, mmvq_wmma_subgroup_size);
             }
@@ -8866,13 +8921,17 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
     const bool wide_f16 = b_type == GGML_TYPE_F32 && !swiglu && ggml_vk_mmvq_wmma_wide_f16(ctx->device, a_type, m, num_cols, k);
-    GGML_ASSERT(num_cols >= 1 && num_cols <= (b_type == GGML_TYPE_Q8_1 ? mul_mat_vecq_max_cols : wide_f16 ? mul_mat_vecq_wmma_wide_max_cols : mul_mat_vec_max_cols));
+    GGML_ASSERT(num_cols >= 1 && num_cols <= ((b_type == GGML_TYPE_Q8_1 || wide_f16) ? mul_mat_vecq_wmma_wide_max_cols : mul_mat_vec_max_cols));
 
     if (wide_f16) {
         return ctx->device->pipeline_mmvq_wmma_wide_f16[num_cols - 1];
     }
 
     if (b_type == GGML_TYPE_Q8_1) {
+        if (ggml_vk_mmvq_wmma_wide(ctx->device, a_type, m, num_cols, k)) {
+            return ctx->device->pipeline_mmvq_wmma_wide[a_type][num_cols - 1];
+        }
+        GGML_ASSERT(num_cols <= mul_mat_vecq_max_cols);
         switch (a_type) {
             case GGML_TYPE_PTQ1_0:
             case GGML_TYPE_Q2_0:
@@ -11254,6 +11313,16 @@ static bool ggml_vk_dmmv_k_rotate(const ggml_backend_vk_context * ctx, const vk_
            workgroup_stride % radv_dram_channel_period == 0;
 }
 
+// Whether the mat-vec of this node runs on the wide WMMA pipeline; the other conditions match the quantize_y choice in ggml_vk_mul_mat_vec_q_f16.
+static bool ggml_vk_mmvq_wmma_wide_cols(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const uint32_t m = src0->ne[1];
+    const uint32_t k = src0->ne[0];
+    const uint32_t n = dst->ne[1];
+    return ggml_vk_mmvq_wmma_wide(ctx->device, src0->type, m, n, k) && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+           src1->ne[0] % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, m, n, k, src0->type) &&
+           ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, n, m, k) != nullptr;
+}
+
 // Must match the quantize_y choice in ggml_vk_mul_mat_vec_q_f16 for every column count it allows.
 // Whether the mat-vec of this node runs on the f16 wide pipeline, which reads src1 as F32.
 static bool ggml_vk_mmvq_wmma_wide_f16_cols(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
@@ -11270,7 +11339,7 @@ static uint32_t ggml_vk_mul_mat_vec_cols(ggml_backend_vk_context * ctx, const gg
                       src1->ne[0] % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) &&
                       ggml_vk_should_use_mmvq(ctx->device, m, mul_mat_vecq_max_cols, k, src0->type) &&
                       ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, mul_mat_vecq_max_cols, m, k) != nullptr;
-    if (ggml_vk_mmvq_wmma_wide_f16_cols(ctx, src0, src1, dst)) {
+    if (ggml_vk_mmvq_wmma_wide_f16_cols(ctx, src0, src1, dst) || ggml_vk_mmvq_wmma_wide_cols(ctx, src0, src1, dst)) {
         return mul_mat_vecq_wmma_wide_max_cols;
     }
     return wide ? mul_mat_vecq_max_cols : ggml_vk_mul_mat_vec_max_cols(ctx->device);
@@ -11430,6 +11499,12 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         if (!logged.exchange(true, std::memory_order_relaxed)) {
             GGML_LOG_INFO("ggml_vulkan: Q8_0 f16 WMMA wide mat-vec engaged (m=%u n=%u k=%u)\n", (unsigned) ne01, (unsigned) ne11, (unsigned) ne00);
         }
+    }
+
+    if (quantize_y && ne11 >= radv_rdna3_mmvq_wmma_wide_min_cols && ne11 <= mul_mat_vecq_wmma_wide_max_cols &&
+        dmmv == ctx->device->pipeline_mmvq_wmma_wide[src0->type][ne11 - 1]) {
+        ctx->mmvq_wmma_wide_count.fetch_add(1, std::memory_order_relaxed);
+        ctx->mmvq_wmma_wide_by_cols[ne11].fetch_add(1, std::memory_order_relaxed);
     }
 
     // an exactly-BF16 F32 weight read through its BF16 copy: the F32 pipeline's layout (workgroup, rows, K rotation), so the sums keep their order
@@ -23115,9 +23190,31 @@ static const char * ggml_backend_vk_name(ggml_backend_t backend) {
     return ctx->name.c_str();
 }
 
+static std::string ggml_vk_mmvq_wmma_wide_cols_summary(const ggml_backend_vk_context * ctx) {
+    std::string summary;
+    for (uint32_t n = 0; n < ctx->mmvq_wmma_wide_by_cols.size(); ++n) {
+        const uint64_t count = ctx->mmvq_wmma_wide_by_cols[n].load(std::memory_order_relaxed);
+        if (count != 0) {
+            summary += " " + std::to_string(n) + "=" + std::to_string(count);
+        }
+    }
+    return summary;
+}
+
+// one line per context on a device that can run the route: the switch, the dispatches on the wide pipelines, and their column counts
+static void ggml_vk_log_mmvq_wmma_wide(const ggml_backend_vk_context * ctx) {
+    if (!ggml_vk_is_radv_rdna3(ctx->device) || !ggml_vk_mmvq_wmma_device(ctx->device)) {
+        return;
+    }
+    GGML_LOG_INFO("ggml_vulkan: mmvq_wmma_wide switch=%d dispatches=%llu cols:%s\n", int(ggml_vk_mmvq_wmma_wide_enabled()),
+                  (unsigned long long) ctx->mmvq_wmma_wide_count.load(std::memory_order_relaxed), ggml_vk_mmvq_wmma_wide_cols_summary(ctx).c_str());
+}
+
 void ggml_backend_vk_free(ggml_backend_t backend) {
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     VK_LOG_DEBUG("ggml_backend_vk_free(" << ctx->name << ")");
+
+    ggml_vk_log_mmvq_wmma_wide(ctx);
 
     ggml_vk_cleanup(ctx);
 
@@ -31946,6 +32043,24 @@ static uint64_t ggml_backend_vk_mmvq_wmma_wide_f16_count(ggml_backend_t backend)
     return ((ggml_backend_vk_context *) backend->context)->mmvq_wmma_wide_f16_count.load(std::memory_order_relaxed);
 }
 
+static uint64_t ggml_backend_vk_mmvq_wmma_wide_count(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ((ggml_backend_vk_context *) backend->context)->mmvq_wmma_wide_count.load(std::memory_order_relaxed);
+}
+
+// whether the device can run the wide WMMA mat-vec (the GGML_VK_MMVQ_WMMA_WIDE switch aside)
+static bool ggml_backend_vk_mmvq_wmma_wide_supported(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    const vk_device & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return ggml_vk_is_radv_rdna3(device) && device->integer_dot_product && ggml_vk_mmvq_wmma_device(device);
+}
+
+// whether the wide route's bounds (type, columns, rows, K) take this shape; the device and the switch are not part of it
+static bool ggml_backend_vk_mmvq_wmma_wide_rule(ggml_backend_t backend, int type, uint32_t m, uint32_t n, uint32_t k) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    return ggml_vk_mmvq_wmma_wide_shape((ggml_type) type, m, n, k);
+}
+
 static uint64_t ggml_backend_vk_mmv_large_wg_count(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_vk(backend));
     return ((ggml_backend_vk_context *) backend->context)->mmv_large_wg_count.load(std::memory_order_relaxed);
@@ -32722,6 +32837,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_f16_count") == 0) {
         return (void *) ggml_backend_vk_mmvq_wmma_wide_f16_count;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_supported") == 0) {
+        return (void *) ggml_backend_vk_mmvq_wmma_wide_supported;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_rule") == 0) {
+        return (void *) ggml_backend_vk_mmvq_wmma_wide_rule;
+    }
+    if (strcmp(name, "ggml_backend_vk_mmvq_wmma_wide_count") == 0) {
+        return (void *) ggml_backend_vk_mmvq_wmma_wide_count;
     }
     if (strcmp(name, "ggml_backend_vk_mmv_large_wg_count") == 0) {
         return (void *) ggml_backend_vk_mmv_large_wg_count;

@@ -26316,7 +26316,7 @@ static void add_mul_mat_strided_vec4_cases(std::vector<std::unique_ptr<test_case
     }
 }
 
-// Whether a switched-on wide WMMA mat-vec route takes this Q8_0 shape from the dense tile.
+// Whether a switched-on wide WMMA mat-vec route (f16 or int8) takes this Q8_0 shape from the dense tile.
 struct wmma_wide_route_hooks {
     const char * env_switch;
     const char * supported;
@@ -26325,6 +26325,7 @@ struct wmma_wide_route_hooks {
 
 static constexpr wmma_wide_route_hooks wmma_wide_route_hook_table[] = {
     {"GGML_VK_MMVQ_WMMA_WIDE_F16", "ggml_backend_vk_mmvq_wmma_wide_f16_supported", "ggml_backend_vk_mmvq_wmma_wide_f16_rule"},
+    {"GGML_VK_MMVQ_WMMA_WIDE", "ggml_backend_vk_mmvq_wmma_wide_supported", "ggml_backend_vk_mmvq_wmma_wide_rule"},
 };
 
 static bool wmma_wide_route_takes(ggml_backend_t backend, const wmma_wide_route_hooks & hooks, int64_t m, int64_t n, int64_t k) {
@@ -27098,6 +27099,195 @@ static void add_wmma_wide_f16_cases(std::vector<std::unique_ptr<test_case>> & ca
     for (int64_t n : wmma_wide_f16_parity_widths) {
         for (const auto & s : wmma_wide_f16_parity_shapes) {
             cases.emplace_back(new test_mul_mat_vec_wmma_wide_f16_parity(s.m, n, s.k));
+        }
+    }
+}
+
+// Q8_0 mat-vecs of 9 to 48 columns, at least 512 rows and K of at least 256 (a multiple of 64) take the int8 wide WMMA pipelines of RADV RDNA3
+// only when GGML_VK_MMVQ_WMMA_WIDE=1, and no other mat-vec does; a shape the f16 route takes (GGML_VK_MMVQ_WMMA_WIDE_F16=1) goes there instead.
+// The bounds are written out here, not read from the route's rule.
+struct test_mul_mat_vec_wmma_wide : public test_mul_mat {
+    using rule_fn = bool (*)(ggml_backend_t, int, uint32_t, uint32_t, uint32_t);
+    static constexpr int64_t min_n = 9;
+    static constexpr int64_t max_n = 48;
+    static constexpr int64_t min_m = 512;
+    static constexpr int64_t min_k = 256;
+    static constexpr int64_t k_multiple = 64;
+    bool vulkan = false;
+    backend_dispatch_counter routed {"ggml_backend_vk_mmvq_wmma_wide_count"};
+    bool device_supported = false;
+    rule_fn rule = nullptr;
+    bool f16_takes_shape = false;
+
+    test_mul_mat_vec_wmma_wide(ggml_type type, int64_t m, int64_t n, int64_t k) :
+        test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true) {}
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WMMA_WIDE"; }
+
+    static bool switch_on() {
+        const char * e = getenv("GGML_VK_MMVQ_WMMA_WIDE");
+        return e != nullptr && atoi(e) != 0;
+    }
+
+    bool inside_bounds() const {
+        return type_a == GGML_TYPE_Q8_0 && n >= min_n && n <= max_n && m >= min_m && k >= min_k && k % k_multiple == 0;
+    }
+
+    bool f16_route_takes_shape(ggml_backend_t backend) const {
+        auto f16_supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_supported");
+        auto f16_rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_f16_rule");
+        return test_mul_mat_vec_wmma_wide_f16::switch_on() && f16_supported != nullptr && f16_supported(backend) && f16_rule != nullptr &&
+               f16_rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k);
+    }
+
+    bool takes_wide_route() const { return inside_bounds() && device_supported && switch_on() && !f16_takes_shape; }
+
+    uint64_t begin_fusion_check(ggml_backend_t backend) override {
+        vulkan = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0;
+        auto supported = backend_proc<backend_supported_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_supported");
+        device_supported = supported != nullptr && supported(backend);
+        rule = backend_proc<rule_fn>(backend, "ggml_backend_vk_mmvq_wmma_wide_rule");
+        f16_takes_shape = f16_route_takes_shape(backend);
+        routed.sample(backend);
+        return 0;
+    }
+
+    std::string check_outputs(ggml_backend_t backend) override {
+        if (!vulkan) {
+            return {};
+        }
+        if (!routed.read || !rule) {
+            return "missing wide WMMA mat-vec route hooks";
+        }
+        if (rule(backend, type_a, (uint32_t) m, (uint32_t) n, (uint32_t) k) != inside_bounds()) {
+            return "wide WMMA mat-vec rule differs from the documented bounds";
+        }
+        const bool ran = routed.read(backend) > routed.before;
+        if (ran == takes_wide_route()) {
+            return {};
+        }
+        return ran ? "wide WMMA mat-vec ran unexpectedly" : "wide WMMA mat-vec did not run";
+    }
+};
+
+// A chain of [k -> m] mat-vecs over distinct weights, each optionally followed by an [m -> k_down] one; the output feeds the next input as its
+// first k * n values (or zero-padded rows when it is shorter than k), so the weights come from DRAM rather than cache.
+struct test_mat_vec_cold_chain : public test_case {
+    const ggml_type type;
+    const int64_t m;
+    const int64_t k;
+    const int64_t k_down;  // rows of the down projection output, 0 for an up-only chain
+    const int64_t n;
+    const int64_t copies;
+
+    std::string vars() override { return VARS_TO_STR6(type, m, k, k_down, n, copies); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MAT_VEC_COLD_CHAIN"; }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 2 * n * copies * m * (k + k_down); }
+    bool repeat_perf_output() override { return false; }
+    bool use_weight_context() override { return true; }
+
+    test_mat_vec_cold_chain(ggml_type type, int64_t m, int64_t k, int64_t k_down, int64_t n, int64_t copies) :
+        type(type), m(m), k(k), k_down(k_down), n(n), copies(copies) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build_graph(ctx, ctx); }
+
+    ggml_tensor * next_input(ggml_context * ctx, ggml_tensor * x) const {
+        if (x->ne[0] >= k) {
+            return ggml_view_2d(ctx, x, k, n, k * sizeof(float), 0);
+        }
+        return ggml_pad(ctx, x, (int) (k - x->ne[0]), 0, 0, 0);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        for (int64_t i = 0; i < copies; ++i) {
+            x = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx_weights, type, k, m), x);
+            if (k_down > 0) {
+                x = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx_weights, type, m, k_down), x);
+            }
+            if (i + 1 < copies) {
+                x = next_input(ctx, x);
+            }
+        }
+        return x;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+            } else {
+                const float bound = std::sqrt(3.0f / (float) t->ne[0]);
+                init_tensor_uniform(t, -bound, bound);
+            }
+        }
+    }
+};
+
+// (type, M, K, rows of the down projection or 0, cold-chain copies) of the wide mat-vec sweep: hc_up, hc_down (as up and down pair), the dense
+// projections of the model, two generic shapes, and the LM head
+struct wmma_wide_shape {
+    ggml_type type;
+    int64_t m, k, k_down, copies;
+};
+
+static constexpr wmma_wide_shape wmma_wide_shapes[] = {
+    {GGML_TYPE_Q8_0, 12288, 2048, 0, 3},   {GGML_TYPE_Q8_0, 8192, 2048, 0, 4},   {GGML_TYPE_Q8_0, 2048, 4096, 0, 8},
+    {GGML_TYPE_Q8_0, 512, 2048, 0, 44},    {GGML_TYPE_Q8_0, 2048, 512, 0, 44},   {GGML_TYPE_Q8_0, 64, 2048, 0, 44},
+    {GGML_TYPE_Q8_0, 8192, 256, 0, 48},    {GGML_TYPE_Q8_0, 8192, 256, 260, 24}, {GGML_TYPE_Q8_0, 128, 8192, 0, 44},
+    {GGML_TYPE_Q8_0, 16384, 256, 0, 16},   {GGML_TYPE_Q8_0, 4096, 2048, 0, 8},
+    {GGML_TYPE_Q6_K, 12288, 2048, 0, 4},   {GGML_TYPE_Q6_K, 8192, 2048, 0, 5},   {GGML_TYPE_Q6_K, 2048, 4096, 0, 10},
+    {GGML_TYPE_Q6_K, 512, 2048, 0, 48},    {GGML_TYPE_Q6_K, 2048, 512, 0, 48},   {GGML_TYPE_Q6_K, 64, 2048, 0, 48},
+    {GGML_TYPE_Q6_K, 8192, 256, 0, 48},    {GGML_TYPE_Q6_K, 8192, 256, 260, 24}, {GGML_TYPE_Q6_K, 128, 8192, 0, 48},
+    {GGML_TYPE_Q6_K, 16384, 256, 0, 20},   {GGML_TYPE_Q6_K, 4096, 2048, 0, 10},
+    {GGML_TYPE_Q6_K, 98304, 2048, 0, 3},   {GGML_TYPE_Q6_K, 248320, 2048, 0, 3},
+};
+
+// columns on either side of the route's edges and of the 16-column tiles, for the route checks
+static constexpr int64_t wmma_wide_widths[] = {8, 9, 12, 16, 17, 24, 32, 40, 48, 49};
+
+// the heads are checked at fewer widths: their CPU reference dominates the run
+static constexpr int64_t wmma_wide_head_widths[] = {9, 16, 32, 48};
+static constexpr int64_t wmma_wide_head_min_rows = 98304;
+
+// columns of the cold-chain perf cases
+static constexpr int64_t wmma_wide_perf_widths[] = {1, 8, 9, 12, 16, 24, 32, 40, 48};
+
+// off-route controls: other types, a K that is not a whole number of units, and rows and K one step under the bounds
+static constexpr small_m_mat_vec_shape wmma_wide_off_route_shapes[] = {
+    {GGML_TYPE_Q4_0, 4096, 2048}, {GGML_TYPE_Q8_0, 4096, 96}, {GGML_TYPE_Q8_0, 4096, 160},
+    {GGML_TYPE_Q8_0, 511, 2048},  {GGML_TYPE_Q8_0, 4096, 192},
+};
+
+static void add_wmma_wide_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t n : wmma_wide_widths) {
+        for (const auto & s : wmma_wide_shapes) {
+            if (s.k_down == 0 && s.m < wmma_wide_head_min_rows) {
+                cases.emplace_back(new test_mul_mat_vec_wmma_wide(s.type, s.m, n, s.k));
+            }
+        }
+        cases.emplace_back(new test_mul_mat_vec_wmma_wide(GGML_TYPE_Q8_0, 260, n, 8192));
+        cases.emplace_back(new test_mul_mat_vec_wmma_wide(GGML_TYPE_Q6_K, 260, n, 8192));
+        for (const auto & s : wmma_wide_off_route_shapes) {
+            cases.emplace_back(new test_mul_mat_vec_wmma_wide(s.type, s.m, n, s.k));
+        }
+    }
+}
+
+static void add_wmma_wide_head_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t n : wmma_wide_head_widths) {
+        for (const auto & s : wmma_wide_shapes) {
+            if (s.m >= wmma_wide_head_min_rows) {
+                cases.emplace_back(new test_mul_mat_vec_wmma_wide(s.type, s.m, n, s.k));
+            }
+        }
+    }
+}
+
+static void add_wmma_wide_perf_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (int64_t n : wmma_wide_perf_widths) {
+        for (const auto & s : wmma_wide_shapes) {
+            cases.emplace_back(new test_mat_vec_cold_chain(s.type, s.m, s.k, s.k_down, n, s.copies));
         }
     }
 }
@@ -29424,6 +29614,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     add_float_route_cases(test_cases, small_m_mat_vec_shapes, {1, 2, 3, 4, 8});
     add_float_route_cases(test_cases, float_route_edge_shapes, {1, 2, 3, 4, 8});
     add_wmma_wide_f16_cases(test_cases);
+    add_wmma_wide_cases(test_cases);
+    add_wmma_wide_head_cases(test_cases);
     // batched one-column mat-vecs with broadcast A: B starts at a batch offset (rotated F32, four-subgroup F16)
     test_cases.emplace_back(new test_mul_mat_vec_float_route(GGML_TYPE_F32, 64, 1, 2048, {2, 3}, {2, 1}));
     test_cases.emplace_back(new test_mul_mat_vec_float_route(GGML_TYPE_F16, 64, 1, 2048, {2, 3}, {2, 1}));
@@ -33123,6 +33315,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     add_float_route_cases(test_cases, small_m_mat_vec_shapes, {1, 2, 4, 8});
+    add_wmma_wide_perf_cases(test_cases);
     // DRAM-resident weights (more than 64 MB per chain) for the float mat-vec routes, rows a multiple of 4 KB apart or not
     for (int64_t n : {1, 8}) {
         for (auto [type, m, copies] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{

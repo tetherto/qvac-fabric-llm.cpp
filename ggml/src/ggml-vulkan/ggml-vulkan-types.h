@@ -419,7 +419,7 @@ struct vk_queue {
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
 // Integer-dot mat-vec column limit where ggml_vk_mmvq_wide() allows it past mul_mat_vec_max_cols.
 static constexpr uint32_t mul_mat_vecq_max_cols = 16;
-// The f16 WMMA mat-vec of RADV RDNA3 runs up to three 16-column activation tiles.
+// The WMMA mat-vecs of RADV RDNA3 run up to three 16-column activation tiles.
 static constexpr uint32_t mul_mat_vecq_wmma_wide_max_cols = 48;
 // The decode hc_up mat-vec fused with DSV4_HC_PRE covers the single column where the unfused Q8_0 k=256 node is the f32 mat-vec.
 static constexpr uint32_t hc_up_pre_vec_tokens = 1;
@@ -1096,6 +1096,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_swiglu_matvec_id_q5_k[DMMV_WG_SIZE_COUNT];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vecq_max_cols];
+    vk_pipeline pipeline_mmvq_wmma_wide[GGML_TYPE_COUNT][mul_mat_vecq_wmma_wide_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     // One lookup per short K, keyed by the already selected (possibly fused) base pipeline.
     std::vector<std::unordered_map<const vk_pipeline_struct *, vk_pipeline>> small_k_matvec;
@@ -2132,6 +2133,8 @@ struct ggml_backend_vk_context {
     std::atomic<uint64_t> dense_n_chunk_count {};  // dense Q8_0 GEMMs run as column chunks
     std::atomic<uint64_t> bf16_f16_mm_count {};  // BF16 weight GEMMs read as f16 on coopmat1
     std::atomic<uint64_t> mmvq_wmma_wide_f16_count {};  // mat-vecs of 9 to 48 columns that ran on the f16 WMMA pipelines
+    std::atomic<uint64_t> mmvq_wmma_wide_count {};  // mat-vecs of 9 to 48 columns that ran on the int8 wide WMMA pipelines
+    std::array<std::atomic<uint64_t>, mul_mat_vecq_wmma_wide_max_cols + 1> mmvq_wmma_wide_by_cols {};  // the same by column count
     std::atomic<uint64_t> mmv_large_wg_count {};  // mat-vecs the RADV GFX11 rule puts on the four-subgroup workgroup
     std::atomic<uint64_t> mmv_k_rotate_count {};  // float mat-vecs with a rotated K start per workgroup
     std::atomic<uint64_t> hc_pre_epilogue_count {};
