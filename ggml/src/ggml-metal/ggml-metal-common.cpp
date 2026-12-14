@@ -336,17 +336,19 @@ int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
 // with has_tensor_mmid: only the active (expert, 16-pair)
 // tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
 // expert to 32 tokens
-// kernel_moe_sp (Splash's few-row expert tiles on the r32 k-quant tiles): GGML_METAL_MOE_SP=1 enables it from
-// GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to 16
+// kernel_moe_sp (Splash's few-row expert tiles on the r32 k-quant tiles), on devices with the tensor MUL_MAT_ID
+// kernels unless GGML_METAL_MOE_SP=0, from GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to 16.
+// ggml_metal_has_tensor_mmid: every Metal device has them, false after a device disables its tensor kernels
+
 static bool ggml_metal_moe_sp_type(enum ggml_type t) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
 }
 
 bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
-    static const bool    on = getenv("GGML_METAL_MOE_SP") != nullptr && atoi(getenv("GGML_METAL_MOE_SP")) != 0;
+    static const bool    on = getenv("GGML_METAL_MOE_SP") == nullptr || atoi(getenv("GGML_METAL_MOE_SP")) != 0;
     static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
 
-    if (!on || gate->op != GGML_OP_MUL_MAT_ID) {
+    if (!on || !ggml_metal_has_tensor_mmid() || gate->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
 
