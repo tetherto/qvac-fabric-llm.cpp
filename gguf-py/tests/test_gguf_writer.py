@@ -95,5 +95,9 @@ def test_qwen3tts_voice_metadata(tmp_path):
     writer.close()
 
     reader = GGUFReader(path)
-    assert reader.get_field("clip.gen.audio.qwen3tts.supports_instructions").contents()
-    assert reader.get_field("clip.gen.audio.qwen3tts.voice_language.dylan").contents() == "sichuan"
+    supports_instructions = reader.get_field("clip.gen.audio.qwen3tts.supports_instructions")
+    voice_language = reader.get_field("clip.gen.audio.qwen3tts.voice_language.dylan")
+    assert supports_instructions is not None
+    assert voice_language is not None
+    assert supports_instructions.contents() is True
+    assert voice_language.contents() == "sichuan"
