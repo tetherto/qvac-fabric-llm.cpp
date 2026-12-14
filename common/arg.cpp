@@ -4613,8 +4613,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-n-auto-confidence"},
         {"--no-spec-draft-n-auto-confidence"},
-        "with --spec-draft-n-auto, choose a single-slot greedy DFlash2 verification width from calibrated "
-        "draft probabilities and fixed step costs (default: disabled)",
+        "with --spec-draft-n-auto, use calibrated draft probabilities to choose the greedy DFlash2 verification "
+        "width when one slot is generating, including on a multi-slot server (default: disabled)",
         [](common_params & params, bool value) {
             params.speculative.draft.n_auto_confidence = value;
         }

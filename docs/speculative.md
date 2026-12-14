@@ -171,12 +171,14 @@ Reconvert older DFlash2 GGUFs for image or video inputs; the draft needs the tar
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
-For a single greedy server slot, `--spec-draft-n-auto --spec-draft-n-auto-confidence` selects how
-many DFlash2 tokens to verify after seeing their probabilities. A preceding n-gram copy is not capped.
+When one slot is generating greedily, `--spec-draft-n-auto --spec-draft-n-auto-confidence` selects
+how many DFlash2 tokens to verify after seeing their probabilities. Other slots can be idle.
+A preceding n-gram copy is not capped.
 `--spec-draft-widths 2,4,7` restricts model widths; use ascending unique integers up to
 `--spec-draft-n-max`, or the empty string for all positive widths. If none fits the remaining
 budget, no model token is verified. This rule replaces the greedy `p-min`, `n-min` and `n-short` cuts.
-The rule uses fixed single-slot Strix Halo costs; sampled requests and multiple slots keep `n-auto`.
+The rule uses fixed single-slot Strix Halo costs and tracks acceptance separately for each request.
+Sampled requests and concurrent generators use the shared `n-auto` controller.
 Without the confidence flag, neither fixed widths nor `n-auto` change.
 
 See:

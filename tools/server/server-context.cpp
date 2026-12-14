@@ -1704,6 +1704,7 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
+        spec_width = server_spec_width(slots.size());
 
         if (copy_rows > 0 && model_dft && !server_configure_prompt_copy(params_base, model_dft)) {
             copy_rows = 0;
@@ -2285,11 +2286,15 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         const bool is_text = task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL;
-        spec_width.begin_request(params_base.speculative.draft, task.params.sampling,
-                slots.size() == 1 && is_text && common_speculative_has_dflash2(spec.get()) &&
+        spec_width.begin_request(slot.id, params_base.speculative.draft, task.params.sampling,
+                is_text && common_speculative_has_dflash2(spec.get()) &&
                 common_speculative_get_synth_probs(spec.get()).empty());
         if (params_base.speculative.draft.n_auto_confidence) {
-            SLT_INF(slot, "DFlash2 width policy: %s\n", spec_width.rate ? "rate" : "n_auto");
+            const char * policy = "n_auto";
+            if (spec_width.rate_for(slot.id)) {
+                policy = slots.size() == 1 ? "rate" : "rate when alone";
+            }
+            SLT_INF(slot, "DFlash2 width policy: %s\n", policy);
         }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
@@ -4116,15 +4121,9 @@ private:
         int32_t n_draft_cap = -1;
         bool    spec_n_auto_timed = false;
         spec_n_auto_rows = 0;
-        auto * history = spec_width.before_draft(params_base.speculative.draft.n_auto);
-        if (!history && params_base.speculative.draft.n_auto && !tree_slots.empty()) {
-            history = &spec_width.history; // trees are sized by the step times of n-auto, not by a rate policy
-        }
-        if (spec && history) {
-            if (!history->ready()) {
-                history->init((int32_t) slots.size(), spec.get(), params_base.speculative.draft.n_min);
-            }
-
+        server_spec_n_auto * history = nullptr;
+        bool history_policy = false; // false: a rate policy sizes the draft, or trees are sized by the step times of n-auto
+        if (spec && params_base.speculative.draft.n_auto) {
             std::vector<int32_t> seqs;
             bool timed = true; // no prompt tokens in the step
             for (const auto & slot : slots) {
@@ -4134,17 +4133,27 @@ private:
                 timed = timed && (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING);
             }
 
-            if (!seqs.empty() && !tree_slots.empty()) {
-                // the trees are drafted one node deeper than their planned size (its neighbors and the probes fit), and the
-                // step keeps the nodes worth their time once they are drafted: a full 8-token block a tree at 8 slots cost
-                // ~2 ms a step of drafter rows that the 3-node trees never used
-                n_draft_cap       = std::min(common_speculative_n_max(spec.get()), spec_tree_plan((int32_t) tree_slots.size()) + 1);
-                spec_n_auto_timed = timed;
-                spec_n_auto_gen   = (int32_t) tree_slots.size();
-            } else if (!seqs.empty()) {
-                n_draft_cap      = history->pick(seqs);
-                spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
-                spec_n_auto_gen  = (int32_t) seqs.size();
+            history        = spec_width.before_draft(params_base.speculative.draft.n_auto, seqs);
+            history_policy = history != nullptr;
+            if (!history && !tree_slots.empty()) {
+                history = &spec_width.history;
+            }
+            if (history && !seqs.empty()) {
+                if (!history->ready()) {
+                    history->init((int32_t) slots.size(), spec.get(), params_base.speculative.draft.n_min);
+                }
+                if (!tree_slots.empty()) {
+                    // the trees are drafted one node deeper than their planned size (its neighbors and the probes fit), and the
+                    // step keeps the nodes worth their time once they are drafted: a full 8-token block a tree at 8 slots cost
+                    // ~2 ms a step of drafter rows that the 3-node trees never used
+                    n_draft_cap       = std::min(common_speculative_n_max(spec.get()), spec_tree_plan((int32_t) tree_slots.size()) + 1);
+                    spec_n_auto_timed = timed;
+                    spec_n_auto_gen   = (int32_t) tree_slots.size();
+                } else {
+                    n_draft_cap      = history->pick(seqs);
+                    spec_n_auto_rows = timed ? (int32_t) seqs.size() * (n_draft_cap + 1) : 0;
+                    spec_n_auto_gen  = (int32_t) seqs.size();
+                }
             }
         }
         const bool model_only = history && history->model_only;
@@ -4240,7 +4249,7 @@ private:
                         }
 
                         const bool spec_reject = slot.use_spec_rejection();
-                        auto * rate = spec_width.rate ? &*spec_width.rate : nullptr;
+                        auto * rate = spec_width.rate_for(slot.id);
                         if (rate) {
                             rate->probs.clear();
                         }
@@ -4255,7 +4264,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
-                            /* .rate_policy = */ rate,
+                            /* .rate_policy = */ history_policy ? nullptr : rate,
                             /* .prompt_copy = */ copied,
                         };
 
@@ -5878,14 +5887,13 @@ private:
 
                 // a replay is not a new draft
                 if (!slot.spec_is_replay && !copy_draft) {
-                    if (spec_width.rate && !spec_width.rate->probs.empty()) {
-                        GGML_ASSERT(spec_width.rate->probs.size() == n_draft);
+                    auto * rate = spec_width.rate_for(slot.id);
+                    if (rate && !rate->probs.empty()) {
+                        GGML_ASSERT(rate->probs.size() == n_draft);
                         SLT_DBG(slot, "DFlash2 rate width %zu, accepted %zu\n", n_draft, accepted.size() - 1);
-                        spec_width.rate->observe(accepted.size() - 1);
-                    } else if (auto * history = spec_width.before_draft(params_base.speculative.draft.n_auto)) {
-                        if (history->ready() && spec_chain) {
-                            history->observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1, spec.get());
-                        }
+                        rate->observe(accepted.size() - 1);
+                    } else if (params_base.speculative.draft.n_auto && spec_width.history.ready() && spec_chain) {
+                        spec_width.history.observe_verify(slot.id, (int32_t) n_draft, (int32_t) accepted.size() - 1, spec.get());
                     }
                 }
 
