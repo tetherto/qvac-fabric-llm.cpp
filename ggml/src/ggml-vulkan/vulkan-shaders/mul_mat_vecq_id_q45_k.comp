@@ -1,0 +1,71 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#include "integer_dot.glsl"
+
+#define MUL_MAT_ID
+#define USE_SUBGROUP_ADD_NO_SHMEM 1
+#define QUANT_K 256
+#define A_TYPE uvec4
+#define B_TYPE block_q8_1_x4_packed128
+#define D_TYPE float
+#define FLOAT_TYPE float
+#include "mul_mat_vec_base.glsl"
+
+// Q4_K and Q5_K expert projections with K = 2048. One wave computes two
+// rows and reuses the same activation fragment across both. Each group of
+// 16 lanes reads one superblock in 16-byte vectors, including its header.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 3) const uint Q5 = 0;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint first = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint blocks = 2048 / QUANT_K;
+    const uint vectors = 9 + 2 * Q5;
+    const uint sub = (tid / 2) % 8; // 32 weights with one scale and minimum
+    const uint side = tid % 2;
+    const uint shift = 8 * (sub % 4);
+    const uint part = (sub / 2) * 2 + side;
+
+    float sum[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+        sum[0][r] = 0.0;
+    }
+
+    [[unroll]] for (uint i = 0; i < 2048 / (BLOCK_SIZE * 16); ++i) {
+        const uint lane = i * BLOCK_SIZE + tid;
+        const uint b = b_offset / 128 + lane / 8;
+        const ivec4 x = data_b[b].qs[lane % 8];
+        const vec2 ds = vec2(data_b[b].ds[sub % 4]);
+
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            const uint a = (a_offset + (first + r) * blocks + lane / 16) * vectors;
+            const uvec4 header = data_a[a];
+            uvec4 q = (data_a[a + 1 + 2 * Q5 + part] >> (4 * (sub % 2))) & 0x0f0f0f0fu;
+            if (Q5 != 0) {
+                q |= ((data_a[a + 1 + side] >> sub) & 0x01010101u) << 4;
+            }
+
+            // The top two bits of the first eight scale bytes belong to
+            // the last four sub-blocks. Their low nibbles are in word 3.
+            const uint s = header.y >> shift;
+            const uint m = header.z >> shift;
+            const uint low = header.w >> shift;
+            const uint scale = sub < 4 ? s & 63u : ((s >> 2) & 48u) | (low & 15u);
+            const uint min_q = sub < 4 ? m & 63u : ((m >> 2) & 48u) | ((low >> 4) & 15u);
+            const vec2 dm = unpackHalf2x16(header.x) * vec2(scale, min_q);
+
+            int dot_q = dotPacked4x8EXT(int(q.x), x.x);
+            dot_q += dotPacked4x8EXT(int(q.y), x.y);
+            dot_q += dotPacked4x8EXT(int(q.z), x.z);
+            dot_q += dotPacked4x8EXT(int(q.w), x.w);
+            sum[0][r] += ds.x * dm.x * float(dot_q) - dm.y * (ds.y * 0.5);
+        }
+    }
+
+    reduce_result(sum, d_offset, first, NUM_ROWS, tid);
+}

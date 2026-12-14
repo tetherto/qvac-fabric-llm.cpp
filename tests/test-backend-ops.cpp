@@ -30178,6 +30178,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // Qwen4 expert gate/up projections. The last dimension of B indexes
+    // tokens and the id table has a stride larger than the active set.
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        for (int n : {3, 4, 8}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 13, 8, true, 512, n, 2048, 0, false, n == 4));
+        }
+    }
+
     // Eight active experts per token. Exercise striped X/Z dispatches with
     // repeated experts, a strided id table, skipped slots and per-token scales.
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {

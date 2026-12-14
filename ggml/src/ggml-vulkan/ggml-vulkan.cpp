@@ -5711,6 +5711,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
 
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    // Use the same 64-lane reduction as the generic matrix-vector product.
+    const char * q45 = getenv("GGML_VK_MMID_Q45");
+    if (ggml_vk_is_gfx1151(device) && device->integer_dot_product && device->subgroup_basic &&
+        device->subgroup_arithmetic && device->subgroup_size_control && device->subgroup_require_full_support && device->subgroup_size == 64 &&
+        (!q45 || atoi(q45) != 0)) {
+        for (uint32_t q5 = 0; q5 < 2; ++q5) {
+            ggml_vk_create_pipeline(device, device->pipeline_mmvq_id_q45_k[q5], q5 ? "mmvq_id_q5_k_2048" : "mmvq_id_q4_k_2048",
+                                    mul_mat_vecq_id_q45_k_len, mul_mat_vecq_id_q45_k_data, "main", 6,
+                                    sizeof(vk_mat_vec_id_push_constants), {2, 1, 1}, {64, 2, 1, q5}, 1, true, true, 64);
+        }
+    }
+#endif
+
     for (uint32_t blocks = 1; blocks <= device->small_k_matvec.size(); ++blocks) {
         auto & variants = device->small_k_matvec[blocks - 1];
         const uint32_t rows = ggml_vk_small_k_rows(subgroup_size, blocks);
@@ -14040,6 +14054,16 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool qx_needs_dequant = x_non_contig;
     const bool qy_needs_dequant = !quantize_y && ((src1->type != GGML_TYPE_F16 && !f16_f32_kernel) || y_non_contig);
 
+    // The gate and up projections share one input across eight selected experts.
+    if (quantize_y && to_q8_1 == ctx->device->pipeline_quantize_q8_1_x4 && !swiglu && epilogue_ops == 0 &&
+        ne00 == 2048 && ne01 == 512 && nei0 == 8 && ne11 == 1 && nei1 >= 3 && nei1 <= 10 &&
+        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ggml_vk_tensor_buffer_offset(ctx, src0) % 16 == 0) {
+        const vk_pipeline & pipe = ctx->device->pipeline_mmvq_id_q45_k[src0->type == GGML_TYPE_Q5_K];
+        if (pipe) {
+            dmmv = pipe;
+        }
+    }
     if (ggml_vk_select_small_k_matvec(ctx->device, src0->type, ne00, nei1, nei0, src0->ne[2], dmmv)) {
         ctx->small_k_matvec_count.fetch_add(1, std::memory_order_relaxed);
     }
