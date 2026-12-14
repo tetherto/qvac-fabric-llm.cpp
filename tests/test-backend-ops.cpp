@@ -29206,7 +29206,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the ADD operand is the BF16 input itself, added in place
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_BF16, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true, false, GGML_TYPE_F32));
     // Qwen4 HC gates. Only the gated, single-consumer path may omit the raw matrix.
-    for (int n : {2, 3, 4, 6, 7}) {
+    for (int n : {1, 2, 3, 4, 5, 6, 7}) {
         test_cases.emplace_back(new test_hc_pre_epilogue(GGML_TYPE_Q8_0, 2048, n, true));
     }
     test_cases.emplace_back(new test_hc_pre_epilogue(GGML_TYPE_Q8_0, 2048, 4, false, true));
@@ -30303,9 +30303,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // Full-width Qwen4 verification and the adjacent general mat-vec path.
-    for (int n : {7, 8}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048,
-                                                {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    for (int m : {8192, 12288}) {
+        for (int n : {6, 7, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 2048,
+                                                    {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
     }
 
     // Eight-token draft projections, with weights in a persistent buffer.

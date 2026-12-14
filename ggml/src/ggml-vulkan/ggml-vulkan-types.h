@@ -1103,7 +1103,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_mmvq_q4_k_pack, pipeline_mmvq_q4_k_tile;
     vk_pipeline pipeline_hc_up_pack;
     vk_pipeline pipeline_hc_up_gate[mul_mat_vec_max_cols];
-    vk_pipeline pipeline_mmvq_q8_0_8;
+    vk_pipeline pipeline_mmvq_q8_0_8[2];
     vk_pipeline pipeline_mmvq_id_q45_k[2];
     // One lookup per short K, keyed by the already selected (possibly fused) base pipeline.
     std::vector<std::unordered_map<const vk_pipeline_struct *, vk_pipeline>> small_k_matvec;
