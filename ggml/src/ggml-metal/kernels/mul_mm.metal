@@ -1599,6 +1599,55 @@ struct mmid_mm_iq4_xs {
     }
 };
 
+// the weights of a lane from q6_K tiles (GGML_METAL_R32_TILE_Q6_K): sub-block j = 4*n + i of super-block ib/8, the ql
+// bytes of group 2*n + i%2 (nibble i/2) and the qh bytes of half n (bits 2*i) of its 4 rows, two loads each
+template<>
+struct mmid_mm_r32<mmid_mm_q6_K, true> {
+    static void load_u(device const char * tile0, int ib, ushort l, short m0, thread mmid_mm_q6_K::raw * w) {
+        device const char * tile = tile0 + (uint64_t) (ib/8)*GGML_METAL_R32_TILE_Q6_K;
+        const short j = ib%8;
+        const short n = j/4;
+        const short i = j%4;
+        const short sl = 4*(i/2);
+        const short sh = 2*i;
+        const uint4 a = *((device const uint4 *) (tile + 1024*(2*n + i%2) + 32*l));
+        const uint4 b = *((device const uint4 *) (tile + 1024*(2*n + i%2) + 32*l + 16));
+        const uint4 c = *((device const uint4 *) (tile + 4096 + 1024*n + 32*l));
+        const uint4 e = *((device const uint4 *) (tile + 4096 + 1024*n + 32*l + 16));
+        const uint2 ql[4] = { a.xy, a.zw, b.xy, b.zw };
+        const uint2 qh[4] = { c.xy, c.zw, e.xy, e.zw };
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            const short r = m0 + 8*t;
+            device const char * sc = (device const char *) (tile + 6144 + 16*r + 8*n + 2*i);
+            const float d = (float) *((device const half *) (tile + 6656 + 2*r));
+            w[t].dlo = (half) (d*sc[0]);
+            w[t].dhi = (half) (d*sc[1]);
+            w[t].qlo = ((ql[t].x >> sl) & 0x0F0F0F0F) | (((qh[t].x >> sh) & 0x03030303) << 4);
+            w[t].qhi = ((ql[t].y >> sl) & 0x0F0F0F0F) | (((qh[t].y >> sh) & 0x03030303) << 4);
+        }
+    }
+};
+
+// the weights of a lane from iq4_xs tiles (GGML_METAL_R32_TILE_IQ4_XS): sub-block ib%8 of super-block ib/8, its 4 quant
+// bytes of each of its 4 rows with one load, and the rows' heads
+template<>
+struct mmid_mm_r32<mmid_mm_iq4_xs, true> {
+    static void load_u(device const char * tile0, int ib, ushort l, short m0, thread mmid_mm_iq4_xs::raw * w) {
+        device const char * tile = tile0 + (uint64_t) (ib/8)*GGML_METAL_R32_TILE_IQ4_XS;
+        const short j = ib%8;
+        const uint4 a = *((device const uint4 *) (tile + 512*j + 16*l));
+        const uint q[4] = { a.x, a.y, a.z, a.w };
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            const uint2 h = *((device const uint2 *) (tile + 4096 + 8*(m0 + 8*t)));
+            const uint sh = h.x >> 16;
+            const int ls = ((h.y >> 4*j) & 0xF) | (((sh >> 2*j) & 3) << 4);
+            w[t].d  = (half) ((float) as_type<half2>(h.x).x*(ls - 32));
+            w[t].q0 = (ushort) (q[t] & 0xFFFF);
+            w[t].q1 = (ushort) (q[t] >> 16);
+        }
+    }
+};
+
 // R row tiles of 32 a threadgroup (grid x = the row tiles / R): simdgroup s takes row tile s % R and K part s / R of
 // nsg/R, so the row tiles of a threadgroup share their pairs' activation loads
 constant short FC_mul_mm_id_grp_r_v [[function_constant(FC_MUL_MM_ID_GRP + 1)]];
@@ -2111,6 +2160,14 @@ template [[host_name("kernel_mul_mm_id_grp_q4_K_r32_f32")]] kernel mul_mm_id_grp
 template [[host_name("kernel_mul_mm_id_srt_q4_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, true,  true>;
 template [[host_name("kernel_mul_mm_id_grp_q5_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, false, true>;
 template [[host_name("kernel_mul_mm_id_srt_q5_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, true,  true>;
+template [[host_name("kernel_mul_mm_id_srt_glu_q4_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, true, true, true>;
+template [[host_name("kernel_mul_mm_id_srt_glu_q5_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, true, true, true>;
+template [[host_name("kernel_mul_mm_id_grp_q6_K_r32_f32")]]     kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K,   false, true>;
+template [[host_name("kernel_mul_mm_id_srt_q6_K_r32_f32")]]     kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K,   true,  true>;
+template [[host_name("kernel_mul_mm_id_srt_glu_q6_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, true, true, true>;
+template [[host_name("kernel_mul_mm_id_grp_iq4_xs_r32_f32")]]   kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_xs, false, true>;
+template [[host_name("kernel_mul_mm_id_srt_iq4_xs_r32_f32")]]   kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_xs, true,  true>;
+template [[host_name("kernel_mul_mm_id_srt_glu_iq4_xs_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_iq4_xs, true, true, true>;
 template [[host_name("kernel_mul_mm_id_grp_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, false>;
 template [[host_name("kernel_mul_mm_id_srt_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, true >;
 template [[host_name("kernel_mul_mm_id_grp_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, false>;

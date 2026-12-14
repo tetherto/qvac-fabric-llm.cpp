@@ -625,7 +625,8 @@ static bool ggml_metal_r32_kq_enabled() {
 
 static bool ggml_metal_r32_supported(const ggml_tensor * t) {
     const bool type_ok = t->type == GGML_TYPE_Q8_0 ||
-        ((t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K) && ggml_metal_r32_kq_enabled());
+        ((t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K || t->type == GGML_TYPE_IQ4_XS) &&
+         ggml_metal_r32_kq_enabled());
     return type_ok && t->ne[0] % ggml_blck_size(t->type) == 0 && t->ne[1] % GGML_METAL_R32_ROWS == 0 && t->ne[3] == 1 &&
         ggml_is_contiguous(t);
 }
@@ -676,6 +677,35 @@ static size_t ggml_metal_r32_tile_offs(ggml_type type, int r, int b) {
                 const int q = b - qs;
                 return 1024*(q/32) + ggml_metal_r32_oct_offs(r, (q%32)/8) + q%8;
             }
+        case GGML_TYPE_Q6_K:
+            {
+                // ql bytes 0..127, qh 128..191, scales 192..207, d 208..209; a lane holds bytes kb .. kb + 3 and
+                // 16 + kb .. 19 + kb of a 32-byte group
+                const auto quad = [&](int area, int b32) {
+                    return (size_t) area + 32*ggml_metal_r32_lane(r%8, 4*((b32%16)/4)) + 8*(r/8) + 4*(b32/16) + b32%4;
+                };
+                if (b < 128) {
+                    return quad(1024*(b/32), b%32);
+                }
+                if (b < 192) {
+                    return quad(4096 + 1024*((b - 128)/32), (b - 128)%32);
+                }
+                if (b < 208) {
+                    return 6144 + 16*r + (b - 192);
+                }
+                return 6656 + 2*r + (b - 208);
+            }
+        case GGML_TYPE_IQ4_XS:
+            {
+                // d, scales_h, scales_l (8 bytes), then qs (128): qs bytes 16*j + kb .. kb + 3 of a lane
+                if (b < 8) {
+                    return 4096 + 8*r + b;
+                }
+                const int q = b - 8;
+                const int j = q/16;
+                const int c = q%16;
+                return 512*j + 16*ggml_metal_r32_lane(r%8, 4*(c/4)) + 4*(r/8) + c%4;
+            }
         default:
             GGML_ABORT("unsupported repack type");
     }
@@ -705,15 +735,22 @@ static void ggml_metal_r32_groups(ggml_type type, uint8_t * tiles, uint8_t * fil
     const size_t tb   = ggml_metal_r32_tile_bytes(type);
 
     // the runs of a block: (block offset, length)
-    int runs[64][2];
+    int runs[72][2];
     int nr = 0;
     if (type == GGML_TYPE_Q8_0) {
         runs[nr][0] = 0; runs[nr][1] = 2; nr++;
         for (int b = 2; b < (int) bs; b += 8) { runs[nr][0] = b; runs[nr][1] = 8; nr++; }
+    } else if (type == GGML_TYPE_Q6_K) {
+        for (int b = 0; b < 192; b += 4) { runs[nr][0] = b; runs[nr][1] = 4; nr++; }
+        runs[nr][0] = 192; runs[nr][1] = 16; nr++;
+        runs[nr][0] = 208; runs[nr][1] = 2; nr++;
+    } else if (type == GGML_TYPE_IQ4_XS) {
+        runs[nr][0] = 0; runs[nr][1] = 8; nr++;
+        for (int b = 8; b < (int) bs; b += 4) { runs[nr][0] = b; runs[nr][1] = 4; nr++; }
     } else {
         for (int b = 0; b < (int) bs; b += 8) { runs[nr][0] = b; runs[nr][1] = 8; nr++; }
     }
-    GGML_ASSERT(nr <= 64);
+    GGML_ASSERT(nr <= 72);
 
     for (size_t g = g0; g < g1; ++g) {
         const size_t base = g*GGML_METAL_R32_ROWS*nb01;

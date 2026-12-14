@@ -77,6 +77,13 @@
 #define GGML_METAL_R32_TILE_Q4_K 4608
 #define GGML_METAL_R32_TILE_Q5_K 5632
 #define GGML_METAL_R32_KQ_QH     4096
+// q6_K: for each of the 4 groups g of 32 ql bytes (ql bytes 32*g .., sub-blocks i and i + 2 of half g/2) 1024 bytes, 32
+// a lane (bytes kb .. kb + 3 and 16 + kb .. 19 + kb of its 4 rows), then for each half the same of its 32 qh bytes, then
+// the 16 scales of each row (row r at 6144 + 16*r) and the d of each (6656 + 2*r)
+#define GGML_METAL_R32_TILE_Q6_K 6720
+// iq4_xs: for each sub-block j 512 bytes, 16 a lane (qs bytes 16*j + kb .. kb + 3 of its 4 rows), then the 8-byte heads
+// (d, scales_h, scales_l) of the rows, row r at 4096 + 8*r
+#define GGML_METAL_R32_TILE_IQ4_XS 4352
 #define GGML_METAL_R32_ROWS 32
 // simdgroups of the tile mat-vec, which split K: M5 Ultra, Qwen4-35B-A3B Q8_0 (gate and up [2048 -> 512] fused with the GLU,
 // down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8

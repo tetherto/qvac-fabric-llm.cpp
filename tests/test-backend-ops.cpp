@@ -23148,9 +23148,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down));
     }
     test_cases.emplace_back(new test_mul_mat_id_metal_repack(257, 9, true, 512, 517, 2048, mmid_repack_variant::glu_split_down, false, true));
-    // q4_K and q5_K experts in tiles (unsloth's UD-Q4_K_M of Qwen4-35B-A3B): the tile mat-vec and its GLU (1-11 tokens),
+    // q4_K, q5_K, q6_K and iq4_xs experts in tiles (unsloth's UD-Q4_K_M of Qwen4-35B-A3B): the tile mat-vec and its GLU (1-11 tokens),
     // the grouped and sorted matrix-unit kernels (6-8192), with the routing weights and the whole expert FFN
-    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         for (int64_t n : { 1, 3, 8, 11, 12, 20, 33, 1040 }) {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, false, 64, n, 256, mmid_repack_variant::plain, false, false, t));
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(16, 4, true,  96, n, 512, mmid_repack_variant::plain, false, false, t));
@@ -23166,6 +23166,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         for (int64_t n : { 5, 12, 33 }) {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(64, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, false, t));
+        }
+        // Qwen4-35B-A3B's 256 experts with router-like picks: the sorted gate+up+GLU kernel and the one-sort expert FFN
+        for (int64_t n : { 16, 64, 300, 1000, 2500 }) {
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split_down, false, true, t));
+            test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split, false, true, t));
         }
     }
     // dense q8_0 prompt mat-muls (Metal kernel_mul_mm_i8_q8_0 under GGML_METAL_MM_I8=1, from 256 tokens): partial token tiles,
@@ -25496,7 +25501,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
         }
-        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, false, 512, n, 2048, mmid_repack_variant::plain, false, false, t));
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, false, 2048, n, 512, mmid_repack_variant::plain, false, false, t));
             test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, true, 512, n, 2048, mmid_repack_variant::glu_split, false, false, t));
