@@ -1,0 +1,24 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Transpose 16 Q4_K rows into planes of 16 adjacent uvec4s. The layout
+// preserves every byte, including both block factors and the 6-bit scales.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params { uint blocks, rows; } p;
+layout(binding = 0, std430) readonly buffer Weights { uvec4 src[]; };
+layout(binding = 1, std430) writeonly buffer Tiles { uvec4 dst[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.rows * p.blocks) {
+        return;
+    }
+    const uint row = i / p.blocks;
+    const uint tile = (row / 16) * p.blocks + i % p.blocks;
+    const uint base = tile * 9 * 16 + row % 16;
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        dst[base + j * 16] = src[9 * i + 1 + j];
+    }
+    dst[base + 8 * 16] = src[9 * i];
+}

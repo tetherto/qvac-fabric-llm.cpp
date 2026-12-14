@@ -30178,6 +30178,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // Eight-token draft projections, with weights in a persistent buffer.
+    for (int k : {2048, 6144, 10240}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, k,
+                                                {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    }
+
     // Qwen4 expert gate/up projections. The last dimension of B indexes
     // tokens and the id table has a stride larger than the active set.
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {

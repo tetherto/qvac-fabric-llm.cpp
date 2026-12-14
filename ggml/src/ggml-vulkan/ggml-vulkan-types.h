@@ -1099,6 +1099,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vecq_max_cols];
     vk_pipeline pipeline_mmvq_wmma_wide[GGML_TYPE_COUNT][mul_mat_vecq_wmma_wide_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mmvq_q4_k_pack, pipeline_mmvq_q4_k_tile;
     vk_pipeline pipeline_mmvq_id_q45_k[2];
     // One lookup per short K, keyed by the already selected (possibly fused) base pipeline.
     std::vector<std::unordered_map<const vk_pipeline_struct *, vk_pipeline>> small_k_matvec;
@@ -1904,6 +1905,11 @@ inline uint64_t ggml_vk_next_bf16_epoch() {
     return source.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+struct vk_q4_k_tiles {
+    vk_buffer tiles;
+    uint64_t epoch;
+};
+
 struct vk_planned_flops {
     ggml_tensor ** nodes;
     int n_nodes;
@@ -1975,6 +1981,10 @@ struct ggml_backend_vk_context {
     // BF16-weight f16 route: the largest finite exponents of BF16 weights, each scanned once per buffer epoch
     vk_buffer bf16_exp_slots;
     std::map<vk_bf16_weight_key, vk_bf16_weight_slot> bf16_weight_slots;
+
+    // Per-context Q4_K copies use the same buffer write tracker.
+    std::map<vk_bf16_weight_key, vk_q4_k_tiles> q4_k_tiles;
+    size_t q4_k_bytes = 0;
 
     struct buffer_range {
         vk_buffer buffer;
