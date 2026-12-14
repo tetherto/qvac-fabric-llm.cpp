@@ -69,6 +69,14 @@
 // m0 = (l%8)/2 + 4*(l/16), kb = 4*(l%2) + 8*((l/8)%2)), then the 32 scales of the tile ordered (m0, t). The lane of
 // (m0, kb) is 16*(m0/4) + 8*(kb/8) + 2*(m0%4) + (kb/4)%2
 #define GGML_METAL_R32_TILE_Q8_0 1088
+// q4_K and q5_K experts the same way, a tile per 32 rows and super-block of 256 values (the same bytes as the 32 rows'
+// blocks): for each unit u of 64 values (sub-blocks 2*u and 2*u + 1, the low and high nibbles of quant bytes 32*u ..)
+// 1024 bytes, 32 for each lane l (the quant bytes 2*kb .. 2*kb + 7 of the unit for its rows m0 + 8*t, t = 0..3 in order,
+// m0 and kb as above), then for q5_K the high bits, 32 bytes a lane (qh bytes 2*kb .. 2*kb + 7 of its 4 rows), then the
+// 16-byte heads of the 32 rows (d, dmin and the 12 scale bytes), row r at 16*r
+#define GGML_METAL_R32_TILE_Q4_K 4608
+#define GGML_METAL_R32_TILE_Q5_K 5632
+#define GGML_METAL_R32_KQ_QH     4096
 #define GGML_METAL_R32_ROWS 32
 
 // the int8 prompt kernels (kernel_moe_i8, kernel_mul_mm_i8_q8_0): tiles of up to NP tokens or (token, slot) pairs, a
@@ -83,6 +91,9 @@
 // down [512 -> 2048]), 8-token step 15.50 ms with 2 and 2, 15.35 with 8 and 4, 15.62 with 8 and 8
 #define N_SG_Q8_0_R32     4
 #define N_SG_Q8_0_R32_GLU 8
+// the q4_K/q5_K tile mat-vec: simdgroups splitting the 64-value units of K
+#define N_SG_KQ_R32     4
+#define N_SG_KQ_R32_GLU 8
 
 // kernel_shexp_gate_f32: the threads of a token's threadgroup, and its simdgroups of 32 threads (N_SIMDWIDTH), whose
 // partial sums over K meet in threadgroup memory, one float per simdgroup

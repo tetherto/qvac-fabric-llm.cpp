@@ -1514,14 +1514,15 @@ struct mmid_mm_q8_0 {
 // kernels without tiles read the file layout
 template<typename Q, bool R32>
 struct mmid_mm_r32 {
-    enum { tile_bytes = 0 };
-
-    static void load(device const char * tile, ushort l, short m0, thread typename Q::raw * w) {}
+    static void load_u(device const char * tile0, int iu, ushort l, short m0, thread typename Q::raw * w) {}
 };
 
 template<>
 struct mmid_mm_r32<mmid_mm_q8_0, true> {
-    enum { tile_bytes = GGML_METAL_R32_TILE_Q8_0 };
+    // unit iu of the row tile at tile0
+    static void load_u(device const char * tile0, int iu, ushort l, short m0, thread mmid_mm_q8_0::raw * w) {
+        load(tile0 + (uint64_t) iu*GGML_METAL_R32_TILE_Q8_0, l, m0, w);
+    }
 
     static void load(device const char * tile, ushort l, short m0, thread mmid_mm_q8_0::raw * w) {
         const uint4 a = *((device const uint4 *) (tile + 32*l));
@@ -1531,6 +1532,53 @@ struct mmid_mm_r32<mmid_mm_q8_0, true> {
         w[1].d = d[1]; w[1].q = uint2(a.z, a.w) ^ 0x80808080;
         w[2].d = d[2]; w[2].q = uint2(b.x, b.y) ^ 0x80808080;
         w[3].d = d[3]; w[3].q = uint2(b.z, b.w) ^ 0x80808080;
+    }
+};
+
+// the weights of a lane from q4_K/q5_K tiles (GGML_METAL_R32_TILE_Q4_K/_Q5_K): unit iu (64 values) of super-block iu/4,
+// its 32 quant bytes (8 for each of its rows m0 + 8*t) with two loads, q5_K's high bits with two more, and the heads of
+// its 4 rows (shared by the 4 lanes of a row)
+template<>
+struct mmid_mm_r32<mmid_mm_q4_K, true> {
+    static void load_u(device const char * tile0, int iu, ushort l, short m0, thread mmid_mm_q4_K::raw * w) {
+        device const char * tile = tile0 + (uint64_t) (iu/4)*GGML_METAL_R32_TILE_Q4_K;
+        const short jp = iu%4;
+        const uint4 a = *((device const uint4 *) (tile + 1024*jp + 32*l));
+        const uint4 b = *((device const uint4 *) (tile + 1024*jp + 32*l + 16));
+        const uint2 q[4] = { a.xy, a.zw, b.xy, b.zw };
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            const uint4 h = *((device const uint4 *) (tile + 4096 + 16*(m0 + 8*t)));
+            const uint2 s0 = mmid_mm_scale_min_h(h, 2*jp);
+            const uint2 s1 = mmid_mm_scale_min_h(h, 2*jp + 1);
+            const float2 dd = (float2) as_type<half2>(h.x);
+            w[t].dl = half2(dd.x*s0.x, dd.x*s1.x);
+            w[t].ml = half2(dd.y*s0.y, dd.y*s1.y);
+            w[t].q  = q[t];
+        }
+    }
+};
+
+template<>
+struct mmid_mm_r32<mmid_mm_q5_K, true> {
+    static void load_u(device const char * tile0, int iu, ushort l, short m0, thread mmid_mm_q5_K::raw * w) {
+        device const char * tile = tile0 + (uint64_t) (iu/4)*GGML_METAL_R32_TILE_Q5_K;
+        const short jp = iu%4;
+        const uint4 a = *((device const uint4 *) (tile + 1024*jp + 32*l));
+        const uint4 b = *((device const uint4 *) (tile + 1024*jp + 32*l + 16));
+        const uint4 c = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*l));
+        const uint4 e = *((device const uint4 *) (tile + GGML_METAL_R32_KQ_QH + 32*l + 16));
+        const uint2 q[4]  = { a.xy, a.zw, b.xy, b.zw };
+        const uint2 qh[4] = { c.xy, c.zw, e.xy, e.zw };
+        FOR_UNROLL (short t = 0; t < 4; ++t) {
+            const uint4 h = *((device const uint4 *) (tile + 5120 + 16*(m0 + 8*t)));
+            const uint2 s0 = mmid_mm_scale_min_h(h, 2*jp);
+            const uint2 s1 = mmid_mm_scale_min_h(h, 2*jp + 1);
+            const float2 dd = (float2) as_type<half2>(h.x);
+            w[t].dl = half2(dd.x*s0.x, dd.x*s1.x);
+            w[t].ml = half2(dd.y*s0.y, dd.y*s1.y);
+            w[t].q  = q[t];
+            w[t].qh = qh[t] >> 2*jp;
+        }
     }
 };
 
@@ -1698,9 +1746,9 @@ kernel void kernel_mul_mm_id_grp(
     typename Q::raw w2[4];
     if (ks < n_blk) {
         if (R32) {
-            T::load(tile0 + (uint64_t) ks*T::tile_bytes, tiisg, m0, w);
+            T::load_u(tile0, ks, tiisg, m0, w);
             if (GLU) {
-                T::load(tile0b + (uint64_t) ks*T::tile_bytes, tiisg, m0, w2);
+                T::load_u(tile0b, ks, tiisg, m0, w2);
             }
         } else {
             FOR_UNROLL (short t = 0; t < 4; ++t) {
@@ -1755,9 +1803,9 @@ kernel void kernel_mul_mm_id_grp(
         if (ib + KS < n_blk) {
             const int ibn = ib + KS;
             if (R32) {
-                T::load(tile0 + (uint64_t) ibn*T::tile_bytes, tiisg, m0, w);
+                T::load_u(tile0, ibn, tiisg, m0, w);
                 if (GLU) {
-                    T::load(tile0b + (uint64_t) ibn*T::tile_bytes, tiisg, m0, w2);
+                    T::load_u(tile0b, ibn, tiisg, m0, w2);
                 }
             } else {
                 FOR_UNROLL (short t = 0; t < 4; ++t) {
@@ -2079,6 +2127,10 @@ template [[host_name("kernel_mul_mm_id_grp_q4_K_f32")]] kernel mul_mm_id_grp_t k
 template [[host_name("kernel_mul_mm_id_srt_q4_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, true >;
 template [[host_name("kernel_mul_mm_id_grp_q5_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, false>;
 template [[host_name("kernel_mul_mm_id_srt_q5_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, true >;
+template [[host_name("kernel_mul_mm_id_grp_q4_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, false, true>;
+template [[host_name("kernel_mul_mm_id_srt_q4_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q4_K, true,  true>;
+template [[host_name("kernel_mul_mm_id_grp_q5_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, false, true>;
+template [[host_name("kernel_mul_mm_id_srt_q5_K_r32_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q5_K, true,  true>;
 template [[host_name("kernel_mul_mm_id_grp_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, false>;
 template [[host_name("kernel_mul_mm_id_srt_q6_K_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q6_K, true >;
 template [[host_name("kernel_mul_mm_id_grp_q8_0_f32")]] kernel mul_mm_id_grp_t kernel_mul_mm_id_grp<mmid_mm_q8_0, false>;

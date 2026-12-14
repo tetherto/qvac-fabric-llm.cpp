@@ -622,9 +622,16 @@ static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_mapped(int devi
 // tile shape are repacked and usable by kernels in it; other tensors (the loader can place a weight without a test op here)
 // are stored as they are and only copied out (see ggml_backend_metal_device_supports_op)
 
-// rows of whole blocks, tiles of 32 rows that do not cross an expert
+// rows of whole blocks, tiles of 32 rows that do not cross an expert. q4_K/q5_K experts too (GGML_METAL_R32_KQ=0: only q8_0)
+static bool ggml_metal_r32_kq_enabled() {
+    static const bool res = getenv("GGML_METAL_R32_KQ") == nullptr || atoi(getenv("GGML_METAL_R32_KQ")) != 0;
+    return res;
+}
+
 static bool ggml_metal_r32_supported(const ggml_tensor * t) {
-    return t->type == GGML_TYPE_Q8_0 && t->ne[0] % 32 == 0 && t->ne[1] % GGML_METAL_R32_ROWS == 0 && t->ne[3] == 1 &&
+    const bool type_ok = t->type == GGML_TYPE_Q8_0 ||
+        ((t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K) && ggml_metal_r32_kq_enabled());
+    return type_ok && t->ne[0] % ggml_blck_size(t->type) == 0 && t->ne[1] % GGML_METAL_R32_ROWS == 0 && t->ne[3] == 1 &&
         ggml_is_contiguous(t);
 }
 
@@ -654,42 +661,77 @@ static inline size_t ggml_metal_r32_oct_offs(int r, int k) {
     return 32*ggml_metal_r32_lane(r%8, 4*k) + 8*(r/8);
 }
 
+// the offset in its tile of byte b of the block of tile row r
+static size_t ggml_metal_r32_tile_offs(ggml_type type, int r, int b) {
+    switch (type) {
+        case GGML_TYPE_Q8_0:
+            return b < 2 ? ggml_metal_r32_scale_offs(r) + b : ggml_metal_r32_oct_offs(r, (b - 2)/8) + (b - 2)%8;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            {
+                const int qs   = type == GGML_TYPE_Q4_K ? 16 : 48; // the quant bytes of the block
+                const int head = type == GGML_TYPE_Q4_K ? 4096 : 5120;
+                if (b < 16) {
+                    return head + 16*r + b;
+                }
+                if (b < qs) {
+                    const int h = b - 16; // q5_K high bits
+                    return GGML_METAL_R32_KQ_QH + ggml_metal_r32_oct_offs(r, h/8) + h%8;
+                }
+                const int q = b - qs;
+                return 1024*(q/32) + ggml_metal_r32_oct_offs(r, (q%32)/8) + q%8;
+            }
+        default:
+            GGML_ABORT("unsupported repack type");
+    }
+}
+
+static size_t ggml_metal_r32_tile_bytes(ggml_type type) {
+    return GGML_METAL_R32_ROWS*ggml_type_size(type);
+}
+
 // the tile offset of byte `off` of the file layout of a tensor with nb01 bytes per row
-static size_t ggml_metal_r32_offs(size_t off, size_t nb01) {
-    const size_t bs   = ggml_type_size(GGML_TYPE_Q8_0);
+static size_t ggml_metal_r32_offs(ggml_type type, size_t off, size_t nb01) {
+    const size_t bs   = ggml_type_size(type);
     const size_t row  = off/nb01;
     const size_t ib   = (off%nb01)/bs;
     const size_t b    = (off%nb01)%bs;
     const int    r    = (int) (row%GGML_METAL_R32_ROWS);
-    const size_t tile = (row/GGML_METAL_R32_ROWS)*GGML_METAL_R32_ROWS*nb01 + ib*GGML_METAL_R32_TILE_Q8_0;
+    const size_t tile = (row/GGML_METAL_R32_ROWS)*GGML_METAL_R32_ROWS*nb01 + ib*ggml_metal_r32_tile_bytes(type);
 
-    if (b < 2) {
-        return tile + ggml_metal_r32_scale_offs(r) + b;
-    }
-    const int j = (int) b - 2;
-    return tile + ggml_metal_r32_oct_offs(r, j/8) + j%8;
+    return tile + ggml_metal_r32_tile_offs(type, r, (int) b);
 }
 
-// whole 32-row groups g0 .. g1 between the tiles and the file layout; file points at byte `file_offs` of the file layout
-static void ggml_metal_r32_groups(uint8_t * tiles, uint8_t * file, size_t file_offs, size_t nb01, size_t g0, size_t g1, bool pack) {
-    const size_t bs   = ggml_type_size(GGML_TYPE_Q8_0);
+// whole 32-row groups g0 .. g1 between the tiles and the file layout; file points at byte `file_offs` of the file layout.
+// the bytes move in runs of 8 (q8_0: the 2-byte scale, then 4 runs; k-quants: the 16-byte head in 2)
+static void ggml_metal_r32_groups(ggml_type type, uint8_t * tiles, uint8_t * file, size_t file_offs, size_t nb01, size_t g0, size_t g1, bool pack) {
+    const size_t bs   = ggml_type_size(type);
     const size_t nblk = nb01/bs;
+    const size_t tb   = ggml_metal_r32_tile_bytes(type);
+
+    // the runs of a block: (block offset, length)
+    int runs[64][2];
+    int nr = 0;
+    if (type == GGML_TYPE_Q8_0) {
+        runs[nr][0] = 0; runs[nr][1] = 2; nr++;
+        for (int b = 2; b < (int) bs; b += 8) { runs[nr][0] = b; runs[nr][1] = 8; nr++; }
+    } else {
+        for (int b = 0; b < (int) bs; b += 8) { runs[nr][0] = b; runs[nr][1] = 8; nr++; }
+    }
+    GGML_ASSERT(nr <= 64);
 
     for (size_t g = g0; g < g1; ++g) {
         const size_t base = g*GGML_METAL_R32_ROWS*nb01;
         for (size_t ib = 0; ib < nblk; ++ib) {
-            uint8_t * tile = tiles + base + ib*GGML_METAL_R32_TILE_Q8_0;
+            uint8_t * tile = tiles + base + ib*tb;
             for (int r = 0; r < GGML_METAL_R32_ROWS; ++r) {
                 uint8_t * blk = file + (base + r*nb01 + ib*bs - file_offs);
-                if (pack) {
-                    memcpy(tile + ggml_metal_r32_scale_offs(r), blk, 2);
-                    for (int k = 0; k < 4; ++k) {
-                        memcpy(tile + ggml_metal_r32_oct_offs(r, k), blk + 2 + 8*k, 8);
-                    }
-                } else {
-                    memcpy(blk, tile + ggml_metal_r32_scale_offs(r), 2);
-                    for (int k = 0; k < 4; ++k) {
-                        memcpy(blk + 2 + 8*k, tile + ggml_metal_r32_oct_offs(r, k), 8);
+                for (int k = 0; k < nr; ++k) {
+                    uint8_t * t = tile + ggml_metal_r32_tile_offs(type, r, runs[k][0]);
+                    if (pack) {
+                        memcpy(t, blk + runs[k][0], runs[k][1]);
+                    } else {
+                        memcpy(blk + runs[k][0], t, runs[k][1]);
                     }
                 }
             }
@@ -714,7 +756,7 @@ static void ggml_metal_r32_copy(const ggml_tensor * tensor, uint8_t * file, size
 
     const auto bytes = [&](size_t b0, size_t b1) {
         for (size_t b = b0; b < b1; ++b) {
-            uint8_t * t = tiles + ggml_metal_r32_offs(b, nb01);
+            uint8_t * t = tiles + ggml_metal_r32_offs(tensor->type, b, nb01);
             if (pack) {
                 *t = file[b - offset];
             } else {
@@ -737,7 +779,7 @@ static void ggml_metal_r32_copy(const ggml_tensor * tensor, uint8_t * file, size
     const size_t n_groups  = g1 - g0;
     const int    n_threads = (int) std::min<size_t>(max_threads, std::max<size_t>(1, n_groups/min_groups_per_thread));
     if (n_threads <= 1) {
-        ggml_metal_r32_groups(tiles, file, offset, nb01, g0, g1, pack);
+        ggml_metal_r32_groups(tensor->type, tiles, file, offset, nb01, g0, g1, pack);
     } else {
         // share i of n_threads: this thread converts share 0, the workers the others. a worker that cannot start (the
         // vector or the thread throws) leaves its share and the later ones to this thread, and the started ones are
@@ -748,16 +790,16 @@ static void ggml_metal_r32_copy(const ggml_tensor * tensor, uint8_t * file, size
         try {
             workers.reserve(n_threads - 1);
             for (int i = 1; i < n_threads; ++i) {
-                workers.emplace_back(ggml_metal_r32_groups, tiles, file, offset, nb01, split(i), split(i + 1), pack);
+                workers.emplace_back(ggml_metal_r32_groups, tensor->type, tiles, file, offset, nb01, split(i), split(i + 1), pack);
                 n_started = i + 1;
             }
         } catch (const std::exception & e) {
             GGML_LOG_WARN("%s: started %d of %d repack threads (%s), converting the rest on this thread\n",
                     __func__, n_started - 1, n_threads - 1, e.what());
         }
-        ggml_metal_r32_groups(tiles, file, offset, nb01, split(0), split(1), pack);
+        ggml_metal_r32_groups(tensor->type, tiles, file, offset, nb01, split(0), split(1), pack);
         if (n_started < n_threads) {
-            ggml_metal_r32_groups(tiles, file, offset, nb01, split(n_started), g1, pack);
+            ggml_metal_r32_groups(tensor->type, tiles, file, offset, nb01, split(n_started), g1, pack);
         }
         for (auto & w : workers) {
             w.join();
