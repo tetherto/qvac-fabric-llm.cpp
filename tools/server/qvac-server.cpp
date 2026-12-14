@@ -36,6 +36,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -87,6 +88,22 @@ struct qvac_fabric_server {
 };
 
 namespace {
+bool diagnostics_enabled() {
+    const char * value = std::getenv("QVAC_SERVER_DIAGNOSTICS");
+    return value && std::strcmp(value, "1") == 0;
+}
+
+void diagnostic(const char * event, json fields) noexcept {
+    if (!diagnostics_enabled()) {
+        return;
+    }
+    try {
+        fields["event"] = event;
+        common_log_add(common_log_main(), GGML_LOG_LEVEL_WARN, "QVAC_SERVER_DIAG %s\n", fields.dump().c_str());
+    } catch (...) {
+    }
+}
+
 std::filesystem::path utf8_path(const std::string & path) {
     return std::filesystem::path(std::u8string(path.begin(), path.end()));
 }
@@ -105,9 +122,15 @@ template <typename F> int guarded(char * error, size_t size, F && fn) noexcept {
         fn();
         return 0;
     } catch (const std::invalid_argument & e) {
+        diagnostic("invalid_argument", {
+                                           { "message", e.what() }
+        });
         set_error(error, size, e.what());
         return -2;
     } catch (const common_json_error & e) {
+        diagnostic("json_error", {
+                                     { "message", e.what() }
+        });
         set_error(error, size, e.what());
         return -2;
     } catch (const std::exception & e) {
@@ -1029,11 +1052,27 @@ qvac_fabric_server * qvac_fabric_server_create_ex(const char * config,
         static std::once_flag init;
         std::call_once(init, [] { llama_backend_init(); });
         result->routes = std::make_unique<server_routes>(result->params, *result->context);
+        if (diagnostics_enabled()) {
+            const auto & p = result->params;
+            diagnostic("load_begin", {
+                                         { "ctx",       p.n_ctx                },
+                                         { "parallel",  p.n_parallel           },
+                                         { "batch",     p.n_batch              },
+                                         { "ubatch",    p.n_ubatch             },
+                                         { "projector", !p.mmproj.path.empty() },
+                                         { "backend",   result->backend_device }
+            });
+        }
         if (!result->context->load_model(result->params)) {
             const auto detail = result->context->qvac_last_load_error();
             throw std::runtime_error(detail.empty() ? "server model load failed" : detail);
         }
         result->context->qvac_limit_slots();
+        if (diagnostics_enabled()) {
+            diagnostic("load_end", {
+                                       { "parallel", result->params.n_parallel }
+            });
+        }
         result->context->qvac_set_checkpoint_policy(result->checkpoint_bytes, result->checkpoint_directory);
         result->slots.resize(result->params.n_parallel);
         result->context->qvac_set_media_limits(result->max_image_pixels, 0);
@@ -1199,6 +1238,13 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                 return;
             }
             if (first) {
+                if (diagnostics_enabled()) {
+                    diagnostic("first_content",
+                               {
+                                   { "starts_think", text.starts_with("<think>") },
+                                   { "bytes",        text.size()                 }
+                    });
+                }
                 stats->ttft_ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 first = false;
@@ -1385,6 +1431,9 @@ int qvac_fabric_server_assess_fit(const char *                payload,
             throw std::invalid_argument("assessFit: cannot open the model file");
         }
         qvac_fabric_server instance;
+        if (diagnostics_enabled()) {
+            diagnostic("fit_begin", json::object());
+        }
         configure(instance, {
                                 { "path", path },
                                 { "config", request.value("config", json::object()) }
@@ -1762,6 +1811,16 @@ int qvac_fabric_server_finetune_ex(qvac_fabric_server *        server,
                                             { "eta_ms", progress.etaMs } } }
             })
                                    .dump();
+            if (diagnostics_enabled()) {
+                const auto wire = json::parse(event).at("stats");
+                diagnostic("training_progress",
+                           {
+                               { "step",                       progress.globalSteps                    },
+                               { "loss_uncertainty_finite",    std::isfinite(progress.lossUncertainty) },
+                               { "loss_uncertainty_nan",       std::isnan(progress.lossUncertainty)    },
+                               { "loss_uncertainty_wire_null", wire.at("loss_uncertainty").is_null()   }
+                });
+            }
             callback(event.data(), event.size(), user);
         });
         json                          terminal = {

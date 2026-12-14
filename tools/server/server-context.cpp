@@ -6148,12 +6148,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
                 task.params.qvac_contract && json_value(data, "qvac_explicit_grammar", false);
             auto user_grammar = qvac_user_grammar ? std::move(task.params.sampling.grammar) : common_grammar{};
             task.apply_chat_session(chat_session);
+            const auto qvac_preserved_before = task.params.sampling.preserved_tokens.size();
             if (qvac_user_grammar) {
                 task.params.sampling.grammar      = std::move(user_grammar);
                 task.params.sampling.grammar_lazy = false;
                 task.params.sampling.generation_prompt.clear();
                 task.params.sampling.grammar_triggers.clear();
                 task.params.sampling.preserved_tokens.clear();
+            }
+            const char * diagnostics = std::getenv("QVAC_SERVER_DIAGNOSTICS");
+            if (task.params.qvac_contract && diagnostics && std::strcmp(diagnostics, "1") == 0) {
+                SRV_WRN(
+                    "QVAC_SERVER_DIAG "
+                    "{\"event\":\"chat_sampling\",\"explicit_grammar\":%s,\"preserved_before\":%zu,\"preserved_after\":"
+                    "%zu,\"prefix_think\":%s,\"thinking_tag_bytes\":%zu}\n",
+                    qvac_user_grammar ? "true" : "false", qvac_preserved_before,
+                    task.params.sampling.preserved_tokens.size(),
+                    chat_session.generation_prompt().find("<think>") != std::string::npos ? "true" : "false",
+                    chat_session.thinking_start_tag().size());
             }
 
             task.id_slot = json_value(data, "id_slot", -1);
