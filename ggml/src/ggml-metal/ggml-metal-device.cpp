@@ -2268,6 +2268,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
+                if (const int rg = ggml_metal_mul_mv_id_kq_rg(op); rg > 1) {
+                    // rg row groups of nr0 rows a simdgroup
+                    suffix = rg == 2 ? "_rg2" : "_rg4";
+                    nr0 *= rg;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {

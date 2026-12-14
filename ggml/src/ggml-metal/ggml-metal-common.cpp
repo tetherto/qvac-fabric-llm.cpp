@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <cstdlib>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -335,6 +336,21 @@ bool ggml_metal_op_mul_mat_id_use_grp(const struct ggml_tensor * op) {
 // and 2 tokens
 bool ggml_metal_mul_mv_id_q8_0_rows(const struct ggml_tensor * op) {
     return op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] >= 128 && op->src[0]->ne[0] <= GGML_METAL_Q8_0_ROWS_MAX_K;
+}
+
+// k-quant experts of rows of 2 super-blocks (the 512-input down projections of Qwen4-35B-A3B): the mat-vec kernels
+// split a row's super-blocks over 4 lane groups, so half of them idle; with 2 row groups a simdgroup each group of lanes
+// takes its own rows (kernel_mul_mv_*_rg_impl). 1 = the plain kernel
+int ggml_metal_mul_mv_id_kq_rg(const struct ggml_tensor * op) {
+    if (getenv("GGML_METAL_KQ_RG_OFF")) {
+        return 1;
+    }
+    switch (op->src[0]->type) {
+        case GGML_TYPE_Q5_K:
+            return op->src[0]->ne[0] == 512 ? 2 : 1; // 2 super-blocks of 256
+        default:
+            return 1;
+    }
 }
 
 bool ggml_metal_op_mul_mat_id_use_mma(const struct ggml_tensor * op) {

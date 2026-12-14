@@ -25466,6 +25466,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // Qwen4-35B-A3B routed experts (256, 8 used): gate or up [2048 -> 512] and down [512 -> 2048] at decode and verify
+    // sizes, for the expert types of unsloth's UD-Q4_K_M against Q8_0 (file layout and the Metal REPACK tiles)
+    for (int n : {1, 2, 4, 8, 12, 16, 32, 64}) {
+        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, false, 512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id_metal_repack(256, 8, false, 2048, n, 512));
+    }
     // Qwen4-35B-A3B hyper-connection mixer: down (+ inject) [8192 -> 260] and up [256 -> 8192] at 1 to 16 tokens
     for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (int n : {1, 4, 8, 16}) {
