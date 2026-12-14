@@ -1025,6 +1025,14 @@ void qvac_fabric_server_set_logger(qvac_fabric_server_log_cb callback, void * us
         logger             = callback;
         logger_user        = user;
         const auto forward = [](ggml_log_level level, const char * text, void *) {
+            // Keep opt-in crash diagnostics visible with addon verbosity=0,
+            // and flush before a possible native abort bypasses the JS queue.
+            if (diagnostics_enabled() &&
+                (std::strstr(text, "QVAC_MEM_DIAG") || std::strstr(text, "QVAC_SERVER_DIAG"))) {
+                std::fputs(text, stderr);
+                std::fflush(stderr);
+                return;
+            }
             const int priority = level == GGML_LOG_LEVEL_ERROR ? 0 :
                                  level == GGML_LOG_LEVEL_WARN  ? 1 :
                                  level == GGML_LOG_LEVEL_INFO  ? 2 :
