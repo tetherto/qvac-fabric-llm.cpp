@@ -100,7 +100,7 @@ void DuplexCaptureProcessor::set_responding(bool responding) {
     if (responding && !responding_) {
         interruption_speech_samples_ = 0;
         interruption_quiet_samples_ = 0;
-        overlap_candidate_ = false;
+        overlap_candidate_ = overlap_completed_ = false;
         voiced_onset_ = {};
         response_playback_sequence_ = audible_playback_sequence_.load(std::memory_order_relaxed);
         if (options_.speech_probability_reset) options_.speech_probability_reset();
@@ -152,7 +152,7 @@ void DuplexCaptureProcessor::reset_detector(bool reset_classifier) {
     detector_ = TurnDetector(calibrated);
     interruption_speech_samples_ = streamed_samples_ = 0;
     interruption_quiet_samples_ = 0;
-    overlap_candidate_ = false;
+    overlap_candidate_ = overlap_completed_ = false;
     voiced_onset_ = last_voiced_ = {};
     streaming_ = false;
     if (reset_classifier && options_.speech_probability_reset) options_.speech_probability_reset();
@@ -166,7 +166,7 @@ void DuplexCaptureProcessor::append_live_audio(CaptureUpdate & update) {
 }
 
 bool DuplexCaptureProcessor::can_endpoint() const noexcept {
-    return ready_ && !guarding_interjection_ && detector_.has_speech() && !detector_.exceeded_limit();
+    return ready_ && !guarding_interjection_ && !overlap_candidate_ && detector_.has_speech() && !detector_.exceeded_limit();
 }
 
 CaptureUpdate DuplexCaptureProcessor::force_endpoint(bool guard_until_pause) {
@@ -253,26 +253,34 @@ bool DuplexCaptureProcessor::track_interruption(const float * pcm, std::size_t c
         interruption_speech_samples_ = 0;
     }
     const bool learned = options_.playback_yield && overlap_candidate_;
-    if (options_.playback_yield) update.playback_yield_score = options_.playback_yield(pcm, count, learned && responding_);
-    const bool model_yield = update.playback_yield_score.value_or(0.0f) >= options_.playback_yield_threshold &&
+    const auto decision = options_.playback_yield ? options_.playback_yield(pcm, count, learned && responding_) :
+        AmphionLiveDecision{};
+    update.playback_yield_score = decision.score;
+    const bool model_yield = learned && responding_ && !decision.duration_fallback &&
+        update.playback_yield_score.value_or(0.0f) >= options_.playback_yield_threshold &&
         interruption_speech_samples_ >= sample_count(learned_barge_in_minimum_ms);
     const auto required = overlap_candidate_
         ? std::max(interruption_samples, sample_count(options_.playback_barge_in_ms)) : interruption_samples;
-    const bool duration_enabled = !learned || options_.playback_barge_in_ms > 0 || !responding_;
+    const bool duration_enabled = !learned || decision.duration_fallback || options_.playback_barge_in_ms > 0 || !responding_;
     const bool duration_yield = detector_.has_speech() &&
         ((duration_enabled && interruption_speech_samples_ >= required) || (!overlap_candidate_ && completed));
     if (model_yield || duration_yield) {
+        if (model_yield) detector_.accept_candidate();
         if (responding_) {
             update.interrupted = true;
             update.interruption_onset = voiced_onset_;
         }
         responding_ = false;
         overlap_candidate_ = false;
-    } else if (overlap_candidate_ &&
-               (completed || interruption_quiet_samples_ >= sample_count(learned ? learned_barge_in_pause_ms : barge_in_pause_ms))) {
-        // Give the asynchronous yield decision time to arrive before dropping the candidate.
-        reset_detector();
-        return false;
+    } else if (overlap_candidate_) {
+        const bool wait_for_score = learned && responding_ && !decision.duration_fallback;
+        if ((!wait_for_score && completed) ||
+            interruption_quiet_samples_ >= sample_count(wait_for_score ? learned_barge_in_pause_ms : barge_in_pause_ms)) {
+            if (learned) options_.playback_yield(pcm, 0, false);
+            reset_detector();
+            return false;
+        }
+        overlap_completed_ = completed && wait_for_score;
     }
     return true;
 }
@@ -283,7 +291,9 @@ void DuplexCaptureProcessor::process_frame(const float * samples, std::size_t co
         if (options_.playback_yield) options_.playback_yield(cleaned.data(), count, false);
         return;
     }
-    const bool completed = detector_.push(cleaned.data(), cleaned.size());
+    // A pending learned score can arrive after the candidate audio has ended.
+    const bool completed = overlap_completed_ ||
+        detector_.push(cleaned.data(), cleaned.size(), overlap_candidate_ && responding_ && bool(options_.playback_yield));
     if (detector_.voiced_last_frame()) last_voiced_ = AudioClock::now();
     if (responding_ || overlap_candidate_) {
         if (!track_interruption(cleaned.data(), count, completed, update)) return;

@@ -355,6 +355,47 @@ void test_qwen4_registered_tools(const std::string & path) {
     std::cout << "Qwen4 caller-registered tool smoke passed\n";
 }
 
+void test_qwen4_reasoning_and_tool_reply_limit(const std::string & path) {
+    LanguageModelConfig config;
+    config.model_path = path;
+    config.gpu_layers = -1;
+    config.context_tokens = smoke_tool_context_tokens;
+    config.batch_tokens = smoke_batch_tokens;
+    config.temperature = 0;
+    config.max_tokens = 16;
+    config.reasoning = true;
+    config.reasoning_tokens = 24;
+    config.tool_max_tokens = 128;
+    int calls = 0;
+    config.tools.push_back({"lookup_order", "Call this tool to learn an order's status.",
+        R"({"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]})",
+        [&](std::string_view, Cancellation &) {
+            ++calls;
+            return "Order QV-742 was delivered to Lisbon.";
+        }});
+    auto model = make_language_model(config);
+    Cancellation cancellation;
+    std::string reply;
+    int pieces = 0;
+    const TokenCallback emit = [&](const std::string & text) {
+        ++pieces;
+        reply += text;
+        return true;
+    };
+    model->generate_turn({{"system", "Follow the request directly without preamble."},
+                          {"user", "Count from one to fifty in English using a comma after each number."}},
+                         emit, cancellation);
+    require(calls == 0 && pieces > 0 && pieces <= config.max_tokens && reply.find("<think>") == std::string::npos,
+            "A tool-enabled plain reply exceeded its visible token limit or exposed reasoning");
+
+    reply.clear();
+    model->generate_turn({{"system", "For order lookups, call lookup_order immediately. Answer with the destination only."},
+                          {"user", "Use lookup_order for order QV-742. Where was it delivered?"}},
+                         emit, cancellation);
+    require(calls == 1 && reply.find("Lisbon") != std::string::npos && reply.find("<think>") == std::string::npos,
+            "Private reasoning or the small visible budget prevented a valid tool call and follow-up");
+}
+
 void test_supertonic_model(const std::string & path) {
     SynthesizerConfig config;
     config.model_path = path;
@@ -464,7 +505,10 @@ int main() {
         const auto tts = environment("CONVERSATION_TEST_SUPERTONIC");
         const auto asr_audio = environment("CONVERSATION_TEST_ASR_AUDIO");
         if (!llm.empty()) test_llm_model(llm);
-        if (!qwen4.empty()) test_qwen4_registered_tools(qwen4);
+        if (!qwen4.empty()) {
+            test_qwen4_registered_tools(qwen4);
+            test_qwen4_reasoning_and_tool_reply_limit(qwen4);
+        }
         if (!tts.empty()) {
             test_supertonic_model(tts);
             test_supertonic_segment_boundaries(tts);

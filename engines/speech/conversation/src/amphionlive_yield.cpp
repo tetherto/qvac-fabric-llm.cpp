@@ -9,7 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -36,6 +36,16 @@ struct Deleter {
 };
 template<class T, auto Free>
 using Owner = std::unique_ptr<T, Deleter<T, Free>>;
+
+std::int64_t file_size(FILE * file) {
+#if defined(_WIN32)
+    if (_fseeki64(file, 0, SEEK_END) != 0) return -1;
+    return _ftelli64(file);
+#else
+    if (fseeko(file, 0, SEEK_END) != 0) return -1;
+    return ftello(file);
+#endif
+}
 
 ggml_backend_t open_backend(const std::string & name, int threads) {
     auto * backend = name == "cpu" ? ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)
@@ -84,8 +94,16 @@ struct AmphionLiveYieldHead::Impl {
     }
 
     void load(const std::string & path) {
+        Owner<FILE, std::fclose> source(ggml_fopen(path.c_str(), "rb"));
+        if (!source) throw std::runtime_error("Could not read AmphionLive GGUF: " + path);
+        const auto length = file_size(source.get());
+        if (length < 0) throw std::runtime_error("Could not measure AmphionLive GGUF: " + path);
+        const auto size = static_cast<std::uint64_t>(length);
+        if (size > maximum_file_bytes) throw std::runtime_error("AmphionLive yield GGUF exceeds its size limit");
+        if (std::fseek(source.get(), 0, SEEK_SET) != 0) throw std::runtime_error("Could not rewind AmphionLive GGUF: " + path);
+
         ggml_context * tensor_context = nullptr;
-        Owner<gguf_context, gguf_free> file(gguf_init_from_file(path.c_str(), {true, &tensor_context}));
+        Owner<gguf_context, gguf_free> file(gguf_init_from_file_ptr(source.get(), {true, &tensor_context}));
         weights.reset(tensor_context);
         if (!file || !weights) throw std::runtime_error("Could not open AmphionLive GGUF: " + path);
         const auto arch = gguf_find_key(file.get(), "general.architecture");
@@ -94,10 +112,6 @@ struct AmphionLiveYieldHead::Impl {
             gguf_get_n_tensors(file.get()) != tensor_count) {
             throw std::runtime_error("Invalid AmphionLive 1.7B yield GGUF metadata");
         }
-        std::ifstream source(path, std::ios::binary | std::ios::ate);
-        if (!source) throw std::runtime_error("Could not read AmphionLive GGUF: " + path);
-        const auto size = static_cast<std::uint64_t>(source.tellg());
-        if (size > maximum_file_bytes) throw std::runtime_error("AmphionLive yield GGUF exceeds its size limit");
         const auto start = gguf_get_data_offset(file.get());
         for (int64_t i = 0; i < gguf_get_n_tensors(file.get()); ++i) {
             const auto offset = gguf_get_tensor_offset(file.get(), i);
@@ -112,8 +126,11 @@ struct AmphionLiveYieldHead::Impl {
         for (int64_t i = 0; i < gguf_get_n_tensors(file.get()); ++i) {
             auto * tensor = ggml_get_tensor(weights.get(), gguf_get_tensor_name(file.get(), i));
             std::vector<char> bytes(ggml_nbytes(tensor));
-            source.seekg(start + gguf_get_tensor_offset(file.get(), i));
-            if (!source.read(bytes.data(), bytes.size())) throw std::runtime_error("Truncated AmphionLive tensor");
+            const auto offset = start + gguf_get_tensor_offset(file.get(), i);
+            if (std::fseek(source.get(), static_cast<long>(offset), SEEK_SET) != 0 ||
+                std::fread(bytes.data(), 1, bytes.size(), source.get()) != bytes.size()) {
+                throw std::runtime_error("Truncated AmphionLive tensor");
+            }
             ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
         }
     }

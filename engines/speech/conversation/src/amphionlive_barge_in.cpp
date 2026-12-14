@@ -1,16 +1,13 @@
 #include "conversation/amphionlive_barge_in.h"
 #include "amphionlive_yield.h"
+#include "amphionlive_queue.h"
 #include "conversation/pipeline.h"
 #include "parakeet/engine.h"
 #include "parakeet/streaming.h"
 
 #include <algorithm>
 #include <cmath>
-#include <condition_variable>
-#include <cstdint>
-#include <deque>
 #include <exception>
-#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -40,6 +37,32 @@ public:
     explicit YieldWorker(const AmphionLiveConfig & config)
         : encoder_(encoder_options(config)),
           head_(config.yield_path, encoder_.backend_name() == "CPU" ? "cpu" : encoder_.backend_name(), config.threads) {
+        reset_stream();
+        worker_ = std::thread([this] { run(); });
+    }
+
+    ~YieldWorker() {
+        queue_.stop();
+        worker_.join();
+    }
+
+    AmphionLiveDecision push(const float * samples, std::size_t count, bool active) {
+        return queue_.push(samples, count, active);
+    }
+
+private:
+    parakeet::Engine encoder_;
+    AmphionLiveYieldHead head_;
+    std::unique_ptr<parakeet::StreamSession> session_;
+    int prime_remaining_ = 0;
+    detail::AmphionLiveQueue::Frame current_;
+    detail::AmphionLiveQueue queue_{maximum_queue_samples};
+    std::optional<float> current_score_;
+    std::thread worker_;
+
+    void reset_stream() {
+        current_.active = false;
+        prime_remaining_ = prime_frames;
         parakeet::StreamingOptions options;
         options.chunk_ms = chunk_ms;
         session_ = encoder_.stream_start(options, {});
@@ -50,62 +73,7 @@ public:
         session_->feed_pcm_f32(silence.data(), silence.size());
         prime_remaining_ = 0;
         head_.reset();
-        worker_ = std::thread([this] { run(); });
     }
-
-    ~YieldWorker() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-        }
-        ready_.notify_one();
-        worker_.join();
-    }
-
-    std::optional<float> push(const float * samples, std::size_t count, bool active) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (failure_) std::rethrow_exception(failure_);
-        if (active != active_) {
-            active_ = active;
-            ++generation_;
-            score_.reset();
-        }
-        if (count > maximum_queue_samples - pending_samples_) {
-            throw std::runtime_error("AmphionLive encoder could not keep up with real-time capture");
-        }
-        if (!pending_.empty() && pending_.back().generation == generation_) {
-            auto & pcm = pending_.back().samples;
-            pcm.insert(pcm.end(), samples, samples + count);
-        } else {
-            pending_.push_back({std::vector<float>(samples, samples + count), generation_, active});
-        }
-        pending_samples_ += count;
-        ready_.notify_one();
-        return score_;
-    }
-
-private:
-    struct Frame {
-        std::vector<float> samples;
-        std::uint64_t generation = 0;
-        bool active = false;
-    };
-
-    parakeet::Engine encoder_;
-    AmphionLiveYieldHead head_;
-    std::unique_ptr<parakeet::StreamSession> session_;
-    int prime_remaining_ = prime_frames;
-    Frame current_;
-    std::optional<float> current_score_;
-    std::optional<float> score_;
-    std::mutex mutex_;
-    std::condition_variable ready_;
-    std::deque<Frame> pending_;
-    std::size_t pending_samples_ = 0;
-    std::uint64_t generation_ = 0;
-    bool active_ = false, stopping_ = false;
-    std::exception_ptr failure_;
-    std::thread worker_;
 
     void handle_encoder_frames(const float * rows, int frames, int width) {
         if (width != AmphionLiveYieldHead::encoder_width) {
@@ -124,33 +92,23 @@ private:
         }
     }
 
-    bool next() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
-        if (stopping_) return false;
-        current_ = std::move(pending_.front());
-        pending_.pop_front();
-        pending_samples_ -= current_.samples.size();
-        return true;
-    }
-
     void run() {
         try {
-            while (next()) {
+            while (queue_.take(current_)) {
+                if (current_.discontinuity) {
+                    const bool active = current_.active;
+                    reset_stream();
+                    current_.active = active;
+                }
                 current_score_.reset();
                 session_->feed_pcm_f32(current_.samples.data(), current_.samples.size());
-                if (current_score_) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    if (current_.generation == generation_) {
-                        score_ = std::max(score_.value_or(0.0f), *current_score_);
-                    }
-                }
+                if (current_score_) queue_.publish(current_.generation, *current_score_);
             }
         } catch (...) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            failure_ = std::current_exception();
+            queue_.fail(std::current_exception());
         }
     }
+
 };
 } // namespace
 
