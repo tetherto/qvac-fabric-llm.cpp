@@ -338,16 +338,16 @@ it.
 Each run prints a per-phase table and a one-line JSON report. Each constant
 is 1.25 times the largest value measured over every run on every validated
 host, rounded up to 8 MiB (`memory.measured` in `template.json`), and the
-envelope applies no further margin. Figures in MiB, over 388 run reports:
+envelope applies no further margin. Figures in MiB, over 808 run reports:
 
-| Phase | M2, macOS 27.2.1 (37 runs) | M4 Max, macOS 26.7.2 (CI, 351 runs) | Charged |
+| Phase | M2, macOS 27.2.1 (37 runs) | M4 Max, macOS 26.7.2 (CI, 771 runs) | Charged |
 |---|--:|--:|--:|
-| prepare: generation and compile | 435.6-442.0 | 267.4-451.0 | 568 (1.25 x 451.0, rounded up to 8 MiB): `compile_peak_bytes` 344 on top of `generation_peak_bytes` 216 + 8 |
-| load and warm-up | 16.3-25.2 | 12.4-331.8 (warm-up 134.4-308.2) | 416 (1.25 x 331.8): `load_peak_bytes.all` |
-| steady state, over the footprint before the load | 0 (32 runs) | 0.0-333.0 | 424 (1.25 x 333.0): the weights 103.3, I/O 0.8 and `workspace_bytes` 320.0 |
-| whole run, over the warm ggml baseline | 453.0-466.3 | 345.0-769.1 | 992.6: the envelope, with the quantizer copy 0.6 |
-| `ANECompilerService` before the load | 2.9-393.8 (24 runs, one clean) | 3.5-820.7 (306 runs, 56 clean) | |
-| `ANECompilerService` growth during the load | 104.3-330.0 (24 runs) | 0.0-501.1 (306 runs) | reported |
+| prepare: generation and compile | 435.6-442.0 | 265.8-451.0 | 568 (1.25 x 451.0, rounded up to 8 MiB): `compile_peak_bytes` 344 on top of `generation_peak_bytes` 216 + 8 |
+| load and warm-up | 16.3-25.2 | 11.5-331.8 (warm-up 134.3-312.7) | 416 (1.25 x 331.8): `load_peak_bytes.all` |
+| steady state, over the footprint before the load | 0 (32 runs) | 0.0-350.9 | 440 (1.25 x 350.9): the weights 103.3, I/O 0.8 and `workspace_bytes` 336.0 |
+| whole run, over the warm ggml baseline | 453.0-466.3 | 345.0-769.1 | 1008.6: the envelope, with the quantizer copy 0.6 |
+| `ANECompilerService` before the load | 2.9-393.8 (24 runs, one clean) | 3.5-820.7 (726 runs, 107 clean) | |
+| `ANECompilerService` growth during the load | 104.3-330.0 (24 runs) | 0.0-584.4 (726 runs) | reported |
 | `ANECompilerService` size while loading | 332.9-518.7 | 17.9-1148.1 | 1,440 (1.25 x 1148.1): `ane_compile_reserve_bytes` |
 
 The three M4 Max reports of job 144982393298 (December 4) are also kept in
@@ -371,7 +371,7 @@ each), whose load and warm-up ranged from about 150 MiB in some jobs to
 - **M4 Max.** `all` runs most of the program on the GPU (below), and only
   the output stage on the Neural Engine, so `ANECompilerService` usually
   grows by a few MiB, reusing hundreds of MiB held by earlier compiles (once
-  it grew 501.1 MiB). In the stacked CI
+  it grew 584.4 MiB). In the stacked CI
   runs it reached 1116.4 MiB with a 531.2 MiB baseline while other Core ML
   workflows were running on the same host, and 1148.1 MiB on the shared
   runners that also serve this repository's other Core ML jobs. The reserve includes that
@@ -382,11 +382,11 @@ each), whose load and warm-up ranged from about 150 MiB in some jobs to
   ready). Its whole run is therefore the prepare plus the resident, which
   is the sum the envelope charges.
 
-The envelope is 1,040,814,080 bytes (992.6 MiB), up from 475.4 MiB. With the
+The envelope is 1,057,591,296 bytes (1008.6 MiB), up from 475.4 MiB. With the
 M2's values alone (the template's weights and I/O as the resident part) it
 would be 672.6 MiB: the macOS 27 generation peak (442 MiB, against the
 216 MiB of the template's generation estimate) causes most of the rise, and
-the M4 Max's GPU resident adds the rest, its 320.0 MiB of
+the M4 Max's GPU resident adds the rest, its 336.0 MiB of
 `workspace_bytes`. `validated_for` is matched on the compute units only, so every
 chip is charged the larger figure. A cold Neural Engine load starts only
 while 1,440 MiB are available; until then the DAC stays on ggml (state
