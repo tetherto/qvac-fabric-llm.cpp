@@ -395,7 +395,7 @@
   "runtime_weight_bytes": 460234368,
   "workspace_bytes": 0,
   "compile_peak_bytes": 160458656,
-  "ane_compile_reserve_bytes": 1048576000,
+  "ane_compile_reserve_bytes": 1056964608,
   "load_peak_bytes": {
    "cpu_and_ane": 67108864,
    "all": null,

@@ -826,12 +826,12 @@ cover 1.25 x the measured step in the settled footprint, and does with room
 to spare: that step was at most 42.9 MiB, since on `cpu_and_ane` the Neural
 Engine keeps the weights outside the process. The fit envelope is 728 MiB.
 
-| Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 1000) | Peak increment (MiB, fit 728) |
+| Host | Runs | Prepare (MiB, charged 288) | Load + warm (MiB, charged 64) | First prediction (MiB, charged 64) | Resident step (MiB, resident 440) | ANECompilerService growth (MiB, reserve 1008) | Peak increment (MiB, fit 728) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Apple M2, macOS 27.2.1 | 6 | 183.7 | 31.7 | 24.8 | 35.2 | 798.2 | 170.9 |
+| Apple M2, macOS 27.2.1 | 8 | 183.7 | 31.7 | 24.8 | 35.2 | 803.2 | 170.9 |
 | Apple M4 Max, macOS 26.7.2 (CI) | 16 | 226.2 | 45.7 | 25.4 | 42.9 | 775.8 | 216.6 |
 
-The compiler growth is from a clean start on both hosts (four M2 runs began
+The compiler growth is from a clean start on both hosts (five M2 runs began
 on a dirty one and grew 472 to 741 MiB, ten M4 Max runs 458 to 677 MiB).
 An encoder's load has no warm-up prediction, so its first prediction, on the
 first Core ML pass, is held to the load charge; the earliest reports (three
