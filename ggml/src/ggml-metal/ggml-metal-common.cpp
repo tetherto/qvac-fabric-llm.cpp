@@ -336,6 +336,69 @@ int ggml_metal_mul_mv_mma_id_rt(const struct ggml_tensor * op) {
 // with has_tensor_mmid: only the active (expert, 16-pair)
 // tiles are dispatched, where the grouped kernel runs a threadgroup per pair that scans all ids and mul_mm_id pads each
 // expert to 32 tokens
+// kernel_moe_sp (Splash's few-row expert tiles on the r32 k-quant tiles): GGML_METAL_MOE_SP=1 enables it from
+// GGML_METAL_MOE_SP_MIN tokens (5; at 4 llama-bench steps lost 3%) to 16
+static bool ggml_metal_moe_sp_type(enum ggml_type t) {
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
+}
+
+bool ggml_metal_op_moe_sp_gate_ok(const struct ggml_tensor * gate) {
+    static const bool    on = getenv("GGML_METAL_MOE_SP") != nullptr && atoi(getenv("GGML_METAL_MOE_SP")) != 0;
+    static const int64_t mn = getenv("GGML_METAL_MOE_SP_MIN") ? atoi(getenv("GGML_METAL_MOE_SP_MIN")) : 5;
+
+    if (!on || gate->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    const ggml_tensor * w    = gate->src[0];
+    const ggml_tensor * src1 = gate->src[1];
+    const ggml_tensor * ids  = gate->src[2];
+
+    const int64_t ne21 = ids->ne[1];
+
+    return ne21 >= mn && ne21 <= 16 && ggml_metal_moe_sp_type(w->type) && ggml_metal_tensor_is_r32(w) &&
+        w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] <= 1024 &&
+        src1->type == GGML_TYPE_F32 && src1->ne[0] == w->ne[0] && src1->ne[1] == 1 && src1->ne[2] == ne21 &&
+        src1->nb[0] == sizeof(float) && src1->nb[2] % 16 == 0 && ids->nb[0] == sizeof(int32_t);
+}
+
+bool ggml_metal_op_moe_sp_ok(const struct ggml_tensor * glu, const struct ggml_tensor * down) {
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+
+    if (!gate || !up || !ggml_metal_op_moe_sp_gate_ok(gate) || up->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    const ggml_tensor * wg = gate->src[0];
+    const ggml_tensor * wu = up->src[0];
+    const ggml_tensor * wd = down->src[0];
+
+    const int64_t nf = wg->ne[1];
+
+    return wu->type == wg->type && ggml_metal_tensor_is_r32(wu) && ggml_are_same_shape(wg, wu) && wg->nb[1] == wu->nb[1] &&
+        wg->nb[2] == wu->nb[2] && up->src[1] == gate->src[1] && up->src[2] == gate->src[2] &&
+        ggml_metal_moe_sp_type(wd->type) && ggml_metal_tensor_is_r32(wd) && wd->ne[0] == nf && nf % 256 == 0 &&
+        wd->ne[1] % 64 == 0 && wd->ne[2] == wg->ne[2] &&
+        down->type == GGML_TYPE_F32 && down->ne[0] == wd->ne[1] && down->ne[1] == gate->src[2]->ne[0] && ggml_is_contiguous(down);
+}
+
+size_t ggml_metal_op_moe_sp_extra(const struct ggml_tensor * gate) {
+    if (!ggml_metal_op_moe_sp_gate_ok(gate)) {
+        return 0;
+    }
+
+    const int64_t nf   = gate->src[0]->ne[1];
+    const int64_t ne02 = gate->src[0]->ne[2];
+    const int64_t ne20 = gate->src[2]->ne[0];
+    const int64_t ne21 = gate->src[2]->ne[1];
+
+    // the GLU rows by sorted entry (one padding entry an expert), half, then the gate/up pass's partial sums of
+    // GGML_METAL_MOE_SP_KPG_MAX (8) threadgroup K parts, f32
+    const int64_t nsrt = ne20*ne21 + ne02;
+    return 32 + sizeof(uint16_t)*nf*(nsrt + 16) + sizeof(float)*8*nsrt*2*nf;
+}
+
 bool ggml_metal_op_mul_mat_id_use_srt(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];

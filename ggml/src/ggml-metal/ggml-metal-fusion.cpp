@@ -2321,7 +2321,9 @@ static bool ggml_metal_fusion_check_moe_srt(
             }
             break;
         }
-    } else if (gate->ne[2] <= 1 || !ggml_metal_op_mul_mat_id_use_srt(gate) || !ggml_metal_op_mul_mat_id_use_srt(down)) {
+    } else if (gate->ne[2] <= 1 ||
+               (!(ggml_metal_op_mul_mat_id_use_srt(gate) && ggml_metal_op_mul_mat_id_use_srt(down)) &&
+                !ggml_metal_op_moe_sp_ok(glu, down))) {
         return false;
     }
     // the down pass reads the gate/up pass's tile list: both weights in tiles or neither (a tiled q4_K gate with a q6_K
