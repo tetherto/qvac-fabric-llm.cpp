@@ -3,7 +3,10 @@
 #include "moss/cli.h"
 #include "moss/backend_request.h"
 
+#include "../test_env_portable.h"
+
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -83,6 +86,37 @@ void test_backend_modes() {
     check(s2s.s2s_options.backend == "hexagon", "backend flag reaches the speech engine");
 }
 
+// The sfx and s2s modes generate their Core ML models into Application
+// Support by default on macOS; QVAC_COREML_CACHE_DIR still wins.
+void test_coreml_cache_default() {
+    const char * saved_home = std::getenv("HOME");
+    const std::string home = saved_home ? saved_home : "";
+    setenv("HOME", "/tmp/moss-cli-home", 1);
+    unsetenv("QVAC_COREML_CACHE_DIR");
+    CliArgs sfx;
+    check(parse({"moss-cli", "--mode", "sfx", "--model", "m.gguf", "--text", "rain"}, sfx), "sfx parses");
+    CliArgs s2s;
+    check(parse({"moss-cli", "--mode", "s2s", "--model", "m.gguf", "--codec", "c.gguf", "--audio", "q.wav"}, s2s),
+          "s2s parses");
+#if defined(__APPLE__)
+    const std::string expected = "/tmp/moss-cli-home/Library/Application Support/qvac-speech/coreml";
+    check(sfx.sound_options.coreml.cache_dir.value_or("") == expected,
+          "sfx defaults the Core ML cache to Application Support");
+    check(s2s.s2s_options.coreml.cache_dir.value_or("") == expected,
+          "s2s defaults the Core ML cache to Application Support");
+#else
+    check(!sfx.sound_options.coreml.cache_dir && !s2s.s2s_options.coreml.cache_dir,
+          "no default Core ML cache off Apple platforms");
+#endif
+    setenv("QVAC_COREML_CACHE_DIR", "/tmp/moss-cli-shared", 1);
+    CliArgs shared;
+    check(parse({"moss-cli", "--mode", "sfx", "--model", "m.gguf", "--text", "rain"}, shared), "sfx parses");
+    check(!shared.sound_options.coreml.cache_dir, "QVAC_COREML_CACHE_DIR is left to the runtime");
+    unsetenv("QVAC_COREML_CACHE_DIR");
+    if (saved_home) setenv("HOME", home.c_str(), 1);
+    else unsetenv("HOME");
+}
+
 void test_end_to_end_run() {
     const auto backbone = write_generating_backbone("cli-backbone");
     const auto decoder = write_decoder("cli-decoder", N_VQ, 3 * D_MODEL, [](gguf_context *) {});
@@ -116,6 +150,7 @@ int main() {
         test_required_flags();
         test_option_mapping();
         test_backend_modes();
+        test_coreml_cache_default();
         test_end_to_end_run();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "%s\n", e.what());

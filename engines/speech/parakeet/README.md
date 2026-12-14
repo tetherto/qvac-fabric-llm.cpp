@@ -16,7 +16,8 @@ transcripts ([Metal decoding](docs/moss-transcribe.md#metal-decoding)). Its `par
 weights, encoder/decoder graphs, KV cache and host memory, including scheduler storage
 and CPU scratch for the configured threads, using GGUF metadata and, when a Core ML
 encoder sidecar is present, its weight file and bounded I/O metadata. The Core ML
-charge includes an expanded FP16 weight floor and load transient. An unreadable
+charge includes an expanded FP16 weight floor and load transient; the encoder generated
+from the GGUF is charged its template's measured envelope. An unreadable
 `weights/weight.bin` or separate Core ML and ggml memory pools returns
 `coreml-memory-estimate-unavailable`; see
 [docs/moss-transcribe.md](docs/moss-transcribe.md).
@@ -298,6 +299,7 @@ these templates in the library:
 | `parakeet-tdt-600m-f1501-p6` | Parakeet TDT 0.6B v3 encoder, 6-bit palettized weights | 1501 |
 | `parakeet-ctc-600m-f1501-p6` | Parakeet CTC 0.6B (English) encoder, 6-bit palettized weights | 1501 |
 | `parakeet-unified-600m-f1501-p6` | Parakeet Unified RNN-T 0.6B encoder, 6-bit palettized weights | 1501 |
+| `moss-transcribe-enc-f3000` | MOSS-Transcribe-Diarize audio encoder and adaptor | 3000 mel frames (one 30 s window, 375 tokens) |
 
 When a capacity has no adjacent bundle, the engine generates it from the GGUF
 alone: it writes the package's weights from the GGUF's tensors (dequantised by
@@ -347,11 +349,12 @@ The generated Sortformer v2.1 capacity's measured envelope is 259 MiB: 137 MiB
 resident plus a 122 MiB preparation allowance. Its stage constants retain the
 25% measurement margin, including the latest M4 Max CI runs.
 
-The EOU, TDT 0.6B v3, CTC 0.6B (English) and Unified RNN-T 0.6B encoders
-are generated. Another GGUF of those families (TDT 1.1B, IndicConformer) with
-no adjacent bundle reports `no_template` for its encoder and runs it on ggml.
-A full fp16 0.6B or 1.1B encoder does not place on the Neural Engine, so the
-0.6B templates write 6-bit grouped-channel palettized weights, as
+Among the Parakeet ASR encoders, the EOU, TDT 0.6B v3, CTC 0.6B (English) and
+Unified RNN-T 0.6B encoders are generated. Another GGUF of those families (TDT
+1.1B, IndicConformer) with no adjacent bundle reports `no_template` for its
+encoder and runs it on ggml. A full fp16 0.6B or 1.1B encoder does not place on
+the Neural Engine, so the 0.6B templates write 6-bit grouped-channel
+palettized weights, as
 `export-encoder-coreml.py --palettize-bits 6` does: the generator clusters
 each group of 16 output channels with the same k-means as coremltools, so the
 bundle has the exporter's weights (or, for the small convolution groups
@@ -424,6 +427,16 @@ matrices may use any block type ggml reads, including every IQ type. See
 [docs/backends.md](docs/backends.md#generated-encoders), and
 [docs/testing.md](docs/testing.md#generated-core-ml-encoder) for the device
 tests (`PARAKEET_TEST_GENERATED_ENCODER_GGUFS`).
+
+The MOSS-Transcribe-Diarize encoder works the same way in
+`parakeet::moss::TranscribeEngine` and the `moss-transcribe` CLI: with no
+`<stem>-encoder.mlmodelc` beside the GGUF, the engine generates the encoder
+from the GGUF (architecture `moss-transcribe`, the template's window and
+encoder hyperparameters, matrices in f32, f16, bf16, q8_0, q6_k, q5_k, q5_0,
+q4_k or q4_0) into `TranscribeOptions::coreml.cache_dir`, about 600 MB, and
+every 30 s window runs on ggml until it is ready. The template is validated for
+the `all` compute units (the encoder's default). See
+[docs/moss-transcribe.md](docs/moss-transcribe.md#core-ml-encoder-sidecar).
 
 ## Backend selection
 
