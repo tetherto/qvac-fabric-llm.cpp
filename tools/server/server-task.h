@@ -80,6 +80,7 @@ struct server_control_response {
 struct task_params {
     bool qvac_contract = false;
     bool qvac_restored_conversation = false;
+    std::set<llama_token> qvac_render_preserved_tokens;
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt

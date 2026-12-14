@@ -430,6 +430,7 @@ class common_chat_session {
 
     const std::string &              grammar()            const { return grammar_text; }
     const std::string &              generation_prompt()  const { return generation_prompt_text; }
+    bool                             thinking_forced_open() const { return forced_open; }
     const std::string &              thinking_start_tag() const { return thinking_start; }
     const std::vector<std::string> & thinking_end_tags()  const { return thinking_ends; }
     const std::vector<std::string> & additional_stops()   const { return stops; }
@@ -464,6 +465,7 @@ class common_chat_session {
     std::vector<common_chat_content_source> content_offsets;
     bool                       track_content_source = false;
     bool                       require_complete_tool_calls = false;
+    bool                       forced_open = false;
     bool                       templated = false;
     bool                       finished  = false;
 };

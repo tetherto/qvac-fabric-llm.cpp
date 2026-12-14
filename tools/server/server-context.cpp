@@ -1151,6 +1151,7 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
     std::string              qvac_load_error;
+    bool                     qvac_load_order = false;
     std::vector<uint64_t> qvac_decode_counts;
 
     int trace = 0;        // env: LLAMA_TRACE
@@ -1332,7 +1333,7 @@ private:
         // get the memory usage of mmproj, also used to check image_max_tokens against n_ubatch
         mtmd_memory_usage mmproj_usage = {{}, -1, false};
         int64_t mmproj_usage_t_us = 0;
-        if (has_mmproj) {
+        if (has_mmproj && !qvac_load_order) {
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
@@ -1340,7 +1341,7 @@ private:
 
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && !qvac_load_order && params_base.fit_params && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1449,6 +1450,11 @@ private:
 
             if (!is_resume) {
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
+            }
+
+            // Match the addon: fit and load the LLM before probing the projector.
+            if (qvac_load_order) {
+                mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             }
 
             // the image must fit in one ubatch if the model needs non-causal attention on it
@@ -5253,8 +5259,8 @@ private:
         });
 
         auto accept_special_token = [&](server_slot & slot, llama_token token) {
-            return params_base.special ||
-                slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+            return params_base.special || slot.task->params.sampling.preserved_tokens.count(token) ||
+                   slot.task->params.qvac_render_preserved_tokens.count(token);
         };
 
         // the slots that sample one token from this sub-batch below, sampled first and in parallel
@@ -5722,6 +5728,11 @@ bool server_context::load_model(common_params & params) {
     return impl->load_model(params);
 }
 
+bool server_context::qvac_load_model(common_params & params) {
+    impl->qvac_load_order = true;
+    return impl->load_model(params);
+}
+
 std::string server_context::qvac_last_load_error() const {
     return impl->qvac_load_error;
 }
@@ -6053,9 +6064,16 @@ json server_routes::qvac_prepare(const server_http_req &   req,
 server_http_res_ptr server_routes::qvac_chat(const server_http_req & req,
                                              std::vector<raw_buffer> files,
                                              server_tokens *         prepared_tokens,
-                                             server_task_admission * admission) {
+                                             server_task_admission * admission,
+                                             std::string &           reasoning_prefix) {
     common_chat_session session;
     auto                prepared = qvac_prepare(req, files, session);
+    const auto &        tag      = session.thinking_start_tag();
+    if (session.thinking_forced_open() && !tag.empty()) {
+        const auto & prompt = session.generation_prompt();
+        const auto   start  = prompt.rfind(tag);
+        reasoning_prefix    = start == std::string::npos ? tag : prompt.substr(start);
+    }
     return handle_completions_impl(req, SERVER_TASK_TYPE_COMPLETION, prepared, files, TASK_RESPONSE_TYPE_NONE, session,
                                    prepared_tokens, admission);
 }
@@ -6154,16 +6172,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
                 task.params.sampling.grammar_lazy = false;
                 task.params.sampling.generation_prompt.clear();
                 task.params.sampling.grammar_triggers.clear();
-                task.params.sampling.preserved_tokens.clear();
+                task.params.qvac_render_preserved_tokens = std::exchange(task.params.sampling.preserved_tokens, {});
             }
             const char * diagnostics = std::getenv("QVAC_SERVER_DIAGNOSTICS");
             if (task.params.qvac_contract && diagnostics && std::strcmp(diagnostics, "1") == 0) {
                 SRV_WRN(
                     "QVAC_SERVER_DIAG "
                     "{\"event\":\"chat_sampling\",\"explicit_grammar\":%s,\"preserved_before\":%zu,\"preserved_after\":"
-                    "%zu,\"prefix_think\":%s,\"thinking_tag_bytes\":%zu}\n",
+                    "%zu,\"render_preserved\":%zu,\"prefix_think\":%s,\"thinking_tag_bytes\":%zu}\n",
                     qvac_user_grammar ? "true" : "false", qvac_preserved_before,
-                    task.params.sampling.preserved_tokens.size(),
+                    task.params.sampling.preserved_tokens.size(), task.params.qvac_render_preserved_tokens.size(),
                     chat_session.generation_prompt().find("<think>") != std::string::npos ? "true" : "false",
                     chat_session.thinking_start_tag().size());
             }

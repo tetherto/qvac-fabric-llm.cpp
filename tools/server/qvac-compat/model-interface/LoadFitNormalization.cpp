@@ -1760,6 +1760,8 @@ NormalizedLoad normalizeLoadForFit(const std::string &               modelPath,
     }
 
     auto ctxArg = common_params_parser_init(params, LLAMA_EXAMPLE_SERVER, [](int, char **) {});
+    // Keep server-specific options but use the addon's default.
+    params.sampling.backend_sampling_auto = false;
 
     // disable warmup run
     params.warmup     = false;

@@ -161,7 +161,7 @@ int integer(const std::string & value, int low, int high) {
     return n;
 }
 
-void configure(qvac_fabric_server & server, const json & config) {
+void configure(qvac_fabric_server & server, const json & config, bool assess_fit = false) {
     const auto path = config.at("path").get<std::string>();
     if (path.empty() || !std::filesystem::is_regular_file(utf8_path(path))) {
         throw std::invalid_argument("Failed to read GGUF metadata from disk: " + path);
@@ -285,7 +285,8 @@ void configure(qvac_fabric_server & server, const json & config) {
     }
     qvac_service_compat::speculative::requireDraftModelFile(speculative);
     qvac_service_compat::speculative::applySpeculativeConfig(speculative, p);
-    if (const auto mismatch = common_speculative_draft_mismatch(p, path); !mismatch.empty()) {
+    if (const auto mismatch = assess_fit ? std::string{} : common_speculative_draft_mismatch(p, path);
+        !mismatch.empty()) {
         throw std::invalid_argument("[Speculative] the draft model '" + p.speculative.draft.mparams.path +
                                     "' does not match the model: " + mismatch);
     }
@@ -1074,7 +1075,7 @@ qvac_fabric_server * qvac_fabric_server_create_ex(const char * config,
                                          { "backend",   result->backend_device }
             });
         }
-        if (!result->context->load_model(result->params)) {
+        if (!result->context->qvac_load_model(result->params)) {
             const auto detail = result->context->qvac_last_load_error();
             throw std::runtime_error(detail.empty() ? "server model load failed" : detail);
         }
@@ -1241,8 +1242,9 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
         prepared.body["cache_prompt"] =
             server->share_cache || !json_value(prepared.body, "qvac_cacheKey", std::string()).empty();
         const auto req                              = request(prepared.body, stop);
-        auto       response =
-            server->routes->qvac_chat(req, std::move(prepared.files), lease.reference.get(), admission.get());
+        std::string reasoning_prefix;
+        auto        response = server->routes->qvac_chat(req, std::move(prepared.files), lease.reference.get(),
+                                                         admission.get(), reasoning_prefix);
         check_response(*response);
         auto emit = [&](const std::string & text) {
             if (text.empty()) {
@@ -1277,6 +1279,10 @@ int qvac_fabric_server_run(qvac_fabric_server *             server,
                 }
                 if (event.contains("tokens_predicted")) {
                     stats->generated_tokens = event.at("tokens_predicted").get<int64_t>();
+                    if (stats->generated_tokens > 0 && !reasoning_prefix.empty()) {
+                        emit(reasoning_prefix);
+                        reasoning_prefix.clear();
+                    }
                 }
                 if (event.contains("tokens_cached")) {
                     stats->cached_tokens = event.at("tokens_cached").get<int64_t>();
@@ -1445,10 +1451,12 @@ int qvac_fabric_server_assess_fit(const char *                payload,
         if (diagnostics_enabled()) {
             diagnostic("fit_begin", json::object());
         }
-        configure(instance, {
-                                { "path", path },
-                                { "config", request.value("config", json::object()) }
-        });
+        configure(instance,
+                  {
+                      { "path", path },
+                      { "config", request.value("config", json::object()) }
+        },
+                  true);
         auto &     params  = instance.params;
         const auto min_ctx = request.value("minCtxSize", double(uint32_t(params.fit_params_min_ctx)));
         const auto margin  = request.value("marginBytes", 0.0);
@@ -1473,6 +1481,9 @@ int qvac_fabric_server_assess_fit(const char *                payload,
         } else if (!params.fit_params) {
             unknown("fit-disabled");
         } else {
+            if (const auto mismatch = common_speculative_draft_mismatch(params, path); !mismatch.empty()) {
+                throw std::invalid_argument("assessFit: the draft model does not match the model: " + mismatch);
+            }
             auto       mparams       = common_model_params_to_llama(params);
             auto       cparams       = common_context_params_to_llama(params);
             const bool mtp           = std::find(params.speculative.types.begin(), params.speculative.types.end(),
@@ -1716,7 +1727,7 @@ class training_host final : public qvac_training_host {
         } else {
             server.context = std::make_unique<server_context>();
             server.routes  = std::make_unique<server_routes>(server.params, *server.context);
-            if (!server.context->load_model(server.params)) {
+            if (!server.context->qvac_load_model(server.params)) {
                 throw std::runtime_error("server reload after training failed");
             }
             server.context->qvac_limit_slots();
