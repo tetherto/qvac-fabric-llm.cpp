@@ -1451,6 +1451,9 @@ static bool arch_supported(const llm_arch arch) {
 // Qwen3.5 (attn_qkv_gate = [attn_qkv | attn_gate], ssm_beta_alpha = [ssm_beta | ssm_alpha]).
 // The generated models never hold them (they are skipped for virtual models), so without this
 // file the merged layout, and its strided views of the projections, go untested.
+// The converter merges only unquantized checkpoints (a pre-quantized one keeps both halves, with
+// their scales), and those carry no per-tensor scales at all, so this file drops every scale the
+// generated model holds, not only those of the merged halves: it is the layout a conversion writes.
 static void save_qwen35_merged_inputs(const std::string & src_path, const std::string & dst_path) {
     ggml_context * src_data = nullptr;
     gguf_context_ptr src(gguf_init_from_file(src_path.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &src_data }));
@@ -1479,11 +1482,20 @@ static void save_qwen35_merged_inputs(const std::string & src_path, const std::s
         gguf_add_tensor(dst.get(), t);
     };
 
+    // the per-tensor scales of a pre-quantized checkpoint: weight, input and KV cache
+    const auto is_scale = [](const std::string & name) {
+        const std::string suffix = name.substr(name.rfind('.') + 1);
+        return suffix == "scale" || suffix == "input_scale" || suffix == "k_scale" || suffix == "v_scale";
+    };
+
     int n_merged = 0;
     for (int64_t i = 0; i < n_tensors; ++i) {
         const std::string name = gguf_get_tensor_name(src.get(), i);
         ggml_tensor * t = ggml_get_tensor(src_data, name.c_str());
         GGML_ASSERT(t);
+        if (is_scale(name)) {
+            continue;
+        }
 
         // blk.<il>.<part>.<suffix>
         const size_t il_end   = name.rfind("blk.", 0) == 0 ? name.find('.', 4) : std::string::npos;
@@ -1498,7 +1510,7 @@ static void save_qwen35_merged_inputs(const std::string & src_path, const std::s
             const bool in_qkv    = qkv_pair  && (part == "attn_qkv" || part == "attn_gate");
             const bool in_beta   = beta_pair && (part == "ssm_beta" || part == "ssm_alpha");
             if (in_qkv || in_beta) {
-                // the merged weight replaces both halves; per-tensor scales have no merged form, so they go too
+                // the merged weight replaces both halves
                 if (suffix == "weight" && part == "attn_qkv") {
                     merge(t, get("attn_gate"), blk + "attn_qkv_gate.weight");
                     ++n_merged;
