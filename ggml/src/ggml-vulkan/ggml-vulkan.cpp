@@ -14029,6 +14029,18 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     GGML_ASSERT(!qy_needs_dequant || to_fp16_vk_1 != nullptr);  // NOLINT
     GGML_ASSERT(dmmv != nullptr);
 
+    // Dispatch all tokens together for small K-quant MoE batches. Interleave
+    // the same rows of each expert so a repeated expert can hit the L2 cache
+    // before unrelated rows evict it. One workgroup still computes the same
+    // rows, with the same dot products, reduction order and epilogue.
+    static const int batch_kb = [] {
+        const char * env = getenv("GGML_VK_MMID_BATCH_KB");
+        return env ? atoi(env) : 4096;
+    }();
+    const bool batch = batch_kb != 0 && nei0 == 8 && nei1 > 1 && ggml_vk_is_gfx1151(ctx->device) &&
+            (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    const uint32_t n_dispatches = batch ? 1 : (uint32_t) nei1;
+
     const uint64_t x_ne = ggml_nelements(src0);
     const uint64_t y_ne = ggml_nelements(src1);
 
@@ -14062,7 +14074,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         if (quantize_y) {
             ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
         }
-        ggml_pipeline_request_descriptor_sets(ctx, dmmv, nei1);
+        ggml_pipeline_request_descriptor_sets(ctx, dmmv, n_dispatches);
     }
 
     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + epilogue_ops]);
@@ -14161,8 +14173,17 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
     }
 
-    // Loop over the batch dimension
-    for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
+    if (batch && batch_kb > 0 && groups_z == 1) {
+        const uint64_t bytes_per_row = ggml_row_size(src0->type, ne00) * nei0 * nei1;
+        // The shaders already flatten X/Z for large tensors. Use that layout
+        // for cache-sized stripes, without creating any partial workgroups.
+        while (groups_x % (2 * dmmv->wg_denoms[0]) == 0 && groups_x * bytes_per_row > 1024ull * batch_kb) {
+            groups_x /= 2;
+            groups_z *= 2;
+        }
+    }
+    const uint32_t groups_y = (uint32_t) (batch ? nei0 * nei1 : nei0);
+    for (uint32_t expert_i1 = 0; expert_i1 < n_dispatches; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
             stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
@@ -14178,7 +14199,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
                 d_F1,
                 d_ids,
             },
-            pc, { groups_x, (uint32_t)nei0, groups_z });
+            pc, { groups_x, groups_y, groups_z });
     }
 
     if (x_non_contig) {

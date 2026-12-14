@@ -30176,6 +30176,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // Eight active experts per token. Exercise striped X/Z dispatches with
+    // repeated experts, a strided id table, skipped slots and per-token scales.
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 13, 8, true,  128, 5, 2048, 144, false, true));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 13, 8, false, 127, 3, 512));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, 13, 8, false, 256, 7, 512, 1, true, true, true));
+    }
+
     // the first column counts of the per-type few-row ranges that the lists above skip
     for (int64_t n : {2, 3, 4, 6, 7}) {
         for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
